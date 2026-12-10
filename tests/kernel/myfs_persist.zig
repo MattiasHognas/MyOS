@@ -334,16 +334,23 @@ pub fn layerIs(reader: anytype, step: u64, buf: []u8) bool {
 // `p` and syncs it, then makes `q`, whose inode number has the same bit
 // as `p`'s among the inodes changed (`myfs.volume.Touched`), writes it,
 // and syncs `p`: `p` is as the last commit has it, but its bit is set,
-// so that `fsync` commits, and `q` is in that commit. After each sync
-// it prints the mark `skip<n>`.
+// so that `fsync` commits, and `q` is in that commit; (7) writes `f`
+// and syncs it, and while that commit flushes, which lets changes in
+// (`myfsfs.flight_hook`), writes `f` again (a second version, as long),
+// makes and writes `g`, both into the volume, and renames the file of
+// step 2 once more: those are the next commit's; (8) syncs `f` again,
+// which commits (it changed after the commit that had it began). After
+// each sync it prints the mark `skip<n>`.
 //
 // The promises, from a step's mark on: `a` is one whole version, the
 // second from step 4; `b` is whole, or from step 5 its first
 // `SKIP_B_CUT` bytes only (from step 2 to 4 either: the cut is not yet
-// promised); `c` is whole from step 3, `p` and `q` from step 6.
+// promised); `c` is whole from step 3, `p` and `q` from step 6; `f` is
+// one whole version from step 7, the second from step 8; `g` is missing
+// or whole, and whole from step 8.
 
 pub const SKIP_DIR = "/s";
-pub const SKIP_STEPS = 6;
+pub const SKIP_STEPS = 8;
 pub const skip_a1: File = .{ .path = "/s/a", .seed = 40, .len = 4000 };
 pub const skip_a2: File = .{ .path = "/s/a", .seed = 43, .len = 4000 };
 pub const skip_b: File = .{ .path = "/s/b", .seed = 41, .len = 5000 };
@@ -351,9 +358,14 @@ pub const SKIP_B_CUT = 1000;
 pub const skip_c: File = .{ .path = "/s/c", .seed = 42, .len = 3000 };
 pub const skip_p: File = .{ .path = "/s/p", .seed = 44, .len = 2000 };
 pub const skip_q: File = .{ .path = "/s/q", .seed = 45, .len = 2500 };
+pub const skip_f1: File = .{ .path = "/s/f", .seed = 46, .len = 3000 };
+pub const skip_f2: File = .{ .path = "/s/f", .seed = 47, .len = 3000 };
+pub const skip_g: File = .{ .path = "/s/g", .seed = 48, .len = 2500 };
 /// The file renamed in step 2, and its new name.
 pub const SKIP_OTHER = "/s/u0";
 pub const SKIP_OTHER_TO = "/s/u1";
+/// Its name after step 7.
+pub const SKIP_OTHER_LAST = "/s/u2";
 
 /// Check the promises above, on a volume read through `reader` (as
 /// `check` wants it). Returns 0, or the number of the promise broken
@@ -372,5 +384,18 @@ pub fn checkSkips(reader: anytype, marks: Marks, buf: []u8) u32 {
     if (step >= 3 and !whole(reader, skip_c, buf)) return 45;
     if (step >= 6 and !whole(reader, skip_p, buf)) return 46;
     if (step >= 6 and !whole(reader, skip_q, buf)) return 47;
+    if (step >= 7) return checkFlight(reader, step, buf);
+    return 0;
+}
+
+/// `checkSkips` from step 7 (a function of its own: each reader's call
+/// takes room in the frame).
+noinline fn checkFlight(reader: anytype, step: u64, buf: []u8) u32 {
+    const f = reader.contents(skip_f1.path, buf) orelse return 48;
+    const f2 = f.len == skip_f2.len and isPrefix(skip_f2, f);
+    if (!f2 and (step >= 8 or f.len != skip_f1.len or !isPrefix(skip_f1, f))) return 49;
+    if (reader.contents(skip_g.path, buf)) |g| {
+        if (g.len != skip_g.len or !isPrefix(skip_g, g)) return 50;
+    } else if (step >= 8) return 51;
     return 0;
 }

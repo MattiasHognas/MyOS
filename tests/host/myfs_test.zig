@@ -1237,6 +1237,170 @@ fn commitAndCheck(r: *Run, cr: *Crash, crash: bool) !void {
     r.d.recording = crash;
 }
 
+/// `randomRunOn` with commits in two halves, and random operations made
+/// between them (`Volume.commitBegin` letting changes in): every crash
+/// state of every flush is the last commit or the one being made, as it
+/// was when it began (never what came in after), and the operations let
+/// in are the next commit's. With `crash`, every flush is swept.
+fn randomRunFlights(seed: u64, size: usize, sector: u32, ops: usize, crash: bool, fua: bool) !usize {
+    const d = try Disk.init(size, sector);
+    defer d.deinit();
+    d.fua = fua;
+    var r: Run = .{
+        .rng = .init(seed),
+        .v = try makeOn(d),
+        .d = d,
+        .m = try Model.init(.{}),
+        .data = try gpa.alloc(u8, 3 * BS),
+        .layers = true,
+    };
+    defer r.deinit();
+    defer r.v.close();
+    var cr: Crash = .{ .prev = 0, .cur = 0, .sb_lba = 0, .rng = .init(seed ^ 0xF1F1) };
+    cr.prev = try digest(r.v);
+    if (crash) {
+        d.on_flush = &cr;
+        d.recording = true;
+        d.clearPending();
+        @memcpy(d.base, d.bytes);
+    }
+    var let_in: usize = 0;
+    while (r.ops < ops) {
+        try r.step();
+        const rand = r.rng.random();
+        if (rand.uintLessThan(u8, 5) != 0) continue;
+        cr.cur = try digest(r.v);
+        cr.sb_lba = fmt.SB_BLOCK[(r.v.generation() + 1) % 2] * (BS / r.d.sector);
+        if (!try r.v.commitBegin(true)) continue;
+        try expect(r.v.lettingIn());
+        // What comes in now is the next commit's: up to 6 operations.
+        // Blocks looked for from the start of the volume now and then,
+        // where the ones this commit uses and the changes free are: none
+        // of them may be handed out before it is on the medium.
+        if (rand.boolean()) r.v.space.cursor = r.v.space.layout.dataStart();
+        const before = r.ops;
+        for (0..rand.uintLessThan(u8, 7)) |_| try r.step();
+        let_in += r.ops - before;
+        const flushed = r.v.commitFlush();
+        r.v.commitEnd();
+        try flushed;
+        if (cr.failure) |e| return e;
+        try compare(r.v, &r.m);
+        // The medium has the commit as it began.
+        cr.prev = cr.cur;
+        r.d.recording = false;
+        try expectClean(r.d);
+        {
+            const copy = try r.d.copy();
+            defer copy.deinit();
+            const was = try openOn(copy);
+            defer was.close();
+            try expectEqual(cr.cur, try digest(was));
+        }
+        r.d.recording = crash;
+        if (rand.uintLessThan(u8, 4) == 0) {
+            // What came in is lost by a reopen: committed first.
+            try commitAndCheck(&r, &cr, crash);
+            r.v.close();
+            r.v = try openOn(d);
+            try r.reopened();
+            try compare(r.v, &r.m);
+        }
+    }
+    try commitAndCheck(&r, &cr, crash);
+    if (crash) try expect(cr.newer > 0);
+    return let_in;
+}
+
+test "myfs: changes let in while a commit flushes are the next commit's, and every crash state is the last commit or the one being made as it began (seeds 51 to 54, 160 operations each)" {
+    var let_in: usize = 0;
+    for (51..55) |seed| let_in += try randomRunFlights(seed, 1 << 20, 512, 160, true, seed % 2 == 0);
+    try expect(let_in > 50);
+}
+
+test "myfs: the same without the crash sweep, longer and on a small volume, often full (seeds 55 to 57, 800 operations each)" {
+    for (55..57) |seed| _ = try randomRunFlights(seed, 4 << 20, 4096, 800, false, true);
+    _ = try randomRunFlights(57, 256 * BS, 512, 800, false, false);
+}
+
+test "myfs: a commit in two halves: the inodes it has stay changed until it is on the medium, those changed meanwhile are the next commit's, and the blocks it uses are not handed out before" {
+    const d = try Disk.init(4 << 20, 512);
+    defer d.deinit();
+    const v = try makeOn(d);
+    defer v.close();
+    const dir = try v.mkdir(ROOT, "d", 0o755, 0, 0);
+    const a = try v.create(dir, "a", .{});
+    const b = try v.create(dir, "b", .{});
+    var data: [3 * BS]u8 = undefined;
+    @memset(&data, 'a');
+    _ = try v.write(a, 0, &data);
+    try v.commit();
+    // `a` written again and `b` made: then the commit begins.
+    @memset(&data, 'A');
+    _ = try v.write(a, 0, &data);
+    _ = try v.write(b, 0, "b, first");
+    const x = try v.create(ROOT, "x", .{});
+    _ = try v.write(x, 0, "x");
+    try expect(try v.commitBegin(true));
+    try expect(v.lettingIn() and !v.isChanged());
+    // Still changed: the commit that has them is not on the medium.
+    try expect(v.changedSince(a) and v.changedSince(b) and v.changedSince(x));
+    // Changes let in: `b` written again, `c` made, `a` removed (its blocks,
+    // which the commit uses, freed), and new blocks written meanwhile.
+    _ = try v.write(b, 0, "b, second");
+    try v.unlink(dir, "a");
+    const c = try v.create(dir, "c", .{});
+    @memset(&data, 'c');
+    // (Looked for from the start, where `a`'s first blocks were.)
+    v.space.cursor = v.space.layout.dataStart();
+    _ = try v.write(c, 0, &data);
+    try expect(v.isChanged());
+    // The blocks the commit uses are not handed out: what it wrote is
+    // there whole on the device (`a`'s data among it), read below.
+    const flushed = v.commitFlush();
+    v.commitEnd();
+    try flushed;
+    try expect(!v.lettingIn());
+    // On the medium now: `a` and `b` as the commit had them.
+    try expect(v.changedSince(b) and v.changedSince(c) and v.changedSince(a));
+    // `x`, in that commit and not changed since, is not (unless its bit
+    // is one of those changed since).
+    const shares = for ([_]u64{ a, b, c, dir }) |o| {
+        if (myfs.volume.Touched.sameBit(x, o)) break true;
+    } else false;
+    try expect(!v.changedSince(x) or shares);
+    {
+        const copy = try d.copy();
+        defer copy.deinit();
+        try expectClean(copy);
+        const was = try openOn(copy);
+        defer was.close();
+        try expect((try was.lookup(dir, "c")) == null);
+        const ea = (try was.lookup(dir, "a")).?;
+        var got: [3 * BS]u8 = undefined;
+        try expectEqual(@as(usize, 3 * BS), try was.read(ea.ino, 0, &got));
+        for (got) |byte| try expectEqual(@as(u8, 'A'), byte);
+        const eb = (try was.lookup(dir, "b")).?;
+        try expectEqual(@as(usize, 8), try was.read(eb.ino, 0, &got));
+        try expectEqualStrings("b, first", got[0..8]);
+    }
+    try v.commit();
+    try expect(!v.changedSince(b) and !v.changedSince(c) and !v.changedSince(dir));
+    try expectClean(d);
+    const again = try openOn(d);
+    defer again.close();
+    try expect((try again.lookup(dir, "a")) == null);
+    try expect((try again.lookup(dir, "c")) != null);
+    // Without letting in, nothing comes in: the commit is as before.
+    _ = try v.create(dir, "e", .{});
+    try expect(try v.commitBegin(false));
+    try expect(!v.lettingIn() and v.changedSince(dir));
+    const f2 = v.commitFlush();
+    v.commitEnd();
+    try f2;
+    try expect(!v.changedSince(dir) and !v.isChanged());
+}
+
 test "myfs: of a tree larger than is kept in memory, the nodes used lately stay: a few names looked up again and again read nothing" {
     const d = try Disk.init(64 << 20, 512);
     defer d.deinit();

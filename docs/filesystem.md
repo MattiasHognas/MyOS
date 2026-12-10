@@ -382,6 +382,35 @@ valid. After step 4, `g` is the volume. So a crash anywhere leaves the
 last commit, or the one being made if its superblock got there whole, and
 never anything in between.
 
+**Changes while a commit flushes.** Once steps 1 and 2 are done, the
+commit has nothing left to do with the tree in memory: steps 3 to 5 are
+the device's. So changes are let in then (`Volume.commitBegin`,
+`commitFlush`, `commitEnd`; in the kernel the commit lets go of
+`change` for them): they are the next transaction's, and only the
+writing of the tree and the map is between two changes, not the two
+waits for the device. What keeps that whole:
+- the nodes the commit wrote stay in memory, clean, with their new
+  blocks, and a change after it copies them again, as any change after
+  a commit does (their blocks freed for the next commit);
+- the blocks the commit uses are not handed out until it is on the
+  medium: its map's bitmap blocks are added to the map of the newest
+  commit on the medium (`Space.pin`), so a block is handed out only if
+  neither commit uses it, and when the commit is there, that map is
+  its own (`Space.landed`, from copies of the bitmap blocks it changed:
+  the map in memory has gone on meanwhile). A block it uses that a
+  change frees meanwhile is the next commit's to give back, as any;
+- the inodes it has stay changed (`changedSince`) until it is on the
+  medium, and those changed meanwhile are the next commit's: two sets,
+  the commit's and the new one;
+- the next commit begins only after this one is on the medium: its map
+  is the one the newest commit on the medium names until then.
+
+The writes of a change let in (a file's data) are to blocks no commit
+on the medium or on its way there uses, so they may reach the medium
+before, between or after the commit's, as the data written before a
+commit may. If the memory for the copies of the bitmap blocks cannot be
+had, nothing is let in, as before.
+
 Opening reads both superblocks and takes the valid one with the higher
 generation, then its free-space map (every checksum checked) and the root
 directory. If the newest valid superblock's tree or map is damaged, the
@@ -457,16 +486,17 @@ locks, outermost first (decided 2026-12-01):
 
 | Lock | Kind | Protects |
 | --- | --- | --- |
-| `change` | mutex | The transaction: one change at a time (an operation that changes names, inodes, extents or the free-space map, a write-back of a file's pages into the volume) and the commit. Also the committer's notes (`noted`), the commits' gate and count, `statfs`'s counts |
+| `commit_lock` | mutex | One commit at a time: held from the commit's first half to its end, across the time it lets changes in |
+| `change` | mutex | The transaction: one change at a time (an operation that changes names, inodes, extents or the free-space map, a write-back of a file's pages into the volume) and the commit's two halves in memory (writing the tree and the map; ending it). Also the committer's notes (`noted`), the commits' gate and count, `statfs`'s counts |
 | `tree` | reader-writer lock (`sync/rwlock.zig`), sleeping | The tree in memory and the volume's state the operations read. Shared: everything that only reads the volume (a lookup, a listing, a link's target, an inode not in the inode cache, a file's page filled from the disk, read-ahead), and the commit. Exclusive: a change, under `change`; letting old nodes go (`Tree.trim`) |
 | `objects` | mutex | Making a file's page-cache object (one at most an inode), and letting one go when there are too many |
 | `fifos` | mutex | The numbers of FIFOs' and sockets' names |
 | A group of the file chains' (64), of the object chains' (64), the path cache's | spinlocks, rank `myfs_lists` | The `File`s nodes hold, by inode (each listed in its chain); the page-cache objects, by inode; the volume's cache of paths (`blockfs.Names`). Never two at once |
 | An open file's | spinlock | The errors it has been told (`File.seen_errors`) |
 
-A thread takes them in that order: `change`, then `tree`, then `objects`
+A thread takes them in that order: `commit_lock`, `change`, then `tree`, then `objects`
 or `fifos`, then one spinlock. The committer takes its list of volumes'
-mutex before a volume's `change`; mounting and unmounting take the table
+mutex before a volume's `commit_lock`; mounting and unmounting take the table
 of mounts' mutex before that.
 
 **Why one change at a time, and no lock per inode.** The tree is one
@@ -482,8 +512,83 @@ of inode locks is needed (`rename` of two directories takes the same two
 locks as any change; Linux's `lock_rename` rule has nothing to order
 here). What runs in parallel is everything that only reads: those take
 `tree` shared and run together, also while the committer writes and
-flushes. Changes in parallel are a task of their own
-([roadmap](todo.md#storage-and-filesystems)).
+flushes. Changes in parallel are a task of their own (FS-106,
+[roadmap](todo.md#storage-and-filesystems)), planned below.
+
+**What changes taking turns costs, and the plan for changes in
+parallel** (2026-12-10, FS-2; [development](development.md) has the
+numbers). Making small files with 4 threads, each file was three
+changes (the file made, its mode set by the VFS after it, its pages
+written back), each holding `change` about 1.5 µs; but a thread that
+found `change` held waited 7.4 µs on average: the kernel's mutex handed
+itself to the thread that had waited longest, which was asleep and had
+to be woken while the mutex was idle. The commit's two flushes were the
+smaller part (since they let changes in, none). Done since then, each
+measured: a file made with its mode and owner in the same change
+(`vfs.Fs.create_as`: `open` with `O_CREAT` is one change, not two); the
+kernel's mutex and reader-writer lock spin while their holder runs and
+are taken by whoever comes to them free, as Linux's are
+([locking](locking.md)). Measured before the reader-writer lock spun,
+with 4 threads: the readers of the tree (a walk to the name, before the
+change) slept 91 000 times in a run of the benchmark waiting for its
+writers, about 10 000 cycles each, and a change waited for readers to
+leave the tree 27 000 times; what is left is that every change takes
+the whole tree, and readers take turns with it. What would make
+changes go in parallel, in the order of the plan (FS-106), each step
+measured:
+1. **Readers that take no lock** (as Linux's lookups walk the dentries
+   under RCU, `LOOKUP_RCU`): a copy-on-write tree is where that fits. A
+   reader takes the root once and walks down from it; a change never
+   writes a node a reader can reach, but makes the nodes it changes
+   anew (the path from the leaf up) and publishes the new root with one
+   release store; the nodes it replaced are freed only after a grace
+   period, when every read section that began before the store has
+   ended. What it needs:
+   - nodes never written in place once published: today a node made
+     dirty in a transaction is changed in place by the next change of
+     it; that becomes a copy in memory (the block on the disk is still
+     given only at the commit, so a node copied twice in a transaction
+     costs memory and a copy, not a block);
+   - the grace period: the cache of names has one already
+     (`names_core.zig`, "Reading without locks": a CPU's count of read
+     sections, `synchronize`), whose read sections cannot sleep, so a
+     reader that needs a node from the disk leaves its read section and
+     walks again the locked way (`tree` shared), as Linux drops from
+     RCU-walk to ref-walk; the replaced nodes go in a list freed a batch
+     at a time, as the cache of names retires its entries;
+   - the nodes kept in memory (`Tree.trim`) and the page cache's blocks
+     of tree nodes: a node trimmed or a page dropped while a reader may
+     stand on it waits for the grace period too.
+   That takes away the readers' waits and the change's waits for
+   readers, not only shortens them.
+2. Room and counts without the transaction's lock: the free-space map
+   behind a lock of its own (blocks handed out and freed are a few
+   instructions), the counters (`next_ino`, `inodes`, `written`, the
+   tree's `dirty`) atomic, the bits of the changed inodes set
+   atomically, the room an operation may need taken from a counter
+   (`reserve`) and given back at its end.
+3. The tree's state a change keeps per change, not per tree: the path
+   down (`Tree.path`) and the scratch buffers (`Volume.buf`, `buf2`)
+   in the change's own memory.
+4. A lock per node of the tree for changes, taken from the root down as
+   btrfs's are (`btrfs_search_slot`): let go of a level above once the
+   node below is held, exclusive on the leaf; a change that splits or
+   merges walks again with each node on the way exclusive. With step 1
+   the readers take none of them.
+5. A lock per inode for what POSIX makes one step: a directory's for
+   the names in it (made, removed, its size and positions); `rename`
+   takes two in the order of their inode numbers, and a volume-wide
+   one first if the directories differ (Linux's `s_vfs_rename_mutex`,
+   which keeps a directory from being moved below itself meanwhile).
+6. `change` becomes a reader-writer lock: changes take it shared, the
+   commit exclusive while it writes the tree and the map (as now), then
+   lets them in.
+Step 1 stands alone and is first; steps 2 to 6 go together before
+changes run in parallel, and the host's model check of the volume's
+operations (`tests/host`) is to run them from several threads. A
+transaction that a change of one directory joins (the other way the
+task named) would need the same steps 2 to 4, since two directories'
+items share leaves and every leaf shares the root.
 
 **Readers of the tree in parallel.** A reader may read a node from the
 disk and put it in the tree in memory: into its own buffer, decoded
@@ -500,9 +605,13 @@ found in is remembered by the file's object (`ExtentHint`), not by the
 volume, and a block read for a file's page says which block it was
 read from in its result.
 
-**The commit beside readers.** The commit holds `change` (no change
-meanwhile) and `tree` shared: readers go on through its two flushes,
-which take milliseconds. Writing the dirty nodes changes only what a
+**The commit beside readers and changes.** The commit holds `change`
+and `tree` shared while it writes the tree and the map: readers go on
+meanwhile. Then it lets go of both and waits for the device (its flush
+and its superblock, milliseconds) holding `commit_lock` only, so that
+changes go on too, into the next transaction (["Committing and
+recovering"](#committing-and-recovering)), and takes `change` again to
+end it. Writing the dirty nodes changes only what a
 reader does not look at (a node's `dirty` and `block`, a child's
 pointer on the disk for a child that is in memory), and the nodes stay
 in memory after the commit, clean, with their new blocks (they were all

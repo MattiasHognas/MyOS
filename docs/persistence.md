@@ -196,6 +196,18 @@ cache's own record, in the disk's first megabyte, are replayed the
 same way with their own invariant.) The promises are those of before
 the writing side, unchanged in `tests/kernel/myfs_persist.zig`.
 
+A commit lets changes in while it waits for the device (2026-12-10,
+FS-2: [filesystem](filesystem.md#committing-and-recovering)): they are
+the next commit's, and change none of the above. A crash finds the last
+commit, or the one being made as it was when it began, never a change
+made while it flushed; an `fsync` of a file changed then commits again.
+The persist scenario makes such changes on purpose (a file written
+again, another made and written, both into the volume, and a rename,
+all while an `fsync`'s commit flushes), so their writes are in the
+record between that commit's tree and its superblock, and the replay
+checks every state of them (2026-12-10: about 45 000 crash states of
+about 1480 block writes, none inconsistent).
+
 ## Files removed while open
 
 A file whose last name is removed (`unlink`, or a `rename` over it) while

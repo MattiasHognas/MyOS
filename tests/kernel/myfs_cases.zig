@@ -207,6 +207,10 @@ fn memoryMounted() u32 {
     // Paths looked up before follow what changes (`myfsfs.resolveCached`).
     const followed = helpers.namesFollowChanges();
     if (followed != 0) return 200 + followed;
+    const made_as = createdAs("/mnt/made-as");
+    if (made_as != 0) return 400 + made_as;
+    const made_after = createdAs("/tmp/myfs-made-as"); // tmpfs: made, then given them
+    if (made_after != 0) return 410 + made_after;
     vfs.unlink("/mnt/l") catch return 46;
     // Unmounted: committed. Mounted again read-only: all there, nothing
     // can be changed.
@@ -223,6 +227,25 @@ fn memoryMounted() u32 {
     const f = vfs.lookup("/mnt/d/g") orelse return 54;
     defer vfs.release(&f);
     if (vfs.write(&f, 0, "x") != error.ReadOnly) return 55;
+    return 0;
+}
+
+/// `vfs.createAs` gives a new file its mode and owner, as `open` with
+/// `O_CREAT` does: in the same change where the filesystem makes it so
+/// (myfs), else after; never to a file that is there. 0, else what failed.
+fn createdAs(path: []const u8) u32 {
+    const as: vfs.Made = .{ .mode = 0o640, .uid = 1234, .gid = 567 };
+    const node = vfs.createAs(path, null, as) catch return 1;
+    vfs.release(&node);
+    if (vfs.modeOf(path) != 0o640) return 2;
+    const owner = vfs.ownerOf(path) orelse return 3;
+    if (owner[0] != 1234 or owner[1] != 567) return 4;
+    if (vfs.createAs(path, null, .{ .mode = 0o600, .uid = 1, .gid = 1 })) |again| {
+        vfs.release(&again);
+        return 5;
+    } else |e| if (e != error.Exists) return 5;
+    if (vfs.modeOf(path) != 0o640) return 6; // what is there is left as it is
+    vfs.unlink(path) catch return 7;
     return 0;
 }
 
@@ -667,6 +690,108 @@ fn fuaCommitMounted() u32 {
     return fsyncsOfDpkg();
 }
 
+/// A commit lets changes in once it has written the tree (FS-2): a
+/// change made while it flushes, from its own thread (`flight_hook`,
+/// which would wait forever if the commit held `change`), is the next
+/// commit's. While it is made the commit is not yet over (its count has
+/// not moved); after it, the file it changed is changed again and its
+/// `fsync` commits, while a file only the first commit had commits
+/// nothing.
+pub fn commitLetsIn() u32 {
+    // Mounted once first, so that the threads the first mount of all
+    // starts (the committer's) are not counted as this case's, run alone.
+    if (!openDisk(8)) return 1;
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    myfsfs.unmount("/mnt") catch return 2;
+    closeDisk();
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    // No commit by the committer in the middle.
+    const ticks = myfsfs.commit_ticks;
+    defer myfsfs.setCommitTicks(ticks);
+    myfsfs.setCommitTicks(100 * timer.HZ);
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = commitLetsInMounted();
+    myfsfs.flight_hook = null;
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// What the hook saw: 0, or the number of what was wrong.
+var flight_seen: u32 = 0;
+var flight_ran = false;
+var flight_commits: u64 = 0;
+
+fn flightHook() void {
+    flight_ran = true;
+    flight_seen = flightChanges();
+}
+
+fn flightChanges() u32 {
+    // The commit is between its halves: not counted yet.
+    const now = myfsfs.commitsOf("/mnt") orelse return 50;
+    if (now.commits != flight_commits) return 51;
+    // A change of a file the commit has, and a new one, each written
+    // into the volume (blocks allocated while the commit flushes).
+    if (!put("/mnt/in", "in the commit, then written again")) return 52;
+    if (!put("/mnt/late", "made while the commit flushed")) return 53;
+    for ([_][]const u8{ "/mnt/in", "/mnt/late" }) |p| {
+        const node = vfs.lookup(p) orelse return 54;
+        defer vfs.release(&node);
+        myfsfs.writeBackNode(&node);
+    }
+    vfs.rename("/mnt/other", "/mnt/other2") catch return 55;
+    return 0;
+}
+
+fn commitLetsInMounted() u32 {
+    if (!put("/mnt/in", "in the commit")) return 3;
+    if (!put("/mnt/kept", "in the commit, and not changed after")) return 4;
+    if (!put("/mnt/other", "renamed while the commit flushes")) return 5;
+    const in = vfs.lookup("/mnt/in") orelse return 6;
+    defer vfs.release(&in);
+    const kept = vfs.lookup("/mnt/kept") orelse return 7;
+    defer vfs.release(&kept);
+    flight_commits = (myfsfs.commitsOf("/mnt") orelse return 8).commits;
+    flight_ran = false;
+    flight_seen = 0;
+    myfsfs.flight_hook = flightHook;
+    vfs.sync(&in, false) catch return 9;
+    if (!flight_ran) return 10;
+    if (flight_seen != 0) return flight_seen;
+    const after = (myfsfs.commitsOf("/mnt") orelse return 11).commits;
+    if (after != flight_commits + 1) return 12;
+    // `kept`: in that commit, nothing changed since (unless it shares its
+    // bit with a file changed meanwhile): no commit.
+    const kept_ino = (vfs.metaOf(&kept) orelse return 13).ino;
+    // (The volume's root, inode 1, changed too.)
+    var shares = myfsfs.Touched.sameBit(kept_ino, 1);
+    for ([_][]const u8{ "/mnt/in", "/mnt/late", "/mnt/other2" }) |p| {
+        const n = vfs.lookup(p) orelse return 14;
+        defer vfs.release(&n);
+        if (myfsfs.Touched.sameBit(kept_ino, (vfs.metaOf(&n) orelse return 14).ino)) shares = true;
+    }
+    vfs.sync(&kept, false) catch return 15;
+    const after_kept = (myfsfs.commitsOf("/mnt") orelse return 16).commits;
+    if (!shares and after_kept != after) return 17;
+    // `in`, changed while the commit flushed: committed again, with the
+    // rest of what came in.
+    vfs.sync(&in, false) catch return 18;
+    if ((myfsfs.commitsOf("/mnt") orelse return 19).commits != after_kept + 1) return 20;
+    var buf: [64]u8 = undefined;
+    const n = vfs.read(&in, 0, &buf);
+    if (!std.mem.eql(u8, buf[0..n], "in the commit, then written again")) return 21;
+    const late = vfs.lookup("/mnt/late") orelse return 22;
+    vfs.release(&late);
+    if (vfs.lookup("/mnt/other")) |o| {
+        vfs.release(&o);
+        return 23;
+    }
+    return 0;
+}
+
 /// dpkg's way (FS-102): files written, then each synced and renamed, one
 /// after another. The first `fsync` commits them all; the others find
 /// their file in that commit and commit nothing, though the volume has
@@ -1064,7 +1189,6 @@ fn nvmeMounted() u32 {
     vfs.unlink("/mnt/written") catch return 12;
     return 0;
 }
-
 
 // ---------------------------------------------------------------------
 // Readers and changes at once (`docs/filesystem.md`, "Locking in the
@@ -1529,6 +1653,40 @@ fn persistSkips() u32 {
     defer vfs.release(&q);
     if (!myfsfs.Touched.sameBit(p_ino, (vfs.metaOf(&q) orelse return 246).ino)) return 246;
     if (skipSync(&p, 6) != .committed) return 256;
+    // 7: `f` written and synced, and while that commit flushes (it lets
+    // changes in), `f` written again, `g` made and written, both into the
+    // volume, and the file of step 2 renamed again: the next commit's.
+    const f = skipFile(plan.skip_f1) orelse return 247;
+    defer vfs.release(&f);
+    persist_flight = 1;
+    myfsfs.flight_hook = persistFlightHook;
+    const step7 = skipSync(&f, 7);
+    myfsfs.flight_hook = null;
+    if (persist_flight != 0) return persist_flight;
+    if (step7 != .committed) return 257;
+    // 8: `f`, changed while that commit flushed, synced: a commit.
+    if (skipSync(&f, 8) != .committed) return 258;
+    return 0;
+}
+
+/// What `persistFlightHook` found wrong (0: nothing, 1: it did not run).
+var persist_flight: u32 = 1;
+
+/// Step 7's changes, made while its commit flushes.
+fn persistFlightHook() void {
+    persist_flight = persistFlight();
+}
+
+fn persistFlight() u32 {
+    const f = vfs.lookup("/mnt" ++ plan.skip_f1.path) orelse return 270;
+    defer vfs.release(&f);
+    plan.fill(plan.skip_f2, &layer_buf);
+    if ((vfs.write(&f, 0, layer_buf[0..plan.skip_f2.len]) catch return 271) != plan.skip_f2.len) return 271;
+    myfsfs.writeBackNode(&f);
+    const g = skipFile(plan.skip_g) orelse return 272;
+    defer vfs.release(&g);
+    myfsfs.writeBackNode(&g);
+    vfs.rename("/mnt" ++ plan.SKIP_OTHER_TO, "/mnt" ++ plan.SKIP_OTHER_LAST) catch return 273;
     return 0;
 }
 

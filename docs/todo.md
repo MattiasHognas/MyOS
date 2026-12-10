@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-2, FS-54, FS-56, FS-57)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -91,9 +91,23 @@ machine's network card, then the first boot on it (HW-1, HW-2).
 
 ## I/O core and the page cache
 
-Next free id: IO-20
+Next free id: IO-21
 
 *Planned*
+
+- [ ] **IO-20 What meets at the page cache's lock and the scheduler's
+  before the benchmarks of storage start**: in the bench (4 CPUs), a dump
+  of `/proc/lockstat` just before the storage benchmarks shows
+  `cached_pages` contended 1 539 949 times (0.94 s waited) and the
+  scheduler's lock 1 913 373 times (0.49 s); the whole of `native_create`
+  after it, with 1, 2 and 4 copies, adds 3 and 14 (2026-12-10, FS-2). So
+  the waits come from the boot and what runs before the storage
+  benchmarks (with `--only native_create` those are skipped, so it is
+  the boot and the volumes' setup), not from creating files. Find which
+  calls they are (a dump at more points, or the lock's caller in the
+  profile), and whether a program at work meets them too; then fix it as
+  Linux would (per-CPU counts and batches for the cache's lists:
+  `percpu_counter`, `folio_batch`).
 
 *When needed*
 
@@ -211,7 +225,7 @@ Next free id: IO-20
 
 ## Storage and filesystems
 
-Next free id: FS-106
+Next free id: FS-107
 
 *Planned*
 
@@ -378,32 +392,30 @@ Next free id: FS-106
   call), once the lock is not what it costs.
   - *Done when*: `native_seq_write` is within twice Linux's with one
     copy and with four, measured before and after.
-- [ ] **FS-2 myfs: many small files written at once; changes in parallel**:
-  `native_create` 1.53/10.3/14.1 times Linux with 1/2/4 copies (2026-12-01,
-  after myfs's locks; 1.34/9.8/18.9 before them, and 5.5 and 11.8 with
-  2 and 4 before the writing side), `native_unlink` 1.05/1.85/3.28. A
-  `write` keeps room and a `close` tells errors with no lock of the
-  volume's now, and lookups run in parallel; what is left is that
-  changes take turns (`Volume.change` and the tree alone: one
-  copy-on-write tree, whose every change dirties its root;
-  [filesystem](filesystem.md#locking-in-the-kernel)), and that a
-  commit holds them across its two flushes: the profile of
-  `native_create` with 4 copies is half idle. Two steps, each measured:
-  a commit that lets changes into the next transaction once it has
-  written the tree (the nodes it wrote are clean; a change after it
-  copies them again, and the blocks it frees are the next commit's),
-  so that only the writing of the tree is between two changes; then
-  changes in parallel (a tree locked by node, taken from the root down
-  and let go as a change goes, as btrfs's, or a transaction a change of
-  one directory joins). Each file also has an object from its first
-  `write`, the volume letting one of its 1024 go for each new one past
-  that (written back by a syncer).
-  - Placed 2026-12-07 with FS-7 (done 2026-12-09), after `apt` runs:
-    `dpkg` unpacking a package is this, many small files made at once.
-  - *Needs* PROG-1 (an install to measure). *Done when*:
-    `native_create` and `native_unlink` are within twice Linux's with
-    1, 2 and 4 copies, and the install of Debian measured in
-    `docs/development.md` (FS-102) is too.
+- [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
+  parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
+  Linux's (3.5/9.8/20.6 µs against 2.9/3.2/3.6) and `native_unlink`
+  0.78/1.71/3.58 (2.0/4.7/12.2 µs against 2.5/2.8/3.4), on 2026-12-10
+  after FS-2. FS-2 brought them down from 1.23/4.14/9.70 and
+  0.67/1.49/3.98: a commit lets changes in while it waits for the
+  device, a file is made with its mode in one change, and the kernel's
+  mutex and reader-writer lock spin as Linux's do. What is left is that
+  every change takes the whole tree and its readers take turns with it:
+  with 4 copies the tree's readers slept 91 000 times a run waiting for
+  its writers, and changes waited 27 000 times for readers to leave; the
+  profile is a fifth idle and a fifth spinning. The plan, in
+  [filesystem](filesystem.md#locking-in-the-kernel) ("What changes
+  taking turns costs"): first readers of the tree under a grace period
+  with no lock, as Linux's RCU-walk (nodes never written in place once
+  a reader can reach them, a new root published by a change, the nodes
+  it replaced freed after a grace period, a reader that needs the disk
+  walking again with `tree` shared); then room and counts without the
+  transaction's lock, the path and buffers per change, a lock per node
+  of the tree as btrfs's, a lock per directory, and `change` shared.
+  Each step measured.
+  - *Done when*: `native_create` and `native_unlink` are within twice
+    Linux's with 1, 2 and 4 copies, and the install of Debian measured
+    in `docs/development.md` (FS-102) is too.
 - [ ] **FS-105 A change through the overlay asks its top layer by
   handle, not by path**: after FS-104, `rename` in the install of
   Debian takes some 53 k TSC cycles a call, `link` 68-95 k, `unlink`

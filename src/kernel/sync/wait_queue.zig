@@ -52,6 +52,15 @@ pub const WaitQueue = struct {
         self.tail = t;
     }
 
+    /// Add `t` at the head. It must not be waiting on any queue.
+    fn prepend(self: *WaitQueue, t: *Thread) void {
+        assert.check(.wait_queue, t.wait_queue == null, "thread {d} is already on a wait queue", .{t.id});
+        t.wait_queue = self;
+        t.wait_next = self.head;
+        self.head = t;
+        if (self.tail == null) self.tail = t;
+    }
+
     /// Remove and return the first thread, or null if the queue is empty.
     fn popFirst(self: *WaitQueue) ?*Thread {
         const t = self.head orelse return null;
@@ -105,6 +114,16 @@ pub const WaitQueue = struct {
         self.append(me);
         // `block` can return for a wake-up meant for something else; only
         // being taken off the queue ends the wait.
+        while (me.wait_queue == self) sleep(lock);
+    }
+
+    /// `wait`, at the head of the queue: for a thread woken before that
+    /// found what it waited for gone again, and keeps its turn (a mutex's
+    /// waiter, `sync/mutex.zig`).
+    pub fn waitFirst(self: *WaitQueue, lock: *SpinLock) void {
+        assertOnlyLock(lock);
+        const me = thread.current();
+        self.prepend(me);
         while (me.wait_queue == self) sleep(lock);
     }
 

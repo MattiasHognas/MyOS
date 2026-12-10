@@ -1,8 +1,16 @@
 //! A reader-writer lock for kernel code that may block while holding it:
 //! any number of readers at once, or one writer.
 //!
-//! Like `Mutex` it sleeps instead of spinning, leaves interrupts on, and
-//! is never taken from an interrupt handler or with a spinlock held. Its
+//! Like `Mutex` it leaves interrupts on, is never taken from an interrupt
+//! handler or with a spinlock held, and spins before it sleeps, as
+//! Linux's rwsem does (`rwsem_optimistic_spin`), by the mutex's rules
+//! (`mutex.spinStart`): a reader while a writer that runs is inside, a
+//! writer while a writer that runs or readers are inside; one spinner at
+//! a time, none with interrupts off, and it stops when another thread
+//! waits for its CPU. A spinner comes in only when nobody waits, so
+//! those queued keep their turn. With four threads creating files in
+//! myfs, readers of the tree slept 91 000 times waiting for its writers
+//! before (2026-12-10, `docs/development.md`). Its
 //! state (the readers inside, the writer, who waits) is under a spinlock
 //! inside it (`guard`), held for a few instructions; looking at the state
 //! and taking the lock, or joining a queue, is one step under it
@@ -20,7 +28,10 @@
 //! waits for good (the writer waits for the first hold), so a caller
 //! never takes it twice. Locking it for writing twice panics.
 
+const std = @import("std");
 const thread = @import("../thread.zig");
+const mutex = @import("mutex.zig");
+const clock = @import("../clock.zig");
 const WaitQueue = @import("wait_queue.zig").WaitQueue;
 const spinlock = @import("spinlock.zig");
 const SpinLock = spinlock.SpinLock;
@@ -42,20 +53,84 @@ pub const RwLock = struct {
     reader_queue: WaitQueue = .{},
     writers_waiting: u32 = 0,
     writer_queue: WaitQueue = .{},
+    /// A thread spins for the lock (`mutex.spinStart`): one at a time.
+    spinner: bool = false,
 
-    /// Take it shared, sleeping while a writer is inside or waits.
+    /// Take it shared: at once if no writer is inside or waits, else
+    /// spinning while the writer inside runs, else sleeping.
     pub fn lockShared(self: *RwLock) void {
+        {
+            const held = self.guard.acquire();
+            defer self.guard.release(held);
+            spinlock.assertHeld(1, "locking a reader-writer lock"); // it may sleep
+            if (self.readFree()) return;
+        }
+        if (self.spinShared()) return;
         const held = self.guard.acquire();
         defer self.guard.release(held);
-        spinlock.assertHeld(1, "locking a reader-writer lock"); // it may sleep
-        if (self.writer == null and self.writers_waiting == 0) {
-            self.readers += 1;
-            return;
-        }
+        if (self.readFree()) return;
         self.readers_waiting += 1;
         const mine = self.round;
         // `unlock` counts this reader in before it wakes it.
         while (self.round == mine) self.reader_queue.wait(&self.guard);
+    }
+
+    /// In as a reader if no writer is inside or waits; `guard` held.
+    fn readFree(self: *RwLock) bool {
+        if (self.writer != null or self.writers_waiting != 0) return false;
+        self.readers += 1;
+        return true;
+    }
+
+    /// Wait on this CPU while a writer that runs is inside (and none
+    /// waits): it is out in microseconds, before a sleeper could have been
+    /// woken. True if this thread is in as a reader.
+    fn spinShared(self: *RwLock) bool {
+        if (!mutex.spinStart(&self.spinner)) return false;
+        defer mutex.spinEnd(&self.spinner);
+        const until = clock.rdtsc() +| mutex.spin_cycles;
+        while (true) {
+            if (@atomicLoad(u32, &self.writers_waiting, .monotonic) != 0) return false;
+            if (@atomicLoad(?*Thread, &self.writer, .monotonic)) |w| {
+                if (!mutex.running(w)) return false;
+            } else {
+                const held = self.guard.acquire();
+                defer self.guard.release(held);
+                return self.readFree();
+            }
+            if (mutex.spinOver(until)) return false;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    /// Wait on this CPU while the lock is held, by a writer that runs or by
+    /// readers (who are out soon: Linux's rwsem spins on readers for a
+    /// while, as here), and nobody waits for it. True if this thread is in
+    /// as the writer.
+    fn spinWriter(self: *RwLock, me: *Thread) bool {
+        if (!mutex.spinStart(&self.spinner)) return false;
+        defer mutex.spinEnd(&self.spinner);
+        const until = clock.rdtsc() +| mutex.spin_cycles;
+        while (true) {
+            if (@atomicLoad(u32, &self.writers_waiting, .monotonic) != 0) return false;
+            if (@atomicLoad(u32, &self.readers_waiting, .monotonic) != 0) return false;
+            if (@atomicLoad(?*Thread, &self.writer, .monotonic)) |w| {
+                if (!mutex.running(w)) return false;
+            } else if (@atomicLoad(u32, &self.readers, .monotonic) == 0) {
+                const held = self.guard.acquire();
+                defer self.guard.release(held);
+                return self.writeFree(me);
+            }
+            if (mutex.spinOver(until)) return false;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    /// In as the writer if nobody is inside; `guard` held.
+    fn writeFree(self: *RwLock, me: *Thread) bool {
+        if (self.writer != null or self.readers != 0) return false;
+        self.writer = me;
+        return true;
     }
 
     /// Take it shared if that needs no wait.
@@ -77,15 +152,18 @@ pub const RwLock = struct {
 
     /// Take it alone, sleeping while anyone is inside.
     pub fn lock(self: *RwLock) void {
+        const me = thread.current();
+        {
+            const held = self.guard.acquire();
+            defer self.guard.release(held);
+            spinlock.assertHeld(1, "locking a reader-writer lock");
+            if (self.writer == me) panicFmt("rwlock: thread {d} locks a lock it writes already", .{me.id});
+            if (self.writeFree(me)) return;
+        }
+        if (self.spinWriter(me)) return;
         const held = self.guard.acquire();
         defer self.guard.release(held);
-        spinlock.assertHeld(1, "locking a reader-writer lock");
-        const me = thread.current();
-        if (self.writer == me) panicFmt("rwlock: thread {d} locks a lock it writes already", .{me.id});
-        if (self.writer == null and self.readers == 0) {
-            self.writer = me;
-            return;
-        }
+        if (self.writeFree(me)) return;
         self.writers_waiting += 1;
         // `unlock` and `unlockShared` make this thread the writer before
         // they wake it.

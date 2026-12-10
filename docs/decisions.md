@@ -205,6 +205,22 @@ A decision that is changed is changed here too, with the date and why.
 
 ## Kernel
 
+- **Sleeping locks spin while their holder runs, and are taken, not
+  handed over** (2026-12-10; FS-2). The mutex and the reader-writer
+  lock were handed to the thread that had waited longest, asleep, which
+  left them idle until it was woken: with four threads making files in
+  myfs, a change of 1.5 µs cost the next taker 7.4 µs. Now they work as
+  Linux's (`mutex.c`, `rwsem.c`): a thread that finds the lock held by a
+  thread on a CPU spins for it (about 20 µs at most), one spinner a
+  lock (Linux queues its spinners, `osq_lock`; here the others sleep),
+  none with interrupts off, and it stops as soon as another thread waits
+  for its CPU; `unlock` leaves the mutex free and wakes the longest
+  waiter, and whoever comes first takes it. A woken waiter that loses it
+  and has waited about 1 ms asks for it to be handed over, as Linux's
+  `MUTEX_FLAG_HANDOFF`, so nobody starves; the reader-writer lock keeps
+  its hand-over to those queued, and a spinner comes in only when nobody
+  is. Chosen over spinning in the callers (tried in myfs: worse, the
+  hand-over gave the lock to a sleeper anyway). [locking](locking.md).
 - **Freed heap memory is poisoned whole only up to two pages**
   (2026-12-10; TEST-13). A larger block is poisoned at its two ends
   (256 bytes each) and not checked when it is handed out again, as
@@ -443,8 +459,15 @@ A decision that is changed is changed here too, with the date and why.
   turns at the tree, so there is none, and no order of inode locks for
   `rename`; `stat` by the VFS's handle takes no lock of the volume's (an
   inode cache read as a seqlock); [filesystem](filesystem.md#locking-in-the-kernel).
-  Changes in parallel are a task. FAT32 still holds its volume's lock
-  across a page filled from the disk (a task).
+  Since 2026-12-10 (FS-2) a commit lets changes in once it has written
+  the tree and the map, while it waits for the device: the blocks it
+  uses are kept out of the map's hands until it is on the medium
+  ([filesystem](filesystem.md#committing-and-recovering)). A file is
+  made with its mode and owner in the same change (`vfs.Fs.create_as`),
+  as Linux makes an inode with them. Changes in parallel, and readers of
+  the tree with no lock as Linux's RCU-walk, are a task (FS-106). FAT32
+  still holds its volume's lock across a page filled from the disk (a
+  task).
 - **FAT32: a large directory's names hashed in memory, removed files'
   clusters freed after the next flush** (2026-12-02). FAT has no index
   on the disk, and Linux's `vfat` reads a directory through for a name

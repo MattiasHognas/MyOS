@@ -133,6 +133,7 @@ pub const kernel = struct {
         pub const mutex = @import("kernel/sync/mutex.zig");
         pub const lock_order = @import("kernel/sync/lock_order.zig");
         pub const raw_spinlock = @import("kernel/sync/raw_spinlock.zig");
+        pub const rwlock = @import("kernel/sync/rwlock.zig");
         pub const spinlock = @import("kernel/sync/spinlock.zig");
         pub const timer_queue = @import("kernel/sync/timer_queue.zig");
         pub const wait_queue = @import("kernel/sync/wait_queue.zig");

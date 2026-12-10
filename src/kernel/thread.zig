@@ -1172,6 +1172,19 @@ pub fn yieldIfWaiting() void {
     if (waiting != 0) yield();
 }
 
+/// Whether the running thread should give up its CPU now: another thread
+/// waits in this CPU's queue, or a switch was asked for (a tick ended its
+/// time slice, or another CPU woke a thread for this one). For code that
+/// spins by choice and should stop for it (`sync/mutex.zig`; Linux's
+/// `need_resched`). Without the scheduler lock: a glance.
+pub fn shouldYield() bool {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const c = percpu.current();
+    if (@atomicLoad(usize, &queues[c.id].len, .monotonic) != 0) return true;
+    return @atomicLoad(bool, &c.preempt_requested, .monotonic) or c.switch_for_tick or c.switch_for_preempt;
+}
+
 /// The switch behind `yield`. Returns false, having done nothing, if no
 /// other thread is ready. The scheduler lock is held on entry and on
 /// return, but not by the same thread in between: it is handed to the

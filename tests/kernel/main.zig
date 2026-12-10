@@ -749,12 +749,19 @@ fn timers() TestError!void {
     try expectChecks("timer", helpers.timerChecks());
 }
 
-/// A mutex excludes while its holder is preempted, yields and sleeps, and
-/// is handed to the longest waiter.
+/// A mutex excludes while its holder is preempted, yields and sleeps; its
+/// waiters are not starved; it spins as Linux's does.
 fn mutexes() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("mutex", helpers.mutexChecks());
+}
+
+/// The reader-writer lock: exclusion on several CPUs, and how it spins.
+fn rwlocks() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("rwlock", helpers.rwlockChecks());
 }
 
 /// Programs waiting for a key each get one, in the order they waited.
@@ -3956,6 +3963,13 @@ fn myfsFuaCommit() TestError!void {
     try expectChecks("myfs fua commit", myfs_cases.onThread(myfs_cases.fuaCommit));
 }
 
+/// A commit lets changes in while it flushes (`myfs_cases.commitLetsIn`).
+fn myfsCommitLetsIn() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs commit lets changes in", myfs_cases.onThread(myfs_cases.commitLetsIn));
+}
+
 /// What a crash left on the orphan list is freed by the next mount, by
 /// the committer (`myfs_cases.crashOrphans`).
 fn myfsCrashOrphans() TestError!void {
@@ -5180,13 +5194,14 @@ fn runCases() noreturn {
         .{ .name = "EROFS: files compressed with LZ4 (full and compact indexes) read through the page cache; a damaged pcluster is an I/O error", .func = erofsCompressed },
         .{ .name = "EROFS: mount(2), the ordinary calls on the volume, a program run from it, umount2 (ring 3)", .func = erofsProgram },
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
-        .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
+        .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, files made with their mode and owner in one change, unmounted and mounted read-only", .func = myfsMemory },
         .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
         .{ .name = "system image: which layers apply under a directory, kept by the overlay across changes of files, while other CPUs ask it and directories under them are made, taken away, made again opaque and renamed", .func = overlayKept },
         .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat, an openat that makes a file and a faccessat of a path in a page of a file mapped private, faulted in, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: fsync on a disk with Force Unit Access is one flush and the superblock written with it after the flush", .func = myfsFuaCommit },
+        .{ .name = "myfs: a commit lets changes in once it has written the tree, and they are the next commit's", .func = myfsCommitLetsIn },
         .{ .name = "myfs: files left open and nameless by a crash are freed by the next mount, read cold, on the committer's stack", .func = myfsCrashOrphans },
         .{ .name = "myfs: files unlinked while open give their room back at the last close, to statfs and to a write, whether the descriptor only looked the file up or read it", .func = myfsRoomAtClose },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
@@ -5400,6 +5415,7 @@ fn runCases() noreturn {
         .{ .name = "an ASP.NET Core API on Kestrel answers the host through a forwarded port", .func = aspNetServer },
         .{ .name = "flock waiters are woken by their own file's locks only", .func = flockWakesOwnWaiters },
         .{ .name = "mutex exclusion and hand-off under preemption", .func = mutexes },
+        .{ .name = "reader-writer lock: a writer alone under preemption on several CPUs, and spinning as Linux's rwsem does", .func = rwlocks },
         .{ .name = "keyboard readers wait on a queue", .func = keyboardReaders },
         .{ .name = "usb: the xHCI controller, and a boot-protocol keyboard, mouse and tablet", .func = usbInput },
         .{ .name = "process exit status outlives the process; early exit, shared and no waiters", .func = processWaiting },

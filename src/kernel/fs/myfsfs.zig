@@ -22,7 +22,10 @@
 //! the cache after the first `sync` has returned, so neither write-back
 //! nor a writer held at the cache's hard limit can put it on the medium
 //! before what it points to. `Volume.change` keeps every other writer
-//! of the volume out while a commit runs. Batching in the cache (pages
+//! of the volume out while a commit writes its tree and map; the changes
+//! let in while it flushes write only blocks no commit on the medium or
+//! on its way there uses (myfs keeps them from being handed out until
+//! the commit is there), so they too harm nothing written early. Batching in the cache (pages
 //! written back as requests of neighbours, several in flight) changes
 //! none of this: `sync` waits for every request it started, and for those
 //! others started, before it flushes, and only then returns. A block the
@@ -69,13 +72,16 @@
 //! holds `Volume.change` and `Volume.tree` exclusive (`changeBegin`); a
 //! call that only reads the volume holds `tree` shared (`readBegin`), so
 //! readers run together, and beside the commit, which holds `change` and
-//! `tree` shared. Inodes read are kept in an inode cache (`Icache`), read
+//! `tree` shared while it writes the tree and the map, and then lets
+//! changes in while it flushes and writes the superblock (they are the
+//! next commit's; `commit_lock` keeps the next commit waiting until this
+//! one is on the medium). Inodes read are kept in an inode cache (`Icache`), read
 //! with no lock, and a file's `stat` by its handle (`fileMeta`) takes no
 //! lock of the volume's but an object chain's spinlock. The `File`s nodes
 //! hold and the files' page-cache objects are in chains by inode, each
 //! group of chains under a spinlock (`myfs_lists`); making an object is
 //! under `Volume.objects_lock`. Order: `list_lock` (the committer's),
-//! `change`, `tree`, `objects_lock` or `fifo_lock`, one spinlock;
+//! `commit_lock`, `change`, `tree`, `objects_lock` or `fifo_lock`, one spinlock;
 //! mounting and unmounting take `blockfs`'s table lock before
 //! `list_lock`. `blockfs.Mounted.lock` is not used by myfs.
 //!
@@ -160,7 +166,11 @@ const Volume = struct {
     dev: blk.Device,
     vol: *myfs.Volume,
     read_only: bool,
-    /// One change at a time, and the commit (see the top of the file).
+    /// One commit at a time: held from its first half to its end, while
+    /// changes come in between (`commitLocked`). Before `change`.
+    commit_lock: Mutex = .{},
+    /// One change at a time, and the commit's halves (see the top of the
+    /// file).
     change: Mutex = .{},
     /// The tree and what the volume's calls read: shared by readers and
     /// the commit, a change's alone.
@@ -679,13 +689,15 @@ fn destroy(m: *blockfs.Mounted) void {
             }
         }
     }
+    v.commit_lock.lock();
     v.change.lock();
     // (No object is left: each holds a file, and the volume was not busy.)
     std.debug.assert(v.object_count.load(.acquire) == 0);
     v.names.deinit();
-    if (!v.read_only) commitLocked(v) catch log.warn("{s}: the last commit failed: what was not committed before is lost", .{v.common.dev.name});
+    if (!v.read_only) commitLocked(v, false) catch log.warn("{s}: the last commit failed: what was not committed before is lost", .{v.common.dev.name});
     v.vol.close();
     v.change.unlock();
+    v.commit_lock.unlock();
     v.icache.deinit();
     v.fifos.deinit(heap.allocator);
     pagecache.closeDevice(v.cached.obj);
@@ -721,6 +733,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
     };
     if (!v.read_only) {
         fs.create = create;
+        fs.create_as = createAs;
         fs.mkdir = mkdir;
         fs.unlink = unlink;
         fs.rmdir = rmdir;
@@ -986,6 +999,8 @@ fn commitWhole(v: *Volume, only_changed: bool) vfs.Error!bool {
         _ = @atomicRmw(u32, &v.gate, .Add, 1, .acq_rel);
     }
     const written = writeBackObjects(v);
+    v.commit_lock.lock();
+    defer v.commit_lock.unlock();
     v.change.lock();
     defer v.change.unlock();
     const left = @atomicRmw(u32, &v.gate, .Sub, 1, .acq_rel) - 1;
@@ -995,7 +1010,7 @@ fn commitWhole(v: *Volume, only_changed: bool) vfs.Error!bool {
         _ = gate_wait.wakeAll();
     }
     v.noted = false;
-    if (!only_changed or (v.vol.isChanged() and !v.vol.isFailed())) try commitLocked(v);
+    if (!only_changed or (v.vol.isChanged() and !v.vol.isFailed())) try commitLocked(v, true);
     return written;
 }
 
@@ -1037,20 +1052,42 @@ fn gateWait(v: *Volume) void {
 /// Renames waiting for a commit's write-back (`renameGate`).
 var gate_wait: WaitQueue = .{};
 
-/// Commit `v` (`change` held); `error.Io` if that failed or anything
-/// failed before (the error sticks). Readers go on meanwhile: the commit
-/// holds `tree` shared (`docs/filesystem.md`, "Locking in the kernel").
-fn commitLocked(v: *Volume) vfs.Error!void {
+/// Commit `v` (`commit_lock` and `change` held, and held again on
+/// return); `error.Io` if that failed or anything failed before (the
+/// error sticks). Readers go on meanwhile: the commit holds `tree`
+/// shared while it writes the tree and the map, and nothing of the
+/// volume's while it waits for the device. With `let_in`, so do changes:
+/// `change` is let go of from the tree written to the superblock on the
+/// medium (`myfs.Volume.commitBegin`), and a change made then is the
+/// next commit's (`docs/filesystem.md`, "Locking in the kernel").
+fn commitLocked(v: *Volume, let_in: bool) vfs.Error!void {
     if (v.read_only) return if (v.vol.isFailed()) error.Io else {};
-    const changed = v.vol.isChanged();
     {
         readBegin(v);
         defer readEnd(v);
-        v.vol.commit() catch |e| return failedImpl(v, e);
+        if (!(v.vol.commitBegin(let_in) catch |e| return failedImpl(v, e))) return;
     }
+    const let_go = v.vol.lettingIn();
+    if (let_go) {
+        v.room_now.store(v.vol.room(), .release);
+        v.change.unlock();
+        if (flight_hook) |hook| {
+            flight_hook = null;
+            hook();
+        }
+    }
+    const flushed = v.vol.commitFlush();
+    if (let_go) v.change.lock();
+    v.vol.commitEnd();
+    v.commits += 1;
     v.room_now.store(v.vol.room(), .release);
-    if (changed) v.commits += 1;
+    flushed catch |e| return failedImpl(v, e);
 }
+
+/// For tests: called once, by the next commit that lets changes in,
+/// between its two halves, with no lock of the volume's held (a change
+/// made in it is the next commit's).
+pub var flight_hook: ?*const fn () void = null;
 
 // ---------------------------------------------------------------------
 // Helpers
@@ -1563,11 +1600,20 @@ fn linkOf(ctx: *anyopaque, ino: u64, buf: []u8) ?usize {
 }
 
 fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
-    const v = volumeOf(ctx);
+    return createWith(volumeOf(ctx), at, .{});
+}
+
+/// `create` with the mode and owner the file is to have: one change, not
+/// the three of making it and setting them after (`vfs.createAs`).
+fn createAs(ctx: *anyopaque, at: *const vfs.Name, as: *const vfs.Made) vfs.ChangeError!vfs.Node {
+    return createWith(volumeOf(ctx), at, .{ .mode = as.mode, .uid = as.uid, .gid = as.gid });
+}
+
+fn createWith(v: *Volume, at: *const vfs.Name, new: myfs.Volume.New) vfs.ChangeError!vfs.Node {
     changeBegin(v);
     defer changeEnd(v);
     setNow(v);
-    const ino = v.vol.create(at.dir, at.name, .{}) catch |e| return toVfs(v, e);
+    const ino = v.vol.create(at.dir, at.name, new) catch |e| return toVfs(v, e);
     noteChange(v);
     return nodeFor(v, ino, 0) orelse error.NoSpace;
 }

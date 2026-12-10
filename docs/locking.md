@@ -62,6 +62,20 @@ protocols have also been model-checked (see
   mapping's hold on such a file is given up by a thread of its own
   (`blockfs.releaseLater`), since a region goes under the address-space
   lock or with interrupts off.
+- **A sleeping lock spins first while its holder runs** (2026-12-10,
+  as Linux's `mutex.c` and `rwsem.c`). A thread that finds a `Mutex`
+  or a `RwLock` held by a thread on a CPU waits for it spinning
+  (`mutex.spinStart`, about 20 µs at most), not asleep: one spinner a
+  lock (the others sleep at once), none with interrupts off, and it
+  stops when the holder is off its CPU or another thread waits for its
+  own (`thread.shouldYield`). `Mutex.unlock` leaves the mutex free and
+  wakes the waiter at the head of the queue; whoever comes first takes
+  it, and a woken waiter that loses it waits at the head again. One
+  that has waited about 1 ms asks for it (`handoff`): the next `unlock`
+  makes it the owner before it runs, and nobody else may take it
+  meanwhile. A `RwLock` keeps handing itself to those queued (every
+  reader waiting when a writer leaves, else the writer that waited
+  longest); a spinner comes in only when nobody is queued.
 - **Interrupt handlers do not block.** They may take spinlocks and wake
   threads.
 - **Each piece of shared state has one lock**, named below. State that
@@ -136,7 +150,7 @@ Outermost first. Holding a lock, code may take any lock below it and none
 above it.
 
 1. Process-tree lock
-2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`), then a group of its hash chains' lock (`cached_index`, taken alone by a read of cached pages); a group of the VFS's cache of names' lock (`name_cache`), taken alone; a group of a myfs volume's chains' lock (`myfs_lists`), taken under its mutexes and reader-writer lock (`change`, `tree`, `objects`, `fifos`, in that order), never two at once
+2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`), then a group of its hash chains' lock (`cached_index`, taken alone by a read of cached pages); a group of the VFS's cache of names' lock (`name_cache`), taken alone; a group of a myfs volume's chains' lock (`myfs_lists`), taken under its mutexes and reader-writer lock (`commit_lock`, `change`, `tree`, `objects`, `fifos`, in that order), never two at once
 3. The FIFO table's lock (`fifo.zig`), before a pipe's
 4. The epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
 5. A network card's receive-queue lock (held while it gives the stack a frame), then a TCP connection's lock (never two of them), then the network stack's lock, then a CPU's loopback queue's lock (`net_loop`); a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
@@ -562,7 +576,7 @@ with a definite answer: must they contend? The calls that exist today:
 | `read` on different open files | Yes | Nothing for files whose pages the page cache has but a lock of a group of its hash chains, a moment a run of 16 pages, and one for the file's read-ahead table, a moment a call (the offset is the file's own; the descriptor table's lock, a moment, once a call); the cache's lock for a page to read from the disk, and on FAT32 the volume's mutex (on myfs its tree's lock, shared by such readers) | As it should be, while the chains' groups are many beside the CPUs |
 | `write` to different files of one volume on a disk | Yes | On myfs a count of the volume's room (kept without a lock, `keepRoom`) and the cache's lock a page; the write-back, later, is a change of the volume (one at a time) | The write-backs take turns while myfs makes one change at a time |
 | `stat` of different files of one myfs volume | Yes | Nothing of myfs's for a name the cache of names has (the inode cache and an object chain's lock); nothing of the VFS's: the path is walked once, its mount found by reading the mount table and held on a count of the CPU's own (`vfs.walk`, `vfs.pin`) | As it should be |
-| Changes of names in different directories of one myfs volume | Yes | The volume's `change` mutex and its tree's lock: one change at a time | A tree locked by node, or a transaction several changes join, is a task |
+| Changes of names in different directories of one myfs volume | Yes | The volume's `change` mutex and its tree's lock: one change at a time (spinning for it, not asleep, while its holder runs; not across a commit's waits for the device) | Readers of the tree with no lock, then a tree locked by node: FS-106 |
 | `read` twice on one open file | No: each moves the offset | The offset | Cannot be avoided |
 | `write` to the console, twice | No: the order shows on the screen | Console lock | Cannot be avoided |
 | `read` of the terminal, twice | No: who gets which line | Terminal lock, readers served in the order they asked | Cannot be avoided |
@@ -608,8 +622,8 @@ is also a model with the rule switched off, which must fail:
 | Wake a blocked thread whose CPU idles on its stack in place | It carries on there | Put in the ready queue, it runs on two CPUs |
 | "Fired" before the wake and "finished" last | The waiter returns and is not touched afterwards | Unsynchronized, or one flag before the wake: a thread that has gone is woken. One flag after the wake: the waiter sleeps for good |
 | Wake before releasing the condition's lock | The woken thread is still there | With timeouts, a thread that has gone is woken. Without timeouts it happens to be safe |
-| Look at a mutex's owner and take it under one lock | One owner at a time; every waiter gets in | Two threads are inside at once |
-| A reader-writer lock: look at its state and take it under one lock, and the last reader out hands it to a writer waiting | A writer is alone inside; every thread gets in | In two steps a writer is inside with a reader; without the hand-over a writer waits for good |
+| Look at a mutex's owner and take it under one lock; spinners and arrivals take it free, a woken waiter that loses it waits at the head again and may ask for the hand-over | One owner at a time; every thread gets in every time | Two threads are inside at once; a woken waiter that looks and joins again in two steps sleeps on a free mutex for good |
+| A reader-writer lock: look at its state and take it under one lock, the last reader out hands it to a writer waiting, and a spinner that gives up looks again before it joins a queue | A writer is alone inside; every thread gets in | In two steps a writer is inside with a reader; without the hand-over a writer waits for good; a spinner that joins without looking again sleeps on a free lock for good |
 | A request is marked ended only after its callback, and a submitter that lost the race to cancel waits for that | Ended once or cancelled once, never touched after its submitter returned | Marked ended before the callback: the callback uses a request whose submitter has gone |
 | The cache of names: the store that takes an entry out, the read section's start and `synchronize`'s look at the counts sequentially consistent (an `xchg` and `lock xadd`; modelled with x86's store buffers) | No entry is read after it was freed | A release store taking it out (a plain `mov`) waits in the store buffer while `synchronize` reads an even count, and a lookup begun then reads the entry freed; so does a section begun with a plain store |
 | A mount held against its unmount: a walk counts itself on its CPU's count and looks at the slot's state again after, the unmount closes the slot and looks at the counts after, each with a locked instruction (`lock xadd`, `lock cmpxchg`; modelled with x86's store buffers) | No filesystem is used after its unmount took it apart; an unmount that finds a hold says `Busy` and the mount stays | A count put up with a plain store waits in the store buffer while the unmount reads 0; so does a slot closed with a plain store while the walk finds it live; a walk that looks only before it counts is unmounted under |
