@@ -23,7 +23,7 @@ needed*.
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-25)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -859,20 +859,20 @@ Next free id: FS-107
 
 ## Networking
 
-Next free id: NET-24
+Next free id: NET-26
 
 *Planned*
 
-- [ ] **NET-19 Who is at the other end of a Unix-domain socket**:
-  `SO_PEERCRED` answered with the peer's process, user and group as
-  they were at `connect` or `socketpair`, `SO_PASSCRED` and
-  `SCM_CREDENTIALS` (a sender may say only its own, user 0 any, as
-  Linux), and `SO_PEERGROUPS`. D-Bus, polkit and `seatd` decide by them
-  (taken out of NET-14, 2026-12-08).
-  - *Needs* VIEW-9. *Done when*: a server reads a client's user and
-    group both ways and they are right after the client changed its own
-    since, a sender that says another's is refused, and D-Bus's own
-    test of its credentials passes.
+- [ ] **NET-25 D-Bus's own test of who is at the other end**: what
+  NET-19 left of its *done when*. D-Bus's test of credentials
+  (`test-dbus-daemon`'s credentials case, from Debian's `dbus-tests`,
+  which asks the bus for a connection's user, process and groups:
+  `SO_PEERCRED`, `SO_PEERGROUPS`) run under MyOS. Its packages
+  (`dbus-tests`, `dbus-daemon`, `libglib2.0-0t64` and what they need)
+  are not in the archive CI's `apt` installs from
+  (`tools/archive/packages.list`), and adding them changes that
+  artifact: mine to decide.
+  - *Done when*: the test passes in a scenario, from the archive.
 
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
@@ -888,6 +888,15 @@ Next free id: NET-24
     before and after.
 
 *When needed*
+
+- [ ] **NET-24 The other end of a Unix-domain socket as a pidfd**:
+  `SO_PEERPIDFD`, `SO_PASSPIDFD` and `SCM_PIDFD`, which newer systemd,
+  D-Bus brokers and polkit ask before falling back to the process's
+  number (`SO_PEERCRED`, NET-19). Needs pidfds (`pidfd_open`, a
+  process kept by reference rather than by number), which MyOS has not
+  got; until then the options are `ENOPROTOOPT`.
+  - *Done when*: a server gets a pidfd of its client that stays the
+    client's after the client has ended and its number is given again.
 
 - [ ] **NET-23 A TCP connection's buffers as data comes**: every
   connection takes two buffers of 64 KiB from the heap when it is
@@ -951,7 +960,8 @@ Next free id: NET-24
   closing it (`O_CLOEXEC`), nor a thread whose call on the socket ends
   after the `close` (Linux: whoever lets go of it last).
 - [ ] **NET-14 Unix-domain sockets, what is left**: the backlog of a listener
-  (a fixed 16), `SOCK_SEQPACKET`, a socket's `d_type` in a listing (checked for `stat`
+  (a fixed 16), `SOCK_SEQPACKET` (with `SO_PEERCRED` and `SCM_CREDENTIALS`
+  as the other two kinds have them), a socket's `d_type` in a listing (checked for `stat`
   only); more than 32 descriptors in one message (Linux: 253), descriptors
   with more than 64 KiB of a stream in one call, and given to a read that
   only looks (`MSG_PEEK`); a socket passed into its own queue and then
@@ -1751,7 +1761,10 @@ Next free id: PROG-38
   .NET program must be looked at after it crashed on MyOS.
   - *Needs*: PROG-18.
 - [ ] **PROG-6 Unix-domain autobind**: `bind` with only the family gives an
-  abstract name of the kernel's choosing, as Linux does (today `EINVAL`).
+  abstract name of the kernel's choosing, as Linux does (today `EINVAL`);
+  and so does Linux's `connect` and `sendmsg` of a socket with no name
+  that has `SO_PASSCRED`, so its peer learns where it is (today it
+  stays without one).
 
 *Ideas, not plans* (the native ABI is Linux's, and there is one of it)
 
@@ -2140,7 +2153,7 @@ them, and a graphical terminal runs.
   DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the
   other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`
   (NET-19).
-  - *Needs* PROG-1, NET-19. *Done when*: both buses start, `busctl` or
+  - *Needs* PROG-1. *Done when*: both buses start, `busctl` or
     `dbus-send` lists and calls a service on each, a service is
     started by a call to its name (activation), and a peer's user is
     told right.

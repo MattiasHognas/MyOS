@@ -1528,6 +1528,19 @@ fn credentials() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Who is at the other end of a Unix-domain socket and who sent a
+/// message, from ring 3 (`unix.zig`), two copies at once; nothing left
+/// behind (the groups' lists the sockets held among it).
+fn peerCredentials() TestError!void {
+    _ = helpers.runProgram("/test/peercreds"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/peercreds") orelse return error.Failed;
+    if (code != 0) report("/test/peercreds failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/peercreds"));
+    try expectFootprint(memory);
+}
+
 /// Identities bound to views from ring 3, two copies at once; nothing
 /// left behind.
 fn viewIdentities() TestError!void {
@@ -5284,6 +5297,7 @@ fn runCases() noreturn {
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
         .{ .name = "credentials as Linux's: every way back to user 0 refused, filesystem IDs, each thread's own, who may signal whom, 65536 groups (ring 3)", .func = credentials },
+        .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
         .{ .name = "identities bound to views: no other user or group taken, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },

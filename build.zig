@@ -252,8 +252,7 @@ pub fn build(b: *std.Build) void {
         "linger",     "vmrace",      "abstract",     "viewids",        "filemap",
         "netlink",    "iostress",    "mapreclaim",   "noecho",         "pty",
         "compat_abi", "itimer",      "moves",        "inodes",         "devnodes",
-        "procmount",    "dirobj",     "creds",
-        "select",
+        "procmount",  "dirobj",      "creds",        "peercreds",      "select",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -696,6 +695,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "rtnetlink", "src/kernel/net/rtnetlink.zig" },
         .{ "viewids", "src/kernel/viewids.zig" },
         .{ "cred", "src/kernel/cred.zig" },
+        .{ "scm_creds", "src/kernel/scm_creds.zig" },
         .{ "block", "src/kernel/block/core.zig" },
         .{ "pagecache", "src/kernel/pagecache_core.zig" },
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },

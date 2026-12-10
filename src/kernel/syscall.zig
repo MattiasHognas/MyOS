@@ -10,6 +10,7 @@ const std = @import("std");
 const kinotify = @import("inotify.zig");
 const ksocket = @import("socket.zig");
 const kunix = @import("unix.zig");
+const scm_creds = @import("scm_creds.zig");
 const knetlink = @import("netlink.zig");
 const blk_device = @import("block/device.zig");
 const devnode = @import("block/devnode.zig");
@@ -5798,7 +5799,7 @@ fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
     if (domain == abi.AF.NETLINK) return netlinkSocket(kind, protocol);
     if (domain == abi.AF.UNIX) {
         if (protocol != 0) return err(.PROTONOSUPPORT);
-        const u = kunix.create(unixKind(kind) orelse return err(.PROTONOSUPPORT), unixCred()) catch return err(.NOMEM);
+        const u = kunix.create(unixKind(kind) orelse return err(.PROTONOSUPPORT)) catch return err(.NOMEM);
         const sock = ksocket.wrapUnix(u) catch return err(.NOMEM);
         return installSocket(sock, kind & abi.SOCK.NONBLOCK != 0, kind & abi.SOCK.CLOEXEC != 0);
     }
@@ -5848,13 +5849,6 @@ fn unixKind(kind: u64) ?kunix.Kind {
         abi.SOCK.DGRAM => .dgram,
         else => null,
     };
-}
-
-/// Who the calling process is, for the peer of a socket it makes.
-fn unixCred() kunix.Cred {
-    const p = thread.current().process orelse return .{};
-    const cred = credNow();
-    return .{ .pid = @intCast(p.pid), .uid = cred.uid[proc.Cred.EFFECTIVE], .gid = cred.gid[proc.Cred.EFFECTIVE] };
 }
 
 /// `struct sockaddr_un` at `addr`, `len` bytes of it: no name at all, an
@@ -6237,7 +6231,7 @@ fn sysSocketPair(domain: u64, kind: u64, protocol: u64, fds_ptr: u64) u64 {
     if (domain != abi.AF.UNIX) return err(.OPNOTSUPP);
     if (kind & ~@as(u64, abi.SOCK.TYPE_MASK | abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
     if (protocol != 0) return err(.PROTONOSUPPORT);
-    const ends = kunix.pair(unixKind(kind) orelse return err(.PROTONOSUPPORT), unixCred()) catch return err(.NOMEM);
+    const ends = kunix.pair(unixKind(kind) orelse return err(.PROTONOSUPPORT)) catch return err(.NOMEM);
     const a = ksocket.wrapUnix(ends[0]) catch {
         kunix.destroy(ends[1]);
         return err(.NOMEM);
@@ -6718,16 +6712,17 @@ fn sendMsgOnNow(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
 /// source address they chose, if any, is in `src`.
 fn sendMsgControl(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64, src: *knet.Ip, sent: *u64) bool {
     if (of.socket.unix) |u| {
-        // Descriptors passed along, over a socket of the Unix domain.
-        const parcel = switch (parcelFromUser(msg.control, msg.control_len)) {
-            .parcel => |p| p,
+        // Descriptors passed along, and who sends, over a socket of the
+        // Unix domain.
+        const got = switch (unixControlFromUser(msg.control, msg.control_len)) {
+            .got => |g| g,
             .err => |e| {
                 sent.* = e;
                 return true;
             },
         };
-        if (parcel) |pc| {
-            sent.* = sendWithParcel(of, u, msg.*, flags, pc);
+        if (got.parcel != null or got.creds != null) {
+            sent.* = sendWithParcel(of, u, msg.*, flags, got.parcel, got.creds);
             return true;
         }
     } else switch (netControl(of, msg.control, msg.control_len)) {
@@ -6825,6 +6820,10 @@ fn putCmsg(control: u64, room: u64, level: i32, kind: i32, data: []const u8) ?st
 /// (Linux's `optmem_max`): `ENOBUFS` above it.
 const CONTROL_MAX = 20480;
 
+/// The user and group an ID that cannot be told is told as (Linux's
+/// `overflowuid` and `overflowgid`).
+const OVERFLOW_ID: u32 = 65534;
+
 /// The control messages of a `sendmsg` on a socket of the network, at
 /// `control` (`len` bytes), walked as Linux walks them (`CMSG_NXTHDR`;
 /// fewer bytes than a header are none at all; `EINVAL` for a header
@@ -6905,15 +6904,32 @@ fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
         if (of.socket.unix) |u| {
             var parcel: ?*kunix.Parcel = null;
             var from: kunix.Name = .{};
+            var creds: ?kunix.Creds = null;
             got = (if (u.kind == .dgram)
-                kunix.recvFromWith(u, into, &from, nonblock, peek, &parcel, &full)
+                kunix.recvFromWith(u, into, &from, nonblock, peek, &parcel, &full, &creds)
             else
-                kunix.recvWith(u, into, nonblock, peek, &parcel)) catch |e| return err(ksocket.unixError(e));
-            // The descriptors that came with it, first: they are this
-            // process's now, whatever else of the call fails.
+                kunix.recvWith(u, into, nonblock, peek, &parcel, &creds)) catch |e| return err(ksocket.unixError(e));
+            // Who sent it (`SO_PASSCRED`), first, as Linux puts it; a
+            // message without is told as process 0 of user and group
+            // 65534 (Linux's `overflowuid`).
+            if (creds) |c| {
+                const told: abi.Ucred = .{
+                    .pid = @intCast(c.pid),
+                    .uid = if (c.uid == kcred.NONE) OVERFLOW_ID else c.uid,
+                    .gid = if (c.gid == kcred.NONE) OVERFLOW_ID else c.gid,
+                };
+                const put = putCmsg(msg.control, msg.control_len, abi.SOL.SOCKET, abi.SCM.CREDENTIALS, std.mem.asBytes(&told)) orelse {
+                    if (parcel) |pc| dropParcel(pc);
+                    return err(.FAULT);
+                };
+                control_len = put.len;
+                if (put.truncated) msg_flags |= abi.MSG.CTRUNC;
+            }
+            // The descriptors that came with it: they are this process's
+            // now, whatever else of the call fails.
             if (parcel) |pc| {
-                const given = deliverParcel(pc, msg.control, msg.control_len, flags & abi.MSG.CMSG_CLOEXEC != 0);
-                control_len = given.len;
+                const given = deliverParcel(pc, msg.control + control_len, msg.control_len - control_len, flags & abi.MSG.CMSG_CLOEXEC != 0);
+                control_len += given.len;
                 if (given.truncated) msg_flags |= abi.MSG.CTRUNC;
             }
             if (u.kind == .dgram) {
@@ -6966,21 +6982,98 @@ fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
     return n;
 }
 
-/// The descriptors a `sendmsg` passes along (`SCM_RIGHTS` in the control
-/// messages at `control`), as a parcel holding a reference to each open
-/// file and the sender's rights on it: the caller's to send or to let
-/// go of (`dropParcel`). Null if the message names none. `EINVAL` for
-/// any other control message, for more than one, or for too many
-/// descriptors; `EBADF` for one that is not open.
+/// What the control messages of a `sendmsg` on a socket of the Unix
+/// domain say: descriptors passed along (a parcel, see `parcelFromUser`)
+/// and who sends (`SCM_CREDENTIALS`, checked: `saidCreds`).
+const UnixControl = struct { parcel: ?*kunix.Parcel = null, creds: ?kunix.Creds = null };
+
+/// The control messages at `control` (`control_len` bytes) of a
+/// `sendmsg` on a socket of the Unix domain, walked as Linux walks them
+/// (`CMSG_NXTHDR`): at most one `SCM_RIGHTS`, and `SCM_CREDENTIALS`
+/// (exactly one `struct ucred`; the last one counts, as on Linux).
+/// `EINVAL` for fewer bytes than a header, a header whose length is
+/// wrong, a second `SCM_RIGHTS`, and any other message (Linux passes
+/// over those of other levels: here they are not passed over in
+/// silence). The parcel is the caller's to send or let go of.
+noinline fn unixControlFromUser(control: u64, control_len: u64) union(enum) { got: UnixControl, err: u64 } {
+    const head = @sizeOf(abi.CmsgHdr);
+    if (control_len < head) return .{ .err = err(.INVAL) };
+    var rights_at: ?u64 = null;
+    var rights_len: u64 = 0;
+    var got: UnixControl = .{};
+    var at: u64 = 0;
+    while (control_len - at >= head) {
+        const h = fromUser(abi.CmsgHdr, control + at) orelse return .{ .err = err(.FAULT) };
+        if (h.len < head or h.len > control_len - at) return .{ .err = err(.INVAL) };
+        if (h.level != abi.SOL.SOCKET) return .{ .err = err(.INVAL) };
+        switch (h.type) {
+            abi.SCM.RIGHTS => {
+                if (rights_at != null) return .{ .err = err(.INVAL) };
+                rights_at = at;
+                rights_len = control_len - at;
+            },
+            abi.SCM.CREDENTIALS => {
+                if (h.len != head + @sizeOf(abi.Ucred)) return .{ .err = err(.INVAL) };
+                const said = fromUser(abi.Ucred, control + at + head) orelse return .{ .err = err(.FAULT) };
+                got.creds = switch (saidCreds(said)) {
+                    .creds => |c| c,
+                    .err => |e| return .{ .err = e },
+                };
+            },
+            else => return .{ .err = err(.INVAL) },
+        }
+        const next = std.mem.alignForward(u64, h.len, 8);
+        if (next > control_len - at) break;
+        at += next;
+    }
+    if (rights_at) |r| switch (parcelFromUser(control + r, rights_len)) {
+        .parcel => |p| got.parcel = p,
+        .err => |e| return .{ .err = e },
+    };
+    return .{ .got = got };
+}
+
+/// Whether the caller may say it is `c` in `SCM_CREDENTIALS`, by Linux's
+/// rule (`scm_creds.zig`): `EINVAL`, `EPERM`, or `ESRCH` for a process
+/// that is not there.
+fn saidCreds(c: abi.Ucred) union(enum) { creds: kunix.Creds, err: u64 } {
+    const me = thread.current();
+    const sender: scm_creds.Sender = .{
+        .pid = me.process.?.pid,
+        .uid = me.cred.uid,
+        .gid = me.cred.gid,
+        // VIEW-17: `CAP_SYS_ADMIN`. Until there are capability sets, the
+        // privilege is user 0's while it is the effective user, as
+        // `cred.capable` has every capability that is not a file's.
+        .sys_admin = me.cred.uid[kcred.EFFECTIVE] == 0,
+        .setuid = kcred.capable(&me.cred, .setuid),
+        .setgid = kcred.capable(&me.cred, .setgid),
+    };
+    const other = scm_creds.check(&sender, .{ .pid = c.pid, .uid = c.uid, .gid = c.gid }) catch |e| return .{ .err = switch (e) {
+        error.Invalid => err(.INVAL),
+        error.NotPermitted => err(.PERM),
+    } };
+    if (other) {
+        if (c.pid <= 0) return .{ .err = err(.SRCH) };
+        const p = proc.findRetained(@intCast(c.pid)) orelse return .{ .err = err(.SRCH) };
+        proc.release(p);
+    }
+    return .{ .creds = .{ .pid = @intCast(c.pid), .uid = c.uid, .gid = c.gid } };
+}
+
+/// The descriptors a `sendmsg` passes along (an `SCM_RIGHTS` control
+/// message, at `control`, with `control_len` bytes from there to the
+/// end of the control messages), as a parcel holding a reference to
+/// each open file and the sender's rights on it: the caller's to send or
+/// to let go of (`dropParcel`). Null if the message names none. `EINVAL`
+/// for too many descriptors; `EBADF` for one that is not open.
 fn parcelFromUser(control: u64, control_len: u64) union(enum) { parcel: ?*kunix.Parcel, err: u64 } {
     const head = @sizeOf(abi.CmsgHdr);
     if (control_len < head) return .{ .err = err(.INVAL) };
     const h = fromUser(abi.CmsgHdr, control) orelse return .{ .err = err(.FAULT) };
     if (h.len < head or h.len > control_len or h.len > head + 4 * kunix.MAX_PASSED) return .{ .err = err(.INVAL) };
+    // (Read again: it may have changed since it was walked.)
     if (h.level != abi.SOL.SOCKET or h.type != abi.SCM.RIGHTS) return .{ .err = err(.INVAL) };
-    // One control message: a second one is not passed over in silence.
-    const next = std.mem.alignForward(u64, h.len, 8);
-    if (next <= control_len and control_len - next >= head) return .{ .err = err(.INVAL) };
     const bytes = h.len - head;
     if (bytes % 4 != 0 or bytes / 4 > kunix.MAX_PASSED) return .{ .err = err(.INVAL) };
     const count: usize = @intCast(bytes / 4);
@@ -7016,10 +7109,12 @@ fn dropParcel(pc: *kunix.Parcel) void {
 /// (`pc`, which is the receiver's socket's when this succeeds and let go
 /// of when it fails). The message's pieces are gathered first: at most
 /// `MESSAGE_MAX` bytes go with descriptors (`EMSGSIZE`), and a stream
-/// needs at least one byte to carry them (`EINVAL`), as on Linux.
-fn sendWithParcel(of: *OpenFile, u: *kunix.Unix, msg: abi.MsgHdr, flags: u64, pc: *kunix.Parcel) u64 {
+/// needs at least one byte to carry them (`EINVAL`), as on Linux. The
+/// message says it is from `creds` (`SCM_CREDENTIALS`, checked), if
+/// given.
+fn sendWithParcel(of: *OpenFile, u: *kunix.Unix, msg: abi.MsgHdr, flags: u64, pc: ?*kunix.Parcel, creds: ?kunix.Creds) u64 {
     var owned = true;
-    defer if (owned) dropParcel(pc);
+    defer if (owned) if (pc) |p| dropParcel(p);
     const pieces: usize = @intCast(msg.iov_len);
     var total: u64 = 0;
     for (0..pieces) |i| {
@@ -7044,11 +7139,11 @@ fn sendWithParcel(of: *OpenFile, u: *kunix.Unix, msg: abi.MsgHdr, flags: u64, pc
             .target => |t| t,
             .err => |e| return e,
         };
-        const n = kunix.sendToWith(u, target, whole, nonblock, pc) catch |e| return err(ksocket.unixError(e));
+        const n = kunix.sendToWith(u, target, whole, nonblock, pc, creds) catch |e| return err(ksocket.unixError(e));
         owned = false;
         return n;
     }
-    const n = kunix.sendWith(u, whole, nonblock, pc) catch |e| {
+    const n = kunix.sendWith(u, whole, nonblock, pc, creds) catch |e| {
         if (e == error.Broken and flags & abi.MSG.NOSIGNAL == 0) {
             const me = thread.current();
             _ = proc.withThread(me.process.?, me.id, signal.sendThreadLocked, 13);
@@ -7252,12 +7347,17 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
     if (len < 4) return err(.INVAL);
     const value = fromUser(u32, value_ptr) orelse return err(.FAULT);
     if (of.socket.netlink) |n| return netlinkSetOpt(n, level, name, value);
-    if (of.socket.unix != null) {
-        // What programs set on local sockets changes nothing here: buffer
-        // sizes, credentials with each message, address reuse.
+    if (of.socket.unix) |u| {
+        // Who sent what is read comes with it.
+        if (level == abi.SOL.SOCKET and name == abi.SO.PASSCRED) {
+            kunix.setPassCred(u, value != 0);
+            return 0;
+        }
+        // The rest that programs set on local sockets changes nothing
+        // here: buffer sizes, address reuse.
         return switch (level) {
             abi.SOL.SOCKET => switch (name) {
-                abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.REUSEADDR, abi.SO.PASSCRED, abi.SO.KEEPALIVE => 0,
+                abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.REUSEADDR, abi.SO.KEEPALIVE => 0,
                 else => err(.NOPROTOOPT),
             },
             else => err(.NOPROTOOPT),
@@ -7298,6 +7398,33 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
     return 0;
 }
 
+/// `getsockopt` of who is at the other end, as Linux's `sock_getsockopt`
+/// answers. `SO_PEERCRED`: a `struct ucred` (its process, effective user
+/// and group; process 0, user and group -1 for nobody: a socket not
+/// connected, a datagram socket's `connect`, a socket of the network),
+/// as much of it as there is room for. `SO_PEERGROUPS`: its
+/// supplementary groups, an array of `gid_t`; `ENODATA` for nobody,
+/// `ERANGE` with the length needed when there is not room for all.
+fn peerOption(of: *OpenFile, name: u64, room: u32, value_ptr: u64, len_ptr: u64) u64 {
+    const peer: ?kunix.Peer = if (of.socket.unix) |u| kunix.peerCred(u) else null;
+    defer if (peer) |p| p.release();
+    if (name == abi.SO.PEERCRED) {
+        const told: abi.Ucred = if (peer) |p|
+            .{ .pid = @intCast(p.pid), .uid = p.uid, .gid = p.gid }
+        else
+            .{ .pid = 0, .uid = kcred.NONE, .gid = kcred.NONE };
+        const n: u32 = @min(room, @sizeOf(abi.Ucred));
+        uaccess.copyToUser(value_ptr, std.mem.asBytes(&told)[0..n]) catch return err(.FAULT);
+        return if (toUser(len_ptr, n)) 0 else err(.FAULT);
+    }
+    const p = peer orelse return err(.NODATA);
+    const groups: []const u32 = if (p.groups) |g| g.ids else &.{};
+    const need: u32 = @intCast(groups.len * 4);
+    if (room < need) return if (toUser(len_ptr, need)) err(.RANGE) else err(.FAULT);
+    uaccess.copyToUser(value_ptr, std.mem.sliceAsBytes(groups)) catch return err(.FAULT);
+    return if (toUser(len_ptr, need)) 0 else err(.FAULT);
+}
+
 /// `getsockopt`: an `int` for every option known here.
 fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u64 {
     const of = switch (socketFile(fd)) {
@@ -7323,6 +7450,10 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
             uaccess.copyToUser(value_ptr, std.mem.asBytes(&l)[0..n]) catch return err(.FAULT);
             return if (toUser(len_ptr, n)) 0 else err(.FAULT);
         },
+        abi.SO.PEERCRED, abi.SO.PEERGROUPS => {
+            if (@as(i32, @bitCast(room)) < 0) return err(.INVAL);
+            return peerOption(of, name, room, value_ptr, len_ptr);
+        },
         else => {},
     };
     if (room < 4) return err(.INVAL);
@@ -7333,15 +7464,8 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
     }
     if (of.socket.unix) |u| {
         if (level != abi.SOL.SOCKET) return err(.NOPROTOOPT);
-        // Who is at the other end: a structure of its own (`struct ucred`).
-        if (name == abi.SO.PEERCRED) {
-            if (room < @sizeOf(abi.Ucred)) return err(.INVAL);
-            const c = kunix.peerCred(u) orelse return err(.NOTCONN);
-            const cred: abi.Ucred = .{ .pid = @intCast(c.pid), .uid = c.uid, .gid = c.gid };
-            if (!toUser(value_ptr, cred)) return err(.FAULT);
-            return if (toUser(len_ptr, @as(u32, @sizeOf(abi.Ucred)))) 0 else err(.FAULT);
-        }
         const answer: u32 = switch (name) {
+            abi.SO.PASSCRED => @intFromBool(kunix.passCred(u)),
             abi.SO.ERROR => ksocket.takeError(of.socket), // the peer closed with bytes unread: ECONNRESET, once
             abi.SO.TYPE => if (u.kind == .stream) abi.SOCK.STREAM else abi.SOCK.DGRAM,
             abi.SO.DOMAIN => abi.AF.UNIX,

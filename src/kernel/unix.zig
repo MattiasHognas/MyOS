@@ -33,6 +33,17 @@
 //! there is room in the listener's queue, as on Linux), and `accept`
 //! takes it from the queue.
 //!
+//! Who is at the other end is told as Linux tells it (`SO_PEERCRED`,
+//! `SO_PEERGROUPS`): for a pair, the caller of `socketpair`; for a
+//! connection, the client as it was at `connect` to the server's end,
+//! and the caller of `listen` as it was then to the client; a datagram
+//! socket's `connect` takes nobody's. Kept by a reference to the
+//! groups' list (`Peer`). Who sent a message (`SCM_CREDENTIALS`) goes
+//! with it: what the sender said, or the sender's own when either end
+//! asked (`SO_PASSCRED`), in a datagram's record, and for a stream as a
+//! mark where the sender changes (`Marks`), at which a read that asks
+//! ends.
+//!
 //! One spinlock (rank `condition`) covers every socket: who is bound,
 //! each buffer, each queue, and what waiters wait under. Unix sockets are
 //! not where a machine's cores meet today; a lock per connection is the
@@ -47,6 +58,8 @@
 const std = @import("std");
 
 const heap = @import("heap.zig");
+const kcred = @import("cred.zig");
+const thread = @import("thread.zig");
 const kview = @import("view.zig");
 const open_file = @import("open_file.zig");
 const readiness = @import("readiness.zig");
@@ -92,8 +105,93 @@ pub const Name = struct {
     }
 };
 
-/// Who made a socket (`SO_PEERCRED` tells its peer).
-pub const Cred = struct { pid: u32 = 0, uid: u32 = 0, gid: u32 = 0 };
+/// Who is at the other end of a connection (`SO_PEERCRED`,
+/// `SO_PEERGROUPS`), as it was when the connection was made: its
+/// process, its effective user and group, and its supplementary groups
+/// by a reference to its list (`cred.Groups`, shared as Linux shares the
+/// `struct cred` a socket keeps: never a copy of the list).
+pub const Peer = struct {
+    pid: u32,
+    uid: u32,
+    gid: u32,
+    groups: ?*kcred.Groups,
+
+    /// The calling thread's, with a reference to its groups.
+    fn now() Peer {
+        const me = thread.current();
+        if (me.groups) |g| g.retain();
+        return .{
+            .pid = if (me.process) |p| @intCast(p.pid) else 0,
+            .uid = me.cred.uid[kcred.EFFECTIVE],
+            .gid = me.cred.gid[kcred.EFFECTIVE],
+            .groups = me.groups,
+        };
+    }
+
+    /// A second reference to the same.
+    fn copy(p: Peer) Peer {
+        if (p.groups) |g| g.retain();
+        return p;
+    }
+
+    /// Give the groups' reference up. Not with the lock held: the last
+    /// frees the list.
+    pub fn release(p: Peer) void {
+        if (p.groups) |g| g.release(heap.allocator);
+    }
+};
+
+/// Who a message says sent it (`SCM_CREDENTIALS`): a process, a user and
+/// a group. Said by the sender, checked (`syscall.zig`), or put on by
+/// the kernel; none is `.{}` (Linux's message without them: told as
+/// process 0 and the user and group 65534).
+pub const Creds = struct {
+    pid: u32 = 0,
+    uid: u32 = kcred.NONE,
+    gid: u32 = kcred.NONE,
+
+    /// What the kernel says of the calling thread: its process, its real
+    /// user and its real group (Linux's `current_uid_gid`).
+    pub fn now() Creds {
+        const me = thread.current();
+        return .{
+            .pid = if (me.process) |p| @intCast(p.pid) else 0,
+            .uid = me.cred.uid[kcred.REAL],
+            .gid = me.cred.gid[kcred.REAL],
+        };
+    }
+
+    fn eql(a: Creds, b: Creds) bool {
+        return a.pid == b.pid and a.uid == b.uid and a.gid == b.gid;
+    }
+};
+
+/// What a message is sent with, of who sent it: what the sender said
+/// (`SCM_CREDENTIALS`), or nothing, and then the sender's own if either
+/// end asked for them (`SO_PASSCRED`), as Linux's `maybe_add_creds`.
+fn credsFor(said: ?Creds, from: *const Unix, to: *const Unix) Creds {
+    if (said) |c| return c;
+    return if (from.passcred or to.passcred) Creds.now() else .{};
+}
+
+/// Where in a stream the sender changes (`Creds`): the bytes from `at`
+/// on came with `creds`. A stream's bytes are one run while the same
+/// sender sends them, as Linux never glues two writers' messages for a
+/// reader that asks who sent them.
+const Mark = struct { at: u64, creds: Creds };
+/// The changes a stream holds unread; a sender that would make one more
+/// waits, as for room (Linux counts each message's memory against the
+/// buffer).
+const MARKS = 16;
+const Marks = struct {
+    items: [MARKS]Mark = undefined,
+    first: usize = 0,
+    count: usize = 0,
+
+    fn at(m: *const Marks, i: usize) *const Mark {
+        return &m.items[(m.first + i) % MARKS];
+    }
+};
 
 const State = enum { fresh, listening, connected, closed };
 
@@ -187,9 +285,19 @@ pub const Unix = struct {
     writers: io.Queue = .{},
     /// For a listener: connections made and not yet accepted.
     backlog: [BACKLOG]?*Unix = @splat(null),
-    cred: Cred = .{},
-    /// Who is at the other end, as it was when the connection was made.
-    peer_cred: Cred = .{},
+    /// Who is at the other end, as it was when the connection was made
+    /// (`connect`, `socketpair`); for a listener, who called `listen`,
+    /// which its clients are told. Null: nobody (Linux's: process 0,
+    /// user and group -1). Its groups' reference is the socket's.
+    peer_cred: ?Peer = null,
+    /// `SO_PASSCRED`: what it reads comes with who sent it.
+    passcred: bool = false,
+    /// Stream: where in what is unread the sender changes (null until
+    /// one does), who sent the last byte put in `buf`, and who sent the
+    /// byte at `taken`.
+    marks: ?*Marks = null,
+    write_creds: Creds = .{},
+    read_creds: Creds = .{},
     /// The next socket in the table of bound ones.
     next: ?*Unix = null,
     bound: bool = false,
@@ -239,6 +347,8 @@ fn moved(u: *Unix, for_in: bool, for_out: bool) void {
 
 fn free(source: *readiness.Source) void {
     const u: *Unix = @fieldParentPtr("source", source);
+    if (u.peer_cred) |c| c.release();
+    if (u.marks) |m| heap.allocator.destroy(m);
     heap.allocator.free(u.buf);
     heap.allocator.destroy(u);
 }
@@ -275,10 +385,10 @@ const Gone = struct {
     }
 };
 
-/// A new socket of `kind`, owned by `cred` (what `SO_PEERCRED` tells).
-pub fn create(kind: Kind, cred: Cred) error{OutOfMemory}!*Unix {
+/// A new socket of `kind`.
+pub fn create(kind: Kind) error{OutOfMemory}!*Unix {
     const u = try heap.allocator.create(Unix);
-    u.* = .{ .kind = kind, .cred = cred };
+    u.* = .{ .kind = kind };
     // A datagram socket can be sent to from the start.
     if (kind == .dgram) {
         u.buf = heap.allocator.alloc(u8, DGRAM_BUFFER) catch {
@@ -289,11 +399,12 @@ pub fn create(kind: Kind, cred: Cred) error{OutOfMemory}!*Unix {
     return u;
 }
 
-/// Two sockets connected to each other (`socketpair`).
-pub fn pair(kind: Kind, cred: Cred) error{OutOfMemory}![2]*Unix {
-    const a = try create(kind, cred);
+/// Two sockets connected to each other (`socketpair`), each telling the
+/// other is the caller.
+pub fn pair(kind: Kind) error{OutOfMemory}![2]*Unix {
+    const a = try create(kind);
     errdefer destroy(a);
-    const b = try create(kind, cred);
+    const b = try create(kind);
     errdefer destroy(b);
     if (kind == .stream) {
         a.buf = try heap.allocator.alloc(u8, STREAM_BUFFER);
@@ -305,8 +416,8 @@ pub fn pair(kind: Kind, cred: Cred) error{OutOfMemory}![2]*Unix {
     b.peer = a;
     a.refs += 1;
     b.refs += 1;
-    a.peer_cred = cred;
-    b.peer_cred = cred;
+    a.peer_cred = Peer.now();
+    b.peer_cred = Peer.now();
     if (kind == .stream) {
         a.state = .connected;
         b.state = .connected;
@@ -462,14 +573,24 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// `listen`: a bound stream socket takes connections.
+/// `listen`: a bound stream socket takes connections. The caller is who
+/// its clients are told is at the other end (`SO_PEERCRED`), as of this
+/// call, which says so again when it is made again (Linux's
+/// `init_peercred` in `unix_listen`).
 pub fn listen(u: *Unix) Error!void {
+    var old: ?Peer = null;
+    defer if (old) |c| c.release(); // outside the lock
+    const me = Peer.now();
+    var used = false;
+    defer if (!used) me.release();
     const held = lock.acquire();
     defer lock.release(held);
     if (u.kind != .stream) return error.Invalid;
-    if (u.state == .listening) return;
-    if (u.state != .fresh or !u.bound) return error.Invalid;
+    if (u.state != .listening and (u.state != .fresh or !u.bound)) return error.Invalid;
     u.state = .listening;
+    old = u.peer_cred;
+    u.peer_cred = me;
+    used = true;
 }
 
 /// `connect`. A stream socket: to the listener at `target`, made at once
@@ -487,12 +608,13 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
         dropPeerLocked(u, &gone, false);
         u.peer = to;
         to.refs += 1;
-        u.peer_cred = to.cred;
+        // (Who is there is not taken: Linux tells it of a pair only.)
         return;
     }
     // The server's end, made before the lock is taken: it may not be
     // needed (nobody listening), and is then freed.
-    const end = try create(.stream, .{});
+    const end = try create(.stream);
+    end.peer_cred = Peer.now(); // the client, as it is now
     var used = false;
     defer if (!used) destroy(end);
     end.buf = try heap.allocator.alloc(u8, STREAM_BUFFER);
@@ -533,15 +655,17 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
         end.state = .connected;
         end.name = listener.name;
         end.fs_id = 0;
-        end.cred = listener.cred;
-        end.peer_cred = u.cred;
+        // Asking who sent what comes is the listener's from the start,
+        // so what the client sends before `accept` comes with it too (as
+        // Linux has it since 6.15, which copies the flag at `connect`).
+        end.passcred = listener.passcred;
         end.peer = u;
         u.refs += 1;
         u.buf = mine;
         mine_used = true;
         u.peer = end;
         end.refs += 1;
-        u.peer_cred = listener.cred;
+        u.peer_cred = if (listener.peer_cred) |c| c.copy() else null;
         u.state = .connected;
         slot.* = end; // the queue holds `end`'s first reference until `accept`
         used = true;
@@ -562,6 +686,7 @@ pub fn accept(l: *Unix, nonblock: bool) Error!*Unix {
             const end = slot.* orelse continue;
             slot.* = null;
             _ = l.writers.endAll(0); // room in the queue
+            end.passcred = l.passcred; // the listener's, as it is now (Linux's `unix_sock_inherit_flags`)
             return end;
         }
         if (nonblock) return error.Again;
@@ -572,14 +697,45 @@ pub fn accept(l: *Unix, nonblock: bool) Error!*Unix {
 /// Write `data` to a stream socket's peer: all of it, waiting for room,
 /// or with `nonblock` what fits now. How much.
 pub fn send(u: *Unix, data: []const u8, nonblock: bool) Error!usize {
-    return sendWith(u, data, nonblock, null);
+    return sendWith(u, data, nonblock, null, null);
+}
+
+/// Note in `p`'s stream that the bytes from here on came with `c`, if
+/// that is not who sent the last ones. False if it holds as many changes
+/// as it may (`MARKS`): the sender waits, as for room.
+fn markLocked(p: *Unix, c: Creds) error{OutOfMemory}!bool {
+    if (c.eql(p.write_creds)) return true;
+    const m = p.marks orelse blk: {
+        const m = try heap.allocator.create(Marks);
+        m.* = .{};
+        p.marks = m;
+        break :blk m;
+    };
+    if (m.count == MARKS) return false;
+    m.items[(m.first + m.count) % MARKS] = .{ .at = p.written, .creds = c };
+    m.count += 1;
+    p.write_creds = c;
+    return true;
+}
+
+/// Let go of the changes of sender that `u`'s reads have gone past: who
+/// sent the byte at `taken` is `read_creds` then.
+fn passMarksLocked(u: *Unix) void {
+    const m = u.marks orelse return;
+    while (m.count != 0 and m.at(0).at <= u.taken) {
+        u.read_creds = m.at(0).creds;
+        m.first = (m.first + 1) % MARKS;
+        m.count -= 1;
+    }
 }
 
 /// `send`, with files passed along (`parcel`): they travel with the first
 /// byte, and are the receiver's socket's once that byte is in (then the
 /// call does not fail any more; before, they stay the caller's). At
-/// least one byte must be sent with them (`Invalid`), as on Linux.
-pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel) Error!usize {
+/// least one byte must be sent with them (`Invalid`), as on Linux. The
+/// bytes come with who sent them: `said` (`SCM_CREDENTIALS`, checked by
+/// the caller), or the sender's own if either end asked (`credsFor`).
+pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel, said: ?Creds) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
     if (u.kind != .stream) return error.Invalid;
@@ -590,7 +746,10 @@ pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel) Er
         const p = u.peer orelse return if (done != 0) done else error.Broken;
         if (u.shut_write or u.broken) return if (done != 0) done else error.Broken;
         const room = p.buf.len - p.len;
-        if (room == 0) {
+        // (A change of sender is noted only where there is room for a
+        // byte after it.)
+        const marked = room != 0 and (markLocked(p, credsFor(said, u, p)) catch return if (done != 0) done else error.OutOfMemory);
+        if (!marked) {
             if (nonblock) return if (done != 0) done else error.Again;
             // `p` stays (we hold it) while we wait for its reader.
             if (!io.waitKillable(&p.writers, &lock)) return if (done != 0) done else error.Interrupted;
@@ -623,23 +782,35 @@ pub fn recv(u: *Unix, buf: []u8, nonblock: bool, peek: bool) Error!usize {
     // Files that came with what is read here are not received: let go of.
     var parcel: ?*Parcel = null;
     defer dropParcels(parcel);
-    return recvWith(u, buf, nonblock, peek, &parcel);
+    var creds: ?Creds = null;
+    return recvWith(u, buf, nonblock, peek, &parcel, &creds);
 }
 
 /// `recv`, and the files that were passed along with what it reads
 /// (`parcel`: the caller's from here on, to take the files out of and
 /// free). A read ends where the next message with files begins, so the
 /// files of two messages are never mixed up; one that only looks
-/// (`peek`) gets none.
-pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parcel) Error!usize {
+/// (`peek`) gets none. With `SO_PASSCRED` on `u`, `creds` is who sent
+/// what it reads (all 0 if nothing), and a read ends where the sender
+/// changes; without, it is null.
+pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parcel, creds: *?Creds) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
     parcel.* = null;
+    // With nothing read, Linux's are all 0 (its `scm_cookie` as cleared).
+    creds.* = if (u.passcred) Creds{ .pid = 0, .uid = 0, .gid = 0 } else null;
     if (u.kind != .stream) return error.Invalid;
     while (true) {
         if (u.state != .connected and u.state != .closed) return error.NotConnected;
         if (u.len != 0 and buf.len != 0) {
             var n = @min(buf.len, u.len);
+            passMarksLocked(u);
+            if (u.passcred) {
+                creds.* = u.read_creds;
+                if (u.marks) |m| if (m.count != 0) {
+                    n = @intCast(@min(n, m.at(0).at - u.taken));
+                };
+            }
             // Up to where the next message with files begins; or, if one
             // begins right here, up to the one after it.
             var mine: ?*Parcel = null;
@@ -660,6 +831,7 @@ pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parc
                     parcel.* = m;
                 }
                 u.taken += n;
+                passMarksLocked(u); // (room for the changes a writer waits to make)
                 u.head = (u.head + n) % u.buf.len;
                 u.len -= n;
                 _ = u.writers.endAll(0); // room for the peer's writes
@@ -704,16 +876,23 @@ pub fn readableBytes(u: *Unix) usize {
 /// Send `data` as one datagram from `u`: to `target`, or to its peer.
 /// Waits for room in the receiver's queue unless `nonblock`.
 pub fn sendTo(u: *Unix, target: ?Target, data: []const u8, nonblock: bool) Error!usize {
-    return sendToWith(u, target, data, nonblock, null);
+    return sendToWith(u, target, data, nonblock, null, null);
 }
 
 /// A datagram's length in its record, and the mark that files came with
 /// it (a datagram is 16 KiB at the most: the top bit is free).
 const WITH_PARCEL: u16 = 0x8000;
+/// The length of the sender's name in its record, and the mark that who
+/// sent it follows the name (`Creds`; a name is 108 bytes at the most).
+const WITH_CREDS: u8 = 0x80;
+const CREDS_SIZE: usize = 12;
 
 /// `sendTo`, with files passed along (`parcel`): the receiver's socket's
-/// once the datagram is queued; the caller's if the call fails.
-pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, parcel: ?*Parcel) Error!usize {
+/// once the datagram is queued; the caller's if the call fails. The
+/// datagram comes with who sent it: `said` (`SCM_CREDENTIALS`, checked
+/// by the caller), or the sender's own if either end asked
+/// (`credsFor`).
+pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, parcel: ?*Parcel, said: ?Creds) Error!usize {
     if (data.len > DGRAM_MAX) return error.TooLong;
     const held = lock.acquire();
     defer lock.release(held);
@@ -726,7 +905,9 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
         if (to.peer) |only| {
             if (only != u) return error.Refused;
         }
-        const need = RECORD + u.name.len + data.len;
+        const creds = credsFor(said, u, to);
+        const with_creds = !creds.eql(.{});
+        const need = RECORD + u.name.len + (if (with_creds) CREDS_SIZE else 0) + data.len;
         if (to.buf.len - to.len < need) {
             if (nonblock) return error.Again;
             to.refs += 1;
@@ -737,7 +918,7 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
         }
         var record: [RECORD]u8 = undefined;
         std.mem.writeInt(u16, record[0..2], @as(u16, @intCast(data.len)) | (if (parcel != null) WITH_PARCEL else 0), .little);
-        record[2] = u.name.len;
+        record[2] = u.name.len | (if (with_creds) WITH_CREDS else 0);
         if (parcel) |pc| {
             pc.next = null;
             if (to.parcels_last) |last| last.next = pc else to.parcels = pc;
@@ -748,6 +929,14 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
         at += RECORD;
         to.put(at, u.name.slice());
         at += u.name.len;
+        if (with_creds) {
+            var bytes: [CREDS_SIZE]u8 = undefined;
+            std.mem.writeInt(u32, bytes[0..4], creds.pid, .little);
+            std.mem.writeInt(u32, bytes[4..8], creds.uid, .little);
+            std.mem.writeInt(u32, bytes[8..12], creds.gid, .little);
+            to.put(at, &bytes);
+            at += CREDS_SIZE;
+        }
         to.put(at, data);
         to.len += need;
         _ = to.readers.endAll(0);
@@ -761,16 +950,20 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
 pub fn recvFrom(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool, full: ?*usize) Error!usize {
     var parcel: ?*Parcel = null;
     defer dropParcels(parcel); // not received: let go of
-    return recvFromWith(u, buf, from, nonblock, peek, &parcel, full);
+    var creds: ?Creds = null;
+    return recvFromWith(u, buf, from, nonblock, peek, &parcel, full, &creds);
 }
 
 /// `recvFrom`, and the files that were passed along with the datagram
-/// (`parcel`: the caller's from here on; none when only looking), and how
-/// long the datagram was (`full`, for `MSG_TRUNC`).
-pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool, parcel: *?*Parcel, full: ?*usize) Error!usize {
+/// (`parcel`: the caller's from here on; none when only looking), how
+/// long the datagram was (`full`, for `MSG_TRUNC`), and, with
+/// `SO_PASSCRED` on `u`, who sent it (`creds`: none if it came without;
+/// null without `SO_PASSCRED` or a datagram).
+pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: bool, parcel: *?*Parcel, full: ?*usize, creds: *?Creds) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
     parcel.* = null;
+    creds.* = null;
     if (u.kind != .dgram) return error.Invalid;
     while (true) {
         if (u.len != 0) {
@@ -786,16 +979,27 @@ pub fn recvFromWith(u: *Unix, buf: []u8, from: ?*Name, nonblock: bool, peek: boo
                     parcel.* = m;
                 }
             }
-            const name_len: usize = record[2];
+            const name_len: usize = record[2] & ~WITH_CREDS;
             if (from) |f| {
                 f.len = @intCast(name_len);
                 u.get(u.head + RECORD, f.bytes[0..name_len]);
             }
+            const creds_len: usize = if (record[2] & WITH_CREDS != 0) CREDS_SIZE else 0;
+            if (u.passcred) creds.* = .{};
+            if (creds_len != 0 and u.passcred) {
+                var bytes: [CREDS_SIZE]u8 = undefined;
+                u.get(u.head + RECORD + name_len, &bytes);
+                creds.* = .{
+                    .pid = std.mem.readInt(u32, bytes[0..4], .little),
+                    .uid = std.mem.readInt(u32, bytes[4..8], .little),
+                    .gid = std.mem.readInt(u32, bytes[8..12], .little),
+                };
+            }
             const n = @min(size, buf.len);
             if (full) |f| f.* = size;
-            u.get(u.head + RECORD + name_len, buf[0..n]);
+            u.get(u.head + RECORD + name_len + creds_len, buf[0..n]);
             if (!peek) {
-                const whole = RECORD + name_len + size;
+                const whole = RECORD + name_len + creds_len + size;
                 u.head = (u.head + whole) % u.buf.len;
                 u.len -= whole;
                 _ = u.writers.endAll(0);
@@ -884,13 +1088,27 @@ pub fn peerName(u: *Unix) ?Name {
     return p.name;
 }
 
-/// Who is at the other end (`SO_PEERCRED`); null if not connected.
-pub fn peerCred(u: *Unix) ?Cred {
+/// Who is at the other end (`SO_PEERCRED`, `SO_PEERGROUPS`), with a
+/// reference to its groups the caller gives up (`Peer.release`); null if
+/// nobody (see `Unix.peer_cred`). What a connection was made with stays
+/// after the peer closes, as on Linux.
+pub fn peerCred(u: *Unix) ?Peer {
     const held = lock.acquire();
     defer lock.release(held);
-    if (u.kind == .stream and u.state != .connected) return null;
-    if (u.kind == .dgram and u.peer == null) return null;
-    return u.peer_cred;
+    return if (u.peer_cred) |c| c.copy() else null;
+}
+
+/// `SO_PASSCRED`: whether what `u` reads comes with who sent it.
+pub fn setPassCred(u: *Unix, on: bool) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    u.passcred = on;
+}
+
+pub fn passCred(u: *Unix) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return u.passcred;
 }
 
 /// Whether `u` listens for connections.
