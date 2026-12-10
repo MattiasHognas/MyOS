@@ -852,6 +852,11 @@ pub const Fs = struct {
     /// changes in turn with. `create` makes an empty file and returns its
     /// node (to be released, like one from `lookup`).
     create: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!Node = null,
+    /// A file's handle (`What.handle`) is its inode number (`Node.ino`):
+    /// the name `create` made is kept in the cache of names at once, as
+    /// the file its node is (Linux's `d_instantiate`), and the first walk
+    /// to it asks the filesystem nothing (myfs).
+    ino_handles: bool = false,
     mkdir: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
     unlink: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
     rmdir: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
@@ -2652,12 +2657,36 @@ fn createOnce(path: []const u8, walked: ?*const Walked) ChangeError!Node {
     const f = at.fs().create orelse return error.ReadOnly;
     if (at.rest.len == 1) return error.Exists; // a mount point is a directory
     const gen = beginChange(&at);
-    defer endChangeOf(&at, w, gen);
+    var made: ?u64 = null;
+    defer endChangeMade(&at, w, gen, made);
     var n: Name = undefined;
     try namedNew(&at, w, gen, &n);
     var node = try f(at.fs().ctx, &n);
     node.dev = at.dev();
+    if (at.fs().ino_handles and node.ino != 0) made = node.ino;
     return node;
+}
+
+/// `endChangeOf` of a `create`, which made the file of handle `made`
+/// (null: none, or not known): the name kept in the cache of names as
+/// that file at once, in place of its entry (a negative one, where a walk
+/// found nothing), where nothing else can have changed it. That is so if
+/// the walk found the directory in the cache and no change of a name
+/// began in the mount between the walk and this one (`parentKept`: none
+/// was in progress either, or the walk would have kept nothing), and
+/// none has begun since this one did (the cache's `insert` looks, under
+/// its lock, that the change count is still this one's). Else the entry
+/// goes, as for any change.
+fn endChangeMade(at: *const At, w: ?*const Walked, gen: u64, made: ?u64) void {
+    if (made) |handle| if (w) |found| if (parentKept(found, gen)) {
+        const nc = names.?;
+        const kept: names_core.Found = .{ .kind = .file, .handle = handle };
+        if (nc.insert(nc.ctx, found.parent, lastName(at.rest), at.fs().fold_case, &kept, &at.slot.gen, gen + 1) != null) {
+            _ = at.slot.changing.fetchSub(1, .seq_cst);
+            return;
+        }
+    };
+    endChangeOf(at, w, gen);
 }
 
 /// Make the directory `path`, in the filesystem it falls in.

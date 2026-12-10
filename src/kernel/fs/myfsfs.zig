@@ -704,6 +704,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .what = what,
         // An inode's number is never given again, and a rename keeps it.
         .dirs_last = true,
+        // `what`'s handle is the inode's number, as a node's `ino` is.
+        .ino_handles = true,
         .node_of = nodeOf,
         .file_meta = fileMeta,
         .link_of = linkOf,
@@ -1321,6 +1323,12 @@ noinline fn fileNodeOf(v: *Volume, ino: u64) ?vfs.Node {
 const Pending = struct { size: u64, mtime: i64, unwritten: usize };
 
 fn pendingOf(v: *Volume, ino: u64) ?Pending {
+    // A chain with no object in it (most are: a volume keeps at most
+    // `OBJECTS_KEPT`), read without its lock: no object of the inode is
+    // there at that moment, so what the volume has of it is everything
+    // (an object goes only once written back), and a `stat` asks no lock
+    // of the objects' and writes no line another CPU's `stat` writes.
+    if (@atomicLoad(?*filemap.FileObject, chainOf(v, ino), .acquire) == null) return null;
     const g = objectGroup(v, ino);
     const held = g.acquire();
     defer g.release(held);
@@ -2054,7 +2062,7 @@ noinline fn objectFor(v: *Volume, of: *const File) vfs.Error!*filemap.FileObject
     defer g.release(held);
     const head = chainOf(v, ino);
     fo.next = head.*;
-    head.* = fo;
+    @atomicStore(?*filemap.FileObject, head, fo, .release); // (`pendingOf` reads it without the lock)
     _ = v.object_count.fetchAdd(1, .acq_rel);
     return fo;
 }

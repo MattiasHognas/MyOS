@@ -986,6 +986,76 @@ test "a change acts on what its walk found: the parent and the last name, and St
     try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
 }
 
+/// The node `path` names now, or null; given back at once (only which
+/// file it is matters: `Node.ctx`).
+fn fileAt(path: []const u8) ?usize {
+    const node = vfs.lookup(path) orelse return null;
+    defer vfs.release(&node);
+    return node.ctx;
+}
+
+test "a file made is kept in the cache of names at once, where no other change came beside it" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    root.ino_handles = true;
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/d");
+    try vfs.mkdir("/e");
+
+    // Made by the walk's answer: the next walk to it asks the filesystem
+    // nothing, and the node comes by the handle kept.
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/d/f", false, &w);
+    try expect(w.kind == .none and w.parent != 0);
+    const made = try vfs.createWalked("/d/f", &w);
+    var asked = root.whats;
+    _ = try walkOf("/d/f", false, &w);
+    try expect(w.kind == .file and w.handle == made.ino);
+    try expectEqual(asked, root.whats);
+    try expectEqual(made.ctx, fileAt("/d/f").?);
+    try expectEqual(asked, root.whats);
+    try expectEqual(@as(usize, 0), root.lookups);
+
+    // Every change of the name after it is seen: unlinked, made again,
+    // renamed away, another file renamed over it, a link to it.
+    try vfs.unlink("/d/f");
+    try expect(fileAt("/d/f") == null);
+    _ = try walkOf("/d/f", false, &w);
+    const again = try vfs.createWalked("/d/f", &w);
+    try expectEqual(again.ctx, fileAt("/d/f").?);
+    try vfs.rename("/d/f", "/e/g");
+    try expect(fileAt("/d/f") == null);
+    try expectEqual(again.ctx, fileAt("/e/g").?);
+    _ = try walkOf("/d/k", false, &w);
+    const k = try vfs.createWalked("/d/k", &w);
+    try expectEqual(k.ctx, fileAt("/d/k").?);
+    try vfs.rename("/e/g", "/d/k");
+    try expectEqual(again.ctx, fileAt("/d/k").?);
+    try vfs.link("/d/k", "/d/n");
+    try expectEqual(again.ctx, fileAt("/d/n").?);
+
+    // Another change in the mount between the walk and the making: the
+    // name is not kept (the filesystem is asked next time), and is right.
+    _ = try walkOf("/d/h", false, &w);
+    try vfs.mkdir("/e/sub");
+    const h = try vfs.createWalked("/d/h", &w);
+    asked = root.whats;
+    try expectEqual(h.ctx, fileAt("/d/h").?);
+    try expect(root.whats > asked);
+    // Made by the path alone: not kept either, and right.
+    const p = try vfs.create("/d/p");
+    asked = root.whats;
+    try expectEqual(p.ctx, fileAt("/d/p").?);
+    try expect(root.whats > asked);
+    // Where something is: refused, and what is there stays.
+    _ = try walkOf("/d/p", false, &w);
+    try expectError(error.Exists, vfs.createWalked("/d/p", &w));
+    try expectEqual(p.ctx, fileAt("/d/p").?);
+}
+
 test "a link's length and target, by a walk that did not follow it: at the root, in a mount's root, below" {
     var u: Using = undefined;
     try u.start();

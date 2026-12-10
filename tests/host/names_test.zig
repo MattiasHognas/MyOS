@@ -306,6 +306,9 @@ pub const CountFs = struct {
     /// Directories have handles that last (`vfs.Fs.dirs_last`): set
     /// before `fs`.
     lasting: bool = false,
+    /// A file's node has its handle as its inode number
+    /// (`vfs.Fs.ino_handles`): set before `fs`.
+    ino_handles: bool = false,
 
     fn of(ctx: *anyopaque) *CountFs {
         return @ptrCast(@alignCast(ctx));
@@ -407,7 +410,9 @@ pub const CountFs = struct {
         const self = of(ctx);
         const f = self.ram.create(path) catch |e| return toVfs(e);
         self.ram.release(f); // (its name holds it)
-        return nodeOf(f);
+        var node = nodeOf(f);
+        if (self.ino_handles) node.ino = self.handleOf(f);
+        return node;
     }
 
     fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
@@ -477,6 +482,7 @@ pub const CountFs = struct {
             .what = if (with_what) what else null,
             .node_of = if (with_what) nodeOfHandle else null,
             .dirs_last = self.lasting,
+            .ino_handles = self.ino_handles,
         };
     }
 
