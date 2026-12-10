@@ -8,6 +8,11 @@
 //!
 //! What must hold: a writer inside is alone, and every thread gets in.
 //!
+//! A thread that cannot come in spins first (`spinShared`, `spinWriter`):
+//! it comes in when the lock is free for it and nobody waits, or gives
+//! up, at any moment (each thread's second action), and then looks again
+//! under the guard before it joins a queue.
+//!
 //! Blocking and waking are single actions here, as in `mutex.zig`.
 
 pub const Config = struct {
@@ -17,6 +22,10 @@ pub const Config = struct {
     /// The last reader out hands the lock to a writer waiting. Off: it
     /// only leaves.
     last_reader_hands: bool = true,
+    /// A spinner that gives up looks at the lock again, under the guard,
+    /// before it joins a queue. Off: it joins at once, and a lock let go
+    /// of while it spun wakes nobody.
+    recheck_after_spin: bool = true,
 };
 
 pub const threads = 4;
@@ -28,7 +37,7 @@ fn isReader(i: u8) bool {
 
 pub fn Model(comptime cfg: Config) type {
     return struct {
-        const Pc = enum(u8) { lock, take, block, asleep, recheck, inside, done };
+        const Pc = enum(u8) { lock, take, spin, sleep, block, asleep, recheck, inside, done };
 
         pub const State = struct {
             readers: u8 = 0,
@@ -47,7 +56,7 @@ pub fn Model(comptime cfg: Config) type {
             permit: [threads]bool = @splat(false),
         };
 
-        pub const action_count = threads;
+        pub const action_count = 2 * threads;
 
         pub fn initial() State {
             return .{};
@@ -91,14 +100,29 @@ pub fn Model(comptime cfg: Config) type {
             wake(n, t);
         }
 
+        /// What a spinner waits for: the lock free for it, and nobody waiting.
+        fn maySpinIn(s: *const State, i: u8) bool {
+            if (s.writers_waiting != 0) return false;
+            if (isReader(i)) return s.writer == 0;
+            return s.writer == 0 and s.readers == 0 and s.readers_waiting == 0;
+        }
+
         pub fn step(s: State, action: usize) ?State {
-            const i: u8 = @intCast(action);
+            const i: u8 = @intCast(action % threads);
+            const other = action >= threads;
             var n = s;
+            if (other and s.pc[i] != .spin) return null;
             switch (s.pc[i]) {
                 .lock => if (mayEnter(&s, i)) {
                     if (cfg.internal_lock) enter(&n, i) else n.pc[i] = .take;
-                } else join(&n, i),
+                } else {
+                    n.pc[i] = .spin;
+                },
                 .take => enter(&n, i),
+                .spin => if (other) {
+                    n.pc[i] = .sleep; // gives up
+                } else if (maySpinIn(&s, i)) enter(&n, i) else return null,
+                .sleep => if (cfg.recheck_after_spin and mayEnter(&s, i)) enter(&n, i) else join(&n, i),
                 .block => if (s.permit[i]) {
                     n.permit[i] = false;
                     n.pc[i] = .recheck;
@@ -160,7 +184,7 @@ pub fn Model(comptime cfg: Config) type {
         }
 
         pub fn actionName(action: usize) []const u8 {
-            const names = [action_count][]const u8{ "reader 0", "reader 1", "writer 2", "writer 3" };
+            const names = [action_count][]const u8{ "reader 0", "reader 1", "writer 2", "writer 3", "reader 0 gives up spinning", "reader 1 gives up spinning", "writer 2 gives up spinning", "writer 3 gives up spinning" };
             return names[action];
         }
     };

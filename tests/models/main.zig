@@ -97,7 +97,7 @@ test "timeout: waking after releasing the condition's lock wakes a thread that h
     try expectViolation(timeout.Model(.{ .wake_under_lock = false }), "a thread was woken after it had gone");
 }
 
-test "mutex: one owner at a time, and every thread gets in" {
+test "mutex: one owner at a time, and every thread gets in every time, with spinners taking it first and hand-overs asked for" {
     try expectOutcome(mutex.Model(.{}), null);
 }
 
@@ -105,12 +105,20 @@ test "mutex: looking and taking in two steps lets two threads in" {
     try expectOutcome(mutex.Model(.{ .internal_lock = false }), .invariant);
 }
 
-test "rwlock: a writer is alone inside, and every thread gets in" {
+test "mutex: a woken waiter that looks and joins the queue again in two steps can sleep on a free mutex for good" {
+    try expectOutcome(mutex.Model(.{ .requeue_under_lock = false }), .stuck);
+}
+
+test "rwlock: a writer is alone inside, and every thread gets in, spinners too" {
     try expectOutcome(rwlock.Model(.{}), null);
 }
 
 test "rwlock: looking and taking in two steps lets a writer in with a reader" {
     try expectViolation(rwlock.Model(.{ .internal_lock = false }), "a writer is inside with another thread");
+}
+
+test "rwlock: a spinner that gives up and joins a queue without looking again can sleep on a free lock for good" {
+    try expectOutcome(rwlock.Model(.{ .recheck_after_spin = false }), .stuck);
 }
 
 test "rwlock: a last reader that hands nothing over leaves a writer waiting for good" {

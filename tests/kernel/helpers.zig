@@ -37,6 +37,7 @@ const clock = kernel_root.kernel.clock;
 const SpinLock = kernel_root.kernel.sync.spinlock.SpinLock;
 const WaitQueue = kernel_root.kernel.sync.wait_queue.WaitQueue;
 const Mutex = kernel_root.kernel.sync.mutex.Mutex;
+const RwLock = kernel_root.kernel.sync.rwlock.RwLock;
 const random = kernel_root.kernel.random;
 const nospec = kernel_root.arch.x86_64.nospec;
 const meltdown = kernel_root.arch.x86_64.meltdown;
@@ -678,7 +679,7 @@ const ListSum = struct {
 
     fn add(s: *ListSum, e: *const vfs.DirEntry, after: u64) void {
         for (e.name) |c| s.mix(c);
-        s.mix(@intFromEnum(e.kind));
+        s.mix(@backingInt(e.kind));
         for (std.mem.asBytes(&e.ino)) |c| s.mix(c);
         for (std.mem.asBytes(&after)) |c| s.mix(c);
         s.n += 1;
@@ -4830,8 +4831,10 @@ fn mxQueuer() void {
 
 /// Check the mutex: only one thread is inside at a time, even though the
 /// holder is preempted, yields and sleeps while it holds it; nothing is
-/// lost; `unlock` hands the mutex to the thread that has waited longest,
-/// which owns it before it runs; `tryLock` never waits. Must be called
+/// lost; `unlock` wakes the thread that has waited longest, and waiters
+/// have it in the order they waited when nobody comes first; a waiter is
+/// not starved by a thread that takes it again and again
+/// (`mutexNotStarved`); `tryLock` never waits. Must be called
 /// with interrupts on. Returns 0, or the number of the first failing check.
 pub fn mutexChecks() u32 {
     const before = footprint();
@@ -4869,19 +4872,450 @@ pub fn mutexChecks() u32 {
     }
     if (!mx.heldByMe()) return 10;
     mx.unlock();
-    // Before anyone else has run, the first waiter already owns it.
-    if (mx.owner == null or mx.owner.?.id != queued[0]) return 11;
-    // It is not free in between: free only once every waiter has had it
-    // (on another CPU the three can be through by now).
-    if (mx.tryLock()) {
-        if (@atomicLoad(usize, &mx_order_len, .acquire) != queued.len) return 12;
-        mx.unlock();
+    // Left free and the first waiter woken: free, or the first waiter's
+    // (on another CPU it can be in, or all three through, by now). With
+    // nobody else to take it first, they have it in the order they waited.
+    if (@atomicLoad(?*thread.Thread, &mx.owner, .acquire)) |o| {
+        if (o.id != queued[0] and @atomicLoad(usize, &mx_order_len, .acquire) == 0) return 11;
     }
     waitForDone(&mx_done, 3, &mx_finished);
     if (!std.mem.eql(usize, &mx_order, &queued)) return 13; // longest wait first
     if (mx.owner != null) return 14;
     quiesce();
-    return if (footprint().eql(before)) 0 else 15;
+    if (!footprint().eql(before)) return 15;
+    const starved = mutexNotStarved();
+    if (starved != 0) return starved;
+    return mutexSpinRules();
+}
+
+var mx_late: ?*thread.Thread = null;
+var mx_late_got: ?*thread.Thread = null;
+var mx_starve_done: usize = 0;
+var mx_starve_result = std.atomic.Value(u32).init(0);
+
+/// The waiter: take the mutex once, noting who held it when it got in
+/// (itself, if it was handed over).
+fn mxLate() void {
+    mx.lock();
+    mx_late_got = @atomicLoad(?*thread.Thread, &mx.owner, .acquire);
+    mx.unlock();
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&mx_starve_done, &mx_finished);
+}
+
+/// Yield until `waitingFor` holds, for a while at most.
+fn mxYieldUntil(comptime waitingFor: fn () bool) bool {
+    for (0..100_000) |_| {
+        if (waitingFor()) return true;
+        thread.yield();
+    }
+    return waitingFor();
+}
+
+fn mxOneWaiter() bool {
+    return mx.waiterCount() == 1;
+}
+
+fn mxHandoffAsked() bool {
+    const held = mx.guard.acquire();
+    defer mx.guard.release(held);
+    return mx.handoff;
+}
+
+/// The driver, on the same CPU as the waiter, so that they take turns in
+/// a known order: it takes the mutex back as soon as it let go of it,
+/// before the woken waiter runs (taken, not handed over), until the
+/// waiter has waited the hand-over limit; then the next unlock hands it
+/// over. Interrupts are off but where it yields.
+fn mxDriver() void {
+    mx_starve_result.store(mxDrive(), .release);
+    if (mx.heldByMe()) mx.unlock(); // after a failed check: the waiter still gets in
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&mx_starve_done, &mx_finished);
+}
+
+fn mxDrive() u32 {
+    const irq = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(irq);
+    mx.lock();
+    thread.start(mx_late.?);
+    if (!mxYieldUntil(mxOneWaiter)) return 21; // the waiter sleeps on the queue
+    // Let go and take it back before the woken waiter runs: it is free,
+    // so the running thread takes it.
+    mx.unlock();
+    mx.lock();
+    if (mx.owner != thread.current()) return 22;
+    // Hold it past the hand-over limit; the waiter wakes, finds it taken
+    // again, and asks for it.
+    const until = clock.rdtsc() + 2 * kernel_root.kernel.sync.mutex.HANDOFF_CYCLES;
+    while (clock.rdtsc() < until) std.atomic.spinLoopHint();
+    if (!mxYieldUntil(mxHandoffAsked)) return 23;
+    if (mx.waiterCount() != 1) return 24; // at the head of the queue again
+    mx.unlock();
+    // Handed over: the waiter owns it before it runs, and nobody else can take it.
+    if (mx.owner != mx_late.? or mx.tryLock()) return 25;
+    return 0;
+}
+
+/// A waiter is not starved by a thread that takes the mutex again each
+/// time it let go of it: once it has waited `mutex.HANDOFF_CYCLES` (about 1 ms), the
+/// mutex is handed to it. Needs a second CPU, to run the two threads on
+/// alone (0 without it). Returns 0, or 20 and more.
+fn mutexNotStarved() u32 {
+    if (percpu.count() < 2 or thread.isParked(1)) return 0;
+    const before = footprint();
+    mx_starve_done = 0;
+    mx_late_got = null;
+    mx_starve_result.store(99, .release);
+    const late = thread.create(mxLate, null) catch return 20;
+    late.affinity = 1 << 1;
+    mx_late = late;
+    const driver = thread.create(mxDriver, null) catch {
+        thread.destroy(late);
+        return 20;
+    };
+    driver.affinity = 1 << 1;
+    thread.start(driver);
+    waitForDone(&mx_starve_done, 2, &mx_finished); // the driver starts the waiter first thing
+    const result = mx_starve_result.load(.acquire);
+    if (result != 0) return result;
+    if (mx_late_got != late) return 26;
+    if (mx.owner != null) return 27;
+    quiesce();
+    return if (footprint().eql(before)) 0 else 28;
+}
+
+// State of the spinning checks.
+var ms_done: usize = 0;
+var ms_stop = std.atomic.Value(bool).init(false);
+
+/// Take the mutex once.
+fn msTaker() void {
+    mx.lock();
+    mx.unlock();
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&ms_done, &mx_finished);
+}
+
+/// Take the mutex once, with interrupts off.
+fn msTakerIrqOff() void {
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    mx.lock();
+    mx.unlock();
+    signalDone(&ms_done, &mx_finished);
+}
+
+/// Keep a CPU busy until told to stop.
+fn msHog() void {
+    while (!ms_stop.load(.acquire)) std.atomic.spinLoopHint();
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&ms_done, &mx_finished);
+}
+
+fn msSpinning() bool {
+    return @atomicLoad(bool, &mx.spinner, .acquire);
+}
+
+/// Busy-wait (the caller owns the mutex and must stay on its CPU, so it
+/// does not yield) until `cond`, for a second at most.
+fn msUntil(comptime cond: fn () bool) bool {
+    const until = clock.nanos() + std.time.ns_per_s;
+    while (clock.nanos() < until) {
+        if (cond()) return true;
+        std.atomic.spinLoopHint();
+    }
+    return cond();
+}
+
+fn msOneSleeper() bool {
+    return mx.waiterCount() == 1;
+}
+
+fn msOneSleeperNoSpinner() bool {
+    return mx.waiterCount() == 1 and !msSpinning();
+}
+
+/// Start `entry` on CPU `n`.
+fn msStart(entry: *const fn () void, n: usize) bool {
+    const t = thread.create(entry, null) catch return false;
+    t.affinity = @as(u64, 1) << @intCast(n);
+    thread.start(t);
+    return true;
+}
+
+/// Two CPUs other than this one that take threads, or null.
+fn msOthers() ?[2]usize {
+    var others: [2]usize = undefined;
+    var found: usize = 0;
+    for (0..percpu.count()) |n| {
+        if (n == percpu.current().id or thread.isParked(n)) continue;
+        others[found] = n;
+        found += 1;
+        if (found == 2) return others;
+    }
+    return null;
+}
+
+/// How a thread spins for a mutex whose owner runs, as Linux's
+/// `mutex_optimistic_spin`: one spinner at a time, the others sleep; a
+/// spinner stops for a thread that waits for its CPU; none spins with
+/// interrupts off. The spin is made long (`mutex.spin_cycles`) so that
+/// only those rules end it here; this thread owns the mutex and runs
+/// throughout, with interrupts off so that it stays on its CPU. Needs
+/// three CPUs (0 without them). Returns 0, or 30 and more.
+fn mutexSpinRules() u32 {
+    if (percpu.count() < 3) return 0;
+    const irq = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(irq);
+    if (msOthers() == null) return 0;
+    const before = footprint();
+    const mutex_mod = kernel_root.kernel.sync.mutex;
+    const saved = mutex_mod.spin_cycles;
+    mutex_mod.spin_cycles = std.math.maxInt(u64) / 2;
+    defer mutex_mod.spin_cycles = saved;
+    ms_done = 0;
+    ms_stop.store(false, .release);
+    var started: usize = 0;
+    const result: u32 = check: {
+        // One spinner: a second taker sleeps at once. (The CPUs are
+        // picked again after each wait, which can move this thread.)
+        var others = msOthers() orelse break :check 0;
+        mx.lock();
+        if (!msStart(msTaker, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(msSpinning)) break :check 31;
+        if (!msStart(msTaker, others[1])) break :check 30;
+        started += 1;
+        if (!msUntil(msOneSleeper) or !msSpinning()) break :check 32;
+        mx.unlock();
+        waitForDone(&ms_done, started, &mx_finished);
+
+        // A spinner stops, and sleeps, for a thread that waits for its CPU.
+        others = msOthers() orelse break :check 0;
+        mx.lock();
+        if (!msStart(msTaker, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(msSpinning)) break :check 33;
+        if (!msStart(msHog, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(msOneSleeperNoSpinner)) break :check 34;
+        ms_stop.store(true, .release);
+        mx.unlock();
+        waitForDone(&ms_done, started, &mx_finished);
+
+        // With interrupts off, no spinning: straight to sleep.
+        others = msOthers() orelse break :check 0;
+        mx.lock();
+        if (!msStart(msTakerIrqOff, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(msOneSleeper)) break :check 35;
+        mx.unlock();
+        waitForDone(&ms_done, started, &mx_finished);
+        break :check 0;
+    };
+    if (result != 0) {
+        ms_stop.store(true, .release);
+        if (mx.heldByMe()) mx.unlock();
+        waitForDone(&ms_done, started, &mx_finished);
+        return result;
+    }
+    if (mx.owner != null) return 36;
+    quiesce();
+    return if (footprint().eql(before)) 0 else 37;
+}
+
+// State of the reader-writer lock's checks.
+var rwl: RwLock = .{};
+var rw_readers_in = std.atomic.Value(u32).init(0);
+var rw_writers_in = std.atomic.Value(u32).init(0);
+var rw_overlaps = std.atomic.Value(u32).init(0);
+var rw_counter: u64 = 0;
+var rw_done: usize = 0;
+const RW_ROUNDS = 400;
+
+/// Read again and again: no writer is inside meanwhile.
+fn rwReaderLoop() void {
+    for (0..RW_ROUNDS) |round| {
+        rwl.lockShared();
+        _ = rw_readers_in.fetchAdd(1, .acq_rel);
+        if (rw_writers_in.load(.acquire) != 0) _ = rw_overlaps.fetchAdd(1, .monotonic);
+        if (round % 16 == 0) thread.yield() else for (0..300) |_| std.atomic.spinLoopHint();
+        if (rw_writers_in.load(.acquire) != 0) _ = rw_overlaps.fetchAdd(1, .monotonic);
+        _ = rw_readers_in.fetchSub(1, .acq_rel);
+        rwl.unlockShared();
+    }
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&rw_done, &mx_finished);
+}
+
+/// Write again and again: alone inside.
+fn rwWriterLoop() void {
+    for (0..RW_ROUNDS) |round| {
+        rwl.lock();
+        if (rw_writers_in.fetchAdd(1, .acq_rel) != 0 or rw_readers_in.load(.acquire) != 0) _ = rw_overlaps.fetchAdd(1, .monotonic);
+        const seen = rw_counter;
+        if (round % 16 == 0) thread.yield() else for (0..300) |_| std.atomic.spinLoopHint();
+        rw_counter = seen + 1;
+        if (rw_readers_in.load(.acquire) != 0) _ = rw_overlaps.fetchAdd(1, .monotonic);
+        _ = rw_writers_in.fetchSub(1, .acq_rel);
+        rwl.unlock();
+    }
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&rw_done, &mx_finished);
+}
+
+fn rwReadOnce() void {
+    rwl.lockShared();
+    rwl.unlockShared();
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&ms_done, &mx_finished);
+}
+
+fn rwReadOnceIrqOff() void {
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    rwl.lockShared();
+    rwl.unlockShared();
+    signalDone(&ms_done, &mx_finished);
+}
+
+fn rwWriteOnce() void {
+    rwl.lock();
+    rwl.unlock();
+    _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    signalDone(&ms_done, &mx_finished);
+}
+
+fn rwSpinning() bool {
+    return @atomicLoad(bool, &rwl.spinner, .acquire);
+}
+
+fn rwReadersWaiting() u32 {
+    const held = rwl.guard.acquire();
+    defer rwl.guard.release(held);
+    return rwl.readers_waiting;
+}
+
+fn rwOneReaderSleeps() bool {
+    return rwReadersWaiting() == 1;
+}
+
+fn rwOneReaderSleepsNoSpinner() bool {
+    return rwReadersWaiting() == 1 and !rwSpinning();
+}
+
+/// Check the reader-writer lock: on several CPUs, with readers and
+/// writers that are preempted and yield inside, a writer is alone and
+/// nothing is lost; then how it spins (`rwSpinRules`). Must be called with
+/// interrupts on. Returns 0, or the number of the first failing check.
+pub fn rwlockChecks() u32 {
+    const before = footprint();
+    rw_readers_in.store(0, .release);
+    rw_writers_in.store(0, .release);
+    rw_overlaps.store(0, .release);
+    rw_counter = 0;
+    rw_done = 0;
+    {
+        const irq = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(irq);
+        for (0..2) |_| _ = thread.spawn(rwReaderLoop, null) catch return 1;
+        for (0..2) |_| _ = thread.spawn(rwWriterLoop, null) catch return 1;
+    }
+    waitForDone(&rw_done, 4, &mx_finished);
+    if (rw_overlaps.load(.acquire) != 0) return 2;
+    if (rw_counter != 2 * RW_ROUNDS) return 3;
+    if (rwl.writer != null or rwl.readers != 0 or rwl.readers_waiting != 0 or rwl.writers_waiting != 0) return 4;
+    quiesce();
+    if (!footprint().eql(before)) return 5;
+    return rwSpinRules();
+}
+
+/// As `mutexSpinRules`, for the reader-writer lock (Linux's rwsem spins
+/// so too): one spinner at a time, the others sleep; a spinner stops for
+/// a thread that waits for its CPU; none spins with interrupts off; and a
+/// writer spins while readers are inside, and is in once they are out.
+/// Returns 0, or 30 and more.
+fn rwSpinRules() u32 {
+    if (percpu.count() < 3) return 0;
+    const irq = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(irq);
+    if (msOthers() == null) return 0;
+    const before = footprint();
+    const mutex_mod = kernel_root.kernel.sync.mutex;
+    const saved = mutex_mod.spin_cycles;
+    mutex_mod.spin_cycles = std.math.maxInt(u64) / 2;
+    defer mutex_mod.spin_cycles = saved;
+    ms_done = 0;
+    ms_stop.store(false, .release);
+    var started: usize = 0;
+    var holds: enum { none, writer, reader } = .none;
+    const result: u32 = check: {
+        // One spinner: of two readers at a writer that runs, one sleeps.
+        var others = msOthers() orelse break :check 0;
+        rwl.lock();
+        holds = .writer;
+        if (!msStart(rwReadOnce, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(rwSpinning)) break :check 31;
+        if (!msStart(rwReadOnce, others[1])) break :check 30;
+        started += 1;
+        if (!msUntil(rwOneReaderSleeps) or !rwSpinning()) break :check 32;
+        rwl.unlock();
+        holds = .none;
+        waitForDone(&ms_done, started, &mx_finished);
+
+        // A spinner stops, and sleeps, for a thread that waits for its CPU.
+        others = msOthers() orelse break :check 0;
+        rwl.lock();
+        holds = .writer;
+        if (!msStart(rwReadOnce, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(rwSpinning)) break :check 33;
+        if (!msStart(msHog, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(rwOneReaderSleepsNoSpinner)) break :check 34;
+        ms_stop.store(true, .release);
+        rwl.unlock();
+        holds = .none;
+        waitForDone(&ms_done, started, &mx_finished);
+        ms_stop.store(false, .release);
+
+        // With interrupts off, no spinning: straight to sleep.
+        others = msOthers() orelse break :check 0;
+        rwl.lock();
+        holds = .writer;
+        if (!msStart(rwReadOnceIrqOff, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(rwOneReaderSleeps)) break :check 35;
+        rwl.unlock();
+        holds = .none;
+        waitForDone(&ms_done, started, &mx_finished);
+
+        // A writer spins while a reader is inside, and is in when it leaves.
+        others = msOthers() orelse break :check 0;
+        rwl.lockShared();
+        holds = .reader;
+        if (!msStart(rwWriteOnce, others[0])) break :check 30;
+        started += 1;
+        if (!msUntil(rwSpinning)) break :check 36;
+        if (@atomicLoad(u32, &rwl.writers_waiting, .acquire) != 0) break :check 37;
+        rwl.unlockShared();
+        holds = .none;
+        waitForDone(&ms_done, started, &mx_finished);
+        break :check 0;
+    };
+    if (result != 0) {
+        ms_stop.store(true, .release);
+        switch (holds) {
+            .writer => rwl.unlock(),
+            .reader => rwl.unlockShared(),
+            .none => {},
+        }
+        waitForDone(&ms_done, started, &mx_finished);
+        return result;
+    }
+    if (rwl.writer != null or rwl.readers != 0) return 38;
+    quiesce();
+    return if (footprint().eql(before)) 0 else 39;
 }
 
 /// Check the terminal from ring 3: `/test/terminal` waits, and is typed
