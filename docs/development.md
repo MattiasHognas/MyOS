@@ -1894,20 +1894,22 @@ holds it.
   `dists/trixie/main/binary-amd64/Packages.xz`, Debian's own index, all
   of it (9.7 MiB, some 70,000 packages), also under the name `apt` asks
   for (`by-hash/SHA256/<its checksum>`, a hard link); and in `pool/` the
-  `.deb` files of `tools/archive/packages.list`, byte for byte: 48
-  packages, 16.5 MiB. The seed's own 69 packages are not in it: the
+  `.deb` files of `tools/archive/packages.list`, byte for byte: 64
+  packages, 23.1 MiB. The seed's own 69 packages are not in it: the
   scenario installs those from `.deb` files `tools/seed-debs` makes
   again ([below](#debian-from-the-prompt)).
 - **The whole index, not a part of it.** `InRelease` is signed and names
   the index by its checksum, and that is the chain `apt` checks with
   the keys the seed's `debian-archive-keyring` brought: the scenario's
-  sources line has no `trusted=yes`. An index cut down to the 48
+  sources line has no `trusted=yes`. An index cut down to the 64
   packages would be a tenth of the size and quicker for `apt` to read
   under the emulator, but it would be an index of my own, which no
   signature of Debian's covers.
 - **Which packages**: `tools/archive/names.txt` names what `apt` is
   asked for (`curl`, `ca-certificates`, `man-db`, `python3-minimal`,
-  `openssh-client`, `vim-tiny`), and `tools/archive/packages.list` is
+  `openssh-client`, `vim-tiny`, and since 2026-12-10 `sudo`,
+  `dbus-daemon`, `dbus-tests` and `libglib2.0-0t64`, for VIEW-20 and
+  NET-25), and `tools/archive/packages.list` is
   what those need beyond the seed's packages, themselves included: made,
   never edited, by `tools/userland-list --needed-by`, which follows
   `Depends` and `Pre-Depends` through the index (not `Recommends`: the
@@ -1950,8 +1952,9 @@ holds it.
   asks for: start "Seed" by hand on `main`. `MYOS_ARCHIVE=<tar>` names
   another, and `tools/archive/make.sh zig-out/archive` makes the real
   one on any host.
-- **Its size** (2026-12-09): `archive.tar` is 25.9 MiB (27,176,960
-  bytes), 48 packages.
+- **Its size** (2026-12-10): `archive.tar` is 32.5 MiB (34,109,440
+  bytes), 64 packages, its SHA-256 `6b82d7f45f51...` each time it was
+  made here (25.9 MiB and 48 packages before).
 
 ### Debian from the prompt
 

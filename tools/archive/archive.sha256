@@ -5,4 +5,4 @@
 # `scripts/fetch-seed.sh archive` fetches and checks. "none" here says no
 # archive is pinned: nothing is fetched, and the scenario leaves out what
 # it does with `apt` against Debian's own packages, saying so.
-dbdd84c2406f607c4c59d87e5621bdd1db06f5e110590ee06a4b5a641c26a580
+none
