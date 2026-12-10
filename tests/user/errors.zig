@@ -185,6 +185,10 @@ pub fn main() noreturn {
         row(Sys.mlock, .{ UNMAPPED, 4096 }, .{ .e = .NOMEM }),
         row(Sys.mlock, .{ b, 64 }, .{ .is = 0 }),
         row(Sys.munlock, .{ UNMAPPED, 4096 }, .{ .e = .NOMEM }),
+        // A range that wraps once rounded up to its page (Linux: end < start).
+        row(Sys.mlock, .{ 0x1001, 0xFFFF_FFFF_FFFF_E000 }, .{ .e = .INVAL }),
+        row(Sys.munlock, .{ 0x1001, 0xFFFF_FFFF_FFFF_E000 }, .{ .e = .INVAL }),
+        row(Sys.mlock, .{ 0x1001, 0xFFFF_8000_0000_0000 }, .{ .e = .NOMEM }),
         row(Sys.brk, .{0}, .ok), // where the heap ends
 
         // Signals.

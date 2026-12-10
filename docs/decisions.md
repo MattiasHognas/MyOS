@@ -1461,3 +1461,57 @@ A decision that is changed is changed here too, with the date and why.
     a descriptor limit past 1024, which `dbus-daemon` asks and two of
     its cases skip without (PROG-39); pidfds, which GLib tries first
     (PROG-5, NET-24).
+- **Every privilege asked by its capability, as Linux** (2026-12-10;
+  VIEW-22). After VIEW-17, the places where MyOS decided by its own
+  rule what Linux decides by a capability were gone through (every
+  call the dispatcher has, against capabilities(7)'s list for each
+  capability), and each is asked as Linux asks it. Before, a hard limit
+  could be raised by nobody, user 0 included, and any process could
+  lower its nice value or another user's.
+  - Limits: a hard limit is raised with `CAP_SYS_RESOURCE`
+    (`cred.mayRaiseLimit`, Linux's `do_prlimit`). `RLIMIT_MEMLOCK` (8
+    MiB), `RLIMIT_NICE` and `RLIMIT_RTPRIO` (0) start as Linux's
+    `INIT_RLIMITS` (they were unlimited and asked by nothing).
+  - `setpriority`: another process only if the caller's effective user
+    is its real or effective one (`EPERM`), a lower value only down to
+    `20 - RLIMIT_NICE` (`EACCES`), both unless `CAP_SYS_NICE`
+    (`cred.mayReschedule`, `cred.mayNice`; Linux's `set_one_prio`).
+    getpriority(2)'s words for the first rule are not its code's;
+    sched(7)'s are, and the code is followed.
+  - `sched_setscheduler` with `SCHED_FIFO` or `SCHED_RR`:
+    `RLIMIT_RTPRIO` or `CAP_SYS_NICE` (`cred.mayRealtime`), `EPERM`,
+    then `EINVAL` for want of a real-time scheduler (MEM-10). A program
+    without the privilege hears what it hears on Linux.
+  - `mlock`, `mlock2`, `MAP_LOCKED` and a locked mapping grown by
+    `mremap`: counted against `RLIMIT_MEMLOCK` unless `CAP_IPC_LOCK`
+    (`cred.mayLock`, Linux's `do_mlock`). A region knows whether it is
+    locked (`vm_regions.Region.locked`), so a page locked twice counts
+    once, `munmap` takes its count with it, a child has none, and
+    `/proc/<pid>/status` says `VmLck`. Chosen over a count per process,
+    which `munmap`, `mremap` and `fork` would each have to keep right;
+    the regions' list already has to. `mlockall` is MEM-11.
+  - Raw IPv4 and packet sockets: `EPERM` without `CAP_NET_RAW`, then
+    none (NET-26). `TIOCSCTTY` takes another session's terminal with 1
+    and `CAP_SYS_ADMIN`, and a terminal not open for reading becomes a
+    controlling one only with it. `sethostname` and `setdomainname` are
+    there (`uts.zig`), as `mount` is: `CAP_SYS_ADMIN` and no view, the
+    names being the machine's. `linkat` with `AT_EMPTY_PATH` needs
+    `CAP_DAC_READ_SEARCH` (Linux 6.1). `MAP_FIXED` below 64 KiB is
+    `EPERM` without `CAP_SYS_RAWIO`, as Linux's `mmap_min_addr`; with
+    it still `ENOMEM`, MyOS mapping nothing there.
+  - Not there, and asked when they come: setting the clock
+    (`CAP_SYS_TIME`, MEM-9), `prlimit64` of another process
+    (`CAP_SYS_RESOURCE`, PROG-41), the `sched_*` calls on another
+    process (`CAP_SYS_NICE`, PROG-4), extended attributes (FS-72),
+    namespaces (`CAP_SYS_ADMIN`, VIEW-12), `ptrace` (PROG-18). What a
+    file's owner and mode decide with `CAP_DAC_OVERRIDE`,
+    `CAP_DAC_READ_SEARCH`, `CAP_FOWNER` and `CAP_FSETID` comes with
+    the permission checks (VIEW-9). `execve` by a process that shares
+    its filesystem state (`LSM_UNSAFE_SHARE`) cannot happen, as decided
+    with VIEW-16.
+  - Tested on the host against models written from getrlimit(2),
+    getpriority(2), sched(7) and mlock(2), over the credentials tests'
+    states with the capability or without (`tests/host/cred_test.zig`),
+    the locked regions against the list's own test
+    (`tests/host/vm_regions_test.zig`), and from ring 3 (`/test/caps`:
+    each call without its capability and with it).

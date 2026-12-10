@@ -66,6 +66,7 @@ const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const kviewids = @import("viewids.zig");
 const kcred = @import("cred.zig");
+const uts = @import("uts.zig");
 const fatfs = @import("fs/fatfs.zig");
 const power = @import("../firmware/power.zig");
 const erofsfs = @import("fs/erofsfs.zig");
@@ -2174,6 +2175,14 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     }
 }
 
+/// Whether a terminal opened for reading (`readable`), or not, may become
+/// the caller's controlling terminal: only one open for reading, or by a
+/// thread with `CAP_SYS_ADMIN` (Linux's `tiocsctty` and
+/// `tty_open_proc_set_tty`).
+fn cttyReadable(readable: bool) bool {
+    return readable or kcred.capable(&thread.current().cred, .sys_admin);
+}
+
 /// `ioctl` on either end of a pseudo-terminal: the terminal's requests
 /// (settings, window size, foreground group, session, what waits), and
 /// the master's own (`TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK`,
@@ -2227,7 +2236,9 @@ fn ptyIoctl(of: *OpenFile, request: u64, arg: u64) u64 {
         },
         abi.TIOC.TIOCSCTTY => {
             if (master) return err(.PERM); // (Linux takes the slave of a master; nothing asks it so)
-            proc.acquirePty(t) catch return err(.PERM);
+            // Another session's only with 1 and `CAP_SYS_ADMIN`, as Linux.
+            const steal = arg == 1 and kcred.capable(&thread.current().cred, .sys_admin);
+            proc.acquirePty(t, steal, cttyReadable(of.readable)) catch return err(.PERM);
             return 0;
         },
         abi.TIOC.TIOCNOTTY => {
@@ -2269,7 +2280,7 @@ fn openPeer(t: *kpty.Pty, flags: u64) u64 {
             error.Locked => err(.IO),
         };
     };
-    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t) catch {};
+    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t, false, cttyReadable(flags & abi.O.ACCMODE != abi.O.WRONLY)) catch {};
     var opened: OpenFile = .{ .kind = .pty_slave, .pty = t, .writable = true };
     return installOpened(p, "", flags, &opened);
 }
@@ -2951,7 +2962,7 @@ noinline fn openPts(n: u32, flags: u64, opened: *OpenFile) ?u64 {
     opened.kind = .pty_slave;
     opened.pty = t;
     opened.writable = true;
-    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t) catch {};
+    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t, false, cttyReadable(flags & abi.O.ACCMODE != abi.O.WRONLY)) catch {};
     return null;
 }
 
@@ -3952,6 +3963,9 @@ fn sysLink(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
 
 fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u64, by_path: bool) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_FOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
+    // A link to a file by its descriptor alone: for a thread with
+    // `CAP_DAC_READ_SEARCH`, as Linux 6.1's `do_linkat` (`ENOENT`).
+    if (flags & abi.AT_EMPTY_PATH != 0 and !kcred.capable(&thread.current().cred, .dac_read_search)) return err(.NOENT);
     var old = switch (Path.fromFollowing(old_dirfd, old_ptr, flags & abi.AT_SYMLINK_FOLLOW != 0)) {
         .path => |p| p,
         .fail => |e| return e,
@@ -5919,10 +5933,16 @@ fn installSocket(sock: *ksocket.Socket, nonblock: bool, cloexec: bool) u64 {
 /// `socket(domain, type, protocol)`: IPv4 (TCP, UDP, ICMP echo), the Unix
 /// domain, route netlink. `EAFNOSUPPORT` for other families (IPv6 is to
 /// come), `EPROTONOSUPPORT` for other types and protocols, `EINVAL` for
-/// unknown flags.
+/// unknown flags; `EPERM` for a raw or packet socket without
+/// `CAP_NET_RAW`.
 fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
-    if (domain != abi.AF.INET and domain != abi.AF.UNIX and domain != abi.AF.NETLINK) return err(.AFNOSUPPORT);
     if (kind & ~@as(u64, abi.SOCK.TYPE_MASK | abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
+    // Raw sockets and packet sockets are not there; one without
+    // `CAP_NET_RAW` is told what Linux tells it first (`packet_create`,
+    // `inet_create`: `EPERM`), one with it that there are none.
+    const raw_ask = domain == abi.AF.PACKET or (domain == abi.AF.INET and kind & abi.SOCK.TYPE_MASK == abi.SOCK.RAW and protocol < 263); // IPPROTO_MAX
+    if (raw_ask and !kcred.capable(&thread.current().cred, .net_raw)) return err(.PERM);
+    if (domain != abi.AF.INET and domain != abi.AF.UNIX and domain != abi.AF.NETLINK) return err(.AFNOSUPPORT);
     if (domain == abi.AF.NETLINK) return netlinkSocket(kind, protocol);
     if (domain == abi.AF.UNIX) {
         if (protocol != 0) return err(.PROTONOSUPPORT);
@@ -8318,8 +8338,10 @@ fn sysGetrusage(who: u64, ptr: u64) u64 {
 /// `getpriority` and `setpriority` for a process (`PRIO_PROCESS`; `who`
 /// 0 is the caller): its nice value, which is kept and reported (as
 /// `20 - nice`, the system call's form) but does not change how the
-/// scheduler treats it. `ESRCH` for no such process; `EINVAL` for
-/// process groups and users, which are not offered.
+/// scheduler treats it. Set as Linux allows (`proc.setNice`): `EPERM`
+/// for another user's process, `EACCES` for a lower value than
+/// `RLIMIT_NICE` allows, both without `CAP_SYS_NICE`. `ESRCH` for no such
+/// process; `EINVAL` for process groups and users, which are not offered.
 fn sysGetpriority(which: u64, who: u64) u64 {
     if (which != abi.PRIO.PROCESS) return err(.INVAL);
     const nice = proc.getNice(who) orelse return err(.SRCH);
@@ -8328,7 +8350,12 @@ fn sysGetpriority(which: u64, who: u64) u64 {
 
 fn sysSetpriority(which: u64, who: u64, prio: u64) u64 {
     if (which != abi.PRIO.PROCESS) return err(.INVAL);
-    return if (proc.setNice(who, @as(i32, @truncate(@as(i64, @bitCast(prio)))))) 0 else err(.SRCH);
+    return switch (proc.setNice(who, @as(i32, @truncate(@as(i64, @bitCast(prio)))))) {
+        .ok => 0,
+        .no_such => err(.SRCH),
+        .not_owner => err(.PERM),
+        .not_allowed => err(.ACCES),
+    };
 }
 
 /// The thread a scheduling call is about: `tid` 0 is the caller, anything
@@ -8367,7 +8394,10 @@ fn sysSchedSetAffinity(tid: u64, size: u64, ptr: u64) u64 {
 /// `sched_getscheduler`, `sched_getparam`, `sched_setscheduler`,
 /// `sched_setparam`: every thread has the policy `SCHED_OTHER` and the
 /// priority 0, and may be given just that. `EINVAL` for another policy or
-/// priority, `ESRCH`, `EFAULT`.
+/// priority, `ESRCH`, `EFAULT`. A real-time policy (`SCHED_FIFO`,
+/// `SCHED_RR`, priority 1 to 99) is asked as Linux asks it first: `EPERM`
+/// without `CAP_SYS_NICE` beyond `RLIMIT_RTPRIO` (`cred.mayRealtime`);
+/// there is no real-time scheduler to give it to otherwise (`EINVAL`).
 fn sysSchedPolicy(comptime call: enum { get_policy, get_param, set_policy, set_param }, f: *const arch.Frame) u64 {
     if (schedTarget(f.rdi)) |e| return e;
     switch (call) {
@@ -8376,6 +8406,13 @@ fn sysSchedPolicy(comptime call: enum { get_policy, get_param, set_policy, set_p
         .set_policy, .set_param => {
             const param_ptr = if (call == .set_policy) f.rdx else f.rsi;
             const priority = fromUser(i32, param_ptr) orelse return err(.FAULT);
+            if (call == .set_policy and (f.rsi == abi.SCHED.FIFO or f.rsi == abi.SCHED.RR)) {
+                if (priority < 1 or priority > 99) return err(.INVAL);
+                const p = thread.current().process.?;
+                const limit = @atomicLoad(u64, &p.other_limits[abi.RLIMIT.RTPRIO].cur, .monotonic);
+                if (!kcred.mayRealtime(&thread.current().cred, limit, false, 0, @intCast(priority))) return err(.PERM);
+                return err(.INVAL);
+            }
             if (call == .set_policy and f.rsi != abi.SCHED.OTHER) return err(.INVAL);
             return if (priority == 0) 0 else err(.INVAL);
         },
@@ -8450,21 +8487,28 @@ fn zeroRead(ptr: u64, count: u64) u64 {
 }
 
 /// `uname`: programs written for Linux ask, and some refuse a kernel that
-/// does not say Linux or that claims a version older than they need.
+/// does not say Linux or that claims a version older than they need. The
+/// host and domain names are the machine's (`uts.zig`).
 fn sysUname(ptr: u64) u64 {
     var u: abi.UtsName = .{};
-    const fields = .{ .{ &u.sysname, "Linux" }, .{ &u.nodename, "myos" }, .{ &u.release, "6.1.0-myos" }, .{ &u.version, "MyOS" }, .{ &u.machine, "x86_64" } };
+    const fields = .{ .{ &u.sysname, "Linux" }, .{ &u.release, "6.1.0-myos" }, .{ &u.version, "MyOS" }, .{ &u.machine, "x86_64" } };
     inline for (fields) |field| @memcpy(field[0][0..field[1].len], field[1]);
+    _ = uts.get(.host, u.nodename[0..uts.MAX]);
+    _ = uts.get(.domain, u.domainname[0..uts.MAX]);
     return if (toUser(ptr, u)) 0 else err(.FAULT);
 }
 
 /// `prlimit64`, `getrlimit` and `setrlimit`: the caller's limits
 /// (`proc.Limits`). The memory limit is `RLIMIT_DATA` (in bytes, whole
 /// pages), the descriptor limit `RLIMIT_NOFILE`, the descendant limit
-/// `RLIMIT_NPROC`; the others are kept and reported as they are set, and
-/// not enforced. A limit may be set up to its ceiling, and the ceiling
-/// lowered and never raised (`EPERM`). `EINVAL` for an unknown resource,
-/// or a value above its ceiling; `ESRCH` for another process; `EFAULT`.
+/// `RLIMIT_NPROC`, and `RLIMIT_MEMLOCK`, `RLIMIT_NICE` and
+/// `RLIMIT_RTPRIO` are asked by `mlock`, `setpriority` and
+/// `sched_setscheduler`; the others are kept and reported as they are
+/// set, and not enforced. A limit may be set up to its ceiling, and the
+/// ceiling lowered, and raised only with `CAP_SYS_RESOURCE` (`EPERM`;
+/// `cred.mayRaiseLimit`), as on Linux; the descriptors' never past
+/// `MAX_FILES`. `EINVAL` for an unknown resource, or a value above its
+/// ceiling; `ESRCH` for another process; `EFAULT`.
 fn sysPrlimit(pid: u64, resource_arg: u64, new: u64, old: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (pid != 0 and pid != p.pid) return err(.SRCH);
@@ -8475,9 +8519,10 @@ fn sysPrlimit(pid: u64, resource_arg: u64, new: u64, old: u64) u64 {
     if (new != 0) {
         const want = fromUser(abi.RLimit, new) orelse return err(.FAULT);
         if (want.cur > want.max) return err(.INVAL);
-        if (want.max > now.max) return err(.PERM);
-        // The descriptor table holds no more than `MAX_FILES`.
+        // The descriptor table holds no more than `MAX_FILES` (Linux's
+        // `nr_open`, for anyone).
         if (resource == abi.RLIMIT.NOFILE and want.max > proc.MAX_FILES) return err(.PERM);
+        if (!kcred.mayRaiseLimit(&thread.current().cred, now.max, want.max)) return err(.PERM);
         if (enforced != null) p.limits.set(resource, want) else p.other_limits[resource] = want;
     }
     if (old != 0 and !toUser(old, now)) return err(.FAULT);
@@ -9021,12 +9066,26 @@ fn sysGetMempolicy(mode_ptr: u64, mask_ptr: u64, maxnode: u64, flags: u64) u64 {
     return 0;
 }
 
-/// `mlock` and `munlock`: memory is never paged out, so there is nothing
-/// to lock; the range only has to be the program's.
-fn sysMlock(addr: u64, len: u64) u64 {
-    if (!user_range.valid(addr, len)) return err(.NOMEM);
+/// `mlock`, `mlock2` (its one flag `MLOCK_ONFAULT`; `EINVAL` for others)
+/// and `munlock`: the range marked locked and counted against
+/// `RLIMIT_MEMLOCK` unless the thread has `CAP_IPC_LOCK`
+/// (`user_memory.lockRange`).
+fn sysMlock(addr: u64, len: u64, flags: u64, on: bool) u64 {
+    if (flags & ~@as(u64, 1) != 0) return err(.INVAL);
     const p = thread.current().process orelse return err(.NOSYS);
-    if (len != 0 and !user_memory.isCovered(p, addr, len)) return err(.NOMEM); // not all mapped
+    return user_memory.lockRange(p, addr, len, on);
+}
+
+/// `sethostname` and `setdomainname`: the machine's name `which`
+/// (`uts.zig`), for a thread with `CAP_SYS_ADMIN` and no view, as
+/// `mount` (`EPERM`); `EINVAL` for a length above 64; `EFAULT`.
+fn sysSetUtsName(which: uts.Which, ptr: u64, len: u64) u64 {
+    if (mayNotPrivileged(.sys_admin)) |e| return e;
+    if (len > uts.MAX) return err(.INVAL);
+    var buf: [uts.MAX]u8 = undefined;
+    const name = buf[0..@intCast(len)];
+    uaccess.copyFromUser(name, ptr) catch return err(.FAULT);
+    uts.set(which, name);
     return 0;
 }
 
@@ -9340,7 +9399,11 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.setfsgid => sysSetfs(.gid, f.rdi),
         Sys.capget => sysCapget(f.rdi, f.rsi),
         Sys.capset => sysCapset(f.rdi, f.rsi),
-        Sys.mlock, Sys.munlock => sysMlock(f.rdi, f.rsi),
+        Sys.mlock => sysMlock(f.rdi, f.rsi, 0, true),
+        Sys.mlock2 => sysMlock(f.rdi, f.rsi, f.rdx, true),
+        Sys.munlock => sysMlock(f.rdi, f.rsi, 0, false),
+        Sys.sethostname => sysSetUtsName(.host, f.rdi, f.rsi),
+        Sys.setdomainname => sysSetUtsName(.domain, f.rdi, f.rsi),
         Sys.kill => sysKill(f.rdi, f.rsi),
         Sys.tgkill => sysTgkill(f.rdi, f.rsi, f.rdx),
         Sys.tkill => sysTkill(f.rdi, f.rsi),

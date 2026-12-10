@@ -472,6 +472,18 @@ fn groupsText(groups_or_none: ?*const cred_mod.Groups) error{OutOfMemory}![]u8 {
     return out.toOwnedSlice(heap.allocator);
 }
 
+/// The lines of `/proc/<pid>/status` on the size of `p`'s memory and how
+/// much of it is locked (`mlock`), on the heap. Apart from `statusText`:
+/// its format takes 32 values at the most, and its frame is at its limit.
+noinline fn vmText(p: *proc.Process) error{OutOfMemory}![]u8 {
+    const size_pages, const locked = blk: {
+        const held = p.mem.lock.acquire();
+        defer p.mem.lock.release(held);
+        break :blk .{ p.mem.regions.accessiblePages(), p.mem.regions.lockedIn(0, std.math.maxInt(u64)) };
+    };
+    return std.fmt.allocPrint(heap.allocator, "VmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t{d} kB\n", .{ size_pages * 4, size_pages * 4, locked / 1024 });
+}
+
 /// `/proc/<pid>/status`, and with `tid` `/proc/<pid>/task/<tid>/status`
 /// (that thread's users and groups; null if it is gone). Not inlined: its formatting of some thirty
 /// values makes a frame that every other generated file would carry.
@@ -479,11 +491,8 @@ noinline fn statusText(p: *proc.Process, tid: ?u64) error{OutOfMemory}!?[]u8 {
     const info = proc.describe(p);
     const u = proc.usage(p, false);
     const sets = signalSets(p);
-    const size_pages = blk: {
-        const held = p.mem.lock.acquire();
-        defer p.mem.lock.release(held);
-        break :blk p.mem.regions.accessiblePages();
-    };
+    const vm_text = try vmText(p);
+    defer heap.allocator.free(vm_text);
     var cpus_buf: [24]u8 = undefined;
     const cpu_list = std.mem.trimEnd(u8, cpuinfo.rangeList(&cpus_buf, percpu.count()), "\n");
     // The process's are its main thread's, as Linux shows its leader's.
@@ -498,7 +507,7 @@ noinline fn statusText(p: *proc.Process, tid: ?u64) error{OutOfMemory}!?[]u8 {
     var name_buf: [16]u8 = undefined;
     const n_cpus = percpu.count();
     const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
-    return try std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\n{s}Seccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
+    return try std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\n{s}VmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\n{s}Seccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
         threadComm(p, tid orelse p.pid, &name_buf), info.state,
         switch (info.state) {
             'R' => "running",
@@ -510,7 +519,7 @@ noinline fn statusText(p: *proc.Process, tid: ?u64) error{OutOfMemory}!?[]u8 {
         info.ppid,
         cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[3], // the filesystem's last
         cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[3],
-        p.files.len,     groups_text,      size_pages * 4,                                       size_pages * 4,
+        p.files.len,     groups_text,      vm_text,
         u.max_pages * 4, p.pages * 4,      p.pages * 4,                                          p.pages * 4,
         info.threads,    p.signals_queued, p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic),
         sets.ignored,    sets.caught,      caps_text,                                            mask,
@@ -650,8 +659,11 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
         .sys_ostype => return heap.allocator.dupe(u8, "Linux\n"),
         .sys_osrelease => return heap.allocator.dupe(u8, "6.1.0-myos\n"),
         .sys_version => return heap.allocator.dupe(u8, "MyOS\n"),
-        .sys_hostname => return heap.allocator.dupe(u8, "myos\n"),
-        .sys_domainname => return heap.allocator.dupe(u8, "\n"),
+        .sys_hostname, .sys_domainname => {
+            var buf: [@import("uts.zig").MAX]u8 = undefined;
+            const n = @import("uts.zig").get(if (file == .sys_hostname) .host else .domain, &buf);
+            return std.fmt.allocPrint(heap.allocator, "{s}\n", .{buf[0..n]});
+        },
         .sys_cap_last_cap => return std.fmt.allocPrint(heap.allocator, "{d}\n", .{cred_mod.LAST_CAP}),
         .sys_port_range => {
             const tcp = @import("net/packet.zig").tcp;

@@ -305,8 +305,7 @@ pub const Sys = struct {
     pub const pivot_root = 155;
     /// `reboot(magic1, magic2, cmd, arg)`: restart, halt or power off the
     /// machine. The magic numbers and the commands are Linux's, and only
-    /// user 0 may call it (as Linux's `CAP_SYS_BOOT` is, until the
-    /// profiles say who). The filesystems are synced and unmounted and the
+    /// a thread with `CAP_SYS_BOOT` may call it, as on Linux. The filesystems are synced and unmounted and the
     /// network's lease given back before the firmware ends the machine;
     /// Linux leaves that to the caller, MyOS does it here.
     pub const reboot = 169;
@@ -334,9 +333,16 @@ pub const Sys = struct {
     /// (`CapHeader`, `CapData`).
     pub const capget = 125;
     pub const capset = 126;
-    /// `mlock(addr, length) -> 0` and `munlock`: memory is never paged out.
+    /// `mlock(addr, length) -> 0` and `munlock`: the pages marked locked
+    /// and counted against `RLIMIT_MEMLOCK` (memory is never paged out);
+    /// `mlock2` with its one flag, `MLOCK_ONFAULT`.
     pub const mlock = 149;
     pub const munlock = 150;
+    pub const mlock2 = 325;
+    /// `sethostname(name, len)` and `setdomainname`: the machine's names
+    /// that `uname` says (`CAP_SYS_ADMIN`).
+    pub const sethostname = 170;
+    pub const setdomainname = 171;
     /// `prctl(option, ...)`: the options of `PR`; others `EINVAL`.
     pub const prctl = 157;
     /// `arch_prctl(code, addr)`: get or set the thread's FS or GS base (`ARCH`).
@@ -819,6 +825,8 @@ pub const MAP = struct {
     pub const ANONYMOUS = 0x20;
     /// Ignored, as on Linux.
     pub const DENYWRITE = 0x0800;
+    /// Locked from the start (`mlock`'s limit and capability).
+    pub const LOCKED = 0x2000;
     pub const NORESERVE = 0x4000;
     pub const STACK = 0x20000;
     pub const FIXED_NOREPLACE = 0x100000;
@@ -996,8 +1004,11 @@ pub const RLIMIT = struct {
     pub const STACK = 3;
     pub const NPROC = 6;
     pub const NOFILE = 7;
+    pub const MEMLOCK = 8;
     pub const AS = 9;
     pub const SIGPENDING = 11;
+    pub const NICE = 13;
+    pub const RTPRIO = 14;
     /// The number of resources (`RLIM_NLIMITS`).
     pub const COUNT = 16;
 };
@@ -1406,6 +1417,7 @@ pub const AF = struct {
     pub const INET = 2;
     pub const INET6 = 10;
     pub const NETLINK = 16;
+    pub const PACKET = 17;
 };
 
 /// Socket types, and the flags `socket` and `accept4` take with them.

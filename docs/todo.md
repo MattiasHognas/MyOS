@@ -23,7 +23,7 @@ needed*.
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-22, VIEW-23, VIEW-24)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -784,7 +784,11 @@ Next free id: FS-107
   of its own beside the inode) when a program needs one:
   `security.capability` for a program given a capability instead of
   setuid (`ping` on Debian, with VIEW-9), `user.*` for a desktop's
-  file manager.
+  file manager. Who may set which, as Linux's `xattr_permission`:
+  `trusted.*` only with `CAP_SYS_ADMIN` (and not read without it),
+  `security.capability` with `CAP_SETFCAP`, `user.*` on files and
+  directories by write permission (in a sticky directory, its owner or
+  `CAP_FOWNER`).
 - [ ] **FS-90 A tree node not in memory is read from the top of the
   call, not under it.** The deepest paths of the kernel stack all end the
   same way: a call into myfs through the overlay finds a node of the
@@ -859,7 +863,7 @@ Next free id: FS-107
 
 ## Networking
 
-Next free id: NET-26
+Next free id: NET-27
 
 *Planned*
 
@@ -978,10 +982,18 @@ Next free id: NET-26
 - [ ] **NET-18 Netlink between programs** (a message to another socket's port, to
   a group) and other netlink families (`NETLINK_KOBJECT_UEVENT`,
   `NETLINK_AUDIT`, ...): `ECONNREFUSED`, `EPERM` and `EPROTONOSUPPORT` now.
+- [ ] **NET-26 Raw and packet sockets**: `socket(AF_INET, SOCK_RAW)` and
+  `AF_PACKET` are `EPERM` without `CAP_NET_RAW`, as on Linux, and with
+  it there are none (`EPROTONOSUPPORT`, `EAFNOSUPPORT`). `ping` needs
+  neither (an ICMP datagram socket, anyone's); a DHCP client of
+  Debian's (`dhclient`, `udhcpc`), `tcpdump` and `traceroute -I` need
+  them. When one of those is run: a raw IPv4 socket that gets the
+  packets of its protocol and sends with or without `IP_HDRINCL`, and a
+  packet socket on an interface, both for a thread with `CAP_NET_RAW`.
 
 ## Memory and scheduling
 
-Next free id: MEM-9
+Next free id: MEM-12
 
 *When needed*
 
@@ -1049,6 +1061,37 @@ Next free id: MEM-9
     [decisions](decisions.md)): PCID needs a flush generation per address
     space and a tag cache per CPU, for a gain that has to show in a
     workload of many processes on few CPUs first.
+- [ ] **MEM-9 Setting the clock**: `settimeofday`, `clock_settime`
+  (`CLOCK_REALTIME`), `adjtimex` and `clock_adjtime` are not there
+  (`ENOSYS`); the wall clock is the firmware's at boot plus the
+  monotonic one (`clock.wall_offset_ns`). To do when a program sets the
+  time (an NTP client, `date -s`): the offset changed under a lock, the
+  vDSO's copy of it with it (`clock.vdsoState`), timers on
+  `CLOCK_REALTIME` with an absolute time (`clock_nanosleep` with
+  `TIMER_ABSTIME`) looked at again; each call refused without
+  `CAP_SYS_TIME` (`EPERM`) as Linux, `adjtimex` reading for anyone.
+- [ ] **MEM-10 Real-time and other scheduling policies**: every thread
+  is `SCHED_OTHER`; `SCHED_FIFO` and `SCHED_RR` are asked as Linux asks
+  them (`EPERM` without `CAP_SYS_NICE` past `RLIMIT_RTPRIO`) and then
+  refused (`EINVAL`), `sched_get_priority_max` says nothing of them,
+  and `SCHED_BATCH`, `SCHED_IDLE`, `SCHED_RESET_ON_FORK` and
+  `sched_setattr` are `EINVAL`. When a program needs them (PipeWire and
+  `rtkit` ask for real-time threads, and go on without): the policies in
+  the scheduler, with Linux's rules for leaving one
+  (`user_check_sched_setscheduler`, `cred.mayRealtime`) and
+  `RLIMIT_RTTIME`.
+- [ ] **MEM-11 `mlockall`, `munlockall` and pages made at `mlock`**:
+  `mlock`, `mlock2`, `munlock`, `MAP_LOCKED` and a locked mapping that
+  `mremap` grows are counted against `RLIMIT_MEMLOCK` as Linux's
+  (`Region.locked`); `mlockall` and `munlockall` are not there
+  (`ENOSYS`), and a lock does not make its pages at once (memory is
+  never paged out, but a page not yet touched can still fail to be
+  had). To do when a program locks all its memory (`cryptsetup`, a
+  real-time audio server): `MCL_CURRENT` over every region,
+  `MCL_FUTURE` marking what `mmap`, `brk` and the stack's growth make
+  from then on (`EAGAIN` past the limit, as Linux's
+  `mlock_future_ok`), `MCL_ONFAULT`; and the pages of a locked range
+  made at the call, as Linux's `populate_vma_page_range`.
 
 ## Views, rights and profiles
 
@@ -1232,10 +1275,17 @@ Linux) or the view's (said in one place).
        `cred.capable`; the filesystem user and groups).
     2. The walk's search permission on each directory, `open`'s read
        and write, making and removing in a directory (write and search;
-       the sticky bit of `/tmp`), `rename`, `truncate`, `utimensat`.
+       the sticky bit of `/tmp`, whose others' names only the owner or
+       `CAP_FOWNER` removes), `rename`, `truncate`, `utimensat` (times
+       of one's own only, or `CAP_FOWNER`; now with write permission).
     3. `execve`'s execute bit; `chmod` (the owner or `CAP_FOWNER`;
-       set-group-ID cleared for a group the caller is not in);
-       set-group-ID directories (the group and the bit passed on).
+       set-group-ID cleared for a group the caller is not in, unless
+       `CAP_FSETID`); set-group-ID directories (the group and the bit
+       passed on); `O_NOATIME` (the owner or `CAP_FOWNER`, `EPERM`);
+       Debian's `fs.protected_hardlinks` and `protected_symlinks` (a
+       hard link to another's file only with read and write permission
+       or `CAP_FOWNER`; a link in a sticky directory followed only by
+       its owner or the directory's).
     4. `/proc/<pid>`: its generated files owned by the process's
        effective user (today user 0's: only its directories follow
        it), and what Linux reads only with `ptrace`'s permission
@@ -1285,30 +1335,6 @@ Linux) or the view's (said in one place).
     by `nobody` gets `CAP_NET_RAW` from its file, and the `userland`
     scenario installs `iputils-ping` and `libcap2-bin` to show both (a
     change of the archive, tools/archive/names.txt).
-- [ ] **VIEW-22 Every privilege Linux asks by capability**: VIEW-17
-  made the checks that were "effective user 0" ask for their capability
-  (`CAP_SYS_ADMIN` for `mount`, `umount2`, `pivot_root` and
-  `BLKFLSBUF`, `CAP_SYS_CHROOT`, `CAP_SYS_BOOT`, `CAP_MKNOD`,
-  `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` for a port below 1024,
-  `CAP_DAC_OVERRIDE` for writing a disk, `CAP_CHOWN`, `CAP_KILL`,
-  `CAP_SETUID`, `CAP_SETGID`). What Linux decides by a capability and
-  MyOS otherwise yet, each to be asked as Linux asks it, where MyOS has
-  the call: a hard limit raised (refused to every process today;
-  `CAP_SYS_RESOURCE`), a lower nice value and real-time scheduling
-  (allowed to every process today; `CAP_SYS_NICE`), setting the clock
-  (`CAP_SYS_TIME`), `sethostname` (`CAP_SYS_ADMIN`), `mlock` beyond its
-  limit (`CAP_IPC_LOCK`), raw sockets (`CAP_NET_RAW`, when there are any:
-  `ping` uses an ICMP datagram socket, which any process may have, as
-  Linux allows with `ping_group_range` open).
-  - Decided 2026-12-10 (VIEW-16): `execve` by a process that shares its
-    filesystem state with another (`CLONE_FS` outside its thread group,
-    Linux's `LSM_UNSAFE_SHARE`) cannot happen: such a `clone` gives the
-    child a copy of the working directory, root and mask, as `CLONE_VM`
-    gives a copy of the memory. When it is shared for real, the rule
-    comes with it.
-  - *Done when*: LTP's capability cases (`capget`, `capset`, `prctl`'s
-    and the `cap_bounds` and `filecaps` ones that fit) pass, and each
-    call above refuses a caller without its capability as Linux.
 
 *When needed*
 
@@ -1428,7 +1454,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-41
+Next free id: PROG-42
 
 *Planned*
 
@@ -1649,8 +1675,9 @@ Next free id: PROG-41
   could not and goes on), and D-Bus's `test-dbus-daemon` skips its
   `/fd-limit/session` and `/fd-limit/system` cases for it (`userland`
   scenario, 2026-12-10). The table grows by doubling, so a larger
-  ceiling costs only the processes that use it; raising a hard limit by
-  its capability is VIEW-22's.
+  ceiling costs only the processes that use it. A hard limit is raised
+  with `CAP_SYS_RESOURCE` (since 2026-12-10), up to `MAX_FILES` for
+  this one.
   - *Done when*: the hard limit is 4096 by default, can be raised to
     `nr_open` with `CAP_SYS_RESOURCE` (`EPERM` without), the table holds
     what the limit allows, and those two cases of `test-dbus-daemon`
@@ -1759,7 +1786,18 @@ Next free id: PROG-41
 - [ ] **PROG-4 Other processes' threads**: `tgkill`, `rt_tgsigqueueinfo` and the
   `sched_*` calls on a thread of another process, as Linux allows (today
   `ESRCH`: `syscall.zig`, `schedTarget`, `sysTgkill`), within what the
-  caller's view lets it see.
+  caller's view lets it see. Whom: `kill`'s rule for the signals
+  (`cred.maySignal`); for `sched_setaffinity`, `sched_setscheduler` and
+  `sched_setparam` the caller's effective user the target's real or
+  effective one, or `CAP_SYS_NICE` (`cred.mayReschedule`, which
+  `setpriority` asks already), as Linux's `check_same_owner`.
+- [ ] **PROG-41 `prlimit64` of another process**: `ESRCH` today for
+  any process but the caller (`prlimit -p`, and `systemd` reading a
+  service's limits, use it). Linux allows it when the caller's real
+  user is the target's real, effective and saved user, and its real
+  group likewise, or it has `CAP_SYS_RESOURCE`
+  (`check_prlimit_permission`); a change of another process's limits
+  made under a lock the target's own reads of them take too.
 - [ ] **PROG-18 `ptrace`**: none today, so `strace` and `gdb` do not run
   on MyOS. `PTRACE_TRACEME`, `PTRACE_SEIZE` and `PTRACE_ATTACH` (whom a
   process may trace is VIEW-9's and the view's), stops at system calls

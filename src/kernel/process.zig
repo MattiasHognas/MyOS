@@ -458,6 +458,11 @@ const default_other_limits = blk: {
     // Signals queued at once (Linux sizes it by the machine's memory, to
     // thousands; each takes 136 bytes here).
     all[abi.RLIMIT.SIGPENDING] = .{ .cur = 1024, .max = 1024 };
+    // Linux's defaults (`INIT_RLIMITS`): 8 MiB of memory locked, no
+    // lower nice value and no real-time priority but by capability.
+    all[abi.RLIMIT.MEMLOCK] = .{ .cur = 8 << 20, .max = 8 << 20 };
+    all[abi.RLIMIT.NICE] = .{ .cur = 0, .max = 0 };
+    all[abi.RLIMIT.RTPRIO] = .{ .cur = 0, .max = 0 };
     break :blk all;
 };
 
@@ -607,13 +612,29 @@ pub fn getNice(pid: u64) ?i8 {
     return @atomicLoad(i8, &p.nice, .monotonic);
 }
 
+pub const NiceResult = enum { ok, no_such, not_owner, not_allowed };
+
 /// Set the nice value of the process `pid` (0: the caller), clamped to
-/// -20..19 as on Linux. False if there is no such process.
-pub fn setNice(pid: u64, nice: i64) bool {
-    const p = if (pid == 0) thread.current().process.? else findRetained(pid) orelse return false;
+/// -20..19 as on Linux, if the calling thread may (Linux's
+/// `set_one_prio`): `not_owner` (`EPERM`) for another user's process
+/// (`cred.mayReschedule`), `not_allowed` (`EACCES`) for a lower value
+/// than the target's `RLIMIT_NICE` allows without `CAP_SYS_NICE`
+/// (`cred.mayNice`).
+pub fn setNice(pid: u64, nice_arg: i64) NiceResult {
+    const me = thread.current();
+    const p = if (pid == 0) me.process.? else findRetained(pid) orelse return .no_such;
     defer if (pid != 0) release(p);
-    @atomicStore(i8, &p.nice, @intCast(std.math.clamp(nice, -20, 19)), .monotonic);
-    return true;
+    const nice: i8 = @intCast(std.math.clamp(nice_arg, -20, 19));
+    if (pid != 0 and p != me.process.?) {
+        const target = credOf(p);
+        if (!cred_mod.mayReschedule(&me.cred, &target)) return .not_owner;
+    }
+    const limit = @atomicLoad(u64, &p.other_limits[abi.RLIMIT.NICE].cur, .monotonic);
+    var now = @atomicLoad(i8, &p.nice, .monotonic);
+    while (true) {
+        if (!cred_mod.mayNice(&me.cred, limit, now, nice)) return .not_allowed;
+        now = @cmpxchgWeak(i8, &p.nice, now, nice, .monotonic, .monotonic) orelse return .ok;
+    }
 }
 
 /// The run time (in TSC cycles, a running slice counted so far), waiting
@@ -1416,14 +1437,21 @@ pub const AcquireError = error{ NotLeader, HasOne, Taken };
 /// slave without `O_NOCTTY`, which ignores the errors): the caller must
 /// lead a session that has none, and `t` must be no other session's.
 /// Its group becomes the foreground. Already its own: nothing to do.
-pub fn acquirePty(t: *pty.Pty) AcquireError!void {
+/// With `steal` (`TIOCSCTTY` with 1 by a thread with `CAP_SYS_ADMIN`,
+/// as Linux's `tiocsctty`) another session's is taken from it: none of
+/// its processes has it any more. `readable` false (the descriptor not
+/// open for reading, without `CAP_SYS_ADMIN`) refuses it besides
+/// (`error.Taken`, Linux's `EPERM`).
+pub fn acquirePty(t: *pty.Pty, steal: bool, readable: bool) AcquireError!void {
     const me = thread.current().process.?;
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
     if (me.ctty == t) return;
     if (me.pid != me.sid) return error.NotLeader;
     if (me.ctty != null) return error.HasOne;
-    if (t.session != 0) return error.Taken;
+    if (t.session != 0 and !steal) return error.Taken;
+    if (!readable) return error.Taken;
+    if (t.session != 0) detachPtyLocked(t);
     t.session = me.sid;
     t.foreground = me.pgid;
     me.ctty = t; // (its children from now on have it too)
@@ -2149,6 +2177,8 @@ noinline fn copyMemory(parent: *Process, root: u64, mem: *user_memory.UserMemory
                 // What `MADV_DONTFORK` left out is not the child's at all.
                 const leave_out = mem.regions.anyDontFork();
                 if (leave_out) mem.regions.dropDontFork();
+                // Locks are the parent's alone (mlock(2): not inherited).
+                mem.regions.unlockAll();
                 mem.regions.holdAll(); // the child's regions hold what the parent's do (memory objects)
                 mem.brk_start = parent.mem.brk_start;
                 mem.brk_end = parent.mem.brk_end;

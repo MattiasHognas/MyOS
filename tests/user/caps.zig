@@ -19,6 +19,15 @@
 //!   capability given up does not come back by `execve`.
 //! - The secure bits (`PR_SET_SECUREBITS`): a locked bit stays.
 //! - `setfsuid`: the files' capabilities follow the filesystem user.
+//! - What else Linux asks by a capability, each without it and with it:
+//!   a hard limit raised (`CAP_SYS_RESOURCE`); a lower nice value within
+//!   `RLIMIT_NICE`, another user's process (`CAP_SYS_NICE`); a real-time
+//!   policy within `RLIMIT_RTPRIO` (`CAP_SYS_NICE`); `mlock`, `mlock2`
+//!   and `MAP_LOCKED` within `RLIMIT_MEMLOCK` (`CAP_IPC_LOCK`); raw and
+//!   packet sockets (`CAP_NET_RAW`); `sethostname` and `setdomainname`,
+//!   and another session's terminal taken by `TIOCSCTTY`
+//!   (`CAP_SYS_ADMIN`); `linkat` by a descriptor alone
+//!   (`CAP_DAC_READ_SEARCH`); a mapping below 64 KiB (`CAP_SYS_RAWIO`).
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -160,6 +169,13 @@ pub fn main() noreturn {
     run(noNewPrivs);
     run(securebits);
     run(filesystemCaps);
+    run(limits);
+    run(nice);
+    run(realtime);
+    run(locking);
+    run(rawSockets);
+    run(names);
+    run(stealTerminal);
     lib.exit(0);
 }
 
@@ -365,5 +381,255 @@ fn filesystemCaps() noreturn {
     const s = mine();
     expect(s.e & bit(CAP_CHOWN) == 0 and s.e & bit(CAP_SETUID) != 0 and s.p == ALL, 121);
     expect(lib.syscall(Sys.setfsuid, 0, 0, 0) == 1000 and mine().e == ALL, 122);
+    lib.exit(0);
+}
+
+// What else Linux asks by a capability. Each part drops the capability
+// from the effective set (it stays permitted), to be refused as any
+// other user, and takes it back.
+
+const CAP_DAC_READ_SEARCH = 2;
+const CAP_IPC_LOCK = 14;
+const CAP_SYS_RAWIO = 17;
+const CAP_SYS_NICE = 23;
+const CAP_SYS_RESOURCE = 24;
+
+const ENOENT = lib.err(.NOENT);
+const ENOMEM = lib.err(.NOMEM);
+const EAGAIN = lib.err(.AGAIN);
+const ENOTTY = lib.err(.NOTTY);
+const INF = abi.RLIM_INFINITY;
+const AT_FDCWD: u64 = @bitCast(@as(i64, -100));
+const AT_EMPTY_PATH = 0x1000;
+
+/// Every capability effective but `cap`.
+fn without(cap: u6) bool {
+    return capset(ALL & ~bit(cap), ALL, 0) == 0;
+}
+
+/// Every capability effective again.
+fn withAll() bool {
+    return capset(ALL, ALL, 0) == 0;
+}
+
+fn getLimit(resource: u64) abi.RLimit {
+    var r: abi.RLimit = .{ .cur = 7, .max = 7 };
+    _ = lib.syscall(Sys.getrlimit, resource, @intFromPtr(&r), 0);
+    return r;
+}
+
+fn setLimit(resource: u64, cur: u64, max: u64) u64 {
+    const r: abi.RLimit = .{ .cur = cur, .max = max };
+    return lib.syscall(Sys.setrlimit, resource, @intFromPtr(&r), 0);
+}
+
+fn limits() noreturn {
+    // Linux's defaults: 8 MiB locked, no lower nice value, no real-time
+    // priority.
+    const ml = getLimit(abi.RLIMIT.MEMLOCK);
+    expect(ml.cur == 8 << 20 and ml.max == 8 << 20, 130);
+    const ni = getLimit(abi.RLIMIT.NICE);
+    const rt = getLimit(abi.RLIMIT.RTPRIO);
+    expect(ni.cur == 0 and ni.max == 0 and rt.cur == 0 and rt.max == 0, 131);
+    // Lowered by anyone; raised again only with CAP_SYS_RESOURCE.
+    const CORE = 4;
+    expect(without(CAP_SYS_RESOURCE) and setLimit(CORE, 0, 4096) == 0, 132);
+    expect(setLimit(CORE, 4096, 4096) == 0 and setLimit(CORE, 0, 8192) == EPERM, 133);
+    expect(setLimit(abi.RLIMIT.NOFILE, 64, 64) == 0 and setLimit(abi.RLIMIT.NOFILE, 64, 128) == EPERM, 134);
+    expect(withAll() and setLimit(CORE, INF, INF) == 0 and getLimit(CORE).max == INF, 135);
+    expect(setLimit(abi.RLIMIT.NOFILE, 128, 1024) == 0, 136);
+    // The descriptors' ceiling is MyOS's table, for anyone.
+    expect(setLimit(abi.RLIMIT.NOFILE, 128, 1025) == EPERM, 137);
+    lib.exit(0);
+}
+
+fn getNice(pid: u64) u64 {
+    return lib.syscall(Sys.getpriority, 0, pid, 0);
+}
+
+fn setNice(pid: u64, value: i64) u64 {
+    return lib.syscall(Sys.setpriority, 0, pid, @bitCast(value));
+}
+
+var path_text: [64]u8 = undefined;
+
+/// Whether `/proc/<pid>/status` holds `text`.
+fn statusOfHas(pid: u64, text: []const u8) bool {
+    const path = std.fmt.bufPrintSentinel(&path_text, "/proc/{d}/status", .{pid}, 0) catch return false;
+    return fileHas(path.ptr, text);
+}
+
+fn nice() noreturn {
+    expect(without(CAP_SYS_NICE), 140);
+    // Up is always allowed; down not, with RLIMIT_NICE at 0 (EACCES).
+    expect(setNice(0, 5) == 0 and getNice(0) == 15, 141);
+    expect(setNice(0, 0) == EACCES and getNice(0) == 15, 142);
+    // RLIMIT_NICE 20 allows down to 0 and no lower.
+    expect(setLimit(abi.RLIMIT.NICE, 20, 20) == 0, 143);
+    expect(setNice(0, 0) == 0 and setNice(0, -1) == EACCES and getNice(0) == 20, 144);
+    // Another user's process: EPERM, whatever the value.
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        _ = lib.syscall(Sys.setresuid, 1000, 1000, 1000);
+        while (true) _ = lib.syscall(Sys.pause, 0, 0, 0);
+    }
+    const user1000 = "\nUid:\t1000\t1000\t1000\t1000\n";
+    var tries: usize = 0;
+    while (tries < 100_000 and !statusOfHas(child, user1000)) : (tries += 1) _ = lib.syscall(Sys.sched_yield, 0, 0, 0);
+    expect(statusOfHas(child, user1000), 145);
+    expect(setNice(child, 10) == EPERM and getNice(child) == 20, 146);
+    // With CAP_SYS_NICE: another user's, and below the limit.
+    expect(withAll() and setNice(child, 10) == 0 and getNice(child) == 10, 147);
+    expect(setNice(0, -20) == 0 and getNice(0) == 40, 148);
+    _ = lib.syscall(Sys.kill, child, 9, 0);
+    _ = wait(child);
+    lib.exit(0);
+}
+
+fn setScheduler(policy: u64, priority: i32) u64 {
+    return lib.syscall(Sys.sched_setscheduler, 0, policy, @intFromPtr(&priority));
+}
+
+fn realtime() noreturn {
+    const FIFO = abi.SCHED.FIFO;
+    const RR = abi.SCHED.RR;
+    // A priority out of range is EINVAL for anyone, first.
+    expect(setScheduler(FIFO, 0) == EINVAL and setScheduler(RR, 100) == EINVAL, 150);
+    // RLIMIT_RTPRIO 0 and no CAP_SYS_NICE: EPERM, as on Linux.
+    expect(without(CAP_SYS_NICE) and setScheduler(FIFO, 1) == EPERM and setScheduler(RR, 99) == EPERM, 151);
+    // Within RLIMIT_RTPRIO it would be allowed: there is no real-time
+    // scheduler to give it to (EINVAL); above it, EPERM.
+    expect(setLimit(abi.RLIMIT.RTPRIO, 50, 50) == 0, 152);
+    expect(setScheduler(FIFO, 50) == EINVAL and setScheduler(FIFO, 51) == EPERM, 153);
+    expect(withAll() and setScheduler(FIFO, 99) == EINVAL, 154);
+    // SCHED_OTHER stays everyone's.
+    expect(without(CAP_SYS_NICE) and setScheduler(abi.SCHED.OTHER, 0) == 0, 155);
+    lib.exit(0);
+}
+
+fn mlock(addr: u64, len: u64) u64 {
+    return lib.syscall(Sys.mlock, addr, len, 0);
+}
+
+fn munlock(addr: u64, len: u64) u64 {
+    return lib.syscall(Sys.munlock, addr, len, 0);
+}
+
+fn locking() noreturn {
+    const P = 4096;
+    const rw = abi.PROT.READ | abi.PROT.WRITE;
+    const m = lib.mmap(0, 8 * P, rw, 0);
+    expect(!lib.isError(m), 160);
+    // User 0, with CAP_IPC_LOCK: past the limit, and VmLck says it.
+    expect(mlock(m, 8 * P) == 0 and statusHas("\nVmLck:\t32 kB\n"), 161);
+    expect(munlock(m, 8 * P) == 0 and statusHas("\nVmLck:\t0 kB\n"), 162);
+    expect(setLimit(abi.RLIMIT.MEMLOCK, 2 * P, 2 * P) == 0 and mlock(m, 8 * P) == 0, 163);
+    expect(munlock(m, 8 * P) == 0, 164);
+    // Without it: two pages and not three; a page locked twice counts
+    // once; a part of a page is the whole page.
+    expect(without(CAP_IPC_LOCK), 165);
+    expect(mlock(m, 2 * P) == 0 and mlock(m + P, P) == 0 and statusHas("\nVmLck:\t8 kB\n"), 166);
+    expect(mlock(m + 2 * P, 1) == ENOMEM and mlock(m, 3 * P) == ENOMEM, 167);
+    expect(munlock(m, P) == 0 and mlock(m + 5 * P + 100, 10) == 0 and statusHas("\nVmLck:\t8 kB\n"), 168);
+    // Not mapped: ENOMEM; mlock2's one flag.
+    expect(munlock(m, 8 * P) == 0 and lib.munmap(m + 7 * P, P) == 0 and mlock(m + 6 * P, 2 * P) == ENOMEM, 169);
+    expect(lib.syscall(Sys.mlock2, m, P, 2) == EINVAL and lib.syscall(Sys.mlock2, m, P, 1) == 0, 170);
+    // A child has nothing locked.
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) lib.exit(if (statusHas("\nVmLck:\t0 kB\n")) 0 else 1);
+    expect(wait(child) == 0 and statusHas("\nVmLck:\t4 kB\n"), 171);
+    // MAP_LOCKED: within the limit, then EAGAIN past it.
+    const locked = lib.mmap(0, P, rw, abi.MAP.LOCKED);
+    expect(!lib.isError(locked) and statusHas("\nVmLck:\t8 kB\n"), 172);
+    expect(lib.mmap(0, P, rw, abi.MAP.LOCKED) == EAGAIN, 173);
+    // A limit of 0: EPERM for mlock and MAP_LOCKED; munlock still goes.
+    expect(setLimit(abi.RLIMIT.MEMLOCK, 0, 0) == 0, 174);
+    expect(mlock(m, P) == EPERM and lib.mmap(0, P, rw, abi.MAP.LOCKED) == EPERM and munlock(m, 7 * P) == 0, 175);
+    expect(withAll() and mlock(m, P) == 0, 176);
+    lib.exit(0);
+}
+
+fn rawSockets() noreturn {
+    const RAW = abi.SOCK.RAW;
+    expect(without(CAP_NET_RAW), 180);
+    expect(lib.syscall(Sys.socket, abi.AF.INET, RAW, 1) == EPERM and lib.syscall(Sys.socket, abi.AF.PACKET, RAW, 0) == EPERM, 181);
+    // The ICMP datagram socket `ping` uses is anyone's.
+    const echo = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM, 1);
+    expect(!lib.isError(echo), 182);
+    _ = lib.close(echo);
+    // With it: there are none (Linux would make one).
+    expect(withAll() and lib.syscall(Sys.socket, abi.AF.INET, RAW, 1) == lib.err(.PROTONOSUPPORT), 183);
+    expect(lib.syscall(Sys.socket, abi.AF.PACKET, RAW, 0) == lib.err(.AFNOSUPPORT), 184);
+    lib.exit(0);
+}
+
+fn names() noreturn {
+    // The domain name, which nothing else reads; the host name set to
+    // what it is.
+    var u: abi.UtsName = .{};
+    expect(lib.syscall(Sys.uname, @intFromPtr(&u), 0, 0) == 0 and std.mem.eql(u8, std.mem.sliceTo(&u.nodename, 0), "myos"), 190);
+    expect(without(CAP_SYS_ADMIN) and lib.syscall(Sys.setdomainname, @intFromPtr("caps"), 4, 0) == EPERM, 191);
+    expect(lib.syscall(Sys.sethostname, @intFromPtr("myos"), 4, 0) == EPERM, 192);
+    // Set and read back: a name of this process's own, made again while
+    // another copy of this program (the suite runs two at once) has put
+    // its own there meanwhile.
+    expect(withAll(), 193);
+    var own_buf: [16]u8 = undefined;
+    var file_buf: [17]u8 = undefined;
+    const pid = lib.syscall(Sys.getpid, 0, 0, 0);
+    const own = std.fmt.bufPrint(&own_buf, "caps{d}", .{pid}) catch unreachable;
+    const in_file = std.fmt.bufPrint(&file_buf, "{s}\n", .{own}) catch unreachable;
+    var seen = false;
+    var tries: usize = 0;
+    while (!seen and tries < 1000) : (tries += 1) {
+        expect(lib.syscall(Sys.setdomainname, @intFromPtr(own.ptr), own.len, 0) == 0, 194);
+        seen = lib.syscall(Sys.uname, @intFromPtr(&u), 0, 0) == 0 and std.mem.eql(u8, std.mem.sliceTo(&u.domainname, 0), own) and
+            fileHas("/proc/sys/kernel/domainname", in_file);
+    }
+    expect(seen, 195);
+    var long: [65]u8 = @splat('a');
+    expect(lib.syscall(Sys.sethostname, @intFromPtr(&long), 65, 0) == EINVAL, 196);
+    expect(lib.syscall(Sys.sethostname, @intFromPtr("myos"), 4, 0) == 0 and fileHas("/proc/sys/kernel/hostname", "myos\n"), 197);
+    // Back to none, as it was.
+    expect(lib.syscall(Sys.setdomainname, @intFromPtr(&long), 0, 0) == 0, 198);
+    // linkat by a descriptor alone: CAP_DAC_READ_SEARCH (ENOENT).
+    const fd = lib.open("/etc/motd");
+    expect(!lib.isError(fd), 201);
+    expect(without(CAP_DAC_READ_SEARCH) and lib.syscall6(Sys.linkat, fd, @intFromPtr(""), AT_FDCWD, @intFromPtr("/tmp/caps-link"), AT_EMPTY_PATH, 0) == ENOENT, 202);
+    // Below 64 KiB: CAP_SYS_RAWIO (EPERM); MyOS maps nothing there.
+    const rw = abi.PROT.READ | abi.PROT.WRITE;
+    expect(without(CAP_SYS_RAWIO) and lib.mmap(0x1000, 4096, rw, abi.MAP.FIXED) == EPERM, 203);
+    expect(withAll() and lib.mmap(0x1000, 4096, rw, abi.MAP.FIXED) == ENOMEM, 204);
+    lib.exit(0);
+}
+
+fn stealTerminal() noreturn {
+    const m = lib.syscall6(Sys.openat, AT_FDCWD, @intFromPtr("/dev/ptmx"), abi.O.RDWR | abi.O.NOCTTY, 0, 0, 0);
+    expect(!lib.isError(m), 210);
+    const unlock: i32 = 0;
+    expect(lib.syscall(Sys.ioctl, m, abi.TIOC.TIOCSPTLCK, @intFromPtr(&unlock)) == 0, 211);
+    const s = lib.syscall(Sys.ioctl, m, abi.TIOC.TIOCGPTPEER, abi.O.RDWR | abi.O.NOCTTY);
+    expect(!lib.isError(s), 212);
+    // This process leads a session of its own and takes the terminal.
+    expect(!lib.isError(lib.syscall(Sys.setsid, 0, 0, 0)), 213);
+    expect(lib.syscall(Sys.ioctl, s, abi.TIOC.TIOCSCTTY, 0) == 0, 214);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        // A session of its own: the terminal is another session's.
+        expect(!lib.isError(lib.syscall(Sys.setsid, 0, 0, 0)), 215);
+        expect(lib.syscall(Sys.ioctl, s, abi.TIOC.TIOCSCTTY, 0) == EPERM, 216);
+        expect(without(CAP_SYS_ADMIN) and lib.syscall(Sys.ioctl, s, abi.TIOC.TIOCSCTTY, 1) == EPERM, 217);
+        expect(withAll() and lib.syscall(Sys.ioctl, s, abi.TIOC.TIOCSCTTY, 1) == 0, 218);
+        var sid: i32 = 0;
+        const me = lib.syscall(Sys.getpid, 0, 0, 0);
+        expect(lib.syscall(Sys.ioctl, s, abi.TIOC.TIOCGSID, @intFromPtr(&sid)) == 0 and sid == me, 219);
+        lib.exit(0);
+    }
+    const status = wait(child);
+    expect(status & 0x7F == 0, 220);
+    if ((status >> 8) & 0xFF != 0) lib.exit(@intCast((status >> 8) & 0xFF));
+    // Taken from this session.
+    var sid: i32 = 0;
+    expect(lib.syscall(Sys.ioctl, s, abi.TIOC.TIOCGSID, @intFromPtr(&sid)) == ENOTTY, 221);
     lib.exit(0);
 }

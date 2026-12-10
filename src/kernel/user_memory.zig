@@ -92,6 +92,8 @@ const filemap = @import("filemap.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
 const assert = @import("debug/assert.zig");
+const kcred = @import("cred.zig");
+const thread = @import("thread.zig");
 const Prot = vm_regions.Prot;
 
 const PAGE = pmm.PAGE_SIZE;
@@ -870,6 +872,9 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
     const len = std.mem.alignForward(u64, length, PAGE);
     const sharing = flags & (abi.MAP.SHARED | abi.MAP.PRIVATE);
     if (sharing == 0 or sharing == (abi.MAP.SHARED | abi.MAP.PRIVATE)) return abi.err(.INVAL);
+    // Locked from the start: as `mlock` (`EPERM` with a limit of 0; past
+    // it, `EAGAIN` in `mmapPlace`).
+    if (flags & abi.MAP.LOCKED != 0) kcred.mayLock(&thread.current().cred, lockLimit(p), 0, 0) catch return abi.err(.PERM);
     const anonymous = flags & abi.MAP.ANONYMOUS != 0;
     const shared = sharing == abi.MAP.SHARED;
     // The file a shared mapping maps the pages of (`vfs.Ops.map_page`: a
@@ -951,9 +956,15 @@ fn mmapFile(p: *Process, file: ?FileMap, len: u64, prot: Prot, shared: bool, sha
 fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_node: *const ?vfs.Node, may_write: bool, file: ?FileMap, private_object: ?*filemap.FileObject) u64 {
     const anonymous = flags & abi.MAP.ANONYMOUS != 0;
     const fixed = flags & (abi.MAP.FIXED | abi.MAP.FIXED_NOREPLACE) != 0;
+    // Below `mmap_min_addr` (64 KiB, Linux's default) Linux maps only for
+    // a thread with `CAP_SYS_RAWIO` (`cap_mmap_addr`); MyOS for none.
+    if (fixed and hint % PAGE == 0 and hint < MAP_MIN and !kcred.capable(&thread.current().cred, .sys_rawio)) return abi.err(.PERM);
     if (fixed and !mappable(hint, len)) return abi.err(if (hint % PAGE != 0) .INVAL else .NOMEM);
+    const locked = flags & abi.MAP.LOCKED != 0;
     var held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
+    // (Linux's `mlock_future_ok`: what is locked now and this mapping.)
+    if (locked) kcred.mayLock(&thread.current().cred, lockLimit(p), p.mem.regions.lockedIn(0, std.math.maxInt(u64)), len) catch return abi.err(.AGAIN);
 
     var addr: u64 = undefined;
     if (fixed) {
@@ -993,6 +1004,10 @@ fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_nod
         const backing: vm_regions.Backing = .{ .file = .{ n.size, n.ctx, @intFromPtr(n.ops) }, .offset = f.offset, .counted = n.ops.hold_map != null };
         p.mem.regions.addBacked(heap.allocator, addr, len, prot, .file, backing) catch |e| return mapError(e);
     }
+    if (locked) p.mem.regions.setLocked(heap.allocator, addr, len, true) catch |e| {
+        unmapLocked(p, addr, len) catch {};
+        return mapError(e);
+    };
     return addr;
 }
 
@@ -1080,6 +1095,11 @@ pub fn mremap(p: *Process, addr: u64, old_length: u64, new_length: u64, flags: u
     if (fixed) waitRetired(p, new_addr, new_addr + new_len, &held);
     const region = p.mem.regions.find(addr) orelse return abi.err(.FAULT);
     if (region.end - addr < old_len) return abi.err(.FAULT);
+    // A locked mapping that grows is counted again (Linux's
+    // `vma_to_resize`: `EAGAIN` past `RLIMIT_MEMLOCK`).
+    if (region.locked and new_len > old_len) {
+        kcred.mayLock(&thread.current().cred, lockLimit(p), p.mem.regions.lockedIn(0, std.math.maxInt(u64)), new_len - old_len) catch return abi.err(.AGAIN);
+    }
     if (!fixed) {
         if (new_len == old_len) return addr;
         if (new_len < old_len) {
@@ -1099,6 +1119,7 @@ pub fn mremap(p: *Process, addr: u64, old_length: u64, new_length: u64, flags: u
             } else p.mem.regions.add(heap.allocator, tail, more, region.prot, .anon) catch |e| return mapError(e);
             // (Exactly the new region: nothing to split, nothing can fail.)
             if (region.dont_fork) p.mem.regions.setDontFork(heap.allocator, tail, more, true) catch {};
+            if (region.locked) p.mem.regions.setLocked(heap.allocator, tail, more, true) catch {};
             return addr;
         }
         if (!may_move) return abi.err(.NOMEM);
@@ -1126,6 +1147,7 @@ fn moveLocked(p: *Process, region: vm_regions.Region, addr: u64, old_len: u64, n
         p.mem.regions.addBacked(heap.allocator, to, new_len, region.prot, region.kind, b) catch |e| return mapError(e);
     } else p.mem.regions.add(heap.allocator, to, new_len, region.prot, .anon) catch |e| return mapError(e);
     if (region.dont_fork) p.mem.regions.setDontFork(heap.allocator, to, new_len, true) catch {};
+    if (region.locked) p.mem.regions.setLocked(heap.allocator, to, new_len, true) catch {};
 
     // The pages that are there, one by one; on running out of memory (for
     // page tables at the new place), the moved ones go back, which needs
@@ -1226,14 +1248,54 @@ pub fn isMapped(p: *Process, addr: u64) bool {
     return p.mem.regions.find(addr) != null;
 }
 
-/// Whether every page from `addr` for `len` bytes is in a mapping of `p`
-/// (`mlock` and `munlock`: `ENOMEM` for a range that is not).
+/// Whether every page from `addr` for `len` bytes is in a mapping of `p`.
 pub fn isCovered(p: *Process, addr: u64, len: u64) bool {
     const start = std.mem.alignBackward(u64, addr, PAGE);
     const end = std.mem.alignForward(u64, addr +| len, PAGE);
     const held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
     return p.mem.regions.isCovered(start, end - start);
+}
+
+/// `RLIMIT_MEMLOCK`'s soft limit of `p`, in bytes.
+fn lockLimit(p: *const Process) u64 {
+    return @atomicLoad(u64, &p.other_limits[abi.RLIMIT.MEMLOCK].cur, .monotonic);
+}
+
+/// `mlock`, `mlock2` (`on`) and `munlock` (not `on`) of the pages from
+/// `addr` for `length` bytes, as Linux's `do_mlock` and `munlock`: the
+/// pages are marked locked (`Region.locked`) and counted against
+/// `RLIMIT_MEMLOCK` unless the calling thread has `CAP_IPC_LOCK`
+/// (`cred.mayLock`): `EPERM` for a caller whose limit is 0, `ENOMEM` for
+/// one past it (pages it has locked already count once), and for a range
+/// that is not all mapped. Memory is never paged out, so a lock keeps
+/// nothing in that was not; its pages are not made at once either.
+pub fn lockRange(p: *Process, addr: u64, length: u64, on: bool) u64 {
+    const c = &thread.current().cred;
+    if (on) kcred.mayLock(c, lockLimit(p), 0, 0) catch return abi.err(.PERM);
+    const start = std.mem.alignBackward(u64, addr, PAGE);
+    const end_raw = std.math.add(u64, addr, length) catch return abi.err(.INVAL);
+    // A range that wraps when rounded up to its page is EINVAL, as Linux's
+    // `apply_vma_lock_flags` (`end < start`).
+    const end = std.mem.alignBackward(u64, std.math.add(u64, end_raw, PAGE - 1) catch return abi.err(.INVAL), PAGE);
+    if (end == start) return 0;
+    if (!mappable(start, end - start)) return abi.err(.NOMEM);
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    if (on) {
+        // What is locked already in the range is not counted twice.
+        const others = p.mem.regions.lockedIn(0, std.math.maxInt(u64)) - p.mem.regions.lockedIn(start, end);
+        kcred.mayLock(c, lockLimit(p), others, end - start) catch return abi.err(.NOMEM);
+    }
+    p.mem.regions.setLocked(heap.allocator, start, end - start, on) catch |e| return mapError(e);
+    return 0;
+}
+
+/// Bytes of `p`'s memory locked (`VmLck` of `/proc/<pid>/status`).
+pub fn lockedBytes(p: *Process) u64 {
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    return p.mem.regions.lockedIn(0, std.math.maxInt(u64));
 }
 
 /// `munmap`.
