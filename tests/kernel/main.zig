@@ -3912,6 +3912,15 @@ fn systemImage() TestError!void {
     try expectChecks("partitions by label", myfs_cases.onThread(image_cases.labels));
 }
 
+/// What the overlay keeps of which layers apply under a directory, while
+/// other CPUs ask it and this one changes directories under it
+/// (`image_cases.keptUnderChanges`).
+fn overlayKept() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("what the overlay keeps, under changes", myfs_cases.onThread(image_cases.keptUnderChanges));
+}
+
 /// The deepest calls into a filesystem, on a volume read cold through the
 /// overlay (`image_cases.coldCase`): the suite's stack peak covers them.
 fn systemImageCold() TestError!void {
@@ -5173,6 +5182,7 @@ fn runCases() noreturn {
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
         .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
+        .{ .name = "system image: which layers apply under a directory, kept by the overlay across changes of files, while other CPUs ask it and directories under them are made, taken away, made again opaque and renamed", .func = overlayKept },
         .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat, an openat that makes a file and a faccessat of a path in a page of a file mapped private, faulted in, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },

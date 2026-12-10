@@ -1515,6 +1515,173 @@ test "which layers apply under a directory is kept until a change: the image's d
     try expect(k.untouched());
 }
 
+/// The top layer's `what`, counted where it is asked about `watch`, and
+/// with `once` run (once) right after it answered there: a change made
+/// in the middle of a walk of the layers.
+const Hook = struct {
+    var watch: []const u8 = "";
+    var asked: usize = 0;
+    var once: ?*const fn () anyerror!void = null;
+    var failed: ?anyerror = null;
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+        State.what(ctx, path, out, target);
+        if (!std.mem.eql(u8, path, watch)) return;
+        asked += 1;
+        const f = once orelse return;
+        once = null;
+        f() catch |e| {
+            failed = e;
+        };
+    }
+
+    fn reset(w: []const u8) void {
+        watch = w;
+        asked = 0;
+        once = null;
+        failed = null;
+    }
+};
+
+/// An overlay of a state whose `what` is `Hook`'s over the image.
+const HookedStack = struct {
+    image: *Image,
+    state: *State,
+    top: vfs.Fs,
+    fs: vfs.Fs = undefined,
+
+    fn make() !*HookedStack {
+        const h = try gpa.create(HookedStack);
+        errdefer gpa.destroy(h);
+        const image = try Image.make(&image_tree);
+        errdefer image.deinit();
+        const state = try State.make();
+        h.* = .{ .image = image, .state = state, .top = state.fs };
+        h.top.what = Hook.what;
+        if (!overlay.make(gpa, &.{ &h.top, &image.fs }, .{}, &h.fs)) return error.OutOfMemory;
+        return h;
+    }
+
+    fn deinit(h: *HookedStack) void {
+        overlay.destroy(h.fs);
+        h.state.deinit();
+        h.image.deinit();
+        gpa.destroy(h);
+    }
+
+    fn kind(h: *HookedStack, path: []const u8) vfs.names_core.Kind {
+        var w: vfs.What = undefined;
+        h.fs.what.?(h.fs.ctx, path, &w, &.{});
+        return w.kind;
+    }
+
+    fn put(h: *HookedStack, path: []const u8) vfs.ChangeError!void {
+        const node = try h.fs.create.?(h.fs.ctx, &vfs.Name.of(path));
+        vfs.release(&node);
+    }
+};
+
+test "which layers apply under a directory is kept across files made, renamed, linked and taken away, and dropped at and below a directory changed" {
+    const h = try HookedStack.make();
+    defer h.deinit();
+    const fs = &h.fs;
+    // `/usr` is asked of the top only by a walk of the layers from the
+    // root (`reach`), for a name below `/usr/lib` or `/usr/share/doc`.
+    Hook.reset("/usr");
+    try h.put("/usr/lib/a"); // (`/usr` and `/usr/lib` copied up)
+    try expect(h.kind("/usr/lib/libc.so") == .file);
+    try expect(h.kind("/usr/share/doc/deep/file") == .file);
+    const walked = Hook.asked;
+    try expect(walked > 0);
+    // Files made, renamed (one of the image's: copied up, a whiteout
+    // left), linked, taken away: no walk again.
+    try h.put("/usr/lib/b");
+    try fs.rename.?(fs.ctx, &vfs.Name.of("/usr/lib/b"), &vfs.Name.of("/usr/lib/c"));
+    try fs.link.?(fs.ctx, &vfs.Name.of("/usr/lib/c"), &vfs.Name.of("/usr/lib/d"));
+    try fs.unlink.?(fs.ctx, &vfs.Name.of("/usr/lib/c"));
+    try fs.rename.?(fs.ctx, &vfs.Name.of("/usr/lib/libc.so"), &vfs.Name.of("/usr/lib/libc.so.6"));
+    try fs.symlink.?(fs.ctx, &vfs.Name.of("/usr/lib/libc.so"), "libc.so.6");
+    try fs.rename.?(fs.ctx, &vfs.Name.of("/usr/lib/d"), &vfs.Name.of("/usr/lib/libc.so"));
+    try fs.unlink.?(fs.ctx, &vfs.Name.of("/usr/lib/a"));
+    try expect(h.kind("/usr/lib/libc.so.6") == .file);
+    try expect(h.kind("/usr/lib/libc.so") == .file);
+    try expect(h.kind("/usr/lib/c") == .none);
+    try expect(h.kind("/usr/share/doc/deep/file") == .file);
+    try expectEqual(walked, Hook.asked);
+    try expect(overlay.keptAgrees(h.fs));
+    // A directory made: what is kept elsewhere stays.
+    try fs.mkdir.?(fs.ctx, &vfs.Name.of("/usr/lib/new"));
+    try h.put("/usr/lib/new/f");
+    try expect(h.kind("/usr/lib/libc.so.6") == .file);
+    try expect(h.kind("/usr/share/doc/deep/file") == .file);
+    try expect(overlay.keptAgrees(h.fs));
+    const after_mkdir = Hook.asked;
+    try expect(h.kind("/usr/lib/new/f") == .file);
+    try expectEqual(after_mkdir, Hook.asked);
+    // The image's `/usr/share/doc` taken away (a whiteout), then made
+    // again (opaque): what was kept under it is not used.
+    try fs.unlink.?(fs.ctx, &vfs.Name.of("/usr/share/doc/deep/file"));
+    try fs.rmdir.?(fs.ctx, &vfs.Name.of("/usr/share/doc/deep"));
+    try expect(h.kind("/usr/share/doc/deep/file") == .none);
+    try fs.rmdir.?(fs.ctx, &vfs.Name.of("/usr/share/doc"));
+    try expect(h.kind("/usr/share/doc/deep") == .none);
+    try expect(overlay.keptAgrees(h.fs));
+    try fs.mkdir.?(fs.ctx, &vfs.Name.of("/usr/share/doc"));
+    try expect(h.kind("/usr/share/doc/deep") == .none);
+    try h.put("/usr/share/doc/x");
+    try expect(h.kind("/usr/share/doc/x") == .file);
+    // A directory of the top's renamed: kept at the old name is dropped.
+    try expect(h.kind("/usr/lib/new/f") == .file);
+    try fs.rename.?(fs.ctx, &vfs.Name.of("/usr/lib/new"), &vfs.Name.of("/usr/share/doc/new"));
+    try expect(h.kind("/usr/lib/new/f") == .none);
+    try expect(h.kind("/usr/share/doc/new/f") == .file);
+    try expect(overlay.keptAgrees(h.fs));
+    try expect(overlay.keptNow(h.fs) > 0);
+}
+
+fn takeAwayMyos() anyerror!void {
+    const fs = &hooked.?.fs;
+    try fs.unlink.?(fs.ctx, &vfs.Name.of("/usr/lib/myos/init"));
+    try fs.rmdir.?(fs.ctx, &vfs.Name.of("/usr/lib/myos"));
+    try fs.mkdir.?(fs.ctx, &vfs.Name.of("/usr/lib/myos"));
+    try hooked.?.put("/usr/lib/myos/mine");
+}
+
+fn putInEtc() anyerror!void {
+    try hooked.?.put("/etc/new");
+}
+
+var hooked: ?*HookedStack = null;
+
+test "a walk of the layers that a change of a directory overtakes keeps nothing; one a change of a file overtakes keeps what it found" {
+    const h = try HookedStack.make();
+    defer h.deinit();
+    hooked = h;
+    defer hooked = null;
+    // The walk for `/usr/lib/myos` asks the top about `/usr` (nothing);
+    // then, before it goes on, the image's `/usr/lib/myos` is taken away
+    // and made again on the top: opaque, the top's alone.
+    Hook.reset("/usr");
+    Hook.once = takeAwayMyos;
+    _ = h.kind("/usr/lib/myos/init"); // (what it found before the change)
+    if (Hook.failed) |e| return e;
+    try expect(overlay.keptAgrees(h.fs));
+    try expect(h.kind("/usr/lib/myos/init") == .none);
+    try expect(h.kind("/usr/lib/myos/mine") == .file);
+    // The same over a file made elsewhere (in a directory the top has):
+    // what the walk found is kept, and used.
+    try h.put("/etc/old");
+    Hook.reset("/usr");
+    Hook.once = putInEtc;
+    try expect(h.kind("/usr/bin/ls") == .file);
+    if (Hook.failed) |e| return e;
+    try expect(h.kind("/etc/new") == .file);
+    const asked = Hook.asked;
+    try expect(h.kind("/usr/bin/busybox") == .file);
+    try expectEqual(asked, Hook.asked);
+    try expect(overlay.keptAgrees(h.fs));
+}
+
 test "three layers: a whiteout and an opaque directory of a middle one" {
     const image = try Image.make(&image_tree);
     defer image.deinit();
@@ -2576,6 +2743,13 @@ fn randomRun(seed: u64, ops: usize, reopen_every: usize) !void {
         const data = try std.fmt.allocPrint(a, "data {d} of seed {d}\n", .{ i, seed });
         try step(k, m, r, one, other, data);
         if (!k.untouched()) return error.ImageWritten;
+        // What the overlay keeps of which layers apply, kept across the
+        // changes that do not touch it, is what a walk finds now.
+        if (!overlay.keptAgrees(k.fs)) {
+            std.debug.print("kept wrong after step {d} of seed {d} on {s} ({s})\n", .{ i, seed, one, other });
+            return error.TestUnexpectedResult;
+        }
+        tally.kept += overlay.keptNow(k.fs);
         if ((i + 1) % reopen_every == 0) {
             try compare(k, m, "/", m.root);
             try checkHeld(&held);
@@ -2711,6 +2885,8 @@ const Tally = struct {
     followed: u32 = 0,
     whiteouts: u64 = 0,
     opaque_dirs: u64 = 0,
+    /// Directories kept good by the overlay (`reach`) after each step.
+    kept: u64 = 0,
 };
 
 var tally: Tally = .{};
@@ -2736,6 +2912,8 @@ test "random operations agree with a model of one tree, across reopens (seeds 1 
     try expect(tally.cross_device > 0);
     try expect(tally.whiteouts > 0 and tally.opaque_dirs > 0);
     try expect(tally.copied > 0 and tally.followed > 0);
+    // And what is kept of the layers was there to be checked.
+    try expect(tally.kept > 1200);
 }
 
 // ---------------------------------------------------------------------------

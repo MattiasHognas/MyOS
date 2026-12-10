@@ -78,7 +78,7 @@ pub const MAX_NAME = 155 + 1 + 100;
 /// appears: as a file, as a directory with an entry of its own, or as a
 /// directory that exists only because something is inside it. A file's
 /// has its inode number (`inoOf`); 0 for anything else.
-pub fn nextInDirectory(archive: []const u8, dir: []const u8, offset: *usize, name_buf: []u8) ?struct { name: []const u8, directory: bool, link: bool = false, ino: u64 = 0 } {
+pub fn nextInDirectory(archive: []const u8, dir: []const u8, offset: *usize, name_buf: []u8) ?Listed {
     var full_buf: [MAX_NAME]u8 = undefined;
     var earlier_buf: [MAX_NAME]u8 = undefined;
     while (true) {
@@ -187,4 +187,296 @@ pub fn next(archive: []const u8, off: *usize) ?Entry {
 /// Return true if `e` is a regular file (type flag '0', or NUL in old archives).
 pub fn isFile(e: Entry) bool {
     return e.typ == '0' or e.typ == 0;
+}
+
+/// The first regular file named `path` (normalized) in `archive`, found
+/// by walking every header. The root is none (a member named "./" with
+/// a file's type is no file of it).
+pub fn scanFile(archive: []const u8, path: []const u8) ?Entry {
+    if (path.len == 0) return null;
+    var off: usize = 0;
+    while (next(archive, &off)) |e| {
+        if (isFile(e) and e.named(path)) return e;
+    }
+    return null;
+}
+
+/// Whether `path` (normalized) is a directory of `archive`, found by
+/// walking every header: something is below it, or a directory entry has
+/// its name.
+pub fn scanIsDir(archive: []const u8, path: []const u8) bool {
+    if (path.len == 0) return true;
+    var off: usize = 0;
+    while (next(archive, &off)) |e| {
+        if (e.below(path)) return true;
+        if (e.typ == '5' and e.named(path)) return true;
+    }
+    return false;
+}
+
+/// Byte `i` of the entry's whole name (`fullName`), which has `fullLen`.
+fn fullAt(e: Entry, i: usize) u8 {
+    if (e.prefix.len == 0) return e.name[i];
+    if (i < e.prefix.len) return e.prefix[i];
+    if (i == e.prefix.len) return '/';
+    return e.name[i - e.prefix.len - 1];
+}
+
+fn fullLen(e: Entry) usize {
+    return if (e.prefix.len == 0) e.name.len else e.prefix.len + 1 + e.name.len;
+}
+
+/// Whether the first `want.len` bytes of the entry's whole name are `want`.
+fn fullStartsWith(e: Entry, want: []const u8) bool {
+    if (want.len > fullLen(e)) return false;
+    if (e.prefix.len == 0) return std.mem.eql(u8, e.name[0..want.len], want);
+    const p = @min(want.len, e.prefix.len);
+    if (!std.mem.eql(u8, e.prefix[0..p], want[0..p])) return false;
+    if (want.len <= e.prefix.len) return true;
+    if (want[e.prefix.len] != '/') return false;
+    const rest = want[e.prefix.len + 1 ..];
+    return std.mem.eql(u8, e.name[0..rest.len], rest);
+}
+
+/// The names of an archive, found once (when it is mounted) and kept: a
+/// lookup is one hash and one compare, not a walk of every header, and a
+/// listing goes from one name of a directory to the next. Every name of
+/// the archive has a record (`Name`): each member's whole name and each
+/// directory above it, what a walk of the headers would say of it kept
+/// (`scanFile`, `scanIsDir`, `linkTarget`, `nextInDirectory`), and its
+/// text not copied: it is the first `len` bytes of the whole name of the
+/// member it first appears in. 32 bytes a name and 8 to 16 bytes of hash table
+/// for each (a slot of 4 bytes, the table at most half full), from the
+/// heap.
+pub const Index = struct {
+    archive: []const u8,
+    names: []Name,
+    /// Open addressing, a power of two long: a name's index + 1, 0 free.
+    slots: []u32,
+    /// The secret the hash is keyed with (`hashOf`): which slots names go
+    /// to is not known to whoever made the archive.
+    seed: u64,
+    /// The root's first name + 1 (0: none).
+    root_child: u32,
+
+    pub const Name = struct {
+        /// The header of the member the name first appears in.
+        first: u32,
+        /// The header of the first regular file of this name + 1 (0: none),
+        /// and of the first symbolic link.
+        file: u32 = 0,
+        link: u32 = 0,
+        hash: u32,
+        /// The first name in it + 1, and the next in its directory + 1, in
+        /// the order they first appear in the archive.
+        child: u32 = 0,
+        sibling: u32 = 0,
+        len: u16,
+        /// Where its last part begins.
+        base: u16,
+        flags: u8 = 0,
+
+        /// The member it first appears in has this name, not one below.
+        pub const EXACT: u8 = 1;
+        /// A member is below it.
+        pub const BELOW: u8 = 2;
+        /// A directory entry ('5') has this name.
+        pub const DIR_ENTRY: u8 = 4;
+    };
+
+    /// A listing that has given every name.
+    pub const END: u64 = 1 << 40;
+
+    /// The index of `archive`, its memory from `gpa`. Fails without
+    /// memory, or for an archive too large for its numbers (4 GiB).
+    pub fn build(gpa: std.mem.Allocator, archive: []const u8, seed: u64) error{ OutOfMemory, TooLarge }!Index {
+        if (archive.len > std.math.maxInt(u32)) return error.TooLarge;
+        var x: Index = .{ .archive = archive, .names = &.{}, .slots = try gpa.alloc(u32, 64), .seed = seed, .root_child = 0 };
+        @memset(x.slots, 0);
+        var names: std.ArrayList(Name) = .empty;
+        errdefer {
+            names.deinit(gpa);
+            gpa.free(x.slots);
+        }
+        // The last name in each directory, while names are added.
+        var last: std.ArrayList(u32) = .empty;
+        defer last.deinit(gpa);
+        var root_last: u32 = 0;
+        var off: usize = 0;
+        while (true) {
+            const at = off;
+            const e = next(archive, &off) orelse break;
+            const len = fullLen(e);
+            if (len == 0 or len > std.math.maxInt(u16)) continue;
+            var parent: u32 = 0; // + 1; 0: the root
+            var start: usize = 0;
+            var i: usize = 0;
+            while (i <= len) : (i += 1) {
+                if (i < len and fullAt(e, i) != '/') continue;
+                const exact = i == len;
+                const n = try x.getOrAdd(gpa, &names, &last, e, at, i, start, exact);
+                if (n.added) {
+                    const link = if (parent == 0) &root_last else &last.items[parent - 1];
+                    if (link.* == 0) {
+                        if (parent == 0) x.root_child = n.index + 1 else names.items[parent - 1].child = n.index + 1;
+                    } else names.items[link.* - 1].sibling = n.index + 1;
+                    link.* = n.index + 1;
+                }
+                const r = &names.items[n.index];
+                if (!exact) {
+                    r.flags |= Name.BELOW;
+                } else {
+                    if (isFile(e) and r.file == 0) r.file = @intCast(at + 1);
+                    if (isLink(e) and r.link == 0) r.link = @intCast(at + 1);
+                    if (e.typ == '5') r.flags |= Name.DIR_ENTRY;
+                }
+                parent = n.index + 1;
+                start = i + 1;
+            }
+        }
+        x.names = try names.toOwnedSlice(gpa);
+        return x;
+    }
+
+    pub fn deinit(x: *Index, gpa: std.mem.Allocator) void {
+        gpa.free(x.names);
+        gpa.free(x.slots);
+        x.* = undefined;
+    }
+
+    /// The bytes it holds.
+    pub fn bytes(x: *const Index) usize {
+        return x.names.len * @sizeOf(Name) + x.slots.len * @sizeOf(u32);
+    }
+
+    fn getOrAdd(x: *Index, gpa: std.mem.Allocator, names: *std.ArrayList(Name), last: *std.ArrayList(u32), e: Entry, at: usize, len: usize, base: usize, exact: bool) error{OutOfMemory}!struct { index: u32, added: bool } {
+        var buf: [MAX_NAME]u8 = undefined;
+        for (0..len) |k| buf[k] = fullAt(e, k);
+        const text = buf[0..len];
+        const h = hashOf(x.seed, text);
+        if (x.find(names.items, text, h)) |i| return .{ .index = i, .added = false };
+        if ((names.items.len + 1) * 2 > x.slots.len) try x.grow(gpa, names.items);
+        const index: u32 = @intCast(names.items.len);
+        try names.append(gpa, .{ .first = @intCast(at), .hash = h, .len = @intCast(len), .base = @intCast(base), .flags = if (exact) Name.EXACT else 0 });
+        try last.append(gpa, 0);
+        x.place(index, h);
+        return .{ .index = index, .added = true };
+    }
+
+    fn place(x: *Index, index: u32, h: u32) void {
+        const mask = x.slots.len - 1;
+        var s: usize = h & mask;
+        while (x.slots[s] != 0) s = (s + 1) & mask;
+        x.slots[s] = index + 1;
+    }
+
+    fn grow(x: *Index, gpa: std.mem.Allocator, names: []const Name) error{OutOfMemory}!void {
+        const old = x.slots;
+        x.slots = try gpa.alloc(u32, old.len * 2);
+        @memset(x.slots, 0);
+        gpa.free(old);
+        for (names, 0..) |n, i| x.place(@intCast(i), n.hash);
+    }
+
+    fn find(x: *const Index, names: []const Name, want: []const u8, h: u32) ?u32 {
+        const mask = x.slots.len - 1;
+        var s: usize = h & mask;
+        while (x.slots[s] != 0) : (s = (s + 1) & mask) {
+            const i = x.slots[s] - 1;
+            const n = &names[i];
+            if (n.hash != h or n.len != want.len) continue;
+            if (fullStartsWith(x.memberAt(n.first), want)) return i;
+        }
+        return null;
+    }
+
+    fn memberAt(x: *const Index, header: u32) Entry {
+        var at: usize = header;
+        return next(x.archive, &at).?;
+    }
+
+    /// The record of `path` (normalized, not empty), if the archive has
+    /// that name.
+    pub fn get(x: *const Index, path: []const u8) ?*const Name {
+        if (path.len == 0 or path.len > std.math.maxInt(u16)) return null;
+        const i = x.find(x.names, path, hashOf(x.seed, path)) orelse return null;
+        return &x.names[i];
+    }
+
+    /// `scanFile` from the index.
+    pub fn file(x: *const Index, path: []const u8) ?Entry {
+        const n = x.get(path) orelse return null;
+        return if (n.file == 0) null else x.memberAt(n.file - 1);
+    }
+
+    /// `scanIsDir` from the index.
+    pub fn isDir(x: *const Index, path: []const u8) bool {
+        if (path.len == 0) return true;
+        const n = x.get(path) orelse return false;
+        return n.flags & (Name.BELOW | Name.DIR_ENTRY) != 0;
+    }
+
+    /// `linkTarget` from the index.
+    pub fn linkTarget(x: *const Index, path: []const u8) ?[]const u8 {
+        const n = x.get(path) orelse return null;
+        return if (n.link == 0) null else x.memberAt(n.link - 1).link;
+    }
+
+    /// `nextInDirectory` from the index, the same names in the same order
+    /// and kinds; `cookie` 0 to begin, then what the last call left
+    /// (`END` once every name was given).
+    pub fn nextIn(x: *const Index, dir: []const u8, cookie: *u64, name_buf: []u8) ?Listed {
+        var at: u64 = cookie.*;
+        if (at == 0) {
+            if (dir.len == 0) {
+                at = x.root_child;
+            } else {
+                const d = x.get(dir) orelse return x.ended(cookie);
+                at = d.child;
+            }
+        }
+        while (at != 0 and at <= x.names.len) {
+            const n = &x.names[@intCast(at - 1)];
+            at = n.sibling;
+            const name_len = n.len - n.base;
+            if (name_len > name_buf.len) continue;
+            const e = x.memberAt(n.first);
+            for (0..name_len) |k| name_buf[k] = fullAt(e, n.base + k);
+            const exact = n.flags & Name.EXACT != 0;
+            const link = exact and isLink(e);
+            const directory = !exact or !isFile(e) or n.flags & Name.BELOW != 0;
+            const plain = !directory and !link;
+            cookie.* = if (at == 0) END else at;
+            return .{ .name = name_buf[0..name_len], .directory = directory and !link, .link = link, .ino = if (plain) inoOf(x.archive, e) else 0 };
+        }
+        return x.ended(cookie);
+    }
+
+    fn ended(_: *const Index, cookie: *u64) ?Listed {
+        cookie.* = END;
+        return null;
+    }
+};
+
+/// What a listing gives of a name (`nextInDirectory`, `Index.nextIn`).
+pub const Listed = struct { name: []const u8, directory: bool, link: bool = false, ino: u64 = 0 };
+
+/// A name hashed eight bytes at a time, each mixed in by a whole product
+/// of 128 bits folded to 64, keyed with `seed`: as the VFS's cache of
+/// names hashes (`names_core.hashOf`).
+fn hashOf(seed: u64, name: []const u8) u32 {
+    var h = mix(seed ^ 0x2d358dccaa6c78a5, 0x8bb84b93962eacc9 ^ name.len);
+    var at: usize = 0;
+    while (name.len - at >= 8) : (at += 8) h = mix(h ^ std.mem.readInt(u64, name[at..][0..8], .little), 0x4b33a62ed433d4a3);
+    if (at < name.len) {
+        var tail: u64 = 0;
+        for (name[at..], 0..) |c, i| tail |= @as(u64, c) << @intCast(8 * i);
+        h = mix(h ^ tail, 0x4d5a2da51de1aa47);
+    }
+    return @truncate(h ^ (h >> 32));
+}
+
+inline fn mix(a: u64, b: u64) u64 {
+    const product = @as(u128, a) * b;
+    return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
 }

@@ -1,7 +1,11 @@
 //! Read-only filesystem backed by a ustar archive in memory (the initrd).
 //!
-//! Files are found by scanning the archive's 512-byte headers on every lookup;
-//! file data is served directly from the archive without copying.
+//! The root's archive is indexed once, when it is mounted (`tar.Index`): a
+//! lookup is a hash of the path and one compare, a listing goes from one
+//! name of a directory to the next. An archive without an index (one
+//! `use` is given, or the root's if there was no memory for it) is found
+//! in by scanning its 512-byte headers on every lookup. File data is
+//! served directly from the archive without copying.
 //!
 //! A directory is whatever some file is in: `bin` exists because
 //! `bin/hello` does, whether or not the archive has an entry for it.
@@ -10,10 +14,25 @@ const std = @import("std");
 
 const tar = @import("tar.zig");
 const vfs = @import("../vfs.zig");
+const heap = @import("../heap.zig");
+const random = @import("../random.zig");
 
 const log = std.log.scoped(.tarfs);
 
-var archive: []const u8 = &.{};
+/// An archive and its index, if it has one: a filesystem's `ctx`.
+const Archive = struct {
+    image: []const u8 = &.{},
+    index: ?tar.Index = null,
+};
+
+/// The root's archive (`init`), for as long as the kernel runs, and the
+/// one `use` was given last.
+var root: Archive = .{};
+var other: Archive = .{};
+
+fn of(ctx: *anyopaque) *const Archive {
+    return @ptrCast(@alignCast(ctx));
+}
 
 /// Node operations shared by every tarfs file. `Node.ctx` holds a pointer to the file data.
 const ops = vfs.Ops{ .read = read, .mode = modeOf };
@@ -27,44 +46,40 @@ fn modeOf(node: *const vfs.Node) u16 {
 
 /// `vfs.Fs.lookup` implementation: find the regular file at `path` and return
 /// a node for it, or null if there is none. Directories are not returned.
-fn lookup(_: *anyopaque, path: []const u8) ?vfs.Node {
+fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+    const a = of(ctx);
     const want = tar.normalize(path);
-    var off: usize = 0;
-    while (tar.next(archive, &off)) |e| {
-        if (tar.isFile(e) and e.named(want)) {
-            return .{ .size = e.data.len, .ctx = @intFromPtr(e.data.ptr), .ops = &ops, .ino = tar.inoOf(archive, e) };
-        }
-    }
-    return null;
+    const e = (if (a.index) |*x| x.file(want) else tar.scanFile(a.image, want)) orelse return null;
+    return .{ .size = e.data.len, .ctx = @intFromPtr(e.data.ptr), .ops = &ops, .ino = tar.inoOf(a.image, e) };
 }
 
 /// `vfs.Fs.is_dir` implementation: `path` is a directory if a file is
 /// somewhere below it, or the archive has a directory entry for it.
-fn isDirectory(_: *anyopaque, path: []const u8) bool {
+fn isDirectory(ctx: *anyopaque, path: []const u8) bool {
+    const a = of(ctx);
     const want = tar.normalize(path);
-    if (want.len == 0) return true;
-    var off: usize = 0;
-    while (tar.next(archive, &off)) |e| {
-        if (e.below(want)) return true;
-        if (e.typ == '5' and e.named(want)) return true;
-    }
-    return false;
+    return if (a.index) |*x| x.isDir(want) else tar.scanIsDir(a.image, want);
 }
 
-/// `vfs.Fs.next` implementation: the cookie is the offset of the next
-/// archive header to look at.
-fn nextEntry(_: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
-    var offset: usize = @intCast(cookie.*);
-    defer cookie.* = offset;
-    const entry = tar.nextInDirectory(archive, tar.normalize(dir), &offset, name_buf) orelse return null;
+/// `vfs.Fs.next` implementation: the cookie is where the listing is (the
+/// index's, or the offset of the next archive header to look at).
+fn nextEntry(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
+    const a = of(ctx);
+    const entry = if (a.index) |*x| x.nextIn(tar.normalize(dir), cookie, name_buf) orelse return null else blk: {
+        var offset: usize = @intCast(cookie.*);
+        defer cookie.* = offset;
+        break :blk tar.nextInDirectory(a.image, tar.normalize(dir), &offset, name_buf) orelse return null;
+    };
     // A file's inode number is the one `stat` gives (`tar.inoOf`, as
     // `lookup`'s node has it).
     return .{ .name = entry.name, .kind = if (entry.link) .symlink else if (entry.directory) .directory else .file, .ino = entry.ino };
 }
 
 /// `vfs.Fs.readlink` implementation.
-fn readLink(_: *anyopaque, path: []const u8, buf: []u8) ?usize {
-    const target = tar.linkTarget(archive, tar.normalize(path)) orelse return null;
+fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
+    const a = of(ctx);
+    const want = tar.normalize(path);
+    const target = (if (a.index) |*x| x.linkTarget(want) else tar.linkTarget(a.image, want)) orelse return null;
     const n = @min(target.len, buf.len);
     @memcpy(buf[0..n], target[0..n]);
     return target.len;
@@ -81,23 +96,34 @@ fn read(node: *const vfs.Node, offset: u64, buf: []u8) usize {
     return n;
 }
 
-/// Use the tar archive `image` as the filesystem and log (at debug level) the files it contains.
+/// Use the tar archive `image` as the root's filesystem, indexed, and log
+/// (at debug level) the files it contains. Once, at boot.
 ///
 /// `image` is not copied and must stay valid for as long as the filesystem is
 /// used. Returns a `vfs.Fs` to pass to `vfs.mountRoot`.
 pub fn init(image: []const u8) vfs.Fs {
-    const fs = use(image);
+    root = .{ .image = image };
+    if (tar.Index.build(heap.allocator, image, random.int(u64))) |x| {
+        root.index = x;
+        log.info("initrd: {d} names indexed in {d} KiB", .{ x.names.len, x.bytes() / 1024 });
+    } else |e| log.warn("initrd: not indexed ({s}): every lookup walks the archive", .{@errorName(e)});
     var off: usize = 0;
-    while (tar.next(archive, &off)) |e| {
+    while (tar.next(image, &off)) |e| {
         if (tar.isFile(e)) log.debug("/{s}{s}{s} ({d} bytes)", .{ e.prefix, if (e.prefix.len != 0) "/" else "", e.name, e.data.len });
     }
-    return fs;
+    return fsOf(&root);
 }
 
-/// `init` without the list of files in the log: for tests, which put
-/// small archives of their own in the initrd's place and the initrd back,
-/// many times (the list is a line on the serial port for every file).
+/// A filesystem of `image` without the list of files in the log: the
+/// root's (indexed) if it is the root's archive; else one found in by
+/// walking its headers, good until the next `use` (for tests, which read
+/// small archives of their own, and the driver loader).
 pub fn use(image: []const u8) vfs.Fs {
-    archive = image;
-    return .{ .ctx = undefined, .lookup = lookup, .is_dir = isDirectory, .next = nextEntry, .readlink = readLink, .kind = "tarfs" };
+    if (image.ptr == root.image.ptr and image.len == root.image.len) return fsOf(&root);
+    other = .{ .image = image };
+    return fsOf(&other);
+}
+
+fn fsOf(a: *Archive) vfs.Fs {
+    return .{ .ctx = a, .lookup = lookup, .is_dir = isDirectory, .next = nextEntry, .readlink = readLink, .kind = "tarfs" };
 }

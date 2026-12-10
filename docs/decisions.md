@@ -743,6 +743,35 @@ A decision that is changed is changed here too, with the date and why.
   commits taking turns at the volume's lock join what came in meanwhile.
   The block layer says what a FUA write promises (this write, nothing
   before it), and the crash replay checks it so (a `D` in the record).
+- **The overlay keeps which layers apply across changes of files, and
+  the initrd is indexed once** (2026-12-10, FS-104). What the overlay
+  keeps of a directory (`Memo`, `reach`) was good only while its count
+  of changes stood still, and every change moved it. Now the count
+  moves only around a step that changes a directory on the top (one
+  made, a copy-up too, taken away with or without a whiteout, made
+  opaque, or renamed): a name that is no directory, made, renamed or
+  taken away, lets no layer apply under it before or after, so it
+  changes no directory's layers. At such a step's end what was kept at
+  or below it is dropped and the rest stamped with the new count, under
+  each slot's own sequence count: a reader that walked the layers while
+  the step ran writes the count it read, which is never good again, and
+  one that walked before it either did not depend on it or is dropped.
+  Counted in the install, the walks were then a small part, and the time
+  was in the lower layer: the initrd's archive, which tarfs searched
+  header by header for every question (three for a name it does not
+  have), and listed in time that grew with the square of its members.
+  tarfs now indexes the root's archive when it is mounted
+  (`tar.Index`): a record of 32 bytes for every name (each member's and
+  each directory above one) and a slot of 4 in a hash table at most half
+  full, keyed with a secret of the boot as the cache of names is, so an
+  archive cannot pile its names into one place; a listing goes along
+  each directory's names in the order they first appear. For the test
+  initrd, 500 names in 19 KiB; Linux keeps a dentry (192 bytes) and an
+  inode (some 600 for ramfs) for every name of an unpacked initramfs.
+  The record holds no text: a name is the first bytes of the whole name
+  of the member it first appears in. An archive given to `use` (a
+  test's, the driver loader's before the root is mounted) is still
+  walked header by header. Measured: [development](development.md#storage-against-linux).
 - **An `fsync` of a file the last commit has as it is commits nothing**
   (2026-12-10, FS-102). dpkg unpacks a package's files as `.dpkg-new`
   (each started on its way to the disk with `sync_file_range`), then,
