@@ -112,6 +112,9 @@ pub const File = enum {
     sys_version,
     sys_hostname,
     sys_domainname,
+    /// `/proc/sys/kernel/cap_last_cap`: the highest capability there is
+    /// (`cred.LAST_CAP`; libcap reads it).
+    sys_cap_last_cap,
     /// `/proc/sys/net/ipv4/ip_local_port_range`: the ports given when
     /// nobody asked for one (`net/tcp.zig`, `LocalPorts`); read only.
     sys_port_range,
@@ -321,6 +324,7 @@ pub const proc_tree = [_]ProcEntry{
     .{ .path = "/proc/sys/kernel/version", .file = .sys_version },
     .{ .path = "/proc/sys/kernel/hostname", .file = .sys_hostname },
     .{ .path = "/proc/sys/kernel/domainname", .file = .sys_domainname },
+    .{ .path = "/proc/sys/kernel/cap_last_cap", .file = .sys_cap_last_cap },
     .{ .path = "/proc/sys/net", .file = null },
     .{ .path = "/proc/sys/net/ipv4", .file = null },
     .{ .path = "/proc/sys/net/ipv4/ip_local_port_range", .file = .sys_port_range },
@@ -486,10 +490,13 @@ noinline fn statusText(p: *proc.Process, tid: ?u64) error{OutOfMemory}!?[]u8 {
     const cred = who.cred;
     const groups_text = try groupsText(who.groups);
     defer heap.allocator.free(groups_text);
+    // The capability sets and `no_new_privs` (`cred.zig`), as Linux prints them.
+    var caps_buf: [160]u8 = undefined;
+    const caps_text = std.fmt.bufPrint(&caps_buf, "CapInh:\t{x:0>16}\nCapPrm:\t{x:0>16}\nCapEff:\t{x:0>16}\nCapBnd:\t{x:0>16}\nCapAmb:\t{x:0>16}\nNoNewPrivs:\t{d}\n", .{ cred.inheritable, cred.permitted, cred.effective, cred.bounding, cred.ambient, @intFromBool(cred.no_new_privs) }) catch unreachable;
     var name_buf: [16]u8 = undefined;
     const n_cpus = percpu.count();
     const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
-    return try std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
+    return try std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\n{s}Seccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
         threadComm(p, tid orelse p.pid, &name_buf), info.state,
         switch (info.state) {
             'R' => "running",
@@ -497,15 +504,15 @@ noinline fn statusText(p: *proc.Process, tid: ?u64) error{OutOfMemory}!?[]u8 {
             'Z' => "zombie",
             else => "sleeping",
         },
-        p.pid,     tid orelse p.pid,
+        p.pid,                                      tid orelse p.pid,
         info.ppid,
         cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[3], // the filesystem's last
         cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[3],
         p.files.len,     groups_text,      size_pages * 4,                                       size_pages * 4,
         u.max_pages * 4, p.pages * 4,      p.pages * 4,                                          p.pages * 4,
         info.threads,    p.signals_queued, p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic),
-        sets.ignored,    sets.caught,      mask,                                                 cpu_list,
-        u.slices,
+        sets.ignored,    sets.caught,      caps_text,                                            mask,
+        cpu_list,        u.slices,
     });
 }
 
@@ -628,6 +635,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
         .sys_version => return heap.allocator.dupe(u8, "MyOS\n"),
         .sys_hostname => return heap.allocator.dupe(u8, "myos\n"),
         .sys_domainname => return heap.allocator.dupe(u8, "\n"),
+        .sys_cap_last_cap => return std.fmt.allocPrint(heap.allocator, "{d}\n", .{cred_mod.LAST_CAP}),
         .sys_port_range => {
             const tcp = @import("net/packet.zig").tcp;
             return std.fmt.allocPrint(heap.allocator, "{d}\t{d}\n", .{ tcp.PORT_FIRST, tcp.PORT_LAST });

@@ -1245,12 +1245,9 @@ A decision that is changed is changed here too, with the date and why.
   - The rules are Linux's, from `kernel/sys.c` and
     `security/commoncap.c`, tested on the host over every state of four
     IDs from a small set against models written from the man pages,
-    and from ring 3 (`/test/creds`). Without capability sets yet
-    (VIEW-17), a privilege is what Linux leaves user 0 when its IDs
-    change: every capability while the effective user is 0, and the
-    files' (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER` and the rest)
-    while the filesystem user is 0. That is exact for a process that
-    has not used `capset`, `PR_SET_KEEPCAPS` or the secure bits.
+    and from ring 3 (`/test/creds`). A privilege is a capability in the
+    thread's effective set ("Capabilities are each thread's five sets",
+    below).
   - Supplementary groups are kept sorted, up to Linux's 65536, in a
     list shared by count of references between the threads and children
     that have it: a process costs no more than on Linux, where a
@@ -1279,11 +1276,10 @@ A decision that is changed is changed here too, with the date and why.
   the server reads, which is what D-Bus and polkit decide by.
   - `SCM_CREDENTIALS` is Linux's `scm_check_creds`: a sender says its
     own process, one of its real, effective and saved users and groups,
-    or any of them with `CAP_SYS_ADMIN`, `CAP_SETUID`, `CAP_SETGID`
-    (until VIEW-17 those are user 0's while it is the effective user;
-    `syscall.zig` marks the spot); a process that is not there is
-    `ESRCH`. Without it, a message carries the sender's process and
-    real user and group when either end has `SO_PASSCRED`, and nothing
+    or any of them with `CAP_SYS_ADMIN`, `CAP_SETUID`, `CAP_SETGID`; a
+    process that is not there is `ESRCH`. Without it, a message carries
+    the sender's process and real user and group when either end has
+    `SO_PASSCRED`, and nothing
     otherwise (a reader that asks then reads process 0, user and group
     65534). A listener's `SO_PASSCRED` is its connections' from
     `connect`, so what a client sends before `accept` carries them, as
@@ -1296,3 +1292,52 @@ A decision that is changed is changed here too, with the date and why.
     at it, as Linux never glues two writers' messages for such a read.
     Chosen over a message list for streams, which would cost every
     write a record whether anyone asks or not.
+
+- **Capabilities are each thread's five sets, as Linux's** (2026-12-10;
+  VIEW-17). A thread has a permitted, effective, inheritable, bounding
+  and ambient set, the secure bits and `no_new_privs` in its
+  credentials (`cred.zig`, `Cred`: 80 bytes copied into each thread,
+  where Linux shares a `struct cred` of above 150 by reference). A
+  privilege is asked for by its capability (`cred.capable`, the
+  effective set), never by "effective user 0": `mount`, `umount2`,
+  `pivot_root` and `BLKFLSBUF` ask `CAP_SYS_ADMIN`, `chroot`
+  `CAP_SYS_CHROOT`, `reboot` `CAP_SYS_BOOT`, a device node
+  `CAP_MKNOD`, route netlink `CAP_NET_ADMIN`, and a port below 1024
+  `CAP_NET_BIND_SERVICE` (new: any process could bind one before).
+  User 0 has every capability unless it gives some up, so nothing that
+  ran as user 0 before is refused now.
+  - The rules are Linux's, from `security/commoncap.c` and
+    `kernel/capability.c`: the `set*id` calls change the sets by
+    `cap_emulate_setxuid`, `setfsuid` by the files' set (`withUids`,
+    `withFsuid`); `execve` by `cap_bprm_creds_from_file` for a file
+    without capabilities of its own (`exec`: user 0's program gets the
+    bounding and inheritable sets, another user's its ambient set;
+    `no_new_privs` keeps it from growing); `capset` by `cap_capset`;
+    `prctl`'s bounding set, `PR_SET_KEEPCAPS`, secure bits (all four of
+    Linux 6.1 with their locks: small enough to have whole) and ambient
+    set by `cap_task_prctl`. Tested on the host against models written
+    from capabilities(7), capset(2) and prctl(2), over every state of
+    the five sets on two or three capabilities with the credentials
+    tests' IDs, the secure bits and `no_new_privs`
+    (`tests/host/cred_test.zig`); from ring 3 (`/test/caps`); and with
+    Debian's `setpriv` (libcap-ng) in the `userland` scenario, whose
+    `--dump`, bounding set, `--no-new-privs` and ambient capabilities
+    for `nobody` say what Linux says, and through which `man-db` now
+    makes its index.
+  - Where Linux's words and its code part, the code is followed and the
+    model says so: `KEEP_CAPS` keeps the effective set too while the
+    effective user stays; the filesystem user `setresuid` sets with the
+    effective one gives no file capability back (only `setfsuid` does);
+    an effective group the caller is not in counts as an ID changed at
+    `execve` (the ambient set cleared, started secure).
+  - `capget` answers versions 1 to 3 (libcap and libcap-ng use 3) and
+    another thread's sets by its ID; `/proc/<pid>/status` shows the five
+    sets and `NoNewPrivs`; `/proc/sys/kernel/cap_last_cap` is 40, Linux
+    6.1's last. A permitted set that grows at `execve` makes the process
+    not dumpable, as `commit_creds` has it.
+  - Left as tasks: capabilities kept with a file (`security.capability`,
+    VIEW-21, after extended attributes on myfs, FS-72), with which
+    Debian's `ping` and `getcap` come into the scenario; what Linux
+    decides by a capability and MyOS otherwise yet, and LTP's
+    capability cases (VIEW-22); `PR_SET_PDEATHSIG` (PROG-38;
+    `PR_GET_PDEATHSIG` says none).

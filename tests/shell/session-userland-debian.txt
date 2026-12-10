@@ -8,7 +8,10 @@
 # does not hide) is installed by apt and runs; the machine's own name is
 # in /etc/hosts; user 0 becomes `nobody` through Debian's `su` (its user,
 # real user, group and groups), which gets user 0 back neither by
-# `setpriv` nor by `su` (not set-user-ID yet: VIEW-20); apt fetches from
+# `setpriv` nor by `su` (not set-user-ID yet: VIEW-20); Debian's
+# `setpriv` shows user 0's capabilities, drops one from the bounding set,
+# sets `no_new_privs`, and gives `nobody` CAP_NET_RAW through the ambient
+# set (and nothing without it); apt fetches from
 # the host itself, the scenario's archive of delta and epsilon
 # (`make_apt_archive`) named in a list of its own:
 # an update, delta 1.0 by name with epsilon it depends on (whose script
@@ -30,6 +33,12 @@ dpkg -s alpha | grep '^Status'
 getent hosts myos
 su -s /bin/sh -c 'echo su-ids $(id -u) $(id -ru) $(id -g) $(id -G); setpriv --reuid=0 true 2>/dev/null; echo regain=$?; su -c true root </dev/null >/dev/null 2>&1; echo su-back=$?' nobody; echo su=$?
 echo after-su $(id -u)
+setpriv --dump 2>&1 | grep -E '^(setpriv|no_new_privs|Ambient capabilities|Capability bounding set|Securebits|Parent death signal):'
+setpriv --bounding-set -net_raw grep CapBnd /proc/self/status
+setpriv --no-new-privs grep NoNewPrivs /proc/self/status
+setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=+net_raw --ambient-caps=+net_raw grep -E '^Cap(Prm|Eff|Amb)' /proc/self/status
+setpriv --reuid=65534 --regid=65534 --clear-groups grep -E '^Cap(Prm|Eff)' /proc/self/status
+setpriv --reuid=65534 --regid=65534 --keep-groups id -u; echo keep-groups=$?
 echo 'deb [trusted=yes] http://10.0.2.2:@PORT@/file ./' >/tmp/host.list
 echo 'Dir::Etc::sourcelist "/tmp/host.list"; Dir::Etc::sourceparts "-";' >/tmp/apt.conf
 export APT_CONFIG=/tmp/apt.conf

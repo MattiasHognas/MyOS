@@ -730,17 +730,17 @@ fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool) u64 {
     }
 }
 
-/// `EPERM` unless the calling process's effective user is 0 (`BLKFLSBUF`).
+/// `EPERM` unless the calling thread has `CAP_SYS_ADMIN` (`BLKFLSBUF`).
 fn seedMayNotFree() ?u64 {
     const p = thread.current().process orelse return err(.PERM);
-    return mayNotMove(p);
+    return mayNotMove(p, .sys_admin);
 }
 
-/// `EPERM` unless the caller's effective user is 0: Linux's
-/// `CAP_SYS_CHROOT` and `CAP_SYS_ADMIN`, which programs check for.
-fn mayNotMove(p: *proc.Process) ?u64 {
-    _ = p; // the caller, whose thread's users decide
-    return if (credNow().uid[proc.Cred.EFFECTIVE] != 0) err(.PERM) else null;
+/// `EPERM` unless the calling thread has `cap` (`cred.capable`):
+/// `CAP_SYS_CHROOT` for `chroot`, `CAP_SYS_ADMIN` for the rest, as Linux.
+fn mayNotMove(p: *proc.Process, cap: kcred.Cap) ?u64 {
+    _ = p; // the caller, whose thread's capabilities decide
+    return if (!kcred.capable(&thread.current().cred, cap)) err(.PERM) else null;
 }
 
 /// `chroot(path)`: the directory at `path` is the calling process's `/`
@@ -763,7 +763,7 @@ fn sysChroot(path_ptr: u64) u64 {
         .none => return missing(given.text),
         else => return err(.NOTDIR),
     }
-    if (mayNotMove(p)) |e| return e;
+    if (mayNotMove(p, .sys_chroot)) |e| return e;
     return changeMoves(p, .{ .root = given.text }, false);
 }
 
@@ -794,7 +794,7 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
         .none => return missing(t.text),
         else => return err(.NOTDIR),
     };
-    if (mayNotMove(p)) |e| return e;
+    if (mayNotMove(p, .sys_admin)) |e| return e;
     // The old root, as the path it is: the working directory there moves.
     // (In the buffer the walk of `put_old` worked in, free now.)
     const v = viewNow();
@@ -899,7 +899,7 @@ fn unmountMoved(p: *proc.Process, target_ptr: u64, flags: u64) ?u64 {
     for (v.?.moves) |m| {
         if (std.mem.eql(u8, m.shown, plain.plain)) break;
     } else return null;
-    if (mayNotMove(p)) |e| return e;
+    if (mayNotMove(p, .sys_admin)) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW | abi.UMOUNT.DETACH) != 0) return err(.INVAL);
     return changeMoves(p, .{ .without = .{ .at = plain.plain, .detach = flags & abi.UMOUNT.DETACH != 0 } }, false);
 }
@@ -1511,7 +1511,7 @@ pub fn rebootCommand(cmd: u32) noreturn {
 /// permission first, then the magic, then the command.
 fn sysReboot(magic1: u64, magic2: u64, cmd: u64, arg: u64) u64 {
     _ = arg;
-    if (mayNotPrivileged()) |e| return e;
+    if (mayNotPrivileged(.sys_boot)) |e| return e;
     if (@as(u32, @truncate(magic1)) != abi.REBOOT.MAGIC1) return err(.INVAL);
     const m2 = @as(u32, @truncate(magic2));
     if (m2 != abi.REBOOT.MAGIC2 and m2 != abi.REBOOT.MAGIC2A and
@@ -2318,18 +2318,20 @@ fn backgroundStopsOn(sig: u32) ?u64 {
 /// `prctl`: `PR_SET_NAME` and `PR_GET_NAME`, the calling thread's name
 /// (at most 15 bytes; what `pthread_setname_np` and `pthread_getname_np`
 /// use for the caller); `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE`, whether
-/// the process is dumpable (`Process.dumpable`). Other options are not
-/// offered (`EINVAL`):
-/// runtimes try a few (naming their mappings, for one) and go on.
-fn sysPrctl(option: u64, arg: u64) u64 {
-    const PR_SET_NAME = 15;
-    const PR_GET_NAME = 16;
-    const PR_GET_DUMPABLE = 3;
-    const PR_SET_DUMPABLE = 4;
+/// the process is dumpable (`Process.dumpable`); and the calling
+/// thread's capabilities (`cred.zig`, Linux's `cap_task_prctl`): the
+/// bounding set (`PR_CAPBSET_READ`, `PR_CAPBSET_DROP`), the secure bits
+/// (`PR_GET_SECUREBITS`, `PR_SET_SECUREBITS`, `PR_GET_KEEPCAPS`,
+/// `PR_SET_KEEPCAPS`), the ambient set (`PR_CAP_AMBIENT`) and
+/// `PR_SET_NO_NEW_PRIVS` with `PR_GET_NO_NEW_PRIVS`; `PR_GET_PDEATHSIG`
+/// (none). Other options are not offered (`EINVAL`): runtimes try a few
+/// (naming their mappings, for one) and go on.
+fn sysPrctl(option: u64, arg: u64, arg3: u64, arg4: u64, arg5: u64) u64 {
+    const PR = abi.PR;
     const me = thread.current();
     const p = me.process orelse return err(.INVAL);
     switch (option) {
-        PR_SET_NAME => {
+        PR.SET_NAME => {
             var buf: [16]u8 = @splat(0);
             // Up to 16 bytes, a NUL among them or not: the name is the first 15.
             var n: usize = 0;
@@ -2341,7 +2343,7 @@ fn sysPrctl(option: u64, arg: u64) u64 {
             _ = proc.setThreadName(p, me.id, buf[0..@min(n, 15)]);
             return 0;
         },
-        PR_GET_NAME => {
+        PR.GET_NAME => {
             var buf: [16]u8 = undefined;
             const own = proc.threadName(p, me.id, &buf) orelse "";
             var out: [16]u8 = @splat(0);
@@ -2352,14 +2354,62 @@ fn sysPrctl(option: u64, arg: u64) u64 {
         },
         // Whether the process is dumpable (`Process.dumpable`): 0 or 1 may
         // be set, as on Linux (2, "only by user 0", is not settable).
-        PR_GET_DUMPABLE => return p.dumpable.load(.acquire),
-        PR_SET_DUMPABLE => {
+        PR.GET_DUMPABLE => return p.dumpable.load(.acquire),
+        PR.SET_DUMPABLE => {
             if (arg > 1) return err(.INVAL);
             p.dumpable.store(@intCast(arg), .release);
             return 0;
         },
+        // The parent-death signal: none, as `PR_SET_PDEATHSIG` is not
+        // offered yet (PROG-38); `setpriv --dump` asks.
+        PR.GET_PDEATHSIG => return if (toUser(arg, @as(i32, 0))) 0 else err(.FAULT),
+        PR.CAPBSET_READ => {
+            if (!kcred.validCap(arg)) return err(.INVAL);
+            return (me.cred.bounding >> @intCast(arg)) & 1;
+        },
+        PR.CAPBSET_DROP => return newOwnCred(kcred.dropBound(&me.cred, arg)),
+        PR.GET_SECUREBITS => return me.cred.securebits,
+        PR.SET_SECUREBITS => return newOwnCred(kcred.setSecurebits(&me.cred, arg)),
+        PR.GET_KEEPCAPS => return @intFromBool(me.cred.securebits & kcred.SECURE.KEEP_CAPS != 0),
+        PR.SET_KEEPCAPS => return newOwnCred(kcred.setKeepcaps(&me.cred, arg)),
+        PR.CAP_AMBIENT => {
+            const r = kcred.changeAmbient(&me.cred, arg, arg3, arg4 | arg5) catch |e| return credErr(e);
+            return switch (r) {
+                .is_set => |set| @intFromBool(set),
+                .cred => |c| newOwnCred(c),
+            };
+        },
+        // Once set, never cleared: `execve`, `fork` and `clone` keep it.
+        PR.SET_NO_NEW_PRIVS => {
+            if (arg != 1 or arg3 | arg4 | arg5 != 0) return err(.INVAL);
+            var c = me.cred;
+            c.no_new_privs = true;
+            return newOwnCred(c);
+        },
+        PR.GET_NO_NEW_PRIVS => {
+            if (arg | arg3 | arg4 | arg5 != 0) return err(.INVAL);
+            return @intFromBool(me.cred.no_new_privs);
+        },
         else => return err(.INVAL),
     }
+}
+
+/// A `cred.Error` as the error number Linux returns for it.
+fn credErr(e: kcred.Error) u64 {
+    return switch (e) {
+        error.Invalid => err(.INVAL),
+        error.NotPermitted => err(.PERM),
+    };
+}
+
+/// Make `c` the calling thread's credentials (a change of its
+/// capabilities, which leaves its IDs as they are): 0, or the error the
+/// change was refused with.
+fn newOwnCred(c: kcred.Error!kcred.Cred) u64 {
+    const new = c catch |e| return credErr(e);
+    if (std.meta.eql(new, thread.current().cred)) return 0;
+    proc.changeOwnCred(new, null) catch return err(.PERM);
+    return 0;
 }
 
 /// `arch_prctl`: set or read the FS or GS base of the calling thread,
@@ -2772,7 +2822,7 @@ fn openBlock(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
     const d = devnode.byNumber(rdev) orelse return err(.NXIO);
     const access = flags & abi.O.ACCMODE;
     if (access != abi.O.RDONLY) {
-        if (mayNotPrivileged() != null) return err(.ACCES);
+        if (mayNotPrivileged(.dac_override) != null) return err(.ACCES);
         if (d.ops.write == null) return err(.ROFS);
         if (devnode.busy(d)) return err(.BUSY);
         opened.writable = true;
@@ -4137,7 +4187,7 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
         0o010000 => Special.fifo(kfifo.newId()),
         0o140000 => Special.socket(kunix.newId()),
         0o020000, 0o060000 => blk: {
-            if (mayNotPrivileged()) |e| return e;
+            if (mayNotPrivileged(.mknod)) |e| return e;
             const t: devices.Type = if (mode & S_IFMT == 0o060000) .block else .char;
             break :blk Special.node(.{ .type = t, .rdev = @truncate(dev) });
         },
@@ -6002,11 +6052,12 @@ fn unixRecvFrom(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64,
 // message is a datagram, answered at once.
 
 /// Whether the calling process may change the network as far as Linux's
-/// rule goes: its effective user is 0 (`CAP_NET_ADMIN`). A kernel thread
+/// rule goes: the calling thread has `CAP_NET_ADMIN`. A kernel thread
 /// may.
 fn netAdmin() bool {
-    if (thread.current().process == null) return true;
-    return credNow().uid[proc.Cred.EFFECTIVE] == 0;
+    const me = thread.current();
+    if (me.process == null) return true;
+    return kcred.capable(&me.cred, .net_admin);
 }
 
 fn netlinkWho() knetlink.Who {
@@ -6275,6 +6326,9 @@ fn sysBind(fd: u64, addr: u64, len: u64) u64 {
     };
     // Only what the process's network grant allows (`EACCES`).
     if (!socketNetAllows(of, knetgrant.BIND, name.addr, name.port)) return err(.ACCES);
+    // A port below 1024 with `CAP_NET_BIND_SERVICE` only, as Linux's
+    // `ip_unprivileged_port_start` has it by default (`EACCES`).
+    if (name.port != 0 and name.port < 1024 and !kcred.capable(&thread.current().cred, .net_bind_service)) return err(.ACCES);
     return if (ksocket.bind(of.socket, name.addr, name.port)) |e| err(e) else 0;
 }
 
@@ -7042,10 +7096,7 @@ fn saidCreds(c: abi.Ucred) union(enum) { creds: kunix.Creds, err: u64 } {
         .pid = me.process.?.pid,
         .uid = me.cred.uid,
         .gid = me.cred.gid,
-        // VIEW-17: `CAP_SYS_ADMIN`. Until there are capability sets, the
-        // privilege is user 0's while it is the effective user, as
-        // `cred.capable` has every capability that is not a file's.
-        .sys_admin = me.cred.uid[kcred.EFFECTIVE] == 0,
+        .sys_admin = kcred.capable(&me.cred, .sys_admin),
         .setuid = kcred.capable(&me.cred, .setuid),
         .setgid = kcred.capable(&me.cred, .setgid),
     };
@@ -8551,6 +8602,8 @@ fn sysSetid(which: enum { uid, gid }, form: enum { set, re, res }, a: u64, b: u6
         error.Invalid => err(.INVAL),
         error.NotPermitted => err(.PERM),
     };
+    // The capabilities follow the users (`cred.withUids`).
+    if (which == .uid) new = kcred.withUids(&me.cred, new.uid);
     if (std.meta.eql(new, me.cred)) return 0; // nothing changes
     proc.changeOwnCred(new, null) catch return err(.PERM);
     return 0;
@@ -8569,8 +8622,77 @@ fn sysSetfs(which: enum { uid, gid }, id: u64) u64 {
     if (me.process == null) return old;
     const privileged = kcred.capable(&me.cred, if (which == .uid) .setuid else .setgid);
     ids.* = kcred.setFs(ids.*, privileged, @truncate(id));
-    if (ids[proc.Cred.FS] != old) proc.changeOwnCred(new, null) catch {};
+    if (ids[proc.Cred.FS] == old) return old;
+    // The files' capabilities follow the filesystem user (`cred.withFsuid`).
+    if (which == .uid) new = kcred.withFsuid(&me.cred, new.uid[proc.Cred.FS]);
+    proc.changeOwnCred(new, null) catch {};
     return old;
+}
+
+/// How many `CapData` parts the header at `header` asks for (1 for
+/// version 1, 2 for versions 2 and 3); an unknown version is answered
+/// with version 3 written into the header and `EINVAL`, as Linux's
+/// `cap_validate_magic` does (libcap asks so which version to use).
+fn capParts(header: u64) union(enum) { parts: usize, err: u64 } {
+    const h = fromUser(abi.CapHeader, header) orelse return .{ .err = err(.FAULT) };
+    return switch (h.version) {
+        abi.CAP_VERSION.V1 => .{ .parts = 1 },
+        abi.CAP_VERSION.V2, abi.CAP_VERSION.V3 => .{ .parts = 2 },
+        else => {
+            if (!toUser(header, abi.CAP_VERSION.V3)) return .{ .err = err(.FAULT) };
+            return .{ .err = err(.INVAL) };
+        },
+    };
+}
+
+/// `capget(header, data)`: the effective, permitted and inheritable sets
+/// of the thread whose ID is the header's (0: the caller), in the
+/// header's version (version 1 the first 32 capabilities only). A null
+/// `data` asks only for the version: 0 even when it is unknown (the
+/// header then says version 3). `EINVAL` for a negative ID, `ESRCH` for
+/// one no thread has (`kernel/capability.c`).
+fn sysCapget(header: u64, data: u64) u64 {
+    const parts = switch (capParts(header)) {
+        .parts => |n| n,
+        .err => |e| return if (data == 0 and e == err(.INVAL)) 0 else e,
+    };
+    if (data == 0) return 0;
+    const h = fromUser(abi.CapHeader, header) orelse return err(.FAULT);
+    if (h.pid < 0) return err(.INVAL);
+    const me = thread.current();
+    const c = if (h.pid == 0 or h.pid == me.id) me.cred else proc.threadCredById(@intCast(h.pid)) orelse return err(.SRCH);
+    var out: [2]abi.CapData = undefined;
+    for (&out, 0..) |*d, i| {
+        const shift: u6 = @intCast(i * 32);
+        d.* = .{
+            .effective = @truncate(c.effective >> shift),
+            .permitted = @truncate(c.permitted >> shift),
+            .inheritable = @truncate(c.inheritable >> shift),
+        };
+    }
+    uaccess.copyToUser(data, std.mem.sliceAsBytes(out[0..parts])) catch return err(.FAULT);
+    return 0;
+}
+
+/// `capset(header, data)`: the calling thread's effective, permitted and
+/// inheritable sets, by the rules of `cred.capset`; only its own (`EPERM`
+/// for another thread's ID). Version 1 sets capabilities above 31 to
+/// none.
+fn sysCapset(header: u64, data: u64) u64 {
+    const parts = switch (capParts(header)) {
+        .parts => |n| n,
+        .err => |e| return e,
+    };
+    const h = fromUser(abi.CapHeader, header) orelse return err(.FAULT);
+    const me = thread.current();
+    if (me.process == null) return err(.PERM);
+    if (h.pid != 0 and h.pid != me.id) return err(.PERM);
+    var in: [2]abi.CapData = .{ .{}, .{} };
+    uaccess.copyFromUser(std.mem.sliceAsBytes(in[0..parts]), data) catch return err(.FAULT);
+    const e = @as(u64, in[1].effective) << 32 | in[0].effective;
+    const p = @as(u64, in[1].permitted) << 32 | in[0].permitted;
+    const i = @as(u64, in[1].inheritable) << 32 | in[0].inheritable;
+    return newOwnCred(kcred.capset(&me.cred, e, p, i));
 }
 
 /// `setgroups(size, list)`: the calling thread's supplementary groups
@@ -8627,7 +8749,7 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// for `target`.
 fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
     _ = data;
-    if (mayNotPrivileged()) |e| return e;
+    if (mayNotPrivileged(.sys_admin)) |e| return e;
     var text: [64]u8 = undefined;
     const type_len = uaccess.copyStringFromUser(&text, type_ptr) catch |e| return switch (e) {
         error.Fault => err(.FAULT),
@@ -8730,7 +8852,7 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
     // A place the caller's view shows by a move (`chroot`, `pivot_root`):
     // the view's, not the machine's.
     if (thread.current().process) |p| if (unmountMoved(p, target_ptr, flags)) |r| return r;
-    if (mayNotPrivileged()) |e| return e;
+    if (mayNotPrivileged(.sys_admin)) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW) != 0) return err(.INVAL);
     var target = switch (Path.fromFollowing(CWD, target_ptr, flags & abi.UMOUNT.NOFOLLOW == 0)) {
         .path => |p| p,
@@ -8749,11 +8871,13 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
 }
 
 /// `EPERM` unless the calling process may do a privileged machine or
-/// filesystem operation: user 0, with no view.
-noinline fn mayNotPrivileged() ?u64 {
-    const p = thread.current().process orelse return err(.NOSYS);
+/// filesystem operation: the calling thread has `cap` (`cred.capable`),
+/// and its process has no view.
+noinline fn mayNotPrivileged(cap: kcred.Cap) ?u64 {
+    const me = thread.current();
+    const p = me.process orelse return err(.NOSYS);
     if (@atomicLoad(?*kview.View, &p.view, .acquire) != null) return err(.PERM);
-    if (credNow().uid[proc.Cred.EFFECTIVE] != 0) return err(.PERM);
+    if (!kcred.capable(&me.cred, cap)) return err(.PERM);
     return null;
 }
 
@@ -9102,7 +9226,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.prlimit64 => sysPrlimit(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.getrlimit => sysPrlimit(0, f.rdi, 0, f.rsi),
         Sys.setrlimit => sysPrlimit(0, f.rdi, f.rsi, 0),
-        Sys.prctl => sysPrctl(f.rdi, f.rsi),
+        Sys.prctl => sysPrctl(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.membarrier => sysMembarrier(f.rdi, f.rsi),
         Sys.sysinfo => sysSysinfo(f.rdi),
         Sys.get_mempolicy => sysGetMempolicy(f.rdi, f.rsi, f.rdx, f.r8),
@@ -9131,6 +9255,8 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.setgroups => sysSetgroups(f.rdi, f.rsi),
         Sys.setfsuid => sysSetfs(.uid, f.rdi),
         Sys.setfsgid => sysSetfs(.gid, f.rdi),
+        Sys.capget => sysCapget(f.rdi, f.rsi),
+        Sys.capset => sysCapset(f.rdi, f.rsi),
         Sys.mlock, Sys.munlock => sysMlock(f.rdi, f.rsi),
         Sys.kill => sysKill(f.rdi, f.rsi),
         Sys.tgkill => sysTgkill(f.rdi, f.rsi, f.rdx),

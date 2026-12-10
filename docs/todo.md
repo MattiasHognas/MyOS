@@ -23,7 +23,7 @@ needed*.
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-25)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-22, NET-25)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -1063,7 +1063,7 @@ Next free id: MEM-9
 
 ## Views, rights and profiles
 
-Next free id: VIEW-21
+Next free id: VIEW-23
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1233,7 +1233,7 @@ Linux) or the view's (said in one place).
   - To work out first: every place a check goes (the walk's search
     permission on each directory, `open`, `execve`, `chmod` and
     `chown`, `kill`, `ptrace`-like reads of `/proc/<pid>`), what user 0
-    may do (what its capabilities say: VIEW-17), the sticky bit of
+    may do (what its capabilities say, `cred.capable`), the sticky bit of
     `/tmp`, set-group-ID directories, and what FAT32, which keeps no
     owners, says.
   - Decided 2026-12-08: this is ABI, built and tested as Linux's, on
@@ -1267,7 +1267,7 @@ Linux) or the view's (said in one place).
 - [ ] **VIEW-16 Set-user-ID and set-group-ID programs**: `execve` of a
   file with the bit takes the file's owner or group as the effective
   and saved one, as Linux: not under a mount with `MS_NOSUID` (VIEW-5),
-  not with `no_new_privs` (VIEW-17), not for a script; `AT_SECURE` in
+  not with `no_new_privs` (`cred.exec`), not for a script; `AT_SECURE` in
   the auxiliary vector, so the C library drops `LD_PRELOAD` and its
   like; the bits cleared by a write and by `chown` as Linux clears
   them; a process that changed identity not signalled or read through
@@ -1293,32 +1293,42 @@ Linux) or the view's (said in one place).
   - *Needs* VIEW-16. *Done when*: the scenario installs `sudo`, makes a
     user who may use it and one who may not, and shows the first get
     user 0 through `sudo` and `su` and the second refused by both.
-- [ ] **VIEW-17 Capabilities**: the permitted, effective, inheritable,
-  bounding and ambient sets of a thread, changed across `execve` and
-  the `set*id` calls by the rules of capabilities(7); `capget` and
-  `capset`; `prctl` with `PR_CAPBSET_READ` and `PR_CAPBSET_DROP`,
-  `PR_SET_KEEPCAPS`, `PR_SET_NO_NEW_PRIVS` and `PR_GET_NO_NEW_PRIVS`,
-  `PR_CAP_AMBIENT`; and every place the kernel asks "effective user 0"
-  today asking for its capability (`CAP_DAC_OVERRIDE`, `CAP_CHOWN`,
-  `CAP_KILL`, `CAP_SETUID`, `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE`,
-  `CAP_NET_RAW`, `CAP_SYS_ADMIN`, `CAP_SYS_BOOT`, `CAP_SYS_CHROOT`).
-  Capabilities kept with a file (`security.capability`, which Debian's
-  `ping` has) wait for extended attributes on myfs: a task then.
-  - Seen to stop programs on the installed Debian (PROG-1, 2026-12-09):
-    Debian's `ping` (`cap_get_proc: Function not implemented`, from
-    `capget`; MyOS's own `ping` is the one that works there), `getcap`,
-    and `setpriv --keep-groups ...` as `man-db`'s index is made
-    (`PR_SET_KEEPCAPS`, `EINVAL`; the package is installed all the
-    same). Not answered with sets that decide nothing: a program told
-    it dropped a capability would still have what it gave.
-  - Decided 2026-12-08: planned, with VIEW-9. Programs that start as
-    user 0 drop what they do not need and look at what they have
-    (`apt`'s methods, `dbus-daemon`, `sudo`), and `no_new_privs` is
-    what a seccomp filter and Landlock are allowed by.
-  - *Needs* VIEW-9. *Done when*: `capsh --print` and a drop of the
-    bounding set say what Linux says, a process without
-    `CAP_NET_BIND_SERVICE` cannot bind port 80 though its user is 0,
-    and LTP's capability cases that fit pass.
+- [ ] **VIEW-21 Capabilities kept with a file**: `execve` of a file
+  with `security.capability` (versions 2 and 3, the latter's root ID)
+  gives its permitted, inheritable and effective sets by
+  capabilities(7)'s formula (`cred.exec` takes them as empty today),
+  ambient cleared and `AT_SECURE` as Linux; a file's capabilities
+  cleared by a write and by `chown`; `setcap` (with `CAP_SETFCAP`) and
+  `getcap`. Debian's `iputils-ping` gives `ping` `cap_net_raw+p` this
+  way when it is installed.
+  - Taken out of VIEW-17 (2026-12-10), which built the sets, `capget`,
+    `capset`, `prctl`'s and the transitions of `execve` and `set*id`.
+  - *Needs* FS-72. *Done when*: Debian's `setcap` and `getcap` from
+    `libcap2-bin` set and say a capability on myfs, Debian's `ping` run
+    by `nobody` gets `CAP_NET_RAW` from its file, and the `userland`
+    scenario installs `iputils-ping` and `libcap2-bin` to show both (a
+    change of the archive, tools/archive/names.txt).
+- [ ] **VIEW-22 Every privilege Linux asks by capability**: VIEW-17
+  made the checks that were "effective user 0" ask for their capability
+  (`CAP_SYS_ADMIN` for `mount`, `umount2`, `pivot_root` and
+  `BLKFLSBUF`, `CAP_SYS_CHROOT`, `CAP_SYS_BOOT`, `CAP_MKNOD`,
+  `CAP_NET_ADMIN`, `CAP_NET_BIND_SERVICE` for a port below 1024,
+  `CAP_DAC_OVERRIDE` for writing a disk, `CAP_CHOWN`, `CAP_KILL`,
+  `CAP_SETUID`, `CAP_SETGID`). What Linux decides by a capability and
+  MyOS otherwise yet, each to be asked as Linux asks it, where MyOS has
+  the call: a hard limit raised (refused to every process today;
+  `CAP_SYS_RESOURCE`), a lower nice value and real-time scheduling
+  (allowed to every process today; `CAP_SYS_NICE`), setting the clock
+  (`CAP_SYS_TIME`), `sethostname` (`CAP_SYS_ADMIN`), `mlock` beyond its
+  limit (`CAP_IPC_LOCK`), raw sockets (`CAP_NET_RAW`, when there are any:
+  `ping` uses an ICMP datagram socket, which any process may have, as
+  Linux allows with `ping_group_range` open). Also `execve` by a process
+  that shares its filesystem state with another (`CLONE_FS` outside its
+  thread group, Linux's `LSM_UNSAFE_SHARE`), which Linux keeps from
+  gaining capabilities and MyOS does not yet.
+  - *Done when*: LTP's capability cases (`capget`, `capset`, `prctl`'s
+    and the `cap_bounds` and `filecaps` ones that fit) pass, and each
+    call above refuses a caller without its capability as Linux.
 
 *When needed*
 
@@ -1335,7 +1345,7 @@ Linux) or the view's (said in one place).
     of calls cannot say; and it waited to be planned until a package
     needs it (`bwrap`, which the portals and GTK's image loaders run,
     or a browser: about DESK-11 or DESK-15).
-  - *Needs* VIEW-17 (`no_new_privs`). *Done when*: OpenSSH's filter and
+  - *Done when*: OpenSSH's filter and
     `bwrap`'s run as on Linux in QEMU, and a host test runs filters
     against a model of the interpreter.
 - [ ] **VIEW-18 Landlock**: `landlock_create_ruleset`,
@@ -1346,7 +1356,7 @@ Linux) or the view's (said in one place).
   onto them: a view refuses with `ENOENT` and has no rights by kind.
   Which of Landlock's versions (its ABI number) is said to programs is
   decided here (taken out of VIEW-3, 2026-12-08).
-  - *Needs* FS-52, VIEW-17. *Done when*: Landlock's own sandboxer
+  - *Needs* FS-52. *Done when*: Landlock's own sandboxer
     sample and the kernel's selftests for the version said run as on
     Linux.
 - [ ] **VIEW-19 User and process-ID namespaces**: `unshare` and `clone`
@@ -1359,7 +1369,7 @@ Linux) or the view's (said in one place).
   ([beyond Linux](design-beyond-linux.md), section 2): what a process
   in one may reach stays inside its view, whatever its capabilities
   there. When the first package needs them, with VIEW-3.
-  - *Needs* VIEW-12, VIEW-17. *Done when*: `bwrap --unshare-all` with a
+  - *Needs* VIEW-12. *Done when*: `bwrap --unshare-all` with a
     root of its own runs a program in QEMU as on Linux, and that
     program reaches nothing its starter's view does not have.
 
@@ -1438,7 +1448,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-38
+Next free id: PROG-39
 
 *Planned*
 
@@ -1642,6 +1652,13 @@ Next free id: PROG-38
 
 *When needed*
 
+- [ ] **PROG-38 `PR_SET_PDEATHSIG`**: a signal a process asks for when
+  the thread that made it ends (cleared by a change of identity and by
+  an `execve` that starts secure, as Linux). `PR_GET_PDEATHSIG` says 0
+  today, which is true while none can be set (`setpriv --dump` asks);
+  `setpriv --pdeathsig`, `systemd` and browsers' helpers set one.
+  - *Done when*: a child that asked for `SIGTERM` gets it when its
+    parent ends, from ring 3 and with `setpriv --pdeathsig`.
 - [ ] **PROG-37 `kill(-1)` without the caller, and its `ESRCH`**: MyOS
   sends the signal to the caller too, last, and returns 0 when there
   was no other process; Linux leaves the caller out and says `ESRCH`

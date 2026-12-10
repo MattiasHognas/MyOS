@@ -846,6 +846,9 @@ pub const SpawnOptions = struct {
     /// copied (`elf.loadAt`).
     program_object: ?*filemap.FileObject = null,
     interp_object: ?*filemap.FileObject = null,
+    /// Started secure (`AT_SECURE`) for its capabilities besides its IDs
+    /// (`cred.exec`).
+    secure: bool = false,
 };
 
 /// Count a new process against every ancestor from `parent` up. Fails,
@@ -2450,6 +2453,25 @@ pub fn threadCredOf(p: *Process, tid: u64) ?Who {
     return null;
 }
 
+/// The users, groups and capabilities of the thread `tid`, of whichever
+/// process (`capget` of another thread, as Linux's `find_task_by_vpid`);
+/// null if no thread has that ID.
+pub fn threadCredById(tid: u64) ?Cred {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        var t = p.thread_list;
+        while (t) |one| : (t = one.proc_next) {
+            if (one.id != tid) continue;
+            const held = p.files_lock.acquire();
+            defer p.files_lock.release(held);
+            return one.cred;
+        }
+    }
+    return null;
+}
+
 /// Give the new thread `t` the users and groups of `me`, which made it:
 /// its own reference to the groups. (`me`'s are its own, which only it
 /// changes: no lock.)
@@ -2699,6 +2721,7 @@ noinline fn writeStartupData(
         .hwcap2 = if (@import("../arch/x86_64/percpu.zig").fsgsbase) abi.HWCAP2.FSGSBASE else 0,
         .uid = uid,
         .gid = gid,
+        .secure_caps = options.secure,
         .clktck = timer.HZ,
         .sysinfo_ehdr = vdso_base,
     };
@@ -2954,14 +2977,15 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
     // (`AT_UID` and the rest, and `AT_SECURE`): the calling thread's,
     // with the saved and filesystem ones made the effective ones
     // (`commitExecCred`).
-    const cred = cred_mod.afterExec(me.cred);
+    const after = cred_mod.exec(&me.cred, if (me.groups) |g| g.ids else &.{});
+    const cred = after.cred;
     // The files mapped from their objects (`elf.loadAt`): the process one
     // of their mappers before any of their pages is mapped in it (a
     // process stays one until it ends, so one whose `execve` fails is
     // only listed once too often).
     if (file.object) |fo| try filemap.addMapper(fo, p);
     if (files.interp_object) |fo| try filemap.addMapper(fo, p);
-    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object }, &p.limits, cred.uid[0..3].*, cred.gid[0..3].*, &img) catch |e| return switch (e) {
+    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object, .secure = after.secure }, &p.limits, cred.uid[0..3].*, cred.gid[0..3].*, &img) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.ArgumentsTooLong => error.ArgumentsTooLong,
@@ -3065,17 +3089,18 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
 
 /// What `execve` does to who the process is, once the new program is in
 /// place: the calling thread's saved and filesystem users and groups
-/// become its effective ones (`cred.afterExec`), and they are the
-/// process's, the calling thread its main one now (the others have
-/// ended). It stays dumpable if its effective user and group are its
-/// real ones and nothing of the effective and filesystem ones changed,
-/// as Linux's `begin_new_exec` and `commit_creds` have it. Not inlined.
+/// become its effective ones and its capabilities are made anew
+/// (`cred.exec`), and they are the process's, the calling thread its main
+/// one now (the others have ended). It stays dumpable if its effective
+/// user and group are its real ones, nothing of the effective and
+/// filesystem ones changed and its permitted set did not grow, as
+/// Linux's `begin_new_exec` and `commit_creds` have it. Not inlined.
 noinline fn commitExecCred(p: *Process, me: *thread.Thread) void {
     var old_groups: ?*cred_mod.Groups = null;
     defer if (old_groups) |g| g.release(heap.allocator);
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
-    const new = cred_mod.afterExec(me.cred);
+    const new = cred_mod.exec(&me.cred, if (me.groups) |g| g.ids else &.{}).cred;
     const dumpable = cred_mod.dumpableAfterExec(&me.cred) and !cred_mod.identityChanged(&me.cred, &new);
     p.dumpable.store(@intFromBool(dumpable), .release);
     me.cred = new;

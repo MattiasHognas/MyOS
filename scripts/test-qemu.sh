@@ -1831,6 +1831,25 @@ run_scenario() {
             expect_line '^su-back=[1-9][0-9]*$'
             expect_line '^su=0$'
             expect_line '^after-su 0$'
+            # Capabilities through Debian's `setpriv` (libcap-ng): what
+            # user 0 has, as Linux 6.1 says it; the bounding set dropped
+            # from; `no_new_privs`; `nobody` with CAP_NET_RAW from the
+            # ambient set (PR_CAP_AMBIENT, after PR_SET_KEEPCAPS and the
+            # change of user) and with nothing without it.
+            if grep -q '^setpriv: ' "$log"; then fail "setpriv failed: $(grep -m1 '^setpriv: ' "$log")"; fi
+            expect_line '^no_new_privs: 0$'
+            expect_line '^Ambient capabilities: \[none\]$'
+            expect_line '^Capability bounding set: chown,dac_override,dac_read_search,fowner,fsetid,kill,setgid,setuid,setpcap,linux_immutable,net_bind_service,net_broadcast,net_admin,net_raw,ipc_lock,ipc_owner,sys_module,sys_rawio,sys_chroot,sys_ptrace,sys_pacct,sys_admin,sys_boot,sys_nice,sys_resource,sys_time,sys_tty_config,mknod,lease,audit_write,audit_control,setfcap,mac_override,mac_admin,syslog,wake_alarm,block_suspend,audit_read,perfmon,bpf,checkpoint_restore$'
+            expect_line '^Securebits: \[none\]$'
+            expect_line '^Parent death signal: \[none\]$'
+            expect_line $'^CapBnd:\t000001ffffffdfff$'
+            expect_line $'^NoNewPrivs:\t1$'
+            expect_line $'^CapPrm:\t0000000000002000$'
+            expect_line $'^CapEff:\t0000000000002000$'
+            expect_line $'^CapAmb:\t0000000000002000$'
+            expect_line $'^CapPrm:\t0000000000000000$'
+            expect_line $'^CapEff:\t0000000000000000$'
+            expect_line '^keep-groups=0$'
             # apt against the host's archive, through its own http
             # method: the index fetched and checked against Release,
             # delta 1.0 by name with epsilon it depends on (marked as
@@ -1880,6 +1899,9 @@ run_scenario() {
                 expect_line '^OpenSSH$'
                 expect_line '^another line$'
                 expect_line '^man$'
+                # man-db's index, made through `setpriv` (PR_SET_KEEPCAPS).
+                expect_line '^setpriv-failed=0$'
+                expect_line '^/var/cache/man/index\.db$'
                 expect_line '^certificates [1-9][0-9]+$'
                 expect_line '^debian-audit=0$'
                 grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"

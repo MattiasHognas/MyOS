@@ -9,15 +9,23 @@
 //! Each rule is Linux's, from `kernel/sys.c`, `kernel/signal.c` and
 //! `security/commoncap.c`: what an unprivileged caller may change, what
 //! the privileged one may, and what happens to the saved and filesystem
-//! IDs on the way. A privilege is asked for by its capability (`Cap`).
-//! There are no capability sets yet (VIEW-17): a process has every
-//! capability Linux gives user 0, by the rule Linux keeps them by when
-//! the IDs change (`capable`).
+//! IDs on the way. A privilege is asked for by its capability (`Cap`),
+//! which a thread has when it is in its effective set (`capable`).
+//!
+//! The capabilities are Linux's five sets of each thread (capabilities(7)):
+//! permitted, effective, inheritable, bounding and ambient, and the
+//! secure bits; changed by the `set*id` calls (`withUids`, `withFsuid`),
+//! by `execve` (`exec`), by `capset` and by `prctl` (`dropBound`,
+//! `setSecurebits`, `setKeepcaps`, `changeAmbient`), each by
+//! `security/commoncap.c`'s rule. User 0 starts with every capability;
+//! a program a process of user 0 runs gets the bounding set again
+//! (`exec`), and one of another user gets only its ambient set. Files
+//! carry no capabilities yet (`security.capability`: VIEW-21).
 //!
 //! Only the logic is here, with no kernel dependencies (tested on the
-//! host, exhaustively over small sets of IDs against a table written
-//! from the man pages, `tests/host/cred_test.zig`); `process.zig` keeps a
-//! process's credentials and `syscall.zig` asks.
+//! host, exhaustively over small sets of IDs and capabilities against
+//! models written from the man pages, `tests/host/cred_test.zig`);
+//! `process.zig` keeps a process's credentials and `syscall.zig` asks.
 
 const std = @import("std");
 
@@ -38,11 +46,62 @@ pub const NGROUPS_MAX = 65536;
 /// filesystem.
 pub const Ids = [4]u32;
 
-/// A process's users and groups. Its supplementary groups are kept apart
-/// (`Groups`), shared by the processes that have the same.
+/// A set of capabilities: bit `n` is capability `n` (`Cap`), as Linux's
+/// `kernel_cap_t`.
+pub const Caps = u64;
+
+/// The highest capability Linux 6.1 knows (`CAP_LAST_CAP`,
+/// `/proc/sys/kernel/cap_last_cap`).
+pub const LAST_CAP = 40;
+
+/// Every capability (`CAP_FULL_SET`, `CAP_VALID_MASK`).
+pub const ALL_CAPS: Caps = (@as(Caps, 1) << (LAST_CAP + 1)) - 1;
+
+/// The secure bits (`include/uapi/linux/securebits.h`): each with a bit
+/// above it that locks it.
+pub const SECURE = struct {
+    /// User 0 gets no capabilities from `execve` for being user 0.
+    pub const NOROOT: u32 = 1 << 0;
+    pub const NOROOT_LOCKED: u32 = 1 << 1;
+    /// The `set*id` calls leave the capabilities alone.
+    pub const NO_SETUID_FIXUP: u32 = 1 << 2;
+    pub const NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
+    /// The permitted set kept when no ID is 0 any more
+    /// (`PR_SET_KEEPCAPS`); cleared by `execve`.
+    pub const KEEP_CAPS: u32 = 1 << 4;
+    pub const KEEP_CAPS_LOCKED: u32 = 1 << 5;
+    /// No capability raised into the ambient set.
+    pub const NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
+    pub const NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
+    pub const ALL_BITS: u32 = 0x55;
+    pub const ALL_LOCKS: u32 = 0xAA;
+};
+
+/// A thread's users, groups and capabilities. Its supplementary groups
+/// are kept apart (`Groups`), shared by the threads that have the same.
+/// 80 bytes, copied into each thread (Linux's `struct cred`, shared by
+/// reference, is above 150).
 pub const Cred = struct {
     uid: Ids = .{ 0, 0, 0, 0 },
     gid: Ids = .{ 0, 0, 0, 0 },
+    /// What it may make effective (`CapPrm`).
+    permitted: Caps = ALL_CAPS,
+    /// What it has now (`CapEff`): what `capable` asks.
+    effective: Caps = ALL_CAPS,
+    /// What a program it runs may keep (`CapInh`).
+    inheritable: Caps = 0,
+    /// The most a program it runs gets as user 0 (`CapBnd`).
+    bounding: Caps = ALL_CAPS,
+    /// What a program it runs gets whoever it is (`CapAmb`): always
+    /// within the permitted and the inheritable set.
+    ambient: Caps = 0,
+    /// `SECURE`'s bits.
+    securebits: u32 = 0,
+    /// `PR_SET_NO_NEW_PRIVS`: no program it runs gets more than it has.
+    /// Linux keeps it with the thread, not the credentials; each thread
+    /// has its own here too, kept across `execve` and given to the
+    /// threads and children it makes.
+    no_new_privs: bool = false,
 
     pub const REAL = 0;
     pub const EFFECTIVE = 1;
@@ -57,43 +116,216 @@ pub const Error = error{
     NotPermitted,
 };
 
-/// Linux's privileges that decide something here. Those of the files
-/// (`FS_CAPS`) follow the filesystem user; the others the effective one.
-pub const Cap = enum {
-    chown,
-    dac_override,
-    dac_read_search,
-    fowner,
-    fsetid,
-    kill,
-    setgid,
-    setuid,
-    mknod,
-    linux_immutable,
+/// Linux's capabilities, by their numbers (`include/uapi/linux/
+/// capability.h`).
+pub const Cap = enum(u6) {
+    chown = 0,
+    dac_override = 1,
+    dac_read_search = 2,
+    fowner = 3,
+    fsetid = 4,
+    kill = 5,
+    setgid = 6,
+    setuid = 7,
+    setpcap = 8,
+    linux_immutable = 9,
+    net_bind_service = 10,
+    net_broadcast = 11,
+    net_admin = 12,
+    net_raw = 13,
+    ipc_lock = 14,
+    ipc_owner = 15,
+    sys_module = 16,
+    sys_rawio = 17,
+    sys_chroot = 18,
+    sys_ptrace = 19,
+    sys_pacct = 20,
+    sys_admin = 21,
+    sys_boot = 22,
+    sys_nice = 23,
+    sys_resource = 24,
+    sys_time = 25,
+    sys_tty_config = 26,
+    mknod = 27,
+    lease = 28,
+    audit_write = 29,
+    audit_control = 30,
+    setfcap = 31,
+    mac_override = 32,
+    mac_admin = 33,
+    syslog = 34,
+    wake_alarm = 35,
+    block_suspend = 36,
+    audit_read = 37,
+    perfmon = 38,
+    bpf = 39,
+    checkpoint_restore = 40,
 };
 
-/// The capabilities Linux takes from a process when its filesystem user
-/// stops being 0 and gives back when it is 0 again (`CAP_FS_MASK`).
-fn isFsCap(cap: Cap) bool {
-    return switch (cap) {
-        .chown, .dac_override, .dac_read_search, .fowner, .fsetid, .mknod, .linux_immutable => true,
-        .kill, .setgid, .setuid => false,
-    };
+/// The set of `cap` alone.
+pub fn bit(cap: Cap) Caps {
+    return @as(Caps, 1) << @backingInt(cap);
 }
 
-/// Whether a process with `c` has `cap`. With no capability sets of its
-/// own (VIEW-17) a process has what Linux leaves user 0 when the
-/// `set*id` calls change its IDs (capabilities(7), "Effect of user ID
-/// changes on capabilities"): every capability while its effective user
-/// is 0, and those of the files while its filesystem user is 0. That is
-/// exact for a process that has not used `capset`, `PR_SET_KEEPCAPS` or
-/// the secure bits: its permitted set is whole while one of its real,
-/// effective and saved users is 0, the effective set is the permitted
-/// one while the effective user is 0 and empty when it is not, and a
-/// filesystem user that is 0 can only be had with a permitted set that
-/// is whole, whose file capabilities `setfsuid(0)` makes effective.
+/// Whether `n` is a capability's number (`cap_valid`).
+pub fn validCap(n: u64) bool {
+    return n <= LAST_CAP;
+}
+
+/// The capabilities of the files, which Linux takes from the effective
+/// set when the filesystem user stops being 0 and gives back from the
+/// permitted one when it is 0 again (`CAP_FS_SET`).
+pub const FS_CAPS: Caps = bit(.chown) | bit(.mknod) | bit(.dac_override) | bit(.dac_read_search) |
+    bit(.fowner) | bit(.fsetid) | bit(.mac_override) | bit(.linux_immutable);
+
+/// Whether a thread with `c` has `cap`: it is in its effective set
+/// (Linux's `capable`, in the one user namespace there is).
 pub fn capable(c: *const Cred, cap: Cap) bool {
-    return if (isFsCap(cap)) c.uid[FS] == 0 else c.uid[EFFECTIVE] == 0;
+    return c.effective & bit(cap) != 0;
+}
+
+/// Whether `a` is within `b`.
+fn within(a: Caps, b: Caps) bool {
+    return a & ~b == 0;
+}
+
+/// `c` with its users `uid`, as `setuid`, `setreuid` and `setresuid`
+/// change them, and its capabilities changed with them (capabilities(7),
+/// "Effect of user ID changes on capabilities"; Linux's
+/// `cap_emulate_setxuid`): when none of the real, effective and saved
+/// users is 0 any more, the permitted and effective sets are cleared
+/// (not with `SECURE.KEEP_CAPS`) and the ambient one always; an effective
+/// user that stops being 0 clears the effective set, one that becomes 0
+/// makes it the permitted one. Nothing with `SECURE.NO_SETUID_FIXUP`. The
+/// filesystem user is taken as it comes and changes no capability here.
+pub fn withUids(old: *const Cred, uid: Ids) Cred {
+    var new = old.*;
+    new.uid = uid;
+    if (old.securebits & SECURE.NO_SETUID_FIXUP != 0) return new;
+    if (held(old.uid, 0) and !held(uid, 0)) {
+        if (old.securebits & SECURE.KEEP_CAPS == 0) {
+            new.permitted = 0;
+            new.effective = 0;
+        }
+        new.ambient = 0;
+    }
+    if (old.uid[EFFECTIVE] == 0 and uid[EFFECTIVE] != 0) new.effective = 0;
+    if (old.uid[EFFECTIVE] != 0 and uid[EFFECTIVE] == 0) new.effective = new.permitted;
+    return new;
+}
+
+/// `c` with its filesystem user `fsuid` (`setfsuid`): one that stops
+/// being 0 takes the files' capabilities from the effective set, one
+/// that becomes 0 gives back those of them that are permitted (Linux's
+/// `cap_task_fix_setuid`, `LSM_SETID_FS`). Nothing with
+/// `SECURE.NO_SETUID_FIXUP`.
+pub fn withFsuid(old: *const Cred, fsuid: u32) Cred {
+    var new = old.*;
+    new.uid[FS] = fsuid;
+    if (old.securebits & SECURE.NO_SETUID_FIXUP != 0) return new;
+    if (old.uid[FS] == 0 and fsuid != 0) new.effective &= ~FS_CAPS;
+    if (old.uid[FS] != 0 and fsuid == 0) new.effective |= new.permitted & FS_CAPS;
+    return new;
+}
+
+/// `capset` of the calling thread's own sets (Linux's `cap_capset`), the
+/// capabilities above `LAST_CAP` dropped first: `error.NotPermitted`
+/// for an inheritable set beyond the old inheritable and permitted ones
+/// (without `CAP_SETPCAP`) or beyond the old inheritable and bounding
+/// ones (with it too), a permitted set beyond the old one, or an
+/// effective set beyond the new permitted one. The ambient set keeps
+/// what is still both permitted and inheritable.
+pub fn capset(old: *const Cred, effective: Caps, permitted: Caps, inheritable: Caps) Error!Cred {
+    const e = effective & ALL_CAPS;
+    const p = permitted & ALL_CAPS;
+    const i = inheritable & ALL_CAPS;
+    if (!capable(old, .setpcap) and !within(i, old.inheritable | old.permitted)) return error.NotPermitted;
+    if (!within(i, old.inheritable | old.bounding)) return error.NotPermitted;
+    if (!within(p, old.permitted)) return error.NotPermitted;
+    if (!within(e, p)) return error.NotPermitted;
+    var new = old.*;
+    new.effective = e;
+    new.permitted = p;
+    new.inheritable = i;
+    new.ambient &= p & i;
+    return new;
+}
+
+/// `PR_CAPBSET_DROP`: `cap` out of the bounding set, with `CAP_SETPCAP`
+/// (`error.NotPermitted`, asked first) and a capability's number
+/// (`error.Invalid`).
+pub fn dropBound(old: *const Cred, cap: u64) Error!Cred {
+    if (!capable(old, .setpcap)) return error.NotPermitted;
+    if (!validCap(cap)) return error.Invalid;
+    var new = old.*;
+    new.bounding &= ~(@as(Caps, 1) << @intCast(cap));
+    return new;
+}
+
+/// `PR_SET_SECUREBITS`: `error.NotPermitted` for a locked bit changed, a
+/// lock taken off, a bit Linux does not know, or a caller without
+/// `CAP_SETPCAP` (Linux's `cap_task_prctl`).
+pub fn setSecurebits(old: *const Cred, bits: u64) Error!Cred {
+    const locks: u64 = old.securebits & SECURE.ALL_LOCKS;
+    if ((locks >> 1) & (old.securebits ^ bits) != 0 or
+        locks & ~bits != 0 or
+        bits & ~@as(u64, SECURE.ALL_LOCKS | SECURE.ALL_BITS) != 0 or
+        !capable(old, .setpcap)) return error.NotPermitted;
+    var new = old.*;
+    new.securebits = @intCast(bits);
+    return new;
+}
+
+/// `PR_SET_KEEPCAPS`: `SECURE.KEEP_CAPS` set (1) or cleared (0); any
+/// other value is `error.Invalid`, a locked bit `error.NotPermitted`.
+/// No privilege is needed.
+pub fn setKeepcaps(old: *const Cred, on: u64) Error!Cred {
+    if (on > 1) return error.Invalid;
+    if (old.securebits & SECURE.KEEP_CAPS_LOCKED != 0) return error.NotPermitted;
+    var new = old.*;
+    if (on == 1) new.securebits |= SECURE.KEEP_CAPS else new.securebits &= ~SECURE.KEEP_CAPS;
+    return new;
+}
+
+/// `PR_CAP_AMBIENT`'s operations (its second argument).
+pub const AMBIENT = struct {
+    pub const IS_SET = 1;
+    pub const RAISE = 2;
+    pub const LOWER = 3;
+    pub const CLEAR_ALL = 4;
+};
+
+/// What `PR_CAP_AMBIENT` answers: whether a capability is in the ambient
+/// set (`IS_SET`), or the credentials it makes.
+pub const AmbientResult = union(enum) { is_set: bool, cred: Cred };
+
+/// `PR_CAP_AMBIENT` with `op`, `cap` and the arguments after them
+/// (`rest`, which must be 0): `CLEAR_ALL` (with `cap` 0 too) empties the
+/// ambient set; `IS_SET` asks; `RAISE` adds a capability both permitted
+/// and inheritable (`error.NotPermitted` otherwise, or with
+/// `SECURE.NO_CAP_AMBIENT_RAISE`); `LOWER` takes one out.
+/// `error.Invalid` for another `op`, a number that is no capability, or
+/// arguments left over (Linux's `cap_task_prctl`).
+pub fn changeAmbient(old: *const Cred, op: u64, cap: u64, rest: u64) Error!AmbientResult {
+    var new = old.*;
+    if (op == AMBIENT.CLEAR_ALL) {
+        if (cap | rest != 0) return error.Invalid;
+        new.ambient = 0;
+        return .{ .cred = new };
+    }
+    if (!validCap(cap) or rest != 0) return error.Invalid;
+    const b = @as(Caps, 1) << @intCast(cap);
+    switch (op) {
+        AMBIENT.IS_SET => return .{ .is_set = old.ambient & b != 0 },
+        AMBIENT.RAISE => {
+            if (old.permitted & b == 0 or old.inheritable & b == 0 or
+                old.securebits & SECURE.NO_CAP_AMBIENT_RAISE != 0) return error.NotPermitted;
+            new.ambient |= b;
+        },
+        AMBIENT.LOWER => new.ambient &= ~b,
+        else => return error.Invalid,
+    }
+    return .{ .cred = new };
 }
 
 /// Whether `id` is one of `old`'s real, effective or saved IDs.
@@ -168,27 +400,72 @@ pub fn setFs(old: Ids, privileged: bool, id: u32) Ids {
 
 /// Whether a change from `old` to `new` makes the process no longer
 /// dumpable (Linux's `commit_creds`: an effective or filesystem user or
-/// group that changed).
+/// group that changed, or a permitted set that grew).
 pub fn identityChanged(old: *const Cred, new: *const Cred) bool {
     return old.uid[EFFECTIVE] != new.uid[EFFECTIVE] or old.gid[EFFECTIVE] != new.gid[EFFECTIVE] or
-        old.uid[FS] != new.uid[FS] or old.gid[FS] != new.gid[FS];
+        old.uid[FS] != new.uid[FS] or old.gid[FS] != new.gid[FS] or
+        !within(new.permitted, old.permitted);
 }
 
-/// The credentials a program `execve` starts runs under (a file without
-/// the set-user-ID and set-group-ID bits, VIEW-16): the saved and
-/// filesystem IDs become the effective ones, as Linux's
-/// `cap_bprm_creds_from_file` sets them.
+/// What `execve` makes of a thread's credentials: those the program runs
+/// under, and whether it is started secure (`AT_SECURE`).
+pub const Exec = struct { cred: Cred, secure: bool };
+
+/// The credentials a program `execve` starts runs under, `old` the
+/// caller's with its sorted supplementary `groups` (a file without the
+/// set-user-ID and set-group-ID bits, VIEW-16, and without capabilities
+/// of its own, VIEW-21), by Linux's `cap_bprm_creds_from_file`:
+///
+/// - The permitted set is the bounding and inheritable ones when the
+///   real or effective user is 0 (not with `SECURE.NOROOT`), and the
+///   effective set all of it when the effective user is 0; else both
+///   are the ambient set.
+/// - The effective group not one the caller is in (its filesystem group
+///   or a supplementary one) counts as an ID changed: the ambient set is
+///   cleared. With `no_new_privs`, an ID changed or a permitted set that
+///   grew is taken back: the effective user and group become the real
+///   ones, and the permitted set is kept within the old one.
+/// - The saved and filesystem IDs become the effective ones;
+///   `SECURE.KEEP_CAPS` is cleared.
+/// - Secure when an ID changed, the effective user or group is not the
+///   caller's real one, or a program of a user other than 0 got
+///   capabilities beyond its ambient set.
+pub fn exec(old: *const Cred, groups: []const u32) Exec {
+    var new = old.*;
+    new.permitted = 0; // no capabilities of the file's (`get_file_caps`)
+    var effective = false;
+    if (old.securebits & SECURE.NOROOT == 0) {
+        if (new.uid[EFFECTIVE] == 0 or new.uid[REAL] == 0) new.permitted = old.bounding | old.inheritable;
+        if (new.uid[EFFECTIVE] == 0) effective = true;
+    }
+    const id_changed = new.uid[EFFECTIVE] != old.uid[EFFECTIVE] or !inGroup(old, groups, new.gid[EFFECTIVE]);
+    if ((id_changed or !within(new.permitted, old.permitted)) and old.no_new_privs) {
+        new.uid[EFFECTIVE] = new.uid[REAL];
+        new.gid[EFFECTIVE] = new.gid[REAL];
+        new.permitted &= old.permitted;
+    }
+    new.uid[SAVED] = new.uid[EFFECTIVE];
+    new.uid[FS] = new.uid[EFFECTIVE];
+    new.gid[SAVED] = new.gid[EFFECTIVE];
+    new.gid[FS] = new.gid[EFFECTIVE];
+    if (id_changed) new.ambient = 0;
+    new.permitted |= new.ambient;
+    new.effective = if (effective) new.permitted else new.ambient;
+    new.securebits &= ~SECURE.KEEP_CAPS;
+    const secure = id_changed or new.uid[EFFECTIVE] != old.uid[REAL] or new.gid[EFFECTIVE] != old.gid[REAL] or
+        (new.uid[REAL] != 0 and (effective or !within(new.permitted, new.ambient)));
+    return .{ .cred = new, .secure = secure };
+}
+
+/// The credentials a program `execve` starts runs under, for a caller
+/// with no supplementary groups (`exec`).
 pub fn afterExec(c: Cred) Cred {
-    var new = c;
-    new.uid[SAVED] = c.uid[EFFECTIVE];
-    new.uid[FS] = c.uid[EFFECTIVE];
-    new.gid[SAVED] = c.gid[EFFECTIVE];
-    new.gid[FS] = c.gid[EFFECTIVE];
-    return new;
+    return exec(&c, &.{}).cred;
 }
 
-/// Whether a program started under `c` is started secure (`AT_SECURE`):
-/// its effective user or group is not its real one.
+/// Whether a program started under `c` is started secure (`AT_SECURE`)
+/// for its IDs: its effective user or group is not its real one (`exec`
+/// says it for the capabilities too).
 pub fn secureExec(c: *const Cred) bool {
     return c.uid[EFFECTIVE] != c.uid[REAL] or c.gid[EFFECTIVE] != c.gid[REAL];
 }
