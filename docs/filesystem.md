@@ -245,7 +245,10 @@ So:
   (in practice one), comparing names;
 - a listing is the entries in the order of their positions, and a
   position (plus one) is the `readdir` cookie: below 2^62, stable while
-  others come and go, as `telldir` wants;
+  others come and go, as `telldir` wants; the kernel reads a batch of
+  them in one pass over the tree's leaves (`readDirEach`, `Tree.scan`)
+  into a stage under `tree` shared, and hands them to `getdents64`
+  once it let go of the lock (`vfs.listGathered`);
 - whoever picks names cannot pick ones that collide, because the key is the
   volume's (bcachefs's default name hash is SipHash too), and the 47
   bits make collisions rare without picking.
@@ -818,8 +821,10 @@ layer the system can have (a task under *When needed*). A
 `getdents64` call lists in batches (`Fs.list`): the directory is found
 over the layers once for all the entries that fit a batch, not once an
 entry, and each layer is listed as a batch too (a userland's tree joins
-its path once). The names a layer above has are asked of it only where
-the directory is merged over several layers.
+its path once; myfs and EROFS find the directory once a stage of
+entries read under their lock, `vfs.Gathered`). The names a layer above
+has are asked of it only where the directory is merged over several
+layers.
 
 **Which layers apply under a directory** (`reach`: a walk from the root
 asking each layer about each directory on the way, for whiteouts, opaque

@@ -201,6 +201,8 @@ fn memoryMounted() u32 {
         }
         if (found != 3) return 34;
     }
+    const many = manyListed();
+    if (many != 0) return 300 + many;
     if (orphan() != 0) return orphan();
     // Paths looked up before follow what changes (`myfsfs.resolveCached`).
     const followed = helpers.namesFollowChanges();
@@ -221,6 +223,30 @@ fn memoryMounted() u32 {
     const f = vfs.lookup("/mnt/d/g") orelse return 54;
     defer vfs.release(&f);
     if (vfs.write(&f, 0, "x") != error.ReadOnly) return 55;
+    return 0;
+}
+
+/// A directory of 400 names, over several leaves of the volume's tree,
+/// listed by myfs's own `list` in batches and stages of each size as
+/// `next` lists it (`helpers.listsInBatches`); then taken away again.
+/// 0, else what failed.
+fn manyListed() u32 {
+    vfs.mkdir("/mnt/many") catch return 1;
+    var path: [32]u8 = undefined;
+    for (0..400) |i| {
+        const p = std.fmt.bufPrint(&path, "/mnt/many/entry-{d:0>4}", .{i}) catch return 2;
+        const n = vfs.create(p) catch return 3;
+        vfs.release(&n);
+    }
+    var count: usize = 0;
+    const r = helpers.listsInBatches("/mnt/many", &count);
+    if (r != 0) return 10 + r;
+    if (count != 400) return 4;
+    for (0..400) |i| {
+        const p = std.fmt.bufPrint(&path, "/mnt/many/entry-{d:0>4}", .{i}) catch return 5;
+        vfs.unlink(p) catch return 6;
+    }
+    vfs.rmdir("/mnt/many") catch return 7;
     return 0;
 }
 

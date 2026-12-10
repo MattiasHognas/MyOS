@@ -705,6 +705,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .file_meta = fileMeta,
         .link_of = linkOf,
         .root = myfs.format.ROOT_INO,
+        .list = list,
+        .what_in = whatInDir,
     };
     if (!v.read_only) {
         fs.create = create;
@@ -1365,6 +1367,26 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     whatOf(v, ino, out, target);
 }
 
+/// `vfs.Fs.what_in`: `what` of `name` in the directory inode `dir`, one
+/// entry looked up, not the path walked from the root (nor kept by its
+/// path: the VFS's cache of names keeps it).
+fn whatInDir(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const v = volumeOf(ctx);
+    readBegin(v);
+    defer readDone(v);
+    out.* = .{};
+    const e = v.vol.lookup(dir, name) catch |err| {
+        // (Only what the volume says is not there, as `what`.)
+        if (err == error.NotFound or err == error.NotDirectory) out.kind = .none;
+        return;
+    } orelse {
+        out.kind = .none;
+        return;
+    };
+    // A whiteout as `resolve` gives it: inode 0.
+    whatOf(v, if (e.whiteout) 0 else e.ino, out, target);
+}
+
 /// The rest of `what` once the path is resolved, in a frame of its own
 /// (the inode is not on the stack while the lookup goes deep).
 noinline fn whatOf(v: *Volume, ino: u64, out: *vfs.What, target: []u8) void {
@@ -1454,6 +1476,46 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
         };
         return .{ .name = e.name, .kind = kind, .ino = e.ino };
     }
+}
+
+/// `vfs.Fs.list`: what `next` gives, a stage at a time (`vfs.listGathered`):
+/// the directory found once a stage and its entries read in one pass
+/// over the tree's leaves (`readDirEach`), under `tree` shared, then
+/// handed over with nothing of the volume's held.
+fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
+    vfs.listGathered(ctx, gather, next, dir, cookie, to);
+}
+
+/// What `readDirEach` hands the entries of a listing to: `next`'s entry
+/// kept in the stage (whiteouts passed over).
+const Stage = struct {
+    g: *vfs.Gathered,
+    /// The stage had no room for an entry.
+    full: bool = false,
+
+    pub fn entry(s: *Stage, e: *const myfs.volume.DirEntry) bool {
+        const kind: @FieldType(vfs.DirEntry, "kind") = switch (e.type) {
+            .file => .file,
+            .directory => .directory,
+            .symlink => .symlink,
+            .fifo, .socket => .fifo,
+            .char_device, .block_device => if (e.whiteout) return true else .fifo,
+        };
+        if (s.g.add(&.{ .name = e.name, .kind = kind, .ino = e.ino }, e.after)) return true;
+        s.full = true;
+        return false;
+    }
+};
+
+/// `vfs.listGathered`'s `gather` (`list`).
+fn gather(ctx: *anyopaque, dir: []const u8, at: *u64, g: *vfs.Gathered, _: []u8) vfs.Gather {
+    const v = volumeOf(ctx);
+    readBegin(v);
+    defer readDone(v);
+    const ino = resolveCached(v, dir) orelse return .failed;
+    var s: Stage = .{ .g = g };
+    v.vol.readDirEach(ino, at, &s) catch return .failed;
+    return if (s.full) .more else .end;
 }
 
 fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {

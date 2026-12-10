@@ -15,8 +15,15 @@
 #
 # Then the run that does all of it, started in the background with what
 # it says in a file, and a second one beside it, which is refused (the
-# lock on the tree's cache). The first, brought to the foreground, goes
-# on from what is there (the cache checked, the tree not unpacked
+# lock on the tree's cache), and a removal beside it, refused too. Both
+# while the first holds the lock, by what it does, not by the clock: a
+# hook of dpkg's in the tree (`pre-invoke`, put there for this run and
+# taken away after) says so on the console the first time dpkg runs,
+# which `userland` does only once it holds the lock, and then waits
+# (two minutes at most) until the session has made the file it waits
+# for, after both were refused; Enter brings the prompt back after the
+# hook's line. The first, brought to the foreground, goes on from what
+# is there (the cache checked, the tree not unpacked
 # again, dpkg passing over what it has installed): installed and
 # configured by Debian's own dpkg in the tree, apt's sources written,
 # and the volume's link made; MyOS's own root still (no dpkg there,
@@ -41,14 +48,18 @@ ps
 cat /proc/mounts
 ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
 ls /var/lib/myos/userlands/debian/usr/sbin/start-stop-daemon.REAL
+echo 'pre-invoke=if [ ! -e /tmp/session-held ]; then : > /tmp/session-held; echo dpkg-holds-the-tree > /dev/console; fi; n=0; while [ ! -e /tmp/session-go ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-hold
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list > /tmp/third.log 2>&1 &
-#wait 3
+#until dpkg-holds-the-tree
+\x0d
 userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
 echo beside-status $?
 userland remove debian --yes
 echo remove-beside-status $?
+echo go > /var/lib/myos/userlands/debian/tmp/session-go
 fg
 echo dpkg-status $?
+rm /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-hold /var/lib/myos/userlands/debian/tmp/session-go /var/lib/myos/userlands/debian/tmp/session-held
 cat /tmp/third.log
 ls -l /var/lib/myos
 ls /usr/bin/dpkg

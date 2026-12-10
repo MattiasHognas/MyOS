@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-102, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-102, FS-2, FS-54, FS-103, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -211,7 +211,7 @@ Next free id: IO-20
 
 ## Storage and filesystems
 
-Next free id: FS-103
+Next free id: FS-104
 
 *Planned*
 
@@ -464,37 +464,26 @@ Next free id: FS-103
   - *Done when*: `ls -l` of both, cached and from the
     disk, is within twice Linux's, with the numbers in
     [development](development.md).
-- [ ] **FS-55 A `stat` and a walk of a tree as fast as ext4's**: with one
-  copy `native_stat` is 2.3 times Linux (530 ns against 228 ns; alone
-  2.45, 2.27 and 1.96 times with 1, 2 and 4 copies), `native_tree_walk`
-  (`getdents64` and a `stat` of each entry) 4.3 times (1.59 µs an entry
-  against 0.37 µs) and `erofs_tree_walk` 4.5 (2026-12-07, on a busy
-  machine: [development](development.md#storage-against-linux), "After
-  the path walked once"). The walk is one look in the cache of names a
-  name now; what one `stat` pays is elsewhere and has not been
-  profiled: the system call's path buffers, `normalize`, the
-  filesystem's `file_meta` (an inode read for what the cache of names
-  does not keep: size, times, owner), and for a listing what
-  `getdents64` does an entry. `dpkg`, `apt` and `ls -l` do little else.
-  Profile first (`tools/bench/run.sh --only stat --myos-only`, and
-  `--only tree_walk`).
-  - Decided 2026-12-08: planned (no task covered it).
-  - *Needs* FS-52 (it changes the path a `stat` takes); measured from
-    the run of 2026-12-08 ([development](development.md#storage-against-linux)). *Done when*: `native_stat`, `native_lookup` and
-    `native_tree_walk` are within twice Linux's with 1, 2 and 4 copies
-    on an idle machine, measured before and after.
-  - What reading the code found (2026-12-08; not a profile): a path
-    walked from the root whatever it is relative to, and the
-    `files_lock` (FS-52's second step); (no longer: every path compared
-    with the kernel's own names of `/proc` and `/sys` before a
-    filesystem was asked, gone 2026-12-08 with FS-60); and FS-56, FS-57
-    and FS-58, which are candidates: this task's profile says which of
-    them are done, and in what order, and one it does not bear out is
-    taken out again.
-  - 2026-12-09 (FS-54): EROFS has a `file_meta` now (a `stat` of an
-    image's file made a node from the heap and gave it back), and
-    `getdents64` resolves its mount once a batch: `erofs_tree_walk` 594
-    → 511 ns, `native_tree_walk` 640 → 599.
+- [ ] **FS-103 A lookup in a large directory as fast as ext4's**:
+  `native_lookup` (a `stat` of a name at random of 10 000 in one
+  directory) is 515, 422 and 436 ns with 1, 2 and 4 copies against
+  Linux's 240, 209 and 207 (2026-12-09, FS-55:
+  [development](development.md#storage-against-linux)); `native_stat`
+  and `native_tree_walk` are within twice. With one copy a run's rounds
+  range from 449 to 580: the names the benchmark made just before are
+  not in the cache of names (Linux's `d_instantiate` puts a name made
+  there at once; here the next walk asks the filesystem), and myfs's
+  own cache of paths is emptied by every change. With 2 and 4 copies
+  the profile has the look in the cache of names (`findOpaque`, its
+  hash and the read section around it), myfs's `file_meta` (the
+  chain of a file's pending sizes under a spin lock, the inode copied
+  out of its cache and decoded) and the path's copy and `normalize`
+  (FS-56) on top. A name made kept in the cache of names at once, and
+  `file_meta` without the lock, are the first to try; FS-56 and FS-57
+  are candidates.
+  - Found 2026-12-09 (FS-55). *Done when*: `native_lookup` is within
+    twice Linux's with 1, 2 and 4 copies on an idle machine, measured
+    before and after.
 - [ ] **FS-56 A path copied once**: a path a program gives is copied
   into the first of three buffers of `PATH_MAX` (`syscall.zig`,
   `Path.fromFollowing`), made absolute and plain into the second
@@ -503,7 +492,7 @@ Next free id: FS-103
   it goes (`.` passed over, `..` going up by the directory's parent, a
   link's target walked from where the link is: FS-29), with one copy
   and no pass before it.
-  - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
+  - Candidate of FS-103 (FS-55, 2026-12-08). *Needs* FS-52. *Done when*: a
     `stat` makes one copy of its path, the profile of `native_stat` no
     longer shows `normalize`, and the benchmark is measured before and
     after.
@@ -520,27 +509,11 @@ Next free id: FS-103
     ([decisions](decisions.md#storage), "The VFS keeps names, not
     inodes"): written there when this is done. myfs's own cache of
     inodes (read as a seqlock) goes or stays by what is measured.
-  - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
+  - Candidate of FS-103 (FS-55, 2026-12-08). *Needs* FS-52. *Done when*: a
     second `stat` of a file calls no filesystem (counted in a host
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
-- [ ] **FS-58 A listing in batches, from the filesystem down**: since
-  2026-12-09 (FS-54) `getdents64` asks for a batch (`vfs.Fs.list`):
-  the mount found once a batch, the records written into a block of
-  2 KiB and copied out once, the overlay and a userland's tree each
-  finding the directory once a batch. What is left: myfs and EROFS
-  have no `list` of their own, so `vfs.listIn` asks their `next` an
-  entry at a time, each finding the directory by its path again
-  (EROFS keeps the last one listed; myfs walks it) under the volume's
-  lock; and a call still takes its batch and the directory's text from
-  the heap. The directory's object held (FS-52), each filesystem's
-  `list` finding it once, and a buffer the open directory keeps.
-  - Candidate of FS-55 (2026-12-08). *Needs* FS-52. *Done when*: a
-    call takes nothing from the heap, a listing of 10 000 entries asks
-    myfs and EROFS for the directory once a batch, not once an entry,
-    and `native_tree_walk`, `erofs_tree_walk` and `overlay_tree_walk`
-    are measured before and after.
 - [ ] **FS-101 `seekdir` to a listing's position**: `lseek` of a
   directory takes only 0 (`syscall.zig`, `sysLseek`), so `seekdir` to a
   position `telldir` or `getdents64`'s `d_off` gave fails with
@@ -728,6 +701,11 @@ Next free id: FS-103
   leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
+  - 2026-12-10 (FS-55): a lookup one copy does got 15% faster (a name
+    asked of its directory by handle, the directory's inode kept), and
+    with 4 copies 4–5% slower (2104–2169 → 2214–2277 ns): the four take
+    turns at the mutex more often
+    ([development](development.md#storage-against-linux)).
 - [ ] **FS-36 EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
   tails of compressed files, or whole files, kept in one packed inode
   the superblock names. Refused today (`error.Unsupported`, `EIO` to a

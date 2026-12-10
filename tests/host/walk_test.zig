@@ -152,6 +152,120 @@ test "path walk: what a walk found is not used once a name changed or the mount 
     try expect(vfs.lookupWalked("/d/f", &w) != null);
 }
 
+/// A tree whose directories are found by their handles (`vfs.Fs.what_in`):
+/// `/` is 1, `/a` 2, `/a/b` 3, the file `/a/b/f` 4 and the link
+/// `/a/l` to `b`. Calls by path and by handle counted apart.
+const ByHandle = struct {
+    by_path: usize = 0,
+    by_handle: usize = 0,
+    /// The directories' handles last (`vfs.Fs.dirs_last`).
+    lasting: bool = true,
+
+    const Entry = struct { dir: u64, name: []const u8, path: []const u8, what: vfs.What, target: []const u8 = "" };
+    const entries = [_]Entry{
+        .{ .dir = 1, .name = "a", .path = "/a", .what = .{ .kind = .directory, .handle = 2 } },
+        .{ .dir = 2, .name = "b", .path = "/a/b", .what = .{ .kind = .directory, .handle = 3 } },
+        .{ .dir = 3, .name = "f", .path = "/a/b/f", .what = .{ .kind = .file, .handle = 4 } },
+        .{ .dir = 2, .name = "l", .path = "/a/l", .what = .{ .kind = .symlink, .target_len = 1 }, .target = "b" },
+    };
+
+    const ops: vfs.Ops = .{ .read = readNode };
+
+    fn readNode(_: *const vfs.Node, _: u64, _: []u8) usize {
+        return 0;
+    }
+
+    fn give(e: *const Entry, out: *vfs.What, target: []u8) void {
+        out.* = e.what;
+        const n = @min(e.target.len, target.len);
+        @memcpy(target[0..n], e.target[0..n]);
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+        const self: *ByHandle = @ptrCast(@alignCast(ctx));
+        self.by_path += 1;
+        out.* = .{ .kind = .none };
+        if (std.mem.eql(u8, path, "/")) out.* = .{ .kind = .directory, .handle = 1 };
+        for (&entries) |*e| if (std.mem.eql(u8, e.path, path)) give(e, out, target);
+    }
+
+    fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+        const self: *ByHandle = @ptrCast(@alignCast(ctx));
+        self.by_handle += 1;
+        out.* = .{ .kind = .none };
+        for (&entries) |*e| if (e.dir == dir and std.mem.eql(u8, e.name, name)) give(e, out, target);
+    }
+
+    fn readlink(_: *anyopaque, path: []const u8, buf: []u8) ?usize {
+        if (!std.mem.eql(u8, path, "/a/l")) return null;
+        buf[0] = 'b';
+        return 1;
+    }
+
+    fn lookup(_: *anyopaque, path: []const u8) ?vfs.Node {
+        if (!std.mem.eql(u8, path, "/a/b/f")) return null;
+        return .{ .size = 0, .ctx = 4, .ops = &ops };
+    }
+
+    fn fs(self: *ByHandle) vfs.Fs {
+        return .{ .ctx = self, .root = 1, .dirs_last = self.lasting, .lookup = lookup, .what = what, .what_in = whatIn, .readlink = readlink };
+    }
+};
+
+test "path walk: a name asked of its directory by the directory's handle, where the filesystem can" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var t: ByHandle = .{};
+    vfs.mountRoot(t.fs());
+
+    // Every name asked of the directory it is in, none by its path.
+    var w: vfs.Walked = undefined;
+    try expectEqualStrings("/a/b/f", try walkOf("/a/b/f", true, &w));
+    try expect(w.kind == .file and w.handle == 4);
+    try expectEqual(@as(usize, 3), t.by_handle);
+    try expectEqual(@as(usize, 0), t.by_path);
+    // A link on the way, and what it leads to, the same way.
+    try expectEqualStrings("/a/b/f", try walkOf("/a/l/f", true, &w));
+    try expect(w.kind == .file and w.handle == 4);
+    try expectEqual(@as(usize, 0), t.by_path);
+    // What is not there.
+    try expectEqual(vfs.Kind{ .kind = .none }, vfs.kindOf("/a/x"));
+    try expectEqual(@as(usize, 0), t.by_path);
+    // Below a file, the filesystem is asked by the path (it says what is
+    // there: `ENOTDIR` is the caller's).
+    try expectEqual(vfs.Kind{ .kind = .none }, vfs.kindOf("/a/b/f/g"));
+    try expectEqual(@as(usize, 1), t.by_path);
+    // Asked again: from the cache of names, the filesystem not asked.
+    const asked = t.by_handle;
+    try expect(vfs.kindOf("/a/b/f").kind == .file);
+    try expectEqual(asked, t.by_handle);
+
+    // A mount below a name makes it a directory only where the
+    // filesystem has nothing: below a file the file is what it is (and
+    // the table of mounts is not read for it).
+    var below: OneFile = .{ .id = 9 };
+    try vfs.mount("/a/x/m", below.fs());
+    try vfs.mount("/a/b/f/m", below.fs());
+    try expect(vfs.kindOf("/a/x").mount_below and vfs.kindOf("/a/x").kind == .none);
+    try expect(!vfs.kindOf("/a/b/f").mount_below and vfs.kindOf("/a/b/f").kind == .file);
+    try expect(!vfs.kindOf("/a/b").mount_below and vfs.kindOf("/a/b").kind == .directory);
+    var walked: vfs.Walked = undefined;
+    _ = try walkOf("/a/b/f", true, &walked);
+    try expect(!vfs.kindOfWalked("/a/b/f", &walked).mount_below);
+    _ = try walkOf("/a/x", true, &walked);
+    try expect(vfs.kindOfWalked("/a/x", &walked).mount_below);
+
+    // Handles that do not last: every name by its path, as before.
+    vfs.unmountAll();
+    var p: ByHandle = .{ .lasting = false };
+    vfs.mountRoot(p.fs());
+    try expectEqualStrings("/a/b/f", try walkOf("/a/l/f", true, &w));
+    try expect(w.kind == .file and w.handle == 4);
+    try expectEqual(@as(usize, 0), p.by_handle);
+    try expect(p.by_path != 0);
+}
+
 test "path walk: links through mounts, loops, and a last part left alone" {
     var u: Using = undefined;
     try u.start();

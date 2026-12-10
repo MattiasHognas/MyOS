@@ -58,8 +58,12 @@ const Env = struct {
         return .{ .flags = flags, .cpu = id };
     }
 
+    /// A plain store, not a locked add: only this CPU writes its count,
+    /// and with interrupts off nothing else on it does meanwhile; the
+    /// store is a release (what the section read is read before it).
     pub fn readEnd(t: Token) void {
-        _ = counts[t.cpu].n.fetchAdd(1, .release);
+        const c = &counts[t.cpu].n;
+        c.store(c.load(.monotonic) + 1, .release);
         cpu.restoreInterrupts(t.flags);
     }
 

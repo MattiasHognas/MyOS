@@ -43,10 +43,13 @@ const Image = struct {
     bytes: []u8,
     vol: *erofs.Volume,
     fs: vfs.Fs,
+    /// The times a listing found a directory (`list`, a stage each).
+    dirs_found: usize,
 
     fn make(tree: []const mkerofs.Node) !*Image {
         const img = try gpa.create(Image);
         errdefer gpa.destroy(img);
+        img.dirs_found = 0;
         img.bytes = try mkerofs.make(gpa, tree, .{ .block_size = 512 });
         errdefer gpa.free(img.bytes);
         img.vol = try gpa.create(erofs.Volume);
@@ -64,6 +67,7 @@ const Image = struct {
             .what = what,
             // (A directory's place on a volume that does not change.)
             .dirs_last = true,
+            .list = list,
         };
         return img;
     }
@@ -139,6 +143,38 @@ const Image = struct {
         return null;
     }
 
+    /// `vfs.Fs.list`, as `erofsfs.zig`'s: the directory found once a
+    /// stage (`vfs.listGathered`).
+    fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
+        vfs.listGathered(ctx, gather, next, dir, cookie, to);
+    }
+
+    fn gather(ctx: *anyopaque, dir: []const u8, at: *u64, g: *vfs.Gathered, name_buf: []u8) vfs.Gather {
+        const img = of(ctx);
+        img.dirs_found += 1;
+        var ino: erofs.Inode = undefined;
+        if (!img.find(dir, &ino) or ino.kind != .directory) return .failed;
+        var e: erofs.DirEntry = undefined;
+        while (true) {
+            var past = at.*;
+            if (!(img.vol.nextEntry(&ino, &past, name_buf, &e) catch return .failed)) {
+                at.* = past;
+                return .end;
+            }
+            const kind: @FieldType(vfs.DirEntry, "kind") = switch (e.file_type) {
+                erofs.ft.REG => .file,
+                erofs.ft.DIR => .directory,
+                erofs.ft.SYMLINK => .symlink,
+                else => {
+                    at.* = past;
+                    continue;
+                },
+            };
+            if (!g.add(&.{ .name = e.name, .kind = kind, .ino = e.nid + 1 }, past)) return .more;
+            at.* = past;
+        }
+    }
+
     fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
         const img = of(ctx);
         var ino: erofs.Inode = undefined;
@@ -191,6 +227,8 @@ const State = struct {
     disk: *Disk,
     vol: *Volume,
     fs: vfs.Fs,
+    /// The times a listing found a directory (`list`, a stage each).
+    dirs_found: usize = 0,
     /// The time each change is stamped with (advanced by `tick`).
     now: i64 = 1_800_000_000 * std.time.ns_per_s,
     /// Files made with no name and named, counted.
@@ -275,6 +313,7 @@ const State = struct {
             .root = myfs.format.ROOT_INO,
             // (A directory's inode number.)
             .dirs_last = true,
+            .list = listOf,
         };
     }
 
@@ -524,6 +563,39 @@ const State = struct {
                 },
             };
         }
+    }
+
+    /// `vfs.Fs.list`, as `myfsfs.zig`'s: the directory found once a stage
+    /// and read in one pass over the tree's leaves (`readDirEach`).
+    fn listOf(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
+        vfs.listGathered(ctx, gather, next, dir, cookie, to);
+    }
+
+    const Stage = struct {
+        g: *vfs.Gathered,
+        full: bool = false,
+
+        pub fn entry(st: *Stage, e: *const myfs.volume.DirEntry) bool {
+            const kind: @FieldType(vfs.DirEntry, "kind") = switch (e.type) {
+                .file => .file,
+                .directory => .directory,
+                .symlink => .symlink,
+                .fifo, .socket => .fifo,
+                .char_device, .block_device => return true,
+            };
+            if (st.g.add(&.{ .name = e.name, .kind = kind, .ino = e.ino }, e.after)) return true;
+            st.full = true;
+            return false;
+        }
+    };
+
+    fn gather(ctx: *anyopaque, dir: []const u8, at: *u64, g: *vfs.Gathered, _: []u8) vfs.Gather {
+        const s = of(ctx);
+        s.dirs_found += 1;
+        const ino = s.vol.resolve(dir) catch return .failed;
+        var st: Stage = .{ .g = g };
+        s.vol.readDirEach(ino, at, &st) catch return .failed;
+        return if (st.full) .more else .end;
     }
 
     fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
@@ -895,49 +967,18 @@ const Stack = struct {
     /// `dir` listed by `list` (`vfs.Fs.list`, through `vfs.listIn`), at
     /// most `per` entries a call, each call from where the last stopped.
     fn listedInBatches(k: *Stack, dir: []const u8, per: usize, out: *Listed) !void {
-        var cookie: u64 = 0;
-        var buf: [vfs.NAME_MAX]u8 = undefined;
-        var calls: usize = 0;
-        while (true) : (calls += 1) {
-            if (calls > 100_000) return error.TestUnexpectedResult; // it ends
-            out.left = per;
-            var l: vfs.List = .{ .ctx = out, .take = Listed.take, .name_buf = &buf };
-            vfs.listIn(&k.fs, dir, &cookie, &l);
-            if (out.failed) return error.OutOfMemory;
-            if (!l.full) break;
-            // Stopped for want of room: it took what it could.
-            try expect(out.left == 0);
-        }
-        // At the end, the end it stays.
-        var t: Listed = .{};
-        defer t.deinit();
-        var l: vfs.List = .{ .ctx = &t, .take = Listed.take, .name_buf = &buf };
-        vfs.listIn(&k.fs, dir, &cookie, &l);
-        try expect(!l.full and t.text.items.len == 0);
+        try listedInBatchesOf(&k.fs, dir, per, 0, out);
     }
 
-    /// `dir` listed in batches of 1, 2, 3 and all is what `next` lists;
-    /// and from the position after each entry, `next` gives the one
-    /// after it (`getdents64`'s `d_off`, `seekdir`).
+    /// `dir` listed in batches of 1, 2, 3 and all is what `next` lists,
+    /// through the overlay and on each layer by its own `list`, with no
+    /// stage and with stages of a few sizes (`vfs.List.stage`); and from
+    /// the position after each entry, `next` gives the one after it
+    /// (`getdents64`'s `d_off`, `seekdir`).
     fn expectBatches(k: *Stack, dir: []const u8) !void {
-        var want: Listed = .{};
-        defer want.deinit();
-        try k.listedByNext(dir, &want);
-        for ([_]usize{ 1, 2, 3, 1 << 20 }) |per| {
-            var got: Listed = .{};
-            defer got.deinit();
-            try k.listedInBatches(dir, per, &got);
-            try expectEqualStrings(want.text.items, got.text.items);
-            if (per != 1 << 20) continue;
-            var buf: [vfs.NAME_MAX]u8 = undefined;
-            for (got.afters.items, 0..) |after, i| {
-                var cookie = after;
-                const e = k.fs.next.?(k.fs.ctx, dir, &cookie, &buf);
-                if (i + 1 == got.afters.items.len) {
-                    try expect(e == null);
-                } else try expectEqualStrings(got.nameAt(i + 1), e.?.name);
-            }
-        }
+        try expectBatchesOf(&k.fs, dir);
+        try expectBatchesOf(&k.state.fs, dir);
+        try expectBatchesOf(&k.image.fs, dir);
     }
 
     /// The names in `dir`, sorted, joined with '|'.
@@ -961,6 +1002,69 @@ const Stack = struct {
         }
     }
 };
+
+/// The stages a listing is tried with (`vfs.List.stage`): none (by
+/// `next`), one that holds the longest name once, one a little more,
+/// and one as `getdents64` gives.
+const stage_sizes = [_]usize{ 0, vfs.Gathered.MIN, vfs.Gathered.MIN + 40, 1792 };
+
+/// `dir` of `fs` listed by `next`, an entry at a time, as `Listed` writes
+/// it.
+fn listedByNextOf(fs: *const vfs.Fs, dir: []const u8, out: *Listed) !void {
+    var cookie: u64 = 0;
+    var buf: [vfs.NAME_MAX]u8 = undefined;
+    while (fs.next.?(fs.ctx, dir, &cookie, &buf)) |e| try out.add(&e, cookie);
+}
+
+/// `dir` of `fs` listed by `list` (`vfs.Fs.list`, through `vfs.listIn`),
+/// at most `per` entries a call, each call from where the last stopped,
+/// with a stage of `stage` bytes.
+fn listedInBatchesOf(fs: *const vfs.Fs, dir: []const u8, per: usize, stage: usize, out: *Listed) !void {
+    var cookie: u64 = 0;
+    var buf: [vfs.NAME_MAX]u8 = undefined;
+    var stage_buf: [stage_sizes[stage_sizes.len - 1]]u8 = undefined;
+    var calls: usize = 0;
+    while (true) : (calls += 1) {
+        if (calls > 100_000) return error.TestUnexpectedResult; // it ends
+        out.left = per;
+        var l: vfs.List = .{ .ctx = out, .take = Listed.take, .name_buf = &buf, .stage = stage_buf[0..stage] };
+        vfs.listIn(fs, dir, &cookie, &l);
+        if (out.failed) return error.OutOfMemory;
+        if (!l.full) break;
+        // Stopped for want of room: it took what it could.
+        try expect(out.left == 0);
+    }
+    // At the end, the end it stays.
+    var t: Listed = .{};
+    defer t.deinit();
+    var l: vfs.List = .{ .ctx = &t, .take = Listed.take, .name_buf = &buf, .stage = stage_buf[0..stage] };
+    vfs.listIn(fs, dir, &cookie, &l);
+    try expect(!l.full and t.text.items.len == 0);
+}
+
+/// `Stack.expectBatches` of one filesystem.
+fn expectBatchesOf(fs: *const vfs.Fs, dir: []const u8) !void {
+    var want: Listed = .{};
+    defer want.deinit();
+    try listedByNextOf(fs, dir, &want);
+    for (stage_sizes) |stage| {
+        for ([_]usize{ 1, 2, 3, 1 << 20 }) |per| {
+            var got: Listed = .{};
+            defer got.deinit();
+            try listedInBatchesOf(fs, dir, per, stage, &got);
+            try expectEqualStrings(want.text.items, got.text.items);
+            if (per != 1 << 20 or stage != 0) continue;
+            var buf: [vfs.NAME_MAX]u8 = undefined;
+            for (got.afters.items, 0..) |after, i| {
+                var cookie = after;
+                const e = fs.next.?(fs.ctx, dir, &cookie, &buf);
+                if (i + 1 == got.afters.items.len) {
+                    try expect(e == null);
+                } else try expectEqualStrings(got.nameAt(i + 1), e.?.name);
+            }
+        }
+    }
+}
 
 /// A listing written down: each entry's name, kind, number and the
 /// position after it ("name:kind:ino:after|"), in order; as a
@@ -1187,6 +1291,193 @@ test "a listing's position stays good, the state's entries first" {
     // At the end, the end it stays.
     try expect(k.fs.next.?(k.fs.ctx, "/etc", &cookie, &buf) == null);
     try expect(cookie < (1 << 63));
+}
+
+/// The name of the `i`th file of a large directory.
+fn bigName(buf: *[16]u8, i: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "n{d:0>6}", .{i}) catch unreachable;
+}
+
+test "myfs's and EROFS's own listings, a stage at a time: a directory of 10 000 names found once a stage, not once an entry" {
+    const N = 10_000;
+    const names = try gpa.alloc([16]u8, N);
+    defer gpa.free(names);
+    const kids = try gpa.alloc(mkerofs.Node, N);
+    defer gpa.free(kids);
+    for (kids, names, 0..) |*kid, *b, i| kid.* = .{ .name = bigName(b, i) };
+    const tree = [_]mkerofs.Node{.{ .name = "big", .kind = .directory, .children = kids }};
+    const k = try Stack.makeWith(&tree);
+    defer k.deinit();
+    // The state's own directory of the same names, over many leaves of
+    // its tree (the image's is over many blocks of 512 bytes).
+    const dir = try k.state.vol.mkdir(myfs.format.ROOT_INO, "big", 0o755, 0, 0);
+    for (0..N) |i| {
+        var nb: [16]u8 = undefined;
+        _ = try k.state.vol.create(dir, bigName(&nb, i), .{});
+    }
+    const counts = [_]*usize{ &k.state.dirs_found, &k.image.dirs_found };
+    for ([_]*const vfs.Fs{ &k.state.fs, &k.image.fs }, counts) |fs, found| {
+        var want: Listed = .{};
+        defer want.deinit();
+        try listedByNextOf(fs, "/big", &want);
+        try expectEqual(@as(usize, N), want.afters.items.len);
+        // As `getdents64` asks: a stage of 1792 bytes, each entry 25 of
+        // them (71 a stage), and records taking 56 a call (32 bytes each
+        // of 1792): the directory found once a stage, once more a call
+        // where the call took fewer than the stage held, and once for
+        // the call that finds the end.
+        for ([_]usize{ 1 << 20, 56 }) |per| {
+            found.* = 0;
+            var got: Listed = .{};
+            defer got.deinit();
+            try listedInBatchesOf(fs, "/big", per, 1792, &got);
+            try expectEqualStrings(want.text.items, got.text.items);
+            const stages = N / (1792 / 25) + 1;
+            const calls = if (per == 1 << 20) 1 else N / per + 1;
+            try expect(found.* <= stages + calls + 1);
+            try expect(found.* < N / 50);
+        }
+        // With no stage, by `next`: once an entry.
+        found.* = 0;
+        var got: Listed = .{};
+        defer got.deinit();
+        try listedInBatchesOf(fs, "/big", 1 << 20, 0, &got);
+        try expectEqualStrings(want.text.items, got.text.items);
+        try expectEqual(@as(usize, 0), found.*);
+    }
+    // Through the overlay: the same names once, the state's.
+    var got: Listed = .{};
+    defer got.deinit();
+    try listedInBatchesOf(&k.fs, "/big", 1 << 20, 1792, &got);
+    try expectEqual(@as(usize, N), got.afters.items.len);
+}
+
+test "myfs's own listing goes on right over names made and removed between its batches, and ends in a directory emptied" {
+    const k = try Stack.make();
+    defer k.deinit();
+    const vol = k.state.vol;
+    const dir = try vol.mkdir(myfs.format.ROOT_INO, "d", 0o755, 0, 0);
+    const N = 600;
+    var b: [16]u8 = undefined;
+    for (0..N) |i| _ = try vol.create(dir, bigName(&b, i), .{});
+    for (stage_sizes) |stage| {
+        // Present: what is in the directory now; listed: how often each
+        // name was.
+        var present: std.StringHashMapUnmanaged(void) = .empty;
+        defer {
+            var it = present.keyIterator();
+            while (it.next()) |key| gpa.free(key.*);
+            present.deinit(gpa);
+        }
+        var listed: std.StringHashMapUnmanaged(u32) = .empty;
+        defer {
+            var it = listed.keyIterator();
+            while (it.next()) |key| gpa.free(key.*);
+            listed.deinit(gpa);
+        }
+        var cookie: u64 = 0;
+        var buf: [vfs.NAME_MAX]u8 = undefined;
+        var stage_buf: [stage_sizes[stage_sizes.len - 1]]u8 = undefined;
+        {
+            var c: u64 = 0;
+            var nb: [myfs.format.NAME_MAX]u8 = undefined;
+            while (try vol.readDir(dir, &c, &nb)) |e| try present.put(gpa, try gpa.dupe(u8, e.name), {});
+        }
+        // Names there from the start to the end of the listing.
+        var kept: std.StringHashMapUnmanaged(void) = .empty;
+        defer kept.deinit(gpa);
+        {
+            var it = present.keyIterator();
+            while (it.next()) |key| try kept.put(gpa, key.*, {});
+        }
+        var prng = std.Random.DefaultPrng.init(stage + 7);
+        const random = prng.random();
+        var made: usize = 0;
+        var calls: usize = 0;
+        while (true) : (calls += 1) {
+            try expect(calls < 10_000);
+            var batch: Listed = .{ .left = 7 };
+            defer batch.deinit();
+            var l: vfs.List = .{ .ctx = &batch, .take = Listed.take, .name_buf = &buf, .stage = stage_buf[0..stage] };
+            vfs.listIn(&k.state.fs, "/d", &cookie, &l);
+            for (0..batch.afters.items.len) |i| {
+                const name = batch.nameAt(i);
+                try expect(present.contains(name));
+                const gop = try listed.getOrPut(gpa, name);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try gpa.dupe(u8, name);
+                    gop.value_ptr.* = 0;
+                }
+                gop.value_ptr.* += 1;
+            }
+            if (!l.full) break;
+            // Between batches: the last name listed removed (the cookie
+            // stands past it), another one removed, and a new one made.
+            const last = batch.nameAt(batch.afters.items.len - 1);
+            try vol.unlink(dir, last);
+            if (present.fetchRemove(last)) |kv| {
+                _ = kept.remove(kv.key);
+                gpa.free(kv.key);
+            }
+            var it = present.keyIterator();
+            var skip = random.uintLessThan(usize, present.count());
+            while (it.next()) |key| {
+                if (skip == 0) {
+                    const victim = key.*;
+                    try vol.unlink(dir, victim);
+                    _ = kept.remove(victim);
+                    _ = present.remove(victim);
+                    gpa.free(victim);
+                    break;
+                }
+                skip -= 1;
+            }
+            const fresh = try std.fmt.allocPrint(gpa, "m{d}-{d}", .{ stage, made });
+            made += 1;
+            _ = try vol.create(dir, fresh, .{});
+            try present.put(gpa, fresh, {});
+        }
+        // Every name there all along listed once; none twice.
+        var it = kept.keyIterator();
+        while (it.next()) |key| try expectEqual(@as(?u32, 1), listed.get(key.*));
+        var counts = listed.valueIterator();
+        while (counts.next()) |n| try expectEqual(@as(u32, 1), n.*);
+        // At the end, the end it stays.
+        var t: Listed = .{};
+        defer t.deinit();
+        var l: vfs.List = .{ .ctx = &t, .take = Listed.take, .name_buf = &buf, .stage = stage_buf[0..stage] };
+        vfs.listIn(&k.state.fs, "/d", &cookie, &l);
+        try expect(!l.full and t.afters.items.len == 0);
+    }
+    // A directory emptied between batches: the listing ends there.
+    for (stage_sizes) |stage| {
+        var cookie: u64 = 0;
+        var buf: [vfs.NAME_MAX]u8 = undefined;
+        var stage_buf: [stage_sizes[stage_sizes.len - 1]]u8 = undefined;
+        var first: Listed = .{ .left = 5 };
+        defer first.deinit();
+        var l: vfs.List = .{ .ctx = &first, .take = Listed.take, .name_buf = &buf, .stage = stage_buf[0..stage] };
+        vfs.listIn(&k.state.fs, "/d", &cookie, &l);
+        try expect(l.full and first.afters.items.len == 5);
+        var names: std.ArrayList([]u8) = .empty;
+        defer {
+            for (names.items) |n| gpa.free(n);
+            names.deinit(gpa);
+        }
+        {
+            var c: u64 = 0;
+            var nb: [myfs.format.NAME_MAX]u8 = undefined;
+            while (try vol.readDir(dir, &c, &nb)) |e| try names.append(gpa, try gpa.dupe(u8, e.name));
+        }
+        for (names.items) |n| try vol.unlink(dir, n);
+        var rest: Listed = .{};
+        defer rest.deinit();
+        l = .{ .ctx = &rest, .take = Listed.take, .name_buf = &buf, .stage = stage_buf[0..stage] };
+        vfs.listIn(&k.state.fs, "/d", &cookie, &l);
+        try expect(!l.full and rest.afters.items.len == 0);
+        // Filled again for the next round.
+        for (0..40) |i| _ = try vol.create(dir, bigName(&b, i), .{});
+    }
 }
 
 test "which layers apply under a directory is kept until a change: the image's directory taken away and made again hides its names" {

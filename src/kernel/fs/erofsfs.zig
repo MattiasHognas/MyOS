@@ -86,6 +86,13 @@ const Volume = struct {
     dir_path: [DIR_PATH_MAX]u8,
     dir_len: usize,
     dir_inode: erofs.Inode,
+    /// The directory a name was asked of last by its handle (`whatIn`),
+    /// with its inode (0: none): a walk asks the names of one directory
+    /// one after another, and reading its inode again for each held the
+    /// volume's lock longer. With the volume's lock. (The image never
+    /// changes: what is kept stays right.)
+    in_handle: u64,
+    in_inode: erofs.Inode,
     /// Paths looked up before, and what they named (`findLocked`).
     names: blockfs.Names(erofs.Inode),
 };
@@ -144,6 +151,7 @@ fn open(dev: *const blk.Device, name: []const u8, _: bool) MountError!*blockfs.M
     v.object_count = 0;
     v.object_hand = 0;
     v.dir_len = 0;
+    v.in_handle = 0;
     v.names.init();
     errdefer v.names.deinit();
     v.vol.open(.{ .ctx = &v.dev, .block_size = dev.block_size, .blocks = dev.blocks, .read = blockfs.diskRead }) catch |e| {
@@ -200,6 +208,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .link_of = linkOf,
         // A directory's place on the volume, which never changes.
         .dirs_last = true,
+        .list = list,
+        .what_in = whatIn,
     };
 }
 
@@ -444,12 +454,43 @@ noinline fn whatLocked(v: *Volume, path: []const u8, out: *vfs.What, target: []u
             v.names.put(path, &ino);
         },
     }
+    whatOfInode(v, &ino, out, target);
+}
+
+/// `vfs.Fs.what_in`: `what` of `name` in the directory whose nid is
+/// `dir - 1`, found in it by name, not by the path from the root.
+fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    whatInLocked(v, dir, name, out, target);
+}
+
+/// `whatIn` with the volume locked, in a frame of its own (an inode).
+noinline fn whatInLocked(v: *Volume, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    out.* = .{};
+    if (v.in_handle != dir) {
+        v.in_handle = 0;
+        v.vol.inode(dir - 1, &v.in_inode) catch return;
+        v.in_handle = dir;
+    }
+    var ino: erofs.Inode = undefined;
+    v.vol.find(&v.in_inode, name, &ino) catch |e| {
+        if (e == error.NotFound or e == error.NotDirectory) out.kind = .none;
+        return;
+    };
+    whatOfInode(v, &ino, out, target);
+}
+
+/// The rest of `what` once the inode is found: its kind, its handle, a
+/// link's target.
+fn whatOfInode(v: *Volume, ino: *const erofs.Inode, out: *vfs.What, target: []u8) void {
     out.handle = ino.nid + 1;
     switch (ino.kind) {
         .file => out.kind = .file,
         .directory => out.kind = .directory,
         .symlink => {
-            out.target_len = v.vol.readLink(&ino, target) catch return;
+            out.target_len = v.vol.readLink(ino, target) catch return;
             out.kind = .symlink;
         },
         else => out.kind = .other,
@@ -511,8 +552,14 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    // The directory listed last is not looked up again (the volume never
-    // changes: its inode is what it was).
+    const ino = listedDir(v, dir) orelse return null;
+    return nextLocked(v, ino, cookie, name_buf);
+}
+
+/// The inode of the directory `dir`, with the volume locked; null if it
+/// is not one. The directory listed last is not looked up again (the
+/// volume never changes: its inode is what it was).
+fn listedDir(v: *Volume, dir: []const u8) ?*const erofs.Inode {
     if (v.dir_len == 0 or !std.mem.eql(u8, v.dir_path[0..v.dir_len], dir)) {
         v.dir_len = 0;
         if (!findLocked(v, dir, &v.dir_inode)) return null;
@@ -521,8 +568,35 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
             v.dir_len = dir.len;
         }
     }
-    const ino = &v.dir_inode;
-    if (ino.kind != .directory) return null;
+    return if (v.dir_inode.kind == .directory) &v.dir_inode else null;
+}
+
+/// `vfs.Fs.list`: what `next` gives, a stage at a time
+/// (`vfs.listGathered`): the directory found once a stage, under the
+/// volume's lock, and its entries handed over with the lock let go of.
+fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
+    vfs.listGathered(ctx, gather, next, dir, cookie, to);
+}
+
+/// `vfs.listGathered`'s `gather` (`list`).
+fn gather(ctx: *anyopaque, dir: []const u8, at: *u64, g: *vfs.Gathered, name_buf: []u8) vfs.Gather {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const ino = listedDir(v, dir) orelse return .failed;
+    while (true) {
+        var past = at.*;
+        const e = nextLocked(v, ino, &past, name_buf) orelse {
+            at.* = past;
+            return .end;
+        };
+        if (!g.add(&e, past)) return .more;
+        at.* = past;
+    }
+}
+
+/// `next` of the directory `ino`, with the volume locked.
+fn nextLocked(v: *Volume, ino: *const erofs.Inode, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     var e: erofs.DirEntry = undefined;
     while (v.vol.nextEntry(ino, cookie, name_buf, &e) catch return null) {
         var t = e.file_type;

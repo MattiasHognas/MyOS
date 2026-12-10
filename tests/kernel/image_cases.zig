@@ -329,10 +329,26 @@ pub fn overlayHeld() u32 {
 
 noinline fn heldMounted() u32 {
     if (!heldMount()) return 4;
-    var failed = heldChecks();
+    var failed = listedInBatches();
+    if (failed == 0) failed = heldChecks();
     if (failed == 0) failed = heldProgram();
     if (!heldUnmount()) return 60;
     return failed;
+}
+
+/// The EROFS volume's directories (its long and its Unicode names among
+/// them) listed by its own `list`, and the overlay's over it, in batches
+/// and stages of each size as `next` lists them
+/// (`helpers.listsInBatches`). 0, else 4000 and what failed.
+noinline fn listedInBatches() u32 {
+    const dirs = [_][]const u8{ "/mnt", "/mnt/docs", "/mnt/docs/guide/deep", OVER, OVER ++ "/etc" };
+    for (dirs, 0..) |dir, i| {
+        var count: usize = 0;
+        const r = helpers.listsInBatches(dir, &count);
+        if (r != 0) return 4000 + @as(u32, @intCast(i)) * 100 + r;
+        if (count == 0) return 4000 + @as(u32, @intCast(i)) * 100 + 99;
+    }
+    return 0;
 }
 
 /// (Frames of their own, as `caseMount`'s: a `vfs.Fs` is not small.)

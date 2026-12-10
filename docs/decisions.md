@@ -511,6 +511,46 @@ A decision that is changed is changed here too, with the date and why.
   overlayfs keeps with each dentry. The memo assumes what the VFS's
   cache of names of the overlay already does: the top layer is changed
   only through the overlay. Measured: [development](development.md#storage-against-linux).
+- **A filesystem on a disk lists into a stage, and `getdents64` lists
+  in the buffer a CPU keeps for a path** (2026-12-09, FS-58): myfs and
+  EROFS have a `list` of their own, which finds the directory once and
+  reads as many entries as fit into a stage (`vfs.Gathered`, in
+  `vfs.List.stage`) under the volume's lock, and hands them over once
+  the lock is let go of (myfs reads them in one pass over the leaves of
+  its tree, `Tree.scan`); `getdents64` cuts its records, the stage, the
+  directory's path and the room a view asks with out of the buffer of
+  `PATH_MAX` three times that each CPU keeps for a path (Linux's
+  `names_cache`), so a call takes nothing from the heap. Reasons: a
+  listing asked the volume for the directory, took its lock and walked
+  its tree down once an entry; the stage, not a call to the taker under
+  the lock, because a taker may ask a filesystem again (the overlay's
+  asks the layers above about each name, and a layer can be the same
+  volume: its lock is not taken twice). The CPU's buffer, not one kept
+  by each open directory (as the task first said): that is memory for
+  as long as a directory is open, for every directory open, where
+  Linux's `getdents64` keeps none; the CPU's is there already, and a
+  call holds it only while it runs (a second call on the CPU meanwhile
+  takes one from the heap, as a path does). A directory's path longer
+  than `PATH_MAX` (one moved deep after it was opened) is copied into
+  the heap as before. Measured: [development](development.md#storage-against-linux).
+- **A walk asks a name of the directory it stands in, by the
+  directory's handle** (2026-12-09, FS-55): a filesystem whose
+  directories' handles last (`Fs.dirs_last`: myfs's inode numbers,
+  never given again; EROFS's nids) has `Fs.what_in`, the name looked up
+  in the directory the walk found, where it was asked `what` of the
+  path from its root. Reasons: a name the cache of names did not have
+  cost a walk of the volume from its root, a lookup in each directory
+  on the way, where Linux's `->lookup` is asked of the parent's inode;
+  the handle is what the walk already holds. The overlay has none (a
+  directory of the overlay is a merge of the layers' found by its
+  path), and a filesystem below a file is asked by the path as before
+  (it says what is below: `ENOTDIR` is the caller's). Also: whether a
+  mount lies below a name is read from the table of mounts only for
+  what the filesystem has nothing at (a mount below a file does not
+  make it a directory, as on Linux, where one cannot mount below a
+  file); and a string is copied from a program in pieces that grow
+  (128 bytes first) and never cross a page, not a page's rest at once.
+  Measured: [development](development.md#storage-against-linux).
 - **myfs's whiteouts and opaque directories are its own format, not
   overlayfs's** (2026-12-07): myfs has no extended attributes, so a
   whiteout is a directory entry of the type `DT_WHT` with inode 0 (as

@@ -482,6 +482,10 @@ pub const List = struct {
     take: *const fn (ctx: *anyopaque, e: *const DirEntry, after: u64) bool,
     /// Room for an entry's name (`NAME_MAX` at least), the filesystem's.
     name_buf: []u8,
+    /// Room a filesystem may gather entries in under its own lock before
+    /// it hands them over (`Gathered`, `listGathered`); shorter than
+    /// `Gathered.MIN` (none given): such a filesystem lists by `next`.
+    stage: []u8 = &.{},
     /// `take` said no: the listing stopped short of its end.
     full: bool = false,
 
@@ -492,6 +496,111 @@ pub const List = struct {
         return false;
     }
 };
+
+/// Entries a filesystem read under its own lock, kept in `List.stage` to
+/// be handed over once it let go of the lock: a `List.take` may ask a
+/// filesystem again (the overlay's asks the layers above about each
+/// name), so none is called under a filesystem's lock. Each entry: the
+/// cookie past it, its number, its kind, its name's length, its name.
+pub const Gathered = struct {
+    buf: []u8,
+    used: usize = 0,
+
+    const HEADER = 8 + 8 + 1 + 1;
+    /// The room that holds an entry of the longest name: a stage shorter
+    /// than that is none.
+    pub const MIN = HEADER + NAME_MAX;
+
+    /// `e` kept, `after` the cookie past it; false if there is no room
+    /// for it (nothing kept).
+    pub fn add(g: *Gathered, e: *const DirEntry, after: u64) bool {
+        if (e.name.len > NAME_MAX) return false;
+        const size = HEADER + e.name.len;
+        if (size > g.buf.len - g.used) return false;
+        const r = g.buf[g.used..][0..size];
+        std.mem.writeInt(u64, r[0..8], after, .little);
+        std.mem.writeInt(u64, r[8..16], e.ino, .little);
+        r[16] = @intFromEnum(e.kind);
+        r[17] = @intCast(e.name.len);
+        @memcpy(r[HEADER..], e.name);
+        g.used += size;
+        return true;
+    }
+
+    /// Each entry kept handed to `to` in order, `cookie` moved past each
+    /// one taken; false when `to` took no more (`List.full`).
+    pub fn handOver(g: *const Gathered, to: *List, cookie: *u64) bool {
+        var at: usize = 0;
+        while (at < g.used) {
+            const r = g.buf[at..];
+            const len = r[17];
+            const e: DirEntry = .{
+                .name = r[HEADER..][0..len],
+                .kind = @enumFromInt(r[16]),
+                .ino = std.mem.readInt(u64, r[8..16], .little),
+            };
+            const after = std.mem.readInt(u64, r[0..8], .little);
+            if (!to.put(&e, after)) return false;
+            cookie.* = after;
+            at += HEADER + len;
+        }
+        return true;
+    }
+};
+
+/// What a filesystem's `gather` (`listGathered`) says of a stage it
+/// filled.
+pub const Gather = enum {
+    /// The stage is full: the directory goes on.
+    more,
+    /// The directory ended: the cookie is where `next` leaves it there.
+    end,
+    /// No such directory, or it could not be read: nothing more.
+    failed,
+};
+
+/// `Fs.list` of a filesystem whose entries are read under a lock of its
+/// own: `gather` finds the directory once and fills a stage from `at` on
+/// under that lock (`Gathered`; `at` moved past the last entry kept, or
+/// past what it passed over), which is then handed to `to` with the lock
+/// let go of; again until `to` takes no more or the directory ends. With
+/// no stage (`List.stage`), by `next` an entry at a time.
+pub fn listGathered(
+    ctx: *anyopaque,
+    gather: *const fn (ctx: *anyopaque, dir: []const u8, at: *u64, g: *Gathered, name_buf: []u8) Gather,
+    next_fn: *const fn (ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?DirEntry,
+    dir: []const u8,
+    cookie: *u64,
+    to: *List,
+) void {
+    if (to.stage.len < Gathered.MIN) return listByNext(ctx, next_fn, dir, cookie, to);
+    while (true) {
+        var g: Gathered = .{ .buf = to.stage };
+        var at = cookie.*;
+        const said = gather(ctx, dir, &at, &g, to.name_buf);
+        if (said == .failed) return;
+        if (!g.handOver(to, cookie)) return;
+        // All taken: on from past what it read (whiteouts passed over).
+        cookie.* = at;
+        if (said == .end) return;
+    }
+}
+
+/// A listing by `next`, an entry at a time (`listIn`, `listGathered`).
+fn listByNext(
+    ctx: *anyopaque,
+    next_fn: *const fn (ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?DirEntry,
+    dir: []const u8,
+    cookie: *u64,
+    to: *List,
+) void {
+    var at = cookie.*;
+    while (next_fn(ctx, dir, &at, to.name_buf)) |e| {
+        if (!to.put(&e, at)) return;
+        cookie.* = at;
+    }
+    cookie.* = at;
+}
 
 /// A file as the rest of the kernel sees it.
 pub const Node = struct {
@@ -883,6 +992,12 @@ pub const Fs = struct {
     /// `next` leaves it). A filesystem without it is asked by `next`, an
     /// entry at a time (`listIn`).
     list: ?*const fn (ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *List) void = null,
+    /// `what` of the name `name` in the directory whose handle is `dir`
+    /// (as `what` gave it): the directory found by its handle, not walked
+    /// to by its path (Linux's `->lookup` of a directory's inode). Only
+    /// for a filesystem whose directories' handles last (`dirs_last`).
+    /// Null: `what` of the path.
+    what_in: ?*const fn (ctx: *anyopaque, dir: u64, name: []const u8, out: *What, target: []u8) void = null,
 };
 
 /// A name in a directory of a filesystem: what a call that changes the
@@ -1005,13 +1120,7 @@ pub fn whatIn(fs: *const Fs, path: []const u8, out: *What, target: []u8) void {
 /// (`Fs.list`). For a filesystem made of others (`fs/overlay.zig`) too.
 pub fn listIn(fs: *const Fs, dir: []const u8, cookie: *u64, to: *List) void {
     if (fs.list) |f| return f(fs.ctx, dir, cookie, to);
-    const n = fs.next orelse return;
-    var at = cookie.*;
-    while (n(fs.ctx, dir, &at, to.name_buf)) |e| {
-        if (!to.put(&e, at)) return;
-        cookie.* = at;
-    }
-    cookie.* = at;
+    listByNext(fs.ctx, fs.next orelse return, dir, cookie, to);
 }
 
 /// `whatIn` of a filesystem without `what`, in a frame of its own (under
@@ -1919,7 +2028,12 @@ const Walk = struct {
             .link_only => return fs.readlink.?(fs.ctx, rest, target),
             .what => {},
         }
-        whatIn(fs, rest, &st.w, target);
+        // Asked of the directory the walk stands in, by its handle, where
+        // the filesystem can (`Fs.what_in`): not walked to from its root.
+        const dir = st.w.handle;
+        if (fs.what_in != null and fs.dirs_last and st.w.kind == .directory and dir != 0) {
+            fs.what_in.?(fs.ctx, dir, name, &st.w, target);
+        } else whatIn(fs, rest, &st.w, target);
         return st.afterAsking(name, target);
     }
 
@@ -2061,6 +2175,9 @@ pub const Kind = struct {
     kind: names_core.Kind,
     fifo: u64 = 0,
     /// A mount lies below it: it is a directory if it is nothing else.
+    /// Asked only of what the filesystem has as nothing else
+    /// (`mountsCount`); false for a file, a directory, a link or a
+    /// special file.
     mount_below: bool = false,
     /// A file of a filesystem whose files the kernel makes when one is
     /// opened (`Fs.generated`), and its handle there, which says which.
@@ -2074,14 +2191,25 @@ pub fn kindOf(path: []const u8) Kind {
     var a: Answer = undefined;
     whatAt(&at, &.{}, &a);
     const made = a.w.kind == .file and at.fs().generated;
-    return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountBelow(path), .generated = made, .handle = if (made) a.w.handle else 0 };
+    return .{ .kind = a.w.kind, .fifo = a.w.fifo, .mount_below = mountsCount(a.w.kind) and mountBelow(path), .generated = made, .handle = if (made) a.w.handle else 0 };
 }
 
 /// `kindOf` of the path `walked` is of (`walk`), by what the walk found:
 /// nothing is walked again.
 pub fn kindOfWalked(path: []const u8, walked: *const Walked) Kind {
     if (walked.instance == 0) return kindOf(path);
-    return .{ .kind = walked.kind, .fifo = walked.fifo, .mount_below = mountBelow(path), .generated = walked.generated, .handle = if (walked.generated) walked.handle else 0 };
+    return .{ .kind = walked.kind, .fifo = walked.fifo, .mount_below = mountsCount(walked.kind) and mountBelow(path), .generated = walked.generated, .handle = if (walked.generated) walked.handle else 0 };
+}
+
+/// Whether a mount below a name of the kind `k` makes it a directory
+/// (`Kind.mount_below`): only where the filesystem has nothing there (or
+/// what it cannot say); what it has is what the name is. The table of
+/// mounts is not read for every `stat` of a file.
+fn mountsCount(k: names_core.Kind) bool {
+    return switch (k) {
+        .file, .directory, .symlink, .fifo => false,
+        else => true,
+    };
 }
 
 /// Look up the file at `path`. Returns null if there is none (or it is a
