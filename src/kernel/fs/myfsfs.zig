@@ -278,10 +278,15 @@ const File = struct {
 
 /// Inodes the volume read or wrote, kept for calls that take no lock of
 /// the volume's (`fileMeta`, `meta`, `size`) and for those that do, which
-/// then do not walk the tree. A slot for each hash of an inode's number
-/// (a new inode takes the place of the one there), with a count that is
-/// odd while the slot is written (Linux's seqlock): a reader copies the
-/// slot and takes the copy if the count was even and did not move.
+/// then do not walk the tree. A slot for each inode number modulo the
+/// slots' count (a new inode takes the place of the one there): myfs
+/// gives numbers out in order and never again, so files made together (a
+/// directory's, a package's) have slots of their own, as many as there
+/// are slots (a multiplicative hash spread them as if at random, and a
+/// quarter of a directory of 10 000 pushed one another out: FS-103).
+/// With a count that is odd while the slot is written (Linux's seqlock):
+/// a reader copies the slot and takes the copy if the count was even and
+/// did not move.
 ///
 /// What is kept is never older than the tree: myfs tells of every inode
 /// it writes or removes as it does (`inodeChanged`, under `tree`
@@ -291,7 +296,6 @@ const File = struct {
 /// written leaves it); a change finds no reader in (the tree is its).
 const Icache = struct {
     slots: []Slot = &.{},
-    shift: u6 = 63,
 
     const WORDS = (myfs.Inode.SIZE + 7) / 8;
 
@@ -301,15 +305,17 @@ const Icache = struct {
         words: [WORDS]std.atomic.Value(u64) = @splat(.init(0)),
     };
 
-    /// Slots for one inode for every 16 pages of memory (a slot is 120
-    /// bytes: 0.2% of memory), from 1024 to 65536.
+    /// Slots for one inode for every 16 pages of memory, rounded up to a
+    /// power of two (a slot is 120 bytes: 0.2% to 0.4% of memory; down,
+    /// 1 GiB had 8192 slots, fewer than a directory of 10 000 files: FS-103),
+    /// from 1024 to 65536. (Linux keeps every inode in use, some 1 KiB
+    /// each on ext4.)
     fn init(c: *Icache) void {
         const want = std.math.clamp(pmm.totalPages() / 16, 1024, 65536);
-        const n = std.math.floorPowerOfTwo(usize, want);
+        const n = std.math.ceilPowerOfTwoAssert(usize, want);
         const slots = heap.allocator.alloc(Slot, n) catch return; // none: nothing kept
         for (slots) |*s| s.* = .{};
         c.slots = slots;
-        c.shift = @intCast(@as(u32, 64) - std.math.log2_int(usize, n));
     }
 
     fn deinit(c: *Icache) void {
@@ -319,7 +325,7 @@ const Icache = struct {
 
     fn slotOf(c: *const Icache, ino: u64) ?*Slot {
         if (c.slots.len == 0) return null;
-        return &c.slots[@intCast((ino *% 0x9E37_79B9_7F4A_7C15) >> c.shift)];
+        return &c.slots[@intCast(ino & (c.slots.len - 1))];
     }
 
     /// Inode `ino` into `out`, if it is kept.
@@ -704,6 +710,8 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .what = what,
         // An inode's number is never given again, and a rename keeps it.
         .dirs_last = true,
+        // `what`'s handle is the inode's number, as a node's `ino` is.
+        .ino_handles = true,
         .node_of = nodeOf,
         .file_meta = fileMeta,
         .link_of = linkOf,
@@ -1321,6 +1329,12 @@ noinline fn fileNodeOf(v: *Volume, ino: u64) ?vfs.Node {
 const Pending = struct { size: u64, mtime: i64, unwritten: usize };
 
 fn pendingOf(v: *Volume, ino: u64) ?Pending {
+    // A chain with no object in it (most are: a volume keeps at most
+    // `OBJECTS_KEPT`), read without its lock: no object of the inode is
+    // there at that moment, so what the volume has of it is everything
+    // (an object goes only once written back), and a `stat` asks no lock
+    // of the objects' and writes no line another CPU's `stat` writes.
+    if (@atomicLoad(?*filemap.FileObject, chainOf(v, ino), .acquire) == null) return null;
     const g = objectGroup(v, ino);
     const held = g.acquire();
     defer g.release(held);
@@ -2054,7 +2068,7 @@ noinline fn objectFor(v: *Volume, of: *const File) vfs.Error!*filemap.FileObject
     defer g.release(held);
     const head = chainOf(v, ino);
     fo.next = head.*;
-    head.* = fo;
+    @atomicStore(?*filemap.FileObject, head, fo, .release); // (`pendingOf` reads it without the lock)
     _ = v.object_count.fetchAdd(1, .acq_rel);
     return fo;
 }

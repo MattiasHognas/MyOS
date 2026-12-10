@@ -1221,6 +1221,93 @@ noinline fn churn(round: usize, from: []const u8, to: []const u8) ?u32 {
     if (round % 10 == 9) vfs.syncAt("/mnt") catch return 7;
     return null;
 }
+/// A file made on myfs by a walk's answer (as `open` with `O_CREAT`
+/// makes one) is in the cache of names at once, as the file it is
+/// (`vfs.Fs.ino_handles`); a `stat` by its handle while it is written
+/// and not yet written back (its object in a chain) says the size
+/// written; every change of the name after is seen; the kernel's memory
+/// as before.
+///
+/// Twice, the memory measured around the second: the first myfs mount of
+/// a boot starts the threads kept after it (myfs's committer, `blockfs`'s
+/// releaser of mappings' holds), and the heap's caches grow to what a
+/// round takes; run alone, the first round left them as two stacks and
+/// some 1.5 KiB of the heap more, none of them the case's.
+pub fn madeKept() u32 {
+    const warm = madeKeptRound();
+    if (warm != 0) return warm;
+    const before = helpers.footprint();
+    const r = madeKeptRound();
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// A round of `madeKept`: a disk, mounted, the checks, unmounted.
+fn madeKeptRound() u32 {
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = madeKeptMounted();
+    myfsfs.unmount("/mnt") catch {};
+    return r;
+}
+
+var walk_out: [256]u8 = undefined;
+var walk_scratch: [256]u8 = undefined;
+
+/// What `path` names, by a walk, into `w`; false if the walk failed.
+fn walkTo(path: []const u8, w: *vfs.Walked) bool {
+    _ = vfs.walk(&walk_out, &walk_scratch, path, false, null, w, false, null) catch return false;
+    return true;
+}
+
+/// The size `stat` gives the file `path` by its walk; null: none.
+fn statSize(path: []const u8) ?u64 {
+    var w: vfs.Walked = undefined;
+    if (!walkTo(path, &w)) return null;
+    var fm: vfs.FileMeta = undefined;
+    switch (vfs.statFile(path, &w, &fm)) {
+        .none => return null,
+        .meta => return fm.size,
+        .node => |n| {
+            defer vfs.release(&n);
+            return vfs.sizeOf(&n);
+        },
+    }
+}
+
+noinline fn madeKeptMounted() u32 {
+    vfs.mkdir("/mnt/d") catch return 3;
+    var w: vfs.Walked = undefined;
+    if (!walkTo("/mnt/d/f", &w) or w.kind != .none or w.parent == 0) return 4;
+    const node = vfs.createWalked("/mnt/d/f", &w) catch return 5;
+    const code: u32 = written: {
+        if (!walkTo("/mnt/d/f", &w) or w.kind != .file or w.handle != node.ino) break :written 6;
+        const data = read_buf[0..300];
+        @memset(data, 'm');
+        if ((vfs.write(&node, 0, data) catch break :written 7) != data.len) break :written 7;
+        if (statSize("/mnt/d/f") != 300) break :written 8;
+        break :written 0;
+    };
+    vfs.release(&node);
+    if (code != 0) return code;
+    if (statSize("/mnt/d/f") != 300) return 9;
+    // Removed, made again by a walk, moved, and another moved over it.
+    vfs.unlink("/mnt/d/f") catch return 10;
+    if (statSize("/mnt/d/f") != null) return 11;
+    if (!walkTo("/mnt/d/f", &w)) return 12;
+    const again = vfs.createWalked("/mnt/d/f", &w) catch return 12;
+    vfs.release(&again);
+    if (statSize("/mnt/d/f") != 0) return 13;
+    if (!put("/mnt/d/g", "four")) return 14;
+    vfs.rename("/mnt/d/g", "/mnt/d/f") catch return 15;
+    if (statSize("/mnt/d/f") != 4 or statSize("/mnt/d/g") != null) return 16;
+    vfs.rename("/mnt/d/f", "/mnt/d/h") catch return 17;
+    if (statSize("/mnt/d/f") != null or statSize("/mnt/d/h") != 4) return 18;
+    vfs.unlink("/mnt/d/h") catch return 19;
+    return 0;
+}
+
 // ---------------------------------------------------------------------
 // On a thread of their own
 

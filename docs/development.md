@@ -295,7 +295,7 @@ after the tables are the history, oldest first within each part.
 | Benchmark | myfs ÷ ext4, 1 copy | 4 copies | Task |
 | --- | --- | --- | --- |
 | `stat` | 2.6 | 3.0 | – (FS-55, 2026-12-09: within twice) |
-| `lookup` in a directory of 10 000 | 2.9 | 2.8 | FS-103 |
+| `lookup` in a directory of 10 000 | 2.9 | 2.8 | – (FS-103, 2026-12-10: 1.7 and 1.8) |
 | `tree_walk` (`getdents64` and `stat`) | 6.2 | – | – (FS-58, FS-55, 2026-12-09: within twice) |
 | `rand_read`, cached | 1.3 | 1.4 | IO-1 |
 | `seq_read`, cached | 1.6 | 1.5 | IO-1 |
@@ -634,6 +634,62 @@ main → the change): `erofs_lookup` 963–971, 711–743, 2104–2169 →
 turns at EROFS's mutex more often: FS-15); and `vfat_stat` with 4
 copies (6658 → 6745, 1.3%) and `native_rand_write_cold` (21059 →
 21836, 3.7%), which take no path that changed.
+
+A lookup in a large directory (FS-103, 2026-12-10). Profiled as FS-55
+was, from a local build that loops the lookup (`LOOKUP_OPS` 2^24, some
+8400 samples a run). Where the time went at first, of `native_lookup`:
+the cache of names' look (`findOpaque` 14%, most of it its read section
+with interrupts off, and its hash, FNV-1a a byte at a time: 16 multiplies
+one after another for a name of eight bytes and its parent); myfs's
+`file_meta` with what it calls (17%: the chain of a file's objects under
+a spin lock; the inode cache missed for some of the names and the
+tree walked for it; the inode copied out and decoded); taking and giving
+back the CPU's path buffer (7%: the slots of eight CPUs on one cache
+line, written twice a call by each); the path's copy and `normalize`
+(FS-56, some 8%). With one copy the names the benchmark had made just
+before were not in the cache of names: the median round asked myfs for about
+three names in ten. One change at a time, the stock benchmark, ns,
+`native_lookup` with 1, 2 and 4 copies (`--myos-only`, two or three
+runs); main (e74514e): 490, 422, 435 and 490, 426, 457. A file made is
+kept in the cache of names at once (as Linux's `d_instantiate`), myfs's
+`pendingOf` reads a chain with no object without its lock, and each
+CPU's path buffer slot is on a line of its own: 402, 417, 410; 404,
+420, 409; 429, 393, 406 (the profile's path buffer from 7% to 2.7%,
+`fileMeta` from 6.4% to 2.1%). The name hashed eight bytes at a time:
+398, 395, 404; 402, 392, –. myfs's cache of inodes by an inode's number
+modulo its slots, not a multiplicative hash: 390, 385, 396; 389, 384,
+396; its slots' count rounded up to a power of two, not down (1 GiB had
+8192 slots, fewer than the 10 000 files, and the tree was still 6% of
+the profile): 365, 360, –; 376, 380, 382. The hash keyed with a secret
+of the boot then cost nothing that shows.
+
+The whole against main, three runs of each in turn with Linux, ns, 1,
+2 and 4 copies, main → the change: 485, 487, 478; 422, 434, 415; 433,
+449, 435 → 377, 384, 379; 368, 371, 367; 378, 451, 380. Linux (its
+default mitigations) in the same runs: 225–227, 211–219, 212–216 (one
+283 with four copies on a busy host). The medians, 379, 368 and 380,
+are 1.68, 1.73 and 1.77 times Linux's: within twice (FS-103's *Done
+when*). The one round of 451 with four copies: each copy's own time
+printed (a local build) shows two copies at 1.43 times the other two's
+in such a run (375, 385, 541, 550), on and off from run to run; with
+the whole run held to four cores of the host that do not share one
+(`taskset -c 0-3`) four runs in four had no such pair (all of them 374
+to 377). Two virtual CPUs on the two threads of one core of the host,
+then; Linux's copies, printed alike, were even in every run. A
+benchmark of four copies is to be read with that in mind (TEST-16:
+cores of their own).
+
+What else moved, two runs of each in turn (`--only native`, `erofs`,
+`overlay`, `--myos-only`; three of `--only lookup` for the lookups),
+main → the change: `native_stat` with 4 copies 456, 482 → 395, 401
+(with 1 and 2 the same); `native_tree_walk` 418, 417 → 400, 404;
+`native_unlink` with 1 copy 2118, 2211 → 1846, 1896; `overlay_stat`
+with 4 copies 455, 456 → 401, 405. Within the runs' spread: `native_create`
+(3681, 3654 → 3662, 3702 with one copy: keeping the name made costs
+nothing that shows), `erofs_lookup` (660, 662, 673 → 670, 687, 664 with
+2 copies; 2177, 2190, 2193 → 2166, 2176, 2158 with 4: not worse),
+`overlay_lookup`, `vfat_lookup`, the tree walks of EROFS and the
+overlay, and every read and write.
 
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an

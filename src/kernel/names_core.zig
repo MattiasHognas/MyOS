@@ -232,18 +232,46 @@ comptime {
     std.debug.assert(@sizeOf(Entry) == 64);
 }
 
-/// FNV-1a over the parent's id and the name (its ASCII letters in lower
-/// case with `fold`), folded to 32 bits (the standard library's hashes
-/// take kilobytes of stack unoptimized).
-pub fn hashOf(parent: u64, name: []const u8, fold: bool) u32 {
-    var h: u64 = 0xcbf29ce484222325;
-    var p = parent;
-    for (0..8) |_| {
-        h = (h ^ (p & 0xFF)) *% 0x100000001b3;
-        p >>= 8;
+/// The parent's id and the name (its ASCII letters in lower case with
+/// `fold`) hashed eight bytes at a time, each mixed in by a whole product
+/// of 128 bits folded to 64 (as wyhash does), and folded to 32 bits at
+/// the end: a multiply for the parent and one for every eight bytes of
+/// the name, where FNV-1a took one for every byte, one after another (16
+/// for a name of eight: FS-103). Keyed with `seed`, a secret of the boot
+/// (`Cache.seed`): what chain a name goes to is not known to a program,
+/// which cannot make names that all go to one (FNV-1a was keyed with
+/// nothing). (The standard library's hashes take kilobytes of stack
+/// unoptimized.)
+pub fn hashOf(seed: u64, parent: u64, name: []const u8, fold: bool) u32 {
+    var h = mix(parent ^ seed ^ 0x2d358dccaa6c78a5, 0x8bb84b93962eacc9 ^ name.len);
+    var at: usize = 0;
+    while (name.len - at >= 8) : (at += 8) {
+        const word = std.mem.readInt(u64, name[at..][0..8], .little);
+        h = mix(h ^ (if (fold) lowerWord(word) else word), 0x4b33a62ed433d4a3);
     }
-    for (name) |c| h = (h ^ (if (fold) std.ascii.toLower(c) else c)) *% 0x100000001b3;
+    if (at < name.len) {
+        var tail: u64 = 0;
+        for (name[at..], 0..) |c, i| tail |= @as(u64, c) << @intCast(8 * i);
+        h = mix(h ^ (if (fold) lowerWord(tail) else tail), 0x4d5a2da51de1aa47);
+    }
     return @truncate(h ^ (h >> 32));
+}
+
+/// The two halves of `a * b`, one over the other.
+inline fn mix(a: u64, b: u64) u64 {
+    const product = @as(u128, a) * b;
+    return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+}
+
+/// The ASCII capitals of the eight bytes of `w` in lower case (what
+/// `std.ascii.toLower` does to each).
+fn lowerWord(w: u64) u64 {
+    var out: u64 = 0;
+    for (0..8) |i| {
+        const c: u8 = @truncate(w >> @intCast(8 * i));
+        out |= @as(u64, std.ascii.toLower(c)) << @intCast(8 * i);
+    }
+    return out;
 }
 
 /// The cache, for an environment `Env` that has:
@@ -257,7 +285,9 @@ pub fn hashOf(parent: u64, name: []const u8, fold: bool) u32 {
 ///   it was called has ended, reading the sections' counts with
 ///   sequentially consistent loads first (`unlinkRetire` says why);
 /// - `allocator() std.mem.Allocator`;
-/// - `memoryLow() bool`: memory is short, entries are to go.
+/// - `memoryLow() bool`: memory is short, entries are to go;
+/// - optionally `seed() u64`: a secret the hashes are keyed with (none:
+///   0, for tests).
 pub fn Cache(comptime Env: type) type {
     return struct {
         const Self = @This();
@@ -285,6 +315,11 @@ pub fn Cache(comptime Env: type) type {
         /// Most entries a group holds.
         group_limit: usize,
         next_id: std.atomic.Value(u64) = .init(1),
+        /// What every hash is keyed with (`hashOf`): the environment's
+        /// secret of the boot (`Env.seed`), so that a program cannot
+        /// choose names that pile into one chain (Linux salts its
+        /// dentry hash the same way).
+        seed: u64 = 0,
         /// Entries of directories gone other than by `remove`
         /// (`Interface.dropped`): written under a group's lock, read by
         /// anyone.
@@ -297,7 +332,7 @@ pub fn Cache(comptime Env: type) type {
             const want = std.math.ceilPowerOfTwo(usize, @max(GROUPS, per_group * GROUPS / 2)) catch return error.OutOfMemory;
             const chains = try Env.allocator().alloc(std.atomic.Value(?*Entry), want);
             for (chains) |*c| c.* = .init(null);
-            self.* = .{ .chains = chains, .group_limit = per_group };
+            self.* = .{ .chains = chains, .group_limit = per_group, .seed = if (@hasDecl(Env, "seed")) Env.seed() else 0 };
         }
 
         /// Everything given back: nothing may use the cache any more.
@@ -363,7 +398,7 @@ pub fn Cache(comptime Env: type) type {
         /// a link's target, if kept, copied into `target` as far as it
         /// fits. Takes no lock.
         pub fn find(self: *Self, parent: u64, name: []const u8, fold: bool, target: []u8) ?Info {
-            const h = hashOf(parent, name, fold);
+            const h = hashOf(self.seed, parent, name, fold);
             const token = Env.readBegin();
             defer Env.readEnd(token);
             var it = self.chains[self.chainOf(h)].load(.seq_cst);
@@ -391,7 +426,7 @@ pub fn Cache(comptime Env: type) type {
         /// a name too long, nothing known).
         pub fn insert(self: *Self, parent: u64, name: []const u8, fold: bool, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64 {
             if (found.kind == .unknown or name.len == 0 or name.len > std.math.maxInt(u8)) return null;
-            const e = makeEntry(if (found.id != 0) found.id else self.newId(), parent, name, fold, found) orelse return null;
+            const e = makeEntry(if (found.id != 0) found.id else self.newId(), hashOf(self.seed, parent, name, fold), parent, name, found) orelse return null;
             const chain = self.chainOf(e.hash);
             const g = self.groupOf(chain);
             var kept: ?u64 = null;
@@ -424,7 +459,7 @@ pub fn Cache(comptime Env: type) type {
             return kept;
         }
 
-        fn makeEntry(id: u64, parent: u64, name: []const u8, fold: bool, found: *const Found) ?*Entry {
+        fn makeEntry(id: u64, hash: u32, parent: u64, name: []const u8, found: *const Found) ?*Entry {
             const target: ?[]const u8 = if (found.target) |t| (if (t.len <= MAX_TARGET) t else null) else null;
             const target_len: usize = if (target) |t| t.len else 0;
             const mem = Env.allocator().alignedAlloc(u8, .of(Entry), Entry.size(name.len, target_len)) catch return null;
@@ -434,7 +469,7 @@ pub fn Cache(comptime Env: type) type {
                 .id = id,
                 .handle = found.handle,
                 .fifo = found.fifo,
-                .hash = hashOf(parent, name, fold),
+                .hash = hash,
                 .target_len = if (target) |t| @intCast(t.len) else NO_TARGET,
                 .name_len = @intCast(name.len),
                 .kind = found.kind,
@@ -462,7 +497,7 @@ pub fn Cache(comptime Env: type) type {
 
         /// The entry for `name` in `parent` goes, if there is one.
         pub fn remove(self: *Self, parent: u64, name: []const u8, fold: bool) void {
-            const h = hashOf(parent, name, fold);
+            const h = hashOf(self.seed, parent, name, fold);
             const chain = self.chainOf(h);
             const g = self.groupOf(chain);
             var batch: ?*Entry = null;

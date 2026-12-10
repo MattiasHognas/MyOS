@@ -523,12 +523,17 @@ const PATH_BUFFER = 3 * abi.PATH_MAX;
 /// first-fit list under the heap's one lock, which every system call that
 /// takes a path took twice, on every CPU. Taken and put back by an atomic
 /// swap on the slot of the CPU the caller is on (any slot is right: a
-/// thread moved meanwhile puts it back on another CPU's).
-var path_buffers: [percpu.MAX_CPUS]std.atomic.Value(?*[PATH_BUFFER]u8) align(64) = @splat(.init(null));
+/// thread moved meanwhile puts it back on another CPU's). Each slot on a
+/// cache line of its own: eight to a line, every path a CPU took wrote
+/// the line the others' slots were on.
+const PathSlot = struct {
+    b: std.atomic.Value(?*[PATH_BUFFER]u8) align(64) = .init(null),
+};
+var path_buffers: [percpu.MAX_CPUS]PathSlot = @splat(.{});
 
 fn pathSlot() *std.atomic.Value(?*[PATH_BUFFER]u8) {
     const id: usize = if (percpu.currentIfReady()) |c| c.id else 0;
-    return &path_buffers[id];
+    return &path_buffers[id].b;
 }
 
 /// A buffer for a `Path`: the one this CPU keeps, or a new one; null
@@ -556,7 +561,7 @@ fn putPathBuffer(storage: []u8) void {
 /// the kernel holds.
 pub fn dropPathBuffers() void {
     for (&path_buffers) |*slot| {
-        if (slot.swap(null, .acquire)) |b| heap.allocator.free(b);
+        if (slot.b.swap(null, .acquire)) |b| heap.allocator.free(b);
     }
 }
 

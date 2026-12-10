@@ -21,6 +21,7 @@ const vfs = @import("vfs.zig");
 const heap = @import("heap.zig");
 const pmm = @import("pmm.zig");
 const pagecache = @import("pagecache.zig");
+const random = @import("random.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const Mutex = @import("sync/mutex.zig").Mutex;
 const cpu = @import("../arch/x86_64/cpu.zig");
@@ -78,6 +79,12 @@ const Env = struct {
 
     pub fn allocator() std.mem.Allocator {
         return heap.allocator;
+    }
+
+    /// The hashes' key (`names_core.Cache.seed`): `random` is ready
+    /// before the cache is made (`main.zig`).
+    pub fn seed() u64 {
+        return random.int(u64);
     }
 
     pub fn memoryLow() bool {

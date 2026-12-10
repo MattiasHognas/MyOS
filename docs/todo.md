@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-104, FS-2, FS-54, FS-103, FS-56, FS-57)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-104, FS-2, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -457,26 +457,6 @@ Next free id: FS-105
   - *Done when*: `ls -l` of both, cached and from the
     disk, is within twice Linux's, with the numbers in
     [development](development.md).
-- [ ] **FS-103 A lookup in a large directory as fast as ext4's**:
-  `native_lookup` (a `stat` of a name at random of 10 000 in one
-  directory) is 515, 422 and 436 ns with 1, 2 and 4 copies against
-  Linux's 240, 209 and 207 (2026-12-09, FS-55:
-  [development](development.md#storage-against-linux)); `native_stat`
-  and `native_tree_walk` are within twice. With one copy a run's rounds
-  range from 449 to 580: the names the benchmark made just before are
-  not in the cache of names (Linux's `d_instantiate` puts a name made
-  there at once; here the next walk asks the filesystem), and myfs's
-  own cache of paths is emptied by every change. With 2 and 4 copies
-  the profile has the look in the cache of names (`findOpaque`, its
-  hash and the read section around it), myfs's `file_meta` (the
-  chain of a file's pending sizes under a spin lock, the inode copied
-  out of its cache and decoded) and the path's copy and `normalize`
-  (FS-56) on top. A name made kept in the cache of names at once, and
-  `file_meta` without the lock, are the first to try; FS-56 and FS-57
-  are candidates.
-  - Found 2026-12-09 (FS-55). *Done when*: `native_lookup` is within
-    twice Linux's with 1, 2 and 4 copies on an idle machine, measured
-    before and after.
 - [ ] **FS-56 A path copied once**: a path a program gives is copied
   into the first of three buffers of `PATH_MAX` (`syscall.zig`,
   `Path.fromFollowing`), made absolute and plain into the second
@@ -485,7 +465,8 @@ Next free id: FS-105
   it goes (`.` passed over, `..` going up by the directory's parent, a
   link's target walked from where the link is: FS-29), with one copy
   and no pass before it.
-  - Candidate of FS-103 (FS-55, 2026-12-08). *Needs* FS-52. *Done when*: a
+  - Found 2026-12-08 (FS-55; FS-103 was done without it, 2026-12-10).
+    *Needs* FS-52. *Done when*: a
     `stat` makes one copy of its path, the profile of `native_stat` no
     longer shows `normalize`, and the benchmark is measured before and
     after.
@@ -502,7 +483,8 @@ Next free id: FS-105
     ([decisions](decisions.md#storage), "The VFS keeps names, not
     inodes"): written there when this is done. myfs's own cache of
     inodes (read as a seqlock) goes or stays by what is measured.
-  - Candidate of FS-103 (FS-55, 2026-12-08). *Needs* FS-52. *Done when*: a
+  - Found 2026-12-08 (FS-55; FS-103 was done without it, 2026-12-10).
+    *Needs* FS-52. *Done when*: a
     second `stat` of a file calls no filesystem (counted in a host
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
@@ -1899,7 +1881,7 @@ Next free id: HW-14
 
 ## Testing, CI and observability
 
-Next free id: TEST-16
+Next free id: TEST-17
 
 *When needed*
 
@@ -1913,6 +1895,18 @@ Next free id: TEST-16
   phase across idle, in kernels built with `-Dbench`; measure that a
   run of the install has thousands of samples.
 
+- [ ] **TEST-16 The benchmark's virtual CPUs on cores of their own**:
+  `tools/bench/run.sh` leaves the guests' virtual CPUs where the host's
+  scheduler puts them, and two of them on the two threads of one core
+  run some 1.4 times slower: a run of `native_lookup` with four copies
+  had two copies at 541 and 550 ns where the other two took 375 and
+  385, on and off from run to run, and none in four runs held to four
+  cores that share none (FS-103, [development](development.md#storage-against-linux)).
+  Each virtual CPU given a core of its own (QEMU's threads pinned, the
+  cores' sibling threads left idle), for MyOS and Linux alike.
+  - Found 2026-12-10 (FS-103). *Done when*: ten runs of
+    `--only native_lookup` show no copy more than 10% from the others,
+    and the way is written in [development](development.md).
 - [ ] **TEST-14 Cases that can fail without a bug**: read 2026-12-09, each
   checks a time bound, a count others move too, or memory in a state it
   does not set up. Make each count only what it is about (its own
