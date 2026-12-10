@@ -42,7 +42,7 @@ const forwarded = [_][]const u8{
     "fold_case",      "kind",         "device",         "whiteout",     "rename_whiteout",
     "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed", "mkdir_as",
     "symlink_as",     "copy_up",      "set_times",      "root",         "link_of",
-    "dev",            "uncached",     "generated",      "dirs_last",      "list",
+    "dev",            "uncached",     "generated",      "dirs_last",    "list",
     "what_in",        "ino_handles",
 };
 

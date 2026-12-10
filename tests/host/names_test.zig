@@ -128,6 +128,35 @@ test "names: a filesystem that finds names in either case has one entry for ever
     try expect(c.find(1, "big", false, &.{}) == null);
 }
 
+test "names: the hash folds case only when asked, at every length, and spreads names alike but for a digit" {
+    const pairs = [_][2][]const u8{
+        .{ "A", "a" },                                           .{ "ReadMe.TXT", "readme.txt" },
+        .{ "LONGER-THAN-16-BYTES.Z", "longer-than-16-bytes.z" }, .{ "@[`{", "@[`{" },
+    };
+    for (pairs) |p| {
+        try expectEqual(names.hashOf(9, p[0], true), names.hashOf(9, p[1], true));
+        if (!std.mem.eql(u8, p[0], p[1])) try expect(names.hashOf(9, p[0], false) != names.hashOf(9, p[1], false));
+    }
+    // (`@`, `[`, `` ` `` and `{` are next to the letters: not folded.)
+    try expect(names.hashOf(9, "@", true) != names.hashOf(9, "`", true));
+    try expect(names.hashOf(9, "[", true) != names.hashOf(9, "{", true));
+    // The parent counts, and the length (a name of NULs is not the empty
+    // one).
+    try expect(names.hashOf(9, "f", false) != names.hashOf(10, "f", false));
+    try expect(names.hashOf(9, "", false) != names.hashOf(9, "\x00", false));
+    // 10 000 names of a directory, as a benchmark makes them, over 8192
+    // chains: no chain much longer than a random spread gives.
+    var load: [8192]u8 = @splat(0);
+    var buf: [16]u8 = undefined;
+    for (0..10_000) |i| {
+        const n = try std.fmt.bufPrint(&buf, "B{d:0>7}", .{i});
+        load[names.hashOf(1 << 62 | 5, n, false) & (load.len - 1)] += 1;
+    }
+    var most: u8 = 0;
+    for (load) |l| most = @max(most, l);
+    try expect(most <= 8);
+}
+
 test "names: an insert after a change began is not kept" {
     var c: Cache = undefined;
     try c.init(1024);
