@@ -5928,6 +5928,54 @@ pub fn poisonAndZero() u32 {
     return 0;
 }
 
+/// Check that poisoning a large heap block costs a bounded amount: a
+/// block up to `heap.POISON_ALL_MAX` is poisoned all through when freed,
+/// a larger one only at its ends, and taking a large block from the free
+/// list checks no more than its ends (and fills nothing again). TCP's
+/// 64 KiB buffers had 64 KiB filled at every free and read at every
+/// allocation, and what was left of the chunk a block was cut from was
+/// filled again, as much as most of the heap. Returns 0, or the number of
+/// the first failing check.
+pub fn poisonBounded() u32 {
+    if (!heap.poison) return 1; // always on in the test kernel
+    const flags = cpu.saveAndDisableInterrupts(); // nothing else may allocate in between
+    defer cpu.restoreInterrupts(flags);
+    const BIG = 64 * 1024;
+    const EDGE = heap.POISON_EDGE;
+    const a: std.mem.Alignment = .@"16";
+
+    // Up to the limit: poison all through.
+    const mid = heap.allocator.rawAlloc(heap.POISON_ALL_MAX, a, 0) orelse return 2;
+    @memset(mid[0..heap.POISON_ALL_MAX], 0x77);
+    heap.allocator.rawFree(mid[0..heap.POISON_ALL_MAX], a, 0);
+    for (mid[16..heap.POISON_ALL_MAX]) |byte| {
+        if (byte != heap.POISON) return 3;
+    }
+
+    // Larger: its ends, not its middle.
+    const big = heap.allocator.rawAlloc(BIG, a, 0) orelse return 4;
+    @memset(big[0..BIG], 0x77);
+    var before = heap.poison_bytes;
+    heap.allocator.rawFree(big[0..BIG], a, 0);
+    if (heap.poison_bytes - before > 2 * EDGE + 2 * 16) return 5; // the ends, and headers merged away
+    for (big[16..EDGE]) |byte| {
+        if (byte != heap.POISON) return 6;
+    }
+    for (big[BIG - EDGE .. BIG]) |byte| {
+        if (byte != heap.POISON) return 7;
+    }
+    if (big[BIG / 2] != 0x77) return 8;
+
+    // Taken again (the block just freed fits, so the heap does not grow):
+    // at most its ends are checked, and nothing is filled.
+    before = heap.poison_bytes;
+    const again = heap.allocator.rawAlloc(BIG, a, 0) orelse return 9;
+    const cost = heap.poison_bytes - before;
+    heap.allocator.rawFree(again[0..BIG], a, 0);
+    if (cost > 2 * EDGE) return 10;
+    return 0;
+}
+
 /// Fill every free page with a pattern (by taking them all and giving them
 /// back), so a page that reaches a program without being cleared is noticed.
 pub fn dirtyFreeMemory() void {

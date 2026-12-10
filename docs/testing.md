@@ -226,6 +226,46 @@ runners may be one), hide it:
 `MYOS_QEMU_EXTRA="-cpu host,+invtsc,kvmclock-stable-bit=off" scripts/test-qemu.sh tests_kvm`
 (the later `-cpu` wins). The boot log says which clock it is.
 
+### Poisoned memory, and what it costs under the emulator
+
+The test kernel (and every Debug build, `-Dpoison`) fills freed heap
+memory with `0xDD` and checks it when it is handed out again, so a
+write after a free panics and names the byte. A block up to two pages
+(`heap.POISON_ALL_MAX`, 8 KiB, the largest Linux's slab caches serve)
+is filled and checked all through. A larger one is filled for 256 bytes
+at each end (`POISON_EDGE`) and goes into a free chunk marked raw.
+Nothing cut from a raw chunk is checked, as Linux does not poison its
+large blocks either. What is left of a chunk a block was cut from is
+not filled again: it is poison already, or raw. A free and an
+allocation therefore cost at most a fixed amount whatever the size
+("poisoning a large heap block costs a bounded amount" counts the bytes,
+`heap.poison_bytes`). Small blocks lose nothing.
+
+Before, freed 64 KiB blocks were filled whole, and the rest of every
+split chunk was filled again, up to most of the heap. That made
+"TCP TIME-WAIT ..." (1100 connections, 4 buffers of 64 KiB each)
+fill 723 MiB and read 275 MiB a round. Under TCG that ran at the
+speed of one loop: `memset`'s. QEMU does not chain a translation block
+that crosses a page, so a build where `memset`'s inner loop straddled a
+4 KiB boundary ran it through QEMU's dispatcher on every 32 bytes.
+That was 4 times slower alone, and on a shared CPU in CI more than 90 s,
+which the watchdog took for a hang (2026-12-09, a4436f9). Which build
+straddles is chance: where the linker puts the loop. A case should not
+spend its time in one loop the emulator may run slowly. Times of that
+case, ReleaseSafe under TCG with QEMU 11.1.3, the loop placed both ways
+(a padding function before it):
+
+| | loop not straddling | loop straddling | straddling, 6 QEMUs on 2 cores |
+|---|---|---|---|
+| before | 560 ms | 2 090 ms | 23 100–24 100 ms |
+| after | 50 ms | 58 ms | 74–247 ms |
+
+Part of the change is in TCP, not the heap: a connection's buffers are
+taken with `rawAlloc`/`rawFree`. `Allocator.alloc` and `free` fill a
+block with `undefined`'s `0xAA` in a safe build, which was 256 KiB
+more per connection. The release kernel does not poison, so its speed
+is not changed by the heap part.
+
 ### Adding a scenario
 
 1. Add a `noinline fn scenarioX() void` to `tests/kernel/main.zig` and dispatch

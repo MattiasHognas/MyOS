@@ -796,6 +796,12 @@ fn poisonAndZero() TestError!void {
     try expectChecks("poison and zero", helpers.poisonAndZero());
 }
 
+/// Poisoning a large heap block costs a bounded amount, at its free and
+/// at its next allocation.
+fn poisonBounded() TestError!void {
+    try expectChecks("bounded poison", helpers.poisonBounded());
+}
+
 /// The kernel holds exactly the memory it held at `before`: free pages,
 /// heap bytes in use, kernel stacks. Says what differs if not.
 fn expectFootprint(before: helpers.Footprint) TestError!void {
@@ -5233,6 +5239,7 @@ fn runCases() noreturn {
         .{ .name = "process lifecycle and cleanup", .func = processLifecycle },
         .{ .name = "random-number generator (seeding, balance, bounds)", .func = randomNumbers },
         .{ .name = "freed memory is poisoned, user pages are zeroed", .func = poisonAndZero },
+        .{ .name = "poisoning a large heap block costs a bounded amount", .func = poisonBounded },
         .{ .name = "a new process sees only zeroes (ring 3)", .func = userMemoryIsZeroed },
         .{ .name = "speculation guards (index clamp, user address clamp in user copies)", .func = speculationGuards },
         .{ .name = "Meltdown: CPU checked at boot", .func = meltdownDecision },
