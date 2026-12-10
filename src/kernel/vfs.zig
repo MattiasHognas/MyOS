@@ -159,6 +159,15 @@ const Mount = struct {
     /// Where it is mounted: "/" or a normalized path. Not copied.
     path: []const u8,
     fs: Fs,
+    flags: MountFlags = .{},
+};
+
+/// What of `mount`'s flags is kept with a mount, beyond what its
+/// filesystem keeps (read-only is the filesystem's).
+pub const MountFlags = struct {
+    /// `MS_NOSUID`: the set-user-ID and set-group-ID bits of its files
+    /// count for nothing (`nosuidAt`).
+    nosuid: bool = false,
 };
 
 /// What a boot from the disk mounts (9), a Debian tree with `/proc`,
@@ -1678,20 +1687,20 @@ pub fn mountRoot(fs: Fs) void {
         if (sees(s, .at, "/") == null) continue;
         while (s.state.cmpxchgWeak(LIVE, FILLING, .seq_cst, .seq_cst) != null) std.atomic.spinLoopHint();
         while (pinned(s)) std.atomic.spinLoopHint();
-        fill(s, "/", fs);
+        fill(s, "/", fs, .{});
         return;
     }
     mount("/", fs) catch unreachable; // the first mount
 }
 
-/// The mount of `fs` at `path` put in `s`, which is `FILLING`: in the
-/// order `sees` relies on, the id after what it vouches for, and `LIVE`
-/// last.
-fn fill(s: *Slot, path: []const u8, fs: Fs) void {
+/// The mount of `fs` at `path` with `flags` put in `s`, which is
+/// `FILLING`: in the order `sees` relies on, the id after what it vouches
+/// for, and `LIVE` last.
+fn fill(s: *Slot, path: []const u8, fs: Fs, flags: MountFlags) void {
     const n = @min(path.len, HEAD);
     @memcpy(s.head[0..n], path[0..n]);
     s.len.store(@intCast(path.len), .release);
-    s.mount = .{ .path = path, .fs = fs };
+    s.mount = .{ .path = path, .fs = fs, .flags = flags };
     heldOf(s).store(0, .release);
     s.instance.store(newInstance(), .release);
     s.state.store(LIVE, .seq_cst);
@@ -1701,15 +1710,31 @@ fn fill(s: *Slot, path: []const u8, fs: Fs) void {
 /// is unmounted. Paths at and below it go to `fs` from now on, whatever
 /// was there before.
 pub fn mount(path: []const u8, fs: Fs) error{TooManyMounts}!void {
+    return mountWith(path, fs, .{});
+}
+
+/// `mount` with `flags` (`mount`'s flags kept with the mount), in place
+/// before any walk can find it.
+pub fn mountWith(path: []const u8, fs: Fs, flags: MountFlags) error{TooManyMounts}!void {
     for (&slots, 0..) |*s, i| {
         if (s.state.cmpxchgStrong(EMPTY, FILLING, .seq_cst, .seq_cst) != null) continue;
         // Known as a mount point before the slot says it holds one: a
         // walk that begins once this has returned finds it.
         points.add(i, mountpoints.keyOf(path));
-        fill(s, path, fs);
+        fill(s, path, fs, flags);
         return;
     }
     return error.TooManyMounts;
+}
+
+/// Whether the file at `path` (absolute, normalized, as walked) is in a
+/// mount with `MS_NOSUID`: its set-user-ID and set-group-ID bits count
+/// for nothing (`execve`). Of the mount the path is in now: a file
+/// already open is asked by the path it was walked by.
+pub fn nosuidAt(path: []const u8) bool {
+    const at = resolve(path) orelse return false;
+    defer at.done();
+    return at.slot.mount.flags.nosuid;
 }
 
 pub const UnmountError = error{
@@ -3625,6 +3650,7 @@ pub const MountLine = struct {
     kind: []const u8,
     device: []const u8,
     read_only: bool,
+    nosuid: bool,
 };
 
 /// `f(ctx, line)` for every mount in the table, a mount before those
@@ -3671,7 +3697,7 @@ pub fn eachMount(ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutO
                 parent_len = other.path.len;
             }
         }
-        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = m.fs.create == null and m.fs.mkdir == null });
+        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = m.fs.create == null and m.fs.mkdir == null, .nosuid = m.flags.nosuid });
     }
 }
 

@@ -163,6 +163,11 @@ pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!v
     return blockfs.mount(device, path, read_only, open, fsOf);
 }
 
+/// `mount` with the mount's `flags` (`mount`'s `MS_NOSUID`).
+pub fn mountWith(device: []const u8, path: []const u8, read_only: bool, flags: vfs.MountFlags) MountError!void {
+    return blockfs.mountWith(device, path, read_only, flags, open, fsOf);
+}
+
 /// `mount` of a device that need not be in the registry (a test's), which
 /// stays where it is while it is mounted.
 pub fn mountDevice(dev: *const blk.Device, path: []const u8, read_only: bool) MountError!void {

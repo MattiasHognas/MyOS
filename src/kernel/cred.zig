@@ -20,7 +20,10 @@
 //! `security/commoncap.c`'s rule. User 0 starts with every capability;
 //! a program a process of user 0 runs gets the bounding set again
 //! (`exec`), and one of another user gets only its ambient set. Files
-//! carry no capabilities yet (`security.capability`: VIEW-21).
+//! carry no capabilities yet (`security.capability`: VIEW-21); their
+//! set-user-ID and set-group-ID bits give the program their owner and
+//! group (`exec`, Linux's `bprm_fill_uid`), and a write or a `chown`
+//! clears them (`privsRemovedByWrite`, `privsRemovedByChown`).
 //!
 //! Only the logic is here, with no kernel dependencies (tested on the
 //! host, exhaustively over small sets of IDs and capabilities against
@@ -411,27 +414,56 @@ pub fn identityChanged(old: *const Cred, new: *const Cred) bool {
 /// under, and whether it is started secure (`AT_SECURE`).
 pub const Exec = struct { cred: Cred, secure: bool };
 
+/// The set-user-ID bit of a file's mode (`S_ISUID`).
+pub const S_ISUID: u32 = 0o4000;
+/// The set-group-ID bit (`S_ISGID`).
+pub const S_ISGID: u32 = 0o2000;
+/// Execute by the group (`S_IXGRP`): a set-group-ID file without it is
+/// not run as its group (the bit marks mandatory locking there).
+pub const S_IXGRP: u32 = 0o0010;
+
+/// What `execve` asks of the file it runs (for a script, its
+/// interpreter: Linux's `bprm->file`, which a script's own bits are
+/// never asked of): its permission bits with the set-user-ID and
+/// set-group-ID ones, its owner and group, and whether its bits count
+/// not (`nosuid`: under a mount with `MS_NOSUID`).
+pub const File = struct {
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    nosuid: bool = false,
+};
+
 /// The credentials a program `execve` starts runs under, `old` the
-/// caller's with its sorted supplementary `groups` (a file without the
-/// set-user-ID and set-group-ID bits, VIEW-16, and without capabilities
-/// of its own, VIEW-21), by Linux's `cap_bprm_creds_from_file`:
+/// caller's with its sorted supplementary `groups`, run from `file` (a
+/// file without capabilities of its own, VIEW-21). First Linux's
+/// `bprm_fill_uid`: a set-user-ID file's owner becomes the effective
+/// user and a set-group-ID file's group the effective group (only with
+/// the group's execute bit), not under `nosuid` and not with
+/// `no_new_privs`. Then Linux's `cap_bprm_creds_from_file`:
 ///
 /// - The permitted set is the bounding and inheritable ones when the
 ///   real or effective user is 0 (not with `SECURE.NOROOT`), and the
 ///   effective set all of it when the effective user is 0; else both
-///   are the ambient set.
-/// - The effective group not one the caller is in (its filesystem group
-///   or a supplementary one) counts as an ID changed: the ambient set is
-///   cleared. With `no_new_privs`, an ID changed or a permitted set that
-///   grew is taken back: the effective user and group become the real
-///   ones, and the permitted set is kept within the old one.
+///   are the ambient set. A set-user-ID program of user 0 so has every
+///   capability the bounding set leaves, effective.
+/// - An effective user other than the caller's, or an effective group
+///   the caller is not in (its filesystem group or a supplementary one),
+///   is an ID changed: the ambient set is cleared. With `no_new_privs`,
+///   an ID changed or a permitted set that grew is taken back: the
+///   effective user and group become the real ones, and the permitted
+///   set is kept within the old one.
 /// - The saved and filesystem IDs become the effective ones;
 ///   `SECURE.KEEP_CAPS` is cleared.
 /// - Secure when an ID changed, the effective user or group is not the
 ///   caller's real one, or a program of a user other than 0 got
 ///   capabilities beyond its ambient set.
-pub fn exec(old: *const Cred, groups: []const u32) Exec {
+pub fn exec(old: *const Cred, groups: []const u32, file: File) Exec {
     var new = old.*;
+    if (!file.nosuid and !old.no_new_privs) {
+        if (file.mode & S_ISUID != 0) new.uid[EFFECTIVE] = file.uid;
+        if (file.mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP) new.gid[EFFECTIVE] = file.gid;
+    }
     new.permitted = 0; // no capabilities of the file's (`get_file_caps`)
     var effective = false;
     if (old.securebits & SECURE.NOROOT == 0) {
@@ -458,9 +490,39 @@ pub fn exec(old: *const Cred, groups: []const u32) Exec {
 }
 
 /// The credentials a program `execve` starts runs under, for a caller
-/// with no supplementary groups (`exec`).
+/// with no supplementary groups, from a file without the set-user-ID and
+/// set-group-ID bits (`exec`).
 pub fn afterExec(c: Cred) Cred {
-    return exec(&c, &.{}).cred;
+    return exec(&c, &.{}, .{}).cred;
+}
+
+/// The bits a write to or truncation of a regular file of mode `mode` by
+/// a thread with `c` clears from it (Linux's `should_remove_suid`, which
+/// `file_remove_privs` asks): set-user-ID always, set-group-ID where the
+/// group may run the file (without the group's execute bit it marks
+/// mandatory locking and stays), neither for a thread with
+/// `CAP_FSETID`. 0: nothing to clear.
+pub fn privsRemovedByWrite(c: *const Cred, mode: u32) u32 {
+    const kill = privsOf(mode);
+    if (kill == 0 or capable(c, .fsetid)) return 0;
+    return kill;
+}
+
+/// The bits a `chown` of a file of mode `mode` that is not a directory
+/// clears, whoever makes it and whatever it changes (Linux's
+/// `chown_common`, `ATTR_KILL_SUID` and `ATTR_KILL_SGID`, which
+/// `notify_change` applies): as a write's, with no capability that keeps
+/// them.
+pub fn privsRemovedByChown(mode: u32) u32 {
+    return privsOf(mode);
+}
+
+/// The set-user-ID bit of `mode`, and the set-group-ID one with the
+/// group's execute bit.
+fn privsOf(mode: u32) u32 {
+    var kill: u32 = mode & S_ISUID;
+    if (mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP) kill |= S_ISGID;
+    return kill;
 }
 
 /// Whether a program started under `c` is started secure (`AT_SECURE`)

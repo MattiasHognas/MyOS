@@ -2343,6 +2343,12 @@ pub fn growFiles(p: *Process, slots: usize) bool {
 /// (Its frame is on the stack under the walk, deep in an `execve`: what
 /// comes before and after the walk is done in functions of their own.)
 pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory }!vfs.Node {
+    return lookupFollowingWith(path, null);
+}
+
+/// `lookupFollowing`, and with `nosuid` whether the mount the walk came
+/// to has `MS_NOSUID` (`vfs.nosuidAt`), there.
+fn lookupFollowingWith(path: []const u8, nosuid: ?*bool) error{ FileNotFound, OutOfMemory }!vfs.Node {
     // (What the lookup keeps is on the heap with its buffers, not in this
     // frame: `Following.make`.)
     const at = try Following.make(path);
@@ -2350,6 +2356,7 @@ pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory }!vfs.
     // One walk: the links followed, and the file found by what the walk
     // came to.
     if (!at.walk()) return error.FileNotFound;
+    if (nosuid) |out| out.* = vfs.nosuidAt(at.followed);
     return at.node() orelse error.FileNotFound;
 }
 
@@ -2763,7 +2770,7 @@ noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, 
 noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64, loaded: *elf.Loaded) !void {
     // Read in a small frame (the lookup goes deep, through links in the
     // image), parsed and loaded in another.
-    const image = readWhole(path, null) catch |e| return switch (e) {
+    const image = readWhole(path, null, null) catch |e| return switch (e) {
         error.FileNotFound => error.FileNotFound,
         error.OutOfMemory => error.OutOfMemory,
         else => error.ReadFailed,
@@ -2901,6 +2908,10 @@ const ExecFiles = struct {
     /// The interpreter's object in the page cache, held, if its file has
     /// one: its segments are mapped from it (`elf.loadAt`).
     interp_object: ?*filemap.FileObject = null,
+    /// What `execve` asks of the file it runs: the program's, or for a
+    /// script its interpreter's (a script's own set-user-ID and
+    /// set-group-ID bits count for nothing, as on Linux).
+    setid: cred_mod.File = .{},
 
     /// Read the program at `path`. A script (`#!interpreter [argument]`
     /// on its first line, at most 256 bytes) is read as its interpreter,
@@ -2910,7 +2921,8 @@ const ExecFiles = struct {
     /// (`execve`).
     noinline fn readProgramAt(files: *ExecFiles, path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!void {
         var object: ?*filemap.FileObject = null;
-        const first = try readFile(vfs.lookup(path) orelse return error.FileNotFound, &object);
+        const first = try readFile(vfs.lookup(path) orelse return error.FileNotFound, &object, &files.setid);
+        setidAt(&files.setid, path);
         // (A script's interpreter is read from here, not from under
         // `programOf`: one frame less above its lookup, which goes deep.)
         if (files.programOf(first, object)) return;
@@ -2934,7 +2946,7 @@ const ExecFiles = struct {
     noinline fn readInterpreter(files: *ExecFiles) ExecError!void {
         const path = try interpreterOf(files.program.?.image) orelse return;
         const node = lookupFollowing(path) catch |e| return e;
-        files.interp_image = readFile(node, &files.interp_object) catch |e| return switch (e) {
+        files.interp_image = readFile(node, &files.interp_object, null) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.NotExecutable,
         };
@@ -2977,7 +2989,7 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
     // (`AT_UID` and the rest, and `AT_SECURE`): the calling thread's,
     // with the saved and filesystem ones made the effective ones
     // (`commitExecCred`).
-    const after = cred_mod.exec(&me.cred, if (me.groups) |g| g.ids else &.{});
+    const after = execCred(p, me, files.setid);
     const cred = after.cred;
     // The files mapped from their objects (`elf.loadAt`): the process one
     // of their mappers before any of their pages is mapped in it (a
@@ -2993,7 +3005,7 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
         else => error.NotExecutable,
     };
     errdefer img.destroy();
-    return execWith(frame, p, me, &img, req.path, req.name, run_argv, run_path);
+    return execWith(frame, p, me, &img, &cred, req.path, req.name, run_argv, run_path);
 }
 
 /// The rest of `execve`, once the new program is loaded into `img`: the
@@ -3001,7 +3013,7 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
 /// inlined, so that `execve`'s frame, which is on the stack while the
 /// program is looked up and loaded (deep, in a Debug build), stays small.
 /// On an error `execve` destroys `img`.
-noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, path: []const u8, name: []const u8, run_argv: []const []const u8, run_path: []const u8) ExecError!void {
+noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, cred: *const Cred, path: []const u8, name: []const u8, run_argv: []const []const u8, run_path: []const u8) ExecError!void {
     const name_copy = try heap.allocator.dupe(u8, path);
     errdefer heap.allocator.free(name_copy);
     const exec_name = if (name.len != 0) try heap.allocator.dupe(u8, name) else &.{};
@@ -3028,7 +3040,7 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
 
     replaceProgram(p, img, name_copy, exec_name, cmdline);
     resetForExec(p, me);
-    commitExecCred(p, me);
+    commitExecCred(p, me, cred);
 
     // Into the new program, as a new process starts: every register zero
     // but the stack pointer and the instruction pointer.
@@ -3087,20 +3099,44 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
     heap.allocator.free(old_cmdline);
 }
 
+/// The credentials the program `execve` runs from `file` starts under
+/// (`cred.exec`), for the calling thread `me` of `p`. The set-user-ID
+/// and set-group-ID bits count for nothing where they would give an ID
+/// the process's view does not allow (`viewids.zig`): the program runs
+/// as its caller then, as under a `nosuid` mount, for a process never
+/// holds an ID its view leaves out. (Only the calling thread changes its
+/// own credentials. The view's lists are narrowed only by the process
+/// itself, `setViewIds`, which another of its threads could do between
+/// this and `commitExecCred`: what it narrows to is then its own doing.)
+fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec {
+    const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
+    const after = cred_mod.exec(&me.cred, groups, file);
+    if (file.nosuid) return after;
+    const allowed = blk: {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        break :blk kview.allowsIds(p.view, heldIds(&after.cred, me.groups));
+    };
+    if (allowed) return after;
+    var bare = file;
+    bare.nosuid = true;
+    return cred_mod.exec(&me.cred, groups, bare);
+}
+
 /// What `execve` does to who the process is, once the new program is in
-/// place: the calling thread's saved and filesystem users and groups
-/// become its effective ones and its capabilities are made anew
-/// (`cred.exec`), and they are the process's, the calling thread its main
-/// one now (the others have ended). It stays dumpable if its effective
-/// user and group are its real ones, nothing of the effective and
-/// filesystem ones changed and its permitted set did not grow, as
-/// Linux's `begin_new_exec` and `commit_creds` have it. Not inlined.
-noinline fn commitExecCred(p: *Process, me: *thread.Thread) void {
+/// place: the calling thread's credentials become `new` (`execCred`),
+/// and they are the process's, the calling thread its main one now (the
+/// others have ended). It stays dumpable if its effective user and group
+/// were its real ones, nothing of the effective and filesystem ones
+/// changed (a set-user-ID or set-group-ID program's do) and its permitted
+/// set did not grow, as Linux's `begin_new_exec` and `commit_creds` have
+/// it. Not inlined.
+noinline fn commitExecCred(p: *Process, me: *thread.Thread, cred: *const Cred) void {
     var old_groups: ?*cred_mod.Groups = null;
     defer if (old_groups) |g| g.release(heap.allocator);
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
-    const new = cred_mod.exec(&me.cred, if (me.groups) |g| g.ids else &.{}).cred;
+    const new = cred.*;
     const dumpable = cred_mod.dumpableAfterExec(&me.cred) and !cred_mod.identityChanged(&me.cred, &new);
     p.dumpable.store(@intFromBool(dumpable), .release);
     me.cred = new;
@@ -3199,7 +3235,9 @@ noinline fn readScript(files: *ExecFiles, first: []u8, path: []const u8, argv: [
     var parsed: Script = undefined;
     try parseScript(first, path, &parsed);
     var object: ?*filemap.FileObject = null;
-    const image = readWhole(parsed.storage[0..parsed.interp_len], &object) catch |e| {
+    // (Its own bits, not the script's, are what `execve` asks: Linux's
+    // `bprm->file` is the interpreter by then.)
+    const image = readWhole(parsed.storage[0..parsed.interp_len], &object, &files.setid) catch |e| {
         heap.allocator.free(parsed.storage);
         return e;
     };
@@ -3259,27 +3297,53 @@ noinline fn scriptArgs(image: []u8, storage: []u8, interp_len: usize, arg_len: u
 
 /// The whole file at `path` (as the calling process's view shows it),
 /// symbolic links followed, on the heap; its object as `readFile` gives.
-fn readWhole(path: []const u8, object: ?*?*filemap.FileObject) ExecError![]u8 {
-    return readFile(lookupFollowing(path) catch |e| return switch (e) {
+/// With `setid`, what `execve` asks of the file there too, its mount's
+/// `MS_NOSUID` by the path the walk came to (`setidAt`).
+fn readWhole(path: []const u8, object: ?*?*filemap.FileObject, setid: ?*cred_mod.File) ExecError![]u8 {
+    var nosuid = false;
+    const image = try readFile(lookupFollowingWith(path, if (setid != null) &nosuid else null) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.FileNotFound,
-    }, object);
+    }, object, setid);
+    if (setid) |out| out.nosuid = nosuid;
+    return image;
 }
 
 /// The whole file of `node`, which it releases, on the heap, if it may
 /// be run. With `object`, the file's object in the page cache too, held,
 /// if it has one (a file on a disk: `vfs.Ops.map_object`), for its
 /// segments to be mapped from (`elf.loadAt`); else null there, and they
-/// are copied.
-fn readFile(node: vfs.Node, object: ?*?*filemap.FileObject) ExecError![]u8 {
+/// are copied. With `setid`, what `execve` asks of the file it runs
+/// there too (`setidOf`).
+fn readFile(node: vfs.Node, object: ?*?*filemap.FileObject, setid: ?*cred_mod.File) ExecError![]u8 {
     defer vfs.release(&node);
     try checkExecutable(&node);
+    if (setid) |out| out.* = setidOf(&node);
     const size = vfs.sizeOf(&node);
     const image = try heap.allocator.alloc(u8, size);
     errdefer heap.allocator.free(image);
     if (vfs.read(&node, 0, image) != size) return error.ReadFailed;
     if (object) |out| out.* = objectOf(&node);
     return image;
+}
+
+/// What `execve` asks of the file of `node` it runs (`cred.File`): its
+/// mode, owner and group where its filesystem keeps them (the image's
+/// files are user 0's). Whether its mount has `MS_NOSUID` is the
+/// caller's to say, by the path it walked (`setidAt`). Not inlined.
+noinline fn setidOf(node: *const vfs.Node) cred_mod.File {
+    var out: cred_mod.File = .{};
+    if (vfs.metaOf(node)) |m| {
+        out = .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
+    } else if (vfs.modeOfNode(node)) |m| out.mode = m;
+    return out;
+}
+
+/// `file` (`setidOf`) of the file at `path`, as walked: under a mount
+/// with `MS_NOSUID` its set-user-ID and set-group-ID bits count for
+/// nothing. The mount is asked only for a file with one of them.
+fn setidAt(file: *cred_mod.File, path: []const u8) void {
+    if (file.mode & (cred_mod.S_ISUID | cred_mod.S_ISGID) != 0) file.nosuid = vfs.nosuidAt(path);
 }
 
 /// `readFile`'s object of `node`, held; null if it has none, or it could

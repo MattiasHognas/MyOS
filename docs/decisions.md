@@ -1341,3 +1341,49 @@ A decision that is changed is changed here too, with the date and why.
     decides by a capability and MyOS otherwise yet, and LTP's
     capability cases (VIEW-22); `PR_SET_PDEATHSIG` (PROG-38;
     `PR_GET_PDEATHSIG` says none).
+- **Set-user-ID and set-group-ID programs run as Linux runs them**
+  (2026-12-10; VIEW-16). `execve` of a file with the set-user-ID bit
+  makes its owner the effective and saved user, one with the
+  set-group-ID bit and the group's execute bit its group the effective
+  and saved group (Linux's `bprm_fill_uid`), and the capabilities follow
+  by `cap_bprm_creds_from_file` as before (`cred.exec`): a set-user-ID
+  program of user 0 has every capability the bounding set leaves, and
+  takes user 0 whole with `setuid(0)`. Debian's `su` works so in the
+  `userland` scenario: a user who is not user 0 becomes user 0, and
+  another user, with their passwords (PAM's `pam_unix`, its
+  set-group-ID `unix_chkpwd` for the check), is refused with a wrong
+  one, and user 0 becomes a user and goes back with the password.
+  - Where the bits count for nothing, the program runs as its caller:
+    with `no_new_privs`; under a mount with `MS_NOSUID`, which is now
+    kept with each mount of the machine's table (`vfs.MountFlags`) and
+    said in `/proc/mounts`; for a script, whose interpreter's bits are
+    the ones asked, as Linux's `bprm->file` is the interpreter by then;
+    and where the process's view lists its users and groups and leaves
+    out the ID the bits would give (a process never holds an ID its
+    view leaves out; `viewids.zig`).
+  - `AT_SECURE` is 1 when an ID changed so (the C library then ignores
+    `LD_PRELOAD` and its like); the process is not dumpable, and its
+    `/proc/<pid>` is user 0's, as before for any change of an effective
+    ID. Who may signal it is Linux's `kill_ok_by_cred` as before: the
+    caller still may, by its real user, until the program takes user 0
+    whole (as `su` does), as on Linux.
+  - A write, a truncation (`truncate`, `ftruncate`, `O_TRUNC`),
+    `fallocate`, `sendfile` and `copy_file_range` into a file clear its
+    set-user-ID bit and its set-group-ID bit (with the group's execute
+    bit) first, unless the thread has `CAP_FSETID` (Linux's
+    `file_remove_privs` and `should_remove_suid`); `chown` of what is
+    not a directory clears them whoever makes it (`chown_common`). The
+    owner writing its own file clears them too: Linux asks only for
+    `CAP_FSETID`.
+  - Not there, so nothing to keep from it: `ptrace` (PROG-18, whose
+    rule for a set-user-ID program comes with it), and filesystem state
+    shared between processes (Linux's `LSM_UNSAFE_SHARE`: a `clone`
+    with `CLONE_FS` gives a new process a copy, decided in VIEW-22).
+  - Tested on the host against a model written from execve(2),
+    capabilities(7) and inode(7), over every state of the IDs with the
+    file's bits, owner, group and `nosuid` (`tests/host/cred_test.zig`),
+    and from ring 3 (`/test/setid`): a program of another user and one
+    of user 0 run by user 1000, `no_new_privs`, a `nosuid` mount of
+    `/dev`, a view, scripts, and what clears the bits. Left as tasks:
+    `sudo` in the scenario, which needs it in the archive (VIEW-20);
+    LTP's cases for the bits (VIEW-23).

@@ -131,8 +131,9 @@ var mounts_lock: Mutex = .{};
 pub const MountError = error{ OutOfMemory, TooManyMounts, Busy };
 
 /// `fs` (this filesystem's or devpts's) mounted at `target` too, by the
-/// system call. `error.Busy` if something is mounted there.
-pub fn mountAt(target: []const u8, fs_: vfs.Fs) MountError!void {
+/// system call, with the mount's `flags`. `error.Busy` if something is
+/// mounted there.
+pub fn mountAt(target: []const u8, fs_: vfs.Fs, flags: vfs.MountFlags) MountError!void {
     mounts_lock.lock();
     defer mounts_lock.unlock();
     if (vfs.isMountPoint(target)) return error.Busy;
@@ -140,7 +141,7 @@ pub fn mountAt(target: []const u8, fs_: vfs.Fs) MountError!void {
         if (slot.* == null) break slot;
     } else return error.TooManyMounts;
     const path = try heap.allocator.dupe(u8, target);
-    vfs.mount(path, fs_) catch |e| {
+    vfs.mountWith(path, fs_, flags) catch |e| {
         heap.allocator.free(path);
         return e;
     };

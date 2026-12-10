@@ -480,24 +480,164 @@ test "the capabilities through set*id calls, written out" {
 /// effective user may be the real one by then). (The caller is in its
 /// effective group here: see the case written out below.)
 fn modelExec(old: c.Cred) c.Exec {
-    var new = old;
-    const by_root = old.securebits & SB.NOROOT == 0 and (old.uid[R] == 0 or old.uid[E] == 0);
+    return modelExecFile(old, &.{ 0, 1, 2 }, .{});
+}
+
+/// `modelExec` for a program file that may have the set-user-ID and
+/// set-group-ID bits, by execve(2): "If the set-user-ID bit is set on
+/// the program file referred to by pathname, then the effective user ID
+/// of the calling process is changed to that of the owner of the program
+/// file. Similarly, if the set-group-ID bit is set on the program file,
+/// then the effective group ID of the calling process is set to the group
+/// of the program file. The aforementioned transformations of the
+/// effective IDs are not performed (i.e., the set-user-ID and
+/// set-group-ID bits are ignored) if ... the no_new_privs attribute is
+/// set ... [or] the underlying filesystem is mounted nosuid"; inode(7):
+/// "For a file that does not have the group execution bit (S_IXGRP) set,
+/// the set-group-ID bit indicates mandatory file/record locking" (and so
+/// does not change the group). capabilities(7), "Set-user-ID-root
+/// programs": "If ... the effective user ID of the process is 0 (root)
+/// ..., then the file effective bit is notionally defined to be one",
+/// the effective user being the file's owner by then; "Ambient
+/// capability set": "Executing a program that changes UID or GID due to
+/// the set-user-ID or set-group-ID bits ... will clear the ambient set",
+/// where Linux's code (`cap_bprm_creds_from_file`, `in_group_p`) counts
+/// a group as changed when the caller is not in it (its filesystem group
+/// or a supplementary one, `groups`): a set-group-ID program of a group
+/// the caller is in clears nothing. Secure, by getauxval(3), as
+/// `modelExec`, and when the IDs changed so.
+fn modelExecFile(old: c.Cred, groups: []const u32, file: c.File) c.Exec {
+    var mid = old;
+    if (!file.nosuid and !old.no_new_privs) {
+        if (file.mode & 0o4000 != 0) mid.uid[E] = file.uid;
+        if (file.mode & 0o2000 != 0 and file.mode & 0o010 != 0) mid.gid[E] = file.gid;
+    }
+    const in_group = mid.gid[E] == old.gid[F] or std.mem.indexOfScalar(u32, groups, mid.gid[E]) != null;
+    const changed = mid.uid[E] != old.uid[E] or !in_group;
+    var new = mid;
+    const by_root = old.securebits & SB.NOROOT == 0 and (mid.uid[R] == 0 or mid.uid[E] == 0);
     const f_all: c.Caps = if (by_root) ALL else 0;
-    const f_effective = old.securebits & SB.NOROOT == 0 and old.uid[E] == 0;
-    new.permitted = (old.inheritable & f_all) | (f_all & old.bounding) | old.ambient;
-    if (old.no_new_privs and new.permitted & ~old.permitted != 0) {
+    const f_effective = old.securebits & SB.NOROOT == 0 and mid.uid[E] == 0;
+    const ambient = if (changed) 0 else old.ambient;
+    new.permitted = (old.inheritable & f_all) | (f_all & old.bounding);
+    if (old.no_new_privs and (changed or new.permitted & ~old.permitted != 0)) {
         new.permitted &= old.permitted;
         new.uid[E] = old.uid[R];
         new.gid[E] = old.gid[R];
     }
-    new.effective = if (f_effective) new.permitted else old.ambient;
+    new.permitted |= ambient;
+    new.ambient = ambient;
+    new.effective = if (f_effective) new.permitted else ambient;
     new.uid[S] = new.uid[E];
     new.uid[F] = new.uid[E];
     new.gid[S] = new.gid[E];
     new.gid[F] = new.gid[E];
     new.securebits &= ~SB.KEEP_CAPS;
-    const secure = new.uid[E] != new.uid[R] or new.gid[E] != new.gid[R] or (new.uid[R] != 0 and f_effective);
+    const secure = changed or new.uid[E] != new.uid[R] or new.gid[E] != new.gid[R] or
+        (new.uid[R] != 0 and (f_effective or new.permitted & ~ambient != 0));
     return .{ .cred = new, .secure = secure };
+}
+
+test "execve of a set-user-ID or set-group-ID program as execve(2) says (exhaustive)" {
+    const a = std.testing.allocator;
+    var caps = try capStates(a, &.{.net_raw}, false);
+    defer caps.deinit(a);
+    const states = allStates();
+    const files = [_]u32{ 0, 0o4755, 0o2755, 0o2745, 0o6755, 0o6745 };
+    const group_lists = [_][]const u32{ &.{}, &.{2} };
+    var cases: usize = 0;
+    for (states) |ids| for ([_]c.Ids{ .{ 0, 0, 0, 0 }, .{ 1, 2, 2, 1 } }) |gids| for (caps.items) |sets| {
+        for ([_]u32{ 0, SB.NOROOT }) |bits| for ([_]bool{ false, true }) |nnp| for (group_lists) |groups| {
+            for (files) |mode| for (IDS) |fu| for (IDS) |fg| for ([_]bool{ false, true }) |nosuid| {
+                var old = sets;
+                old.uid = ids;
+                old.gid = gids;
+                old.securebits = bits;
+                old.no_new_privs = nnp;
+                const file: c.File = .{ .mode = mode, .uid = fu, .gid = fg, .nosuid = nosuid };
+                const got = c.exec(&old, groups, file);
+                const want = modelExecFile(old, groups, file);
+                try expect(std.meta.eql(got.cred, want.cred));
+                try expectEqual(want.secure, got.secure);
+                cases += 1;
+            };
+        };
+    };
+    try expectEqual(81 * 2 * caps.items.len * 2 * 2 * 2 * files.len * 3 * 3 * 2, cases);
+}
+
+test "execve of set-user-ID and set-group-ID programs, written out" {
+    const me = user(1000, 100);
+    // su, set-user-ID root, run by user 1000: effective user 0 with
+    // every capability, the real one kept; secure; not dumpable.
+    const su = c.exec(&me, &.{}, .{ .mode = 0o4755, .uid = 0, .gid = 0 });
+    try expect(std.mem.eql(u32, &su.cred.uid, &.{ 1000, 0, 0, 0 }) and std.mem.eql(u32, &su.cred.gid, &.{ 100, 100, 100, 100 }));
+    try expect(su.cred.permitted == ALL and su.cred.effective == ALL and su.secure);
+    try expect(c.identityChanged(&me, &su.cred) and !c.dumpableAfterExec(&su.cred));
+    // It may then take user 0 whole (`su` does, with `setuid(0)`).
+    try expect(c.capable(&su.cred, .setuid));
+    // unix_chkpwd, set-group-ID shadow (42): the group, nothing else.
+    const chk = c.exec(&me, &.{}, .{ .mode = 0o2755, .uid = 0, .gid = 42 });
+    try expect(std.mem.eql(u32, &chk.cred.gid, &.{ 100, 42, 42, 42 }) and chk.cred.permitted == 0 and chk.secure);
+    // Without the group's execute bit the group stays.
+    const lock = c.exec(&me, &.{}, .{ .mode = 0o2745, .uid = 0, .gid = 42 });
+    try expect(lock.cred.gid[E] == 100 and !lock.secure);
+    // A program of another user: that user, no capabilities.
+    const other = c.exec(&me, &.{}, .{ .mode = 0o4755, .uid = 4321, .gid = 0 });
+    try expect(std.mem.eql(u32, &other.cred.uid, &.{ 1000, 4321, 4321, 4321 }) and other.cred.permitted == 0 and other.secure);
+    // nosuid and no_new_privs: run as the caller, not secure.
+    const nosuid = c.exec(&me, &.{}, .{ .mode = 0o6755, .uid = 0, .gid = 0, .nosuid = true });
+    try expect(std.meta.eql(nosuid.cred, c.afterExec(me)) and !nosuid.secure);
+    var nnp = me;
+    nnp.no_new_privs = true;
+    const kept = c.exec(&nnp, &.{}, .{ .mode = 0o6755, .uid = 0, .gid = 0 });
+    try expect(kept.cred.uid[E] == 1000 and kept.cred.gid[E] == 100 and kept.cred.permitted == 0 and !kept.secure);
+    // User 0 running a program of its own set-user-ID: nothing changes.
+    const root: c.Cred = .{};
+    const own = c.exec(&root, &.{}, .{ .mode = 0o4755, .uid = 0, .gid = 0 });
+    try expect(std.meta.eql(own.cred, c.afterExec(root)) and !own.secure);
+    // User 0 running another user's: that user, and SECURE.NOROOT is not
+    // asked (no capabilities either way).
+    const down = c.exec(&root, &.{}, .{ .mode = 0o4755, .uid = 1000, .gid = 0 });
+    try expect(std.mem.eql(u32, &down.cred.uid, &.{ 0, 1000, 1000, 1000 }) and down.cred.effective == 0 and down.cred.permitted == ALL and down.secure);
+    // SECURE.NOROOT: set-user-ID root gives the user, not the capabilities.
+    var noroot = me;
+    noroot.securebits = SB.NOROOT;
+    const bare = c.exec(&noroot, &.{}, .{ .mode = 0o4755, .uid = 0, .gid = 0 });
+    try expect(bare.cred.uid[E] == 0 and bare.cred.permitted == 0 and bare.secure);
+    // The ambient set goes with a set-user-ID program, and with a
+    // set-group-ID one of a group the caller is not in; not with one of
+    // a group it is in.
+    var amb = me;
+    amb.inheritable = c.bit(.net_raw);
+    amb.permitted = c.bit(.net_raw);
+    amb.ambient = c.bit(.net_raw);
+    try expectEqual(@as(c.Caps, 0), c.exec(&amb, &.{}, .{ .mode = 0o4755, .uid = 4321 }).cred.ambient);
+    try expectEqual(@as(c.Caps, 0), c.exec(&amb, &.{}, .{ .mode = 0o2755, .gid = 42 }).cred.ambient);
+    try expectEqual(c.bit(.net_raw), c.exec(&amb, &.{42}, .{ .mode = 0o2755, .gid = 42 }).cred.ambient);
+}
+
+test "a write, a truncation and a chown clear the set-user-ID and set-group-ID bits as Linux" {
+    const me = user(1000, 100);
+    const root: c.Cred = .{};
+    // should_remove_suid: set-user-ID always; set-group-ID with the
+    // group's execute bit; nothing for CAP_FSETID.
+    try expectEqual(@as(u32, 0o6000), c.privsRemovedByWrite(&me, 0o6755));
+    try expectEqual(@as(u32, 0o4000), c.privsRemovedByWrite(&me, 0o6745));
+    try expectEqual(@as(u32, 0o2000), c.privsRemovedByWrite(&me, 0o2775));
+    try expectEqual(@as(u32, 0), c.privsRemovedByWrite(&me, 0o2664));
+    try expectEqual(@as(u32, 0), c.privsRemovedByWrite(&me, 0o755));
+    try expectEqual(@as(u32, 0), c.privsRemovedByWrite(&root, 0o6755));
+    // User 0 without CAP_FSETID clears them too.
+    var no_fsetid = root;
+    no_fsetid.effective &= ~c.bit(.fsetid);
+    try expectEqual(@as(u32, 0o6000), c.privsRemovedByWrite(&no_fsetid, 0o6755));
+    // A filesystem user other than 0 has no CAP_FSETID.
+    try expectEqual(@as(u32, 0o4000), c.privsRemovedByWrite(&c.withFsuid(&root, 1000), 0o4755));
+    // chown: whoever makes it.
+    try expectEqual(@as(u32, 0o6000), c.privsRemovedByChown(0o6755));
+    try expectEqual(@as(u32, 0o4000), c.privsRemovedByChown(0o6745));
+    try expectEqual(@as(u32, 0), c.privsRemovedByChown(0o1777));
 }
 
 test "execve changes the capabilities as capabilities(7) says (exhaustive)" {
@@ -514,7 +654,7 @@ test "execve changes the capabilities as capabilities(7) says (exhaustive)" {
             old.gid = gids;
             old.securebits = bits;
             old.no_new_privs = nnp;
-            const got = c.exec(&old, &groups);
+            const got = c.exec(&old, &groups, .{});
             const want = modelExec(old);
             try expect(std.meta.eql(got.cred, want.cred));
             try expectEqual(want.secure, got.secure);
@@ -528,10 +668,10 @@ test "execve, written out: user 0's programs, a user's, ambient, no_new_privs, t
     const root: c.Cred = .{};
     // User 0's program has the bounding set, effective.
     const bounded = try c.dropBound(&root, @backingInt(c.Cap.net_raw));
-    const r = c.exec(&bounded, &.{});
+    const r = c.exec(&bounded, &.{}, .{});
     try expect(r.cred.permitted == ALL & ~c.bit(.net_raw) and r.cred.effective == r.cred.permitted and !r.secure);
     // A user's has nothing,
-    const u = c.exec(&user(1000, 100), &.{});
+    const u = c.exec(&user(1000, 100), &.{}, .{});
     try expect(u.cred.permitted == 0 and u.cred.effective == 0 and !u.secure);
     // but its ambient set: `setpriv --reuid=1000 --inh-caps +net_raw
     // --ambient-caps +net_raw`, as setpriv makes it.
@@ -540,35 +680,35 @@ test "execve, written out: user 0's programs, a user's, ambient, no_new_privs, t
     s = try c.capset(&s, s.permitted, s.permitted, c.bit(.net_raw));
     s = (try c.changeAmbient(&s, c.AMBIENT.RAISE, @backingInt(c.Cap.net_raw), 0)).cred;
     s.gid = .{ 100, 100, 100, 100 };
-    const amb = c.exec(&s, &.{});
+    const amb = c.exec(&s, &.{}, .{});
     try expect(amb.cred.permitted == c.bit(.net_raw) and amb.cred.effective == c.bit(.net_raw) and amb.cred.ambient == c.bit(.net_raw));
     try expect(amb.cred.securebits & SB.KEEP_CAPS == 0 and !amb.secure);
     // A program of real user 0 with another effective one: permitted,
     // not effective; secure.
-    const half = c.exec(&who(.{ 0, 1000, 0, 1000 }, .{ 0, 0, 0, 0 }), &.{});
+    const half = c.exec(&who(.{ 0, 1000, 0, 1000 }, .{ 0, 0, 0, 0 }), &.{}, .{});
     try expect(half.cred.permitted == ALL and half.cred.effective == 0 and half.secure);
     // SECBIT_NOROOT: user 0's program gets nothing for being user 0.
     var noroot = root;
     noroot.securebits = SB.NOROOT;
-    try expectEqual(@as(c.Caps, 0), c.exec(&noroot, &.{}).cred.permitted);
+    try expectEqual(@as(c.Caps, 0), c.exec(&noroot, &.{}, .{}).cred.permitted);
     // no_new_privs: user 0 that gave a capability up does not get it back.
     var nnp = try c.capset(&root, ALL & ~c.bit(.sys_admin), ALL & ~c.bit(.sys_admin), 0);
-    try expect(c.capable(&c.exec(&nnp, &.{}).cred, .sys_admin));
+    try expect(c.capable(&c.exec(&nnp, &.{}, .{}).cred, .sys_admin));
     // A permitted set that grows makes the process not dumpable.
-    try expect(c.identityChanged(&nnp, &c.exec(&nnp, &.{}).cred));
-    try expect(!c.identityChanged(&root, &c.exec(&root, &.{}).cred));
+    try expect(c.identityChanged(&nnp, &c.exec(&nnp, &.{}, .{}).cred));
+    try expect(!c.identityChanged(&root, &c.exec(&root, &.{}, .{}).cred));
     nnp.no_new_privs = true;
-    try expect(!c.capable(&c.exec(&nnp, &.{}).cred, .sys_admin));
-    try expect(c.exec(&nnp, &.{}).cred.no_new_privs);
+    try expect(!c.capable(&c.exec(&nnp, &.{}, .{}).cred, .sys_admin));
+    try expect(c.exec(&nnp, &.{}, .{}).cred.no_new_privs);
     // An effective group the caller is not in (its filesystem group
     // another, none supplementary) counts as an ID changed: the ambient
     // set is cleared and the program started secure (Linux's
     // `in_group_p`); one in a supplementary group is not.
     var g = s;
     g.gid = .{ 100, 100, 100, 7 };
-    const odd = c.exec(&g, &.{});
+    const odd = c.exec(&g, &.{}, .{});
     try expect(odd.cred.ambient == 0 and odd.cred.permitted == 0 and odd.secure);
-    const in_group = c.exec(&g, &.{100});
+    const in_group = c.exec(&g, &.{100}, .{});
     try expect(in_group.cred.ambient == c.bit(.net_raw) and !in_group.secure);
 }
 
@@ -722,7 +862,7 @@ test "PR_CAPBSET_DROP: CAP_SETPCAP first, then a capability's number" {
         if (c.dropBound(&root, n)) |new| {
             try expect(n <= 40 and new.bounding == ALL & ~(@as(c.Caps, 1) << @intCast(n)));
             // The other sets stay; a program of user 0 has it no more.
-            try expect(new.permitted == ALL and !c.capable(&c.exec(&new, &.{}).cred, @fromBackingInt(@intCast(n))));
+            try expect(new.permitted == ALL and !c.capable(&c.exec(&new, &.{}, .{}).cred, @fromBackingInt(@intCast(n))));
         } else |e| try expect(n > 40 and e == error.Invalid);
         try expect(c.dropBound(&user(1, 1), n) == error.NotPermitted);
     }

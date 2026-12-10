@@ -486,6 +486,11 @@ pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!v
     return blockfs.mount(device, path, read_only, open, fsOf);
 }
 
+/// `mount` with the mount's `flags` (`mount`'s `MS_NOSUID`).
+pub fn mountWith(device: []const u8, path: []const u8, read_only: bool, flags: vfs.MountFlags) MountError!void {
+    return blockfs.mountWith(device, path, read_only, flags, open, fsOf);
+}
+
 /// The myfs volume on `dev` opened read-write and kept, in no place of the
 /// VFS (`blockfs.attach`): its `vfs.Fs` in `out`, laid over the image as
 /// the top layer of an overlay (`overlay.zig`): the system's writable

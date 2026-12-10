@@ -121,6 +121,11 @@ pub fn mount(device: []const u8, path: []const u8) MountError!void {
     return blockfs.mount(device, path, true, open, fsOf);
 }
 
+/// `mount` with the mount's `flags` (`mount`'s `MS_NOSUID`).
+pub fn mountWith(device: []const u8, path: []const u8, flags: vfs.MountFlags) MountError!void {
+    return blockfs.mountWith(device, path, true, flags, open, fsOf);
+}
+
 /// The EROFS volume on `dev` as the root filesystem (`blockfs.mountRoot`):
 /// the system's image.
 pub fn mountRoot(dev: *const blk.Device) MountError!void {
