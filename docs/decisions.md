@@ -25,11 +25,12 @@ A decision that is changed is changed here too, with the date and why.
   numbers above Linux's range ([syscalls](syscalls.md)).
 - **A program a distribution has is taken from the distribution, not
   written again** (2026-11-30): the real `curl` with its libraries rather
-  than extending `app/bin/curl.zig`. Release images carry no C library
-  (2026-11-26). Changed 2026-12-09: the C library comes with Debian,
-  installed from the prompt (`userland install debian`, below), and the
-  tool that added Debian's to a release image on the user's machine
-  (`tools/add-glibc`, released beside the ISO as
+  than extending MyOS's own (`app/bin/curl.zig`, removed 2026-12-10).
+  Release images carry no C library (2026-11-26). Changed 2026-12-09:
+  the C library comes with Debian, installed from the prompt
+  (`userland install debian`, below), and the tool that added Debian's
+  to a release image on the user's machine (`tools/add-glibc`, released
+  beside the ISO as
   `myos-<version>-add-glibc.tar.gz`) is gone. I had decided it goes
   only once Debian installed from the prompt gives a working C library,
   which it does since PROG-19 (dynamically linked `dash`, `dpkg` and

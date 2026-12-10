@@ -303,8 +303,10 @@ pub fn resolveByOwnPrograms() u32 {
     if (runProgramArgs(ping, &.{ "ping", "-c", "1", "loop.test" }, &.{}) != 0) failed = 5;
     if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "LOOP.Test." }, &.{}) != 0) failed = 6;
     if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "nowhere.test" }, &.{}) != 2) failed = 7;
-    if (failed == 0 and runProgramArgs("/usr/bin/curl", &.{ "curl", "http://nowhere.test/" }, &.{}) != 6) failed = 8;
-    if (failed == 0 and runProgramArgs("/usr/bin/curl", &.{ "curl", "http://loop.test:1/" }, &.{}) != 7) failed = 9; // found, and nobody listens there
+    // nc, which connects over TCP, is told the same of a name; then finds
+    // one, and nobody listens there.
+    if (failed == 0 and runProgramArgs("/usr/bin/nc", &.{ "nc", "nowhere.test", "80" }, &.{}) != 1) failed = 8;
+    if (failed == 0 and runProgramArgs("/usr/bin/nc", &.{ "nc", "loop.test", "1" }, &.{}) != 1) failed = 9;
     if (waitUntilGone(server) != 0 and failed == 0) failed = 10;
     return failed;
 }

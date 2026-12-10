@@ -215,8 +215,7 @@ else
         log="$out/debian-install.log"
         s=$(date +%s)
         run none "$log" \
-            "curl -f $host/file/seed.list > /tmp/seed.list" \
-            "userland install debian --archive $host/ --list /tmp/seed.list" \
+            "userland install debian --archive $host/ --list $host/file/seed.list" \
             'echo install-status $?' \
             'ls -l /var/lib/myos' \
             'ls /usr/bin/dpkg'

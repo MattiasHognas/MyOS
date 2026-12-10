@@ -4,16 +4,17 @@
 # the root, and the shell is Debian's (`dash`). dpkg finds every package
 # installed and nothing half done; the sources name the list's archive;
 # one more package (the scenario's tiny `alpha`, fetched from the host at
-# the port put in for @PORT@ with MyOS's own curl, which Debian's tree
-# does not hide) is installed by apt and runs; the machine's own name is
-# in /etc/hosts; the tests' self-contained .NET program (`dotnet publish
-# -r linux-x64 --self-contained`, /fixtures/dotnet-hello-app in the image,
-# which Debian's tree does not hide) runs under Debian's own C library,
-# whose package owns the dynamic loader it starts with (its input not the
-# terminal: .NET writes the keypad mode to its input where that is one);
-# user 0 becomes `nobody` through Debian's `su` (its user,
-# real user, group and groups), which gets user 0 back neither by
-# `setpriv` nor by the set-user-ID `su`, with no password to give; Debian's
+# the port put in for @PORT@ by apt's own `apt-helper download-file`,
+# what it said shown if it fails) is installed by apt and runs; the
+# machine's own name is in /etc/hosts; the tests' self-contained .NET
+# program (`dotnet publish -r linux-x64 --self-contained`,
+# /fixtures/dotnet-hello-app in the image, which Debian's tree does not
+# hide) runs under Debian's own C library, whose package owns the dynamic
+# loader it starts with (its input not the terminal: .NET writes the
+# keypad mode to its input where that is one); user 0 becomes `nobody`
+# through Debian's `su` (its user, real user, group and groups), which
+# gets user 0 back neither by `setpriv` nor by the set-user-ID `su`, with
+# no password to give; Debian's
 # `setpriv` shows user 0's capabilities, drops one from the bounding set,
 # sets `no_new_privs`, and gives `nobody` CAP_NET_RAW through the ambient
 # set (and nothing without it); apt fetches from
@@ -31,7 +32,7 @@ echo installed-packages $(dpkg -l | grep -c '^ii') of $(dpkg -l | grep -c '^[a-z
 grep '^deb' /etc/apt/sources.list
 ls /usr/sbin/policy-rc.d /usr/sbin/start-stop-daemon.REAL
 ls -l /usr/sbin/start-stop-daemon | cut -d' ' -f1
-curl -f http://10.0.2.2:@PORT@/file/alpha_1.0_amd64.deb >/tmp/alpha_1.0_amd64.deb; echo fetched=$?
+r=0; /usr/lib/apt/apt-helper download-file http://10.0.2.2:@PORT@/file/alpha_1.0_amd64.deb /tmp/alpha_1.0_amd64.deb >/tmp/fetch.log 2>&1 || { r=$?; cat /tmp/fetch.log; }; echo fetched=$r
 apt-get install -y -qq /tmp/alpha_1.0_amd64.deb >/tmp/alpha.log 2>&1; echo install=$?
 alpha-tool
 dpkg -s alpha | grep '^Status'

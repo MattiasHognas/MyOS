@@ -22,8 +22,7 @@ cat /root/from-debian
 cat /etc/myos-own-file
 userland remove debian --yes
 echo nothing-status $?
-curl -f http://10.0.2.2:@PORT@/file/@LIST@ > /tmp/again.list
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/again.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/@LIST@
 echo anew-status $?
 ls -l /var/lib/myos
 exit 0

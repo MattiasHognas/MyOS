@@ -22,7 +22,7 @@ Next: Linux's permissions enforced, then a Wayland desktop.
 | Go | The runtime's threads and preemption, `net/http` serving pages |
 | Rust and C | Static (musl) and dynamically linked against Debian's glibc, unchanged |
 | Debian 13's userland | Installed from MyOS's prompt (`userland install debian`), by Debian's own `dpkg`; `apt install` from Debian's archive after that |
-| A shell and its tools | `sh` with pipelines and redirection, `ls`, `cat`, `ps`, `nc`, `ping`, `curl` and the rest, all in Zig |
+| A shell and its tools | `sh` with pipelines and redirection, `ls`, `cat`, `ps`, `nc`, `ping` and the rest, all in Zig |
 
 The full list, and what each asks of the kernel, is in
 [what Linux programs ask of the kernel](docs/linux-programs.md).

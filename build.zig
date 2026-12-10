@@ -147,10 +147,9 @@ pub fn build(b: *std.Build) void {
     http_get.addImport("net_text", net_text);
     util.addImport("dns_text", dns_text);
     inline for (.{
-        "sh",       "init",  "echo", "cat",   "ls",    "pwd",    "mkdir",    "rmdir",
-        "rm",       "clear", "true", "false", "sleep", "env",    "kill",     "ps",
-        "wc",       "head",  "nc",   "curl",  "ping",  "reboot", "poweroff", "seed",
-        "userland",
+        "sh", "init",  "echo", "cat",   "ls",     "pwd",      "mkdir", "rmdir",
+        "rm", "clear", "true", "false", "sleep",  "env",      "kill",  "ps",
+        "wc", "head",  "nc",   "ping",  "reboot", "poweroff", "seed",  "userland",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
