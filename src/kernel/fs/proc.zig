@@ -191,7 +191,7 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
             out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .tid_dir, .pid = pid, .sub = tid }).encode().? };
         },
         .tid_name => |t| {
-            const f: procfs.File = if (std.mem.eql(u8, t.name, "comm")) .task_comm else if (std.mem.eql(u8, t.name, "stat")) .task_stat else return;
+            const f: procfs.File = if (std.mem.eql(u8, t.name, "comm")) .task_comm else if (std.mem.eql(u8, t.name, "stat")) .task_stat else if (std.mem.eql(u8, t.name, "status")) .task_status else return;
             if (!hasThread(me, pid, t.tid)) return;
             out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .tid_file, .file = @intCast(@backingInt(f)), .pid = pid, .sub = t.tid }).encode().? };
         },
@@ -323,11 +323,18 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     return true;
 }
 
-/// The owner of the process `pid`'s things: its effective user and group.
+/// The owner of the process `pid`'s things: its effective user and group,
+/// or user 0's while it is not dumpable (`Process.dumpable`), as Linux's
+/// `task_dump_owner` has it.
 fn owner(pid: u64, out: *vfs.Meta) void {
     const me = caller() orelse return;
     const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return;
     defer if (p != me) proc.release(p);
+    if (p.dumpable.load(.acquire) != 1) {
+        out.uid = 0;
+        out.gid = 0;
+        return;
+    }
     const cred = proc.credOf(p);
     out.uid = cred.uid[proc.Cred.EFFECTIVE];
     out.gid = cred.gid[proc.Cred.EFFECTIVE];
@@ -374,7 +381,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
                     return .{ .name = name, .kind = .directory, .ino = (core.Handle{ .kind = .tid_dir, .pid = p.pid, .sub = tid }).encode().? };
                 },
                 .tid => {
-                    const names = [_][]const u8{ "comm", "stat" };
+                    const names = [_][]const u8{ "comm", "stat", "status" };
                     if (cookie.* >= names.len) return null;
                     const name = names[@intCast(cookie.*)];
                     cookie.* += 1;

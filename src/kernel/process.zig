@@ -96,6 +96,7 @@ const open_file = @import("open_file.zig");
 const vfs = @import("vfs.zig");
 const kview = @import("view.zig");
 const viewids = @import("viewids.zig");
+const cred_mod = @import("cred.zig");
 const netgrant = @import("netgrant.zig");
 const random = @import("random.zig");
 const startup_stack = @import("startup_stack.zig");
@@ -348,8 +349,21 @@ pub const Process = struct {
     /// What of the network it may use (`netgrant.zig`); null: all of it.
     /// Inherited, kept by `execve`, only narrowed (`setNetGrant`).
     net: ?*netgrant.Grant = null,
-    /// Its users and groups (`Cred`), under `files_lock`.
+    /// Its users and groups as others see them (`kill`'s permission,
+    /// `/proc/<pid>`, `wait`'s `si_uid`): those of its main thread
+    /// (`isMainThread`), as Linux shows its thread group leader's, kept
+    /// as they were once that thread has ended. Each thread has its own
+    /// (`Thread.cred`). Under `files_lock`; `groups` holds a reference.
     cred: Cred = .{},
+    groups: ?*cred_mod.Groups = null,
+    /// The thread whose users and groups are the process's: 0 for the
+    /// one with the process's ID, else the one that last ran `execve`.
+    main_tid: u64 = 0,
+    /// Whether it may be dumped and read by its own user (Linux's
+    /// `dumpable`, `PR_GET_DUMPABLE`): 1, or 0 once one of its threads
+    /// changed its effective or filesystem user or group, until the next
+    /// `execve`. While 0, `/proc/<pid>` is user 0's.
+    dumpable: std.atomic.Value(u8) = .init(1),
     /// Its regions of memory, `brk` heap and the lock for them and its
     /// page tables (`user_memory.zig`).
     mem: user_memory.UserMemory = .{},
@@ -685,7 +699,19 @@ pub const CMDLINE_MAX = pmm.PAGE_SIZE;
 /// Send `sig` to the process with ID `pid` (`kill`); 0 checks only. False
 /// if there is no such process, or it has ended (as a zombie it gets
 /// nothing, and that is not an error on Linux: `zombie_ok`).
-pub const SignalResult = enum { sent, no_such, zombie, full };
+pub const SignalResult = enum { sent, no_such, zombie, full, not_permitted };
+
+/// Whether the calling thread may send `sig` to `p`, whose users are
+/// `target` (its own, or one thread's): Linux's `check_kill_permission`
+/// (`cred.maySignal`), with `SIGCONT` allowed within the caller's
+/// session besides. Signal 0 is asked as any other. A kernel thread may
+/// send any. The tree lock must be held.
+fn maySignalLocked(p: *const Process, target: *const Cred, sig: u32) bool {
+    const me = thread.current();
+    const sender = me.process orelse return true;
+    if (cred_mod.maySignal(&me.cred, target)) return true;
+    return sig == signal.SIG.CONT and p.sid == sender.sid;
+}
 
 /// Send `sig` to the process `pid` as `kill` does (`SI_USER`).
 pub fn signalPid(pid: u64, sig: u32) SignalResult {
@@ -700,6 +726,7 @@ pub fn signalPidInfo(pid: u64, sig: u32, info: signal.SigInfo) SignalResult {
     var q = all_processes;
     while (q) |p| : (q = p.all_next) {
         if (p.pid != pid) continue;
+        if (!maySignalLocked(p, &credOf(p), sig)) return .not_permitted;
         if (p.exit_code != null) return .zombie;
         if (sig != 0) signal.sendLocked(p, null, sig, info) catch return .full;
         return .sent;
@@ -714,6 +741,7 @@ pub fn signalThreadInfo(p: *Process, tid: u64, sig: u32, info: signal.SigInfo) S
     var t = p.thread_list;
     while (t) |one| : (t = one.proc_next) {
         if (one.id != tid) continue;
+        if (!maySignalLocked(p, &threadCredLocked(p, one), sig)) return .not_permitted;
         if (sig != 0) signal.sendLocked(p, one, sig, info) catch return .full;
         return .sent;
     }
@@ -758,8 +786,10 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
     }
 }
 
-/// Send `sig` to every process but `init` and `except` (`kill(-1)`).
-/// Returns how many got it.
+/// Send `sig` to every process but `init` and `except` (`kill(-1)`), of
+/// those the caller may signal (`maySignalLocked`). Returns how many
+/// there were, those it may not signal among them, as Linux counts
+/// them.
 pub fn signalAll(sig: u32, except: *Process) usize {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
@@ -767,8 +797,9 @@ pub fn signalAll(sig: u32, except: *Process) usize {
     var q = all_processes;
     while (q) |p| : (q = p.all_next) {
         if (p == except or p == init_process or p.exit_code != null) continue;
+        n += 1; // counted whether it may be signalled or not, as on Linux
+        if (!maySignalLocked(p, &credOf(p), sig)) continue;
         if (sig != 0) signal.sendFromCallerLocked(p, null, sig) catch {};
-        n += 1;
     }
     return n;
 }
@@ -1226,12 +1257,36 @@ fn signalGroupFrom(pgid: u64, sig: u32, by_caller: bool) usize {
     return n;
 }
 
-/// `kill(-pgid)`: `sig` to the group from the calling process; how many
-/// got it.
+/// `sig` to the group `pgid` from the calling process, as the kernel's
+/// own (a terminal's `SIGWINCH`, `SIGTTOU` to a background group): with
+/// no permission asked; how many got it.
 pub fn signalGroup(pgid: u64, sig: u32) usize {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
     return signalGroupFrom(pgid, sig, true);
+}
+
+/// What `kill` of a group came to: how many got the signal, and how many
+/// the caller may not signal.
+pub const GroupKill = struct { sent: usize, refused: usize };
+
+/// `kill(-pgid)`: `sig` to each live process of the group `pgid` the
+/// caller may signal (`maySignalLocked`).
+pub fn killGroup(pgid: u64, sig: u32) GroupKill {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    var out: GroupKill = .{ .sent = 0, .refused = 0 };
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p.pgid != pgid or p.exit_code != null) continue;
+        if (!maySignalLocked(p, &credOf(p), sig)) {
+            out.refused += 1;
+            continue;
+        }
+        if (sig != 0) signal.sendFromCallerLocked(p, null, sig) catch {};
+        out.sent += 1;
+    }
+    return out;
 }
 
 pub const GroupError = error{ NoSuchProcess, NotPermitted, Invalid };
@@ -1699,6 +1754,7 @@ pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ Out
     t.fs_base = if (args.flags & CLONE.SETTLS != 0) args.tls else bases.fs;
     t.gs_base = bases.gs;
     t.signal_mask = me.signal_mask;
+    inheritCred(t, me); // its creator's users and groups, as on Linux
     t.comm = me.comm; // a new thread has its creator's name, as on Linux
     t.comm_len = me.comm_len;
     if (args.flags & CLONE.CHILD_CLEARTID != 0) t.clear_child_tid = args.child_tid;
@@ -1965,6 +2021,10 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
         child.ctty = parent.ctty;
         child.thread_list = t;
         child.thread_count = 1;
+        // Its supplementary groups, the forking thread's (its thread holds
+        // a reference of its own, `inheritCred`).
+        if (me.groups) |g| g.retain();
+        child.groups = me.groups;
         files_given = true;
         thread.start(t);
         break :blk true;
@@ -2004,7 +2064,7 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
         .limits = parent.limits,
         .other_limits = parent.other_limits,
         .umask = .init(parent.umask.load(.monotonic)),
-        .cred = credOf(parent),
+        .cred = thread.current().cred, // the forking thread's, as on Linux
         .view = blk: {
             if (parent.view) |v| kview.retain(v);
             break :blk parent.view;
@@ -2042,6 +2102,7 @@ noinline fn newChildThread(child: *Process, frame: *const arch_syscall.Frame, ar
     t.signal_mask = me.signal_mask;
     t.signal_stack = me.signal_stack;
     t.affinity = thread.affinityOf(me); // as on Linux, a new thread's is its creator's
+    inheritCred(t, me); // its creator's users and groups, as on Linux
     t.comm = me.comm; // the name it was made with, as on Linux
     t.comm_len = me.comm_len;
     // A forked child keeps its registration (its copy of the area); one
@@ -2178,6 +2239,7 @@ pub fn release(p: *Process) void {
     signal.dropProcessQueue(p);
     if (p.view) |v| kview.release(v);
     if (p.net) |g| releaseNetGrant(g);
+    if (p.groups) |g| g.release(heap.allocator);
     if (p.signal_actions != &none_set) heap.allocator.destroy(p.signal_actions);
     heap.allocator.free(p.cmdline);
     if (p.exec_name.len != 0) {
@@ -2351,37 +2413,125 @@ pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
     }.f };
 }
 
-/// `p`'s users and groups now.
+/// `p`'s users and groups as others see them: its main thread's
+/// (`Process.cred`).
 pub fn credOf(p: *Process) Cred {
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
     return p.cred;
 }
 
-/// Change `p`'s users and groups with `f` (under its lock), which may
-/// refuse (`error.NotPermitted`); refused as well if the result holds an
-/// ID `p`'s view does not allow (`viewids.zig`), whatever the privilege.
-pub fn changeCred(p: *Process, f: anytype) error{NotPermitted}!void {
+/// `p`'s supplementary groups as others see them, with a reference the
+/// caller gives up (`Groups.release`); null for none.
+pub fn groupsOf(p: *Process) ?*cred_mod.Groups {
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
-    var c = p.cred;
-    try f.change(&c);
-    if (!kview.allowsIds(p.view, heldIds(&c))) return error.NotPermitted;
-    p.cred = c;
+    if (p.groups) |g| g.retain();
+    return p.groups;
 }
 
-fn heldIds(c: *const Cred) viewids.Held {
-    return .{ .uid = c.uid, .gid = c.gid, .groups = c.groups[0..c.ngroups] };
+/// A thread's users and groups, the groups with a reference.
+pub const Who = struct { cred: Cred, groups: ?*cred_mod.Groups };
+
+/// The users and groups of `p`'s thread `tid` (`/proc/<pid>/task/<tid>/
+/// status`), the groups with a reference the caller gives up; null if
+/// `p` has no such thread (any more).
+pub fn threadCredOf(p: *Process, tid: u64) ?Who {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        if (one.id != tid) continue;
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        if (one.groups) |g| g.retain();
+        return .{ .cred = one.cred, .groups = one.groups };
+    }
+    return null;
+}
+
+/// Give the new thread `t` the users and groups of `me`, which made it:
+/// its own reference to the groups. (`me`'s are its own, which only it
+/// changes: no lock.)
+fn inheritCred(t: *thread.Thread, me: *const thread.Thread) void {
+    t.cred = me.cred;
+    if (me.groups) |g| g.retain();
+    t.groups = me.groups;
+}
+
+/// Whether `t` is the thread whose users and groups are its process's.
+fn isMainThread(p: *const Process, t: *const thread.Thread) bool {
+    return t.id == (if (p.main_tid != 0) p.main_tid else p.pid);
+}
+
+/// `t`'s users and groups (a thread of `p`, any of them; under the tree
+/// lock, so that it stays).
+pub fn threadCredLocked(p: *Process, t: *const thread.Thread) Cred {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    return t.cred;
+}
+
+/// Put `c` and `groups` (whose reference it takes; null: keep the
+/// groups) in as the calling thread's users and groups, which the
+/// caller decided it may take (`cred.zig`, by its own, which only it
+/// changes); refused (`error.NotPermitted`) if they hold an ID its
+/// process's view does not allow (`viewids.zig`), whatever the privilege.
+/// On a refusal `groups` is the caller's still. The process is no longer dumpable when the
+/// effective or filesystem user or group changes, as on Linux; its own
+/// users and groups follow its main thread's.
+pub fn changeOwnCred(c: Cred, groups: ?*cred_mod.Groups) error{NotPermitted}!void {
+    const me = thread.current();
+    const p = me.process.?;
+    // The groups given up, outside the lock.
+    var old_groups: ?*cred_mod.Groups = null;
+    var old_main_groups: ?*cred_mod.Groups = null;
+    defer if (old_groups) |g| g.release(heap.allocator);
+    defer if (old_main_groups) |g| g.release(heap.allocator);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const new_groups = groups orelse me.groups;
+    if (!kview.allowsIds(p.view, heldIds(&c, new_groups))) return error.NotPermitted;
+    if (cred_mod.identityChanged(&me.cred, &c)) p.dumpable.store(0, .release);
+    me.cred = c;
+    if (groups) |g| {
+        old_groups = me.groups;
+        me.groups = g;
+    }
+    if (isMainThread(p, me)) {
+        p.cred = c;
+        if (groups) |g| {
+            g.retain();
+            old_main_groups = p.groups;
+            p.groups = g;
+        }
+    }
+}
+
+/// The IDs `c` with `groups` holds, for a view's check.
+fn heldIds(c: *const Cred, groups: ?*cred_mod.Groups) viewids.Held {
+    return .{ .uid = c.uid, .gid = c.gid, .groups = if (groups) |g| g.ids else &.{} };
 }
 
 /// Narrow the users and groups `p`'s view allows to `users` and `groups`
 /// (`view.narrowIds`): `error.Wider` if that would allow an ID it does
-/// not now, `error.Held` if `p` holds one they leave out.
+/// not now, `error.Held` if one of `p`'s threads holds one they leave
+/// out.
 pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32) kview.IdsError!void {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
+    const me = thread.current();
     const old = p.view;
-    const new = try kview.narrowIds(old, users, groups, heldIds(&p.cred));
+    const new = try kview.narrowIds(old, users, groups, heldIds(&me.cred, me.groups));
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        if (!kview.allowsIds(new, heldIds(&one.cred, one.groups))) {
+            kview.release(new);
+            return error.Held;
+        }
+    }
     // As `setView`: the old one stays, kept by the new.
     @atomicStore(?*kview.View, &p.view, new, .release);
     if (old) |o| kview.release(o);
@@ -2609,25 +2759,9 @@ noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image
     loaded.* = try elf.loadAt(root, &img, bias, regions, objectNode(object));
 }
 
-/// Why `execve` did not replace the program.
-/// Who a process is to programs (`getuid` and the rest): a real, an
-/// effective and a saved user and group, and supplementary groups, which
-/// a child inherits. They are reported, kept on what it makes (`/tmp`'s
-/// owners) and changed by the `set*id` calls as POSIX has it (an
-/// effective user 0 may take any; others only those they hold); they are
-/// not what keeps processes apart, which views and rights do
-/// (`docs/design-beyond-linux.md` decision 1, `viewids.zig`).
-pub const Cred = struct {
-    uid: [3]u32 = .{ 0, 0, 0 },
-    gid: [3]u32 = .{ 0, 0, 0 },
-    groups: [MAX_GROUPS]u32 = @splat(0),
-    ngroups: u8 = 0,
-
-    pub const MAX_GROUPS = 32;
-    pub const REAL = 0;
-    pub const EFFECTIVE = 1;
-    pub const SAVED = 2;
-};
+/// Who a process's threads are (`cred.zig`): each thread's own
+/// (`Thread.cred`), and the process's as others see it (`Process.cred`).
+pub const Cred = cred_mod.Cred;
 
 /// What a descriptor carries of its own, beside its open file: whether
 /// `execve` closes it, and what may be done through it (`Rights`).
@@ -2816,16 +2950,18 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
     const envp = req.envp;
     // (The working directory does not matter: `path` is absolute.)
     var img: Image = undefined;
-    // The program's users and groups go on its stack as they are: an
-    // `execve` keeps them (`AT_UID` and the rest, and `AT_SECURE`).
-    const cred = credOf(p);
+    // The program's users and groups go on its stack as it will have them
+    // (`AT_UID` and the rest, and `AT_SECURE`): the calling thread's,
+    // with the saved and filesystem ones made the effective ones
+    // (`commitExecCred`).
+    const cred = cred_mod.afterExec(me.cred);
     // The files mapped from their objects (`elf.loadAt`): the process one
     // of their mappers before any of their pages is mapped in it (a
     // process stays one until it ends, so one whose `execve` fails is
     // only listed once too often).
     if (file.object) |fo| try filemap.addMapper(fo, p);
     if (files.interp_object) |fo| try filemap.addMapper(fo, p);
-    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object }, &p.limits, cred.uid, cred.gid, &img) catch |e| return switch (e) {
+    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object }, &p.limits, cred.uid[0..3].*, cred.gid[0..3].*, &img) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.ArgumentsTooLong => error.ArgumentsTooLong,
@@ -2868,6 +3004,7 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
 
     replaceProgram(p, img, name_copy, exec_name, cmdline);
     resetForExec(p, me);
+    commitExecCred(p, me);
 
     // Into the new program, as a new process starts: every register zero
     // but the stack pointer and the instruction pointer.
@@ -2924,6 +3061,29 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
         break :blk before;
     };
     heap.allocator.free(old_cmdline);
+}
+
+/// What `execve` does to who the process is, once the new program is in
+/// place: the calling thread's saved and filesystem users and groups
+/// become its effective ones (`cred.afterExec`), and they are the
+/// process's, the calling thread its main one now (the others have
+/// ended). It stays dumpable if its effective user and group are its
+/// real ones and nothing of the effective and filesystem ones changed,
+/// as Linux's `begin_new_exec` and `commit_creds` have it. Not inlined.
+noinline fn commitExecCred(p: *Process, me: *thread.Thread) void {
+    var old_groups: ?*cred_mod.Groups = null;
+    defer if (old_groups) |g| g.release(heap.allocator);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const new = cred_mod.afterExec(me.cred);
+    const dumpable = cred_mod.dumpableAfterExec(&me.cred) and !cred_mod.identityChanged(&me.cred, &new);
+    p.dumpable.store(@intFromBool(dumpable), .release);
+    me.cred = new;
+    p.cred = new;
+    p.main_tid = if (me.id == p.pid) 0 else me.id;
+    if (me.groups) |g| g.retain();
+    old_groups = p.groups;
+    p.groups = me.groups;
 }
 
 /// What `execve` resets once the new program is in place: descriptors

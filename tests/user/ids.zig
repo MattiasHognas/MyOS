@@ -5,10 +5,11 @@
 //! groups, owns what it makes in `/tmp` (`stat` says so), may give its
 //! file to one of its groups but not to another user or group;
 //! `/proc/self/status` says the same. A saved user 0 lets one come back
-//! (`setuid(0)` with the real user 0). Each of the two children then
+//! (`setuid(0)` with the real user 0), but not across `execve`, which
+//! makes the saved user the effective one. Each of the children then
 //! re-execs the program under its IDs, which says them in the auxiliary
-//! vector (`AT_UID` and the rest, and `AT_SECURE`: 1 when an effective or
-//! a saved user or group is not the real one, as Linux's is).
+//! vector (`AT_UID` and the rest, and `AT_SECURE`: 1 when an effective
+//! user or group is not the real one, as Linux's is).
 //! The parent stays user 0. Exits
 //! with 0, or with the number of the first failing check.
 
@@ -165,6 +166,16 @@ pub fn main() noreturn {
         execAuxv(.{ 600, 500, 500, 0, 0, 0, 1 }, 71);
     }
     expect(wait(second) == 0, 47);
+
+    // --- User 0 kept only as the saved user: `execve` makes the saved
+    // user the effective one, as Linux does, so the program it runs has
+    // no way back; AT_SECURE 0 (Linux looks at the effective ones).
+    const third = lib.syscall(Sys.fork, 0, 0, 0);
+    if (third == 0) {
+        expect(lib.syscall(Sys.setresgid, 100, 100, 0) == 0 and lib.syscall(Sys.setresuid, 1000, 1000, 0) == 0, 48);
+        execAuxv(.{ 1000, 1000, 1000, 100, 100, 100, 0 }, 72);
+    }
+    expect(wait(third) == 0, 49);
 
     // The parent is still user 0, and root may give its file to anyone.
     expect(lib.syscall(Sys.getuid, 0, 0, 0) == 0 and lib.syscall(Sys.geteuid, 0, 0, 0) == 0, 50);

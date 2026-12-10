@@ -320,7 +320,9 @@ A decision that is changed is changed here too, with the date and why.
   (several people or services on one machine).
   Changed 2026-12-08: the reason came with Debian's userland, and the
   layer is to be Linux's model whole and enforced
-  ([after 0.1.0](#after-010), "Two layers").
+  ([after 0.1.0](#after-010), "Two layers"); the credentials are
+  Linux's since 2026-12-09, each thread's own ("Credentials are each
+  thread's, as Linux's").
 - **A reboot or power-off is the kernel's, with the syncing inside it**
   (2026-12-05): Linux's `reboot` leaves the syncing to the caller
   ("reboot doesn't sync: do that yourself before calling this"); MyOS
@@ -1027,3 +1029,47 @@ A decision that is changed is changed here too, with the date and why.
   their file's object (`vfs.Ops.map_object`); EROFS's, FAT32's and the
   image's files are still copied (IO-18), and `execve` still reads the
   whole file to check it (IO-19).
+
+- **Credentials are each thread's, as Linux's** (2026-12-09; VIEW-9's
+  first part). A thread has its own real, effective, saved and
+  filesystem user and group and its own reference to a list of
+  supplementary groups (`cred.zig`, `Thread.cred`); the `set*id` calls
+  and `setgroups` change the caller's alone, a new thread or child
+  starts with its creator's, and what others see of a process (`kill`'s
+  permission, `/proc/<pid>/status`, `wait`'s `si_uid`) is its main
+  thread's, as Linux shows its thread group leader's. glibc and musl
+  make each `set*id` call on every thread in turn (a signal to each,
+  then their own), and that is safe only with each thread's own set:
+  with one set for the whole process, the threads after the first make
+  the call on what the first made, under the privilege that gave, and
+  the result is not the same. A set-user-ID program run by user 1000
+  that took back user 0 with `setuid(0)` keeps the real user 1000 on
+  Linux; made again on a shared set, the call would find user 0
+  privileged and take the real and saved users to 0 as well
+  (`tests/host/cred_test.zig` shows the case). A program that makes
+  the call by itself on one thread (Samba's thread pool does, on
+  purpose) gets what it gets on Linux. Chosen over one set for the
+  process, which was simpler and is what MyOS had.
+  - The rules are Linux's, from `kernel/sys.c` and
+    `security/commoncap.c`, tested on the host over every state of four
+    IDs from a small set against models written from the man pages,
+    and from ring 3 (`/test/creds`). Without capability sets yet
+    (VIEW-17), a privilege is what Linux leaves user 0 when its IDs
+    change: every capability while the effective user is 0, and the
+    files' (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER` and the rest)
+    while the filesystem user is 0. That is exact for a process that
+    has not used `capset`, `PR_SET_KEEPCAPS` or the secure bits.
+  - Supplementary groups are kept sorted, up to Linux's 65536, in a
+    list shared by count of references between the threads and children
+    that have it: a process costs no more than on Linux, where a
+    `group_info` is shared the same way.
+  - `execve` makes the saved and filesystem IDs the effective ones and
+    says `AT_SECURE` when the effective user or group is not the real
+    one (no longer when only a saved one is not); a process is not
+    dumpable from a change of an effective or filesystem ID until the
+    next `execve` (`PR_GET_DUMPABLE`), and `/proc/<pid>` is user 0's
+    meanwhile, as Linux's `task_dump_owner` has it.
+  - Who may signal whom is Linux's `kill_ok_by_cred`, and `SIGCONT`
+    within the session: for `kill`, `tgkill`, `rt_sigqueueinfo` and
+    `rt_tgsigqueueinfo`. The kernel's own signals (a terminal's, a
+    child's end) ask nothing.

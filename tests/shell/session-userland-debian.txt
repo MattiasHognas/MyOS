@@ -6,8 +6,11 @@
 # one more package (the scenario's tiny `alpha`, fetched from the host at
 # the port put in for @PORT@ with MyOS's own curl, which Debian's tree
 # does not hide) is installed by apt and runs; the machine's own name is
-# in /etc/hosts; apt fetches from the host itself, the scenario's archive
-# of delta and epsilon (`make_apt_archive`) named in a list of its own:
+# in /etc/hosts; user 0 becomes `nobody` through Debian's `su` (its user,
+# real user, group and groups), which gets user 0 back neither by
+# `setpriv` nor by `su` (not set-user-ID yet: VIEW-20); apt fetches from
+# the host itself, the scenario's archive of delta and epsilon
+# (`make_apt_archive`) named in a list of its own:
 # an update, delta 1.0 by name with epsilon it depends on (whose script
 # makes an alternative), the upgrade to 2.0, the removal, and epsilon
 # gone with its configuration file as no longer needed; where there is an
@@ -25,6 +28,8 @@ apt-get install -y -qq /tmp/alpha_1.0_amd64.deb >/tmp/alpha.log 2>&1; echo insta
 alpha-tool
 dpkg -s alpha | grep '^Status'
 getent hosts myos
+su -s /bin/sh -c 'echo su-ids $(id -u) $(id -ru) $(id -g) $(id -G); setpriv --reuid=0 true 2>/dev/null; echo regain=$?; su -c true root </dev/null >/dev/null 2>&1; echo su-back=$?' nobody; echo su=$?
+echo after-su $(id -u)
 echo 'deb [trusted=yes] http://10.0.2.2:@PORT@/file ./' >/tmp/host.list
 echo 'Dir::Etc::sourcelist "/tmp/host.list"; Dir::Etc::sourceparts "-";' >/tmp/apt.conf
 export APT_CONFIG=/tmp/apt.conf

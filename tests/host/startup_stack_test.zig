@@ -132,6 +132,14 @@ test "the process's users and groups go on the stack, and AT_SECURE says when th
     const v3 = View{ .mem = &mem, .top = TOP };
     try expectEqual(100, v3.auxValue(rsp3 + 32, AT.GID).?);
     try expectEqual(1, v3.auxValue(rsp3 + 32, AT.SECURE).?);
+
+    // A saved user or group alone that is not the real one: not secure
+    // (Linux looks at the effective ones only).
+    args.uid = .{ 1000, 1000, 0 };
+    args.gid = .{ 100, 100, 0 };
+    const rsp4 = try startup_stack.build(&mem, TOP, args);
+    const v4 = View{ .mem = &mem, .top = TOP };
+    try expectEqual(0, v4.auxValue(rsp4 + 32, AT.SECURE).?);
 }
 
 test "the stack pointer is on a 16-byte boundary for every number of strings" {

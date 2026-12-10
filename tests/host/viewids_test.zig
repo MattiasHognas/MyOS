@@ -4,21 +4,21 @@ const std = @import("std");
 const v = @import("viewids");
 const expect = std.testing.expect;
 
-const root: v.Held = .{ .uid = .{ 0, 0, 0 }, .gid = .{ 0, 0, 0 }, .groups = &.{} };
+const root: v.Held = .{ .uid = .{ 0, 0, 0, 0 }, .gid = .{ 0, 0, 0, 0 }, .groups = &.{} };
 
 test "a view that says nothing allows every ID" {
     const any: v.Ids = .{};
     try expect(any.users.has(0) and any.users.has(4_000_000_000) and any.groups.has(65534));
-    try expect(v.allowsAll(&any, .{ .uid = .{ 1, 2, 3 }, .gid = .{ 4, 5, 6 }, .groups = &.{ 7, 8 } }));
+    try expect(v.allowsAll(&any, .{ .uid = .{ 1, 2, 3, 2 }, .gid = .{ 4, 5, 6, 5 }, .groups = &.{ 7, 8 } }));
 }
 
 test "lists allow their IDs and no others" {
     const ids = try v.narrow(&.{}, &.{ 0, 1000 }, &.{ 0, 100 }, root);
     try expect(ids.users.has(0) and ids.users.has(1000) and !ids.users.has(1001) and !ids.users.has(100));
     try expect(ids.groups.has(100) and !ids.groups.has(1000));
-    try expect(v.allowsAll(&ids, .{ .uid = .{ 1000, 0, 1000 }, .gid = .{ 100, 100, 0 }, .groups = &.{100} }));
-    try expect(!v.allowsAll(&ids, .{ .uid = .{ 1000, 1000, 2 }, .gid = .{ 100, 100, 100 }, .groups = &.{} })); // the saved user
-    try expect(!v.allowsAll(&ids, .{ .uid = .{ 0, 0, 0 }, .gid = .{ 0, 0, 0 }, .groups = &.{ 0, 7 } })); // a supplementary group
+    try expect(v.allowsAll(&ids, .{ .uid = .{ 1000, 0, 1000, 0 }, .gid = .{ 100, 100, 0, 100 }, .groups = &.{100} }));
+    try expect(!v.allowsAll(&ids, .{ .uid = .{ 1000, 1000, 2, 1000 }, .gid = .{ 100, 100, 100, 100 }, .groups = &.{} })); // the saved user
+    try expect(!v.allowsAll(&ids, .{ .uid = .{ 0, 0, 0, 0 }, .gid = .{ 0, 0, 0, 0 }, .groups = &.{ 0, 7 } })); // a supplementary group
 }
 
 test "what is no list is refused" {
@@ -32,7 +32,7 @@ test "what is no list is refused" {
 test "a narrowing keeps every ID the process holds" {
     try expect(v.narrow(&.{}, &.{1000}, &.{0}, root) == error.Held);
     try expect(v.narrow(&.{}, &.{0}, &.{1000}, root) == error.Held);
-    const with_groups: v.Held = .{ .uid = .{ 0, 0, 0 }, .gid = .{ 0, 0, 0 }, .groups = &.{ 0, 27 } };
+    const with_groups: v.Held = .{ .uid = .{ 0, 0, 0, 0 }, .gid = .{ 0, 0, 0, 0 }, .groups = &.{ 0, 27 } };
     try expect(v.narrow(&.{}, &.{0}, &.{0}, with_groups) == error.Held);
     _ = try v.narrow(&.{}, &.{0}, &.{ 0, 27 }, with_groups);
 }

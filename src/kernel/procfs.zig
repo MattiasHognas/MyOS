@@ -60,6 +60,7 @@ const heap = @import("heap.zig");
 const pmm = @import("pmm.zig");
 const pagecache = @import("pagecache.zig");
 const proc = @import("process.zig");
+const cred_mod = @import("cred.zig");
 const user_memory = @import("user_memory.zig");
 const cpuinfo = @import("cpuinfo.zig");
 const stats = @import("stats.zig");
@@ -76,9 +77,10 @@ pub const File = enum {
     status,
     statm,
     mounts,
-    /// `/proc/<pid>/task/<tid>/comm` and `stat`: one thread's.
+    /// `/proc/<pid>/task/<tid>/comm`, `stat` and `status`: one thread's.
     task_comm,
     task_stat,
+    task_status,
     maps,
     stat,
     cmdline,
@@ -406,14 +408,15 @@ fn threadComm(p: *proc.Process, tid: u64, buf: *[16]u8) []const u8 {
     return if (own.len != 0) own else comm(p);
 }
 
-/// A file of one thread (`task_comm`, `task_stat`) of `p`: `tid` says
-/// which. Null if `p` has no such thread (any more).
+/// A file of one thread (`task_comm`, `task_stat`, `task_status`) of `p`:
+/// `tid` says which. Null if `p` has no such thread (any more).
 pub fn generateThread(file: File, p: *proc.Process, tid: u64) error{OutOfMemory}!?[]u8 {
     var buf: [16]u8 = undefined;
     if (proc.threadName(p, tid, &buf) == null) return null;
     const name = threadComm(p, tid, &buf);
     return switch (file) {
         .task_comm => try std.fmt.allocPrint(heap.allocator, "{s}\n", .{name}),
+        .task_status => try statusText(p, tid),
         .task_stat => blk: {
             const info = proc.describe(p);
             break :blk try std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
@@ -452,9 +455,21 @@ noinline fn cpuinfoText() error{OutOfMemory}![]u8 {
     return cpuinfo.format(heap.allocator, &leaves, cpus, clock.tscHz());
 }
 
-/// `/proc/<pid>/status`. Not inlined: its formatting of some thirty
+/// Supplementary groups as `status` shows them: each followed by a
+/// space, in order (up to 65536 of them, as on Linux).
+fn groupsText(groups_or_none: ?*const cred_mod.Groups) error{OutOfMemory}![]u8 {
+    const groups = groups_or_none orelse return heap.allocator.alloc(u8, 0);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(heap.allocator);
+    try out.ensureTotalCapacity(heap.allocator, groups.ids.len * 4);
+    for (groups.ids) |g| try out.print(heap.allocator, "{d} ", .{g});
+    return out.toOwnedSlice(heap.allocator);
+}
+
+/// `/proc/<pid>/status`, and with `tid` `/proc/<pid>/task/<tid>/status`
+/// (that thread's users and groups; null if it is gone). Not inlined: its formatting of some thirty
 /// values makes a frame that every other generated file would carry.
-noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
+noinline fn statusText(p: *proc.Process, tid: ?u64) error{OutOfMemory}!?[]u8 {
     const info = proc.describe(p);
     const u = proc.usage(p, false);
     const sets = signalSets(p);
@@ -465,30 +480,27 @@ noinline fn statusText(p: *proc.Process) error{OutOfMemory}![]u8 {
     };
     var cpus_buf: [24]u8 = undefined;
     const cpu_list = std.mem.trimEnd(u8, cpuinfo.rangeList(&cpus_buf, percpu.count()), "\n");
-    const cred = proc.credOf(p);
-    // Each supplementary group followed by a space, as Linux prints them.
-    var groups_buf: [proc.Cred.MAX_GROUPS * 11]u8 = undefined;
-    var groups_len: usize = 0;
-    for (cred.groups[0..cred.ngroups]) |g| {
-        const one = std.fmt.bufPrint(groups_buf[groups_len..], "{d} ", .{g}) catch break;
-        groups_len += one.len;
-    }
-    const groups_text = groups_buf[0..groups_len];
+    // The process's are its main thread's, as Linux shows its leader's.
+    const who: proc.Who = if (tid) |id| proc.threadCredOf(p, id) orelse return null else .{ .cred = proc.credOf(p), .groups = proc.groupsOf(p) };
+    defer if (who.groups) |g| g.release(heap.allocator);
+    const cred = who.cred;
+    const groups_text = try groupsText(who.groups);
+    defer heap.allocator.free(groups_text);
     var name_buf: [16]u8 = undefined;
     const n_cpus = percpu.count();
     const mask: u64 = if (n_cpus >= 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(n_cpus)) - 1;
-    return std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
-        threadComm(p, p.pid, &name_buf), info.state,
+    return try std.fmt.allocPrint(heap.allocator, "Name:\t{s}\nUmask:\t0022\nState:\t{c} ({s})\nTgid:\t{d}\nNgid:\t0\nPid:\t{d}\nPPid:\t{d}\nTracerPid:\t0\nUid:\t{d}\t{d}\t{d}\t{d}\nGid:\t{d}\t{d}\t{d}\t{d}\nFDSize:\t{d}\nGroups:\t{s}\nVmPeak:\t{d} kB\nVmSize:\t{d} kB\nVmLck:\t0 kB\nVmHWM:\t{d} kB\nVmRSS:\t{d} kB\nRssAnon:\t{d} kB\nRssFile:\t0 kB\nRssShmem:\t0 kB\nVmData:\t{d} kB\nVmStk:\t0 kB\nVmExe:\t0 kB\nVmLib:\t0 kB\nVmPTE:\t0 kB\nVmSwap:\t0 kB\nThreads:\t{d}\nSigQ:\t{d}/{d}\nSigPnd:\t0000000000000000\nShdPnd:\t{x:0>16}\nSigBlk:\t0000000000000000\nSigIgn:\t{x:0>16}\nSigCgt:\t{x:0>16}\nCapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t0000000000000000\nCapAmb:\t0000000000000000\nNoNewPrivs:\t0\nSeccomp:\t0\nCpus_allowed:\t{x}\nCpus_allowed_list:\t{s}\nvoluntary_ctxt_switches:\t{d}\nnonvoluntary_ctxt_switches:\t0\n", .{
+        threadComm(p, tid orelse p.pid, &name_buf), info.state,
         switch (info.state) {
             'R' => "running",
             'T' => "stopped",
             'Z' => "zombie",
             else => "sleeping",
         },
-        p.pid,     p.pid,
+        p.pid,     tid orelse p.pid,
         info.ppid,
-        cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[1], // the filesystem's: the effective one
-        cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[1],
+        cred.uid[0],     cred.uid[1],      cred.uid[2],                                          cred.uid[3], // the filesystem's last
+        cred.gid[0],     cred.gid[1],      cred.gid[2],                                          cred.gid[3],
         p.files.len,     groups_text,      size_pages * 4,                                       size_pages * 4,
         u.max_pages * 4, p.pages * 4,      p.pages * 4,                                          p.pages * 4,
         info.threads,    p.signals_queued, p.other_limits[@import("abi").RLIMIT.SIGPENDING].cur, p.signal_pending.load(.monotonic),
@@ -548,7 +560,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .cpu_cache => cacheText(arg),
         .block_size, .block_model => blockText(file, arg),
         .maps => user_memory.describe(p),
-        .status => statusText(p),
+        .status => (try statusText(p, null)).?,
         .cpuinfo => cpuinfoText(),
         .syscalls => stats.syscallReport(heap.allocator),
         .lockstat => stats.lockReport(heap.allocator),
@@ -626,7 +638,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             \\  sl  local_address                         remote_address                        st tx_queue:rx_queue tr:tm->when retrnsmt   uid  timeout inode
             \\
         ),
-        .task_comm, .task_stat => return heap.allocator.dupe(u8, ""), // through `generateThread`
+        .task_comm, .task_stat, .task_status => return heap.allocator.dupe(u8, ""), // through `generateThread`
         .node_list => return heap.allocator.dupe(u8, "0\n"),
         .resolv_conf => return resolvConf(@import("net/stack.zig").dns),
         .node_cpumap => return cpuMask(percpu.count()),
