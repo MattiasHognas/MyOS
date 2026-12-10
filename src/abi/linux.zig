@@ -508,6 +508,8 @@ pub const E = enum(u16) {
     RANGE = 34,
     /// Directory not empty.
     NOTEMPTY = 39,
+    /// No data available: nobody at the other end (`SO_PEERGROUPS`).
+    NODATA = 61,
     /// Too many symbolic links.
     LOOP = 40,
     /// Address family not supported.
@@ -1433,6 +1435,9 @@ pub const SO = struct {
     pub const SNDTIMEO_NEW = 67;
     pub const PASSCRED = 16;
     pub const PEERCRED = 17;
+    /// The supplementary groups of who is at the other end: an array of
+    /// `gid_t`.
+    pub const PEERGROUPS = 59;
     pub const REUSEPORT = 15;
     pub const ACCEPTCONN = 30;
     pub const PROTOCOL = 38;
@@ -1477,6 +1482,8 @@ pub const CmsgHdr = extern struct {
 pub const SCM = struct {
     /// Descriptors passed along (Unix-domain sockets): an array of `int`.
     pub const RIGHTS = 1;
+    /// Who sent a message (Unix-domain sockets): a `struct ucred`.
+    pub const CREDENTIALS = 2;
 };
 
 /// `struct msghdr`: what `sendmsg` and `recvmsg` take: an address, the

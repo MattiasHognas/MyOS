@@ -1265,3 +1265,34 @@ A decision that is changed is changed here too, with the date and why.
     within the session: for `kill`, `tgkill`, `rt_sigqueueinfo` and
     `rt_tgsigqueueinfo`. The kernel's own signals (a terminal's, a
     child's end) ask nothing.
+- **Who is at the other end of a Unix-domain socket, as Linux tells it**
+  (2026-12-10; NET-19). `SO_PEERCRED` and `SO_PEERGROUPS` give the
+  process, effective user and group, and supplementary groups as they
+  were when the connection was made: the client's at `connect` to the
+  server, the caller of `listen` as of that call to the client (a
+  second `listen` says it again), the caller of `socketpair` to both
+  ends. A datagram socket's `connect` takes nobody's (process 0, user
+  and group -1; `ENODATA` for the groups), as on Linux, where only a
+  pair has them. A socket keeps them with a reference to the groups'
+  list, never a copy of it, as Linux keeps a reference to the `struct
+  cred`; a client that changes its IDs afterwards does not change what
+  the server reads, which is what D-Bus and polkit decide by.
+  - `SCM_CREDENTIALS` is Linux's `scm_check_creds`: a sender says its
+    own process, one of its real, effective and saved users and groups,
+    or any of them with `CAP_SYS_ADMIN`, `CAP_SETUID`, `CAP_SETGID`
+    (until VIEW-17 those are user 0's while it is the effective user;
+    `syscall.zig` marks the spot); a process that is not there is
+    `ESRCH`. Without it, a message carries the sender's process and
+    real user and group when either end has `SO_PASSCRED`, and nothing
+    otherwise (a reader that asks then reads process 0, user and group
+    65534). A listener's `SO_PASSCRED` is its connections' from
+    `connect`, so what a client sends before `accept` carries them, as
+    Linux has done since 6.15.
+  - A datagram carries them in its record. A stream is bytes in one
+    buffer, not Linux's list of messages: where the sender changes, a
+    mark is kept (sixteen unread at the most per end, about 400 bytes,
+    made only when one is needed; a sender that would make a
+    seventeenth waits, as for room), and a read with `SO_PASSCRED` ends
+    at it, as Linux never glues two writers' messages for such a read.
+    Chosen over a message list for streams, which would cost every
+    write a record whether anyone asks or not.

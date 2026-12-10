@@ -439,7 +439,7 @@ fn passing() void {
         expect(sendFds(s[0], "x", 2, .{ @intCast(t[1]), 99 }) == lib.err(.BADF), 141);
         expect(sendFds(s[0], "x", 1, .{-1}) == lib.err(.BADF), 142);
         var odd: Rights(1) = .{ .fds = .{@intCast(t[1])} };
-        odd.head.type = 2; // SCM_CREDENTIALS: not yet
+        odd.head.type = abi.SCM.CREDENTIALS; // with no `struct ucred` after it
         const one = [_]IoVec{piece("x")};
         var out: MsgHdr = .{ .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&odd), .control_len = @sizeOf(abi.CmsgHdr) + 4 };
         expect(sendmsg(s[0], &out, 0) == lib.err(.INVAL), 143);
