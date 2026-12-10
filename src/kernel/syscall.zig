@@ -2589,8 +2589,8 @@ fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
 /// may have been asked about by a path that directory no longer has
 /// (`Path.movedSince`). With `sure`, with no such change beside it
 /// (`vfs.dirs.movesLock`), and never `AGAIN`; the moves are let go on as
-/// soon as it is known that no directory is opened (opening a FIFO
-/// waits).
+/// soon as it is known that nothing is opened or made by its path in a
+/// filesystem (`openNamed`; opening a FIFO waits).
 fn openAtOnce(dirfd: u64, ptr: u64, flags: u64, mode: u64, comptime sure: bool) u64 {
     var locked = sure;
     if (sure) vfs.dirs.movesLock();
@@ -2775,14 +2775,19 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
 /// disk, a text of `/proc` formatted).
 ///
 /// `locked`: the caller keeps directories from being renamed or removed
-/// (`openAtOnce`'s `sure`), which only the opening of a directory needs:
-/// let go here for anything else.
+/// (`openAtOnce`'s `sure`), the last try, which is not made again: kept
+/// while what the path names in a filesystem is opened or made (a
+/// directory held by its path; a file's node asked for by its path where
+/// a change in its mount came after the walk; a file made in the
+/// directory the path names), so that none of these goes by a path a
+/// directory above has left. Let go here for anything else (opening a
+/// FIFO waits for its other end).
 noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) u64 {
     const path = given.text;
     const p = thread.current().process orelse return err(.BADF);
     var what = namedWalked(given);
     const sure = locked.*;
-    if (sure and what != .directory) {
+    if (sure and what != .directory and what != .file and what != .none) {
         vfs.dirs.movesUnlock();
         locked.* = false;
     }
