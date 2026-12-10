@@ -291,6 +291,10 @@ pub const Process = struct {
     limits: Limits = .{},
     /// Pages of physical memory the process takes (see `Limits.max_pages`).
     pages: u64 = 0,
+    /// Its system calls that returned with `iretq` instead of `sysretq`
+    /// (`arch/x86_64/syscall.zig`): a statistic, for tests that look at
+    /// which path one program's returns took. Added to atomically.
+    iret_returns: usize = 0,
     /// References to this structure: its thread's, and one per `spawn`
     /// caller that has not called `wait` or `release` yet.
     refs: u32 = 0,

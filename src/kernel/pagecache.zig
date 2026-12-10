@@ -582,6 +582,14 @@ pub fn askedOf(o: *const Object) u64 {
     return o.asked;
 }
 
+/// How many pages of `o` the cache holds now. For tests that count an
+/// object's own pages rather than every object's (`stats().pages`).
+pub fn pagesOf(o: *const Object) usize {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return o.entries.len;
+}
+
 /// How many write-backs of `o` have failed, ever: a sequence a holder
 /// samples, to tell an error that came after it looked (`Object.errors`).
 pub fn errorCount(o: *const Object) u64 {

@@ -53,9 +53,16 @@ const sysret = @import("sysret.zig");
 /// RFLAGS bits the CPU clears on `syscall` entry: TF, IF, DF, IOPL, NT, AC.
 pub const SFMASK: u64 = 0x100 | 0x200 | 0x400 | 0x3000 | 0x4000 | 0x40000;
 
-/// Syscalls that returned with `iretq` instead of `sysretq` since boot. A
-/// statistic: read by tests to see which path a return took.
+/// Syscalls that returned with `iretq` instead of `sysretq` since boot,
+/// on every CPU. A statistic: read by tests to see which path a return
+/// took (one process's own: `Process.iret_returns`).
 pub var iret_returns: usize = 0;
+
+/// Count a return through `iretq`: in all, and the process's.
+fn noteIret() void {
+    _ = @atomicRmw(usize, &iret_returns, .Add, 1, .monotonic);
+    if (thread.current().process) |p| _ = @atomicRmw(usize, &p.iret_returns, .Add, 1, .monotonic);
+}
 
 /// True if syscalls go through a replaceable pointer: in the test kernel only.
 pub const replaceable = build_options.is_test;
@@ -230,7 +237,7 @@ noinline fn leave(f: *Frame, number: u64) u64 {
     if (rewritten and how == .sysret) how = .iret;
     if (how == .invalid) dispatcher.badReturn(f);
     asm volatile ("cli"); // the exit path must not be interrupted
-    if (how == .iret) iret_returns += 1;
+    if (how == .iret) noteIret();
     return @backingInt(how);
 }
 

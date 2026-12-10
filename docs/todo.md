@@ -1971,7 +1971,8 @@ Next free id: TEST-17
   checks a time bound, a count others move too, or memory in a state it
   does not set up. Make each count only what it is about (its own
   objects, as the EROFS case counts its volume's pages asked; the
-  pools' pages with the free ones: `helpers.pagesBesidePools`), wait
+  pools' pages with the free ones: `helpers.pagesBesidePools`; what its
+  own CPU took: docs/testing.md, "a case counts what it owns"), wait
   for a condition, not a time, or give a bound the wait really has.
   Most likely first on a loaded runner:
   - *Times.* "APIC timer ...": each `sleepTicks(3)` at most 4.5 ticks
@@ -2007,31 +2008,23 @@ Next free id: TEST-17
     ..." and "... write-back by the timer ...": how fast a thread of
     the cache keeps up with the case.
   - *Counts others move.* "locking model ...": `timer.pending()` (as
-    TEST-1). "kernel heap usage statistics": the heap's global allocs,
-    frees and bytes in use exact while threads run on other CPUs. The
-    TCP cases (SYN cookies, the hash of their ends, every CPU at once):
-    the heap's bytes exact beside TCP's and the receive thread. "guarded
-    kernel stacks ...", "memory exhaustion fails cleanly ...", "process
-    exit status outlives the process ...", "per-process limits ..."
-    (`chargedPages`), "recursive spawning until memory runs out":
-    free pages or stacks exact, not alone. The first PMM, ELF and
-    user-copy cases and the VMM ones after "address-space
-    create/destroy" (which asks its own page since 2026-12-10, after it
-    failed in CI): raw `pmm.free_pages` before and after (short
-    windows; the heap's keeper or a reaped stack moves it). "kernel
-    thread keeps the loaded address space": raw free pages around a
-    process, whose return to user mode may grow the heap. "TCP follows
-    its next hop ...": ARP requests counted exactly. "user faults kill
-    only the process": `iretReturns` exactly +1. "page cache: on the
-    NVMe disk, sync ends with a flush": the cache's global reads
-    unchanged. Every case with one `expectFootprint` after the network
-    has run (the sockets cases, SO_REUSEPORT, the Go server, netgrant,
-    netlink, sockopts, linger, timeouts, messages, UDP, unix): a heap
-    user of the background moves the heap's bytes.
+    TEST-1). "process exit status outlives the process ...": the
+    footprints with the exited process and at the end (pages, stacks,
+    its heap bytes more than before) are the whole machine's, and so
+    are the count of threads alive (check 20: a kernel thread started
+    meanwhile, an I/O thread of the page cache) and of processes. "ELF
+    spawn rollback": the image too large for memory is sized from
+    `pmm.free_pages` plus one page, which another CPU freeing two pages
+    makes one that fits. Every case with one `expectFootprint` or a
+    whole `footprint` compared at its end after the network has run
+    (the sockets cases, SO_REUSEPORT, the Go server, netgrant, netlink,
+    sockopts, linger, timeouts, messages, UDP, unix; "per-process
+    limits", "user faults kill only the process", "syscall return
+    states" too): a heap user of the background moves the heap's bytes.
   - *Memory in a state.* "myfs: a file that is read has its pages in
-    the cache ...": the cache's global `file_pages` exactly +41 and
-    its reads unchanged, failing if clean pages are dropped or another
-    object is read meanwhile.
+    the cache ...": counts its own file's object since 2026-12-10, but
+    still fails if the cache is at its limit and drops a clean page of
+    it before the count.
 
 - [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
   once (2026-12-09, Debug, KVM, two CPUs, the host under load) `apt-get

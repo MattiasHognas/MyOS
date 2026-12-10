@@ -106,6 +106,31 @@ pub var free_pages: usize = 0;
 /// having none.
 pub var least_free: usize = std.math.maxInt(usize);
 
+/// Pages allocated on each CPU less those freed on it, since boot, by CPU
+/// number (wrapping: a CPU may free more than it took). Each written only
+/// by its own CPU, with interrupts off. What `takenHere` reads.
+var taken_on: [percpu.MAX_CPUS]usize = @splat(0);
+
+/// Count `n` pages taken (or given back, negative) on this CPU. Interrupts
+/// must be off.
+fn noteTaken(n: isize) void {
+    const me = percpu.currentIfReady() orelse return;
+    taken_on[me.id] +%= @bitCast(n);
+}
+
+/// The pages allocated on this CPU less those freed on it, since boot
+/// (wrapping). For a test that runs with interrupts off and does not
+/// block: nothing else runs on its CPU then, so what this changes by is
+/// what the test took and gave back, whatever the other CPUs allocate and
+/// free meanwhile (which `free_pages` counts too). As Linux counts its
+/// page events per CPU (`vm_event_states`).
+pub fn takenHere() usize {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const me = percpu.currentIfReady() orelse return 0;
+    return taken_on[me.id];
+}
+
 fn addFree(n: isize) void {
     if (n >= 0) {
         _ = @atomicRmw(usize, &free_pages, .Add, @intCast(n), .monotonic);
@@ -219,6 +244,15 @@ pub fn alloc() ?u64 {
             left.* -= 1;
         }
     }
+    beginChange();
+    defer endChange();
+    const page = take() orelse return null;
+    noteTaken(1);
+    return page;
+}
+
+/// `alloc`'s page, from wherever there is one. Interrupts off.
+fn take() ?u64 {
     const c = ownCache() orelse return allocFromBitmap();
     if (takeCached(c, true)) |page| return page;
     // Memory has run out except in caches: empty the others' too.
@@ -286,6 +320,8 @@ fn ownCache() ?*Cache {
 pub fn initCpu() void {
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
+    beginChange();
+    defer endChange();
     _ = ownCache();
 }
 
@@ -321,11 +357,14 @@ pub fn zero(to: [*]u8, len: usize) void {
 pub fn allocHugeZeroed() ?u64 {
     const flags = cpu.saveAndDisableInterrupts();
     const first = blk: {
+        beginChange();
+        defer endChange();
         lock.take();
         defer lock.drop();
         inCriticalSection();
         const page = pages.allocAligned512() orelse break :blk null;
         addFree(-512);
+        noteTaken(512);
         break :blk page;
     };
     cpu.restoreInterrupts(flags);
@@ -350,11 +389,14 @@ pub fn freeHuge(phys: u64) void {
     if (poison) @memset(physToVirt(phys)[0 .. 512 * PAGE_SIZE], POISON);
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
+    beginChange();
+    defer endChange();
     lock.take();
     defer lock.drop();
     inCriticalSection();
     pages.free512(first) catch |e| panicFmt("PMM: bad free of the 2 MiB page at 0x{x}: {s}", .{ phys, @errorName(e) });
     addFree(512);
+    noteTaken(-512);
 }
 
 /// For each page, how many owners it has besides the first (a page of a
@@ -400,12 +442,15 @@ pub fn tryFree(phys: u64) FreeError!void {
     if (page >= pages.total) return error.OutOfRange;
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
+    beginChange();
+    defer endChange();
     const c = ownCache() orelse {
         lock.take();
         defer lock.drop();
         inCriticalSection();
         try pages.free(page);
         addFree(1);
+        noteTaken(-1);
         if (poison) @memset(physToVirt(phys)[0..PAGE_SIZE], POISON);
         return;
     };
@@ -441,6 +486,7 @@ pub fn tryFree(phys: u64) FreeError!void {
     c.pages[c.len] = @intCast(page);
     c.len += 1;
     addFree(1);
+    noteTaken(-1);
 }
 
 /// Free the physical page at `phys`, which must have come from `alloc` and
@@ -464,6 +510,8 @@ pub fn giveBack(phys: u64, len: u64) usize {
     if (end <= first) return 0;
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
+    beginChange();
+    defer endChange();
     lock.take();
     const before = pages.free_count;
     pages.addRegion(first, end - first);
@@ -481,12 +529,62 @@ pub fn isAllocated(phys: u64) bool {
     return phys % PAGE_SIZE == 0 and pages.isAllocated(page) and !isCached(page);
 }
 
+/// Test kernel: the changes of the allocator's state (an allocation, a
+/// free, a CPU's cache made) begun and ended since boot, and whether
+/// `consistent` holds new ones back: it reads the caches and the bitmap
+/// under their locks one after the other, and a cache filled from the
+/// bitmap in between would be counted twice. Shared counters on every
+/// allocation: in the test kernel only.
+var changes_begun: std.atomic.Value(usize) = .init(0);
+var changes_ended: std.atomic.Value(usize) = .init(0);
+var holding_back: std.atomic.Value(bool) = .init(false);
+
+/// A change begins: counted, after waiting while `consistent` reads.
+/// Interrupts are off; no lock of the allocator is held.
+inline fn beginChange() void {
+    if (comptime !build_options.is_test) return;
+    while (true) {
+        // Counted first, then the flag looked at (`consistent` sets the
+        // flag, then looks at the counts): one of the two sees the other.
+        _ = changes_begun.fetchAdd(1, .seq_cst);
+        if (!holding_back.load(.seq_cst)) return;
+        _ = changes_ended.fetchAdd(1, .seq_cst); // not begun after all
+        while (holding_back.load(.seq_cst)) waitHere();
+    }
+}
+
+inline fn endChange() void {
+    if (comptime build_options.is_test) _ = changes_ended.fetchAdd(1, .seq_cst);
+}
+
+/// One turn of a wait with interrupts off: what other CPUs ask of this
+/// one done (a CPU flushing its TLB waits for it otherwise).
+fn waitHere() void {
+    @import("../arch/x86_64/ipi.zig").poll();
+    std.atomic.spinLoopHint();
+}
+
 /// Recount the free pages from the bitmaps and compare with `free_pages`;
 /// also checks that no unmanaged page is marked free. Walks every page, so
-/// it is for tests and debugging.
+/// it is for tests and debugging. In the test kernel it holds every
+/// other allocation and free back while it reads, so the reading is exact
+/// whatever other CPUs do; elsewhere it is exact while nothing allocates
+/// or frees.
 pub fn consistent() bool {
-    // The caches, one at a time; then the bitmap. Exact while nothing
-    // allocates or frees meanwhile, which is when tests ask.
+    if (comptime !build_options.is_test) return consistentOnce();
+    // Interrupts off: a handler that allocated here would wait for this.
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    while (holding_back.cmpxchgWeak(false, true, .seq_cst, .seq_cst) != null) waitHere();
+    defer holding_back.store(false, .seq_cst);
+    // The changes under way finished (ended read first: equal then means
+    // none was under way); new ones wait for the flag.
+    while (changes_ended.load(.seq_cst) != changes_begun.load(.seq_cst)) waitHere();
+    return consistentOnce();
+}
+
+/// One reading of `consistent`: the caches, one at a time; then the bitmap.
+fn consistentOnce() bool {
     var in_caches: usize = 0;
     var marks_ok = true;
     for (0..percpu.count()) |n| {
