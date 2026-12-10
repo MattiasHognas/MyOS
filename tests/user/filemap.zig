@@ -43,6 +43,22 @@
 //!             thread writes them back over and over: on the medium after,
 //!             every last write.
 //!
+//! Private mappings again, now that they map the cache's pages until they
+//! write one (`filemap.zig`, "Private mappings"):
+//!
+//!   seen      what `write` puts in the file is seen on a page the mapping
+//!             has read, not on one it has written;
+//!   own       a write leaves the file and another mapping as they were;
+//!             a child made by `fork` has the parent's copies and the
+//!             file's pages, and its write is its own; a mapping made
+//!             writable by `mprotect` copies too;
+//!   cut       pages past a cut, read and written ones alike, `SIGBUS`;
+//!   once      eight processes mapping the same 1 MiB and reading it
+//!             take its pages once;
+//!   exec      this program copied onto the volume and run eight times
+//!             (`hold`): its data and `.bss` as linked, its writes its
+//!             own, and the eight take its segments' pages once.
+//!
 //! Everything made is removed and the volume unmounted. Exits with 0, or
 //! with the number of the first failing check.
 
@@ -275,6 +291,8 @@ fn futexWait(addr: *const std.atomic.Value(u32), value: u32) void {
 }
 
 pub fn main() noreturn {
+    const argv = lib.argv();
+    if (argv.len == 2 and std.mem.eql(u8, std.mem.span(argv[1]), "hold")) holdMode();
     expect(mount(DEVICE, "/mnt", "myfs", 0) == 0, 1);
     var dir_buf: [32]u8 = undefined;
     const dir = std.fmt.bufPrint(&dir_buf, "/mnt/fm{d}\x00", .{lib.syscall(Sys.getpid, 0, 0, 0)}) catch unreachable;
@@ -414,6 +432,8 @@ pub fn main() noreturn {
     racePart();
     signalPart();
     sharedParts(dir);
+    privateParts();
+    execParts();
 
     expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 90);
     expect(lib.syscall(Sys.rmdir, @intFromPtr(dir_z), 0, 0) == 0, 91);
@@ -742,4 +762,249 @@ fn sharedParts(dir: []const u8) void {
         }
         expect(lib.close(again) == 0 and unlink("together") == 0, 140);
     }
+}
+
+// --- Private mappings: the cache's pages until written.
+
+/// `MemFree` of `/proc/meminfo`, in pages.
+fn freePages() u64 {
+    const fd = open("/proc/meminfo", O.RDONLY);
+    expect(!lib.isError(fd), 245);
+    defer _ = lib.close(fd);
+    var buf: [512]u8 = undefined;
+    const n = lib.read(fd, &buf);
+    expect(!lib.isError(n) and n > 0, 246);
+    const at = std.mem.indexOf(u8, buf[0..n], "MemFree:") orelse lib.exit(247);
+    var it = std.mem.tokenizeAny(u8, buf[at + 8 .. n], " \n");
+    return (std.fmt.parseInt(u64, it.next() orelse "", 10) catch lib.exit(248)) / 4;
+}
+
+const ONCE_PAGES = 256;
+const ONCE_CHILDREN = 8;
+
+fn privateParts() void {
+    // --- seen: what `write` puts in the file is seen through a private
+    // mapping on a page it has read (the cache's page), not on one it has
+    // written (its own copy), as on Linux.
+    {
+        const fd = patterned("seen", 4);
+        const m = mmap(0, 4 * PAGE, RW, PRIVATE, fd, 0);
+        expect(!lib.isError(m), 150);
+        const bytes: [*]volatile u8 = @ptrFromInt(m);
+        expect(bytes[PAGE + 1] == patternByte(PAGE + 1), 151);
+        expect(pwrite(fd, "new", PAGE + 5) == 3, 152);
+        expect(bytes[PAGE + 5] == 'n' and bytes[PAGE + 7] == 'w', 153);
+        bytes[2 * PAGE] = 'O'; // its own from now on
+        expect(pwrite(fd, "late", 2 * PAGE + 1) == 4, 154);
+        expect(bytes[2 * PAGE] == 'O' and bytes[2 * PAGE + 1] == patternByte(2 * PAGE + 1), 155);
+        expect(pread(fd, page_buf[0..2], 2 * PAGE) == 2 and page_buf[0] == patternByte(2 * PAGE) and page_buf[1] == 'l', 156);
+        expect(lib.munmap(m, 4 * PAGE) == 0 and lib.close(fd) == 0 and unlink("seen") == 0, 157);
+    }
+
+    // --- own: a write leaves the file, another mapping and the other
+    // process as they were; a child made by `fork` has the parent's
+    // copies and the file's pages, and its own write is its own.
+    {
+        const fd = patterned("own", 4);
+        const a = mmap(0, 4 * PAGE, RW, PRIVATE, fd, 0);
+        const b = mmap(0, 4 * PAGE, R, PRIVATE, fd, 0);
+        expect(!lib.isError(a) and !lib.isError(b), 160);
+        const ab: [*]volatile u8 = @ptrFromInt(a);
+        const bb: [*]const volatile u8 = @ptrFromInt(b);
+        expect(bb[3] == patternByte(3) and ab[PAGE + 3] == patternByte(PAGE + 3), 161);
+        ab[0] = 0x77;
+        expect(bb[0] == patternByte(0) and byteAt("own", 0) == patternByte(0), 162);
+        const pid = lib.syscall(Sys.fork, 0, 0, 0);
+        if (pid == 0) {
+            if (ab[0] != 0x77 or bb[0] != patternByte(0) or ab[PAGE + 3] != patternByte(PAGE + 3)) lib.exit(1);
+            ab[PAGE] = 0x66;
+            if (ab[PAGE] != 0x66 or bb[PAGE] != patternByte(PAGE)) lib.exit(2);
+            lib.exit(0);
+        }
+        expect(wait(pid) == 0, 163);
+        expect(ab[PAGE] == patternByte(PAGE) and bb[PAGE] == patternByte(PAGE) and byteAt("own", PAGE) == patternByte(PAGE), 164);
+        // Made writable, a mapping that only read copies at its first
+        // write too.
+        expect(lib.mprotect(b, PAGE, RW) == 0, 165);
+        @as(*volatile u8, @ptrFromInt(b + 9)).* = 0x55;
+        expect(bb[9] == 0x55 and byteAt("own", 9) == patternByte(9) and ab[9] == patternByte(9), 166);
+        expect(lib.munmap(a, 4 * PAGE) == 0 and lib.munmap(b, 4 * PAGE) == 0 and lib.close(fd) == 0 and unlink("own") == 0, 167);
+    }
+
+    // --- cut: pages past a cut are taken out of a private mapping,
+    // read ones and written ones alike (Linux: `SIGBUS` for both).
+    {
+        const act = abi.SigAction{ .handler = @intFromPtr(&onBus), .flags = SA_SIGINFO | SA_RESTORER, .restorer = @intFromPtr(&fm_restorer), .mask = 0 };
+        expect(lib.syscall6(Sys.rt_sigaction, SIGBUS, @intFromPtr(&act), 0, abi.SIGSET_SIZE, 0, 0) == 0, 170);
+        const fd = patterned("cutp", 4);
+        const m = mmap(0, 4 * PAGE, RW, PRIVATE, fd, 0);
+        expect(!lib.isError(m), 171);
+        for (0..4) |page| expect(fm_read(m + page * PAGE + 1) == patternByte(page * PAGE + 1), 172);
+        @as(*volatile u8, @ptrFromInt(m + 2 * PAGE)).* = 'P'; // its own copy, then cut off
+        expect(lib.syscall(Sys.ftruncate, fd, PAGE + 10, 0) == 0, 173);
+        expect(fm_read(m + 2 * PAGE) == FAULTED and fm_read(m + 3 * PAGE + 1) == FAULTED, 174);
+        expect(fm_read(m + PAGE + 9) == patternByte(PAGE + 9) and fm_read(m + PAGE + 10) == 0, 175);
+        expect(lib.munmap(m, 4 * PAGE) == 0 and lib.close(fd) == 0 and unlink("cutp") == 0, 176);
+        const dfl = abi.SigAction{};
+        _ = lib.syscall6(Sys.rt_sigaction, SIGBUS, @intFromPtr(&dfl), 0, abi.SIGSET_SIZE, 0, 0);
+    }
+
+    // --- once: eight processes, each mapping the same 1 MiB of a file
+    // private and reading it, take its pages once, not eight times.
+    {
+        const fd = patterned("once", ONCE_PAGES);
+        const m = mmap(0, ONCE_PAGES * PAGE, R, PRIVATE, fd, 0);
+        expect(!lib.isError(m), 180);
+        for (0..ONCE_PAGES) |page| expect(@as(*const volatile u8, @ptrFromInt(m + page * PAGE + 2)).* == patternByte(page * PAGE + 2), 181); // in the cache
+        expect(lib.munmap(m, ONCE_PAGES * PAGE) == 0, 179);
+        var ready_pipe: [2]i32 = undefined;
+        var hold_pipe: [2]i32 = undefined;
+        expect(lib.syscall(Sys.pipe, @intFromPtr(&ready_pipe), 0, 0) == 0 and lib.syscall(Sys.pipe, @intFromPtr(&hold_pipe), 0, 0) == 0, 182);
+        const before = freePages();
+        var pids: [ONCE_CHILDREN]u64 = undefined;
+        for (&pids) |*pid| {
+            pid.* = lib.syscall(Sys.fork, 0, 0, 0);
+            if (pid.* == 0) {
+                _ = lib.close(@intCast(hold_pipe[1])); // its end only the parent's: the children see it close
+                const own = mmap(0, ONCE_PAGES * PAGE, R, PRIVATE, fd, 0);
+                if (lib.isError(own)) lib.exit(3);
+                const bytes: [*]const volatile u8 = @ptrFromInt(own);
+                for (0..ONCE_PAGES) |page| {
+                    if (bytes[page * PAGE + 2] != patternByte(page * PAGE + 2)) lib.exit(1);
+                }
+                var one: [1]u8 = .{0};
+                _ = lib.syscall(Sys.write, @intCast(ready_pipe[1]), @intFromPtr(&one), 1);
+                _ = lib.read(@intCast(hold_pipe[0]), &one); // until the parent has looked
+                lib.exit(0);
+            }
+            expect(!lib.isError(pid.*), 183);
+        }
+        _ = lib.close(@intCast(hold_pipe[0]));
+        var one: [1]u8 = undefined;
+        for (0..ONCE_CHILDREN) |_| expect(lib.read(@intCast(ready_pipe[0]), &one) == 1, 184);
+        const taken = before -| freePages();
+        _ = lib.close(@intCast(hold_pipe[1]));
+        for (pids) |pid| expect(wait(pid) == 0, 185);
+        _ = lib.close(@intCast(ready_pipe[0]));
+        _ = lib.close(@intCast(ready_pipe[1]));
+        // Each child: its stack, its page tables, its kernel stack, and
+        // pages written since `fork`; with a copy of the file each, eight
+        // times 256 pages more.
+        if (taken >= ONCE_CHILDREN * ONCE_PAGES / 2) lib.print("filemap: {d} mappings of {d} pages took {d} pages\n", .{ ONCE_CHILDREN, ONCE_PAGES, taken });
+        expect(taken < ONCE_CHILDREN * ONCE_PAGES / 2, 186);
+        expect(lib.close(fd) == 0 and unlink("once") == 0, 187);
+    }
+}
+
+// --- A program run from a file on the volume: its segments mapped from
+// the cache's pages (`elf.loadAt`), its data and `.bss` as they are to be.
+
+var exec_data: u64 = 0x1234_5678_9ABC_DEF0;
+var exec_bss: [3 * PAGE]u8 = @splat(0);
+/// Read-only data, one page of it read: so that the image is larger
+/// than what each run takes of its own in any build (a ReleaseFast one
+/// is a few pages of code).
+export const exec_ballast: [64 * PAGE]u8 = @splat(0x5A);
+
+/// `/test/filemap hold`, run from a copy of it on the volume: its data
+/// and `.bss` as linked, written (a copy of the data's page for this
+/// process alone), then a byte to standard output and a wait for the
+/// end of standard input.
+fn holdMode() noreturn {
+    if (exec_data != 0x1234_5678_9ABC_DEF0) lib.exit(1);
+    for (exec_bss) |b| if (b != 0) lib.exit(2);
+    if (@as(*const volatile u8, &exec_ballast[10 * PAGE + 3]).* != 0x5A) lib.exit(4);
+    exec_data = 7;
+    @memset(&exec_bss, 0xEE);
+    var one: [1]u8 = .{0};
+    _ = lib.syscall(Sys.write, 1, @intFromPtr(&one), 1);
+    _ = lib.read(0, &one);
+    lib.exit(if (exec_data == 7 and exec_bss[PAGE] == 0xEE) 0 else 3);
+}
+
+const EXEC_CHILDREN = 8;
+
+fn execParts() void {
+    // A copy of this program on the volume.
+    const src = open("/test/filemap", O.RDONLY);
+    expect(!lib.isError(src), 190);
+    const dst = open("prog", O.RDWR | O.CREAT | O.TRUNC);
+    expect(!lib.isError(dst) and lib.syscall(Sys.fchmod, dst, 0o755, 0) == 0, 191);
+    var size: u64 = 0;
+    var image_pages: u64 = 0;
+    while (true) {
+        const n = lib.read(src, &page_buf);
+        expect(!lib.isError(n), 192);
+        if (n == 0) break;
+        if (size == 0) image_pages = loadPages(page_buf[0..n]);
+        expect(pwrite(dst, page_buf[0..n], size) == n, 193);
+        size += n;
+    }
+    expect(image_pages > 32, 188);
+    // Twice: the first round's `execve`s grow the kernel's heap (each
+    // reads the program whole, 1.2 MiB, at once), which it keeps; the
+    // second is what the programs take.
+    _ = runHolders();
+    const taken = runHolders();
+    // Their writes were their own: the file is as copied.
+    var at: u64 = 0;
+    var mine: [PAGE]u8 = undefined;
+    while (at < size) : (at += PAGE) {
+        const n = pread(src, &mine, at);
+        expect(pread(dst, page_buf[0..n], at) == n and std.mem.eql(u8, page_buf[0..n], mine[0..n]), 198);
+    }
+    _ = lib.close(src);
+    // Each copied whole, the eight took its pages eight times over; each
+    // mapping it, its own pages only (data, `.bss`, stack, tables).
+    if (taken >= EXEC_CHILDREN * image_pages * 2 / 3) lib.print("filemap: {d} programs of {d} pages took {d} pages\n", .{ EXEC_CHILDREN, image_pages, taken });
+    expect(taken < EXEC_CHILDREN * image_pages * 2 / 3, 199);
+    expect(lib.close(dst) == 0 and unlink("prog") == 0, 189);
+}
+
+/// `prog hold` run `EXEC_CHILDREN` times at once: the pages the machine
+/// had less while all of them ran.
+fn runHolders() u64 {
+    var ready_pipe: [2]i32 = undefined;
+    var hold_pipe: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe, @intFromPtr(&ready_pipe), 0, 0) == 0 and lib.syscall(Sys.pipe, @intFromPtr(&hold_pipe), 0, 0) == 0, 194);
+    const args = [_:null]?[*:0]const u8{ "prog", "hold" };
+    const env = [_:null]?[*:0]const u8{};
+    const before = freePages();
+    var pids: [EXEC_CHILDREN]u64 = undefined;
+    for (&pids) |*pid| {
+        pid.* = lib.syscall(Sys.fork, 0, 0, 0);
+        if (pid.* == 0) {
+            _ = lib.close(@intCast(hold_pipe[1])); // its end only the parent's: the children see it close
+            _ = lib.syscall(Sys.dup2, @intCast(hold_pipe[0]), 0, 0);
+            _ = lib.syscall(Sys.dup2, @intCast(ready_pipe[1]), 1, 0);
+            _ = lib.syscall(Sys.execve, @intFromPtr("prog"), @intFromPtr(&args), @intFromPtr(&env));
+            lib.exit(99);
+        }
+        expect(!lib.isError(pid.*), 195);
+    }
+    _ = lib.close(@intCast(hold_pipe[0]));
+    var one: [1]u8 = undefined;
+    for (0..EXEC_CHILDREN) |_| expect(lib.read(@intCast(ready_pipe[0]), &one) == 1, 196);
+    const taken = before -| freePages();
+    _ = lib.close(@intCast(hold_pipe[1]));
+    for (pids) |pid| expect(wait(pid) == 0, 197);
+    _ = lib.close(@intCast(ready_pipe[0]));
+    _ = lib.close(@intCast(ready_pipe[1]));
+    return taken;
+}
+
+/// The pages the `PT_LOAD` segments of the ELF file starting with
+/// `head` take in memory.
+fn loadPages(head: []const u8) u64 {
+    const phoff = std.mem.readInt(u64, head[0x20..0x28], .little);
+    const phnum = std.mem.readInt(u16, head[0x38..0x3A], .little);
+    var pages: u64 = 0;
+    for (0..phnum) |i| {
+        const ph = head[phoff + i * 56 ..][0..56];
+        if (std.mem.readInt(u32, ph[0..4], .little) != 1) continue;
+        const vaddr = std.mem.readInt(u64, ph[16..24], .little);
+        const memsz = std.mem.readInt(u64, ph[40..48], .little);
+        pages += (std.mem.alignForward(u64, vaddr + memsz, PAGE) - std.mem.alignBackward(u64, vaddr, PAGE)) / PAGE;
+    }
+    return pages;
 }

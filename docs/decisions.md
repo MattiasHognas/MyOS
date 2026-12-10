@@ -975,3 +975,26 @@ A decision that is changed is changed here too, with the date and why.
   runs as user 0 in QEMU, not worked out ahead of one. Chosen
   over the order as it stood, in which nothing graphical ever
   ran unconfined.
+- **A private mapping of a file maps the page cache's pages until it
+  writes one, and `execve` maps a program and its loader so**
+  (2026-12-09; IO-9). Each page a private mapping touched was read into
+  a page of the process's own, and `execve` copied the program and its
+  dynamic loader whole: eight `sleep`s of the installed Debian took
+  800 kB each, eight `bash`es 2.6 MB each, against 150 and 320 kB on
+  Linux ([development](development.md#memory-of-debians-programs)). Now
+  the cache's page is mapped read-only in every process (an entry
+  marked `vmm.FILE_MAP`, as a shared mapping's, never writable), and the
+  first write copies it: Linux's copy-on-write from the page cache. The
+  process is one of the file's object's mappers, so the cache can take
+  such a page back under pressure and a cut takes away what is past it,
+  copies too (as Linux's `even_cows`); `fork` leaves those entries to
+  the child's faults, as Linux leaves a file's pages not written. Chosen
+  over copying at the first touch (what was: every process paying for
+  every library) and over a cache of mapped pages beside the page cache
+  (a second copy, and a `write` to the file not seen through the
+  mapping, which Linux shows). The program's last page of data before
+  its `.bss` is still copied at `execve`, with zeroes after the data,
+  as Linux zeroes it. Only myfs and the overlay over it give a mapping
+  their file's object (`vfs.Ops.map_object`); EROFS's, FAT32's and the
+  image's files are still copied (IO-18), and `execve` still reads the
+  whole file to check it (IO-19).

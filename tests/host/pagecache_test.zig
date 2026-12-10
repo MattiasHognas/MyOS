@@ -1161,6 +1161,43 @@ fn writtenDuringWriteBack(ctx: *anyopaque, index: u64, page: *const pc.Page) blo
     hook_cache.?.markMappedWrite(hook_object.?, index, hook_page) catch unreachable;
 }
 
+test "fill reads a page itself: a failed read leaves nothing behind, a run read object still reads in runs" {
+    var c = newCache(.{ .max_pages = 8 });
+    var f: Fake = .{ .size = 4 * PAGE };
+    pattern(&f.medium, 6);
+    var vol: pc.Volume = .{};
+    var o: pc.Object = .{ .backing = f.backing(), .volume = &vol, .by_writers = false, .is_file = true };
+    // The read fails: an error, and no page of it in the cache.
+    f.fail_reads = true;
+    try expectError(error.Io, c.fill(&o, 2));
+    try expectEqual(1, f.reads);
+    try expectEqual(@as(?pc.State, null), c.stateOf(&o, 2));
+    try expectEqual(0, c.env.pages);
+    try expect(c.consistent());
+    // Then it reads: clean, once, unpinned (it can be dropped), the bytes
+    // the object's.
+    f.fail_reads = false;
+    try c.fill(&o, 2);
+    try expectEqual(2, f.reads);
+    try expectEqual(pc.State.clean, c.stateOf(&o, 2).?);
+    try c.fill(&o, 2); // there already: not read again
+    try expectEqual(2, f.reads);
+    var buf: [PAGE]u8 = undefined;
+    try expect(c.readCached(&o, 2 * PAGE, &buf));
+    try expectEqualSlices(u8, f.medium[2 * PAGE ..][0..PAGE], &buf);
+    try expectEqual(1, c.dropClean());
+    try expect(c.consistent());
+    // An object read in runs: by a request, as before.
+    var d: Fake = .{ .size = 4 * PAGE };
+    var r: pc.Object = .{ .backing = d.runBacking(), .volume = &vol };
+    try c.fill(&r, 1);
+    try expectEqual(1, d.read_requests);
+    try expectEqual(pc.State.clean, c.stateOf(&r, 1).?);
+    c.discard(&o);
+    c.discard(&r);
+    try expectEqual(0, c.env.pages);
+}
+
 test "a page written through its mapping during its write-back is dirty again after" {
     var c = newCache(.{ .max_pages = 8 });
     var f: Fake = .{ .size = 2 * PAGE };

@@ -2041,6 +2041,54 @@ ratios are the same as above; an allocation is 2.2 ns there, on both);
 `http_aspnet` is the fixture above with the JIT, against the libc6 of
 `sysroot/`, which is Debian's package one patch level on.
 
+### Memory of Debian's programs
+
+What N processes of one Debian program take, measured 2026-12-09
+before and after IO-9 (private mappings of a file and `execve` map the
+page cache's pages until a page is written). MyOS: the scenario `seed`'s
+third boot (the seed's tree on the state volume, myfs under the
+overlay; the Debug test kernel under TCG, 1 GiB), `MemFree` of
+`/proc/meminfo` before and after starting them from Debian's `dash`
+(eight `sleep 60 &`, then eight `bash -c 'sleep 60; true' &`, a
+`sleep 8` or `sleep 10` in front, each run once before so their files
+are in the cache). Linux (the host's 7.3.8): the same eight in a
+`chroot` of the seed's tree, `Private_Clean` + `Private_Dirty` of
+`smaps_rollup` and `VmPTE` summed over them (what they take of their
+own; Linux's kernel stacks and task structures are not in it, MyOS's
+are).
+
+| Eight at once | MyOS before | MyOS after | Linux |
+| --- | --- | --- | --- |
+| `sleep`, each | 800 kB (6.4 MB for nine) | 138 kB (1.2 MB for nine) | 151 kB (107 + 44 of page tables) |
+| `bash -c`, each (less its `sleep`) | 2.6 MB | 615 kB | 320 kB |
+| `sleep`'s pages mapped (`statm`) | 196 | 182 | 436 (`Rss`, shared counted) |
+
+Before, every page a process touched of `libc.so.6` and the rest was a
+copy of its own, and `execve` copied the program and `ld.so` whole
+(`bash` is 1.2 MiB). The tests show the same at a smaller scale
+(`tests/user/filemap.zig`, under KVM): eight processes mapping one 1 MiB
+file and reading all of it took 84 pages (a copy each is 2 048);
+eight `execve`s of an 84-page program took 16 pages each. What is left
+between `bash` and Linux is not looked into yet: MyOS's figure has the
+kernel's own pages for each process in it (16 KiB of kernel stack, the
+`Process`), Linux's does not.
+
+`tools/bench/run.sh --myos-only`, three runs before (c2719cf, the same
+kernel as the change's base) and three after, medians of each run
+(4 CPUs, KVM): nothing moved beyond the runs' own spread. Its programs
+run from the image in memory, whose files are still copied (IO-18), so
+this is the cost of the new paths where they are not taken.
+
+| | Before | After |
+| --- | --- | --- |
+| `fork_wait` | 10.0 – 10.4 µs | 9.9 – 10.0 µs |
+| `page_fault`, 1 / 4 threads | 33.5 – 34.2 / 53.3 – 55.9 ns | 33.6 – 33.8 / 55.1 – 55.7 ns |
+| `mmap_churn`, 1 thread | 772 – 829 ns | 682 – 794 ns |
+| `thread_create` | 27.6 – 28.1 µs | 26.9 – 27.1 µs |
+| `dotnet_alloc`, `dotnet_cpu`, `dotnet_threadpool` (1 thread) | 2.2, 1.1, 60.6 – 62.0 ns | 2.2, 1.1, 60.2 – 62.0 ns |
+| `http_aspnet`, 1 connection | 8.0 – 8.6 µs | 7.8 – 8.7 µs |
+| `native_seq_read` / `erofs_seq_read`, 1 copy | 1.43 – 1.58 / 1.22 – 1.28 µs | 1.40 – 1.68 / 1.17 – 1.27 µs |
+
 ### Conventions
 
 - **Tests with every change.** A task is done when its tests are. Where

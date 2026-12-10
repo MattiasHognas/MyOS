@@ -4074,6 +4074,32 @@ fn mappedReclaim() TestError!void {
     try check(helpers.page_cache.dropAll() == 0);
 }
 
+/// `/test/mapreclaim private`: the same file mapped private, read twice
+/// and every eighth page written, with the cache bounded to 48 pages: the
+/// cache's pages are taken back out of the mapping (they are its until
+/// written: `filemap.zig`, "Private mappings"), the copies stay the
+/// program's. Before, every page touched was a copy, and nothing was
+/// taken back.
+fn mappedReclaimPrivate() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const saved = helpers.page_cache.limits();
+    var bounded = saved;
+    bounded.max_pages = 48;
+    helpers.page_cache.setLimits(bounded);
+    const before = helpers.page_cache.stats();
+    const code = helpers.runProgramArgs("/test/mapreclaim", &.{ "/test/mapreclaim", "private" }, &.{}) orelse 255;
+    const after = helpers.page_cache.stats();
+    helpers.page_cache.setLimits(saved);
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/mapreclaim private failed check", code);
+    try check(code == 0);
+    if (after.unmapped < before.unmapped + 100) report("mapped pages taken back", after.unmapped - before.unmapped);
+    try check(after.unmapped >= before.unmapped + 100);
+    try check(helpers.page_cache.dropAll() == 0);
+}
+
 /// `/test/iostress` on the filesystem at `dir`: 0, or its failing check.
 fn ioStressAt(comptime dir: []const u8) u64 {
     return helpers.runProgramArgs("/test/iostress", &.{ "/test/iostress", dir }, &.{}) orelse 255;
@@ -5090,7 +5116,7 @@ fn runCases() noreturn {
         .{ .name = "EROFS: two processes reading 4 KiB blocks at once ask the disk for one read a block (ring 3)", .func = erofsReaders },
         .{ .name = "myfs: a volume on a disk in memory mounted at /mnt, used through the VFS, an orphan, unmounted and mounted read-only", .func = myfsMemory },
         .{ .name = "system image: a directory laid over a read-only one, partitions by label, the command line's words", .func = systemImage },
-        .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat and an openat that makes a file, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
+        .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat, an openat that makes a file and a faccessat of a path in a page of a file mapped private, faulted in, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: files left open and nameless by a crash are freed by the next mount, read cold, on the committer's stack", .func = myfsCrashOrphans },
@@ -5104,6 +5130,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
         .{ .name = "myfs: flock and record locks know a file by two opens of it, from a chroot too (ring 3)", .func = myfsLockProgram },
         .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
+        .{ .name = "file mappings: a private mapping larger than the page cache may be, the cache's pages taken back out of it, the copies kept (ring 3)", .func = mappedReclaimPrivate },
         .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },
         .{ .name = "myfs: mount(2), fsync, many files, deep paths, a sparse file, open files renamed over and removed, ENOSPC, read-only (ring 3)", .func = myfsProgram },
         .{ .name = "file mappings on myfs: private ones filled as touched, shared ones through the page cache, msync, fsync, fork, SIGBUS past a cut, threads (ring 3)", .func = filemapProgram },

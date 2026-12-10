@@ -1220,15 +1220,23 @@ pub fn Cache(comptime Env: type) type {
             e.* = .{ .object = o, .index = index, .page = page, .state = .filling, .pins = 1 };
             c.link(e);
             if (whole) return e;
+            try c.readMade(held, e);
+            return e;
+        }
+
+        /// The page `e` made for it (`filling`, pinned once) read from its
+        /// object, the lock let go meanwhile: clean after; on a failed
+        /// read it is gone from the cache, freed.
+        fn readMade(c: *Self, held: Held, e: *Entry) Error!void {
+            const o = e.object;
             o.asked += 1;
             c.env.unlock(held);
-            const r = o.backing.ops.read_page(o.backing.ctx, index, c.env.bytes(page));
+            const r = o.backing.ops.read_page(o.backing.ctx, e.index, c.env.bytes(e.page));
             _ = c.env.lock();
             if (r) |_| {
                 c.counts.reads += 1;
                 c.setState(e, .clean);
                 c.env.wake();
-                return e;
             } else |err| {
                 @atomicStore(u32, &e.pins, 0, .seq_cst);
                 c.unlink(e);
@@ -2064,31 +2072,48 @@ pub fn Cache(comptime Env: type) type {
         /// Have page `index` of `o` in the cache: read from the object if it
         /// is not there (the lock let go meanwhile). For a page fault that
         /// found it missing (`mapPage`), without its address-space lock.
+        ///
+        /// An object read a page at a time has its page made by `getPage`
+        /// (handed out `filling`, as for a caller that fills it whole) and
+        /// read here (`readMade`), not under `getPage`'s and `makePage`'s
+        /// frames: the read goes through a filesystem, which reads the
+        /// device's pages through this cache again, and this lies under
+        /// a page fault, deep in a copy to or from user memory.
         pub fn fill(c: *Self, o: *Object, index: u64) Error!void {
             const held = c.env.lock();
             defer c.env.unlock(held);
+            const whole = o.backing.ops.read_pages == null;
             var waits: usize = 0;
             while (true) {
-                const got = c.getPage(held, o, index, false, 1) catch |e| {
-                    // No room, and pages that only the write-back thread
-                    // may write (files' own, written through mappings):
-                    // this caller holds no lock that thread needs, so it
-                    // has the oldest written back and waits for them. The
-                    // read itself may be what found no room (a file's page
-                    // is read through its filesystem, which reads the
-                    // device's pages and cannot wait for a file's: that
-                    // comes back as a failed read).
-                    const no_room = e == error.OutOfMemory or (e == error.Io and c.short());
-                    if (!no_room or c.dirtyNow() == 0 or waits == FILL_WAITS) return e;
-                    waits += 1;
-                    c.starved = true;
-                    c.env.kick();
-                    c.env.wait();
+                const got = c.getPage(held, o, index, whole, 1) catch |e| {
+                    if (!c.fillMayWait(e, &waits)) return e;
+                    continue;
+                };
+                if (whole and isFresh(got)) c.readMade(held, got) catch |e| {
+                    if (!c.fillMayWait(e, &waits)) return e;
                     continue;
                 };
                 c.unpin(got);
                 return;
             }
+        }
+
+        /// For `fill`, whose page could not be had (`e`): whether to try
+        /// again, after a wait for the write-back thread. No room, and
+        /// pages that only the write-back thread may write (files' own,
+        /// written through mappings): the caller holds no lock that thread
+        /// needs, so it has the oldest written back and waits for them.
+        /// The read itself may be what found no room (a file's page is
+        /// read through its filesystem, which reads the device's pages and
+        /// cannot wait for a file's: that comes back as a failed read).
+        fn fillMayWait(c: *Self, e: Error, waits: *usize) bool {
+            const no_room = e == error.OutOfMemory or (e == error.Io and c.short());
+            if (!no_room or c.dirtyNow() == 0 or waits.* == FILL_WAITS) return false;
+            waits.* += 1;
+            c.starved = true;
+            c.env.kick();
+            c.env.wait();
+            return true;
         }
 
         /// How often one `fill` waits for the write-back thread, and how

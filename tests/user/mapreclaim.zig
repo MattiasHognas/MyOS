@@ -9,6 +9,8 @@
 //! Before, the first touch that found the cache full of mapped pages was
 //! refused for want of memory.
 //!
+//! With `private`, the file is mapped private instead (`privatePass`).
+//!
 //! Exits with 0, or with the number of the first failing check.
 
 const std = @import("std");
@@ -59,6 +61,8 @@ pub fn main() noreturn {
         for (&piece, 0..) |*b, i| b.* = made(at + i);
         expect(lib.syscall6(Sys.pwrite64, fd, @intFromPtr(&piece), piece.len, at, 0, 0) == piece.len, 3);
     }
+    const argv = lib.argv();
+    if (argv.len == 2 and std.mem.eql(u8, std.mem.span(argv[1]), "private")) privatePass(fd, path);
     const m = lib.syscall6(Sys.mmap, 0, PAGES * PAGE, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.SHARED, fd, 0);
     expect(!lib.isError(m), 4);
     const bytes: [*]volatile u8 = @ptrFromInt(m);
@@ -86,5 +90,36 @@ pub fn main() noreturn {
     expect(lib.munmap(m, PAGES * PAGE) == 0, 17);
     expect(lib.close(fd) == 0, 18);
     expect(lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0) == 0, 19);
+    lib.exit(0);
+}
+
+/// `/test/mapreclaim private`: the file mapped private instead, its pages
+/// the cache's until written. Every page read, twice: the cache takes
+/// pages back out of the mapping to make room (the kernel test counts
+/// them), and a page touched again comes back from the file. Some
+/// written: those are the program's own, kept whatever the cache does,
+/// and the file is as made.
+fn privatePass(fd: u64, path: [*:0]const u8) noreturn {
+    const m = lib.syscall6(Sys.mmap, 0, PAGES * PAGE, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.PRIVATE, fd, 0);
+    expect(!lib.isError(m), 30);
+    const bytes: [*]volatile u8 = @ptrFromInt(m);
+    for (0..PAGES) |p| expect(pageIs(bytes[p * PAGE ..][0..PAGE], p, false), 31);
+    // Every eighth page written: a copy of its own.
+    var q: u64 = 0;
+    while (q < PAGES) : (q += 8) bytes[q * PAGE + 5] = ~made(q * PAGE + 5);
+    var p: u64 = PAGES;
+    while (p > 0) {
+        p -= 1;
+        expect(pageIs(bytes[p * PAGE ..][0..PAGE], p, p % 8 == 0), 32);
+    }
+    for (0..PAGES) |r| expect(pageIs(bytes[r * PAGE ..][0..PAGE], r, r % 8 == 0), 33);
+    var at: u64 = 0;
+    while (at < PAGES * PAGE) : (at += piece.len) {
+        expect(lib.syscall6(Sys.pread64, fd, @intFromPtr(&piece), piece.len, at, 0, 0) == piece.len, 34);
+        for (0..piece.len / PAGE) |i| expect(pageIs(piece[i * PAGE ..][0..PAGE], at / PAGE + i, false), 35);
+    }
+    expect(lib.munmap(m, PAGES * PAGE) == 0, 36);
+    expect(lib.close(fd) == 0, 37);
+    expect(lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0) == 0, 38);
     lib.exit(0);
 }

@@ -1,10 +1,13 @@
-//! A file's pages in the page cache, mapped shared (`MAP_SHARED`) by
-//! programs: one copy of each page, which `read`, `write` and every
-//! mapping of the file see, written back to the file by the cache.
+//! A file's pages in the page cache, mapped by programs: one copy of each
+//! page, which `read`, `write` and every mapping of the file see, written
+//! back to the file by the cache. Mapped shared (`MAP_SHARED`), a program
+//! writes the cache's page; mapped private (`MAP_PRIVATE`), it reads the
+//! cache's page until it writes, and then has a copy of its own (see
+//! "Private mappings" below).
 //!
 //! ## The object
 //!
-//! A file of a filesystem on a disk that is mapped shared gets a page-cache
+//! A file of a filesystem on a disk that is mapped gets a page-cache
 //! object of its own (`FileObject`), keyed by the file and the page: its
 //! pages are read from the file through the filesystem (`Fs.read`) and
 //! written back to it the same way (`Fs.write`). The filesystem keeps a
@@ -80,6 +83,25 @@
 //! written back, before a volume can be), the write-back thread and the
 //! end of a process (its pages are dirty in the cache already) lose no
 //! write.
+//!
+//! ## Private mappings
+//!
+//! A private mapping of a file with an object (a dynamic loader's of a
+//! library, `execve`'s of a program and its loader) maps the cache's
+//! page, read-only, in every process that maps it: one copy of a
+//! library's code and read-only data however many processes use it,
+//! where each had a copy of every page it touched before (eight `sleep`s
+//! of Debian's took 800 kB each, against 150 kB on Linux: measured
+//! 2026-12-09, `docs/development.md`). Its entries are `vmm.FILE_MAP`
+//! without `SHARED_MAP`, never writable: a write faults, and the process
+//! gets a copy of its own (`vmm.copyFilePage`), which nothing here
+//! touches again but a cut (below); the cache's page is as it was, and
+//! the file. Until a page is copied, the program sees what `write` puts
+//! in the file, as on Linux. The process is one of the object's mappers,
+//! so the cache can take such a page back under pressure (`unmapPage`:
+//! the cache's entries only, never a copy) and a cut takes away what is
+//! past it, copies too (Linux's `unmap_mapping_range` with its
+//! `even_cows`): a touch there is `SIGBUS`.
 //!
 //! ## Finding the entries: the mappers
 //!
@@ -242,6 +264,12 @@ pub fn node(fo: *FileObject) vfs.Node {
 /// The object behind `n`, if it is one.
 pub fn of(n: *const vfs.Node) ?*FileObject {
     return if (n.ops == &ops) @ptrFromInt(n.ctx) else null;
+}
+
+/// Whether a node with the operations at `ops_addr` is an object's (a
+/// region's `Backing.file[2]`).
+pub fn isObjectNode(ops_addr: u64) bool {
+    return ops_addr == @intFromPtr(&ops);
 }
 
 /// One more hold on `fo`, by a holder that has one or with the
@@ -457,7 +485,7 @@ pub fn addMapper(fo: *FileObject, p: *proc.Process) error{OutOfMemory}!void {
 pub fn addChild(child: *proc.Process) error{OutOfMemory}!void {
     // (Nothing else uses the child's regions yet: no lock.)
     for (child.mem.regions.items()) |r| {
-        if (r.kind != .shared) continue;
+        if (!r.hasOffset()) continue; // a shared mapping, or a private one of an object
         const fo = of(&user_memory.nodeOfBacking(r.backing)) orelse continue;
         addMapper(fo, child) catch |e| {
             forgetProcess(child);

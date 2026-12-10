@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: a library's pages shared, installs as fast as on ext4, and names and listings as fast (IO-9, FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-7, FS-2, FS-54, FS-55, FS-56, FS-57, FS-58)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-7, VIEW-16, VIEW-17, NET-19)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
@@ -91,26 +91,30 @@ machine's network card, then the first boot on it (HW-1, HW-2).
 
 ## I/O core and the page cache
 
-Next free id: IO-18
+Next free id: IO-20
 
 *Planned*
 
-- [ ] **IO-9 Private mappings of a file on a disk share the cache's pages
-  until written** (copy-on-write from the cache, as Linux): one copy of a
-  library's pages for every process mapping it, and a page past a cut
-  taken away (`SIGBUS`). Today each touched page is read into a page of
-  the process's own, which stays readable after the file is cut short.
-  - Decided 2026-12-07: planned. With Debian's userland every process
-    maps the same `libc6` and more, and Mesa later, so the memory a
-    library takes is multiplied by the processes that use it.
-  - *Needs* PROG-1 (a userland to measure with). *Done when*: the
-    memory of N processes of one Debian program grows by their own
-    pages only (measured before and after, in
-    [development](development.md)), a write to such a page leaves the
-    file's and the other processes' as they were, and a read past a cut
-    gives `SIGBUS`.
-
 *When needed*
+
+- [ ] **IO-18 Private mappings of EROFS and FAT32 files, and of the image
+  in memory, share the cache's pages too**: only myfs (and the overlay
+  over it) gives a file's object to a mapping (`vfs.Ops.map_object`), so
+  a private mapping of any other file, and `execve` of a program there,
+  still copies each page it touches (`user_memory.newPageFault`,
+  `elf.loadAt`), and such a page stays readable after the file is cut
+  short. EROFS has objects for its files already (`erofsfs.zig`), and is
+  to be the system image; the image in memory (`tarfs`) keeps a file's
+  bytes 512 bytes into a tar block, not on a page of their own. Needed
+  once programs run from EROFS, or the test image's libraries
+  (`sysroot/` in the initrd) are what a measurement is of.
+- [ ] **IO-19 `execve` reads only what it checks of a program mapped
+  from the cache**: it reads the whole file into the kernel's heap to
+  parse it (`process.readFile`), 1.2 MiB for Debian's `bash`, every
+  time, though the segments are mapped from the page cache since IO-9;
+  the headers and the interpreter's name are what is needed (Linux reads
+  the first page and the program headers). The heap keeps what eight
+  `execve`s at once grew it by (`tests/user/filemap.zig`, exec).
 
 - [ ] **IO-1 A file's pages physically contiguous, as Linux's large folios**:
   a cached sequential read is 1.3–1.6 times Linux with one copy (2.2–2.4
@@ -175,6 +179,10 @@ Next free id: IO-18
   reclaim than visiting every region of every mapper under one mutex
   (`filemap.zig`'s `mappers_lock`): a reverse map or an interval tree per
   object, once a benchmark of many mappers or large mappings shows it.
+  - Since IO-9 (2026-12-09) every process that maps a library or runs a
+    program from myfs is a mapper of its object, so taking one clean
+    page of `libc.so.6` back visits every process running a Debian
+    program; and a process stays a mapper until it ends.
 - [ ] **IO-12 Room kept for a page written through a mapping**, and its
   modification time set at that first write (Linux's `page_mkwrite`,
   which gives `SIGBUS` on a full volume): `write` keeps room since the

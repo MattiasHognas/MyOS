@@ -809,6 +809,12 @@ pub const SpawnOptions = struct {
     /// interpreter is looked up (`execve` reads it first). Null: read
     /// there.
     interp_image: ?[]const u8 = null,
+    /// The objects in the page cache of the program's file and of
+    /// `interp_image`'s, if they have them (held by the caller, which is
+    /// one of their mappers): their segments are mapped from them, not
+    /// copied (`elf.loadAt`).
+    program_object: ?*filemap.FileObject = null,
+    interp_object: ?*filemap.FileObject = null,
 };
 
 /// Count a new process against every ancestor from `parent` up. Fails,
@@ -2561,14 +2567,14 @@ noinline fn writeStartupData(
 /// returns the path of the interpreter it names, if any (inside `image`).
 /// Not inlined, for the reason given at `loadInterpreter`.
 /// What it loaded is in `loaded`.
-noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, randomize: bool, regions: *vm_regions.Regions, loaded: *elf.Loaded) !?[]const u8 {
+noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, randomize: bool, regions: *vm_regions.Regions, object: ?*filemap.FileObject, loaded: *elf.Loaded) !?[]const u8 {
     const img = try elf_image.parse(image, limits);
     const bias = if (img.dynamic) blk: {
         const base = PIE_BASE + (if (randomize) random.below(PIE_RANDOM_PAGES) * pmm.PAGE_SIZE else 0);
         if (base < img.lowest or !img.fitsAt(base - img.lowest, limits)) return error.BadSegment;
         break :blk base - img.lowest;
     } else 0;
-    loaded.* = try elf.loadAt(root, &img, bias, regions);
+    loaded.* = try elf.loadAt(root, &img, bias, regions, objectNode(object));
     return img.interp;
 }
 
@@ -2584,23 +2590,23 @@ noinline fn loadProgram(root: u64, image: []const u8, limits: elf_image.Limits, 
 noinline fn loadInterpreter(root: u64, path: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64, loaded: *elf.Loaded) !void {
     // Read in a small frame (the lookup goes deep, through links in the
     // image), parsed and loaded in another.
-    const image = readWhole(path) catch |e| return switch (e) {
+    const image = readWhole(path, null) catch |e| return switch (e) {
         error.FileNotFound => error.FileNotFound,
         error.OutOfMemory => error.OutOfMemory,
         else => error.ReadFailed,
     };
     defer heap.allocator.free(image);
-    return loadInterpreterImage(root, image, limits, regions, mmap_top, loaded);
+    return loadInterpreterImage(root, image, limits, regions, mmap_top, null, loaded);
 }
 
-noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64, loaded: *elf.Loaded) !void {
+noinline fn loadInterpreterImage(root: u64, image: []const u8, limits: elf_image.Limits, regions: *vm_regions.Regions, mmap_top: u64, object: ?*filemap.FileObject, loaded: *elf.Loaded) !void {
     const img = try elf_image.parse(image, limits);
     if (img.interp != null) return error.Unsupported;
     const bias = if (img.dynamic) blk: {
         const at = regions.findFree(img.highest - img.lowest, IMAGE_MIN, mmap_top) orelse return error.OutOfMemory;
         break :blk at - img.lowest;
     } else 0;
-    loaded.* = try elf.loadAt(root, &img, bias, regions);
+    loaded.* = try elf.loadAt(root, &img, bias, regions, objectNode(object));
 }
 
 /// Why `execve` did not replace the program.
@@ -2735,6 +2741,9 @@ pub fn execve(frame: *arch_syscall.Frame, req: *const Exec) ExecError!void {
 const ExecFiles = struct {
     program: ?ProgramFile = null,
     interp_image: ?[]u8 = null,
+    /// The interpreter's object in the page cache, held, if its file has
+    /// one: its segments are mapped from it (`elf.loadAt`).
+    interp_object: ?*filemap.FileObject = null,
 
     /// Read the program at `path`. A script (`#!interpreter [argument]`
     /// on its first line, at most 256 bytes) is read as its interpreter,
@@ -2743,10 +2752,12 @@ const ExecFiles = struct {
     /// from its second on, as on Linux. `path` is walked already
     /// (`execve`).
     noinline fn readProgramAt(files: *ExecFiles, path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!void {
-        const first = try readFile(vfs.lookup(path) orelse return error.FileNotFound);
+        var object: ?*filemap.FileObject = null;
+        const first = try readFile(vfs.lookup(path) orelse return error.FileNotFound, &object);
         // (A script's interpreter is read from here, not from under
         // `programOf`: one frame less above its lookup, which goes deep.)
-        if (files.programOf(first)) return;
+        if (files.programOf(first, object)) return;
+        if (object) |fo| filemap.put(fo); // a script's: not mapped
         return readScript(files, first, shown, argv);
     }
 
@@ -2754,9 +2765,9 @@ const ExecFiles = struct {
     /// for a script, whose interpreter is the program (`readScript`).
     /// Not inlined: its temporaries stay out of the frame the program
     /// is read under.
-    noinline fn programOf(files: *ExecFiles, first: []u8) bool {
+    noinline fn programOf(files: *ExecFiles, first: []u8, object: ?*filemap.FileObject) bool {
         if (first.len >= 2 and first[0] == '#' and first[1] == '!') return false;
-        files.program = .{ .image = first };
+        files.program = .{ .image = first, .object = object };
         return true;
     }
 
@@ -2766,7 +2777,7 @@ const ExecFiles = struct {
     noinline fn readInterpreter(files: *ExecFiles) ExecError!void {
         const path = try interpreterOf(files.program.?.image) orelse return;
         const node = lookupFollowing(path) catch |e| return e;
-        files.interp_image = readFile(node) catch |e| return switch (e) {
+        files.interp_image = readFile(node, &files.interp_object) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => error.NotExecutable,
         };
@@ -2777,8 +2788,10 @@ const ExecFiles = struct {
             heap.allocator.free(file.image);
             if (file.argv_storage) |a| heap.allocator.free(a);
             if (file.argv) |a| heap.allocator.free(a);
+            if (file.object) |fo| filemap.put(fo);
         }
         if (files.interp_image) |i| heap.allocator.free(i);
+        if (files.interp_object) |fo| filemap.put(fo);
     }
 };
 
@@ -2806,7 +2819,13 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
     // The program's users and groups go on its stack as they are: an
     // `execve` keeps them (`AT_UID` and the rest, and `AT_SECURE`).
     const cred = credOf(p);
-    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image }, &p.limits, cred.uid, cred.gid, &img) catch |e| return switch (e) {
+    // The files mapped from their objects (`elf.loadAt`): the process one
+    // of their mappers before any of their pages is mapped in it (a
+    // process stays one until it ends, so one whose `execve` fails is
+    // only listed once too often).
+    if (file.object) |fo| try filemap.addMapper(fo, p);
+    if (files.interp_object) |fo| try filemap.addMapper(fo, p);
+    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object }, &p.limits, cred.uid, cred.gid, &img) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.TooLarge => error.TooLarge,
         error.ArgumentsTooLong => error.ArgumentsTooLong,
@@ -2980,6 +2999,9 @@ const ProgramFile = struct {
     argv: ?[][]const u8 = null,
     /// What `run_path` and `argv` point into, freed with the image.
     argv_storage: ?[]u8 = null,
+    /// The file's object in the page cache, held, if it has one
+    /// (`ExecFiles.interp_object`).
+    object: ?*filemap.FileObject = null,
 };
 
 /// `ExecFiles.readProgramAt` for a script (`first` starts with `#!`),
@@ -2991,23 +3013,27 @@ noinline fn readScript(files: *ExecFiles, first: []u8, path: []const u8, argv: [
     // lookup goes deep): it holds what was parsed and the image, no more.
     var parsed: Script = undefined;
     try parseScript(first, path, &parsed);
-    const image = readWhole(parsed.storage[0..parsed.interp_len]) catch |e| {
+    var object: ?*filemap.FileObject = null;
+    const image = readWhole(parsed.storage[0..parsed.interp_len], &object) catch |e| {
         heap.allocator.free(parsed.storage);
         return e;
     };
-    return scriptProgram(files, image, &parsed, argv);
+    return scriptProgram(files, image, object, &parsed, argv);
 }
 
 /// What `parseScript` makes of a script's first line.
 const Script = struct { storage: []u8, interp_len: usize, arg_len: usize };
 
 /// For `readScript`: the interpreter's `image` and arguments as the
-/// program of `files`; both freed if it cannot be.
-noinline fn scriptProgram(files: *ExecFiles, image: []u8, parsed: *const Script, argv: []const []const u8) ExecError!void {
+/// program of `files` (with its file's `object`, if any); all of them
+/// freed if it cannot be.
+noinline fn scriptProgram(files: *ExecFiles, image: []u8, object: ?*filemap.FileObject, parsed: *const Script, argv: []const []const u8) ExecError!void {
     errdefer heap.allocator.free(parsed.storage);
     errdefer heap.allocator.free(image);
+    errdefer if (object) |fo| filemap.put(fo);
     if (image.len >= 2 and image[0] == '#' and image[1] == '!') return error.NotExecutable; // one level, as on Linux
     files.program = try scriptArgs(image, parsed.storage, parsed.interp_len, parsed.arg_len, argv);
+    files.program.?.object = object;
 }
 
 /// The interpreter path and its argument of the script `first`, and the
@@ -3047,24 +3073,41 @@ noinline fn scriptArgs(image: []u8, storage: []u8, interp_len: usize, arg_len: u
 }
 
 /// The whole file at `path` (as the calling process's view shows it),
-/// symbolic links followed, on the heap.
-fn readWhole(path: []const u8) ExecError![]u8 {
+/// symbolic links followed, on the heap; its object as `readFile` gives.
+fn readWhole(path: []const u8, object: ?*?*filemap.FileObject) ExecError![]u8 {
     return readFile(lookupFollowing(path) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.FileNotFound,
-    });
+    }, object);
 }
 
 /// The whole file of `node`, which it releases, on the heap, if it may
-/// be run.
-fn readFile(node: vfs.Node) ExecError![]u8 {
+/// be run. With `object`, the file's object in the page cache too, held,
+/// if it has one (a file on a disk: `vfs.Ops.map_object`), for its
+/// segments to be mapped from (`elf.loadAt`); else null there, and they
+/// are copied.
+fn readFile(node: vfs.Node, object: ?*?*filemap.FileObject) ExecError![]u8 {
     defer vfs.release(&node);
     try checkExecutable(&node);
     const size = vfs.sizeOf(&node);
     const image = try heap.allocator.alloc(u8, size);
     errdefer heap.allocator.free(image);
     if (vfs.read(&node, 0, image) != size) return error.ReadFailed;
+    if (object) |out| out.* = objectOf(&node);
     return image;
+}
+
+/// `readFile`'s object of `node`, held; null if it has none, or it could
+/// not be made (the program is then copied, as from any other file).
+fn objectOf(node: *const vfs.Node) ?*filemap.FileObject {
+    const map = node.ops.map_object orelse return null;
+    const n = map(node) catch return null;
+    return filemap.of(&n);
+}
+
+/// The node of `object`, for `elf.loadAt`.
+fn objectNode(object: ?*filemap.FileObject) ?vfs.Node {
+    return if (object) |fo| filemap.node(fo) else null;
 }
 
 /// A program loaded into an address space of its own, ready to run: what
@@ -3124,7 +3167,7 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: *const Spaw
     regions.reserve(heap.allocator, IMAGE_REGIONS) catch return error.OutOfMemory;
     const image_limits_now = imageLimits(limits.*);
     var program: elf.Loaded = undefined;
-    const program_interp = try loadProgram(root, image, image_limits_now, options.randomize, regions, &program);
+    const program_interp = try loadProgram(root, image, image_limits_now, options.randomize, regions, options.program_object, &program);
     const loaded = &program;
 
     var stack_pages: [STACK_PAGES]u64 = undefined; // physical; [0] is the highest page
@@ -3144,7 +3187,7 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: *const Spaw
     var interp_pages: u64 = 0;
     if (program_interp) |path| {
         var interp: elf.Loaded = undefined;
-        try if (options.interp_image) |read| loadInterpreterImage(root, read, interp_limits, regions, mmap_top, &interp) else loadInterpreter(root, path, interp_limits, regions, mmap_top, &interp);
+        try if (options.interp_image) |read| loadInterpreterImage(root, read, interp_limits, regions, mmap_top, options.interp_object, &interp) else loadInterpreter(root, path, interp_limits, regions, mmap_top, &interp);
         first_entry = interp.entry;
         interp_base = interp.bias;
         interp_pages = interp.pages;

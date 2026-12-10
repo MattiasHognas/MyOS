@@ -301,7 +301,24 @@ pub fn handleFault(p: *Process, addr: u64, access: Access) FaultError!void {
     // memory that faults, where the kernel's stack is deepest.)
     var read: DiskRead = undefined;
     if (!try faultLocked(p, addr, access, &fresh, &read)) return;
+    if (read.object != null) return fillObject(&read);
     return fillFromDisk(p, addr, access, &read, &fresh);
+}
+
+/// Step 2 of "A page of a file on a disk" for a file's object
+/// (`filemap.zig`): its page read into the cache, the object's hold for
+/// the read given up; the instruction then runs again and finds it there.
+/// (A function of its own, with nothing in its frame: the read under it
+/// goes through the page cache to the filesystem, and through the
+/// filesystem's tree to the device's pages in the cache again, on top of
+/// a copy to or from user memory deep in a system call. `fillFromDisk`'s
+/// frame, 752 bytes in a Debug build, was under it.)
+noinline fn fillObject(want: *const DiskRead) FaultError!void {
+    const fo = want.object.?;
+    cpu.restoreInterrupts(1 << 9);
+    defer _ = cpu.saveAndDisableInterrupts();
+    defer filemap.put(fo);
+    return filemap.fill(fo, want.offset);
 }
 
 /// A page of a file on a disk that a fault has to read (step 1 of "A page
@@ -317,16 +334,10 @@ const DiskRead = struct {
     object: ?*filemap.FileObject = null,
 };
 
-/// Steps 2 and 3 of "A page of a file on a disk" (`handleFault`).
-fn fillFromDisk(p: *Process, addr: u64, access: Access, want: *const DiskRead, fresh: *?u64) FaultError!void {
+/// Steps 2 and 3 of "A page of a file on a disk" (`handleFault`), for a
+/// file without an object (that is `fillObject`).
+noinline fn fillFromDisk(p: *Process, addr: u64, access: Access, want: *const DiskRead, fresh: *?u64) FaultError!void {
     const page = addr & ~@as(u64, PAGE - 1);
-    if (want.object) |fo| {
-        cpu.restoreInterrupts(1 << 9);
-        const got = filemap.fill(fo, want.offset);
-        filemap.put(fo);
-        _ = cpu.saveAndDisableInterrupts();
-        return got;
-    }
     var node = want.node;
     // The program's thread waits for the disk here as it would in a read:
     // interrupts on, no lock held (the fault came with interrupts on).
@@ -402,6 +413,13 @@ noinline fn presentFault(p: *Process, region: *const vm_regions.Region, page: u6
     // cache's page is dirty from now on, then the entry writable (the
     // rule of `filemap.zig`).
     if (access.write and entry & vmm.FILE_MAP != 0 and entry & vmm.WRITABLE == 0) {
+        // A private mapping's: a copy of its own now, the cache's page
+        // left as it is (`privateFileFault`). Counted as the page it
+        // replaces was.
+        if (region.kind == .file) {
+            _ = vmm.copyFilePage(p.root, page) catch return error.OutOfMemory;
+            return;
+        }
         const fo = filemap.of(&nodeOf(region.backing)) orelse return error.BadAccess;
         filemap.markWrite(fo, region.fileOffset(page), vmm.entryAddress(entry)) catch return error.PastEnd;
         _ = vmm.allowFileWrite(p.root, page);
@@ -513,6 +531,7 @@ fn newPageFault(p: *Process, region: *const vm_regions.Region, page: u64, access
     if (region.kind == .file) {
         node = nodeOf(region.backing);
         file_offset = region.fileOffset(page);
+        if (filemap.of(&node)) |fo| return privateFileFault(p, region, page, access, fresh, read, &node, fo);
         if (node.ops.on_disk) {
             // Read without the lock (`handleFault`), the file held for it.
             if (!access.may_sleep) return error.BadAccess;
@@ -539,6 +558,53 @@ fn newPageFault(p: *Process, region: *const vm_regions.Region, page: u64, access
     var tables: usize = 0;
     vmm.mapCounting(p.root, page, phys, pteFlags(region.prot), &tables) catch |e| {
         pmm.free(phys);
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.AlreadyMapped => false,
+        };
+    };
+    p.pages += 1 + tables;
+    return false;
+}
+
+/// A fault in a private mapping of a file's object (`filemap.zig`), under
+/// the lock, for a page not there yet: the cache's page, mapped read-only
+/// (`vmm.FILE_MAP` without `SHARED_MAP`), so that every process mapping
+/// the file has the one copy until it writes; for a write, a copy of it
+/// of the process's own at once. If the cache does not have it, a
+/// `DiskRead` to have it read without the lock, after which the
+/// instruction runs again. A write later to a page mapped so copies it
+/// (`presentFault`). What `read` and `write` do to the file is seen
+/// through the page until it is copied, and a page past a cut is taken
+/// out (`filemap.shrink`), as on Linux.
+noinline fn privateFileFault(p: *Process, region: *const vm_regions.Region, page: u64, access: Access, fresh: *?u64, read: *DiskRead, node: *const vfs.Node, fo: *filemap.FileObject) FaultError!bool {
+    const offset = region.fileOffset(page);
+    const cached = (filemap.mapPage(fo, offset, false) catch |e| return switch (e) {
+        error.PastEnd => error.PastEnd,
+        error.OutOfMemory => error.OutOfMemory, // as many owners as can be counted
+    }) orelse {
+        if (!access.may_sleep) return error.BadAccess;
+        filemap.get(fo); // given up by `fillFromDisk`
+        read.* = .{ .node = node.*, .offset = offset, .file = region.backing.file, .object = fo };
+        return true;
+    };
+    var phys = cached;
+    var flags = pteFlags(region.prot);
+    if (access.write) {
+        // Written at once: a copy of the process's own.
+        phys = fresh.* orelse pmm.alloc() orelse {
+            pmm.release(cached);
+            return error.OutOfMemory;
+        };
+        fresh.* = null;
+        @memcpy(pmm.physToVirt(phys)[0..PAGE], pmm.physToVirt(cached)[0..PAGE]);
+        pmm.release(cached);
+    } else {
+        flags = (flags & ~vmm.WRITABLE) | vmm.FILE_MAP;
+    }
+    var tables: usize = 0;
+    vmm.mapCounting(p.root, page, phys, flags, &tables) catch |e| {
+        pmm.release(phys);
         return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.AlreadyMapped => false,
@@ -596,6 +662,13 @@ pub fn denyFileWrites(p: *Process, ctx: u64, offset: u64) void {
     }
 }
 
+/// Whether `r` is a region of a mapping of the file's object `ctx`
+/// (`filemap.zig`): a shared one, or a private one, whose pages not
+/// written are the cache's (`privateFileFault`).
+fn ofObject(r: *const vm_regions.Region, ctx: u64) bool {
+    return r.hasOffset() and r.backing.file[1] == ctx and filemap.isObjectNode(r.backing.file[2]);
+}
+
 /// For `filemap.zig`: the entries of `p` that map pages of the object
 /// `ctx` at `from` (a page's start) and after it taken out, flushed and
 /// let go of (the file was cut short). The regions stay: a touch there
@@ -604,7 +677,7 @@ pub fn zapFilePages(p: *Process, ctx: u64, from: u64) void {
     const held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
     for (p.mem.regions.items()) |r| {
-        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (!ofObject(&r, ctx)) continue;
         const len = r.end - r.start;
         if (r.backing.offset + len <= from) continue;
         const skip = if (from > r.backing.offset) from - r.backing.offset else 0;
@@ -620,7 +693,7 @@ pub fn fileUsed(p: *Process, ctx: u64, offset: u64) bool {
     defer p.mem.lock.release(held);
     var used = false;
     for (p.mem.regions.items()) |r| {
-        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (!ofObject(&r, ctx)) continue;
         if (offset < r.backing.offset or offset - r.backing.offset >= r.end - r.start) continue;
         if (vmm.fileUsed(p.root, r.start + (offset - r.backing.offset))) used = true;
     }
@@ -630,14 +703,17 @@ pub fn fileUsed(p: *Process, ctx: u64, offset: u64) bool {
 /// For `filemap.zig`: the entries of `p` that map the page at `offset` of
 /// the object `ctx` taken out, flushed and let go of (the cache wants the
 /// page back). The regions stay: a touch there faults, and maps the page
-/// again from the cache or from the file.
+/// again from the cache or from the file. A private mapping's copy of the
+/// page (written to) is the process's own, and stays.
 pub fn zapFilePage(p: *Process, ctx: u64, offset: u64) void {
     const held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
     for (p.mem.regions.items()) |r| {
-        if (r.kind != .shared or r.backing.file[1] != ctx) continue;
+        if (!ofObject(&r, ctx)) continue;
         if (offset < r.backing.offset or offset - r.backing.offset >= r.end - r.start) continue;
         const va = r.start + (offset - r.backing.offset);
+        const entry = vmm.leafEntry(p.root, va) orelse continue;
+        if (entry & vmm.FILE_MAP == 0) continue;
         releasePages(p, va, va + PAGE);
     }
 }
@@ -819,27 +895,39 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
         share_node = memfd.node(anon_object.?);
         may_write = true;
     }
-    return mmapPlace(p, hint, len, prot, flags, &share_node, may_write, file);
+    return mmapPlace(p, hint, len, prot, flags, &share_node, may_write, file, if (shared) null else object);
 }
 
 /// `mmap`'s checks of the file `file` (null: no descriptor) for a mapping
 /// of `len` bytes; for a shared mapping, the node whose pages it maps
-/// (`share_node`), whether it may write them and the file's object, if
-/// it has one, held. An error number, or null.
+/// (`share_node`), whether it may write them; for either, the file's
+/// object, if it has one, held (a private mapping maps the cache's pages
+/// until it writes: `privateFileFault`). An error number, or null.
 fn mmapFile(p: *Process, file: ?FileMap, len: u64, prot: Prot, shared: bool, share_node: *?vfs.Node, may_write: *bool, object: *?*filemap.FileObject) ?u64 {
     const f = file orelse return abi.err(.BADF);
     if (f.offset % PAGE != 0) return abi.err(.INVAL);
     if (f.offset > MAP_MAX or len > MAP_MAX - f.offset) return abi.err(.INVAL); // Linux: EOVERFLOW
-    if (shared and f.node.ops.map_object != null) {
-        // A file on a disk: the cache's pages, through its object; this
-        // process one of its mappers before any of them is mapped here.
-        if (prot.write and !f.writable) return abi.err(.ACCES);
-        const n = f.node.ops.map_object.?(&f.node) catch |e| return abi.err(if (e == error.Io) .IO else .NOMEM);
-        object.* = filemap.of(&n).?;
-        filemap.addMapper(object.*.?, p) catch return abi.err(.NOMEM);
-        may_write.* = f.writable;
-        share_node.* = n;
-    } else if (shared and vfs.canMapShared(&f.node)) {
+    // A file on a disk: the cache's pages, through its object; this
+    // process one of its mappers before any of them is mapped here. (A
+    // file of an overlay whose layer has no objects says `Invalid`: its
+    // pages are then mapped as any other file's.)
+    const has_object = f.node.ops.map_object != null and !(shared and prot.write and !f.writable);
+    if (has_object) {
+        if (f.node.ops.map_object.?(&f.node)) |n| {
+            object.* = filemap.of(&n).?;
+            filemap.addMapper(object.*.?, p) catch return abi.err(.NOMEM);
+            if (shared) {
+                may_write.* = f.writable;
+                share_node.* = n;
+            }
+            return null;
+        } else |e| switch (e) {
+            error.Invalid => {},
+            error.Io => return abi.err(.IO),
+            else => return abi.err(.NOMEM),
+        }
+    }
+    if (shared and vfs.canMapShared(&f.node)) {
         // One that may write needs a descriptor open for writing, and (a
         // memory file) no seal against it.
         if (prot.write and !f.writable) return abi.err(.ACCES);
@@ -860,7 +948,7 @@ fn mmapFile(p: *Process, file: ?FileMap, len: u64, prot: Prot, shared: bool, sha
 }
 
 /// `mmap` once what it maps is known: the mapping placed, under the lock.
-fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_node: *const ?vfs.Node, may_write: bool, file: ?FileMap) u64 {
+fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_node: *const ?vfs.Node, may_write: bool, file: ?FileMap, private_object: ?*filemap.FileObject) u64 {
     const anonymous = flags & abi.MAP.ANONYMOUS != 0;
     const fixed = flags & (abi.MAP.FIXED | abi.MAP.FIXED_NOREPLACE) != 0;
     if (fixed and !mappable(hint, len)) return abi.err(if (hint % PAGE != 0) .INVAL else .NOMEM);
@@ -893,13 +981,16 @@ fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_nod
     } else if (anonymous) {
         p.mem.regions.add(heap.allocator, addr, len, prot, .anon) catch |e| return mapError(e);
     } else {
-        // A private mapping: its pages copied from the file when touched
+        // A private mapping: of a file with an object, the cache's pages
+        // until it writes one (`privateFileFault`), the region holding
+        // the object; else its pages copied from the file when touched
         // (from a file on a disk, read without the lock: `handleFault`).
         // A counted file's mapping holds it (a memory object, a file of a
         // volume), so that it is there to be read from while the mapping
         // is.
         const f = file.?;
-        const backing: vm_regions.Backing = .{ .file = .{ f.node.size, f.node.ctx, @intFromPtr(f.node.ops) }, .offset = f.offset, .counted = f.node.ops.hold_map != null };
+        const n = if (private_object) |fo| filemap.node(fo) else f.node;
+        const backing: vm_regions.Backing = .{ .file = .{ n.size, n.ctx, @intFromPtr(n.ops) }, .offset = f.offset, .counted = n.ops.hold_map != null };
         p.mem.regions.addBacked(heap.allocator, addr, len, prot, .file, backing) catch |e| return mapError(e);
     }
     return addr;
