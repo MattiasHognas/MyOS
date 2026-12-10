@@ -1,4 +1,4 @@
-//! What the network programs (`nc`, `curl`) read as text: an IPv4
+//! What the network programs (`nc`, `userland`) read as text: an IPv4
 //! address, a port, an `http://` address, and the head of an HTTP answer.
 //! No system calls: tested on the host (`tests/host/net_text_test.zig`).
 

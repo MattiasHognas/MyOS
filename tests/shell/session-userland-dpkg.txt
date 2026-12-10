@@ -33,19 +33,18 @@
 # configured by Debian's own dpkg in the tree, apt's sources written,
 # and the volume's link made; MyOS's own root still (no dpkg there,
 # nothing mounted in the tree); then once more, which has nothing to do.
-curl -f http://10.0.2.2:@PORT@/file/seed.list > /tmp/seed.list
 echo not-the-trees > /root/kept-file
 echo myos-own > /etc/myos-own-file
 mkdir -p /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d /var/lib/myos/userlands/debian/tmp
 echo 'pre-invoke=a="$DPKG_HOOK_ACTION"; if { [ "$a" = unpack ] || [ "$a" = configure ]; } && [ ! -e /tmp/session-cut-$a ]; then : > /tmp/session-cut-$a; echo dpkg-held-in-$a > /dev/console; n=0; while [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done; fi' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-cut
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list
 #until dpkg-held-in-unpack
 \x03
 echo cut-status $?
 ps
 cat /proc/mounts
 ls /var/lib/myos
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list
 #until dpkg-held-in-configure
 \x03
 echo configure-cut-status $?
@@ -55,10 +54,10 @@ ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
 ls /var/lib/myos/userlands/debian/usr/sbin/start-stop-daemon.REAL
 rm /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-cut /var/lib/myos/userlands/debian/tmp/session-cut-unpack /var/lib/myos/userlands/debian/tmp/session-cut-configure
 echo 'pre-invoke=if [ ! -e /tmp/session-held ]; then : > /tmp/session-held; echo dpkg-holds-the-tree > /dev/console; fi; n=0; while [ ! -e /tmp/session-go ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-hold
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list > /tmp/third.log 2>&1 &
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list > /tmp/third.log 2>&1 &
 #until dpkg-holds-the-tree
 \x0d
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list
 echo beside-status $?
 userland remove debian --yes
 echo remove-beside-status $?
@@ -73,6 +72,6 @@ ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
 ls /var/lib/myos/userlands/debian/proc
 cat /proc/mounts
 ps
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/seed.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list
 echo again-status $?
 exit 0

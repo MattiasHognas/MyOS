@@ -1,7 +1,7 @@
 //! A file fetched over plain HTTP: what `userland` (`app/bin/userland.zig`)
-//! brings Debian's packages with. Not `curl`'s (`app/bin/curl.zig`, which
-//! the real `curl` replaces): this one streams a body to whatever takes
-//! it, follows redirects and gives up on a server that stops sending.
+//! brings Debian's packages and its lists with: it streams a body to
+//! whatever takes it, follows redirects and gives up on a server that
+//! stops sending.
 //!
 //! It asks with HTTP/1.0, so the answer is never in chunks: its body is
 //! as long as its `Content-Length` says, or, without one, ends when the

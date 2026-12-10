@@ -73,7 +73,8 @@
 //! One `userland install` works in a tree at a time (`lockTree`).
 //!
 //! `--archive URL` fetches from another copy of the archive (the tests'
-//! server), `--list FILE` takes another list, `--root DIR` another tree
+//! server), `--list FILE` takes another list (or `--list URL`, fetched
+//! as the packages are), `--root DIR` another tree
 //! (the program runs on the host too, for trying it there).
 //!
 //! Run where Debian is the userland already (its `dpkg` is at
@@ -143,7 +144,7 @@ const deb = @import("deb");
 const http = @import("http_get");
 
 const USAGE =
-    "usage: userland install debian [--archive URL] [--list FILE] [--root DIR]\n" ++
+    "usage: userland install debian [--archive URL] [--list FILE|URL] [--root DIR]\n" ++
     "       userland remove debian [--yes] [--root DIR]\n";
 const DEFAULT_ROOT = "/var/lib/myos/userlands/debian";
 const ARCHIVES = "var/cache/apt/archives";
@@ -330,8 +331,10 @@ fn install(args: Args) u8 {
     return 0;
 }
 
-/// A list given by `--list`.
+/// A list given by `--list`: a file, or an address it is fetched from
+/// (`http://`, as the packages are).
 fn readList(path: [*:0]const u8) ?[]const u8 {
+    if (std.mem.indexOf(u8, u.span(path), "://") != null) return fetchList(u.span(path));
     const fd = u.open(path, u.O.RDONLY | u.O.CLOEXEC, 0);
     if (u.isErr(fd)) {
         u.complain("userland", u.span(path), fd);
@@ -351,6 +354,36 @@ fn readList(path: [*:0]const u8) ?[]const u8 {
     }
     u.print(2, "userland: {s}: longer than {d} bytes\n", .{ u.span(path), LIST_MAX });
     return null;
+}
+
+/// What a list fetched by `--list` is written to: `list_buf`.
+const ListSink = struct {
+    have: usize = 0,
+
+    pub fn begin(_: *ListSink, length: ?u64) bool {
+        return if (length) |n| n <= LIST_MAX else true;
+    }
+
+    pub fn write(s: *ListSink, bytes: []const u8) bool {
+        if (bytes.len > list_buf.len - s.have) return false;
+        @memcpy(list_buf[s.have..][0..bytes.len], bytes);
+        s.have += bytes.len;
+        return true;
+    }
+};
+
+/// A list given by `--list` as an address.
+fn fetchList(url: []const u8) ?[]const u8 {
+    var sink: ListSink = .{};
+    _ = client.get(url, &sink) catch |e| {
+        switch (e) {
+            error.Sink => u.print(2, "userland: {s}: longer than {d} bytes\n", .{ url, LIST_MAX }),
+            error.Status => u.print(2, "userland: {s}: the server answers {d}\n", .{ url, client.status }),
+            else => u.print(2, "userland: {s}: {s}\n", .{ url, describe(e) }),
+        }
+        return null;
+    };
+    return list_buf[0..sink.have];
 }
 
 // ---------------------------------------------------------------------------

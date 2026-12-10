@@ -1539,10 +1539,8 @@ Next free id: PROG-39
     suite's glibc, .NET and Rust programs, `script`, tmux) run on the
     seed's C library.
   - The real `curl` is installed by `apt` and tested against the host's
-    servers in CI, over TLS too (decided 2026-12-07 as the first case).
-    What that leaves: `app/bin/curl.zig` (HTTP/1.0 GETs, no TLS) goes,
-    once nothing at MyOS's own prompt, before Debian is there, needs it
-    (the scenarios fetch their lists with it). Decide then whether
+    servers in CI, over TLS too (decided 2026-12-07 as the first case);
+    MyOS's own `curl` is gone (2026-12-10). Left to decide: whether
     `ping` and `nc` go the same way (`iputils-ping`, `netcat-openbsd`;
     PROG-3) or stay as tools an image without a C library still has.
   - Decided 2026-12-07: as early as it can be, so that fetching,

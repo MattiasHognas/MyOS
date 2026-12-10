@@ -54,8 +54,8 @@ echo after-background
 # shell puts its own settings back, so the next line is echoed.
 /test/noecho
 echo typed-after-noecho
-# The network programs, over the loopback address: nc both ways, and
-# curl against an answer written by hand and served by nc.
+# The network programs, over the loopback address: nc both ways, and nc
+# asking with HTTP for an answer written by hand and served by nc.
 echo served-over-tcp > /tmp/served
 nc -l 7070 < /tmp/served > /tmp/got &
 #wait 1
@@ -64,12 +64,10 @@ cat /tmp/got
 echo 'HTTP/1.0 200 OK' > /tmp/answer; echo 'Content-Type: text/plain' >> /tmp/answer; echo >> /tmp/answer; echo page-over-http >> /tmp/answer
 nc -l 7071 < /tmp/answer > /tmp/asked &
 #wait 1
-curl -i http://127.0.0.1:7071/some/page
+echo 'GET /some/page HTTP/1.0' | nc 127.0.0.1 7071
 head -n 1 /tmp/asked
-curl http://127.0.0.1:7072/
-echo curl-status $?
-curl https://127.0.0.1/
-echo curl-status $?
+nc 127.0.0.1 7072 < /dev/null
+echo refused-status $?
 nc a..b 80
 ping -c 2 localhost
 echo ping-status $?

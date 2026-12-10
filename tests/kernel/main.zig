@@ -656,7 +656,7 @@ fn nameLookup() TestError!void {
     }
     try check(helpers.networkTcpSettled());
     // And the system's own programs, with their own small resolver.
-    try expectChecks("name lookup (ping, curl)", helpers.resolveByOwnPrograms());
+    try expectChecks("name lookup (ping, nc)", helpers.resolveByOwnPrograms());
     try check(helpers.networkTcpSettled());
 }
 

@@ -1441,17 +1441,15 @@ run_scenario() {
             expect_line '^or-branch$'
             expect_line '^and-branch$'
             expect_line '^single \$HOME double /root$'
-            # nc and curl over the loopback address.
+            # nc over the loopback address, an HTTP request among it.
             expect_line '^served-over-tcp$'
             expect_line '^sent-by-the-client$'
             expect_line '^HTTP/1.0 200 OK$'
             expect_line '^Content-Type: text/plain$'
             expect_line '^page-over-http$'
             expect_line '^GET /some/page HTTP/1.0'
-            expect_line '^curl: failed to connect to 127.0.0.1 port 7072: Connection refused$'
-            expect_line '^curl-status 7$'
-            expect_line '^curl: only http:// is spoken here'
-            expect_line '^curl-status 3$'
+            expect_line '^nc: 127\.0\.0\.1: Connection refused$'
+            expect_line '^refused-status 1$'
             expect_line '^nc: a\.\.b: Name or service not known$'
             # ping: two requests to ourselves (by the name /etc/hosts has for us), both answered.
             expect_line '^64 bytes from 127\.0\.0\.1: icmp_seq=1 time=[0-9]+\.[0-9]{3} ms$'
@@ -1663,6 +1661,9 @@ run_scenario() {
             userland_first=$(cat "$out/userland/first-status" 2>/dev/null || echo none)
             [[ "$userland_first" == 1 ]] || fail "the first boot ended with QEMU exit status $userland_first, expected 1"
             log="$out/userland/serial-clean.log"
+            # A list the host does not have: refused before anything is done.
+            expect_line "^userland: http://10\\.0\\.2\\.2:[0-9]+/file/no-such\\.list: the server answers 404\$"
+            expect_line '^no-list-status 1$'
             # The wrong list: the two right packages fetched and kept,
             # the third refused, nothing unpacked.
             expect_line '^userland: fetched alpha_1\.0_amd64\.deb \([0-9]+ KiB\)$'

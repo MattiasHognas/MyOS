@@ -2,8 +2,10 @@
 # prompt, the test disk's state partition laid over the root: `userland
 # install debian` against a copy of Debian's archive the host serves
 # (`net-peer --serve`, at the port put in for @PORT@), with three tiny
-# packages made by the script, one for each compression. First a list
-# whose last checksum is wrong: refused, nothing unpacked, the two right
+# packages made by the script, one for each compression; each list is
+# fetched by `userland` itself (`--list` with an address). First a list
+# the host does not have: refused, nothing done; then one whose last
+# checksum is wrong: refused, nothing unpacked, the two right
 # ones kept; then the right list, which fetches only the third and
 # unpacks all three, and then fails as it must: these three are no
 # Debian, so the tree has no dpkg to install them with, what was done is
@@ -18,13 +20,13 @@
 # answers are typed a key at a time (`\x6e` is n, `\x79` y, `\x0d`
 # Enter): the question is no prompt of the shell's. As
 # tests/shell/session.txt.
-curl -f http://10.0.2.2:@PORT@/file/wrong.list > /tmp/wrong.list
-curl -f http://10.0.2.2:@PORT@/file/good.list > /tmp/good.list
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/wrong.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/no-such.list
+echo no-list-status $?
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/wrong.list
 echo refused-status $?
 ls /var/lib/myos/userlands/debian/usr
 ls /var/lib/myos/userlands/debian/var/cache/apt/archives
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/good.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
 echo installed-status $?
 ls -l /var/lib/myos
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/alpha
@@ -33,7 +35,7 @@ cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
 cat /var/lib/myos/userlands/debian/bin/gamma-tool
 cat /var/lib/myos/userlands/debian/var/lib/dpkg/arch
 ls /var/lib/myos/userlands/debian/var/lib/dpkg
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/good.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
 echo again-status $?
 echo not-the-trees > /root/kept-file
 userland remove debian
@@ -52,7 +54,7 @@ ls /var/lib/myos/userlands/debian.removing
 cat /root/kept-file
 userland remove debian --yes
 echo gone-status $?
-userland install debian --archive http://10.0.2.2:@PORT@/ --list /tmp/good.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
 echo anew-status $?
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
 exit 0

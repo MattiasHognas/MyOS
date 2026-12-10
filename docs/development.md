@@ -183,7 +183,7 @@ window. Keys come from the QEMU window (PS/2 keyboard) and from the serial
 line (your terminal). `init` starts the shell (`/bin/sh`): pipelines,
 redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `export` and `exit` built in, and `ls`, `cat`, `echo`, `mkdir`, `rm`,
-`ps`, `wc`, `head`, `nc`, `curl`, `ping` and the rest in `/usr/bin` (`app/bin/`). When
+`ps`, `wc`, `head`, `nc`, `ping` and the rest in `/usr/bin` (`app/bin/`). When
 the shell ends, `init` starts a new one. Variables that last go in
 `/etc/environment` or `~/.profile`
 ([where a variable is put](architecture.md#where-a-variable-is-put)).
@@ -2125,8 +2125,9 @@ $ reboot
   ```
 
   `--archive URL` fetches from another copy of the archive, `--list
-  FILE` by another list. With the image's list, from this host
-  (2026-12-09): the 69 packages (29,549 KiB) fetched in 4.2 s, and
+  FILE` by another list (`--list URL` fetches it first, as the
+  packages are fetched: the tests' lists come so). With the image's
+  list, from this host (2026-12-09): the 69 packages (29,549 KiB) fetched in 4.2 s, and
   3,101 files (103 MiB), 2,036 directories and 156 symbolic links
   unpacked in 1.4 s. That is more than the seed's tree, which was made
   with `dpkg`'s `path-exclude` (no manuals, documentation or
