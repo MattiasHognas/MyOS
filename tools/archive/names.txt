@@ -9,3 +9,7 @@ man-db
 python3-minimal
 openssh-client
 vim-tiny
+sudo
+dbus-daemon
+dbus-tests
+libglib2.0-0t64

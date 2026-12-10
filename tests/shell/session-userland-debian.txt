@@ -6,7 +6,12 @@
 # one more package (the scenario's tiny `alpha`, fetched from the host at
 # the port put in for @PORT@ with MyOS's own curl, which Debian's tree
 # does not hide) is installed by apt and runs; the machine's own name is
-# in /etc/hosts; user 0 becomes `nobody` through Debian's `su` (its user,
+# in /etc/hosts; the tests' self-contained .NET program (`dotnet publish
+# -r linux-x64 --self-contained`, /fixtures/dotnet-hello-app in the image,
+# which Debian's tree does not hide) runs under Debian's own C library,
+# whose package owns the dynamic loader it starts with (its input not the
+# terminal: .NET writes the keypad mode to its input where that is one);
+# user 0 becomes `nobody` through Debian's `su` (its user,
 # real user, group and groups), which gets user 0 back neither by
 # `setpriv` nor by the set-user-ID `su`, with no password to give; Debian's
 # `setpriv` shows user 0's capabilities, drops one from the bounding set,
@@ -31,6 +36,9 @@ apt-get install -y -qq /tmp/alpha_1.0_amd64.deb >/tmp/alpha.log 2>&1; echo insta
 alpha-tool
 dpkg -s alpha | grep '^Status'
 getent hosts myos
+GREETING='hi dotnet on debian' /fixtures/dotnet-hello-app/hello on debian </dev/null >/tmp/dotnet.log 2>&1; echo dotnet-status=$?
+grep -E '^(hello from dotnet|GREETING=)' /tmp/dotnet.log
+dpkg -S "$(readlink -f /lib64/ld-linux-x86-64.so.2)"
 su -s /bin/sh -c 'echo su-ids $(id -u) $(id -ru) $(id -g) $(id -G); setpriv --reuid=0 true 2>/dev/null; echo regain=$?; su -c true root </dev/null >/dev/null 2>&1; echo su-back=$?' nobody; echo su=$?
 echo after-su $(id -u)
 setpriv --dump 2>&1 | grep -E '^(setpriv|no_new_privs|Ambient capabilities|Capability bounding set|Securebits|Parent death signal):'

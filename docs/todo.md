@@ -869,9 +869,9 @@ Next free id: NET-26
   which asks the bus for a connection's user, process and groups:
   `SO_PEERCRED`, `SO_PEERGROUPS`) run under MyOS. Its packages
   (`dbus-tests`, `dbus-daemon`, `libglib2.0-0t64` and what they need)
-  are not in the archive CI's `apt` installs from
-  (`tools/archive/packages.list`), and adding them changes that
-  artifact: mine to decide.
+  are in the archive CI's `apt` installs from since 2026-12-10
+  (`tools/archive/names.txt`; installed once that archive is pinned),
+  and nothing runs the test yet.
   - *Done when*: the test passes in a scenario, from the archive.
 
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
@@ -1257,10 +1257,10 @@ Linux) or the view's (said in one place).
   boot into the installed Debian shows Debian's set-user-ID `su` (VIEW-16,
   session-userland-apt.txt): a user who is not user 0 becomes user 0
   and another user with their passwords and is refused with a wrong
-  one. What it does not do yet: `sudo` is not in the packages the
-  scenario installs (tools/archive/names.txt), so no one gets user 0
-  through a `sudoers` line.
-  - *Done when*: the scenario installs `sudo` (a change of the archive),
+  one. What it does not do yet: `sudo` is installed (in the archive
+  since 2026-12-10, tools/archive/names.txt, in the ReleaseSafe run)
+  and nothing uses it, so no one gets user 0 through a `sudoers` line.
+  - *Done when*: the scenario uses the installed `sudo`,
     makes a user who may use it and one who may not, and shows the
     first get user 0 through `sudo` and the second refused.
 - [ ] **VIEW-23 LTP's cases for the set-user-ID and set-group-ID bits**:
@@ -2039,7 +2039,9 @@ Next free id: TEST-17
   fetch (`Debug::pkgAcquire::Worker`), each boot's part of the server's
   log (`served.log`, with a line for a connection that brought no
   request or whose answer could not be sent), and the Debian boot's
-  frames (`net.pcap`) when that boot fails. Then find the cause there.
+  frames (`net.pcap`) when that boot fails; a failed CI job uploads
+  them as `userland-net-<mode>` (the pcap cut to the frames' headers).
+  Then find the cause there.
   One candidate is closed (2026-12-09, NET-21): a local port taken again
   to the same peer within its TIME-WAIT, which QEMU's user networking
   may answer with a reset; `connect` now walks the range per peer as
