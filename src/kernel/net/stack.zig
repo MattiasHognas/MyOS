@@ -1937,10 +1937,12 @@ pub fn procNetTcp(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
     try list.appendSlice(allocator, "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n");
     var line: [128]u8 = undefined;
     for (entries[0..n], 0..) |e, i| {
-        const text = std.fmt.bufPrint(&line,
+        const text = std.fmt.bufPrint(
+            &line,
             \\{d: >3}: {X:0>8}:{X:0>4} {X:0>8}:{X:0>4} {X:0>2} 00000000:00000000 00:00000000 00000000 {d: >7} {d: >8} {d} 1 0000000000000000 100 0 0 10 0
             \\
-            , .{ i, @byteSwap(e.local), e.local_port, @byteSwap(e.remote), e.remote_port, e.state, 0, 0, e.inode },
+        ,
+            .{ i, @byteSwap(e.local), e.local_port, @byteSwap(e.remote), e.remote_port, e.state, 0, 0, e.inode },
         ) catch unreachable; // a line is some 110 bytes
         try list.appendSlice(allocator, text);
     }
@@ -3307,7 +3309,7 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
     for (conns[0..conns_top]) |*cn| {
         if (!cn.used) continue;
         used += 1;
-        by_state[@intFromEnum(cn.c.state)] += 1;
+        by_state[@backingInt(cn.c.state)] += 1;
         orphans += @intFromBool(cn.orphan);
         dead += @intFromBool(cn.dead);
         timed_wait += @intFromBool(cn.in_tw);
@@ -3317,8 +3319,8 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
         if (by_state[i] != 0) print("  {s}: {d}\n", .{ @tagName(s), by_state[i] });
     }
     print("  cookies sent {d} taken {d}; TIME-WAIT recycled {d} reopened {d}; due {}, timer at {d} ms (now {d})\n", .{
-        tcp_stats.cookies_sent,      tcp_stats.cookies_taken, tcp_stats.time_wait_recycled, tcp_stats.time_wait_reopened,
-        tcp_due.load(.monotonic), tcp_armed_at,             nowMs(),
+        tcp_stats.cookies_sent,   tcp_stats.cookies_taken, tcp_stats.time_wait_recycled, tcp_stats.time_wait_reopened,
+        tcp_due.load(.monotonic), tcp_armed_at,            nowMs(),
     });
     for (&net_cpus, 0..) |*slot, i| {
         const q = @atomicLoad(?*NetCpu, slot, .acquire) orelse continue;

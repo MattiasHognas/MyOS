@@ -2419,8 +2419,10 @@ this is the cost of the new paths where they are not taken.
   the roadmap (those are for [the roadmap](todo.md), the documents and
   commits) and has no lines or frames of dashes: a heading is a plain
   comment line.
-- **Formatting**: run `zig fmt src app tests build.zig`; `zig fmt --check` on the
-  same paths should report nothing.
+- **Formatting**: run `zig fmt src app tests tools build.zig`; `zig fmt --check`
+  on the same paths reports nothing, and CI checks it. (`zig fmt` also
+  brings built-ins up to date, `@intFromEnum` to `@backingInt`: keep a
+  formatting change in a commit of its own.)
 - **Logging**: use `std.log.scoped(.subsystem)` for diagnostics; `root.print` only
   for real console output. Use `assert.check(.subsystem, ok, fmt, args)` for
   invariants, not `std.debug.assert`.

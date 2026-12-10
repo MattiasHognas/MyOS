@@ -764,8 +764,8 @@ pub fn peerName(s: *Socket) ?Name {
 /// told once.
 pub fn takeError(s: *Socket) u16 {
     if (s.netlink != null) return 0;
-    if (s.unix) |u| return if (kunix.takeError(u)) @intFromEnum(E.CONNRESET) else 0;
-    if (s.udp) |u| return if (stack.udpPendingError(u, true)) @intFromEnum(E.CONNREFUSED) else 0;
+    if (s.unix) |u| return if (kunix.takeError(u)) @backingInt(E.CONNRESET) else 0;
+    if (s.udp) |u| return if (stack.udpPendingError(u, true)) @backingInt(E.CONNREFUSED) else 0;
     settle(s);
     if (s.state.load(.acquire) == .connected) {
         if (stack.tcpStatus(s.conn.?).failed) |why| {

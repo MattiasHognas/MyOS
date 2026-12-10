@@ -82,7 +82,7 @@ fn addPartitions(disk: *const blk.Device) void {
         var type_text: [36]u8 = undefined;
         var label: [gpt.MAX_NAME]u8 = undefined;
         log.info("{s}: blocks {d}..{d} ({d} MiB) \"{s}\" type {s}", .{
-            dev.name,                         p.first_lba, p.last_lba, mib(p.blocks(), disk.block_size), printable(p.name(), &label),
+            dev.name,                              p.first_lba, p.last_lba, mib(p.blocks(), disk.block_size), printable(p.name(), &label),
             gpt.guidText(p.type_guid, &type_text),
         });
     }

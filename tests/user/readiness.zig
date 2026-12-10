@@ -308,7 +308,7 @@ fn tcp() void {
         until(p[1], IN);
         _ = lib.close(p[1]);
         until(p[0], ERR);
-        expect(soError(p[0]) == @intFromEnum(abi.E.CONNRESET), 42);
+        expect(soError(p[0]) == @backingInt(abi.E.CONNRESET), 42);
         says(p[0], IN | OUT | HUP | RDHUP, 43);
         _ = lib.close(p[0]);
     }
@@ -324,7 +324,7 @@ fn tcp() void {
         if (begun == lib.err(.INPROGRESS)) {
             until(s, ERR);
             says(s, IN | OUT | ERR | HUP | RDHUP, 45);
-            expect(soError(s) == @intFromEnum(abi.E.CONNREFUSED), 46);
+            expect(soError(s) == @backingInt(abi.E.CONNREFUSED), 46);
         }
         says(s, IN | OUT | HUP | RDHUP, 47);
         _ = lib.close(s);
@@ -357,7 +357,7 @@ fn udp() void {
     expect(connect(w, port) == 0 and send(w, "x") == 1, 61);
     until(w, ERR);
     says(w, OUT | ERR, 62);
-    expect(soError(w) == @intFromEnum(abi.E.CONNREFUSED), 63);
+    expect(soError(w) == @backingInt(abi.E.CONNREFUSED), 63);
     says(w, OUT, 64);
     _ = lib.close(w);
 }
@@ -395,7 +395,7 @@ fn unixStream() void {
         put(p[0], "x");
         _ = lib.close(p[1]);
         says(p[0], IN | OUT | ERR | HUP | RDHUP, 81);
-        expect(soError(p[0]) == @intFromEnum(abi.E.CONNRESET), 82);
+        expect(soError(p[0]) == @backingInt(abi.E.CONNRESET), 82);
         says(p[0], IN | OUT | HUP | RDHUP, 83);
         _ = lib.close(p[0]);
         const q = unixPair(SOCK.STREAM);

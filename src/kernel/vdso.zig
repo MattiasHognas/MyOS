@@ -84,6 +84,6 @@ pub fn update() void {
     v.mult = st.mult;
     v.shift = st.shift;
     v.realtime_offset = st.realtime_offset;
-    v.getcpu = @intFromEnum(@import("../arch/x86_64/percpu.zig").getcpuMode());
+    v.getcpu = @backingInt(@import("../arch/x86_64/percpu.zig").getcpuMode());
     @atomicStore(u32, &v.seq, seq +% 2, .seq_cst);
 }

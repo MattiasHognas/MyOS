@@ -270,6 +270,9 @@ jobs:
           path: .zig-cache
           key: zig-build-${{ runner.os }}-host-${{ hashFiles('tools.versions', 'build.zig') }}
 
+      - name: Formatting
+        run: zig fmt --check src app tests tools build.zig
+
       - name: Host unit tests
         run: zig build test-host --summary all
 

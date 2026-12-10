@@ -517,7 +517,7 @@ test "elf image: findSection returns null for an absent name" {
 }
 
 test "elf image: findSection returns null for a malformed table" {
-    const names = [_][]const u8{ ".myos_driver" };
+    const names = [_][]const u8{".myos_driver"};
     const img = buildSections(&names, 16);
     std.mem.writeInt(u16, img[62..64], 99, .little); // e_shstrndx out of range
     try expectEqual(null, elf_image.findSection(img, ".myos_driver"));
