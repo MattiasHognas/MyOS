@@ -297,8 +297,28 @@ pub fn isMoving() bool {
 /// text read at `s` was asked by the path the directory had all the
 /// while. (A move that began after `s` either is still in progress, or
 /// has ended and moved the count, or was refused and changed nothing.)
+///
+/// The flag is looked at first, then the count. The other way round, a
+/// whole move could come between the two looks: the count read before
+/// its texts were rewritten, the flag after it was taken down. The
+/// caller had asked its filesystem after that move's change (by a path
+/// the directory no longer had), and was told all was steady. With the
+/// flag first, a flag down after a move that changed what was asked
+/// means the move has ended, and its count is seen; a move that begins
+/// after the flag was seen down changes its filesystem after what was
+/// asked, which was asked by the path the directory had.
 pub fn steady(s: u64) bool {
-    return seq.load(.seq_cst) == s and moving.load(.seq_cst) == 0;
+    return steadyAround(s, struct {
+        fn none() void {}
+    }.none);
+}
+
+/// `steady`, with `between` run between its two looks: for tests, which
+/// make a whole move there.
+pub inline fn steadyAround(s: u64, comptime between: fn () void) bool {
+    if (moving.load(.seq_cst) != 0) return false;
+    between();
+    return seq.load(.seq_cst) == s;
 }
 
 /// A move of a directory (a `rename` of what may be one, an `rmdir`)

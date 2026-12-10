@@ -552,7 +552,11 @@ noinline fn heldImage(buf: []u8) ?u32 {
     // From the object, not by the text: the name is found in the
     // directory held whatever the text says (the cache of names has it
     // under the directory's id, and nothing above it is looked at).
+    // (Looked up again first: in a cache that is full by now, an entry
+    // nobody looked up since it was kept may have gone for another, and
+    // the walk would go by the text. A lookup marks it used.)
     comptime std.debug.assert(OVER_WRONG.len == OVER_DEEP.len);
+    if (kindFrom(deep, buf, OVER_DEEP, OVER_FILE) != .file) return 14;
     if (kindFrom(deep, buf, OVER_WRONG, OVER_FILE) != .file) return 16;
     // Something made in it: it is copied to the volume, with those above
     // it, and is the same directory, by the same handle: what was held

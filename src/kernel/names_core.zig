@@ -439,17 +439,21 @@ pub fn Cache(comptime Env: type) type {
                     if (self.replaceLocked(g, chain, e, fold)) |same_id| {
                         kept = same_id; // the entry there says as much
                     } else {
+                        // Room made before the entry is put in: the hand
+                        // takes others, never the one just asked for (an
+                        // unmarked entry, which it found first where it
+                        // stood at the entry's chain).
+                        const after = g.count + 1;
+                        if (Env.memoryLow()) {
+                            self.evictLocked(g, chain % GROUPS, after / 2);
+                        } else if (after > self.group_limit) {
+                            self.evictLocked(g, chain % GROUPS, after - self.group_limit);
+                        }
                         e.next.store(self.chains[chain].load(.monotonic), .monotonic);
                         self.chains[chain].store(e, .release);
                         g.count += 1;
                         unused = null;
                         kept = e.id;
-                        const low = Env.memoryLow();
-                        if (low) {
-                            self.evictLocked(g, chain % GROUPS, g.count / 2);
-                        } else if (g.count > self.group_limit) {
-                            self.evictLocked(g, chain % GROUPS, g.count - self.group_limit);
-                        }
                     }
                 }
                 batch = takeBatch(g, false);

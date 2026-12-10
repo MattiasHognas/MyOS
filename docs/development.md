@@ -1612,6 +1612,21 @@ The before tree's `http_aspnet` was run again with the same fresh test
 fixtures as the after tree. Every run in a column is given; the host was
 a busy development machine.
 
+A move of a directory seen between the two looks of `dirs.steady`, and
+an insert into the cache of names that no longer takes the entry it puts
+in (2026-12-11). `steady` looks at the flag before the count now: the
+other way round, a whole rename between the two looks left a walk from a
+held directory with an `ENOENT` from the path the directory had just
+left (`dirobj`'s racers under TCG). The cache makes room before it links
+a new entry, so in a full cache the clock's hand never takes the name
+just asked for. Measured against f708952, one run each, one copy, ns
+(median, min), main → the change: `native_stat` 377, 361 → 356, 356;
+`native_lookup` 381, 377 → 377, 377; `native_tree_walk` 402, 399 →
+404, 392; `erofs_lookup` 871, 695 → 864, 686; `overlay_lookup` 983, 795
+→ 978, 737; `native_create` 3657, 3638 → 3675, 3666; `native_unlink`
+2074, 2023 → 2031, 1993. Nothing moved beyond what two runs of one build
+differ by.
+
 ## Project layout
 
 | Path | Contents |
