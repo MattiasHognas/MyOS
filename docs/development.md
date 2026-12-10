@@ -303,8 +303,8 @@ after the tables are the history, oldest first within each part.
 | `rand_read_cold` | 1.15 | 1.4 | IO-2 |
 | `seq_write` | 5.2 | 4.3 | FS-1 |
 | `rand_write` | 0.97 | 1.4 | – |
-| `create` | 1.5 | 12.7 | FS-2 |
-| `unlink` | 1.05 | 4.0 | FS-2 |
+| `create` | 1.5 | 12.7 | FS-106 (FS-2, 2026-12-10: 1.20 and 5.70) |
+| `unlink` | 1.05 | 4.0 | FS-106 (FS-2, 2026-12-10: 0.78 and 3.58) |
 | `fsync_append` (2026-12-09, c2719cf and FS-7) | 1.05 | 0.59 | – |
 
 EROFS on both: `erofs_lookup` 3.2 and 8.7 (FS-15), `erofs_seq_read_cold`
@@ -1343,6 +1343,50 @@ spread (7392–7449 → 7330–7417, 17093–17813 → 17234–17956);
 times, `unlink` 3.3 times an unlink's (14 k): the task's aim of twice
 is not reached, and what is left is in FS-105 (the top layer asked by
 path, and myfs's own changes in large directories).
+
+**Many small files made at once: a commit that lets changes in, a file
+made with its mode, and locks that spin** (2026-12-10, FS-2; `native_create`
+and `native_unlink`, MyOS and Linux run together by `tools/bench/run.sh
+--only native_`, one run each step, a ReleaseSafe kernel; time per file,
+MyOS ÷ Linux with 1/2/4 copies, Linux about 2.9/3.2/3.6 µs for `create`
+and 2.5/2.8/3.3 µs for `unlink` in every run):
+
+| Step | `create` | 4 copies | `unlink` | 4 copies |
+| --- | --- | --- | --- | --- |
+| Before (1c5305c) | 1.23 / 4.14 / 9.70 | 33.0 µs | 0.67 / 1.49 / 3.98 | 12.4 µs |
+| A commit lets changes in while it waits for the device (two runs) | 1.23 / 3.81–3.83 / 8.88–9.07 | 31.4–31.7 µs | 0.66–0.68 / 1.55–1.72 / 3.82–4.15 | 12.5–13.0 µs |
+| The mutex spins and is taken, not handed over | 1.28 / 3.96 / 9.59 | 32.7 µs | 0.75 / 1.74 / 4.03 | 12.7 µs |
+| A file made with its mode in one change | 1.23 / 3.48 / 6.71 | 24.4 µs | 0.73 / 1.72 / 3.98 | 12.5 µs |
+| The reader-writer lock spins too | 1.20 / 3.11 / 5.70 | 20.6 µs | 0.78 / 1.71 / 3.58 | 12.2 µs |
+
+Where the time was, with 4 copies, in kernels built for it and not kept
+(TSC cycles, about 4.3 a nanosecond):
+- Before: each file was three changes of the volume (made; its mode set
+  by the VFS after it; its pages written back), each holding `change`
+  about 6.4 k cycles (1.5 µs); 187 k of 328 k changes found it held and
+  waited 32 k cycles (7.4 µs) each, 6.0 G in all, against 2.1 G held:
+  the mutex was handed to the thread that had waited longest, asleep,
+  and idle until it was woken. The commit's two flushes (9.6 M cycles,
+  2.2 ms, each of 41 commits) held `change` too; the commit now lets
+  changes in for them, which alone moved little, since the waits were
+  the mutex's.
+- After the mutex spun: of the takes that found `change` held, 13.5 k
+  were won spinning; 7.2 k spins ended because the holder was off its
+  CPU (asleep in the tree's lock), 2.1 k because another thread spun,
+  2.3 k for a thread waiting for the CPU; 11.7 k slept, 821 M cycles in
+  all. The tree's readers (the walk to a name) slept 91 k times for its
+  writers, 931 M cycles, and writers 27 k times for its readers, 146 M:
+  the reader-writer lock was handed over and never spun. It spins now.
+- The mutex's own case (`a mutex held across an I/O is handed to the
+  next thread in microseconds`: its holder sleeps, so the next must be
+  woken in any case) is 7.3–7.5 µs before and 7.4 µs after.
+- `/proc/lockstat` showed `cached_pages` contended 1.5 M times and the
+  scheduler's lock 1.9 M; a dump just before the storage benchmarks has
+  them all, and `native_create` adds 3 and 14 (IO-20).
+
+What is left (FS-106): every change takes the whole tree, and readers
+take turns with it; the 4-copy profile is a fifth idle and a fifth
+spinning. The plan is in [filesystem](filesystem.md#locking-in-the-kernel).
 
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
