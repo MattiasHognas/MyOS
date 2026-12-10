@@ -299,6 +299,10 @@ Every other number returns `ENOSYS`.
   at a directory descriptor for the `...at` calls. "." and ".." and
   doubled slashes are resolved before anything is looked up, ".." at the
   root staying there; a slash at the end asks for a directory.
+- **Unix-domain addresses** (`bind`, `connect`, `sendto`): a path ends at
+  its NUL, or where the address's length ends if it has none before, as
+  Linux's `unix_mkname_bsd` reads it (D-Bus gives its paths so); a name
+  that starts with a NUL is abstract, every byte of the length counted.
 - **Filesystems** are mounted at paths (`vfs.mount`). The root is the
   image: the archive in memory the kernel was started with, or, when its
   command line names one, the EROFS image on the disk, with the state
@@ -321,7 +325,10 @@ Every other number returns `ENOSYS`.
 - **`/proc`, `/sys` and `/dev`.** A process finds a few things about
   itself and the machine as files, in Linux's format: `/proc/self/exe` (a
   link to its program), `/proc/self/maps` (its mappings; a C library finds
-  the main thread's stack there), `/proc/self/stat`, `/proc/meminfo`,
+  the main thread's stack there), `/proc/self/stat` (its `tty_nr` the
+  controlling pseudo-terminal's device number and `tpgid` its foreground
+  group, 0 and -1 without one: the console is nobody's controlling
+  terminal, as `/dev/console` never is on Linux), `/proc/meminfo`,
   `/proc/cpuinfo`, `/proc/self/mountinfo` and `/proc/mounts` (made from the mount table: each mount's type, device and the mount it is in), `/proc/self/cgroup`,
   `/sys/devices/system/cpu/online` (`possible`, `present`: "0-3"), and
   the caches in `/sys/devices/system/cpu/cpu0/cache/index*` (`level`,

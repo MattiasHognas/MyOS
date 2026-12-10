@@ -23,7 +23,7 @@ needed*.
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-22, VIEW-23, VIEW-24, NET-25)
+- Linux's credentials, whole and enforced (VIEW-9, VIEW-22, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -863,17 +863,6 @@ Next free id: NET-26
 
 *Planned*
 
-- [ ] **NET-25 D-Bus's own test of who is at the other end**: what
-  NET-19 left of its *done when*. D-Bus's test of credentials
-  (`test-dbus-daemon`'s credentials case, from Debian's `dbus-tests`,
-  which asks the bus for a connection's user, process and groups:
-  `SO_PEERCRED`, `SO_PEERGROUPS`) run under MyOS. Its packages
-  (`dbus-tests`, `dbus-daemon`, `libglib2.0-0t64` and what they need)
-  are in the archive CI's `apt` installs from since 2026-12-10
-  (`tools/archive/names.txt`; installed once that archive is pinned),
-  and nothing runs the test yet.
-  - *Done when*: the test passes in a scenario, from the archive.
-
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
   ([beyond Linux](design-beyond-linux.md), decision 2). Needs a virtio-net
@@ -1253,16 +1242,6 @@ Linux) or the view's (said in one place).
        (`mem`, `environ`, `maps`, `fd`) by it and `dumpable`.
     5. FAT32's owner and modes from the mount's `uid=`, `gid=` and
        `umask=`, as Linux's `vfat`.
-- [ ] **VIEW-20 `sudo` in the `userland` scenario**: the scenario's
-  boot into the installed Debian shows Debian's set-user-ID `su` (VIEW-16,
-  session-userland-apt.txt): a user who is not user 0 becomes user 0
-  and another user with their passwords and is refused with a wrong
-  one. What it does not do yet: `sudo` is installed (in the archive
-  since 2026-12-10, tools/archive/names.txt, in the ReleaseSafe run)
-  and nothing uses it, so no one gets user 0 through a `sudoers` line.
-  - *Done when*: the scenario uses the installed `sudo`,
-    makes a user who may use it and one who may not, and shows the
-    first get user 0 through `sudo` and the second refused.
 - [ ] **VIEW-23 LTP's cases for the set-user-ID and set-group-ID bits**:
   VIEW-16 built them as Linux's (`execve`, `MS_NOSUID`, the bits cleared
   by a write, a truncation and `chown`) and tests them against a model
@@ -1449,7 +1428,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-39
+Next free id: PROG-40
 
 *Planned*
 
@@ -1651,6 +1630,21 @@ Next free id: PROG-39
 
 *When needed*
 
+- [ ] **PROG-39 More than 1024 descriptors**: a process's table holds
+  `MAX_FILES` (1024, Linux's default soft limit) at the most, and
+  `RLIMIT_NOFILE` cannot be raised past it by anyone. Linux lets a
+  process with `CAP_SYS_RESOURCE` raise its hard limit up to
+  `fs.nr_open` (1048576), and its default hard limit is 4096. Debian's
+  `dbus-daemon` asks for 65536 when it starts as user 0 (it says it
+  could not and goes on), and D-Bus's `test-dbus-daemon` skips its
+  `/fd-limit/session` and `/fd-limit/system` cases for it (`userland`
+  scenario, 2026-12-10). The table grows by doubling, so a larger
+  ceiling costs only the processes that use it; raising a hard limit by
+  its capability is VIEW-22's.
+  - *Done when*: the hard limit is 4096 by default, can be raised to
+    `nr_open` with `CAP_SYS_RESOURCE` (`EPERM` without), the table holds
+    what the limit allows, and those two cases of `test-dbus-daemon`
+    pass instead of being skipped.
 - [ ] **PROG-38 `PR_SET_PDEATHSIG`**: a signal a process asks for when
   the thread that made it ends (cleared by a change of identity and by
   an `execve` that starts secure, as Linux). `PR_GET_PDEATHSIG` says 0

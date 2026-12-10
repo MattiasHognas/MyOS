@@ -1908,8 +1908,8 @@ holds it.
 - **Which packages**: `tools/archive/names.txt` names what `apt` is
   asked for (`curl`, `ca-certificates`, `man-db`, `python3-minimal`,
   `openssh-client`, `vim-tiny`, and since 2026-12-10 `sudo`,
-  `dbus-daemon`, `dbus-tests` and `libglib2.0-0t64`, for VIEW-20 and
-  NET-25), and `tools/archive/packages.list` is
+  `dbus-daemon`, `dbus-tests` and `libglib2.0-0t64`, which the
+  `userland` scenario runs `sudo` and D-Bus's own tests with), and `tools/archive/packages.list` is
   what those need beyond the seed's packages, themselves included: made,
   never edited, by `tools/userland-list --needed-by`, which follows
   `Depends` and `Pre-Depends` through the index (not `Recommends`: the

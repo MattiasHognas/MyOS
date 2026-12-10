@@ -7,6 +7,8 @@
 //! - a socket bound to a path in `/tmp`: what `stat` and `open` say of it,
 //!   a child that connects and sends 200 KiB, checked; names that are
 //!   taken, missing, or no socket; a full queue of connections;
+//! - a path given without its NUL (its length ending with it, as D-Bus
+//!   gives it), and one that fills `sun_path` whole;
 //! - an abstract name (one that starts with a NUL), gone with its socket;
 //! - datagrams: kept apart, with their senders' names, to a path and to a
 //!   peer; one too long; one sent where nobody is;
@@ -373,6 +375,40 @@ pub fn main() noreturn {
     expect(lib.read(@intCast(fds[0]), &buf) == 14 and std.mem.eql(u8, buf[0..14], "from the child"), 131);
     expect(wait(waker) == 0, 132);
     expect(lib.close(@intCast(fds[0])) == 0 and lib.close(@intCast(fds[1])) == 0 and lib.close(ep) == 0, 133);
+
+    // --- A path given without its NUL, its length ending where the path
+    // does, as D-Bus binds and connects (Linux's `unix_mkname_bsd` ends
+    // it there): what follows in the structure is not part of it.
+    {
+        const bare = "/tmp/unix-bare.sock";
+        _ = lib.syscall(Sys.unlink, @intFromPtr(bare), 0, 0);
+        var bare_addr: Addr = .{};
+        @memset(&bare_addr.path, 'x');
+        @memcpy(bare_addr.path[0..bare.len], bare);
+        const a_len: u64 = 2 + bare.len;
+        const l = socket(SOCK.STREAM);
+        expect(lib.syscall(Sys.bind, l, @intFromPtr(&bare_addr), a_len) == 0 and fileKind(bare) == abi.S.IFSOCK, 134);
+        expect(lib.syscall(Sys.listen, l, 4, 0) == 0, 135);
+        var bound_name: Addr = .{};
+        var bound_len: u32 = @sizeOf(Addr);
+        expect(lib.syscall(Sys.getsockname, l, @intFromPtr(&bound_name), @intFromPtr(&bound_len)) == 0, 136);
+        expect(bound_len == 2 + bare.len + 1 and std.mem.eql(u8, bound_name.path[0 .. bare.len + 1], bare ++ "\x00"), 137);
+        const cl = socket(SOCK.STREAM);
+        expect(lib.syscall(Sys.connect, cl, @intFromPtr(&bare_addr), a_len) == 0, 138);
+        expect(lib.close(cl) == 0 and lib.close(l) == 0, 139);
+        expect(lib.syscall(Sys.unlink, @intFromPtr(bare), 0, 0) == 0, 140);
+        // The whole of `sun_path` a path, with no NUL at all.
+        var full: Addr = .{};
+        @memset(&full.path, 'f');
+        @memcpy(full.path[0..5], "/tmp/");
+        const fs = socket(SOCK.STREAM);
+        expect(lib.syscall(Sys.bind, fs, @intFromPtr(&full), @sizeOf(Addr)) == 0, 141);
+        var full_name: [108 + 1]u8 = undefined;
+        @memcpy(full_name[0..108], &full.path);
+        full_name[108] = 0;
+        expect(fileKind(full_name[0..108 :0]) == abi.S.IFSOCK, 142);
+        expect(lib.close(fs) == 0 and lib.syscall(Sys.unlink, @intFromPtr(&full_name), 0, 0) == 0, 143);
+    }
 
     lib.exit(0);
 }
