@@ -19,9 +19,11 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
+- The benchmark's virtual CPUs on cores of their own (TEST-16)
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
+- What meets at the page cache's lock and the scheduler's before the storage benchmarks start (IO-20)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
@@ -43,7 +45,8 @@ needed*.
 - Per-core connection tables (NET-1)
 
 Beside these, whenever I am at the test machine: the test
-machine's network card, then the first boot on it (HW-1, HW-2).
+machine's network card, then the first boot on it, then MyOS
+installed beside another system (HW-1, HW-2, HW-14).
 
 ## How this file is kept
 
@@ -342,32 +345,6 @@ Next free id: FS-107
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-81 Every descriptor's path in `/proc/<pid>/fd`**: an open file
-  keeps its path only when it is a directory or open for writing
-  (`syscall.installOpened`), so the link of a file opened for reading
-  says `anon_inode:[file]` where Linux says its path; and only the
-  caller's own `fd` is there (Linux shows another process's of the same
-  user). Wanted when a program reads another's (`lsof`) or its own
-  files' names back. *Done when*: `ls -l /proc/self/fd` shows the path of
-  a file opened for reading, without a copy of the path for each `open`
-  (`native_lookup` measured before and after).
-- [ ] **FS-96 The counts of holds, no larger for a larger table**: each
-  of the 256 counts' lines (`vfs.Pins`, one for each CPU the kernel may
-  have) has a 4-byte count for every slot, so 24 slots made a line two
-  (32 KiB together, 16 KiB with 12 slots). Half as wide counts would fit
-  one line again, if a count can be shown never to pass 65535 holds of
-  one mount taken on one CPU at once (a hold lasts a call, and a call
-  may sleep in a filesystem); or lines only for the CPUs there are.
-  *Done when*: the counts take 16 KiB or less with 24 slots, and the
-  model (`tests/models/mount_pin.zig`) holds.
-- [ ] **FS-83 Process and thread IDs as Linux gives them**: MyOS's count
-  up and are never used again (`thread.next_id`); `/proc` shows only IDs
-  below 2^22 (Linux's `PID_MAX_LIMIT`, `procfs_core.MAX_ID`), so after
-  four million threads a process has no directory there. Linux reuses
-  IDs below `pid_max` (`/proc/sys/kernel/pid_max`). *Done when*: IDs
-  wrap below `pid_max`, never giving one that is in use, and a host test
-  shows it.
-
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
@@ -498,6 +475,34 @@ Next free id: FS-107
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
+
+*When needed*
+
+- [ ] **FS-81 Every descriptor's path in `/proc/<pid>/fd`**: an open file
+  keeps its path only when it is a directory or open for writing
+  (`syscall.installOpened`), so the link of a file opened for reading
+  says `anon_inode:[file]` where Linux says its path; and only the
+  caller's own `fd` is there (Linux shows another process's of the same
+  user). Wanted when a program reads another's (`lsof`) or its own
+  files' names back. *Done when*: `ls -l /proc/self/fd` shows the path of
+  a file opened for reading, without a copy of the path for each `open`
+  (`native_lookup` measured before and after).
+- [ ] **FS-83 Process and thread IDs as Linux gives them**: MyOS's count
+  up and are never used again (`thread.next_id`); `/proc` shows only IDs
+  below 2^22 (Linux's `PID_MAX_LIMIT`, `procfs_core.MAX_ID`), so after
+  four million threads a process has no directory there. Linux reuses
+  IDs below `pid_max` (`/proc/sys/kernel/pid_max`). *Done when*: IDs
+  wrap below `pid_max`, never giving one that is in use, and a host test
+  shows it.
+- [ ] **FS-96 The counts of holds, no larger for a larger table**: each
+  of the 256 counts' lines (`vfs.Pins`, one for each CPU the kernel may
+  have) has a 4-byte count for every slot, so 24 slots made a line two
+  (32 KiB together, 16 KiB with 12 slots). Half as wide counts would fit
+  one line again, if a count can be shown never to pass 65535 holds of
+  one mount taken on one CPU at once (a hold lasts a call, and a call
+  may sleep in a filesystem); or lines only for the CPUs there are.
+  *Done when*: the counts take 16 KiB or less with 24 slots, and the
+  model (`tests/models/mount_pin.zig`) holds.
 - [ ] **FS-101 `seekdir` to a listing's position**: `lseek` of a
   directory takes only 0 (`syscall.zig`, `sysLseek`), so `seekdir` to a
   position `telldir` or `getdents64`'s `d_off` gave fails with
@@ -512,8 +517,6 @@ Next free id: FS-107
     and positions made up (past the end, between entries, the
     overlay's with a layer it has not) end the listing or go on
     without a fault.
-
-*When needed*
 
 - [ ] **FS-100 The other calls through a link that leads to an object**:
   `open`, `stat` and `access` of `/proc/self/fd/<n>` and `/proc/self/cwd`
@@ -1320,6 +1323,9 @@ Linux) or the view's (said in one place).
     ring-3 case where one thread narrows while another runs a
     set-user-ID program, many times, and the program never holds an ID
     the view leaves out.
+
+*When needed*
+
 - [ ] **VIEW-21 Capabilities kept with a file**: `execve` of a file
   with `security.capability` (versions 2 and 3, the latter's root ID)
   gives its permitted, inheritable and effective sets by
@@ -1335,8 +1341,6 @@ Linux) or the view's (said in one place).
     by `nobody` gets `CAP_NET_RAW` from its file, and the `userland`
     scenario installs `iputils-ping` and `libcap2-bin` to show both (a
     change of the archive, tools/archive/names.txt).
-
-*When needed*
 
 - [ ] **VIEW-3 seccomp filters**: `seccomp(SECCOMP_SET_MODE_FILTER)` and
   `prctl(PR_SET_SECCOMP)`, for programs that confine themselves. A
@@ -1521,11 +1525,6 @@ Next free id: PROG-42
   with the 42 packages they need, each run, `curl` over TLS with the
   certificates the package brought and the host's own added to them,
   and `dpkg --audit` ([testing](testing.md)). Left:
-  - The archive pinned: `tools/archive/archive.sha256` says `none`
-    until the "Seed" workflow has made the archive once on `main`; its
-    checksum from that run's summary is then put there by a commit
-    (made here it was `dbdd84c2406f…`, and the same bytes come every
-    time). Until then CI leaves that part of `userland` out, saying so.
   - The scenario `apt`'s own packages in CI: a package with a service
     and what it brings (`openssh-server`: `systemd` and `dbus`), one
     with many files (`git`), `libc6` installed again under the running
@@ -1534,8 +1533,10 @@ Next free id: PROG-42
     snapshot, by hand), and `userland`'s boot after the one that
     installs removes Debian. What it would be: those packages in
     `tools/archive/names.txt` (the archive grows by what they need),
-    and the boot into Debian twice. It changes what CI's runs cost, so
-    it waits for a yes.
+    and the boot into Debian twice. It changes what CI's runs cost.
+    Decided 2026-12-10: yes; the cost is accepted in the one job that
+    runs `userland` with the archive (ReleaseSafe's `others`, which is
+    the one that fetches it), and nowhere else.
   - `apt upgrade` of `libc6` to a newer version (the snapshot has one
     version: the session installs the same one again).
   - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
@@ -1545,9 +1546,12 @@ Next free id: PROG-42
     seed's C library.
   - The real `curl` is installed by `apt` and tested against the host's
     servers in CI, over TLS too (decided 2026-12-07 as the first case);
-    MyOS's own `curl` is gone (2026-12-10). Left to decide: whether
-    `ping` and `nc` go the same way (`iputils-ping`, `netcat-openbsd`;
-    PROG-3) or stay as tools an image without a C library still has.
+    MyOS's own `curl` is gone (2026-12-10). Decided 2026-12-10: `ping`
+    and `nc` stay MyOS's own (PROG-3), where `curl` did not go: they
+    are asked in the base image, before any userland is installed (the
+    `shell` session's checks and the kernel suite's ping), they are
+    small where `curl` was not, and Debian's ones (`iputils-ping`,
+    `netcat-openbsd`) come with the userland when it is there.
   - Decided 2026-12-07: as early as it can be, so that fetching,
     installing and running real packages is what tests the system, and
     as user 0 at first (who may install is VIEW-8).
@@ -1563,32 +1567,6 @@ Next free id: PROG-42
     and `apt upgrade` of `libc6` itself all end well, each installed
     program is run and does its work, `dpkg --audit` finds nothing,
     all of it is there after a restart, and CI runs it.
-- [ ] **PROG-30 What systemd's tools ask for and go without**: seen
-  when `systemd`'s and `dbus`'s packages were configured (PROG-1,
-  2026-12-08), none of it fatal. `/proc/sys/kernel/random/boot_id`
-  (`systemd-tmpfiles` cannot fill in `%b` and passes over the lines of
-  `systemd-tmp.conf` that have it); `/proc/sys/kernel/cap_last_cap`,
-  `/proc/filesystems`, `/proc/1/root` and `/proc/sys/kernel/ngroups_max`
-  (`useradd`); `name_to_handle_at` (`ENOSYS`: `systemctl`,
-  `systemd-sysusers`, `systemd-tmpfiles` and `journalctl` fall back to
-  comparing mount IDs); `prctl` with `PR_CAPBSET_READ`,
-  `PR_GET_SECUREBITS`, `PR_GET_NO_NEW_PRIVS` and `PR_CAP_AMBIENT`
-  (`EINVAL`; with
-  the credentials, VIEW-9); `splice` (`grep` copies instead); a
-  netlink audit socket (`EPROTONOSUPPORT`, `useradd` goes on).
-  `invoke-rc.d` finds no runlevel, which is right while no service is
-  started. When a program is seen to do less for one of them.
-- [ ] **PROG-35 What the installed Debian's programs ask for and go
-  without**: seen when it was used by hand (PROG-1, 2026-12-09), none
-  of it fatal. `pstree` prints `?` for the whole tree: it starts at
-  process 1, and the first process here has another number (16; the
-  kernel's threads take the first). `sudo`: `prctl(PR_SET_DUMPABLE)`
-  (`EINVAL`) and `fcntl` with `F_SETLK` and `F_SETLKW` on the console
-  (`EINVAL`; its record locks are for files). `strace` needs `ptrace`
-  (PROG-18). Permissions are not enforced, so `sudo` and `su` change
-  who a process is and nothing is refused to anyone (VIEW-9).
-  - *Done when*: `pstree -p` draws the tree from process 1, and `sudo`
-    makes neither call in vain.
 - [ ] **PROG-19 Debian installed from MyOS's prompt, what is left**:
   `userland install debian` (`app/bin/userland.zig`) brings Debian's
   smallest tree (the seed's packages, `tools/seed/packages.txt`) from
@@ -1656,6 +1634,32 @@ Next free id: PROG-42
 
 *When needed*
 
+- [ ] **PROG-30 What systemd's tools ask for and go without**: seen
+  when `systemd`'s and `dbus`'s packages were configured (PROG-1,
+  2026-12-08), none of it fatal. `/proc/sys/kernel/random/boot_id`
+  (`systemd-tmpfiles` cannot fill in `%b` and passes over the lines of
+  `systemd-tmp.conf` that have it); `/proc/sys/kernel/cap_last_cap`,
+  `/proc/filesystems`, `/proc/1/root` and `/proc/sys/kernel/ngroups_max`
+  (`useradd`); `name_to_handle_at` (`ENOSYS`: `systemctl`,
+  `systemd-sysusers`, `systemd-tmpfiles` and `journalctl` fall back to
+  comparing mount IDs); `prctl` with `PR_CAPBSET_READ`,
+  `PR_GET_SECUREBITS`, `PR_GET_NO_NEW_PRIVS` and `PR_CAP_AMBIENT`
+  (`EINVAL`; with
+  the credentials, VIEW-9); `splice` (`grep` copies instead); a
+  netlink audit socket (`EPROTONOSUPPORT`, `useradd` goes on).
+  `invoke-rc.d` finds no runlevel, which is right while no service is
+  started. When a program is seen to do less for one of them.
+- [ ] **PROG-35 What the installed Debian's programs ask for and go
+  without**: seen when it was used by hand (PROG-1, 2026-12-09), none
+  of it fatal. `pstree` prints `?` for the whole tree: it starts at
+  process 1, and the first process here has another number (16; the
+  kernel's threads take the first). `sudo`: `prctl(PR_SET_DUMPABLE)`
+  (`EINVAL`) and `fcntl` with `F_SETLK` and `F_SETLKW` on the console
+  (`EINVAL`; its record locks are for files). `strace` needs `ptrace`
+  (PROG-18). Permissions are not enforced, so `sudo` and `su` change
+  who a process is and nothing is refused to anyone (VIEW-9).
+  - *Done when*: `pstree -p` draws the tree from process 1, and `sudo`
+    makes neither call in vain.
 - [ ] **PROG-40 `/dev/tty` without a controlling terminal is `ENXIO`**:
   MyOS opens the console for it, where Linux's `tty_open` fails with
   `ENXIO` for a process that has no controlling terminal. Debian's
@@ -1696,23 +1700,13 @@ Next free id: PROG-42
   permission rule, 2026-12-09).
   - *Done when*: a ring-3 case sends `kill(-1, SIGUSR1)` and the caller
     does not get it, and gets `ESRCH` where it is alone with `init`.
-- [ ] **PROG-22 MyOS installed beside another system**: `myos-install`
-  takes a whole disk and erases it. Beside Windows or Linux it would
-  have to find free space (or shrink nothing, and refuse), add its
-  partitions to the table that is there, use the EFI system partition
-  that is there (Limine in a directory of its own, the other system's
-  files left alone) and have the firmware's boot menu offer both.
-  - *Done when*: a QEMU case installs onto a disk with another
-    system's partitions and free space, both still boot, and nothing
-    outside MyOS's partitions and its directory on the ESP changed (bytes
-    compared).
 - [ ] **PROG-23 A boot entry in the firmware (`efibootmgr`)**: the
   installed disk starts under UEFI through the fallback path
   (`EFI/BOOT/BOOTX64.EFI`), which every firmware tries for a disk with
   no entry of its own. A machine with several systems wants its own
   entry, named MyOS: EFI variables, read and written through
   `efivarfs`, which the kernel does not have.
-  - *Needs* PROG-22 (where the fallback path is another system's).
+  - *Needs* HW-14 (where the fallback path is another system's).
     *Done when*: the installer adds an entry, OVMF boots it in a QEMU
     case, and `efibootmgr` from Debian lists it.
 - [ ] **PROG-32 Device nodes and FIFOs of an archive made**: `seed` and
@@ -1913,6 +1907,8 @@ Next free id: HW-15
   MyOS's entry (GRUB cannot start a kernel of Limine's protocol
   itself). Nothing of the other system changed but that entry.
   - Decided 2026-12-10: planned (it was "a whole disk only").
+  - It takes in what stood here as PROG-22 (MyOS installed beside
+    another system, from Programs' When needed).
   - *Needs* HW-2. *Done when*: on a QEMU disk with a Debian install on
     GRUB, and on one with Limine, MyOS is installed into free space,
     both systems start from the boot loader's menu, and every byte of
@@ -1985,6 +1981,23 @@ Next free id: HW-15
 
 Next free id: TEST-17
 
+*Planned*
+
+- [ ] **TEST-16 The benchmark's virtual CPUs on cores of their own**:
+  `tools/bench/run.sh` leaves the guests' virtual CPUs where the host's
+  scheduler puts them, and two of them on the two threads of one core
+  run some 1.4 times slower: a run of `native_lookup` with four copies
+  had two copies at 541 and 550 ns where the other two took 375 and
+  385, on and off from run to run, and none in four runs held to four
+  cores that share none (FS-103, [development](development.md#storage-against-linux)).
+  Each virtual CPU given a core of its own (QEMU's threads pinned, the
+  cores' sibling threads left idle), for MyOS and Linux alike.
+  - Found 2026-12-10 (FS-103). Decided 2026-12-10: planned, and first
+    in Next, so the benchmarks the tasks after it are measured with are
+    of what they say. *Done when*: ten runs of
+    `--only native_lookup` show no copy more than 10% from the others,
+    and the way is written in [development](development.md).
+
 *When needed*
 
 - [ ] **TEST-15 A profile of a load that waits often**: `/proc/profile`
@@ -1996,19 +2009,6 @@ Next free id: TEST-17
   APIC's, at Linux's `perf` default of 4000 a second), or keep the tick's
   phase across idle, in kernels built with `-Dbench`; measure that a
   run of the install has thousands of samples.
-
-- [ ] **TEST-16 The benchmark's virtual CPUs on cores of their own**:
-  `tools/bench/run.sh` leaves the guests' virtual CPUs where the host's
-  scheduler puts them, and two of them on the two threads of one core
-  run some 1.4 times slower: a run of `native_lookup` with four copies
-  had two copies at 541 and 550 ns where the other two took 375 and
-  385, on and off from run to run, and none in four runs held to four
-  cores that share none (FS-103, [development](development.md#storage-against-linux)).
-  Each virtual CPU given a core of its own (QEMU's threads pinned, the
-  cores' sibling threads left idle), for MyOS and Linux alike.
-  - Found 2026-12-10 (FS-103). *Done when*: ten runs of
-    `--only native_lookup` show no copy more than 10% from the others,
-    and the way is written in [development](development.md).
 - [ ] **TEST-14 Cases that can fail without a bug**: read 2026-12-09, each
   checks a time bound, a count others move too, or memory in a state it
   does not set up. Make each count only what it is about (its own
