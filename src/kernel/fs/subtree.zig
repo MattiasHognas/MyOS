@@ -34,16 +34,16 @@ const vfs = @import("../vfs.zig");
 
 /// The fields of `vfs.Fs` this file forwards (or copies), each by name.
 const forwarded = [_][]const u8{
-    "ctx",            "lookup",       "is_dir",         "next",         "readlink",
-    "create",         "mkdir",        "unlink",         "rmdir",        "rename",
-    "fifo_at",        "mkfifo",       "symlink",        "mode_of",      "set_mode",
-    "owner_of",       "meta_of",      "set_owner",      "link",         "busy",
-    "sync",           "statfs",       "what",           "node_of",      "file_meta",
-    "fold_case",      "kind",         "device",         "whiteout",     "rename_whiteout",
-    "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed", "mkdir_as",
-    "symlink_as",     "copy_up",      "set_times",      "root",         "link_of",
-    "dev",            "uncached",     "generated",      "dirs_last",    "list",
-    "what_in",        "ino_handles",  "create_as",
+    "ctx",             "lookup",         "is_dir",       "next",           "readlink",
+    "create",          "mkdir",          "unlink",       "rmdir",          "rename",
+    "fifo_at",         "mkfifo",         "symlink",      "mode_of",        "set_mode",
+    "owner_of",        "meta_of",        "meta_at",      "set_owner",      "link",
+    "busy",            "sync",           "statfs",       "what",           "node_of",
+    "file_meta",       "fold_case",      "kind",         "device",         "whiteout",
+    "rename_whiteout", "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed",
+    "mkdir_as",        "symlink_as",     "copy_up",      "set_times",      "root",
+    "link_of",         "dev",            "uncached",     "generated",      "dirs_last",
+    "list",            "what_in",        "ino_handles",  "create_as",
 };
 
 // Every field of `vfs.Fs` is in `forwarded`: one added to it fails the
@@ -114,6 +114,7 @@ pub fn make(gpa: std.mem.Allocator, inner: *const vfs.Fs, dir: []const u8, out: 
     if (i.set_mode != null) out.set_mode = setMode;
     if (i.owner_of != null) out.owner_of = ownerOf;
     if (i.meta_of != null) out.meta_of = metaOf;
+    if (i.meta_at != null) out.meta_at = metaAt;
     if (i.set_owner != null) out.set_owner = setOwner;
     if (i.link != null) out.link = link;
     if (i.busy != null) out.busy = busy;
@@ -342,6 +343,12 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     const p = join(s, path) orelse return false;
     defer drop(s, p);
     return s.inner.meta_of.?(s.inner.ctx, p, out);
+}
+
+/// `vfs.Fs.meta_at`: the inner filesystem's, whose handles these are.
+fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+    const s = of(ctx);
+    return s.inner.meta_at.?(s.inner.ctx, handle, out);
 }
 
 fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {

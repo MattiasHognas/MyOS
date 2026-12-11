@@ -197,6 +197,33 @@ pub fn RamFs(comptime Blocks: type) type {
             return if (lo < items.len and items[lo].seq == handle) &items[lo] else null;
         }
 
+        /// What `stat` says of the directory, FIFO or link whose handle
+        /// is `handle`, by the handle with no path walked (null: none, or
+        /// a file -- a file keeps its own, for its node). The root's are
+        /// the mount point's. The entry's own, under the filesystem's
+        /// lock.
+        pub fn attrAt(self: *const Self, handle: u64) ?Attr {
+            if (handle == ROOT) return .{ .times = &self.root_times, .mode = 0o1777, .uid = 0, .gid = 0, .nlink = 2 };
+            const e = self.byHandle(handle) orelse return null;
+            if (e.file != null) return null;
+            return .{
+                .times = &e.times,
+                .mode = if (e.link != null) 0o777 else e.mode,
+                .uid = e.uid,
+                .gid = e.gid,
+                .nlink = if (e.isDir()) 2 else 1,
+            };
+        }
+
+        /// What `stat` says of an entry by its handle (`attrAt`).
+        pub const Attr = struct {
+            times: *const Times,
+            mode: u16,
+            uid: u32,
+            gid: u32,
+            nlink: u32,
+        };
+
         /// The path of `name` in the directory whose handle is `dir`, for
         /// the calls here, which go by paths: in memory of its own (the
         /// caller frees it, `self.gpa`). An empty `name` is the directory

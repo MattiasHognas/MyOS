@@ -719,6 +719,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .mode_of = modeOf,
         .owner_of = ownerOf,
         .meta_of = metaOf,
+        .meta_at = metaAt,
         .busy = blockfs.busy,
         .statfs = statfs,
         .what = what,
@@ -1977,6 +1978,21 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     readBegin(v);
     defer readDone(v);
     const ino = resolveCached(v, path) orelse return false;
+    const p = pendingOf(v, ino);
+    var i: myfs.Inode = undefined;
+    inodeOf(v, ino, &i) catch return false;
+    out.* = metaFor(ino, &i);
+    withPending(out, p);
+    return true;
+}
+
+/// `vfs.Fs.meta_at`: what `stat` says of the directory, link or FIFO
+/// inode `ino` (the handle `what` gave), by its number with no path
+/// walked.
+fn metaAt(ctx: *anyopaque, ino: u64, out: *vfs.Meta) bool {
+    const v = volumeOf(ctx);
+    readBegin(v);
+    defer readDone(v);
     const p = pendingOf(v, ino);
     var i: myfs.Inode = undefined;
     inodeOf(v, ino, &i) catch return false;

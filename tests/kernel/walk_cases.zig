@@ -52,6 +52,72 @@ fn fails(path: []const u8, follow_last: bool, allowed: ?vfs.Allowed, want: anyer
     if (walkOf(path, follow_last, allowed, &w)) |_| return false else |e| return e == want;
 }
 
+/// What the walk of `path` found by its handle (`vfs.metaAtWalked` and
+/// friends, `Fs.meta_at`) is what the path says too, of the kind `want`:
+/// mode, owner, links, number and times agree, and a link's length.
+fn metaAgrees(path: []const u8, want: vfs.names_core.Kind) bool {
+    var w: vfs.Walked = undefined;
+    // A link is stopped at, not followed to its target.
+    _ = walkOf(path, want != .symlink, null, &w) catch return false;
+    if (w.kind != want) return false;
+    var by_walk: vfs.Meta = undefined;
+    var by_path: vfs.Meta = undefined;
+    const ok_w = vfs.metaAtWalked(path, &w, &by_walk);
+    const ok_p = vfs.metaAt(path, &by_path);
+    if (ok_w != ok_p) return false;
+    if (!ok_w) return true;
+    if (by_walk.mode != by_path.mode or by_walk.uid != by_path.uid or by_walk.gid != by_path.gid) return false;
+    if (by_walk.nlink != by_path.nlink or by_walk.ino != by_path.ino) return false;
+    if (by_walk.atime != by_path.atime or by_walk.mtime != by_path.mtime or by_walk.ctime != by_path.ctime) return false;
+    if (want == .symlink) {
+        const len_w = vfs.readLinkWalked(path, &w, &.{});
+        const len_p = vfs.readLink(path, &.{});
+        if ((len_w == null) != (len_p == null)) return false;
+        if (len_w) |lw| if (len_p) |lp| if (lw != lp) return false;
+    }
+    return true;
+}
+
+/// What `stat` says by the handle a walk found (`Fs.meta_at`, FS-52): a
+/// directory's and a link's meta is what the path says too, on a
+/// filesystem whose handles last; and a rename of a directory's parent
+/// leaves the walk's handle saying what it found, where the old path
+/// names nothing.
+pub fn walkedMeta() u32 {
+    remove();
+    defer {
+        vfs.unlink(DIR ++ "/lnk") catch {};
+        vfs.rmdir(DIR ++ "/sub") catch {};
+        vfs.rmdir(DIR ++ "/rn/inner") catch {};
+        vfs.rmdir(DIR ++ "/rn") catch {};
+        vfs.rmdir(DIR ++ "/rn2/inner") catch {};
+        vfs.rmdir(DIR ++ "/rn2") catch {};
+        remove();
+    }
+    vfs.mkdir(DIR) catch return 1;
+    vfs.mkdir(DIR ++ "/sub") catch return 2;
+    vfs.symlink(DIR ++ "/lnk", "sub") catch return 3;
+
+    if (!metaAgrees(DIR ++ "/sub", .directory)) return 4;
+    if (!metaAgrees(DIR ++ "/lnk", .symlink)) return 5;
+
+    // A rename of the parent: the walk's handle still says what it found,
+    // where the old path names nothing.
+    vfs.mkdir(DIR ++ "/rn") catch return 6;
+    vfs.mkdir(DIR ++ "/rn/inner") catch return 7;
+    var w: vfs.Walked = undefined;
+    _ = walkOf(DIR ++ "/rn/inner", true, null, &w) catch return 8;
+    vfs.rename(DIR ++ "/rn", DIR ++ "/rn2") catch return 9;
+    var m: vfs.Meta = undefined;
+    const survived = vfs.metaAtWalked(DIR ++ "/rn/inner", &w, &m);
+    var gone: vfs.Meta = undefined;
+    const gone_ok = !vfs.metaAt(DIR ++ "/rn/inner", &gone);
+    vfs.rename(DIR ++ "/rn2", DIR ++ "/rn") catch {};
+    if (!survived) return 10;
+    if (!gone_ok) return 11;
+    return 0;
+}
+
 fn remove() void {
     for (0..CHAIN) |i| {
         const name = std.fmt.bufPrint(&name_buf, DIR ++ "/c{d}", .{i}) catch return;

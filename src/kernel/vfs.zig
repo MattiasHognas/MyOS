@@ -677,6 +677,16 @@ pub fn devAt(path: []const u8) u32 {
     return at.dev();
 }
 
+/// `devAt` of the mount the walk of `path` ended in (`walked`), found
+/// again by its id; the path's mount else.
+pub fn devAtWalked(path: []const u8, walked: ?*const Walked) u32 {
+    if (walked) |w| if (atWalked(path, w)) |at| {
+        defer at.done();
+        return at.dev();
+    };
+    return devAt(path);
+}
+
 /// Operations a filesystem implements for its nodes.
 pub const Ops = struct {
     /// Copy up to `buf.len` bytes starting at `offset` into `buf`. Returns the
@@ -931,6 +941,13 @@ pub const Fs = struct {
     /// not a file (any more) or could not be read, and the VFS then makes
     /// its node. Null: the node is made.
     file_meta: ?*const fn (ctx: *anyopaque, handle: u64, out: *FileMeta) bool = null,
+    /// What `stat` says of the directory, link or FIFO whose handle `what`
+    /// gave, into `out`, by the handle with no path walked; false if it is
+    /// none of those any more or could not be read, and the VFS then asks
+    /// by the path (`meta_of`). Null: asked by the path. Only of a
+    /// filesystem whose directories' handles last (`dirs_last`), whose
+    /// handles name the same thing for as long as it is mounted.
+    meta_at: ?*const fn (ctx: *anyopaque, handle: u64, out: *Meta) bool = null,
     /// The target of the symbolic link whose handle `what` gave, copied
     /// into `buf` as far as it fits, its whole length returned
     /// (`readlink` of what a walk found, with no walk of its path); null
@@ -1229,6 +1246,19 @@ pub fn modeOf(path: []const u8) ?u16 {
     return f(at.fs().ctx, at.rest);
 }
 
+/// `modeOf` of what the walk of `path` found (`walked`): by the handle
+/// (`Fs.meta_at`) for as long as that handle lasts, else by the path in
+/// the mount the walk ended in. Nothing is walked again.
+pub fn modeOfWalked(path: []const u8, walked: ?*const Walked) ?u16 {
+    var w = walked;
+    const at = atFor(path, &w) orelse return null;
+    defer at.done();
+    var m: Meta = undefined;
+    if (metaAtFound(&at, w, &m)) return m.mode;
+    const f = at.fs().mode_of orelse return null;
+    return f(at.fs().ctx, at.rest);
+}
+
 /// Give what `path` names the permission bits `mode`. `error.ReadOnly`
 /// where they are not kept.
 pub fn setMode(path: []const u8, mode: u16) Error!void {
@@ -1390,6 +1420,37 @@ pub fn metaAt(path: []const u8, out: *Meta) bool {
     return true;
 }
 
+/// `metaAt` of what the walk of `path` found (`walked`): by the handle
+/// its filesystem gave (`Fs.meta_at`), for as long as that handle lasts,
+/// else by the path in the mount the walk ended in. Nothing is walked
+/// again.
+pub fn metaAtWalked(path: []const u8, walked: ?*const Walked, out: *Meta) bool {
+    var w = walked;
+    const at = atFor(path, &w) orelse return false;
+    defer at.done();
+    if (metaAtFound(&at, w, out)) return true;
+    const f = at.fs().meta_of orelse return false;
+    if (!f(at.fs().ctx, at.rest, out)) return false;
+    out.dev = at.dev();
+    return true;
+}
+
+/// The meta the walk `w` found, asked of its filesystem by the handle it
+/// gave (`Fs.meta_at`), with no path walked; false if the filesystem
+/// cannot say so, the handle is not one of its own, or -- of a filesystem
+/// whose handles are used again -- a change of a name began since the
+/// walk and the handle may be another's by now.
+noinline fn metaAtFound(at: *const At, w: ?*const Walked, out: *Meta) bool {
+    const lw = w orelse return false;
+    const f = at.fs().meta_at orelse return false;
+    if (lw.handle == 0) return false;
+    if (!f(at.fs().ctx, lw.handle, out)) return false;
+    out.dev = at.dev();
+    if (at.fs().root != 0) return true;
+    const seen = lw.seen orelse return false;
+    return at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == seen;
+}
+
 /// The owner and group of what `path` names, where its filesystem keeps
 /// them (null elsewhere: the image's files are root's).
 pub fn ownerOf(path: []const u8) ?[2]u32 {
@@ -1402,6 +1463,8 @@ pub fn ownerOfWalked(path: []const u8, walked: ?*const Walked) ?[2]u32 {
     var w = walked;
     const at = atFor(path, &w) orelse return null;
     defer at.done();
+    var m: Meta = undefined;
+    if (metaAtFound(&at, w, &m)) return .{ m.uid, m.gid };
     const f = at.fs().owner_of orelse return null;
     return f(at.fs().ctx, at.rest);
 }

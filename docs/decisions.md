@@ -1515,3 +1515,29 @@ A decision that is changed is changed here too, with the date and why.
     the locked regions against the list's own test
     (`tests/host/vm_regions_test.zig`), and from ring 3 (`/test/caps`:
     each call without its capability and with it).
+
+- **What `stat` says of a directory, a link and a FIFO, by the handle
+  the walk found** (2026-12-12; FS-52). The calls that only read were
+  still asked by the path after the walk: `stat` of a directory, a link
+  or a FIFO resolved the path again and asked the filesystem by it, so a
+  rename of a directory above between the walk and the call made the
+  call fail `ENOENT` once, where Linux acts on what the walk found. Now
+  the walk's answer carries the handle (`Walked.handle`), and a
+  filesystem whose directories' handles last (`Fs.dirs_last`: myfs, the
+  filesystems in memory, EROFS, and of an overlay the topmost read-only
+  layer's or the top's own) says what `stat` would of the directory,
+  link or FIFO by that handle (`Fs.meta_at`, and the link's target by
+  `Fs.link_of`), with no path walked and nothing resolved again; a rename
+  of a directory's parent leaves the handle saying what it found, where
+  the old path names nothing (`walk_cases.walkedMeta`). Where the handle
+  does not last (FAT32, `/proc`, `/sys`, `/dev/pts`, the archive in
+  memory) the path is asked, as before. Chosen over re-resolving the
+  path and making the call again from its walk (which fails `ENOENT`
+  once the path is gone, and walks from the root for a relative path),
+  and over a generation check that would refuse the handle after a
+  change: a `dirs_last` filesystem's handles name the same thing for as
+  long as it is mounted, so a change of a name cannot make the handle
+  another's -- it is the path that changes, not the handle. What is left
+  in FS-52: the walk asking a filesystem by the directory's handle and
+  the name rather than the path so far, the overlay's own handles, and
+  the error of a missing path from where the walk stopped.
