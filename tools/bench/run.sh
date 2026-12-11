@@ -46,6 +46,13 @@
 # governor and no turbo if you can set them; and look at the spread
 # (min, max) as well as the median. Under KVM, timer and IPI exits weigh
 # on the switching benchmarks for both kernels alike.
+#
+# Each virtual CPU is pinned to a physical core of the host's and the
+# cores' sibling threads are left idle (TEST-16), for MyOS and Linux
+# alike: two virtual CPUs on the two threads of one core run some 1.4
+# times slower, on and off from run to run (FS-103, development.md). The
+# pinning is left out, saying so, without taskset or with fewer physical
+# cores than CPUs plus one.
 set -euo pipefail
 cd "$(dirname "$0")/../.."  # the repository root
 
@@ -182,16 +189,99 @@ done
 
 qemu_common=(-machine q35 -enable-kvm -cpu host,+invtsc -smp "$cpus" -m "$memory"
     -display none -monitor none -serial stdio -no-reboot
+    -pidfile "$out/qemu.pid"
     -drive file="$disk",if=none,id=disk,format=raw,cache=none,aio=native
     -device nvme,serial=bench,drive=disk)
+
+# TEST-16: each virtual CPU on a core of its own. The physical cores of the
+# host, one logical CPU of each (the first of its thread_siblings_list), in
+# order; the cores' sibling threads are the ones left idle, nothing run
+# there.
+declare -a host_cores=()
+if command -v taskset >/dev/null 2>&1; then
+    while IFS= read -r c; do
+        [[ -n "$c" ]] && host_cores+=("$c")
+    done < <(
+        for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do
+            [[ -r "$f" ]] || continue
+            list=$(<"$f")
+            printf '%s\n' "${list%%[,-]*}"
+        done | sort -n -u
+    )
+fi
+
+pin_qemu_threads() { # $1: the QEMU process's pid; its vCPU threads pinned
+                     # to cores of their own, its other threads to one beyond
+    local pid=$1 i tid name attempt found
+    if [[ ${#host_cores[@]} -lt $((cpus + 1)) ]]; then
+        echo "bench: fewer physical cores than CPUs plus one (${#host_cores[@]} of $((cpus + 1)) needed): the vCPUs are not pinned to cores of their own" >&2
+        return 0
+    fi
+    # QEMU's vCPU threads, "CPU 0" and "CPU 0/KVM" under KVM, are made as
+    # QEMU starts; retry while it does so.
+    for ((attempt = 1; attempt <= 40; attempt++)); do
+        found=0
+        for ((i = 0; i < cpus; i++)); do
+            for tid in /proc/"$pid"/task/*; do
+                name=$(cat "$tid/comm" 2>/dev/null) || continue
+                if [[ "$name" == "CPU $i" || "$name" == "CPU $i/KVM" ]]; then
+                    found=$((found + 1))
+                    break
+                fi
+            done
+        done
+        if ((found == cpus)); then break; fi
+        sleep 0.1
+    done
+    if ((found < cpus)); then
+        echo "bench: only $found of $cpus vCPU threads in QEMU $pid: its threads are not pinned" >&2
+        return 0
+    fi
+    for ((i = 0; i < cpus; i++)); do
+        for tid in /proc/"$pid"/task/*; do
+            name=$(cat "$tid/comm" 2>/dev/null) || continue
+            if [[ "$name" == "CPU $i" || "$name" == "CPU $i/KVM" ]]; then
+                taskset -p -c "${host_cores[$i]}" "${tid##*/}" >/dev/null \
+                    || echo "bench: could not pin 'CPU $i' to core ${host_cores[$i]}" >&2
+                break
+            fi
+        done
+    done
+    # QEMU's other threads (its main one, call_rcu, kvm-nx-lpage-re...) go
+    # to the core after the last vCPU's, and stay off the ones the vCPUs
+    # have. Threads QEMU makes later are not pinned; a benchmark makes none.
+    local helper="${host_cores[$cpus]}"
+    for tid in /proc/"$pid"/task/*; do
+        name=$(cat "$tid/comm" 2>/dev/null) || continue
+        if [[ "$name" == CPU* ]]; then continue; fi
+        taskset -p -c "$helper" "${tid##*/}" >/dev/null || true
+    done
+    echo "bench: each vCPU on a core of its own (${host_cores[*]:0:$cpus}), QEMU's other threads on $helper, the cores' siblings idle" >&2
+}
+
+# Starts QEMU with qemu_common and the given arguments, pins its threads
+# once it has started (TEST-16), and waits for it. $1: the output file; the
+# rest: QEMU's arguments beyond qemu_common.
+start_qemu() {
+    local logfile=$1; shift
+    rm -f "$out/qemu.pid"
+    { timeout 1800 qemu-system-x86_64 "${qemu_common[@]}" "$@" </dev/null | tr -d '\r' >"$logfile"; } &
+    local job=$! waited=0
+    while [[ ! -s "$out/qemu.pid" ]] && ((waited++ < 200)); do sleep 0.05; done
+    if [[ -s "$out/qemu.pid" ]]; then
+        pin_qemu_threads "$(cat "$out/qemu.pid")"
+    else
+        echo "bench: QEMU left no pid file: its threads are not pinned" >&2
+    fi
+    wait "$job" || true
+}
 
 # (A whole run, with the storage benchmarks, takes some minutes a guest.)
 run_linux() { # $1: extra kernel arguments; $2: the output file
     fresh_disk
-    timeout 1800 qemu-system-x86_64 "${qemu_common[@]}" \
+    start_qemu "$2" \
         -kernel "$kernel" -initrd "$out/linux-initramfs.cpio" \
-        -append "console=ttyS0 rdinit=/init quiet loglevel=0 $1 -- $only" \
-        </dev/null | tr -d '\r' >"$2" || true
+        -append "console=ttyS0 rdinit=/init quiet loglevel=0 $1 -- $only"
 }
 
 # MyOS also gets a network card on QEMU's user networking, and the host
@@ -214,11 +304,11 @@ run_myos() { # $1: the output file
                 -fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port")
         fi
     fi
-    timeout 1800 qemu-system-x86_64 "${qemu_common[@]}" \
+    start_qemu "$1" \
         -cdrom zig-out/test/os.iso -boot d \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="bench${only:+:$only}" \
-        "${net[@]}" </dev/null | tr -d '\r' >"$1" || true
+        "${net[@]}"
     if [[ -n "$peer_pid" ]]; then
         kill "$peer_pid" 2>/dev/null || true
         wait "$peer_pid" 2>/dev/null || true

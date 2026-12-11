@@ -679,6 +679,24 @@ then; Linux's copies, printed alike, were even in every run. A
 benchmark of four copies is to be read with that in mind (TEST-16:
 cores of their own).
 
+Each virtual CPU on a core of its own (TEST-16, 2026-12-11). `run.sh`
+pins QEMU's vCPU threads to distinct physical cores of the host -- the
+first logical CPU of each, by its `thread_siblings_list`, so the cores'
+sibling threads are left idle, nothing run there -- and QEMU's other
+threads (its main one, `call_rcu`, `worker`, `kvm-nx-lpage-re`) to the
+core after the last vCPU's; the Linux guest is pinned alike, both
+starting through the same call. It is left out, saying so, without
+`taskset` or with fewer physical cores than CPUs plus one. Checked by
+the affinity of QEMU's threads while a guest ran, and by ten runs of
+`--only native_lookup --myos-only` (sixteen cores, four of them used):
+the medians of the ten runs, 1, 2 and 4 copies, ns: 370.9, 373.6,
+381.9; 373.7, 366.5, 374.8; 370.9, 364.7, 373.2; 373.0, 370.3, 377.4;
+370.3, 367.7, 374.0; 373.1, 369.1, 376.6; 370.3, 366.4, 374.7; 365.7,
+365.5, 373.9; 374.7, 367.6, 376.6; 373.6, 367.5, 375.4. Within a run
+the three copies' medians are within 3% of one another at the most, and
+each level within 2.5% of the others across the runs: the 451 round and
+the 541/550 pair above are gone.
+
 What else moved, two runs of each in turn (`--only native`, `erofs`,
 `overlay`, `--myos-only`; three of `--only lookup` for the lookups),
 main → the change: `native_stat` with 4 copies 456, 482 → 395, 401
