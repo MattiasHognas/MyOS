@@ -19,7 +19,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The benchmark's virtual CPUs on cores of their own (TEST-16)
 - A file is an object, not its path (FS-52)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
@@ -1980,23 +1979,6 @@ Next free id: HW-15
 ## Testing, CI and observability
 
 Next free id: TEST-17
-
-*Planned*
-
-- [ ] **TEST-16 The benchmark's virtual CPUs on cores of their own**:
-  `tools/bench/run.sh` leaves the guests' virtual CPUs where the host's
-  scheduler puts them, and two of them on the two threads of one core
-  run some 1.4 times slower: a run of `native_lookup` with four copies
-  had two copies at 541 and 550 ns where the other two took 375 and
-  385, on and off from run to run, and none in four runs held to four
-  cores that share none (FS-103, [development](development.md#storage-against-linux)).
-  Each virtual CPU given a core of its own (QEMU's threads pinned, the
-  cores' sibling threads left idle), for MyOS and Linux alike.
-  - Found 2026-12-10 (FS-103). Decided 2026-12-10: planned, and first
-    in Next, so the benchmarks the tasks after it are measured with are
-    of what they say. *Done when*: ten runs of
-    `--only native_lookup` show no copy more than 10% from the others,
-    and the way is written in [development](development.md).
 
 *When needed*
 
