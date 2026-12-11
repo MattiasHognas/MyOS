@@ -120,6 +120,12 @@ pub const PerCpu = extern struct {
     /// value for not at all: `timer.arm` sets it, and arming a kernel timer
     /// due sooner sets the CPU's anew.
     timer_deadline: u64 = std.math.maxInt(u64),
+    /// What its timer was set for (`timer_deadline`) when its last timer
+    /// interrupt came, read before that interrupt sets it anew
+    /// (`timer.tick`). For tests: a timer that fires in that interrupt
+    /// was due no earlier than this if the kernel set the CPU's timer for
+    /// it as it should; how much later the interrupt came is the host's.
+    timer_came_for: u64 = 0,
     /// Runs one thread alone, with no tick (`timer.arm`): set and cleared
     /// by this CPU; others read it to have it tick again when a thread
     /// comes to wait (`thread.pushOn`).
@@ -166,6 +172,10 @@ pub const PerCpu = extern struct {
     /// many as it halted (`halts`), as only a halt needs one. Written with
     /// the scheduler lock held.
     wake_interrupts: u64 = 0,
+    /// Times it found work only in its last look after polling
+    /// (`thread.pollForWork`), when a waker may have sent it an interrupt
+    /// it then did not halt for. Written by this CPU only.
+    late_finds: u64 = 0,
     /// Where the timer found this CPU, in kernels that sample
     /// (`profile.zig`; a `*profile.Ring`).
     profile_ring: ?*anyopaque = null,

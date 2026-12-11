@@ -74,6 +74,13 @@ fn sleepMs(ms: u64) u64 {
     return lib.syscall6(Sys.nanosleep, @intFromPtr(&req), 0, 0, 0, 0, 0);
 }
 
+/// The monotonic clock, in nanoseconds.
+fn monoNs() u64 {
+    var ts: abi.TimeSpec = undefined;
+    _ = lib.syscall6(Sys.clock_gettime, abi.CLOCK.MONOTONIC, @intFromPtr(&ts), 0, 0, 0, 0);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
 pub fn main() noreturn {
     if (lib.argv().len > 1) alarmChild();
     intervalTimers();
@@ -93,15 +100,24 @@ fn intervalTimers() void {
     // One shot: 5 ticks (50 ms), no interval; nothing was set before.
     var nv: abi.ITimerVal = .{ .value = .{ .sec = 0, .usec = 50_000 } };
     var old: abi.ITimerVal = .{};
+    const set_at = monoNs();
     expect(lib.syscall6(Sys.setitimer, 0, @intFromPtr(&nv), @intFromPtr(&old), 0, 0, 0) == 0); // 5
     expect(old.value.sec == 0 and old.value.usec == 0 and old.interval.sec == 0 and old.interval.usec == 0); // 6
     v = .{};
     expect(lib.syscall6(Sys.getitimer, 0, @intFromPtr(&v), 0, 0, 0, 0) == 0); // 7
+    const got_at = monoNs();
     expect(v.interval.sec == 0 and v.interval.usec == 0); // 8: one shot
-    expect(v.value.sec == 0 and v.value.usec >= 40_000 and v.value.usec <= 50_000); // 9: the 50 ms, in ticks
+    // 9: the 50 ms, in ticks: what is left and what has passed since it
+    // was set make at least 40 ms (a tick is lost to where in its tick it
+    // was set). Not "at least 40 ms left": that is a host that did not
+    // hold this CPU up for 10 ms between the two calls.
+    expect(v.value.sec == 0 and v.value.usec <= 50_000 and @as(u64, @intCast(v.value.usec)) * 1000 + (got_at - set_at) >= 40_000_000);
 
     // The sleep is ended by the signal, with `EINTR`; the handler ran.
-    expect(sleepMs(500) == err(.INTR)); // 10
+    // (Unless the signal came before the sleep began: the host held this
+    // CPU up for the whole 50 ms.)
+    const before_sleep = @as(*volatile u64, &alarms).*;
+    expect(sleepMs(500) == err(.INTR) or before_sleep == 1); // 10
     expect(alarms == 1); // 11
     // The one shot is spent: nothing left.
     v = .{};

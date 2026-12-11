@@ -639,6 +639,43 @@ while it reads, so it is exact whatever they do. (A reading beside two
 threads allocating and freeing on other CPUs found them apart 20 times
 in 20 before, 2026-12-10.)
 
+A case and time: a virtual CPU the host holds up (TCG, a loaded runner,
+four CPUs on a shared host) makes anything longer by any amount, and a
+case cannot tell that from the kernel being slow. So a case waits for a
+condition, not a time, and where the time is what it checks it checks
+what the kernel did, not how long it took:
+
+- A sleep or timeout is never shorter than asked, by the clock; that it
+  is not longer is that the timer interrupt that ended it was set for
+  its deadline: `helpers.sleepSeen` sleeps on a timer of the case's own,
+  whose callback reads what that interrupt was set for
+  (`PerCpu.timer_came_for`; `timer.arm` says a deadline that has passed
+  is what it is set for, not "now"). A wait with a timeout that a wake-up
+  ends returns before its own timeout, not "within so many ticks".
+- A latency is counted where the mechanism counts: a woken thread's in
+  the timer interrupts of its CPU (a slice is five of them), not in
+  ticks of the clock.
+- "Another thread has got there" is waited for (`untilBlocked`, a
+  counter it moves), not taken to be true after a few ticks; "it was not
+  woken" is read at once from the thread itself (still blocked, its
+  slices unchanged).
+- A count the host's timing moves is counted apart: the NVMe driver
+  counts the aborts and resets of the command a case lost
+  (`nvme.lost_aborts`, `lost_resets`) beside its totals, which a command
+  sent again and slow on a loaded host may raise; a polling CPU counts
+  the work it found only in its last look (`PerCpu.late_finds`), for
+  which a waker may rightly have sent it an interrupt.
+- A committer's time is from the case's own change: the committer is
+  run once and waited for first (`myfsfs.quietCommitter`,
+  `fatfs.quietCommitter`), and "not before its time" is by the clock
+  from before the case's write.
+- A bound that stays is one the mechanism gives: a mutex's hand-over at
+  most a quarter of a tick (waiting for the tick makes it half a tick),
+  not ten times what a quiet host measures.
+
+None of this hides a lost wake-up: a wait that never ends runs into the
+case's watchdog, and one that ends by the wrong timer is a failed check.
+
 ## Adding host tests
 
 1. Keep the code under test free of kernel imports (only `std`).

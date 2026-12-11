@@ -2713,11 +2713,15 @@ pub const Connection = struct {
     /// waits to be sent again goes at the next `transmit`, not when the
     /// backed-off timer says (which may be two minutes on). The count of
     /// tries and the backoff stay: a peer that is gone is still given up
-    /// after as many as before.
-    pub fn linkUp(self: *Connection, now: u64) void {
+    /// after as many as before. True if its timer was brought forward.
+    pub fn linkUp(self: *Connection, now: u64) bool {
         if (self.rto_deadline) |d| {
-            if (d > now) self.rto_deadline = now;
+            if (d > now) {
+                self.rto_deadline = now;
+                return true;
+            }
         }
+        return false;
     }
 
     /// What has run out by `now`.

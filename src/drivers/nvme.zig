@@ -590,6 +590,7 @@ fn tagOf(c: cmd.Sqe) u64 {
 /// (Command Abort Requested), or in its time running out again.
 fn abort(qid: u16, cid: u16) void {
     _ = aborts.fetchAdd(1, .monotonic);
+    if (build_options.is_test and lost_command.load(.acquire) == lostKey(qid, cid)) _ = lost_aborts.fetchAdd(1, .monotonic);
     log.warn("command {d} on queue {d} timed out after {d} ms: aborting it", .{ cid, qid, timeout_ms });
     _ = execute(.admin, .{ .cdw0 = cmd.admin.abort, .nsid = 0, .cdw10 = qid | (@as(u32, cid) << 16) }) catch {};
 }
@@ -743,6 +744,7 @@ fn reset() !void {
         const held = q.lock.acquire();
         defer unlockQueue(q, held);
         reapLocked(q, false); // what did complete, before the controller stopped
+        if (build_options.is_test) lostEndedByReset(q);
         endAllLocked(q, cmd.DRIVER_RESET);
         @memset(@as([*]u8, @ptrCast(@volatileCast(q.cq)))[0..cmd.PAGE], 0);
         q.sq_cursor = .{ .size = QSIZE };
@@ -1581,6 +1583,32 @@ pub fn injectFault(kind: Fault, lba: u64, count: u32, status: u16) void {
     faults_left.store(count, .release);
 }
 
+/// Test kernel only: the command whose completion was lost last
+/// (`lostKey`; 0 for none), while that incarnation of it is in flight;
+/// the Abort commands sent for it, and the resets that ended it. A test
+/// counts these exactly, and the driver's totals (`aborts`, `resets`)
+/// only at least: the command sent again after the reset is another
+/// incarnation, which on a loaded host may itself take longer than a
+/// test's short `timeout_ms`, and be aborted rightly.
+var lost_command: std.atomic.Value(u32) = .init(0);
+pub var lost_aborts: std.atomic.Value(u64) = .init(0);
+pub var lost_resets: std.atomic.Value(u64) = .init(0);
+
+fn lostKey(qid: u16, cid: u16) u32 {
+    return (@as(u32, qid) << 16 | cid) + 1;
+}
+
+/// In a reset, `q.lock` held, before it ends what is in flight: the lost
+/// command among them is ended by this reset.
+fn lostEndedByReset(q: *Queue) void {
+    const key = lost_command.load(.acquire);
+    if (key == 0 or (key - 1) >> 16 != q.id) return;
+    const cid: u16 = @truncate(key - 1);
+    if (q.slots.state[cid] != .busy) return;
+    _ = lost_resets.fetchAdd(1, .monotonic);
+    lost_command.store(0, .release);
+}
+
 /// The faults `injectFault` asked for that have not been done yet.
 pub fn faultsLeft() u32 {
     return faults_left.load(.acquire);
@@ -1617,6 +1645,7 @@ fn injectFaults(q: *Queue, set_in: u64) u64 {
         switch (fault_kind) {
             .fail => q.slots.status[cid] = fault_status,
             .lose => {
+                lost_command.store(lostKey(q.id, cid), .release);
                 q.slots.reopen(cid);
                 set &= ~(@as(u64, 1) << @intCast(cid));
             },

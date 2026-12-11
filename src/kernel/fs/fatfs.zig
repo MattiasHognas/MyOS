@@ -434,6 +434,11 @@ fn noteChange(v: *Volume) void {
 }
 
 fn committer() void {
+    {
+        const held = wake_lock.acquire();
+        defer wake_lock.release(held);
+        committer_running = true;
+    }
     while (true) {
         {
             const held = wake_lock.acquire();
@@ -441,20 +446,53 @@ fn committer() void {
             while (!pending) wake.wait(&wake_lock);
             _ = wake.waitTimeout(&wake_lock, @max(commit_ticks, 1));
             pending = false;
+            in_round = true;
         }
-        list_lock.lock();
-        defer list_lock.unlock();
-        var it = volumes;
-        while (it) |v| : (it = v.next) {
-            // What was written to files, into the volume first.
-            if (v.unmounting) continue;
-            _ = writeBackAll(v);
-            v.common.lock.lock();
-            defer v.common.lock.unlock();
-            v.noted = false;
-            if (!v.vol.failed) commitAllLocked(v) catch {};
+        {
+            list_lock.lock();
+            defer list_lock.unlock();
+            var it = volumes;
+            while (it) |v| : (it = v.next) {
+                // What was written to files, into the volume first.
+                if (v.unmounting) continue;
+                _ = writeBackAll(v);
+                v.common.lock.lock();
+                defer v.common.lock.unlock();
+                v.noted = false;
+                if (!v.vol.failed) commitAllLocked(v) catch {};
+            }
         }
+        const held = wake_lock.acquire();
+        defer wake_lock.release(held);
+        in_round = false;
+        rounds_done += 1;
+        _ = round_wait.wakeAll();
     }
+}
+
+/// Rounds of the committer done, whether one is under way, and who waits
+/// for one to end (`quietCommitter`).
+var rounds_done: u64 = 0;
+var in_round = false;
+var round_wait: WaitQueue = .{};
+/// Whether the committer's thread runs (under `wake_lock`).
+var committer_running = false;
+
+/// For tests that time the committer from a change of their own:
+/// `commit_ticks` set as `setCommitTicks`, and a round of the committer
+/// run and waited for (as myfs's), so that no commit of a change made or
+/// a wait begun before comes after this returns: the committer commits
+/// again only `commit_ticks` after the next change. Takes up to
+/// `commit_ticks`.
+pub fn quietCommitter(ticks: u64) void {
+    setCommitTicks(ticks);
+    const held = wake_lock.acquire();
+    defer wake_lock.release(held);
+    if (!committer_running) return;
+    const target = rounds_done + 1 + @intFromBool(in_round);
+    pending = true;
+    _ = wake.wakeAll();
+    while (rounds_done < target) round_wait.wait(&wake_lock);
 }
 
 /// Every file of `v` (locked) committed, those no node holds let go of,

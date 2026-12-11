@@ -205,7 +205,7 @@ fn tcpLinkUp(now: u64) void {
         }
         for (batch[0..n]) |cn| {
             const held = connLock(cn);
-            cn.c.linkUp(now);
+            if (cn.c.linkUp(now)) cn.link_resends +%= 1;
             tcpPump(cn);
             connUnlock(cn, held);
             unref(cn);
@@ -1744,6 +1744,10 @@ pub const Conn = struct {
     /// counts, rather than the stack's requests for every connection and
     /// ping (`stats.arp_asked`).
     arp_asks: u32 = 0,
+    /// How many times the link coming back brought its timer to send
+    /// again forward (`tcpLinkUp`): what a test counts, rather than how
+    /// soon the data came back.
+    link_resends: u32 = 0,
     /// Told when anything about it may have changed (data, room, its
     /// end): the socket on it wakes who waits for that. Called with the
     /// connection's lock held.

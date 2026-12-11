@@ -2830,6 +2830,17 @@ fn rdFree(_: *readiness.Source) void {
     rd_freed += 1;
 }
 
+/// Wait until `rdWaiter` (`t`) has counted `n` wake-ups and waits again,
+/// for at most ten seconds; true if it then has counted exactly `n`.
+fn rdUntilWakes(t: *const thread.Thread, n: u32) bool {
+    const until = clock.nanos() + 10 * std.time.ns_per_s;
+    while (rd_wakes.load(.acquire) < n) {
+        if (clock.nanos() > until) return false;
+        thread.yield();
+    }
+    return untilBlocked(t) and rd_wakes.load(.acquire) == n;
+}
+
 /// Each object keeps who waits for it (`readiness.zig`): a waiter hooked
 /// to one object is not woken by changes to another, is woken by its own;
 /// and an object retired while hooked is freed when the last hook goes.
@@ -2841,21 +2852,24 @@ pub fn readinessPerObject() u32 {
     rd_stop.store(false, .release);
     rd_hooked.store(false, .release);
     rd_done = 0;
-    _ = thread.spawn(rdWaiter, null) catch return 1;
+    const t = thread.spawn(rdWaiter, null) catch return 1;
+    // It waits now: hooked and blocked. (Waited for, not ticks taken as
+    // long enough: a CPU the host holds up may not have run it by then.)
     while (!rd_hooked.load(.acquire)) timer.sleepTicks(1);
-    timer.sleepTicks(2); // it waits now
+    if (!untilBlocked(t)) return 8;
+    const slices = @atomicLoad(u64, &t.slices, .acquire);
     for (0..100) |_| rd_b.changed();
-    timer.sleepTicks(3);
-    if (rd_wakes.load(.acquire) != 0) return 2; // woken by another object's changes
+    // Not woken by another object's changes: a wake-up makes it ready at
+    // once, and if it has run since, its slices say so.
+    if (@as(*const volatile thread.State, &t.state).* != .blocked or @atomicLoad(u64, &t.slices, .acquire) != slices or rd_wakes.load(.acquire) != 0) return 2;
     rd_a.changed();
-    timer.sleepTicks(3);
-    if (rd_wakes.load(.acquire) != 1) return 3; // its own woke it, once
+    // Its own woke it, once: it counted the wake-up and waits again.
+    if (!rdUntilWakes(t, 1)) return 3;
     // Retired while hooked: not freed yet; freed when the hook goes.
     rd_freed = 0;
     rd_a.retire(rdFree);
     if (rd_freed != 0) return 4;
-    timer.sleepTicks(3);
-    if (rd_wakes.load(.acquire) != 2) return 5; // the retirement woke it
+    if (!rdUntilWakes(t, 2)) return 5; // the retirement woke it
     rd_stop.store(true, .release);
     rd_a.changed();
     waitForDone(&rd_done, 1, &rd_waiter_q);
@@ -2964,14 +2978,19 @@ pub fn flockWakesOwnWaiters() u32 {
     while (kflock.queueOf(key_b) == kflock.queueOf(fl_key_a)) key_b.b += 1;
     kflock.acquire(fl_key_a, 1, true, false) catch return 1;
     const t = thread.spawn(flWaiter, null) catch return 2;
-    timer.sleepTicks(3); // it waits now
+    // It waits now: blocked, as it is only in the lock's wait. (Waited
+    // for, not three ticks taken as long enough: a CPU the host holds up
+    // may not have run it by then.)
+    if (!untilBlocked(t)) return 7;
     const slices = @atomicLoad(u64, &t.slices, .acquire);
     for (0..100) |_| {
         kflock.acquire(key_b, 3, true, false) catch return 3;
         kflock.release(key_b, 3);
     }
-    timer.sleepTicks(3);
-    if (@atomicLoad(u64, &t.slices, .acquire) != slices or fl_got.load(.acquire)) return 4; // woken by another file's locks
+    // Not woken by another file's locks: a wake-up makes it ready at once,
+    // and if it has run since, its slices say so.
+    const state = @as(*const volatile thread.State, &t.state).*;
+    if (state != .blocked or @atomicLoad(u64, &t.slices, .acquire) != slices or fl_got.load(.acquire)) return 4;
     kflock.release(fl_key_a, 1);
     waitForDone(&fl_done, 1, &fl_waiter_q);
     if (!fl_got.load(.acquire)) return 5;
@@ -3283,20 +3302,22 @@ pub fn networkRxFlood() u32 {
     // before that it is still asleep in its hold.)
     flood_rounds_from.store(@atomicLoad(u64, &virtio_net.stats.rounds, .monotonic), .release);
     virtio_net.hold.store(false, .release);
-    // Taken in: all of it, or nothing more for half a second; the card's
-    // thread idle again.
+    // Taken in: all of it, or nothing more over 50 sleeps of a tick (half
+    // a second, counted in sleeps: a stretch the host holds the guest up
+    // is one of them, not all); the card's thread idle again.
     const until = clock.nanos() + 10 * std.time.ns_per_s;
     var last = flood_got.load(.acquire);
-    var last_at = clock.nanos();
+    var still: usize = 0;
     while (clock.nanos() < until) {
         timer.sleepTicks(1);
         const got = flood_got.load(.acquire);
+        still += 1;
         if (got != last) {
             last = got;
-            last_at = clock.nanos();
+            still = 0;
         }
         if (!virtio_net.interruptOn()) continue;
-        if (got >= FLOOD_COUNT or clock.nanos() - last_at > 500 * std.time.ns_per_ms) break;
+        if (got >= FLOOD_COUNT or still > 50) break;
     }
     floodSpinnerStop(rx_affinity);
     // The counts are read with the card's thread at rest, and the offs
@@ -3415,6 +3436,7 @@ pub fn networkLinkChange() u32 {
     const cn = stack.tcpConnect(host, port, 5000) catch return 5;
     defer stack.tcpClose(cn);
     const changes = virtio_net.stats.link_changes;
+    const link_resends = cn.link_resends;
     // A netlink socket that listens for links (`RTMGRP_LINK`, what .NET's
     // NetworkChange opens): told when the link goes down, and when it is
     // up again.
@@ -3437,9 +3459,11 @@ pub fn networkLinkChange() u32 {
         const u = stack.udpOpen() catch return 11;
         defer stack.udpClose(u);
         const dropped = stack.stats.dropped;
-        const start = clock.nanos();
+        const asked = stack.stats.arp_asked;
         stack.udpSendFrom(u, host, port, "while the cable is out") catch return 12;
-        if (clock.nanos() - start > 200 * std.time.ns_per_ms) return 13;
+        // No wait for ARP: nothing asked. (Not "back within 200 ms" by the
+        // clock, which a CPU the host holds up makes longer.)
+        if (stack.stats.arp_asked != asked) return 13;
         if (stack.stats.dropped == dropped) return 14;
     }
     // Written on the connection: lost on the way for now.
@@ -3493,8 +3517,11 @@ pub fn networkLinkChange() u32 {
     const back_ms = clock.nanos() / std.time.ns_per_ms;
     if (!std.mem.eql(u8, back, data)) return 21;
     kernel_root.print("  link: back {d} ms after it came up; the connection's timer would have sent it again {d} ms after\n", .{ back_ms - up_ms, due_down -| up_ms });
-    // (Only when the timer was far enough off for the difference to show.)
-    if (due_down > up_ms + 150 and back_ms >= due_down) return 22;
+    // Sent again because the link came back: its timer, set for later,
+    // brought forward (`Conn.link_resends`). (Not "back before the timer
+    // would have sent it" by the clock: when the timer was 150 ms off, a
+    // host that held a CPU up made the round trip longer than that.)
+    if (due_down > up_ms and cn.link_resends != link_resends + 1) return 22;
     if (stack.tcpStatus(cn).failed != null) return 23;
     // The lease renewed with QEMU's server, before its time.
     const next = stack.leaseNextMs() orelse return 24;
@@ -3753,9 +3780,18 @@ pub fn networkDhcpLease() u32 {
     if (stack.maintainLease(300) != .nothing) return 5; // bound: nothing due
 
     // T1: the server gives it again, for its whole time.
+    const shortened_at = clock.nanos();
     stack.leaseShorten(100, 400, 2000);
-    if (stack.maintainLease(300) != .nothing) return 10; // not yet
-    if (leaseEvent(3000) != .renewed) return 11;
+    // Not yet: unless T1 has come meanwhile, by the clock (a CPU the host
+    // held up for 100 ms between the two calls); then this was the renewal.
+    const asked_at = clock.nanos();
+    const at_once = stack.maintainLease(300);
+    if (at_once == .nothing) {
+        if (leaseEvent(3000) != .renewed) return 11;
+    } else {
+        if (asked_at - shortened_at < 100 * std.time.ns_per_ms) return 10;
+        if (at_once != .renewed) return 11;
+    }
     if (stack.address != qemu) return 12;
     const renewed = stack.lease orelse return 13;
     if (renewed.end_ms - renewed.start_ms < 1000 * 1000) return 14; // QEMU's day, not 2 s
@@ -4132,20 +4168,57 @@ pub fn tickWhenAlone() u32 {
     const first = thread.create(aloneFirst, null) catch return 1;
     first.affinity = 1 << 1;
     thread.start(first);
-    timer.sleepTicks(3); // it gets there and runs
-    const before = @atomicLoad(u64, &target.ticks, .monotonic);
-    timer.sleepTicks(10); // 100 ms alone
-    const alone_ticks = @atomicLoad(u64, &target.ticks, .monotonic) - before;
-    const second = thread.create(aloneSecond, null) catch return 2;
+    var failed: u32 = 0;
+    const until = clock.nanos() + 10 * std.time.ns_per_s;
+    // It gets there and runs.
+    while (thread.runningOn(1).thread != @as(?*anyopaque, @ptrCast(first))) {
+        if (clock.nanos() > until) {
+            failed = 6;
+            break;
+        }
+        timer.sleepTicks(1);
+    }
+    // 100 ms alone. Alone, that is: a window in which another thread came
+    // to CPU 1 (the page cache's worker, TCP's thread, a thread being
+    // freed), which brings ticks rightly, shows nothing about a thread
+    // alone and is looked at again, five times at most. The first's
+    // slices say whether it gave the CPU up meanwhile; CPU 1's queue
+    // whether one waits there now.
+    var alone_ticks: ?u64 = null;
+    if (failed == 0) for (0..5) |_| {
+        const slices = @atomicLoad(u64, &first.slices, .acquire);
+        const before = @atomicLoad(u64, &target.ticks, .monotonic);
+        timer.sleepTicks(10);
+        const ticks = @atomicLoad(u64, &target.ticks, .monotonic) - before;
+        const on = thread.runningOn(1);
+        if (@atomicLoad(u64, &first.slices, .acquire) == slices and on.thread == @as(?*anyopaque, @ptrCast(first)) and on.queued == 0) {
+            alone_ticks = ticks;
+            break;
+        }
+    };
+    if (failed == 0 and alone_ticks == null) failed = 7; // never alone
+    const second = thread.create(aloneSecond, null) catch {
+        alone_stop.store(true, .release);
+        waitForDone(&alone_done, 1, &alone_waiter);
+        return 2;
+    };
     second.affinity = 1 << 1;
     thread.start(second);
+    // Shared: slices are counted (ten ticks of CPU 1, two slices), and the
+    // second gets a turn. Waited for, not timed: a CPU 1 the host holds
+    // up takes fewer interrupts in 200 ms.
     const shared_before = @atomicLoad(u64, &target.ticks, .monotonic);
-    timer.sleepTicks(20); // 200 ms: slices of 50 ms each
+    const shared_until = clock.nanos() + 10 * std.time.ns_per_s;
+    while (@atomicLoad(u64, &target.ticks, .monotonic) - shared_before < 10 or alone_turns[1].load(.acquire) == 0) {
+        if (clock.nanos() > shared_until) break;
+        timer.sleepTicks(1);
+    }
     const shared_ticks = @atomicLoad(u64, &target.ticks, .monotonic) - shared_before;
     const second_turns = alone_turns[1].load(.acquire);
     alone_stop.store(true, .release);
     waitForDone(&alone_done, 2, &alone_waiter);
-    if (alone_ticks > 3) return 3; // ticked though alone (kernel timers of CPU 0 do not come here)
+    if (failed != 0) return failed;
+    if (alone_ticks.? > 3) return 3; // ticked though alone (kernel timers of CPU 0 do not come here)
     if (shared_ticks < 10) return 4; // no slices counted with two to share the CPU
     if (second_turns == 0) return 5; // the second never ran
     return 0;
@@ -4209,21 +4282,23 @@ pub fn wakesWhilePolling(interrupts: *u64, halts: *u64) u32 {
     var halts_before: u64 = 0;
     for (cpus) |c| {
         interrupts_before += @atomicLoad(u64, &c.wake_interrupts, .monotonic);
-        halts_before += @atomicLoad(u64, &c.halts, .monotonic);
+        halts_before += @atomicLoad(u64, &c.halts, .monotonic) + @atomicLoad(u64, &c.late_finds, .monotonic);
     }
     thread.start(second);
     thread.start(first);
     waitForDone(&ping_pong_done, 2, &ping_pong_waiter);
     for (cpus) |c| {
         interrupts.* += @atomicLoad(u64, &c.wake_interrupts, .monotonic);
-        halts.* += @atomicLoad(u64, &c.halts, .monotonic);
+        halts.* += @atomicLoad(u64, &c.halts, .monotonic) + @atomicLoad(u64, &c.late_finds, .monotonic);
     }
     interrupts.* -= interrupts_before;
     halts.* -= halts_before;
     ping_pong_threads = .{ null, null };
-    // (A little over: a CPU that stopped polling finds work in its last
-    // look and does not halt, its waker having sent one meanwhile; and
-    // other threads come to these CPUs now and then.)
+    // Counted with the halts: a CPU that stopped polling and found work in
+    // its last look, its waker having sent one meanwhile (`late_finds`;
+    // as many as the host held the CPU up while it polled, which used to
+    // be slack of the check). A little over still: other threads come to
+    // these CPUs now and then.
     if (interrupts.* > halts.* + PING_PONG_ROUNDS / 200) return 3;
     return 0;
 }
@@ -4300,7 +4375,18 @@ var first_timer_state: u32 = 0;
 var first_timer_done: usize = 0;
 var first_timer_waiter: WaitQueue = .{};
 
-fn firstTimerNothing(_: *timer.Timer) void {}
+/// Where `firstTimerBody`'s timer fired, and what that CPU's interrupt
+/// was set for (`PerCpu.timer_came_for`).
+var first_timer_fired: Atomic(bool) = .init(false);
+var first_timer_fired_on: usize = 0;
+var first_timer_came_for: u64 = 0;
+
+fn firstTimerNothing(_: *timer.Timer) void {
+    const c = percpu.current();
+    first_timer_fired_on = c.id;
+    first_timer_came_for = c.timer_came_for;
+    first_timer_fired.store(true, .release);
+}
 
 fn firstTimerBody() void {
     defer signalDone(&first_timer_done, &first_timer_waiter);
@@ -4318,11 +4404,35 @@ fn firstTimerBody() void {
     // sooner for long): CPU 0, if its timer was set for later, is told,
     // and sets it for this one.
     const DELAY = 3;
+    first_timer_fired.store(false, .release);
+    const woken_before = timer.zeroWoken();
     timer.add(&t, DELAY);
     defer _ = timer.cancel(&t);
     const due = t.deadline * timer.NS_PER_TICK;
-    const until = clock.nanos() + timer.NS_PER_TICK;
+    // Told: unless its timer was set early enough already, CPU 0 was sent
+    // the interrupt by the `add` itself (the kernel's part, exact). How
+    // soon it then sets its timer is the host's, which may hold CPU 0 up
+    // for more than the tick this waited before: so up to half a second
+    // (less than the second after which an idle CPU 0 sets its timer
+    // anyway, untold). A timer that is due by then counts as set for
+    // its deadline (`timer.arm`).
+    const told = @atomicLoad(u64, &zero.timer_deadline, .seq_cst) <= due or timer.zeroWoken() != woken_before;
+    if (!told) {
+        first_timer_state = 2;
+        return;
+    }
+    const until = clock.nanos() + std.time.ns_per_s / 2;
+    // (If it has fired meanwhile, on CPU 0, that CPU's interrupt says
+    // what it was set for; fired on another, it says nothing of CPU 0:
+    // this CPU, held up, missed the moment.)
     while (@atomicLoad(u64, &zero.timer_deadline, .seq_cst) > due) {
+        if (first_timer_fired.load(.acquire)) {
+            if (first_timer_fired_on == 0 and first_timer_came_for > due) {
+                first_timer_state = 2;
+                return;
+            }
+            break;
+        }
         if (clock.nanos() > until) {
             first_timer_state = 2;
             return;
@@ -4447,9 +4557,9 @@ fn underKvm() bool {
 /// their own reaches the next holder in microseconds (the median of the
 /// hand-overs into `median_ns`), not at the next tick: the waiter's CPU
 /// polls or halts, and its waker either finds it polling or interrupts it.
-/// The bound (100 µs) holds under KVM, where it measures 5 to 15 µs; the
-/// emulator's CPUs take their interrupts too unevenly to time, so there it
-/// is only run. Needs four CPUs (0 without them). Returns 0, or the first
+/// The bound (a quarter of a tick) is checked under KVM, where it
+/// measures 5 to 15 µs; the emulator's CPUs take their interrupts too
+/// unevenly to time, so there it is only run. Needs four CPUs (0 without them). Returns 0, or the first
 /// failing check.
 pub fn mutexHandOver(median_ns: *u64) u32 {
     median_ns.* = 0;
@@ -4493,7 +4603,13 @@ pub fn mutexHandOver(median_ns: *u64) u32 {
     // In place: `std.mem.sort` keeps a 4 KiB cache on the stack.
     std.mem.sortUnstable(u64, taken, {}, std.sort.asc(u64));
     median_ns.* = taken[n / 2];
-    if (underKvm() and median_ns.* > 100_000) return 5;
+    // Not at the next tick: waiting for it makes the median half a tick
+    // (5 ms; the releases fall anywhere in a tick), so the bound is half
+    // that. (It was 100 µs, ten times what it measures on a quiet host:
+    // each hand-over wakes a virtual CPU that halted, and a loaded host
+    // runs that CPU again when it gets to it, which the case does not
+    // control.)
+    if (underKvm() and median_ns.* > timer.NS_PER_TICK / 4) return 5;
     return 0;
 }
 
@@ -4695,7 +4811,10 @@ pub fn waitQueueChecks() u32 {
     const t0 = timer.now();
     if (wqWaitTimeout(3)) return 16; // nobody wakes us: time runs out
     const waited = timer.now() - t0;
-    if (waited < 3 or waited > 6) return 17;
+    // (No more than so many ticks either: that its timer fires on time is
+    // the timer cases' to check, with the interrupt's own setting; by the
+    // clock, a virtual CPU the host holds up makes any wait longer.)
+    if (waited < 3) return 17;
     if (wqWaiting() != 0 or thread.current().wait_queue != null) return 18;
 
     // Woken before the timeout: returns true, early, and disarms its timer.
@@ -4703,7 +4822,7 @@ pub fn waitQueueChecks() u32 {
     timer.add(&waker, 2);
     const t1 = timer.now();
     if (!wqWaitTimeout(500)) return 19;
-    if (timer.now() - t1 > 10) return 20;
+    if (timer.now() - t1 >= 500) return 20; // by the waker, not at the timeout
     if (waker.armed or timer.pendingWakeTimersOf(me) != 0) return 21;
 
     // Woken and out of time on the same tick: the wake-up counts. (The
@@ -4715,6 +4834,92 @@ pub fn waitQueueChecks() u32 {
 
     quiesce();
     return if (footprint().eql(before)) 0 else 22;
+}
+
+/// What a sleep on a timer of the case's own (`sleepSeen`) saw: how long
+/// it took, when its timer was due, what the timer interrupt that fired
+/// it was set for (`PerCpu.timer_came_for`), on which CPU, and how many
+/// timer interrupts the sleeper's CPU took after the one that fired it
+/// until the sleeper ran again (if it ran on the CPU it slept on; else null).
+pub const SleepSeen = struct {
+    took_ns: u64,
+    due_ns: u64,
+    came_for_ns: u64,
+    fired_on: usize,
+    ticks_to_run: ?u64,
+
+    /// The interrupt that ended it was set for its deadline, not later:
+    /// a sleep is "not a tick more" by what the kernel did. How much later
+    /// than that the interrupt came, and the sleeper ran, is the host's
+    /// (a virtual CPU held up for 15 ms made 3-tick sleeps of 4.5 ticks).
+    pub fn onTime(self: SleepSeen) bool {
+        return self.came_for_ns <= self.due_ns;
+    }
+};
+
+const OwnSleep = struct {
+    timer: timer.Timer = .{ .callback = fire },
+    sleeper: *thread.Thread,
+    /// The CPU it slept on, whose interrupts are counted from the firing.
+    on: *percpu.PerCpu,
+    fired: Atomic(bool) = .init(false),
+    finished: Atomic(bool) = .init(false),
+    came_for: u64 = 0,
+    fired_on: usize = 0,
+    ticks_at_fire: u64 = 0,
+
+    /// In the timer interrupt, as `timer.WakeTimer`'s: what the interrupt
+    /// was set for, then the wake, then nothing of the sleeper's touched.
+    fn fire(t: *timer.Timer) void {
+        const self: *OwnSleep = @fieldParentPtr("timer", t);
+        const c = percpu.current();
+        self.came_for = c.timer_came_for;
+        self.fired_on = c.id;
+        // (In the sleeper's CPU's own interrupt: counted already, as it
+        // is counted after the timers run.)
+        self.ticks_at_fire = @atomicLoad(u64, &self.on.ticks, .monotonic) + @intFromBool(c == self.on);
+        self.fired.store(true, .release);
+        thread.wake(self.sleeper);
+        self.finished.store(true, .release);
+    }
+};
+
+/// `timer.sleepTicks(n)`, on a timer of the caller's own, which says what
+/// the interrupt that fired it was set for (`SleepSeen`).
+pub fn sleepSeen(n: u64) SleepSeen {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const on = percpu.current();
+    var s: OwnSleep = .{ .sleeper = thread.current(), .on = on };
+    const began = clock.nanos();
+    timer.add(&s.timer, n + 1); // as `sleepTicks`: never shorter than asked
+    while (!s.fired.load(.acquire)) thread.block();
+    const took = clock.nanos() - began;
+    const here = percpu.current();
+    const ticks_now = @atomicLoad(u64, &here.ticks, .monotonic);
+    while (!s.finished.load(.acquire)) {
+        ipi.poll();
+        std.atomic.spinLoopHint();
+    }
+    return .{
+        .took_ns = took,
+        .due_ns = s.timer.deadline * timer.NS_PER_TICK,
+        .came_for_ns = s.came_for,
+        .fired_on = s.fired_on,
+        .ticks_to_run = if (here == on) ticks_now -% s.ticks_at_fire else null,
+    };
+}
+
+/// Yield until `t` waits (blocked), for at most ten seconds: a thread on
+/// another CPU gets there when it gets there, which a loaded host can make
+/// take ticks. False if it never did.
+fn untilBlocked(t: *const thread.Thread) bool {
+    const until = clock.nanos() + 10 * std.time.ns_per_s;
+    while (@as(*const volatile thread.State, &t.state).* != .blocked) {
+        if (clock.nanos() > until) return false;
+        thread.yield();
+    }
+    return true;
 }
 
 // State of the timer test.
@@ -4737,12 +4942,16 @@ fn tmFired(t: *timer.Timer) void {
 var sleep_order: [2]u8 = undefined;
 var sleep_len: usize = 0;
 var sleep_done: WaitQueue = .{};
+/// Timers a sleeper still had pending when its sleep had ended.
+var sleep_left: usize = 0;
 
 fn sleeper(ticks: u64, tag: u8) void {
     timer.sleepTicks(ticks);
     _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
+    const left = timer.pendingWakeTimersOf(thread.current());
     const held = test_lock.acquire();
     defer test_lock.release(held);
+    sleep_left += left;
     sleep_order[sleep_len] = tag;
     sleep_len += 1;
     _ = sleep_done.wakeAll();
@@ -4763,7 +4972,9 @@ fn sleeperShort() void {
 /// or the number of the first failing check.
 pub fn timerChecks() u32 {
     const before = footprint();
-    const pending_before = timer.pending();
+    // Its own timers, not `timer.pending()`: that counts the whole
+    // kernel's, and a committer's, NVMe's or TCP's come and go meanwhile.
+    const pending_before = timer.pendingOf(tmFired, null);
     var timers: [5]timer.Timer = undefined;
     for (&timers, 0..) |*t, i| t.* = .{ .callback = tmFired, .context = i };
     const delays = [5]u64{ 6, 2, 4, 2, 3 };
@@ -4781,7 +4992,7 @@ pub fn timerChecks() u32 {
         for (&timers) |*t| _ = timer.cancel(t);
         start = timer.now();
     }
-    if (timer.pending() != pending_before + 5) return 1;
+    if (timer.pendingOf(tmFired, null) != pending_before + 5) return 1;
     // Timer 4 is cancelled before it is due.
     if (!timer.cancel(&timers[4]) or timer.cancel(&timers[4])) return 2;
     cpu.restoreInterrupts(flags);
@@ -4797,21 +5008,19 @@ pub fn timerChecks() u32 {
         if (due != start + delays[index] or tick < due) return 5;
     }
     if (timer.cancel(&timers[0])) return 6; // it has fired: nothing to cancel
-    if (timer.pending() != pending_before) return 7;
+    if (timer.pendingOf(tmFired, null) != pending_before) return 7;
 
-    // A sleep is never shorter than asked: by ticks and by an independent clock.
-    const t0 = timer.now();
-    const ns0 = clock.nanos();
-    timer.sleepTicks(5);
-    const ticks = timer.now() - t0;
-    const ns = clock.nanos() - ns0;
-    if (ticks < 5 or ticks > 8) return 8;
-    if (ns < 5 * timer.NS_PER_TICK or ns > 20 * timer.NS_PER_TICK) return 9;
+    // A sleep is never shorter than asked, and the interrupt that ends it
+    // is set for its deadline. (Not "at most 8 ticks, 200 ms" by the
+    // clock: how late an interrupt comes is the host's.)
+    const seen = sleepSeen(5);
+    if (seen.took_ns / timer.NS_PER_TICK < 5 or !seen.onTime()) return 8;
     if (timer.msToTicks(0) != 0 or timer.msToTicks(1) != 1 or timer.msToTicks(10) != 1 or timer.msToTicks(11) != 2 or timer.msToTicks(1000) != timer.HZ) return 10;
 
     // Two sleepers: the one with the earlier deadline wakes first, though
     // it went to sleep second.
     sleep_len = 0;
+    sleep_left = 0;
     {
         const irq = cpu.saveAndDisableInterrupts();
         defer cpu.restoreInterrupts(irq);
@@ -4820,7 +5029,7 @@ pub fn timerChecks() u32 {
     }
     waitForDone(&sleep_len, 2, &sleep_done);
     if (!std.mem.eql(u8, &sleep_order, "SL")) return 12;
-    if (timer.pending() != pending_before) return 13;
+    if (sleep_left != 0) return 13; // a sleep left its timer behind
 
     // `set`: a timer that is not armed is armed; one that is armed is
     // moved, later and earlier, and is in the queue once and fires once,
@@ -4836,12 +5045,12 @@ pub fn timerChecks() u32 {
         if (timer.now() == from) break;
         from = timer.now();
     }
-    const once = timer.pending() == pending_before + 1;
+    const once = timer.pendingOf(tmFired, null) == pending_before + 1;
     cpu.restoreInterrupts(irq);
     if (!once) return 15;
     timer.sleepTicks(10);
     if (tm_len != 1 or tm_order[0] != 0 or tm_due[0] != from + 4 or tm_ticks[0] < from + 4) return 16;
-    if (timer.pending() != pending_before) return 17;
+    if (timer.pendingOf(tmFired, null) != pending_before) return 17;
     quiesce();
     return if (footprint().eql(before)) 0 else 14;
 }
@@ -5584,11 +5793,13 @@ pub fn lockingModelChecks() u32 {
     // A wake timer can be let go when it has fired (above), when it is
     // cancelled before it fires, and the cancelled one never wakes anybody.
     {
-        const pending = timer.pending();
+        // (Its own timers: `timer.pending()` counts the whole kernel's,
+        // which others arm and let go meanwhile.)
+        const pending = timer.pendingWakeTimersOf(thread.current());
         var alarm = timer.WakeTimer.init(thread.current());
         timer.add(&alarm.timer, 2);
         alarm.finish();
-        if (timer.pending() != pending or alarm.hasFired()) return 20;
+        if (timer.pendingWakeTimersOf(thread.current()) != pending or alarm.hasFired()) return 20;
         timer.sleepTicks(4);
         if (alarm.hasFired() or thread.current().wake_pending) return 21;
     }
@@ -5682,10 +5893,10 @@ pub fn swapgsFences() u32 {
 /// be parked (`setOthersParked`). Must be called with interrupts on. Returns 0, or the number of the first failing check.
 /// What `cpuChecks` saw of its sleep of ten ticks, for the report of its
 /// checks 9 and 10: how long it took by the ticks and by the HPET, the
-/// CPU whose timer interrupt ended it and how long after the tick that
-/// interrupt came, the CPU the sleeper woke on, and the rate the CPUs'
-/// timers were measured at.
-pub var cpu_sleep_seen: struct { ticks: u64 = 0, ms: u64 = 0, fired_on: usize = 0, fired_late_us: u64 = 0, woke_on: usize = 0, apic_per_ms: u64 = 0 } = .{};
+/// CPU whose timer interrupt ended it and how much later than the sleep's
+/// deadline that interrupt was set for, the CPU the sleeper woke on, and
+/// the rate the CPUs' timers were measured at.
+pub var cpu_sleep_seen: struct { ticks: u64 = 0, ms: u64 = 0, fired_on: usize = 0, set_late_us: u64 = 0, woke_on: usize = 0, apic_per_ms: u64 = 0 } = .{};
 
 pub fn cpuChecks(want: usize) u32 {
     if (!interruptsOn()) return 1;
@@ -5758,21 +5969,22 @@ pub fn cpuChecks(want: usize) u32 {
     var ticks_before: [8]u64 = undefined;
     if (n > ticks_before.len) return 8;
     for (0..n) |i| ticks_before[i] = @atomicLoad(u64, &percpu.get(i).ticks, .monotonic);
-    const t0 = timer.now();
-    const ns0 = clock.nanos();
-    timer.sleepTicks(10);
-    const ticks = timer.now() - t0;
-    const ms = (clock.nanos() - ns0) / 1_000_000;
+    const seen = sleepSeen(10);
+    const ticks = seen.took_ns / timer.NS_PER_TICK;
+    const ms = seen.took_ns / 1_000_000;
     cpu_sleep_seen = .{
         .ticks = ticks,
         .ms = ms,
-        .fired_on = timer.fired_on,
-        .fired_late_us = timer.fired_late_ns / 1000,
+        .fired_on = seen.fired_on,
+        .set_late_us = (seen.came_for_ns -| seen.due_ns) / 1000,
         .woke_on = percpu.current().id,
         .apic_per_ms = apic.ticks_per_ms,
     };
-    if (ticks < 10 or ticks > 13) return 9;
-    if (ms < 100 or ms > 100 + 10 * 5) return 10; // 10 ms a tick: nobody else advanced it
+    // Never shorter; and the interrupt that ended it was set for its
+    // deadline. (Not "at most 13 ticks, 150 ms" by the clock: a virtual
+    // CPU the host holds up makes any sleep longer.)
+    if (ticks < 10 or !seen.onTime()) return 9;
+    if (ms < 100) return 10; // 10 ms a tick: nobody else advanced it
     for (0..n) |i| {
         const c = percpu.get(i);
         const took = @atomicLoad(u64, &c.ticks, .monotonic) - ticks_before[i];
@@ -5982,6 +6194,10 @@ fn stressWorker() void {
                 stress_taken += 1;
             }
             if (thread.current().wait_queue != null) stressError();
+            // Its timeout's timer let go, whichever ended the wait. (Its own,
+            // not `timer.pending()` over the whole run: others arm and let
+            // go timers meanwhile.)
+            if (timer.pendingWakeTimersOf(thread.current()) != 0) stressError();
         }
 
         // Kernel stacks: mapping one and unmapping it again reaches every
@@ -6046,7 +6262,6 @@ pub fn kernelStress() u32 {
         if (old != 0) takeMail(old);
     }
     const before = footprint();
-    const timers_before = timer.pending();
     const requests_before = ipi.requestsSent();
     stress_done = 0;
     stress_errors.store(0, .monotonic);
@@ -6074,7 +6289,6 @@ pub fn kernelStress() u32 {
         if (stress_taken + stress_tokens != total) return 5; // a token lost, or taken twice
         if (stress_queue.waiting() != 0) return 6;
     }
-    if (timer.pending() != timers_before) return 7;
     const cpus = schedulingCpus();
     if (cpus > 1 and @popCount(seen_cpus.load(.monotonic)) < 2) return 8;
     if (percpu.count() > 1 and ipi.requestsSent() == requests_before) return 9;
@@ -6117,17 +6331,21 @@ fn tlbReader() void {
     signalDone(&tlb_done, &done_queue);
 }
 
-/// Let other threads run until every reader has acted on `value`.
+/// Let other threads run until every reader has acted on `value`. Bounded
+/// by time (ten seconds), not by a number of yields: a reader on a
+/// virtual CPU the host holds up acts when it runs again, and yields with
+/// nothing else to run take a microsecond each.
 fn tlbUntilAcked(value: u64) bool {
-    for (0..100_000) |_| {
+    const until = clock.nanos() + 10 * std.time.ns_per_s;
+    while (true) {
         var all = true;
         for (&tlb_acked) |*a| {
             if (a.load(.acquire) != value) all = false;
         }
         if (all) return true;
+        if (clock.nanos() > until) return false;
         thread.yield();
     }
-    return false;
 }
 
 /// Check that removing a kernel mapping reaches every CPU. Eight threads,
@@ -6798,22 +7016,18 @@ const PTE_PRESENT: u64 = vmm.PRESENT;
 const SPARE_KERNEL_PAGE: u64 = 0xFFFF_B000_0010_0000;
 
 var hog_done: usize = 0;
-var hog_switches: usize = 0;
 var hog_halts: usize = 0;
 /// How long the CPU-bound thread of `idleChecks` runs: several time slices.
 const HOG_NS = 200_000_000;
 
 /// Kernel thread for `idleChecks`: use the CPU for `HOG_NS` without ever
-/// blocking, and note how often it was switched away from and how often the
-/// CPU was halted in that time.
+/// blocking, and note how often the CPU was halted in that time.
 fn hogWorker() void {
-    const switches = thread.switchCount();
     const halts = thread.haltCount();
     const until = clock.nanos() + HOG_NS;
     while (clock.nanos() < until) {}
     const flags = cpu.saveAndDisableInterrupts();
     defer cpu.restoreInterrupts(flags);
-    hog_switches = thread.switchCount() - switches;
     hog_halts = thread.haltCount() - halts;
     signalDone(&hog_done, &done_queue);
 }
@@ -6833,9 +7047,9 @@ fn retiredWorker() void {
 ///
 /// A thread retires for good, as the boot thread of the normal kernel does
 /// once the system is up. Then, with this thread blocked, one CPU-bound
-/// thread is the only thing that can run: over several time slices it must
-/// never be switched away from and the CPU must never be halted (an idle
-/// thread that took turns with the others would fail both). Finally, with nothing
+/// thread is the only thing that can run: over several time slices, and
+/// from its start to this thread running again, the CPU must never be
+/// halted (an idle thread that took turns would). Finally, with nothing
 /// ready at all, the CPU does halt. Returns 0, or the number of the first
 /// failing check.
 ///
@@ -6852,14 +7066,24 @@ pub fn idleChecks() u32 {
     alive_at_start += 1; // it stays: `quiesce` is not to wait for it
 
     hog_done = 0;
+    const halts_before = thread.haltCount();
     _ = thread.spawn(hogWorker, null) catch return 3;
-    const t0 = clock.nanos();
-    waitForDone(&hog_done, 1, &done_queue);
-    const elapsed = clock.nanos() - t0;
-    if (hog_switches != 0) return 4; // something else was given the CPU
+    {
+        // (Not `waitForDone`, whose `quiesce` may sleep.)
+        const held = test_lock.acquire();
+        defer test_lock.release(held);
+        while (hog_done < 1) done_queue.wait(&test_lock);
+    }
+    // It started at once, and this thread ran again once it was done:
+    // from the spawn to here the CPU never halted. (Not "within a tick of
+    // its own run time" by the clock, which a virtual CPU the host holds
+    // up makes longer; nor "never switched away from": the page cache's
+    // worker, TCP's thread or the heap's keeper may take a turn on this
+    // CPU, which is not idling.)
+    const halts_window = thread.haltCount() - halts_before;
+    quiesce();
     if (hog_halts != 0) return 5; // the CPU slept while the thread was ready
-    // It started at once and nothing delayed it: within a tick of its own run time.
-    if (elapsed < HOG_NS or elapsed > HOG_NS + 2 * timer.NS_PER_TICK) return 6;
+    if (halts_window != 0) return 6;
     if (retired.state != .blocked or retired_returned) return 7; // it never ran again
 
     // Nothing is ready now: sleeping halts the CPU instead of spinning.
@@ -7121,11 +7345,13 @@ fn latencySpinner() void {
 
 fn latencySleeper() void {
     for (0..LAT_SLEEPS) |_| {
-        // The timer fires at the tick `sleepTicks` waits for; how many
-        // ticks later this thread runs again is the latency.
-        const due = timer.now() + 2 + 1;
-        timer.sleepTicks(2);
-        lat_worst = @max(lat_worst, timer.now() -| due);
+        // How many timer interrupts its CPU took from the one its timer
+        // fired in until it ran again: the latency, counted where the
+        // slices are counted. (Not ticks of the clock, which a virtual CPU
+        // the host holds up advances while nothing can run.) It is kept
+        // to its CPU, so it wakes where it slept.
+        const seen = sleepSeen(2);
+        lat_worst = @max(lat_worst, seen.ticks_to_run orelse std.math.maxInt(u64));
     }
     lat_stop.store(true, .release);
     signalDone(&lat_done, &done_queue);
@@ -7303,17 +7529,33 @@ fn wokenAfterThirdOnce() u32 {
 }
 
 /// With a spinning thread on every CPU, a thread that sleeps 2 ticks over
-/// and over: returns the most ticks it took to be running again after its
-/// timer fired. Without preemption on wake-up that is up to a time slice.
+/// and over, kept to a CPU: returns the most timer interrupts that CPU took
+/// after the one its timer fired in until it ran again (null if a thread
+/// could not be made). Without preemption on wake-up that is up to a time
+/// slice.
 pub fn wakeLatency() ?u64 {
     lat_stop.store(false, .release);
     lat_done = 0;
     lat_worst = 0;
-    const n = schedulingCpus();
-    for (0..n) |_| _ = thread.spawn(latencySpinner, null) catch return null;
-    _ = thread.spawn(latencySleeper, null) catch return null;
-    waitForDone(&lat_done, n + 1, &done_queue);
-    return lat_worst;
+    // A spinner kept to each CPU that takes threads, and the sleeper to
+    // the last of them.
+    var started: usize = 0;
+    var last: usize = 0;
+    for (0..percpu.count()) |i| {
+        if (i != 0 and thread.isParked(i)) continue;
+        const t = thread.create(latencySpinner, null) catch break;
+        t.affinity = @as(u64, 1) << @intCast(i);
+        thread.start(t);
+        started += 1;
+        last = i;
+    }
+    if (thread.create(latencySleeper, null)) |t| {
+        t.affinity = @as(u64, 1) << @intCast(last);
+        thread.start(t);
+        started += 1;
+    } else |_| lat_stop.store(true, .release);
+    waitForDone(&lat_done, started, &done_queue);
+    return if (started == schedulingCpus() + 1) lat_worst else null;
 }
 
 /// A kernel page whose permissions are widened without a flush, as

@@ -732,7 +732,7 @@ fn wakesWhilePolling() TestError!void {
     const failed = helpers.wakesWhilePolling(&interrupts, &halts);
     if (failed != 0) {
         report("wake interrupts to the polling CPUs", interrupts);
-        report("halts of the polling CPUs", halts);
+        report("halts of the polling CPUs, and work found in their last look", halts);
     }
     try expectChecks("wakes while polling", failed);
 }
@@ -1265,8 +1265,12 @@ fn elfSpawnRollback() TestError!void {
 
     // An image within the limit that needs more pages than are free is
     // refused before anything is allocated (skipped on a machine with more
-    // free memory than the limit).
-    const want = (@as(u64, pmm.free_pages) + 1) * pmm.PAGE_SIZE;
+    // free memory than the limit). A sixteenth more than are free, not one
+    // page: `pmm.free_pages` is every CPU's, and another freeing two pages
+    // meanwhile (a thread's stack, the heap's keeper giving some back) made
+    // one more than were free one that fits.
+    const free_now: u64 = pmm.free_pages;
+    const want = (free_now + free_now / 16 + 1) * pmm.PAGE_SIZE;
     if (want <= helpers.image_limits.max_bytes) {
         try check(helpers.spawnFailsCleanly(buildElf(.{ .memsz = want })));
         const no_memory = helpers.elfLoadError(buildElf(.{ .memsz = want })) orelse return error.Failed;
@@ -1694,8 +1698,11 @@ fn jobControl() TestError!void {
 
 /// The APIC timer: in TSC-deadline mode where the CPU has it and the TSC
 /// is the clock, in count mode otherwise (`apic.timerOneShot`); either way
-/// a sleep of a few ticks takes them, not less and not a tick more. Run in
-/// the FXSAVE scenario too, whose CPU has no TSC-deadline mode.
+/// a sleep of a few ticks takes them, not less, and the timer interrupt
+/// that ends it is set for its deadline, not a tick later. (How late that
+/// interrupt then comes is the host's: a virtual CPU held up for 15 ms
+/// made a sleep of 3 ticks take 4.5 by the clock.) Run in the FXSAVE
+/// scenario too, whose CPU has no TSC-deadline mode.
 fn apicTimerMode() TestError!void {
     const apic = root.arch.x86_64.apic;
     const clock = root.kernel.clock;
@@ -1706,12 +1713,11 @@ fn apicTimerMode() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     for (0..5) |_| {
-        const began = clock.nanos();
-        timer.sleepTicks(3);
-        const took = clock.nanos() - began;
-        // From somewhere in a tick: more than two, at most four.
-        if (took <= 2 * timer.NS_PER_TICK or took > 4 * timer.NS_PER_TICK + timer.NS_PER_TICK / 2) report("ns a sleep of 3 ticks took", took);
-        try check(took > 2 * timer.NS_PER_TICK and took <= 4 * timer.NS_PER_TICK + timer.NS_PER_TICK / 2);
+        const seen = helpers.sleepSeen(3);
+        // From somewhere in a tick: more than two.
+        if (seen.took_ns <= 2 * timer.NS_PER_TICK) report("ns a sleep of 3 ticks took", seen.took_ns);
+        if (!seen.onTime()) report("ns after its deadline the interrupt that ended a sleep was set for", seen.came_for_ns - seen.due_ns);
+        try check(seen.took_ns > 2 * timer.NS_PER_TICK and seen.onTime());
     }
 }
 
@@ -1818,13 +1824,14 @@ fn cpus() TestError!void {
     defer helpers.restoreInterrupts(irq);
     const failed = helpers.cpuChecks(expect_cpus);
     if (failed == 9 or failed == 10) {
-        // A sleep of ten ticks that was not ten: how long, and by whose
-        // timer interrupt it ended.
+        // A sleep of ten ticks that was shorter, or ended by an interrupt
+        // set for later than its deadline: how long, and by whose timer
+        // interrupt it ended.
         const seen = helpers.cpu_sleep_seen;
         report("the sleep of 10 ticks took (ticks)", seen.ticks);
-        report("and by the HPET (ms)", seen.ms);
+        report("and by the clock (ms)", seen.ms);
         report("ended by the timer interrupt of CPU", seen.fired_on);
-        report("which came this long after its tick (us)", seen.fired_late_us);
+        report("which was set for this long after its deadline (us)", seen.set_late_us);
         report("the sleeper woke on CPU", seen.woke_on);
         report("the timers count per ms", seen.apic_per_ms);
     }
@@ -2342,8 +2349,8 @@ fn wokenAfterThird() TestError!void {
 
 fn wakeLatency() TestError!void {
     const worst = helpers.wakeLatency() orelse return error.Failed;
-    if (worst > 1) report("ticks from a wake-up to running", worst);
-    try check(worst <= 1); // the tick it fired in, or the next (a slice is 5)
+    if (worst > 1) report("timer interrupts of its CPU from a wake-up to running", worst);
+    try check(worst <= 1); // at once, or at the next (a slice is 5)
 }
 
 /// Signals: handlers with their arguments, a context they may change and
@@ -3260,6 +3267,11 @@ fn nvmeLostCompletion() TestError!void {
         const b = block_buf[0 .. 8 * 512];
         const resets = nvme.resets.load(.monotonic);
         const aborts = nvme.aborts.load(.monotonic);
+        // The lost commands' own aborts and resets, exactly; the totals at
+        // least as many: a command sent again after a reset may itself
+        // take longer than 100 ms on a loaded host (`nvme.lost_aborts`).
+        const lost_resets = nvme.lost_resets.load(.monotonic);
+        const lost_aborts = nvme.lost_aborts.load(.monotonic);
         const failures = nvme.failures.load(.monotonic);
         for ([_]u64{ 81, 82 }, 1..) |seed, round| {
             helpers.diskPattern(b, lba, seed);
@@ -3282,8 +3294,10 @@ fn nvmeLostCompletion() TestError!void {
                 return error.Failed;
             }
             try checkAt(@src(), helpers.isDiskPattern(b, lba, seed));
-            try checkAt(@src(), nvme.resets.load(.monotonic) == resets + 2 * round);
-            try checkAt(@src(), nvme.aborts.load(.monotonic) == aborts + 2 * round);
+            try checkAt(@src(), nvme.lost_resets.load(.monotonic) == lost_resets + 2 * round);
+            try checkAt(@src(), nvme.lost_aborts.load(.monotonic) == lost_aborts + 2 * round);
+            try checkAt(@src(), nvme.resets.load(.monotonic) >= resets + 2 * round);
+            try checkAt(@src(), nvme.aborts.load(.monotonic) >= aborts + 2 * round);
         }
         try checkAt(@src(), nvme.failures.load(.monotonic) == failures);
         try checkAt(@src(), !nvme.failed() and nvme.busMastering());
@@ -3320,6 +3334,8 @@ fn nvmeStartedRecovery() TestError!void {
             const retries = nvme.retries.load(.monotonic);
             const resets = nvme.resets.load(.monotonic);
             const aborts = nvme.aborts.load(.monotonic);
+            const lost_aborts = nvme.lost_aborts.load(.monotonic);
+            const lost_resets = nvme.lost_resets.load(.monotonic);
             const rounds = nvme.watchdog_rounds.load(.monotonic);
             const started = cache.stats().started;
             if (seed == 91) {
@@ -3333,17 +3349,26 @@ fn nvmeStartedRecovery() TestError!void {
             try checkAt(@src(), helpers.isDiskPattern(b, lba, seed));
             try checkAt(@src(), nvme.faultsLeft() == 0);
             try checkAt(@src(), cache.stats().started > started);
+            // (What the driver did beyond the fault is the host's if a
+            // command sent again took longer than 100 ms: then it was
+            // aborted first, and every reset follows an abort.)
+            const more_aborts = nvme.aborts.load(.monotonic) - aborts;
+            const more_resets = nvme.resets.load(.monotonic) - resets;
             if (seed == 91) {
-                try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 1);
-                try checkAt(@src(), nvme.resets.load(.monotonic) == resets);
+                if (more_aborts == 0) {
+                    try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 1);
+                    try checkAt(@src(), more_resets == 0);
+                } else try checkAt(@src(), more_resets <= more_aborts);
             } else {
-                // Its time up: an abort; up again: the reset, which sent it again.
+                // Its time up: an abort; up again: the reset, which sent it
+                // again. Counted for the lost command itself.
                 if (took < 200 * std.time.ns_per_ms or took > 5 * std.time.ns_per_s) {
                     report("the lost read took (ms):", took / std.time.ns_per_ms);
                     return error.Failed;
                 }
-                try checkAt(@src(), nvme.aborts.load(.monotonic) == aborts + 1);
-                try checkAt(@src(), nvme.resets.load(.monotonic) == resets + 1);
+                try checkAt(@src(), nvme.lost_aborts.load(.monotonic) == lost_aborts + 1);
+                try checkAt(@src(), nvme.lost_resets.load(.monotonic) == lost_resets + 1);
+                try checkAt(@src(), more_aborts >= 1 and more_resets >= 1 and more_resets <= more_aborts);
                 try checkAt(@src(), nvme.watchdog_rounds.load(.monotonic) > rounds);
             }
         }

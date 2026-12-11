@@ -262,14 +262,25 @@ fn heldFiles() u32 {
 /// The committer writes a file's entry by itself, after `commit_ticks`
 /// (shortened for the test), and syncs.
 pub fn committer() u32 {
+    // Mounted once first, so that the thread the first mount of all
+    // starts (the committer) is not counted as this case's, run alone.
+    if (!openDisk()) return 1;
+    fatfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    fatfs.unmount("/mnt") catch return 2;
+    closeDisk();
     const before = helpers.footprint();
     if (!openDisk()) return 1;
     defer closeDisk();
     const ticks = fatfs.commit_ticks;
     defer fatfs.commit_ticks = ticks;
-    fatfs.setCommitTicks(20); // 20 ticks, from now
-    timer.sleepTicks(1);
     fatfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    // 20 ticks from the next change, which is this case's own write: a
+    // round of the committer run and waited for first, so that a change
+    // or a wait from before is committed now, not after the write. (The
+    // commit's timer ran from before the mount, and "not before 10 ticks
+    // after the write" then assumed the mount and the write took less
+    // than 10 ticks.)
+    fatfs.quietCommitter(20);
     const r = committerMounted();
     fatfs.unmount("/mnt") catch {};
     if (r != 0) return r;
@@ -278,13 +289,16 @@ pub fn committer() u32 {
 
 fn committerMounted() u32 {
     const flushes = disk.flushes.load(.monotonic);
+    const t0 = timer.now();
     if (!put("/mnt/a", "by the timer")) return 3;
     var waited: usize = 0;
     while (disk.flushes.load(.monotonic) < flushes + 2) : (waited += 1) {
         if (waited > 300) return 4;
         timer.sleepTicks(1);
     }
-    if (waited < 10) return 5; // not before its time
+    // Not before its time: 20 ticks from the write's change, by the
+    // clock. (The loop's count of sleeps is not time.)
+    if (timer.now() - t0 < 20) return 5;
     return 0;
 }
 
