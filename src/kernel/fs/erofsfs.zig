@@ -206,6 +206,7 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .mode_of = modeOf,
         .owner_of = ownerOf,
         .meta_of = metaOf,
+        .meta_at = metaAt,
         .busy = blockfs.busy,
         .what = what,
         .node_of = nodeOf,
@@ -652,6 +653,20 @@ fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
 fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     var ino: erofs.Inode = undefined;
     if (!find(volumeOf(ctx), path, &ino)) return false;
+    out.* = metaFor(&ino);
+    return true;
+}
+
+/// `vfs.Fs.meta_at`: what `stat` says of the inode whose handle `what`
+/// gave (its place on the volume, `nid + 1`), by the handle with no path
+/// walked.
+fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+    if (handle == 0) return false;
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var ino: erofs.Inode = undefined;
+    v.vol.inode(handle - 1, &ino) catch return false;
     out.* = metaFor(&ino);
     return true;
 }

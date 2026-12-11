@@ -168,6 +168,7 @@ pub fn init() vfs.Fs {
         .owner_of = ownerOf,
         .set_owner = setOwner,
         .meta_of = metaOf,
+        .meta_at = metaAt,
         .set_times = setTimesAt,
         .what = what,
         .root = ramfs.ROOT,
@@ -316,6 +317,24 @@ fn metaOf(_: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
         .mode = if (path.len == 1) 0o1777 else fs.modeOf(path) orelse 0,
         .uid = owner[0],
         .gid = owner[1],
+    };
+    return true;
+}
+
+/// `vfs.Fs.meta_at`: what `stat` says of the directory, FIFO or link
+/// whose handle `what` gave, by the handle with no path walked.
+fn metaAt(_: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const attr = fs.attrAt(handle) orelse return false;
+    out.* = .{
+        .atime = attr.times.atime,
+        .mtime = attr.times.mtime,
+        .ctime = attr.times.ctime,
+        .nlink = attr.nlink,
+        .mode = attr.mode,
+        .uid = attr.uid,
+        .gid = attr.gid,
     };
     return true;
 }

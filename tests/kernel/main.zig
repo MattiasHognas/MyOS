@@ -4117,6 +4117,14 @@ fn heldDirectories() TestError!void {
     try expectChecks("held directories", myfs_cases.onThread(walk_cases.heldDirs));
 }
 
+/// What `stat` says by the handle a walk found, and a rename of a
+/// directory's parent not losing it (`walk_cases.walkedMeta`).
+fn walkedMeta() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("walked meta", myfs_cases.onThread(walk_cases.walkedMeta));
+}
+
 /// An open directory and a working directory as objects, and the links
 /// of `/proc` that lead to one (`/test/dirobj`): on `/tmp`, then on a
 /// myfs volume and on an overlay over it (`image_cases.dirObjects`); and
@@ -5360,6 +5368,7 @@ fn runCases() noreturn {
         .{ .name = "path walk: chains of links and the limit of them, loops, links and .. across a mount point, a view asked of every part", .func = pathWalks },
         .{ .name = "path walk: a filesystem mounted and unmounted under walks on several CPUs is never called once it is unmounted", .func = pathWalkMounts },
         .{ .name = "held directories: renamed and removed under readers on several CPUs, each reads a path it had", .func = heldDirectories },
+        .{ .name = "a file is an object: what stat says by the handle a walk found is what the path says, and a rename of a directory's parent does not lose it", .func = walkedMeta },
         .{ .name = "a directory is an object: a descriptor and a working directory follow renames, a removed one is ENOENT, .. is right; /proc/self/fd and cwd open the object (ring 3)", .func = directoryObjects },
         .{ .name = "mounts: the table full beside the boot's, one more refused, each walked into, unmounted in another order, memory as before", .func = mountTableFull },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },

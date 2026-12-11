@@ -2891,7 +2891,7 @@ noinline fn openNode(path: []const u8, node: devices.Node, flags: u64, opened: *
     };
     if (failed) |e| return e;
     var st: abi.Stat = undefined;
-    statNodeInto(path, node, &st);
+    statNodeInto(path, null, node, &st);
     opened.device = .{ .ino = st.ino, .dev = @intCast(st.dev), .rdev = node.rdev, .mode = st.mode, .uid = st.uid, .gid = st.gid };
     return null;
 }
@@ -3454,17 +3454,20 @@ fn fileAt(path: []const u8) ?vfs.Node {
 }
 
 /// What `stat` says about a directory: its mount's device; its
-/// filesystem's inode number, or one made of its path (`pathIno`).
-fn directoryStat(path: []const u8) abi.Stat {
+/// filesystem's inode number, or one made of its path (`pathIno`). What
+/// the walk of `path` found (`walked`), by its handle where the
+/// filesystem can give it (`vfs.metaAtWalked` and friends), else by the
+/// path.
+fn directoryStat(path: []const u8, walked: ?*const vfs.Walked) abi.Stat {
     var st: abi.Stat = .{};
     st.nlink = 2;
     // All of it where the filesystem keeps it for directories (one on a
     // disk, `/proc`), asked once.
     var m: vfs.Meta = undefined;
-    if (vfs.metaAt(path, &m)) {
+    if (vfs.metaAtWalked(path, walked, &m)) {
         st.mode = abi.S.IFDIR;
         metaStat(&st, &m);
-    } else directoryStatKept(path, &st);
+    } else directoryStatKept(path, walked, &st);
     if (st.ino == 0) st.ino = pathIno(path, "");
     return st;
 }
@@ -3472,13 +3475,13 @@ fn directoryStat(path: []const u8) abi.Stat {
 /// `directoryStat` of a directory whose filesystem keeps no metadata for
 /// it: its own bits where they are kept (`/tmp`), else those of what
 /// cannot be changed.
-noinline fn directoryStatKept(path: []const u8, st: *abi.Stat) void {
-    st.mode = abi.S.IFDIR | @as(u32, vfs.modeOf(path) orelse 0o555);
-    if (vfs.ownerOf(path)) |o| {
+noinline fn directoryStatKept(path: []const u8, walked: ?*const vfs.Walked, st: *abi.Stat) void {
+    st.mode = abi.S.IFDIR | @as(u32, vfs.modeOfWalked(path, walked) orelse 0o555);
+    if (vfs.ownerOfWalked(path, walked)) |o| {
         st.uid = o[0];
         st.gid = o[1];
     }
-    st.dev = vfs.devAt(path);
+    st.dev = vfs.devAtWalked(path, walked);
 }
 
 /// An inode number for what its filesystem numbers not (a directory,
@@ -3530,21 +3533,21 @@ fn generatedStat(g: *const Generated, path: []const u8) abi.Stat {
 /// number, and what its filesystem keeps of it (mode, owner, and an
 /// inode number where it keeps one: devpts's, myfs's), else numbered by
 /// its path; on its mount's device.
-noinline fn statNodeInto(path: []const u8, node: devices.Node, out: *abi.Stat) void {
+noinline fn statNodeInto(path: []const u8, walked: ?*const vfs.Walked, node: devices.Node, out: *abi.Stat) void {
     out.* = .{};
     const kind: u32 = if (node.type == .block) abi.S.IFBLK else abi.S.IFCHR;
-    out.mode = kind | @as(u32, vfs.modeOf(path) orelse 0o600);
-    if (vfs.ownerOf(path)) |o| {
+    out.mode = kind | @as(u32, vfs.modeOfWalked(path, walked) orelse 0o600);
+    if (vfs.ownerOfWalked(path, walked)) |o| {
         out.uid = o[0];
         out.gid = o[1];
     }
     out.rdev = node.rdev;
-    out.dev = vfs.devAt(path);
+    out.dev = vfs.devAtWalked(path, walked);
     out.ino = pathIno(path, "");
     out.nlink = 1;
     out.blksize = 4096;
     var m: vfs.Meta = undefined;
-    if (vfs.metaAt(path, &m)) metaStat(out, &m);
+    if (vfs.metaAtWalked(path, walked, &m)) metaStat(out, &m);
 }
 
 /// What `fstat` says of a device opened by its node (`openNode`): what
@@ -4149,13 +4152,13 @@ noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *a
     const path = given.text;
     switch (what.*) {
         .none => return missing(path),
-        .directory => statDirectoryInto(path, out),
+        .directory => statDirectoryInto(path, &given.walked, out),
         .file => return statNamedFile(path, &given.walked, out),
         .generated => statOtherInto(what, path, out),
-        .node => |n| statNodeInto(path, n, out),
-        .fifo, .socket => |id| statFifoInto(path, id, out),
+        .node => |n| statNodeInto(path, &given.walked, n, out),
+        .fifo, .socket => |id| statFifoInto(path, &given.walked, id, out),
         // Only seen with AT_SYMLINK_NOFOLLOW: the link itself.
-        .symlink => statLinkInto(path, out),
+        .symlink => statLinkInto(path, &given.walked, out),
         .exe_link => {
             if (flags & abi.AT_SYMLINK_NOFOLLOW == 0) return statExeInto(path, out);
             statOtherInto(what, path, out);
@@ -4187,8 +4190,8 @@ noinline fn statOtherInto(what: *const Named, path: []const u8, out: *abi.Stat) 
     }
 }
 
-noinline fn statDirectoryInto(path: []const u8, out: *abi.Stat) void {
-    out.* = directoryStat(path);
+noinline fn statDirectoryInto(path: []const u8, walked: ?*const vfs.Walked, out: *abi.Stat) void {
+    out.* = directoryStat(path, walked);
 }
 
 /// `statInto` for the program `/proc/self/exe` leads to.
@@ -4219,32 +4222,32 @@ noinline fn statNamedFile(path: []const u8, walked: *const vfs.Walked, out: *abi
 /// `statInto` for a FIFO or a socket's name: on its mount's device, with
 /// what its filesystem keeps of it (myfs: its inode), else numbered by
 /// its path.
-noinline fn statFifoInto(path: []const u8, id: u64, out: *abi.Stat) void {
+noinline fn statFifoInto(path: []const u8, walked: ?*const vfs.Walked, id: u64, out: *abi.Stat) void {
     out.* = .{};
     const kind: u32 = if (Special.of(id).kind() == .socket) abi.S.IFSOCK else abi.S.IFIFO;
-    out.mode = kind | @as(u32, vfs.modeOf(path) orelse 0o644);
-    if (vfs.ownerOf(path)) |o| {
+    out.mode = kind | @as(u32, vfs.modeOfWalked(path, walked) orelse 0o644);
+    if (vfs.ownerOfWalked(path, walked)) |o| {
         out.uid = o[0];
         out.gid = o[1];
     }
-    out.dev = vfs.devAt(path);
+    out.dev = vfs.devAtWalked(path, walked);
     out.ino = pathIno(path, "");
     out.nlink = 1;
     out.blksize = 4096;
     var m: vfs.Meta = undefined;
-    if (vfs.metaAt(path, &m)) metaStat(out, &m);
+    if (vfs.metaAtWalked(path, walked, &m)) metaStat(out, &m);
 }
 
-noinline fn statLinkInto(path: []const u8, out: *abi.Stat) void {
+noinline fn statLinkInto(path: []const u8, walked: ?*const vfs.Walked, out: *abi.Stat) void {
     out.* = .{};
     out.mode = abi.S.IFLNK | 0o777;
-    out.size = @intCast(vfs.readLink(path, &.{}) orelse 0);
-    out.dev = vfs.devAt(path);
+    out.size = @intCast(vfs.readLinkWalked(path, walked, &.{}) orelse 0);
+    out.dev = vfs.devAtWalked(path, walked);
     out.ino = pathIno(path, ""); // the same link, the same number
     out.nlink = 1;
     // Its owner, time and number where they are kept (an image on a disk).
     var m: vfs.Meta = undefined;
-    if (vfs.metaAt(path, &m)) metaStat(out, &m);
+    if (vfs.metaAtWalked(path, walked, &m)) metaStat(out, &m);
 }
 
 /// `mknod` and `mknodat`: a special file at the path (`devices.Special`),
@@ -4677,10 +4680,10 @@ const Records = struct {
 /// "..", the directories' own, `directoryStat`). A function of its own:
 /// `directoryStat`'s `Stat` is not in `sysGetdents64`'s frame.
 noinline fn entryIno(dir: []const u8, name: []const u8) u64 {
-    if (std.mem.eql(u8, name, ".")) return directoryStat(dir).ino;
+    if (std.mem.eql(u8, name, ".")) return directoryStat(dir, null).ino;
     if (std.mem.eql(u8, name, "..")) {
         const cut = std.mem.lastIndexOfScalar(u8, dir, '/') orelse 0;
-        return directoryStat(if (cut == 0) "/" else dir[0..cut]).ino;
+        return directoryStat(if (cut == 0) "/" else dir[0..cut], null).ino;
     }
     return pathIno(dir, name);
 }
@@ -4797,7 +4800,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
             // What `stat` says of `/dev/console`, the name
             // `/proc/<pid>/fd` gives it: glibc's `ttyname` takes the two
             // for one by their device, inode and number.
-            statNodeInto("/dev/console", .{ .type = .char, .rdev = devices.standardOf(.console).rdev() }, st);
+            statNodeInto("/dev/console", null, .{ .type = .char, .rdev = devices.standardOf(.console).rdev() }, st);
             st.blksize = 1024;
         },
         .pipe_read, .pipe_write, .pipe_both => {
@@ -4848,7 +4851,7 @@ noinline fn statHeldDir(d: *const vfs.Dir, st: *abi.Stat) ?u64 {
             statGoneDir(d, now.text, st);
             return null;
         }
-        st.* = directoryStat(now.text);
+        st.* = directoryStat(now.text, null);
         if (locked or vfs.dirs.steady(now.seen)) return null;
     }
 }
@@ -4876,7 +4879,7 @@ comptime {
 /// `vfs.dirs.Dir.last`): with no link left.
 fn lastStat(path: []const u8, out: *[vfs.dirs.LAST]u8) bool {
     const st: *abi.Stat = @ptrCast(@alignCast(out));
-    st.* = directoryStat(path);
+    st.* = directoryStat(path, null);
     st.nlink = 0;
     return true;
 }
