@@ -300,12 +300,12 @@ fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
     return s.inner.fifo_at.?(s.inner.ctx, p);
 }
 
-fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
+fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
     var in: vfs.Name = undefined;
     const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.mkfifo.?(s.inner.ctx, &in, id);
+    return s.inner.mkfifo.?(s.inner.ctx, &in, id, mode, uid, gid);
 }
 
 fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {

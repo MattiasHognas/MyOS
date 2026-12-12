@@ -1357,7 +1357,7 @@ fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeE
     return f(top.ctx, &n, target);
 }
 
-fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
+fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
@@ -1366,7 +1366,7 @@ fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     const f = top.mkfifo orelse return error.ReadOnly;
     var n: vfs.Name = undefined;
     try topAt(o, at.path, 0, &n);
-    return f(top.ctx, &n, id);
+    return f(top.ctx, &n, id, mode, uid, gid);
 }
 
 fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {

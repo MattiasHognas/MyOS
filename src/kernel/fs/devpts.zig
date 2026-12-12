@@ -163,6 +163,6 @@ fn refusedMkdir(_: *anyopaque, _: *const vfs.Name, _: u16, _: u32, _: u32) vfs.C
     return error.NotPermitted;
 }
 
-fn mkfifo(_: *anyopaque, _: *const vfs.Name, _: u64) vfs.ChangeError!void {
+fn mkfifo(_: *anyopaque, _: *const vfs.Name, _: u64, _: u16, _: u32, _: u32) vfs.ChangeError!void {
     return error.NotPermitted;
 }

@@ -320,12 +320,22 @@ pub fn RamFs(comptime Blocks: type) type {
             e.gid = gid;
         }
 
-        /// Make a FIFO at `path`, known as `id` (not 0).
+        /// Make a FIFO at `path`, known as `id` (not 0), root's and `0o644`.
         pub fn mkfifo(self: *Self, path: []const u8, id: u64) Error!void {
+            return self.mkfifoWith(path, id, 0o644, 0, 0);
+        }
+
+        /// Make a FIFO at `path`, known as `id` (not 0), with mode `mode`
+        /// and owner `uid`, group `gid`, in the same change.
+        pub fn mkfifoWith(self: *Self, path: []const u8, id: u64, mode: u16, uid: u32, gid: u32) Error!void {
             if (path.len == 1 or self.find(path) != null) return error.Exists;
             try self.checkParent(path);
             try self.addEntry(path, null);
-            self.entries.items[self.entries.items.len - 1].fifo = id;
+            const e = &self.entries.items[self.entries.items.len - 1];
+            e.fifo = id;
+            e.mode = mode;
+            e.uid = uid;
+            e.gid = gid;
         }
 
         /// Make a symbolic link at `path` to `target`.

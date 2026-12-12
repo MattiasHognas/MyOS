@@ -221,6 +221,10 @@ fn memoryMounted() u32 {
     if (made_dir != 0) return 420 + made_dir;
     const made_dir_after = madeDir("/tmp/myfs-made-dir"); // tmpfs: made with them
     if (made_dir_after != 0) return 430 + made_dir_after;
+    const made_node = madeNode("/mnt/made-node");
+    if (made_node != 0) return 440 + made_node;
+    const made_node_after = madeNode("/tmp/myfs-made-node"); // tmpfs: made with them
+    if (made_node_after != 0) return 450 + made_node_after;
     vfs.unlink("/mnt/l") catch return 46;
     // Unmounted: committed. Mounted again read-only: all there, nothing
     // can be changed.
@@ -271,6 +275,24 @@ fn madeDir(path: []const u8) u32 {
     if (vfs.mkdirWalked(path, null, 0o600, 1, 1) != error.Exists) return 5;
     if (vfs.modeOf(path) != 0o750) return 6;
     vfs.rmdir(path) catch return 7;
+    return 0;
+}
+
+/// `vfs.makeFifoWalked` gives a new FIFO its mode and owner and group,
+/// in the one change where the filesystem makes it, as Linux makes an
+/// inode with them; never to a FIFO that is there. `id` is a test pipe
+/// number, below `devices.Special`'s limit and never opened. 0, else what
+/// failed.
+fn madeNode(path: []const u8) u32 {
+    const id: u64 = 0x1234_5678;
+    vfs.makeFifoWalked(path, null, id, 0o620, 1234, 567) catch return 1;
+    if (vfs.modeOf(path) != 0o620) return 2;
+    const owner = vfs.ownerOf(path) orelse return 3;
+    if (owner[0] != 1234 or owner[1] != 567) return 4;
+    // It is there: making it again is refused, and what is there is left.
+    if (vfs.makeFifoWalked(path, null, id, 0o600, 1, 1) != error.Exists) return 5;
+    if (vfs.modeOf(path) != 0o620) return 6;
+    vfs.unlink(path) catch return 7;
     return 0;
 }
 

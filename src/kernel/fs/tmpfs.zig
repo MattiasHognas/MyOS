@@ -413,12 +413,12 @@ fn fifoAt(_: *anyopaque, path: []const u8) ?u64 {
     return fs.fifoAt(path);
 }
 
-fn mkfifo(_: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
+fn mkfifo(_: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    fs.mkfifo(path, id) catch |e| return toVfs(e);
+    fs.mkfifoWith(path, id, mode, uid, gid) catch |e| return toVfs(e);
     made(path);
 }
 

@@ -1935,14 +1935,14 @@ fn nodeWord(i: *const myfs.Inode) u64 {
 
 /// `vfs.Fs.mkfifo`: a FIFO or a socket's name, whose number is kept in
 /// memory (`fifos`), or a device node, whose number is its inode's.
-fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
+fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
     const special = Special.of(id);
     if (special.asNode()) |n| {
         setNow(v);
-        _ = v.vol.create(at.dir, at.name, .{ .type = if (n.type == .block) .block_device else .char_device, .rdev = n.rdev }) catch |e| return toVfs(v, e);
+        _ = v.vol.create(at.dir, at.name, .{ .type = if (n.type == .block) .block_device else .char_device, .rdev = n.rdev, .mode = mode, .uid = uid, .gid = gid }) catch |e| return toVfs(v, e);
         noteChange(v);
         return;
     }
@@ -1950,7 +1950,7 @@ fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     defer v.fifo_lock.unlock();
     v.fifos.ensureUnusedCapacity(heap.allocator, 1) catch return error.NoSpace;
     setNow(v);
-    const ino = v.vol.create(at.dir, at.name, .{ .type = if (special.kind() == .socket) .socket else .fifo }) catch |e| return toVfs(v, e);
+    const ino = v.vol.create(at.dir, at.name, .{ .type = if (special.kind() == .socket) .socket else .fifo, .mode = mode, .uid = uid, .gid = gid }) catch |e| return toVfs(v, e);
     v.fifos.appendAssumeCapacity(.{ .ino = ino, .id = id });
     noteChange(v);
 }

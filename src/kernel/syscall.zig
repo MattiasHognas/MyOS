@@ -1927,15 +1927,6 @@ fn ownerChange(now: [2]u32, uid: u64, gid: u64) ?[2]?u32 {
     return change;
 }
 
-/// Give what `path` (just made) the calling thread's filesystem user and
-/// group, as its owner.
-fn ownCreated(path: []const u8) void {
-    const cred = credNow();
-    const u = cred.uid[proc.Cred.FS];
-    const g = cred.gid[proc.Cred.FS];
-    if (u != 0 or g != 0) vfs.setOwner(path, u, g) catch {};
-}
-
 /// `umask`: set the calling process's creation mask, return the old one.
 fn sysUmask(mask: u64) u64 {
     const p = thread.current().process orelse return 0o022;
@@ -4291,9 +4282,9 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
         },
         else => return err(.INVAL),
     };
-    vfs.makeFifoWalked(given.text, &given.walked, special.word) catch |e| return vfsError(e);
-    if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
-    ownCreated(given.text);
+    const cred = credNow();
+    const made_mode = if (thread.current().process) |p| createMode(p, mode) else 0o644;
+    vfs.makeFifoWalked(given.text, &given.walked, special.word, made_mode, cred.uid[proc.Cred.FS], cred.gid[proc.Cred.FS]) catch |e| return vfsError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
 }
@@ -6079,9 +6070,9 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
             if (named(parent) != .directory) return err(.NOENT);
             if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
             const id = Special.socket(kunix.newId()).word;
-            vfs.makeFifoWalked(given.text, &given.walked, id) catch |e| return vfsError(e);
-            if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, 0o777)) catch {};
-            ownCreated(given.text);
+            const cred = credNow();
+            const made_mode = if (thread.current().process) |p| createMode(p, 0o777) else 0o777;
+            vfs.makeFifoWalked(given.text, &given.walked, id, made_mode, cred.uid[proc.Cred.FS], cred.gid[proc.Cred.FS]) catch |e| return vfsError(e);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
             kunix.bind(u, name, id, null) catch {
                 vfs.unlink(given.text) catch {};

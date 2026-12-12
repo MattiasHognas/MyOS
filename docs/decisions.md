@@ -1557,6 +1557,21 @@ A decision that is changed is changed here too, with the date and why.
   umask and owner (`myfs_cases.madeDir`). Chosen over keeping the making
   and the giving apart -- a race, and a second walk per directory -- and
   over a `mkdirAs` beside `createAs`: the mode and owner are of the
-  making, so they go with it. A FIFO and a device node still give their
-  mode and owner after, their making going through `create` with a type
-  and a device number.
+  making, so they go with it.
+
+- **A FIFO, a socket's name and a device node are made with their mode
+  and owner, in the one change** (2026-12-12; FS-52). `mknod` and the
+  binding of a socket's name made the special file and then gave it its
+  mode and owner after, by its path, as `mkdir` had until the entry
+  above: between the making and the giving a rename or another change
+  could see the special file with the filesystem's own mode and root's
+  ownership. Now the filesystem's `mkfifo` is given the mode and the
+  owner and group (`Fs.mkfifo`), and makes the special file with them, as
+  Linux makes an inode with them: myfs, the filesystems in memory and an
+  overlay's top keep them, and `/dev`'s nodes and the block devices' are
+  made with theirs by `devices`; FAT and the pseudo-terminals'
+  filesystem, which hold neither a FIFO nor an owner, refuse it, as
+  before. `ownCreated` goes, nothing given by a path after a making.
+  Chosen over keeping the making and the giving apart -- the same race
+  -- and over a `mkfifoAs` beside `mkdirAs`: the mode and owner are of
+  the making, so they go with it (`myfs_cases.madeNode`).

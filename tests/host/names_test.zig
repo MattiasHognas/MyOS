@@ -546,9 +546,9 @@ pub const CountFs = struct {
         of(ctx).ram.symlink(path, target) catch |e| return toVfs(e);
     }
 
-    fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
+    fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
         const path = at.path;
-        of(ctx).ram.mkfifo(path, id) catch |e| return toVfs(e);
+        of(ctx).ram.mkfifoWith(path, id, mode, uid, gid) catch |e| return toVfs(e);
     }
 
     fn link(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
