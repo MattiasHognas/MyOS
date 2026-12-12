@@ -215,9 +215,8 @@ var dents: [2048]u8 align(8) = undefined;
 var list_buf: [1024]u8 = undefined;
 
 /// The names the directory `fd` lists from its start, without "." and
-/// "..", sorted, with a space after each; "<E>" and the error for one
-/// that cannot be listed.
-var list_err: u64 = 0;
+/// "..", sorted, with a space after each; "<E>" for one that cannot be
+/// listed.
 fn listing(fd: u64) []const u8 {
     _ = lib.syscall(Sys.lseek, fd, 0, 0);
     var found: [16][]const u8 = undefined;
@@ -226,7 +225,6 @@ fn listing(fd: u64) []const u8 {
     while (true) {
         const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&dents), dents.len);
         if (lib.isError(n)) {
-            list_err = n;
             return "<E>";
         }
         if (n == 0) break;
@@ -536,7 +534,9 @@ pub fn main() noreturn {
     expect(statErr("x") == lib.err(.NOENT), 53);
     expect(openAt(CWD, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 54);
     expect(openAt(gfd, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 55);
-    expect(std.mem.eql(u8, listing(gfd), "<E>") and list_err == lib.err(.NOENT), 56);
+    // A removed directory lists as the empty directory it was (Linux:
+    // empty, not `ENOENT`).
+    expect(std.mem.eql(u8, listing(gfd), ""), 56);
     expect(std.mem.endsWith(u8, readlink("/proc/self/cwd"), "/gone (deleted)"), 57);
     expect((fstat(gfd) orelse fail(58)).mode & S.IFMT == S.IFDIR and (fstat(gfd) orelse fail(58)).nlink == 0, 58);
     // The directory itself, by ".", by the descriptor and from it: what
@@ -551,7 +551,7 @@ pub fn main() noreturn {
     const dot_fd = openAt(gfd, ".", O.RDONLY);
     expect(!lib.isError(dot) and !lib.isError(dot_fd), 68);
     expect((fstat(dot) orelse fail(69)).nlink == 0 and fstat(dot).?.ino == was.ino and (fstat(dot_fd) orelse fail(69)).ino == was.ino, 69);
-    expect(std.mem.eql(u8, listing(dot), "<E>") and list_err == lib.err(.NOENT), 69);
+    expect(std.mem.eql(u8, listing(dot), ""), 69);
     expect(std.mem.endsWith(u8, readlink(fdPath(0, "/proc/self/fd", dot, "")), "/gone (deleted)"), 69);
     expect(openAt(CWD, ".", O.WRONLY) == lib.err(.ISDIR) and openAt(dot, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 69);
     _ = lib.close(dot);
@@ -560,7 +560,7 @@ pub fn main() noreturn {
     // through the removed one.
     expect(mkdir(at(0, "/gone")) == 0, 59);
     expect(openAt(gfd, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT) and stat(at(0, "/gone/x")) == null, 59);
-    expect(getcwd().len == 0 and std.mem.eql(u8, listing(gfd), "<E>"), 60);
+    expect(getcwd().len == 0 and std.mem.eql(u8, listing(gfd), ""), 60);
     expect((stat(".") orelse fail(60)).nlink == 0 and (stat(at(0, "/gone")) orelse fail(60)).nlink != 0, 60);
     // `..` leaves it; `fchdir` goes back to it, as on Linux.
     expect(chdir("..") == 0 and std.mem.eql(u8, getcwd(), base), 61);
@@ -574,7 +574,9 @@ pub fn main() noreturn {
     const t2 = openDir(at(0, "/t2"));
     expect(!lib.isError(t1) and !lib.isError(t2), 70);
     expect(rename(at(0, "/t1"), at(1, "/t2")) == 0, 71);
-    expect(std.mem.eql(u8, listing(t2), "<E>") and list_err == lib.err(.NOENT), 72);
+    // Renamed onto: the old one is no more, and lists as the empty
+    // directory it was, not `ENOENT`.
+    expect(std.mem.eql(u8, listing(t2), ""), 72);
     expect((fstat(t2) orelse fail(72)).nlink == 0 and (fstat(t1) orelse fail(72)).nlink != 0, 72);
     expect(std.mem.eql(u8, listing(t1), "") and std.mem.eql(u8, readlink(fdPath(0, "/proc/self/fd", t1, "")), text(0, "/t2")), 73);
     _ = lib.close(t1);
