@@ -1541,3 +1541,22 @@ A decision that is changed is changed here too, with the date and why.
   in FS-52: the walk asking a filesystem by the directory's handle and
   the name rather than the path so far, the overlay's own handles, and
   the error of a missing path from where the walk stopped.
+
+- **A directory is made with its mode and owner, in the one change**
+  (2026-12-12; FS-52). `mkdir` made the directory and then gave it its
+  mode and owner after, by its path: `vfs.setMode` with the umask taken
+  off, and the owner the caller's cred. Between the making and the
+  giving a rename or another change could see the directory with the
+  filesystem's own mode and root's ownership, and a `dpkg` unpacking a
+  tree paid for a second walk of every directory it made. Now the
+  filesystem's `mkdir` is given the mode and the owner and group
+  (`Fs.mkdir`), and makes the directory with them, as Linux makes an
+  inode with them: myfs, the filesystems in memory and an overlay's top
+  keep them, the overlay copies a directory up with its mode and owner
+  in the one change, and FAT, which keeps neither, applies its mount's
+  umask and owner (`myfs_cases.madeDir`). Chosen over keeping the making
+  and the giving apart -- a race, and a second walk per directory -- and
+  over a `mkdirAs` beside `createAs`: the mode and owner are of the
+  making, so they go with it. A FIFO and a device node still give their
+  mode and owner after, their making going through `create` with a type
+  and a device number.

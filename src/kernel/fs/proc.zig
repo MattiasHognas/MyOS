@@ -69,7 +69,7 @@ pub fn get() vfs.Fs {
         .meta_of = metaOf,
         .statfs = statfs,
         .create = create,
-        .mkdir = refused,
+        .mkdir = refusedMkdir,
         .unlink = refused,
         .rmdir = refused,
     };
@@ -84,6 +84,10 @@ fn create(_: *anyopaque, _: *const vfs.Name) vfs.ChangeError!vfs.Node {
 }
 
 fn refused(_: *anyopaque, _: *const vfs.Name) vfs.ChangeError!void {
+    return error.NotPermitted;
+}
+
+fn refusedMkdir(_: *anyopaque, _: *const vfs.Name, _: u16, _: u32, _: u32) vfs.ChangeError!void {
     return error.NotPermitted;
 }
 

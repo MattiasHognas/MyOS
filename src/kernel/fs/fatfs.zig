@@ -747,7 +747,12 @@ fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     return nodeFor(v, &e) orelse error.NoSpace;
 }
 
-fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
+    // FAT keeps no mode or owner per entry: the mount's umask and owner
+    // apply, as `make` does, so the caller's are not kept.
+    _ = mode;
+    _ = uid;
+    _ = gid;
     const path = at.path;
     const m = blockfs.mountedOf(ctx);
     m.lock.lock();

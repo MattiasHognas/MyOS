@@ -882,7 +882,11 @@ pub const Fs = struct {
     /// the file its node is (Linux's `d_instantiate`), and the first walk
     /// to it asks the filesystem nothing (myfs).
     ino_handles: bool = false,
-    mkdir: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
+    /// `mkdir` makes the directory with its permission bits `mode` and
+    /// its owner and group `uid` and `gid`, in the same change, as Linux
+    /// makes an inode with them; a filesystem that cannot keep a mode of
+    /// its own applies its rules (FAT's mount umask).
+    mkdir: ?*const fn (ctx: *anyopaque, at: *const Name, mode: u16, uid: u32, gid: u32) ChangeError!void = null,
     unlink: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
     rmdir: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
     rename: ?*const fn (ctx: *anyopaque, old: *const Name, new: *const Name) ChangeError!void = null,
@@ -2841,17 +2845,20 @@ fn endChangeMade(at: *const At, w: ?*const Walked, gen: u64, made: ?u64) void {
     endChangeOf(at, w, gen);
 }
 
-/// Make the directory `path`, in the filesystem it falls in.
+/// Make the directory `path` with its mode `mode` and owner and group
+/// `uid` and `gid`, in the filesystem it falls in.
 pub fn mkdir(path: []const u8) Error!void {
-    return mkdirWalked(path, null);
+    return mkdirWalked(path, null, 0o755, 0, 0);
 }
 
-/// `mkdir` where the walk of `path` found nothing, as `symlinkWalked`.
-pub fn mkdirWalked(path: []const u8, walked: ?*const Walked) Error!void {
-    return byPath(settle(mkdirOnce, .{ path, walked }, true));
+/// `mkdir` where the walk of `path` found nothing, as `symlinkWalked`:
+/// the directory is made with its mode and owner and group, in the same
+/// change.
+pub fn mkdirWalked(path: []const u8, walked: ?*const Walked, mode: u16, uid: u32, gid: u32) Error!void {
+    return byPath(settle(mkdirOnce, .{ path, walked, mode, uid, gid }, true));
 }
 
-fn mkdirOnce(path: []const u8, walked: ?*const Walked) ChangeError!void {
+fn mkdirOnce(path: []const u8, walked: ?*const Walked, mode: u16, uid: u32, gid: u32) ChangeError!void {
     var w = walked;
     const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
@@ -2862,7 +2869,7 @@ fn mkdirOnce(path: []const u8, walked: ?*const Walked) ChangeError!void {
     defer endChangeOf(&at, w, gen);
     var n: Name = undefined;
     try namedNew(&at, w, gen, &n);
-    return f(at.fs().ctx, &n);
+    return f(at.fs().ctx, &n, mode, uid, gid);
 }
 
 /// Remove the file at `path`.
