@@ -330,9 +330,6 @@ Next free id: FS-107
       keeps for a directory of its top which layers are merged with
       it. With it goes the VFS's own look by the path at the directory of a
       name when a change began in the mount since the walk (`dirNow`).
-    - The mode and owner of what `mkdir`, `mknod` and `bind` make given
-      with the call, not by its path after (`syscall.zig`,
-      `ownCreated`).
     - (3) The overlay's record of an open file and inotify's watches go
       by the object.
   - *Done when*: no call asks a filesystem by a path after its walk, a

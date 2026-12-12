@@ -186,8 +186,7 @@ pub fn fill(fs: anytype, blocks: []const struct { []const u8, u32 }) !void {
     var buf: [64]u8 = undefined;
     for (standard) |s| {
         const path = pathOf(&buf, s.name);
-        try fs.mkfifo(path, Special.node(.{ .type = .char, .rdev = s.rdev() }).word);
-        try fs.setMode(path, s.mode);
+        try fs.mkfifoWith(path, Special.node(.{ .type = .char, .rdev = s.rdev() }).word, s.mode, 0, 0);
     }
     try fs.mkdir("/pts");
     for (links) |l| try fs.symlink(pathOf(&buf, l.name), l.target);
@@ -200,8 +199,7 @@ pub fn addBlock(fs: anytype, name: []const u8, rdev: u32) !void {
     var buf: [64]u8 = undefined;
     if (name.len + 1 > buf.len) return error.Invalid;
     const path = pathOf(&buf, name);
-    try fs.mkfifo(path, Special.node(.{ .type = .block, .rdev = rdev }).word);
-    try fs.setMode(path, BLOCK_MODE);
+    try fs.mkfifoWith(path, Special.node(.{ .type = .block, .rdev = rdev }).word, BLOCK_MODE, 0, 0);
 }
 
 fn pathOf(buf: *[64]u8, name: []const u8) []const u8 {

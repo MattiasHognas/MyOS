@@ -872,7 +872,7 @@ fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs
 }
 
 /// What FAT cannot hold: links, FIFOs and sockets, owners.
-fn mkfifo(_: *anyopaque, _: *const vfs.Name, _: u64) vfs.ChangeError!void {
+fn mkfifo(_: *anyopaque, _: *const vfs.Name, _: u64, _: u16, _: u32, _: u32) vfs.ChangeError!void {
     return error.NotPermitted;
 }
 

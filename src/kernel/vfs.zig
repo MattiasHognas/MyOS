@@ -892,13 +892,15 @@ pub const Fs = struct {
     rename: ?*const fn (ctx: *anyopaque, old: *const Name, new: *const Name) ChangeError!void = null,
     /// Special files: FIFOs (named pipes), sockets' names and device nodes,
     /// a name and a word each (`devices.Special`): the word of the one at
-    /// `path`, null if that is none; and making one of word `id` at `at`.
+    /// `path`, null if that is none; and making one of word `id` at `at`
+    /// with its permission bits `mode` and its owner and group `uid` and
+    /// `gid`, in the same change, as Linux makes an inode with them.
     /// A FIFO's pipe and a socket are the kernel's (`fifo.zig`,
     /// `unix.zig`), a node opens the device of its number (`devices.zig`).
     /// A filesystem that cannot hold one answers `error.NotPermitted`
     /// (FAT, as Linux's).
     fifo_at: ?*const fn (ctx: *anyopaque, path: []const u8) ?u64 = null,
-    mkfifo: ?*const fn (ctx: *anyopaque, at: *const Name, id: u64) ChangeError!void = null,
+    mkfifo: ?*const fn (ctx: *anyopaque, at: *const Name, id: u64, mode: u16, uid: u32, gid: u32) ChangeError!void = null,
     /// A symbolic link at `at` to `target`; a second name `new` for the
     /// file at `old` (a hard link: `error.Invalid` for what is not a file).
     symlink: ?*const fn (ctx: *anyopaque, at: *const Name, target: []const u8) ChangeError!void = null,
@@ -1740,18 +1742,20 @@ pub fn fifoAt(path: []const u8) ?u64 {
     return if (a.w.kind == .fifo) a.w.fifo else null;
 }
 
-/// Make a FIFO at `path`, known as `id`. `error.ReadOnly` on a filesystem
-/// that cannot have one.
+/// Make a FIFO at `path`, known as `id`, root's and `0o644`. `error.ReadOnly`
+/// on a filesystem that cannot have one.
 pub fn makeFifo(path: []const u8, id: u64) Error!void {
-    return makeFifoWalked(path, null, id);
+    return makeFifoWalked(path, null, id, 0o644, 0, 0);
 }
 
-/// `makeFifo` where the walk of `path` found nothing, as `symlinkWalked`.
-pub fn makeFifoWalked(path: []const u8, walked: ?*const Walked, id: u64) Error!void {
-    return byPath(settle(makeFifoOnce, .{ path, walked, id }, true));
+/// `makeFifo` where the walk of `path` found nothing, as `symlinkWalked`:
+/// the special file is made with its mode and owner and group, in the same
+/// change.
+pub fn makeFifoWalked(path: []const u8, walked: ?*const Walked, id: u64, mode: u16, uid: u32, gid: u32) Error!void {
+    return byPath(settle(makeFifoOnce, .{ path, walked, id, mode, uid, gid }, true));
 }
 
-fn makeFifoOnce(path: []const u8, walked: ?*const Walked, id: u64) ChangeError!void {
+fn makeFifoOnce(path: []const u8, walked: ?*const Walked, id: u64, mode: u16, uid: u32, gid: u32) ChangeError!void {
     var w = walked;
     const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
@@ -1760,7 +1764,7 @@ fn makeFifoOnce(path: []const u8, walked: ?*const Walked, id: u64) ChangeError!v
     defer endChangeOf(&at, w, gen);
     var n: Name = undefined;
     try namedNew(&at, w, gen, &n);
-    return f(at.fs().ctx, &n, id);
+    return f(at.fs().ctx, &n, id, mode, uid, gid);
 }
 
 /// Mount `fs` as the root filesystem, replacing any previous one. The
