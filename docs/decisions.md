@@ -1597,3 +1597,27 @@ A decision that is changed is changed here too, with the date and why.
   already given (`vfs.Name`, `Fs.root`), so a read and a change of one
   name go by the same thing (`walk_test.zig`: a walk from a held
   directory asks each name by the handle; `ramfs_test.zig`: `foundIn`).
+
+- **The read-only calls the walk's answer answers**
+  (2026-12-12; FS-52). `statfs`, the error of a missing path and
+  `readlink` each resolved the path again inside the mount after the
+  walk had found what they needed, asking the filesystem a second time
+  for what it had just answered. Now they take the walk's answer:
+  `statfs` of the filesystem the walk found the path in
+  (`vfs.spaceWalked`); the error of a path that names nothing, from
+  where the walk stopped -- a name on the way that is not a directory
+  gives `ENOTDIR`, a name that is not there gives `ENOENT`
+  (`Walked.notdir`, noted wherever the walk looks at a name, from the
+  cache or the filesystem alike; `syscall.missing`); and `readlink` of
+  the link the walk found, by the link's handle. The filesystems in
+  memory had no `link_of`, so their links' targets were asked by the
+  path; they have one now (`ramfs.linkAt`, in one turn at `tmpfs`'s
+  lock, wired as `tmpfs`'s `Fs.link_of`). FAT32 has no links, so
+  nothing there is answered by a handle. Chosen over resolving the
+  path again for each -- a race the walk's answer takes away -- and
+  over leaving the missing path's error to the filesystem: the walk is
+  where the looking stopped, and it knows whether a name on the way
+  was a directory. With no walk (the last try, by the path), the
+  directories above are looked at, as before (`walk_test.zig`: a name
+  that is not a directory is noted, and one that is not there is not;
+  `ramfs_test.zig`: a link's target by its handle).

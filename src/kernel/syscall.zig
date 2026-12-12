@@ -777,7 +777,7 @@ fn sysChroot(path_ptr: u64) u64 {
     defer given.deinit();
     switch (namedWalked(&given)) {
         .directory => {},
-        .none => return missing(given.text),
+        .none => return missing(given.text, &given.walked),
         else => return err(.NOTDIR),
     }
     if (mayNotMove(p, .sys_chroot)) |e| return e;
@@ -808,7 +808,7 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
     defer old.deinit();
     for ([_]*const Path{ &new, &old }) |t| switch (namedWalked(t)) {
         .directory => {},
-        .none => return missing(t.text),
+        .none => return missing(t.text, &t.walked),
         else => return err(.NOTDIR),
     };
     if (mayNotMove(p, .sys_admin)) |e| return e;
@@ -881,7 +881,7 @@ noinline fn movePair(at: u64, text: []u8, out: *kview.Move) ?u64 {
     defer dir.deinit();
     switch (namedWalked(&dir)) {
         .directory => {},
-        .none => return missing(dir.text),
+        .none => return missing(dir.text, &dir.walked),
         else => return err(.NOTDIR),
     }
     const shown_copy = heap.allocator.dupe(u8, shown) catch return err(.NOMEM);
@@ -1649,7 +1649,7 @@ fn truncateTry(path_ptr: u64, length: u64, by_path: bool) u64 {
     defer given.deinit();
     if (length > std.math.maxInt(i64)) return err(.INVAL);
     switch (namedTry(&given, by_path)) {
-        .none => return missing(given.text),
+        .none => return missing(given.text, answerOf(&given, by_path)),
         .directory => return err(.ISDIR),
         .file => {},
         else => return err(.INVAL),
@@ -1700,7 +1700,7 @@ fn unlinkTry(dirfd: u64, path_ptr: u64, flags: u64, by_path: bool) u64 {
     defer given.deinit();
     const directory = flags & abi.AT_REMOVEDIR != 0;
     switch (namedTry(&given, by_path)) {
-        .none => return missing(given.text),
+        .none => return missing(given.text, answerOf(&given, by_path)),
         .file => if (directory or given.directory_wanted) return err(.NOTDIR),
         .directory => if (!directory) return err(.ISDIR),
         .symlink => if (directory) return err(.NOTDIR), // the link goes, not what it points to
@@ -1764,7 +1764,7 @@ fn pathInto(dirfd: u64, ptr: u64, out: *Path) u64 {
 /// `is_dir`; 0, or the error if it is nothing or nothing to rename.
 fn renamedKind(old: *Path, by_path: bool, is_dir: *bool) u64 {
     is_dir.* = switch (namedTry(old, by_path)) {
-        .none => return missing(old.text),
+        .none => return missing(old.text, answerOf(old, by_path)),
         .directory => true,
         .file, .symlink, .fifo, .socket, .node => false,
         else => return err(.PERM),
@@ -1838,7 +1838,7 @@ fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, no_follow: bool, by_path: bool
     };
     defer given.deinit();
     const what = namedTry(&given, by_path);
-    if (what == .none) return missing(given.text);
+    if (what == .none) return missing(given.text, answerOf(&given, by_path));
     if (what == .symlink) return err(.OPNOTSUPP);
     vfs.setModeWalked(given.text, answerOf(&given, by_path), @truncate(mode & 0o7777)) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
@@ -1876,7 +1876,7 @@ fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_p
     defer given.deinit();
     const w = answerOf(&given, by_path);
     const what = namedTry(&given, by_path);
-    if (what == .none) return missing(given.text);
+    if (what == .none) return missing(given.text, w);
     if (!vfs.isWritableWalked(given.text, w)) return err(.ROFS);
     const now = vfs.ownerOfWalked(given.text, w) orelse return err(.ROFS);
     const change = ownerChange(now, uid, gid) orelse return err(.PERM);
@@ -2822,7 +2822,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
 
 /// `openNamed` of a path that names nothing: made with `O_CREAT`.
 noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.Walked, flags: u64, mode: u64, directory_wanted: bool, opened: *OpenFile) ?u64 {
-    if (flags & abi.O.CREAT == 0) return missing(path);
+    if (flags & abi.O.CREAT == 0) return missing(path, walked);
     if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
     const access = flags & abi.O.ACCMODE;
     var made = true;
@@ -3422,8 +3422,16 @@ fn nameTaken(what: Named) bool {
 
 /// The error for `path` (absolute), which names nothing: `ENOTDIR` if a
 /// directory it goes through is a file (`/etc/motd/x`), `ENOENT`
-/// otherwise, as on Linux.
-fn missing(path: []const u8) u64 {
+/// otherwise, as on Linux -- from where the walk of `path` stopped
+/// (`Walked.notdir`), or, with no walk, by looking at the directories
+/// above.
+fn missing(path: []const u8, walked: ?*const vfs.Walked) u64 {
+    // Where the walk stopped: a name above the last that is not a
+    // directory is what makes it `ENOTDIR` rather than `ENOENT`. The
+    // walk has looked at every name above it, so its answer is the
+    // error; with no walk, the directories above are looked at, as
+    // before.
+    if (walked) |w| return if (w.notdir) err(.NOTDIR) else err(.NOENT);
     var end: usize = 1;
     while (std.mem.indexOfScalarPos(u8, path, end, '/')) |slash| : (end = slash + 1) {
         if (slash <= 1) continue;
@@ -3770,7 +3778,7 @@ noinline fn xattrNamed(path_ptr: u64, follow: bool) u64 {
         .fail => |e| return e,
     };
     defer given.deinit();
-    return if (namedTry(&given, true) == .none) missing(given.text) else 0;
+    return if (namedTry(&given, true) == .none) missing(given.text, answerOf(&given, true)) else 0;
 }
 
 /// Write `data` from the kernel to `of` (a file at `at`, or its offset; a
@@ -3973,7 +3981,7 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
     };
     defer new.deinit();
     switch (namedTry(&old, by_path)) {
-        .none => return missing(old.text),
+        .none => return missing(old.text, answerOf(&old, by_path)),
         .file => {},
         .directory, .fifo, .socket, .node, .symlink => return err(.PERM),
         else => return err(.XDEV), // what the kernel itself provides
@@ -4035,7 +4043,7 @@ fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, b
     defer given.deinit();
     const what = namedTry(&given, by_path);
     switch (what) {
-        .none => return missing(given.text),
+        .none => return missing(given.text, answerOf(&given, by_path)),
         .file, .directory, .symlink => vfs.setTimesWalked(given.text, answerOf(&given, by_path), atime, mtime) catch |e| return changeError(e),
         .exe_link => {
             const node = fileAt(given.text) orelse return err(.NOENT);
@@ -4144,7 +4152,7 @@ noinline fn statNamed(given: *const Path, flags: u64, out: *abi.Stat) ?u64 {
 noinline fn statInto(what: *const Named, given: *const Path, flags: u64, out: *abi.Stat) ?u64 {
     const path = given.text;
     switch (what.*) {
-        .none => return missing(path),
+        .none => return missing(path, &given.walked),
         .directory => statDirectoryInto(path, &given.walked, out),
         .file => return statNamedFile(path, &given.walked, out),
         .generated => statOtherInto(what, path, out),
@@ -4305,7 +4313,7 @@ fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     const path = given.text;
     if (given.walked.object) return accessObject(&given, mode);
     const what = namedWalked(&given);
-    if (what == .none) return missing(path);
+    if (what == .none) return missing(path, &given.walked);
     if (mode & abi.ACCESS.X_OK != 0 and what == .file) {
         if (vfs.lookupWalked(path, &given.walked)) |node| {
             defer vfs.release(&node);
@@ -4350,7 +4358,7 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |h| heap.allocator.free(h);
     const target = switch (namedWalked(&given)) {
-        .none => return missing(path),
+        .none => return missing(path, &given.walked),
         .file, .directory, .generated, .node, .fifo, .socket => return err(.INVAL),
         .symlink => blk: {
             const len = vfs.readLinkWalked(path, &given.walked, &target_buf) orelse return err(.NOENT);
@@ -4427,7 +4435,7 @@ fn chdirOnce(path_ptr: u64, sure: bool) u64 {
     };
     defer given.deinit();
     const r = switch (namedWalked(&given)) {
-        .none => missing(given.text),
+        .none => missing(given.text, &given.walked),
         .directory => setCwd(given.text, &given.walked, sure),
         else => err(.NOTDIR),
     };
@@ -5862,7 +5870,7 @@ fn sysInotifyAddWatch(fd: u64, path_ptr: u64, mask_arg: u64) u64 {
     };
     defer given.deinit();
     const what = namedWalked(&given);
-    if (what == .none) return missing(given.text);
+    if (what == .none) return missing(given.text, &given.walked);
     if (mask & kinotify.IN.ONLYDIR != 0 and what != .directory) return err(.NOTDIR);
     const wd = kinotify.addWatch(of.inotify, given.text, mask) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
@@ -8650,7 +8658,7 @@ fn sysFstatfs(fd: u64, ptr: u64) u64 {
     const dir: ?DirText = if (of.dir) |d| (DirText.of(d) orelse return err(.NOMEM)) else null;
     defer if (dir) |t| t.deinit();
     const path = if (dir) |t| t.text else if (of.path.len != 0) of.path else "/";
-    const st: abi.StatFs = if (generated_magic) |m| .{ .type = m, .bsize = 4096, .frsize = 4096 } else statFsOf(path);
+    const st: abi.StatFs = if (generated_magic) |m| .{ .type = m, .bsize = 4096, .frsize = 4096 } else statFsOf(path, null);
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }
 
@@ -8896,7 +8904,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     defer target.deinit();
     switch (namedWalked(&target)) {
         .directory => {},
-        .none => return missing(target.text),
+        .none => return missing(target.text, &target.walked),
         else => return err(.NOTDIR),
     }
     // `MS_NOSUID` is kept with the mount (`vfs.nosuidAt`); the other
@@ -8934,7 +8942,7 @@ noinline fn mountSource(source_ptr: u64, out: *?*const blk_device.Device) ?u64 {
     };
     defer source.deinit();
     switch (namedWalked(&source)) {
-        .none => return missing(source.text),
+        .none => return missing(source.text, &source.walked),
         .node => |n| {
             if (n.type != .block) return err(.NOTBLK);
             out.* = devnode.byNumber(n.rdev) orelse return err(.NXIO);
@@ -8988,7 +8996,7 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
         // Not a volume's: the kernel's own filesystem mounted there?
         error.NotMounted => devtmpfs.unmountAt(target.text) catch |e2| return switch (e2) {
             error.Busy => err(.BUSY),
-            error.NotMounted => if (named(target.text) == .none) missing(target.text) else err(.INVAL),
+            error.NotMounted => if (named(target.text) == .none) missing(target.text, &target.walked) else err(.INVAL),
         },
     };
     return 0;
@@ -9009,9 +9017,9 @@ noinline fn mayNotPrivileged(cap: kcred.Cap) ?u64 {
 /// disk says how large and how full it is, and the kernel's own (`/proc`,
 /// `/sys`, `/dev/pts`) their magic numbers (`vfs.spaceAt`); the rest are
 /// in memory (`TMPFS_MAGIC`).
-fn statFsOf(path: []const u8) abi.StatFs {
+fn statFsOf(path: []const u8, walked: ?*const vfs.Walked) abi.StatFs {
     var sp: vfs.Space = undefined;
-    if (!vfs.spaceAt(path, &sp)) return .{ .type = 0x01021994 }; // TMPFS_MAGIC
+    if (!vfs.spaceWalked(path, walked, &sp)) return .{ .type = 0x01021994 }; // TMPFS_MAGIC
     return .{
         .type = sp.magic,
         .bsize = sp.block_size,
@@ -9039,8 +9047,8 @@ fn sysStatfs(path_ptr: u64, ptr: u64) u64 {
 /// walk.
 noinline fn statFsGiven(given: *const Path, ptr: u64) u64 {
     const path = given.text;
-    if (namedWalked(given) == .none) return missing(path);
-    const st = statFsOf(path);
+    if (namedWalked(given) == .none) return missing(path, &given.walked);
+    const st = statFsOf(path, &given.walked);
     return if (toUser(ptr, st)) 0 else err(.FAULT);
 }
 

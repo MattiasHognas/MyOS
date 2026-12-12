@@ -224,6 +224,15 @@ pub fn RamFs(comptime Blocks: type) type {
             nlink: u32,
         };
 
+        /// The target of the link whose handle is `handle`, by the
+        /// handle with no path walked (`vfs.Fs.link_of`): null if there
+        /// is no entry with that handle, or it is not a link. The memory
+        /// is the filesystem's, valid while it keeps its lock.
+        pub fn linkAt(self: *const Self, handle: u64) ?[]const u8 {
+            const e = self.byHandle(handle) orelse return null;
+            return e.link;
+        }
+
         /// The path of `name` in the directory whose handle is `dir`, for
         /// the calls here, which go by paths: in memory of its own (the
         /// caller frees it, `self.gpa`). An empty `name` is the directory

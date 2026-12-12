@@ -202,13 +202,17 @@ const ByHandle = struct {
         return 1;
     }
 
+    fn statfsOf(_: *anyopaque, out: *vfs.Space) void {
+        out.* = .{ .magic = 0x5a4f5a4f, .block_size = 512, .blocks = 100, .free = 60, .available = 60, .files = 10, .free_files = 6, .read_only = false };
+    }
+
     fn lookup(_: *anyopaque, path: []const u8) ?vfs.Node {
         if (!std.mem.eql(u8, path, "/a/b/f")) return null;
         return .{ .size = 0, .ctx = 4, .ops = &ops };
     }
 
     fn fs(self: *ByHandle) vfs.Fs {
-        return .{ .ctx = self, .root = 1, .dirs_last = self.lasting, .lookup = lookup, .what = what, .what_in = whatIn, .readlink = readlink };
+        return .{ .ctx = self, .root = 1, .dirs_last = self.lasting, .lookup = lookup, .what = what, .what_in = whatIn, .readlink = readlink, .statfs = statfsOf };
     }
 };
 
@@ -1613,4 +1617,50 @@ test "a filesystem is given the directory and the last name: two changes of one 
     try vfs.unlink("/d/f");
     try expect(!exists("/d/f") and !exists("/d/g"));
     try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
+}
+
+test "path walk: a name that is not a directory is noted, for the error of a path that names nothing below it" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/a");
+    _ = try vfs.create("/a/f");
+
+    var w: vfs.Walked = undefined;
+    // A file on the way: the error of a path below it is ENOTDIR
+    // (`Walked.notdir`, for `syscall.missing`).
+    _ = try walkOf("/a/f/g", true, &w);
+    try expect(w.kind == .none);
+    try expect(w.notdir);
+    // A name that is not there, the directories above all directories:
+    // ENOENT, and `notdir` not set.
+    _ = try walkOf("/a/x", true, &w);
+    try expect(w.kind == .none);
+    try expect(!w.notdir);
+    _ = try walkOf("/a/b/c", true, &w);
+    try expect(w.kind == .none);
+    try expect(!w.notdir);
+}
+
+test "statfs: the space of the filesystem the walk found the path in, by the walk's answer" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var t: ByHandle = .{};
+    vfs.mountRoot(t.fs());
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/a/b/f", true, &w);
+    var sp: vfs.Space = undefined;
+    try expect(vfs.spaceWalked("/a/b/f", &w, &sp));
+    try expectEqual(@as(i64, 0x5a4f5a4f), sp.magic);
+    try expectEqual(@as(u32, 512), sp.block_size);
+    try expectEqual(@as(u64, 100), sp.blocks);
+    // The same the path resolved again would say.
+    var sp2: vfs.Space = undefined;
+    try expect(vfs.spaceAt("/a/b/f", &sp2));
+    try expectEqual(sp.magic, sp2.magic);
+    try expectEqual(sp.blocks, sp2.blocks);
 }

@@ -289,17 +289,6 @@ Next free id: FS-114
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-108 The read-only calls the walk's answer answers**: what
-  `stat` says of a directory, a link and a FIFO is already by the
-  handle the walk found (#149); the rest of the read-only calls still
-  go by the path inside the mount. `statfs` by the walk's answer; the
-  error of a missing path (`syscall.missing`, which looks at each
-  directory above) from where the walk stopped; and `readlink` where
-  the filesystem has no `link_of` (the filesystem in memory, FAT32 has
-  no links), by the handle. Where: `syscall.zig` (`missing`), `vfs.zig`
-  (`statfs`, `readlink`), the filesystems' `link_of`. *Done when*:
-  `statfs`, the error of a missing path and `readlink` come from the
-  walk's answer, and a host test of each.
 - [ ] **FS-109 The calls after the walk act on what they found, and on
   a directory that is no more**: if a directory above is renamed
   between the walk and the call, `stat` and `open` are made again from
