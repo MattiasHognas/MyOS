@@ -301,11 +301,23 @@ pub fn RamFs(comptime Blocks: type) type {
             return f;
         }
 
-        /// Make the directory `path`; its parent must be there.
+        /// Make the directory `path`, root's and `0o755`; its parent must
+        /// be there.
         pub fn mkdir(self: *Self, path: []const u8) Error!void {
+            return self.mkdirWith(path, 0o755, 0, 0);
+        }
+
+        /// Make the directory `path` with mode `mode` and owner `uid`,
+        /// group `gid`, in the same change, as Linux makes an inode with
+        /// them; its parent must be there.
+        pub fn mkdirWith(self: *Self, path: []const u8, mode: u16, uid: u32, gid: u32) Error!void {
             if (path.len == 1 or self.find(path) != null) return error.Exists;
             try self.checkParent(path);
             try self.addEntry(path, null);
+            const e = &self.entries.items[self.entries.items.len - 1];
+            e.mode = mode;
+            e.uid = uid;
+            e.gid = gid;
         }
 
         /// Make a FIFO at `path`, known as `id` (not 0).

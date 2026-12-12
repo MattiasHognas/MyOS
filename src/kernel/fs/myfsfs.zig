@@ -1670,12 +1670,12 @@ fn createWith(v: *Volume, at: *const vfs.Name, new: myfs.Volume.New) vfs.ChangeE
     return nodeFor(v, ino, 0) orelse error.NoSpace;
 }
 
-fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
     setNow(v);
-    _ = v.vol.mkdir(at.dir, at.name, 0o755, 0, 0) catch |e| return toVfs(v, e);
+    _ = v.vol.mkdir(at.dir, at.name, mode, uid, gid) catch |e| return toVfs(v, e);
     noteChange(v);
 }
 

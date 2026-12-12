@@ -1673,9 +1673,11 @@ fn sysMkdir(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     };
     defer given.deinit();
     if (namedWalked(&given) != .none) return err(.EXIST);
-    vfs.mkdirWalked(given.text, &given.walked) catch |e| return vfsError(e);
-    if (thread.current().process) |p| vfs.setMode(given.text, createMode(p, mode)) catch {};
-    ownCreated(given.text);
+    // The directory is made with its mode and owner in the same change,
+    // as Linux does; no separate `setMode` and owner call follows.
+    const cred = credNow();
+    const made_mode = if (thread.current().process) |p| createMode(p, mode) else 0o755;
+    vfs.mkdirWalked(given.text, &given.walked, made_mode, cred.uid[proc.Cred.FS], cred.gid[proc.Cred.FS]) catch |e| return vfsError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, true);
     return 0;
 }

@@ -422,12 +422,12 @@ fn mkfifo(_: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {
     made(path);
 }
 
-fn mkdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+fn mkdir(_: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    fs.mkdir(path) catch |e| return toVfs(e);
+    fs.mkdirWith(path, mode, uid, gid) catch |e| return toVfs(e);
     made(path);
 }
 

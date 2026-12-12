@@ -955,10 +955,10 @@ test "a change acts on what its walk found: the parent and the last name, and St
     // Made by the walk's answer: the negative entry goes.
     _ = try walkOf("/d/sub", false, &w);
     try expect(w.kind == .none and w.parent != 0);
-    try vfs.mkdirWalked("/d/sub", &w);
+    try vfs.mkdirWalked("/d/sub", &w, 0o755, 0, 0);
     try expect(vfs.isDirectory("/d/sub"));
     _ = try walkOf("/d/sub", false, &w);
-    try expectError(error.Exists, vfs.mkdirWalked("/d/sub", &w));
+    try expectError(error.Exists, vfs.mkdirWalked("/d/sub", &w, 0o755, 0, 0));
     _ = try walkOf("/d/l", false, &w);
     try vfs.symlinkWalked("/d/l", &w, "sub");
     var buf: [8]u8 = undefined;
@@ -1170,11 +1170,11 @@ const LockedFs = struct {
         return self.inner.create.?(self.inner.ctx, path);
     }
 
-    fn mkdir(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
+    fn mkdir(ctx: *anyopaque, path: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
         const self = of(ctx);
         const held = self.mu.acquire();
         defer self.mu.release(held);
-        return self.inner.mkdir.?(self.inner.ctx, path);
+        return self.inner.mkdir.?(self.inner.ctx, path, mode, uid, gid);
     }
 
     fn unlink(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
@@ -1336,11 +1336,11 @@ const DirFs = struct {
         return self.by_path.create.?(self.by_path.ctx, &vfs.Name.of(path));
     }
 
-    fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+    fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
         const self = of(ctx);
         const path = try self.pathOf(at);
         defer done(path);
-        return self.by_path.mkdir.?(self.by_path.ctx, &vfs.Name.of(path));
+        return self.by_path.mkdir.?(self.by_path.ctx, &vfs.Name.of(path), mode, uid, gid);
     }
 
     fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
@@ -1498,12 +1498,12 @@ test "a filesystem is given the directory and the last name: a directory above r
     _ = try walkOf("/b/d/n", false, &w);
     try expect(w.kind == .none);
     root.first = Meanwhile.moveAbove;
-    try vfs.mkdirWalked("/b/d/n", &w);
+    try vfs.mkdirWalked("/b/d/n", &w, 0o755, 0, 0);
     try expect(vfs.isDirectory("/c/d/n") and !vfs.isDirectory("/b"));
     // A directory that went altogether: nothing is made in it.
     _ = try walkOf("/c/d/n/x", false, &w);
     try vfs.rmdir("/c/d/n");
-    try expectError(error.NotFound, vfs.mkdirWalked("/c/d/n/x", &w));
+    try expectError(error.NotFound, vfs.mkdirWalked("/c/d/n/x", &w, 0o755, 0, 0));
     try expect(!exists("/c/d/n") and !vfs.isDirectory("/c/d/n"));
 }
 
@@ -1557,7 +1557,7 @@ test "a filesystem is given the directory and the last name: two changes of one 
     // answer.
     _ = try walkOf("/d/n", false, &w);
     root.first = Meanwhile.makeIt;
-    try expectError(error.Exists, vfs.mkdirWalked("/d/n", &w));
+    try expectError(error.Exists, vfs.mkdirWalked("/d/n", &w, 0o755, 0, 0));
     try vfs.rmdir("/d/n");
 
     // A call by the path alone is never refused so: it is made of what

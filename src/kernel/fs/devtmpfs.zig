@@ -340,13 +340,13 @@ fn create(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     return nodeOf(f);
 }
 
-fn mkdir(_: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+fn mkdir(_: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     var ch: Change = .{};
     defer ch.end();
     const held = lock.acquire();
     defer lock.release(held);
     const path = try ch.begin(at);
-    return fs.mkdir(path) catch |e| toVfs(e);
+    return fs.mkdirWith(path, mode, uid, gid) catch |e| toVfs(e);
 }
 
 fn mkfifo(_: *anyopaque, at: *const vfs.Name, id: u64) vfs.ChangeError!void {

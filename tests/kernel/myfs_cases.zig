@@ -217,6 +217,10 @@ fn memoryMounted() u32 {
     if (made_as != 0) return 400 + made_as;
     const made_after = createdAs("/tmp/myfs-made-as"); // tmpfs: made, then given them
     if (made_after != 0) return 410 + made_after;
+    const made_dir = madeDir("/mnt/made-dir");
+    if (made_dir != 0) return 420 + made_dir;
+    const made_dir_after = madeDir("/tmp/myfs-made-dir"); // tmpfs: made with them
+    if (made_dir_after != 0) return 430 + made_dir_after;
     vfs.unlink("/mnt/l") catch return 46;
     // Unmounted: committed. Mounted again read-only: all there, nothing
     // can be changed.
@@ -252,6 +256,21 @@ fn createdAs(path: []const u8) u32 {
     } else |e| if (e != error.Exists) return 5;
     if (vfs.modeOf(path) != 0o640) return 6; // what is there is left as it is
     vfs.unlink(path) catch return 7;
+    return 0;
+}
+
+/// `vfs.mkdirWalked` gives a new directory its mode and owner, in the
+/// one change where the filesystem makes it, as Linux makes an inode
+/// with them; never to a directory that is there. 0, else what failed.
+fn madeDir(path: []const u8) u32 {
+    vfs.mkdirWalked(path, null, 0o750, 1234, 567) catch return 1;
+    if (vfs.modeOf(path) != 0o750) return 2;
+    const owner = vfs.ownerOf(path) orelse return 3;
+    if (owner[0] != 1234 or owner[1] != 567) return 4;
+    // It is there: making it again is refused, and what is there is left.
+    if (vfs.mkdirWalked(path, null, 0o600, 1, 1) != error.Exists) return 5;
+    if (vfs.modeOf(path) != 0o750) return 6;
+    vfs.rmdir(path) catch return 7;
     return 0;
 }
 

@@ -1200,11 +1200,10 @@ fn makeDir(o: *const Overlay, path: []const u8, c: *const vfs.CopyOf) vfs.Change
     var n: vfs.Name = undefined;
     try topAt(o, path, 0, &n);
     if (top.mkdir_as) |f| return f(top.ctx, &n, c);
-    // (A top that cannot copy: the mode and owner after, the times now.)
+    // (A top that cannot copy: the mode and owner are made with it, and
+    // the times are now, in the one change.)
     const mk = top.mkdir orelse return error.ReadOnly;
-    try mk(top.ctx, &n);
-    if (top.set_mode) |f| try f(top.ctx, &n, c.mode);
-    if (top.set_owner) |f| try f(top.ctx, &n, c.uid, c.gid, false);
+    try mk(top.ctx, &n, c.mode, c.uid, c.gid);
 }
 
 /// The symbolic link at `path`, which lower layer `i` has, copied to the
@@ -1323,19 +1322,19 @@ fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     return top.create.?(top.ctx, &n);
 }
 
-fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
     try roomFor(o, at);
     const was = dirBegins(o);
     defer dirEnds(o, was, at.path, null);
-    return mkdirTop(o, at.path);
+    return mkdirTop(o, at.path, mode, uid, gid);
 }
 
 /// `mkdir` on the top, opaque over a whiteout: what a lower layer had
 /// there was taken away, and stays away under it.
-noinline fn mkdirTop(o: *const Overlay, path: []const u8) vfs.ChangeError!void {
+noinline fn mkdirTop(o: *const Overlay, path: []const u8, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const top = topFs(o);
     var w: vfs.What = undefined;
     whatIn(o, 0, path, &w, &.{});
@@ -1343,7 +1342,7 @@ noinline fn mkdirTop(o: *const Overlay, path: []const u8) vfs.ChangeError!void {
     try topAt(o, path, 0, &n);
     if (w.whiteout) if (top.mkdir_opaque) |f| return f(top.ctx, &n);
     const f = top.mkdir orelse return error.ReadOnly;
-    return f(top.ctx, &n);
+    return f(top.ctx, &n, mode, uid, gid);
 }
 
 fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {

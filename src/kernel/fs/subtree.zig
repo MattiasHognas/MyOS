@@ -259,12 +259,12 @@ fn createAs(ctx: *anyopaque, at: *const vfs.Name, as: *const vfs.Made) vfs.Chang
     return s.inner.create_as.?(s.inner.ctx, &in, as);
 }
 
-fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
     var in: vfs.Name = undefined;
     const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.mkdir.?(s.inner.ctx, &in);
+    return s.inner.mkdir.?(s.inner.ctx, &in, mode, uid, gid);
 }
 
 fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {

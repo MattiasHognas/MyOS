@@ -508,9 +508,9 @@ pub const CountFs = struct {
         return node;
     }
 
-    fn mkdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+    fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
         const path = at.path; // (by the path: `vfs.Fs.root` is 0)
-        of(ctx).ram.mkdir(path) catch |e| return toVfs(e);
+        of(ctx).ram.mkdirWith(path, mode, uid, gid) catch |e| return toVfs(e);
     }
 
     fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
