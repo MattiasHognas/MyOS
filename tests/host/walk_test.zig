@@ -266,6 +266,51 @@ test "path walk: a name asked of its directory by the directory's handle, where 
     try expect(p.by_path != 0);
 }
 
+test "path walk: from a held directory, each name asked of its directory by the handle" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var t: ByHandle = .{};
+    vfs.mountRoot(t.fs());
+
+    // The directory `/a/b` held: its place is its handle, and a walk
+    // from it starts there, with no name above it looked at.
+    const b = try vfs.holdDir("/a/b", null, true);
+    defer vfs.dirs.release(b);
+    try expect(b.place.id != 0 and b.place.handle == 3);
+
+    var w: vfs.Walked = undefined;
+    const from: vfs.From = .of(b, "/a/b".len, vfs.dirs.seen());
+    // With no name kept: the one name asked of the directory it is in
+    // by the directory's handle, none by its path.
+    u.cache.clear();
+    var asked = t.by_handle;
+    try expectEqualStrings("/a/b/f", try vfs.walk(&out_buf, &scratch_buf, "/a/b/f", true, null, &w, false, &from));
+    try expect(w.kind == .file and w.handle == 4);
+    try expectEqual(asked + 1, t.by_handle);
+    try expectEqual(@as(usize, 0), t.by_path);
+    // A name that is not there, asked the same way.
+    u.cache.clear();
+    asked = t.by_handle;
+    try expectEqualStrings("/a/b/x", try vfs.walk(&out_buf, &scratch_buf, "/a/b/x", true, null, &w, false, &from));
+    try expect(w.kind == .none);
+    try expectEqual(asked + 1, t.by_handle);
+    try expectEqual(@as(usize, 0), t.by_path);
+    // With the name kept: the filesystem not asked again.
+    u.cache.clear();
+    _ = try vfs.walk(&out_buf, &scratch_buf, "/a/b/f", true, null, &w, false, &from);
+    asked = t.by_handle;
+    _ = try vfs.walk(&out_buf, &scratch_buf, "/a/b/f", true, null, &w, false, &from);
+    try expectEqual(asked, t.by_handle);
+    // With no cache of names at all: still by the handle.
+    vfs.useNames(null);
+    try expectEqualStrings("/a/b/f", try vfs.walk(&out_buf, &scratch_buf, "/a/b/f", true, null, &w, false, &from));
+    try expect(w.kind == .file and w.handle == 4);
+    try expectEqual(@as(usize, 0), t.by_path);
+}
+
 test "path walk: links through mounts, loops, and a last part left alone" {
     var u: Using = undefined;
     try u.start();
