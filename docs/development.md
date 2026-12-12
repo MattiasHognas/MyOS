@@ -709,6 +709,38 @@ nothing that shows), `erofs_lookup` (660, 662, 673 → 670, 687, 664 with
 `overlay_lookup`, `vfat_lookup`, the tree walks of EROFS and the
 overlay, and every read and write.
 
+A name looked up by the directory's handle and the name (FS-107,
+2026-12-12: the filesystem in memory answers a name by the directory's
+handle, as myfs and EROFS have since #129). The names' benchmarks, as
+TEST-16 made them (each vCPU on a core of its own), `--myos-only`, main
+at e338972 against the change, runs in turn on an idle machine, nothing
+else run while one ran, two of main and three of the change, ns:
+`native_lookup` with 1 copy 357.5, 360.8 → 371.1, 370.6, 369.8; with 2
+355.3, 355.8 → 364.5, 364.7, 364.1; with 4 364.4, 363.5 → 374.8, 372.6,
+374.0; `native_tree_walk` 381.9 → 397.6, 400.8: 2.5 to 4.5% the change,
+the same in every run, and more than two runs of one build differ by.
+The code of the paths did not change: the walk, the syscall's stat and
+myfs's `what` and `file_meta` are at the same addresses in the two
+builds, every function the paths go through is the same size, and the
+bytes of the cache's look (`findOpaque`, `insertOpaque`) and of the
+walk (`vfs.Walk.kept`) are the same. What the change adds is one
+function, `tmpfs`'s `whatIn`, 980 bytes, which none of the benchmarks'
+operations calls (their volumes are myfs, EROFS, FAT32 and the overlay).
+The compiler placed it before the names_core's functions in `.text`,
+and moved the cache of names' look and its hash 992 bytes further out.
+The look is 14% of `native_lookup` as profiled at FS-103; the few ns
+the warm lookups lost are what moving it costs, and the stillness of
+the rest agrees: the cold paths did not move (`native_lookup_cold`
+62130, 62056 → 62271, 63680, 62767; `native_tree_walk_cold` 1421 →
+1428, 1432), where each operation is tens of µs of the filesystem's own
+work, nor FAT32's nor the overlay's warm lookups (`vfat_lookup` 771.6,
+775.7 → 774.4, 779.0; `overlay_lookup` 943.0, 943.9 → 949.7, 936.6),
+within their runs' spread; EROFS's warm lookups moved with native's
+(`erofs_lookup` with 1 copy 805.2, 819.2 → 828.3, 826.9;
+`erofs_tree_walk` 419.6 → 431.0, 433.5). It is the effect of the new
+function's address, not of its code -- the same bytes at new addresses
+-- and it comes with adding any function to the kernel's text.
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).

@@ -1575,3 +1575,25 @@ A decision that is changed is changed here too, with the date and why.
   Chosen over keeping the making and the giving apart -- the same race
   -- and over a `mkfifoAs` beside `mkdirAs`: the mode and owner are of
   the making, so they go with it (`myfs_cases.madeNode`).
+
+- **A name looked up by the directory's handle and the name**
+  (2026-12-12; FS-52). A walk from a held directory or the working
+  directory asked the filesystem for each name it did not find in the
+  cache of names by the whole path so far, so a relative path cost the
+  more the deeper its directory was. myfs and EROFS answer such a name
+  by the directory's handle (`Fs.what_in`, #129); the filesystems in
+  memory answered by the path. Now the filesystem in memory answers by
+  the handle too (`ramfs.foundIn`, and `tmpfs`'s `Fs.what_in`): the
+  directory found by its handle, the name found in it, no path made or
+  walked. A walk from the object looks each name up by the directory's
+  handle and the name on the filesystems whose directories' handles
+  last (myfs, the filesystems in memory, EROFS); the path's text is
+  gone by it, and is used only where a view or a mount point asks for
+  it. Where the handle does not last (FAT32, `/proc`, `/sys`,
+  `/dev/pts`) the path is asked, as before. Chosen over resolving the
+  path again for each name -- the cost the walk from the object (#115)
+  was made to take away -- and over giving the filesystem a name's
+  parent entry beside it: the handle is what a change of a name is
+  already given (`vfs.Name`, `Fs.root`), so a read and a change of one
+  name go by the same thing (`walk_test.zig`: a walk from a held
+  directory asks each name by the handle; `ramfs_test.zig`: `foundIn`).

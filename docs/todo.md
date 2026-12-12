@@ -289,22 +289,6 @@ Next free id: FS-114
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-107 A name looked up by the directory's handle and the
-  name**: a walk asks `lookup` a name at a time by the whole path so
-  far, so where the cache of names does not have it a walk from a held
-  directory or the working directory looks a name up by the path, and a
-  relative path costs more the deeper its directory is. The calls that
-  change a name are already given the directory and the last name
-  (`vfs.Name`, `Fs.root`); the calls that only read are given the same,
-  on the filesystems that keep a directory's handle: myfs, the
-  filesystems in memory, EROFS. Then a walk from the object looks a
-  name up by the handle, and the path's text is copied only where a
-  view or a mount point asks for it. Where: `vfs.zig` (`lookup`, the
-  walk), `myfsfs.zig`, `ramfs.zig`, `tmpfs.zig`, `erofsfs.zig`. *Done
-  when*: a walk from a held directory or the working directory looks
-  each name up by the directory's handle and the name, the names'
-  benchmarks are measured before and after and do not regress, and a
-  host test of a lookup by the handle.
 - [ ] **FS-108 The read-only calls the walk's answer answers**: what
   `stat` says of a directory, a link and a FIFO is already by the
   handle the walk found (#149); the rest of the read-only calls still
@@ -369,7 +353,7 @@ Next free id: FS-114
   are merged with it, `vfs.Name.path` goes. With it goes the VFS's own
   look by the path at the directory of a name when a change began in
   the mount since the walk (`dirNow`), and an overlay over the archive
-  in memory (which has no handles). *Needs* FS-107. Where: `fatfs.zig`,
+  in memory (which has no handles). Where: `fatfs.zig`,
   `overlay.zig`, `vfs.zig` (`nameIn`, `Name.path`, `dirNow`). *Done
   when*: `vfs.Name.path` is gone, FAT32 and the overlay are asked by a
   directory's handle and a name, and the overlay keeps which layers are

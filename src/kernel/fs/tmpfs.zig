@@ -171,6 +171,7 @@ pub fn init() vfs.Fs {
         .meta_at = metaAt,
         .set_times = setTimesAt,
         .what = what,
+        .what_in = whatIn,
         .root = ramfs.ROOT,
         // An entry's number is its own for good, and a rename keeps it.
         .dirs_last = true,
@@ -234,6 +235,30 @@ fn what(_: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
         .fifo => out.* = .{ .kind = .fifo, .fifo = fs.fifoAt(path) orelse 0 },
         .symlink => {
             const t = fs.readlink(path) orelse "";
+            const n = @min(t.len, target.len);
+            @memcpy(target[0..n], t[0..n]);
+            out.* = .{ .kind = .symlink, .target_len = t.len };
+        },
+    }
+}
+
+/// `vfs.Fs.what_in`: what `name` in the directory whose handle is `dir`,
+/// the directory found by its handle and the name looked for in it, not
+/// walked to by its path (where the VFS asks by a handle: a walk from a
+/// held directory, the working directory).
+fn whatIn(_: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    out.* = .{ .kind = .none };
+    const found = fs.foundIn(dir, name) orelse return;
+    // Its entry's number: never another's, and a rename keeps it.
+    defer out.handle = found.handle;
+    switch (found.kind) {
+        .file => out.kind = .file,
+        .directory => out.kind = .directory,
+        .fifo => out.* = .{ .kind = .fifo, .fifo = found.fifo },
+        .symlink => {
+            const t = found.link orelse "";
             const n = @min(t.len, target.len);
             @memcpy(target[0..n], t[0..n]);
             out.* = .{ .kind = .symlink, .target_len = t.len };

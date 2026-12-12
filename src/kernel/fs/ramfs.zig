@@ -248,6 +248,40 @@ pub fn RamFs(comptime Blocks: type) type {
             return path;
         }
 
+        /// What `name` in the directory whose handle is `dir` is, by the
+        /// directory's handle and the name, with no path made or walked
+        /// (`vfs.Fs.what_in`): its kind, the entry's number, a FIFO's
+        /// number and a link's target. Null if the directory has gone or
+        /// is not a directory, or the name is not in it.
+        pub fn foundIn(self: *const Self, dir: u64, name: []const u8) ?Found {
+            if (name.len == 0) return null;
+            const base: []const u8 = if (dir == ROOT) "" else blk: {
+                const e = self.byHandle(dir) orelse return null;
+                if (!e.isDir()) return null;
+                break :blk e.path;
+            };
+            const e = for (self.entries.items) |*e| {
+                if (e.path.len != base.len + 1 + name.len) continue;
+                if (base.len != 0 and !std.mem.eql(u8, e.path[0..base.len], base)) continue;
+                if (e.path[base.len] != '/') continue;
+                if (!std.mem.eql(u8, e.path[base.len + 1 ..], name)) continue;
+                break e;
+            } else return null;
+            return .{ .kind = e.kind(), .handle = e.seq, .fifo = e.fifo, .link = e.link };
+        }
+
+        /// What `foundIn` found.
+        pub const Found = struct {
+            kind: Kind,
+            /// The entry's number: never another's, and a rename keeps it.
+            handle: u64,
+            /// A FIFO's number (0: not a FIFO).
+            fifo: u64 = 0,
+            /// A link's target: the filesystem's memory, valid while it
+            /// keeps its lock (null: not a link).
+            link: ?[]const u8 = null,
+        };
+
         fn parentOf(path: []const u8) []const u8 {
             const slash = std.mem.lastIndexOfScalar(u8, path, '/').?;
             return if (slash == 0) "/" else path[0..slash];

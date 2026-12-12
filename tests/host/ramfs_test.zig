@@ -394,3 +394,47 @@ test "ramfs: inode numbers given in order, one for every name of a file, never r
     try put(&fs, "/e", "");
     try expectEqual(@as(u64, 5), fs.fileAt("/e").?.ino);
 }
+
+test "ramfs: a name found by the directory's handle and the name, with no path walked" {
+    var fs = newFs();
+    defer fs.deinit();
+    try fs.mkdir("/a");
+    try fs.mkdir("/a/b");
+    const f = try fs.create("/a/b/f");
+    defer fs.release(f);
+    try fs.mkfifo("/a/b/p", 7);
+    try fs.symlink("/a/b/l", "f");
+
+    const a = fs.handleAt("/a");
+    const b = fs.handleAt("/a/b");
+    // Each kind, found by the directory it is in and its name.
+    var found = fs.foundIn(a, "b").?;
+    try expect(found.kind == .directory);
+    try expectEqual(b, found.handle);
+    found = fs.foundIn(b, "f").?;
+    try expect(found.kind == .file);
+    found = fs.foundIn(b, "p").?;
+    try expect(found.kind == .fifo);
+    try expectEqual(@as(u64, 7), found.fifo);
+    found = fs.foundIn(b, "l").?;
+    try expect(found.kind == .symlink);
+    try testing.expectEqualStrings("f", found.link.?);
+    // The root's own children, by the root's handle.
+    found = fs.foundIn(ramfs.ROOT, "a").?;
+    try expect(found.kind == .directory);
+    try expectEqual(a, found.handle);
+    // What is not there: a name gone, a directory gone, a file asked as
+    // a directory, and no name at all.
+    try expect(fs.foundIn(b, "x") == null);
+    try expect(fs.foundIn(999, "f") == null);
+    try expect(fs.foundIn(fs.handleAt("/a/b/f"), "x") == null);
+    try expect(fs.foundIn(b, "") == null);
+    // A rename keeps a directory's handle: its names are found by it
+    // still, and not by the name it has now.
+    try fs.rename("/a/b", "/a/c");
+    found = fs.foundIn(b, "f").?;
+    try expect(found.kind == .file);
+    try expect(fs.foundIn(a, "b") == null);
+    found = fs.foundIn(b, "l").?;
+    try expect(found.kind == .symlink);
+}
