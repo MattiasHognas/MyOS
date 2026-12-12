@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52)
+- A file is an object, not its path (FS-52, split into FS-107 to FS-113)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What meets at the page cache's lock and the scheduler's before the storage benchmarks start (IO-20)
@@ -227,7 +227,7 @@ Next free id: IO-21
 
 ## Storage and filesystems
 
-Next free id: FS-107
+Next free id: FS-114
 
 *Planned*
 
@@ -273,65 +273,13 @@ Next free id: FS-107
     `stat(".")`, `fstat` and `openat(fd, ".")` as Linux's, and `umount`
     of a filesystem with a held directory is `EBUSY`
     ([architecture](architecture.md#subsystems),
-    [decisions](decisions.md)). Left:
-    - What a walk from a held directory still goes by its text for:
-      FAT32 (a directory's handle is a place on the disk, used again),
-      `/proc`, `/sys` and `/dev/pts` (nothing is kept of them), and an
-      overlay over the archive in memory (which has no handles): there
-      a relative path costs more the deeper its directory is. And in
-      every filesystem: the text is still the walk's output (views are asked about each path, mount points are
-      found by it, and the calls after the walk ask by it), so it is
-      copied for every relative path; `..` from a held directory is
-      taken from the text, not from the directory's parent (FS-29); a
-      walk from the object looks a name up by the path so far where
-      the cache of names does not have it (the next point: a lookup by
-      the directory's handle and the name).
-    - A call after the walk asks the filesystem by the path the walk
-      came to: if a directory above is renamed between the walk and
-      that, `stat` and `open` are made again from their walk
-      (`syscall.statPath`, `openAtOnce`), the other calls through a
-      held directory are not (`ENOENT` once, where Linux acts on what
-      the walk found). It goes with the next point.
-    - A listing of a removed directory is `ENOENT` (Linux: empty), and
-      the other calls on its descriptor (`fchmod`, `fchown`, `fsync`,
-      `utimensat`) go by the path it has now, and are `ENOENT` once it
-      is removed (Linux acts on the directory that is no more).
-    - A directory seen through two mounts (a userland's tree and the
-      volume it is on) follows a rename made through the other: the
-      held directories are told by the path the rename was given.
-    - The text of a held directory made only when asked for (`getcwd`,
-      `/proc`), from the parents, once nothing else goes by it: today
-      it is kept, and rewritten by each rename of a directory.
-    - The calls that only read are still asked by the path inside the
-      mount: `Fs.what` and `lookup` (a walk asks them a name at a time
-      by the whole path so far), `next`, `meta_of`, `mode_of`,
-      `owner_of`, `fifo_at`, `is_dir`, and `readlink` where the
-      filesystem has no `link_of` (the filesystem in memory, FAT32 has
-      no links). So: what `stat` says of a directory, a link and a FIFO
-      (`metaAt`, `modeOf`, `ownerOf`, `devAt`) and `statfs` by the
-      walk's answer, a lookup by the directory's handle and the name,
-      and the error of a missing path (`syscall.missing`, which looks
-      at each directory above) from where the walk stopped.
-    - A file opened for writing or cut short (`open` with `O_TRUNC`,
-      `truncate`) is found by the path after the walk
-      (`vfs.prepareWrite`, `actOn`): the name is looked at again by the
-      VFS first, as in the first step, not by the filesystem under its
-      lock.
-    - `vfs.Name.path` goes: FAT32 is given it and walks it (a FAT
-      directory's handle is a place on the disk, used again; it needs
-      numbers of its own for its open directories), and the overlay
-      reads its lower layers and looks a name up in its top by it
-      (`overlay.zig` `sameDir`, `vfs.nameIn`: one more lookup in the
-      top a change; and the handle of a directory of the top is found
-      by asking the layers below by the path, `lasting`: one look that
-      fails at the first name for a directory the top alone has, a
-      walk over the layers for one merged with a lower layer's), until
-      the overlay is asked by a directory's handle and a name, and
-      keeps for a directory of its top which layers are merged with
-      it. With it goes the VFS's own look by the path at the directory of a
-      name when a change began in the mount since the walk (`dirNow`).
-    - (3) The overlay's record of an open file and inotify's watches go
-      by the object.
+    [decisions](decisions.md)); and since then, what `stat` says of a
+    directory, a link and a FIFO by the handle the walk found (#149), a
+    directory made with its mode and owner in the one change (#150),
+    and a FIFO, a socket's name and a device node made with theirs in
+    the one change (#151). The rest is split into tasks, each a pull
+    request of its own that leaves every test passing: FS-107 to
+    FS-113, below.
   - *Done when*: no call asks a filesystem by a path after its walk, a
     host test races `rename` against `unlinkat` and `openat` through a
     descriptor, the names' benchmarks are measured before and after,
@@ -341,6 +289,97 @@ Next free id: FS-107
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
+- [ ] **FS-107 A name looked up by the directory's handle and the
+  name**: a walk asks `lookup` a name at a time by the whole path so
+  far, so where the cache of names does not have it a walk from a held
+  directory or the working directory looks a name up by the path, and a
+  relative path costs more the deeper its directory is. The calls that
+  change a name are already given the directory and the last name
+  (`vfs.Name`, `Fs.root`); the calls that only read are given the same,
+  on the filesystems that keep a directory's handle: myfs, the
+  filesystems in memory, EROFS. Then a walk from the object looks a
+  name up by the handle, and the path's text is copied only where a
+  view or a mount point asks for it. Where: `vfs.zig` (`lookup`, the
+  walk), `myfsfs.zig`, `ramfs.zig`, `tmpfs.zig`, `erofsfs.zig`. *Done
+  when*: a walk from a held directory or the working directory looks
+  each name up by the directory's handle and the name, the names'
+  benchmarks are measured before and after and do not regress, and a
+  host test of a lookup by the handle.
+- [ ] **FS-108 The read-only calls the walk's answer answers**: what
+  `stat` says of a directory, a link and a FIFO is already by the
+  handle the walk found (#149); the rest of the read-only calls still
+  go by the path inside the mount. `statfs` by the walk's answer; the
+  error of a missing path (`syscall.missing`, which looks at each
+  directory above) from where the walk stopped; and `readlink` where
+  the filesystem has no `link_of` (the filesystem in memory, FAT32 has
+  no links), by the handle. Where: `syscall.zig` (`missing`), `vfs.zig`
+  (`statfs`, `readlink`), the filesystems' `link_of`. *Done when*:
+  `statfs`, the error of a missing path and `readlink` come from the
+  walk's answer, and a host test of each.
+- [ ] **FS-109 The calls after the walk act on what they found, and on
+  a directory that is no more**: if a directory above is renamed
+  between the walk and the call, `stat` and `open` are made again from
+  their walk (`syscall.statPath`, `openAtOnce`), and the other calls
+  through a held directory are not (`ENOENT` once, where Linux acts on
+  what the walk found); a file opened for writing or cut short (`open`
+  with `O_TRUNC`, `truncate`) is found by the path after the walk
+  (`vfs.prepareWrite`, `actOn`), the name looked at again by the VFS,
+  not by the filesystem under its lock. And a listing of a removed
+  directory is `ENOENT` (Linux: empty), while `fchmod`, `fchown`,
+  `fsync` and `utimensat` on its descriptor go by the path it has now,
+  and are `ENOENT` once it is removed (Linux acts on the directory that
+  is no more). All of them act on what the walk found. Where:
+  `syscall.zig` (`statPath`, `openAtOnce`, and the `getdents`,
+  `fchmod`, `fchown`, `fsync`, `utimensat` calls), `vfs.zig`
+  (`prepareWrite`, `actOn`). *Done when*: those calls act on the walk's
+  answer and on the directory's object, a host test races `rename`
+  against `unlinkat` and `openat` through a descriptor, and a listing
+  of a removed directory is empty.
+- [ ] **FS-110 A directory seen through two mounts, and the text of a
+  held directory**: a directory seen through two mounts (a userland's
+  tree and the volume it is on) follows a rename made through the other
+  today only by the path the rename was given; the held directories are
+  told by the object. And the text of a held directory is kept and
+  rewritten by each rename of a directory; it is made only when asked
+  for (`getcwd`, `/proc`), from the parents, once nothing else goes by
+  it. `..` from a held directory is taken from the directory's parent
+  (FS-29), not from the text. Where: `vfs.zig`, `dirs.zig`,
+  `syscall.zig` (`getcwd`, the `..` walk). *Done when*: a rename
+  through one mount reaches a directory held through the other, `..` is
+  taken from the parent, and the held directory's text is built on
+  demand.
+- [ ] **FS-111 The pseudo-filesystems keep objects**: `/proc`, `/sys`
+  and `/dev/pts` keep nothing of a directory, so a walk from a held one
+  goes by its text, and a relative path costs more the deeper its
+  directory is. They keep the directory's object (or a handle), as the
+  filesystems that have handles do. Where: `proc.zig`, `sysfs.zig`,
+  `devpts.zig`. *Done when*: a walk from a held pseudo-directory goes
+  by its object, not by its text.
+- [ ] **FS-112 `vfs.Name.path` goes; the overlay and FAT32 are asked
+  by a handle**: FAT32 is given the path and walks it (a FAT directory's
+  handle is a place on the disk, used again; it needs numbers of its own
+  for its open directories), and the overlay reads its lower layers and
+  looks a name up in its top by it (`overlay.zig` `sameDir`,
+  `vfs.nameIn`: one more lookup in the top a change; and the handle of
+  a directory of the top is found by asking the layers below by the
+  path, `lasting`: one look that fails at the first name for a
+  directory the top alone has, a walk over the layers for one merged
+  with a lower layer's). Until the overlay is asked by a directory's
+  handle and a name, and keeps for a directory of its top which layers
+  are merged with it, `vfs.Name.path` goes. With it goes the VFS's own
+  look by the path at the directory of a name when a change began in
+  the mount since the walk (`dirNow`), and an overlay over the archive
+  in memory (which has no handles). *Needs* FS-107. Where: `fatfs.zig`,
+  `overlay.zig`, `vfs.zig` (`nameIn`, `Name.path`, `dirNow`). *Done
+  when*: `vfs.Name.path` is gone, FAT32 and the overlay are asked by a
+  directory's handle and a name, and the overlay keeps which layers are
+  merged with a directory of its top.
+- [ ] **FS-113 The overlay's record of an open file and inotify's
+  watches go by the object**: the overlay's record of an open file
+  (`Follow`) and inotify's watches go by the path today; they go by the
+  object. *Needs* FS-112. Where: `overlay.zig` (`Follow`), `inotify.zig`.
+  *Done when*: the overlay's record and inotify's watches go by the
+  object.
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
