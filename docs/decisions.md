@@ -1621,3 +1621,15 @@ A decision that is changed is changed here too, with the date and why.
   directories above are looked at, as before (`walk_test.zig`: a name
   that is not a directory is noted, and one that is not there is not;
   `ramfs_test.zig`: a link's target by its handle).
+
+- **A removed directory lists as the empty directory it was**
+  (2026-12-12; FS-52). `getdents64` of a directory removed since it
+  was opened gave `ENOENT`. Now it lists the directory as it was: "."
+  and ".." only, and nothing of the filesystem (Linux: empty). Its
+  path names nothing now, and asking the filesystem by it would list
+  another directory made where it was. Chosen over `ENOENT` -- the
+  directory is still there as far as the descriptor is concerned --
+  and over listing by the path -- a name made where it was would be
+  listed as if it were the removed one. It lists so whether or not a
+  stat of it was kept when it was removed (`dirobj.zig`: a removed
+  working directory, one held and one a child's, list as empty).

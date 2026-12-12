@@ -307,7 +307,12 @@ Next free id: FS-114
   (`prepareWrite`, `actOn`). *Done when*: those calls act on the walk's
   answer and on the directory's object, a host test races `rename`
   against `unlinkat` and `openat` through a descriptor, and a listing
-  of a removed directory is empty.
+  of a removed directory is empty. (The empty listing is done. Still
+  open: how `fchmod`, `fchown` and `utimensat` act on the object of a
+  directory that is no more -- a removed `vfs.Dir` keeps only a `last`
+  stat snapshot, not live mode, owner or times -- and how
+  `vfs.prepareWrite`/`actOn` look the name up again from the walk's
+  answer rather than the filesystem under its lock.)
 - [ ] **FS-110 A directory seen through two mounts, and the text of a
   held directory**: a directory seen through two mounts (a userland's
   tree and the volume it is on) follows a rename made through the other

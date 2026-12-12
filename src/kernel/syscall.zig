@@ -4501,16 +4501,16 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     // In a view: what it hides is not listed (`view.zig`).
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
     // The directory as it is named now (the listing goes by its path,
-    // and a call takes one path for all it lists); a removed one has
-    // nothing, not "." either (Linux's `ENOENT`). A path longer than
-    // `PATH_MAX` (a directory renamed into a deep tree) from the heap.
+    // and a call takes one path for all it lists); a removed one lists
+    // as the empty directory it was (Linux: empty, not `ENOENT`). A path
+    // longer than `PATH_MAX` (a directory renamed into a deep tree) from
+    // the heap.
     const now: DirText = if (vfs.dirs.copy(of.dir.?, room.text)) |c|
         .{ .storage = &.{}, .text = c.text, .gone = c.gone, .seen = c.seen }
     else
         DirText.of(of.dir.?) orelse return err(.NOMEM);
     defer now.deinit();
-    if (now.gone) return err(.NOENT);
-    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child };
+    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = if (now.gone) &.{} else extraEntries(now.text), .view = v, .child = room.child, .gone = now.gone };
     var position = open_file.getOffset(of);
     var done: u64 = 0;
     // A batch at a time (`Records`): the filesystem fills the records
@@ -4589,6 +4589,9 @@ const Records = struct {
     /// The caller's view, and room for an entry's path to ask it with.
     view: ?*kview.View,
     child: []u8,
+    /// The directory was removed: it lists "." and ".." only, nothing of
+    /// the filesystem (`batch`).
+    gone: bool = false,
     /// A record of the batch waits for its type (`DT_LATER`).
     special: bool = false,
 
@@ -4610,6 +4613,10 @@ const Records = struct {
             if (!r.add(e.name, e.type, entryIno(r.dir, e.name), position.* + 1)) return true;
             position.* += 1;
         }
+        // A removed directory lists "." and ".." only: its path names
+        // nothing now, and asking the filesystem by it would list another
+        // directory that may have been made where it was.
+        if (r.gone) return false;
         var cookie = position.* - LIST_BASE;
         var l: vfs.List = .{ .ctx = r, .take = take, .name_buf = name_buf, .stage = r.stage };
         vfs.list(r.dir, &cookie, &l);
