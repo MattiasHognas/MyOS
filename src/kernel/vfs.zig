@@ -1243,6 +1243,17 @@ pub fn spaceAt(path: []const u8, out: *Space) bool {
     return true;
 }
 
+/// `spaceAt` of the filesystem the walk of `path` found it in: in the
+/// mount the walk ended in, nothing resolved again (`atFor`).
+pub fn spaceWalked(path: []const u8, walked: ?*const Walked, out: *Space) bool {
+    var w = walked;
+    const at = atFor(path, &w) orelse return false;
+    defer at.done();
+    const f = at.fs().statfs orelse return false;
+    f(at.fs().ctx, out);
+    return true;
+}
+
 /// The permission bits of what `path` names, where its filesystem keeps
 /// them (null elsewhere).
 pub fn modeOf(path: []const u8) ?u16 {
@@ -2056,6 +2067,12 @@ const Walk = struct {
     /// The cache's count of directories' entries gone other than by a
     /// change, when the pass began (`Walked.dropped`).
     dropped: u64 = 0,
+    /// A name on the way was looked at and is not a directory (`Walked.notdir`):
+    /// the error of a path that names nothing below it is `ENOTDIR`, not
+    /// `ENOENT` (`syscall.missing`). Set when the name is found to be one
+    /// (so a walk with no cache of names, which does not look at the
+    /// names above the last, leaves it false).
+    notdir: bool = false,
 
     /// Where a walk of `path` starts, and starts again once a link was
     /// replaced by its target: at the root.
@@ -2067,6 +2084,7 @@ const Walk = struct {
         st.last_parent = 0;
         st.last_dir = 0;
         st.dropped = droppedNow() orelse 0;
+        st.notdir = false;
         if (path.len == 0 or path[0] != '/') return;
         if (rootMount()) |p| st.enter(p.slot, p.stripe, 0);
     }
@@ -2097,6 +2115,7 @@ const Walk = struct {
         st.last_parent = 0;
         st.last_dir = 0;
         st.dropped = droppedNow() orelse 0;
+        st.notdir = false;
         const mount_path = p.mount().path;
         st.enter(p.slot, p.stripe, if (mount_path.len == 1) 0 else mount_path.len);
         if (!dirs.still(from.seen)) {
@@ -2196,7 +2215,13 @@ const Walk = struct {
 
     /// `stepIn` once the filesystem said what the name is (`st.w`).
     fn afterAsking(st: *Walk, name: []const u8, target: []u8) ?usize {
-        if (st.mode == .asked) return if (st.w.kind == .symlink) st.w.target_len else null;
+        // Nothing kept in the cache (a change of a name is in progress,
+        // or the filesystem does not keep): the walk still goes on by
+        // what the filesystem said, and `took` is called with no id, so
+        // a name on the way that is not a directory is noted for the
+        // error of a path that names nothing below it (`Walked.notdir`),
+        // as it is when the name is kept.
+        if (st.mode == .asked) return st.took(null);
         // Not in the cache: what the filesystem says of the path up to
         // the name is kept.
         return st.took(st.keep(st.slot.?, name, target));
@@ -2229,7 +2254,12 @@ const Walk = struct {
             .none => st.mode = .nothing,
             // A file on the way, or what could not be read: the
             // filesystem says what is below (`ENOTDIR` is the caller's).
-            else => st.mode = .asked,
+            // It is noted, for the error of a path that names nothing
+            // below (`Walked.notdir`).
+            else => {
+                st.mode = .asked;
+                st.notdir = true;
+            },
         }
         return null;
     }
@@ -2251,7 +2281,7 @@ const Walk = struct {
     /// What the walk came to, for the calls after it (`Walked`).
     noinline fn tell(st: *const Walk, out: *Walked) void {
         const s = st.slot orelse return;
-        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .generated = st.w.kind == .file and s.mount.fs.generated, .seen = st.seen, .parent = st.last_parent, .dir = st.last_dir, .dropped = st.dropped };
+        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .generated = st.w.kind == .file and s.mount.fs.generated, .seen = st.seen, .parent = st.last_parent, .dir = st.last_dir, .dropped = st.dropped, .notdir = st.notdir };
     }
 };
 
@@ -3309,6 +3339,11 @@ pub const Walked = struct {
     /// is the link's, `kind` is `.symlink`, and `handle` says which
     /// object (its filesystem's business: `fs/proc.zig`).
     object: bool = false,
+    /// A name on the way was looked at and is not a directory: the
+    /// error of a path that names nothing below it is `ENOTDIR`, not
+    /// `ENOENT` (`syscall.missing`). False for a walk with no cache of
+    /// names, which does not look at the names above the last.
+    notdir: bool = false,
 };
 
 /// Where a walk of a path at or below a held directory starts (`walk`'s

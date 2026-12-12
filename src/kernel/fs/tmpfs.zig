@@ -161,6 +161,7 @@ pub fn init() vfs.Fs {
         .fifo_at = fifoAt,
         .mkfifo = mkfifo,
         .readlink = readLink,
+        .link_of = linkOf,
         .symlink = symlink,
         .link = link,
         .mode_of = modeOf,
@@ -389,6 +390,18 @@ fn readLink(_: *anyopaque, path: []const u8, buf: []u8) ?usize {
     const held = lock.acquire();
     defer lock.release(held);
     const target = fs.readlink(path) orelse return null;
+    const n = @min(target.len, buf.len);
+    @memcpy(buf[0..n], target[0..n]); // copied under the lock: the link may go after
+    return target.len;
+}
+
+/// `vfs.Fs.link_of`: the target of the link whose handle is `handle`, in
+/// one turn at the lock and with no path walked -- what the walk found
+/// by the handle (`readLinkWalked`).
+fn linkOf(_: *anyopaque, handle: u64, buf: []u8) ?usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const target = fs.linkAt(handle) orelse return null;
     const n = @min(target.len, buf.len);
     @memcpy(buf[0..n], target[0..n]); // copied under the lock: the link may go after
     return target.len;

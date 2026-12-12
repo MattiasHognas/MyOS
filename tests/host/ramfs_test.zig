@@ -361,6 +361,24 @@ test "ramfs: symbolic links and hard links" {
     try fs.unlink("/h");
 }
 
+test "ramfs: a link's target by its handle, with no path walked" {
+    var fs = newFs();
+    defer fs.deinit();
+    try fs.mkdir("/a");
+    try fs.symlink("/a/l", "target");
+    const h = fs.handleAt("/a/l");
+    // The target by the link's handle, with no path walked (`link_of`).
+    try testing.expectEqualStrings("target", fs.linkAt(h).?);
+    // Not a link: a file, a directory, and a handle of nobody's.
+    try put(&fs, "/a/f", "");
+    try expect(fs.linkAt(fs.handleAt("/a/f")) == null);
+    try expect(fs.linkAt(fs.handleAt("/a")) == null);
+    try expect(fs.linkAt(999) == null);
+    // A rename keeps the handle: the target is found by it still.
+    try fs.rename("/a/l", "/a/m");
+    try testing.expectEqualStrings("target", fs.linkAt(h).?);
+}
+
 test "ramfs: inode numbers given in order, one for every name of a file, never reused" {
     var fs = newFs();
     defer fs.deinit();
