@@ -619,8 +619,9 @@ let go before: the next reader read the tree again from the cache's
 pages).
 
 **`stat` without a lock of the volume.** Inodes are kept decoded in an
-inode cache (`myfsfs.zig`: slots by inode number, each with a sequence
-count, as Linux's seqlock): myfs tells the kernel of every inode it
+inode cache (`myfs/icache.zig`, one for every mounted volume, sized by
+memory: slots by volume and inode number, each with a sequence count, as
+Linux's seqlock): myfs tells the kernel of every inode it
 writes or removes (`Volume.inode_hook`, called under `tree` exclusive),
 and a reader that found one in the tree puts it in while it still holds
 `tree` shared. A reader of the cache writes nothing: it reads a slot's

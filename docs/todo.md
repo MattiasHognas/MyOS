@@ -227,7 +227,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-124
+Next free id: FS-126
 
 *Planned*
 
@@ -502,8 +502,32 @@ Next free id: FS-124
   Where: `syscall.zig` (`Path.fromHeld`, `sysGetcwd`), `dirs.zig`. *Done when*: a name in
   such a directory is found, `..` from it is `ENOENT` and `getcwd` says
   what Linux's says, in a test.
-*When needed*
-
+- [ ] **FS-125 myfs's cache of inodes gives memory back under
+  pressure**: the cache (`myfs/icache.zig`, a slot of 120 bytes for
+  every 16 pages, 16384 with 1 GiB, for all volumes) is held whole
+  while any volume is mounted, where Linux gives the inodes it keeps
+  beyond its hash table back when memory runs low (its shrinker of the
+  inode cache). The cache is to give slots back when memory is low (as
+  the page cache does below its watermark, `pagecache.zig`), keeping at
+  least what Linux's table would be, and to grow again when there is
+  room. Found 2026-12-13, when its size was decided
+  ([decisions](decisions.md#storage)). *Done when*: with memory low the
+  cache's memory goes down to the floor and every inode still reads
+  right (a test), and `native_lookup` and `native_stat` are measured
+  before and after.
+- [ ] **FS-124 myfs's tree nodes kept, counted over all volumes**: each
+  mounted volume keeps up to a 512th of the machine's pages of its
+  tree's nodes in memory (`myfsfs.zig`, `Tree.keepNodes`: 512 nodes
+  with 1 GiB, at most 4096, a node read and taken apart two or three
+  pages), so every volume mounted adds as much again, as the cache of
+  inodes did before it was made one for all volumes (2026-12-13,
+  [decisions](decisions.md#storage)). Linux keeps a filesystem's
+  metadata blocks in its page cache and gives them back under
+  pressure. The nodes kept are to be one count for all volumes (or
+  counted in the page cache's quarter of memory), never above what
+  Linux would hold. *Done when*: two volumes mounted keep no more
+  nodes together than one alone, in a test, and `native_lookup` and
+  `native_tree_walk` are measured before and after.
 - [ ] **FS-120 `execve` runs what its walk found**: `execve` walks its
   path, and then `proc.execve` walks it again by the text it came to
   (`process.zig`, `vfs.lookupWalked` of its own walk), so a directory

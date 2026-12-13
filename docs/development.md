@@ -741,6 +741,35 @@ within their runs' spread; EROFS's warm lookups moved with native's
 function's address, not of its code -- the same bytes at new addresses
 -- and it comes with adding any function to the kernel's text.
 
+The inode cache one for all volumes (2026-12-13,
+[decisions](decisions.md#storage): myfs's cache of inodes shared by
+every mounted volume, a slot of 120 bytes for every 16 pages of memory,
+from 1024 to 65536, for the whole machine). Its size: 4096 slots
+(480 KiB) with 256 MiB, 16384 (1.875 MiB) with 1 GiB, 65536 (7.5 MiB,
+the most) with 4 GiB and 16 GiB; before, as much for each volume
+mounted. `run.sh --only native --myos-only`, 1 GiB, each vCPU on a
+core of its own, on an idle machine, main at 720084d (two runs) → the
+change (one run), median ns, 1, 2 and 4 copies: `native_lookup` 376.3,
+372.4; 367.6, 365.9; 378.2, 380.1 → 382.6, 377.8, 388.0; `native_stat`
+359.9, 342.1; 364.6, 361.5; 390.9, 443.4 → 356.2, 371.6, 400.8;
+`native_create` 3977, 3917; 10716, 10393; 21018, 20803 → 4011, 10027,
+20639; `native_unlink` 2043, 1959; 4680, 4715; 11744, 11776 → 2048,
+4647, 11719; `native_tree_walk` 385.6, 384.9 → 390.2;
+`native_lookup_cold` 79506, 79811 → 80782; `native_tree_walk_cold`
+7264, 7062 → 7407. `--only native_lookup`, main and the change in turn:
+370.5, 364.8, 374.4 → 376.8, 370.4, 382.9. The lookups are some 2%
+slower (6 to 10 ns), the rest within the runs' spread: a lookup's
+`stat` looks at the volume's number in the slot beside the inode's.
+With each volume's start in the slots worked out at every look (a
+multiply and a shift) it was 4% (392, 385, 397 against 372, 366,
+380); worked out once at the mount, it is the 2%. Held to Linux's bare
+inode hash table instead (4369 slots with 1 GiB, one run of each, main
+→ that size): `native_lookup` 376.3, 367.6, 378.2 → 464.8, 463.5,
+487.4 (24 to 29% slower: the directory of 10 000 files no longer fits)
+and `native_stat` with 4 copies 390.9 → 525.3 (8000 files); the size
+was chosen over that. There are no install-like benchmarks in
+`tools/bench` that run without Debian.
+
 The heap is kept ahead of need (FS-91, 2026-12-09: a look at one flag
 on the way back to user mode and after an interrupt's handler; an
 allocation that finds its magazine with a block does nothing new).

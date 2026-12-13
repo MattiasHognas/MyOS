@@ -194,6 +194,13 @@ fn memoryMounted() u32 {
         vfs.setNodeMode(&a, 0o4750) catch return 27;
         vfs.setNodeOwner(&a, 1000, null, false) catch return 28;
     }
+    // The inode cache: one for every volume, of the size the machine's
+    // memory gives (one for all volumes), the inodes just made
+    // and looked at in it.
+    {
+        const ic = myfsfs.icacheOf("/mnt") orelse return 56;
+        if (ic.slots != ic.want or ic.held == 0 or ic.held > ic.slots) return 57;
+    }
     var dm: vfs.Meta = undefined;
     if (!vfs.metaAt("/mnt/d", &dm) or dm.nlink != 2 or dm.mode != 0o755 or dm.ino == 0) return 31;
     if (!vfs.metaAt("/mnt", &dm) or dm.nlink != 3) return 32;

@@ -2011,3 +2011,220 @@ test "myfs: a chown's new owner and the set-ID bits it clears are one change of 
     try v.setAttr(inos[0], .{ .uid = 5, .gid = 5 });
     try expectEqual(@as(u32, 0o6755), (try v.stat(inos[0])).mode & 0o7777);
 }
+
+// The kernel's cache of inodes (`myfs.icache`)
+
+const Icache = myfs.icache.Icache;
+
+test "myfs: the inode cache is a slot for every 16 pages of memory, for all volumes together, from 1024 to 65536" {
+    const slotsFor = myfs.icache.slotsFor;
+    try expectEqual(@as(usize, 120), @sizeOf(myfs.icache.Slot));
+    const mib = (1 << 20) / 4096;
+    try expectEqual(@as(usize, 4096), slotsFor(256 * mib)); // 480 KiB
+    try expectEqual(@as(usize, 16384), slotsFor(1024 * mib)); // 1.875 MiB
+    try expectEqual(@as(usize, 65536), slotsFor(4096 * mib)); // 7.5 MiB, the most
+    try expectEqual(@as(usize, 65536), slotsFor(16384 * mib));
+    try expectEqual(@as(usize, myfs.icache.MOST_SLOTS), slotsFor(1 << 30));
+    // Rounded up to a power of two: just below 1 GiB is 1 GiB's, just
+    // past it twice that.
+    try expectEqual(@as(usize, 16384), slotsFor(1024 * mib - 300));
+    try expectEqual(@as(usize, 32768), slotsFor(1100 * mib));
+    // The floor, however little memory.
+    try expectEqual(@as(usize, myfs.icache.FEWEST_SLOTS), slotsFor(1));
+    try expectEqual(@as(usize, 1024), slotsFor(16 * mib));
+    // Always a power of two (the slot is found by a mask), within the
+    // bounds, never fewer with more memory, and never above a slot for
+    // every 8 pages past the floor.
+    var last: usize = 0;
+    var pages: usize = 1;
+    while (pages <= 1 << 26) : (pages = pages * 3 / 2 + 1) {
+        const n = slotsFor(pages);
+        try expect(std.math.isPowerOfTwo(n));
+        try expect(n >= myfs.icache.FEWEST_SLOTS and n <= myfs.icache.MOST_SLOTS);
+        try expect(n >= last);
+        try expect(n == myfs.icache.FEWEST_SLOTS or n <= pages / 8);
+        last = n;
+    }
+}
+
+test "myfs: the inode cache is one for every volume: two volumes share its slots and keep their inodes apart" {
+    var c = try Icache.init(gpa, myfs.icache.slotsFor(1 << 18));
+    defer c.deinit(gpa);
+    const n = c.slots.len;
+    const a = c.newVolume();
+    const b = c.newVolume();
+    try expect(a.id != b.id and a.id != 0 and b.id != 0 and a.start != b.start);
+    var ia: myfs.Inode = .{ .mode = 0o100644, .nlink = 1, .size = 11 };
+    var ib: myfs.Inode = .{ .mode = 0o040755, .nlink = 2, .size = 22, .parent = 1 };
+    // The same inode number in each: each finds its own.
+    for (2..200) |ino| {
+        ia.size = ino;
+        ib.size = ino * 2;
+        c.put(a, ino, &ia, false);
+        c.put(b, ino, &ib, true);
+    }
+    var out: myfs.Inode = undefined;
+    var found_a: usize = 0;
+    var found_b: usize = 0;
+    for (2..200) |ino| {
+        if (c.get(a, ino, &out)) {
+            try expectEqual(@as(u64, ino), out.size);
+            try expectEqual(@as(u32, 0o100644), out.mode);
+            found_a += 1;
+        }
+        if (c.get(b, ino, &out)) {
+            try expectEqual(@as(u64, ino * 2), out.size);
+            try expectEqual(@as(u32, 0o040755), out.mode);
+            found_b += 1;
+        }
+    }
+    // The volumes' numbers set them apart in the table: neither pushed
+    // the other out (198 each in 16384 slots).
+    try expectEqual(@as(usize, 198), found_a);
+    try expectEqual(@as(usize, 198), found_b);
+    try expectEqual(n, c.slots.len);
+    // A volume that goes leaves nothing behind, and the other keeps all.
+    c.forget(a);
+    try expectEqual(@as(usize, 0), c.countOf(a));
+    try expectEqual(@as(usize, 198), c.countOf(b));
+    for (2..200) |ino| {
+        try expect(!c.get(a, ino, &out));
+        try expect(c.get(b, ino, &out));
+    }
+    // An inode removed is not found again; one of another volume with
+    // the same number stays.
+    const d = c.newVolume();
+    c.put(d, 7, &ia, true);
+    c.put(b, 7, null, true);
+    try expect(!c.get(b, 7, &out));
+    try expect(c.get(d, 7, &out));
+}
+
+/// A volume's inodes as the kernel reads them (`myfsfs.inodeOf`): from
+/// the cache, else from the tree, and then kept; the volume tells the
+/// cache of every inode it writes or removes.
+const Cached = struct {
+    c: *Icache,
+    vol: myfs.icache.Vol,
+    v: *Volume,
+    hits: usize = 0,
+    misses: usize = 0,
+
+    fn changed(ctx: *anyopaque, ino: u64, inode: ?*const myfs.Inode) void {
+        const s: *Cached = @ptrCast(@alignCast(ctx));
+        s.c.put(s.vol, ino, inode, true);
+    }
+
+    fn hook(s: *Cached) void {
+        s.v.inode_hook = .{ .ctx = s, .changed = changed };
+    }
+
+    fn inodeOf(s: *Cached, ino: u64, out: *myfs.Inode) !void {
+        if (s.c.get(s.vol, ino, out)) {
+            s.hits += 1;
+            return;
+        }
+        s.misses += 1;
+        try s.v.statInto(ino, out);
+        s.c.put(s.vol, ino, out, false);
+    }
+};
+
+fn sameInode(a: *const myfs.Inode, b: *const myfs.Inode) !void {
+    var x: [myfs.Inode.SIZE]u8 = undefined;
+    var y: [myfs.Inode.SIZE]u8 = undefined;
+    a.encode(&x);
+    b.encode(&y);
+    try expectEqualSlices(u8, &x, &y);
+}
+
+test "myfs: a volume with more files than the inode cache holds reads every one right after they push one another out" {
+    const d = try Disk.init(32 << 20, 512);
+    defer d.deinit();
+    // 1024 slots (the floor), shared with a second volume's inodes, for
+    // 3000 files.
+    var c = try Icache.init(gpa, myfs.icache.slotsFor(1));
+    defer c.deinit(gpa);
+    try expectEqual(@as(usize, 1024), c.slots.len);
+    const other = c.newVolume();
+    const FILES = 3000;
+    var inos: [FILES]u64 = undefined;
+    {
+        const v = try makeOn(d);
+        defer v.close();
+        var s: Cached = .{ .c = &c, .vol = c.newVolume(), .v = v };
+        s.hook();
+        const dir = try v.mkdir(ROOT, "many", 0o755, 0, 0);
+        var name: [24]u8 = undefined;
+        for (&inos, 0..) |*ino, i| {
+            ino.* = try v.create(dir, try std.fmt.bufPrint(&name, "f{d}", .{i}), .{ .mode = @intCast(0o600 + i % 64), .uid = @intCast(i), .gid = @intCast(i / 3) });
+            try v.truncate(ino.*, i * 7);
+            // The other volume's inodes into the same slots now and then.
+            if (i % 5 == 0) c.put(other, ino.*, &.{ .mode = 0o100000, .nlink = 9, .size = 1 << 40 }, true);
+        }
+        try v.commit();
+        c.forget(s.vol);
+    }
+    const v = try openOn(d);
+    defer v.close();
+    var s: Cached = .{ .c = &c, .vol = c.newVolume(), .v = v };
+    s.hook();
+    var got: myfs.Inode = undefined;
+    var want: myfs.Inode = undefined;
+    // Every file, three times, in turn and in an order that sends each to
+    // a slot another just took: each as the tree has it.
+    for (0..3) |round| {
+        for (0..FILES) |k| {
+            const i = if (round == 1) (k * 37) % FILES else if (round == 2) FILES - 1 - k else k;
+            try s.inodeOf(inos[i], &got);
+            try v.statInto(inos[i], &want);
+            try sameInode(&got, &want);
+            try expectEqual(@as(u64, i * 7), got.size);
+            try expectEqual(@as(u32, @intCast(i)), got.uid);
+            try expectEqual(@as(u32, @intCast(0o100000 | (0o600 + i % 64))), got.mode);
+            // Read again at once: from the cache, the same.
+            const hits = s.hits;
+            try s.inodeOf(inos[i], &got);
+            try expectEqual(hits + 1, s.hits);
+            try sameInode(&got, &want);
+        }
+    }
+    // Most were pushed out before they were read again, and read from
+    // the tree.
+    try expect(s.misses > 2 * FILES);
+    try expect(s.hits >= 3 * FILES);
+    try expect(c.countOf(s.vol) <= c.slots.len);
+    // Changed after they were pushed out, and while in the cache: each
+    // read is the change.
+    for (0..FILES) |i| {
+        if (i % 3 == 0) try v.truncate(inos[i], i * 11);
+        if (i % 7 == 0) try v.setAttr(inos[i], .{ .mode = 0o640 });
+    }
+    for (0..FILES) |i| {
+        try s.inodeOf(inos[i], &got);
+        try v.statInto(inos[i], &want);
+        try sameInode(&got, &want);
+        if (i % 3 == 0) try expectEqual(@as(u64, i * 11), got.size);
+        if (i % 7 == 0) try expectEqual(@as(u32, 0o640), got.mode & 0o7777);
+    }
+    // Removed: not found in the cache, nor in the tree.
+    const dir = (try v.lookup(ROOT, "many")).?.ino;
+    var name: [24]u8 = undefined;
+    for (0..FILES) |i| {
+        if (i % 2 == 0) try v.unlink(dir, try std.fmt.bufPrint(&name, "f{d}", .{i}));
+    }
+    for (0..FILES) |i| {
+        if (i % 2 == 0) {
+            try expect(!c.get(s.vol, inos[i], &got));
+            try expectError(error.NotFound, s.inodeOf(inos[i], &got));
+        } else {
+            try s.inodeOf(inos[i], &got);
+            try v.statInto(inos[i], &want);
+            try sameInode(&got, &want);
+        }
+    }
+    // The other volume's inodes that are still there are its own.
+    for (inos) |ino| {
+        if (c.get(other, ino, &got)) try expectEqual(@as(u64, 1 << 40), got.size);
+    }
+}

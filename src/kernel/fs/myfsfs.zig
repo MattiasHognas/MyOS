@@ -75,7 +75,7 @@
 //! `tree` shared while it writes the tree and the map, and then lets
 //! changes in while it flushes and writes the superblock (they are the
 //! next commit's; `commit_lock` keeps the next commit waiting until this
-//! one is on the medium). Inodes read are kept in an inode cache (`Icache`), read
+//! one is on the medium). Inodes read are kept in an inode cache (`icache`), read
 //! with no lock, and a file's `stat` by its handle (`fileMeta`) takes no
 //! lock of the volume's but an object chain's spinlock. The `File`s nodes
 //! hold and the files' page-cache objects are in chains by inode, each
@@ -198,8 +198,8 @@ const Volume = struct {
     /// under `names_lock`.
     names: blockfs.Names(u64) = .{},
     names_lock: SpinLock = .{ .rank = .myfs_lists },
-    /// Inodes read, kept for readers that take no lock (`Icache`).
-    icache: Icache = .{},
+    /// Its number in the inode cache, which all volumes share (`icache`).
+    icache_vol: myfs.icache.Vol = .{},
     /// The numbers the kernel knows FIFOs and sockets' names by, by inode.
     /// (A list, searched: few, and a hash map's hash takes kilobytes of a
     /// Debug kernel's stack.)
@@ -288,116 +288,87 @@ const File = struct {
 
 // The inode cache
 
-/// Inodes the volume read or wrote, kept for calls that take no lock of
-/// the volume's (`fileMeta`, `meta`, `size`) and for those that do, which
-/// then do not walk the tree. A slot for each inode number modulo the
-/// slots' count (a new inode takes the place of the one there): myfs
-/// gives numbers out in order and never again, so files made together (a
-/// directory's, a package's) have slots of their own, as many as there
-/// are slots (a multiplicative hash spread them as if at random, and a
-/// quarter of a directory of 10 000 pushed one another out).
-/// With a count that is odd while the slot is written (Linux's seqlock):
-/// a reader copies the slot and takes the copy if the count was even and
-/// did not move.
+/// Inodes the volumes read or wrote (`myfs.icache`), kept for calls that
+/// take no lock of a volume's (`fileMeta`, `meta`, `size`) and for those
+/// that do, which then do not walk the tree. One cache for every mounted
+/// volume, each with a number of its own in it (`Volume.icache_vol`), so
+/// that volumes mounted together count against one size: a slot for every
+/// 16 pages of the machine's memory (`myfs.icache.slotsFor`: 16384 with
+/// 1 GiB) however many volumes there are, made at the first
+/// mount and given back at the last unmount (`icacheJoin`, `icacheLeave`,
+/// under `icache_lock`; nobody reads it then). A slot taken by another
+/// inode loses nothing: the next `inodeOf` reads it from the tree.
 ///
 /// What is kept is never older than the tree: myfs tells of every inode
 /// it writes or removes as it does (`inodeChanged`, under `tree`
 /// exclusive), and a reader that read one from the tree puts it in while
-/// it still holds `tree` shared, so no change comes between. Readers that
-/// fill slots at once take turns per slot (one that finds the slot being
-/// written leaves it); a change finds no reader in (the tree is its).
-const Icache = struct {
-    slots: []Slot = &.{},
+/// it still holds `tree` shared, so no change of its volume comes
+/// between. Readers and changes that fill a slot at once take turns per
+/// slot (a reader that finds the slot being written leaves it; a change
+/// waits out the other writer, of its volume or another's).
+var icache: myfs.icache.Icache = .{};
+/// Volumes mounted, which use `icache`.
+var icache_users: usize = 0;
+var icache_lock: Mutex = .{};
 
-    const WORDS = (myfs.Inode.SIZE + 7) / 8;
-
-    const Slot = struct {
-        seq: std.atomic.Value(u32) = .init(0),
-        ino: std.atomic.Value(u64) = .init(0),
-        words: [WORDS]std.atomic.Value(u64) = @splat(.init(0)),
-    };
-
-    /// Slots for one inode for every 16 pages of memory, rounded up to a
-    /// power of two (a slot is 120 bytes: 0.2% to 0.4% of memory; down,
-    /// 1 GiB had 8192 slots, fewer than a directory of 10 000 files),
-    /// from 1024 to 65536. (Linux keeps every inode in use, some 1 KiB
-    /// each on ext4.)
-    fn init(c: *Icache) void {
-        const want = std.math.clamp(pmm.totalPages() / 16, 1024, 65536);
-        const n = std.math.ceilPowerOfTwoAssert(usize, want);
-        const slots = heap.allocator.alloc(Slot, n) catch return; // none: nothing kept
-        for (slots) |*s| s.* = .{};
-        c.slots = slots;
+/// Volume `v`, mounting, takes a number in the inode cache, which the
+/// first volume makes. Without memory for it, nothing is kept until every
+/// volume is unmounted and one is mounted again.
+fn icacheJoin(v: *Volume) void {
+    icache_lock.lock();
+    defer icache_lock.unlock();
+    if (icache_users == 0) {
+        const next_vol = icache.next_vol;
+        icache = myfs.icache.Icache.init(heap.allocator, myfs.icache.slotsFor(pmm.totalPages())) catch .{};
+        icache.next_vol = next_vol;
     }
+    icache_users += 1;
+    v.icache_vol = icache.newVolume();
+}
 
-    fn deinit(c: *Icache) void {
-        if (c.slots.len != 0) heap.allocator.free(c.slots);
-        c.slots = &.{};
-    }
+/// Volume `v`, unmounted, gives up its slots; the last volume gives the
+/// cache back.
+fn icacheLeave(v: *Volume) void {
+    icache_lock.lock();
+    defer icache_lock.unlock();
+    icache.forget(v.icache_vol);
+    icache_users -= 1;
+    if (icache_users == 0) icache.deinit(heap.allocator);
+}
 
-    fn slotOf(c: *const Icache, ino: u64) ?*Slot {
-        if (c.slots.len == 0) return null;
-        return &c.slots[@intCast(ino & (c.slots.len - 1))];
+/// For tests: the inode cache's slots, those the machine's memory gives
+/// (`myfs.icache.slotsFor`), and those the volume mounted at `path`
+/// holds (null: none is mounted there).
+pub fn icacheOf(path: []const u8) ?struct { slots: usize, want: usize, held: usize } {
+    list_lock.lock();
+    defer list_lock.unlock();
+    var it = volumes;
+    while (it) |v| : (it = v.next) {
+        if (std.mem.eql(u8, v.common.path, path)) return .{ .slots = icache.slots.len, .want = myfs.icache.slotsFor(pmm.totalPages()), .held = icache.countOf(v.icache_vol) };
     }
-
-    /// Inode `ino` into `out`, if it is kept.
-    fn get(c: *const Icache, ino: u64, out: *myfs.Inode) bool {
-        const s = c.slotOf(ino) orelse return false;
-        const before = s.seq.load(.acquire);
-        if (before & 1 != 0 or s.ino.load(.acquire) != ino) return false;
-        var bytes: [WORDS * 8]u8 = undefined;
-        for (0..WORDS) |k| std.mem.writeInt(u64, bytes[k * 8 ..][0..8], s.words[k].load(.acquire), .little);
-        if (s.seq.load(.acquire) != before) return false;
-        myfs.Inode.decodeInto(bytes[0..myfs.Inode.SIZE], out) catch return false;
-        return true;
-    }
-
-    /// Inode `ino` is `inode` now (null: gone). `must`: a change's, which
-    /// no slot's writer is in the way of for long; else a reader's, which
-    /// leaves a slot another is writing.
-    fn put(c: *Icache, ino: u64, inode: ?*const myfs.Inode, must: bool) void {
-        const s = c.slotOf(ino) orelse return;
-        var seq = s.seq.load(.monotonic);
-        while (true) {
-            if (seq & 1 != 0) {
-                if (!must) return;
-                std.atomic.spinLoopHint();
-                seq = s.seq.load(.monotonic);
-                continue;
-            }
-            seq = s.seq.cmpxchgWeak(seq, seq + 1, .acquire, .monotonic) orelse break;
-            if (!must) return;
-        }
-        if (inode) |i| {
-            var bytes: [WORDS * 8]u8 = @splat(0);
-            i.encode(bytes[0..myfs.Inode.SIZE]);
-            s.ino.store(ino, .release);
-            for (0..WORDS) |k| s.words[k].store(std.mem.readInt(u64, bytes[k * 8 ..][0..8], .little), .release);
-        } else if (s.ino.load(.monotonic) == ino) s.ino.store(0, .release);
-        s.seq.store(seq + 2, .release);
-    }
-};
+    return null;
+}
 
 /// `myfs.volume.InodeHook`: a change wrote inode `ino` (or removed it).
 fn inodeChanged(ctx: *anyopaque, ino: u64, inode: ?*const myfs.Inode) void {
     const v: *Volume = @ptrCast(@alignCast(ctx));
-    v.icache.put(ino, inode, true);
+    icache.put(v.icache_vol, ino, inode, true);
 }
 
 /// Inode `ino` into `out`, from the cache or the tree (and kept); `tree`
 /// held, shared or exclusive.
 fn inodeOf(v: *Volume, ino: u64, out: *myfs.Inode) myfs.Error!void {
     if (v.vol.isFailed()) return error.Failed;
-    if (v.icache.get(ino, out)) return;
+    if (icache.get(v.icache_vol, ino, out)) return;
     try v.vol.statInto(ino, out);
-    v.icache.put(ino, out, false);
+    icache.put(v.icache_vol, ino, out, false);
 }
 
 /// `inodeOf` with no lock held: the cache's, else the tree's under `tree`
 /// shared.
 fn inodeAny(v: *Volume, ino: u64, out: *myfs.Inode) myfs.Error!void {
     if (v.vol.isFailed()) return error.Failed;
-    if (v.icache.get(ino, out)) return;
+    if (icache.get(v.icache_vol, ino, out)) return;
     readBegin(v);
     defer readEnd(v);
     return inodeOf(v, ino, out);
@@ -569,6 +540,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
         };
     };
     v.vol.keep_open = .{ .ctx = v, .is_open = isOpen };
+    icacheJoin(v);
     v.vol.inode_hook = .{ .ctx = v, .changed = inodeChanged };
     v.vol.quiet_dev = v.cached.quietDevice();
     // Readers in parallel from here on (`docs/filesystem.md`, "Locking in
@@ -582,7 +554,6 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     v.vol.tree.keepNodes(@min(pmm.totalPages() / 512, 4096));
     v.room_now.store(v.vol.room(), .release);
     v.names.init();
-    v.icache.init();
     opened(v, name);
     if (!read_only and anyOrphan(v)) orphansAtMount(v);
     return &v.common;
@@ -703,7 +674,7 @@ fn destroy(m: *blockfs.Mounted) void {
     v.vol.close();
     v.change.unlock();
     v.commit_lock.unlock();
-    v.icache.deinit();
+    icacheLeave(v);
     v.fifos.deinit(heap.allocator);
     pagecache.closeDevice(v.cached.obj);
     heap.allocator.destroy(v);
