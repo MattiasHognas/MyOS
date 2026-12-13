@@ -20,6 +20,8 @@ pub const space = @import("space.zig");
 pub const volume = @import("volume.zig");
 /// Checking a volume whole.
 pub const check = @import("check.zig");
+/// The kernel's cache of inodes, one for every mounted volume.
+pub const icache = @import("icache.zig");
 
 pub const Volume = volume.Volume;
 pub const Error = volume.Error;

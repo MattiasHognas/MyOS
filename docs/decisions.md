@@ -713,25 +713,34 @@ A decision that is changed is changed here too, with the date and why.
   chain, and every walk past that chain would go through all of them.
   Linux salts its dentry hash the same way (the parent as the salt, a
   random seed for the table).
-- **myfs's cache of inodes: slots from memory, an inode's slot by its
-  number** (2026-12-10, FS-103): one slot of 120 bytes (an inode's
-  104 bytes on the disk, its number and a sequence count) for every 16
-  pages of memory, rounded up to a power of two, from 1024 to 65536, for
-  each mounted volume: 16384 slots (1.875 MiB) with 1 GiB, 65536
-  (7.5 MiB, the most) with 64 GiB; just past a power of two up to twice
-  the share (3.75 MiB with 1.1 GiB). An inode's slot is its number
-  modulo the slots' count: myfs gives numbers in order and never again,
-  so files made together have slots of their own. Against Linux, for the
-  same memory: its inode hash table is an 8-byte bucket for every 16 KiB
-  (512 KiB with 1 GiB, 32 MiB with 64 GiB), and on top every inode it
-  keeps cached, about 1.1 KiB each on ext4 (evicted under pressure): a
-  directory of 10 000 files costs it some 11.5 MiB where it costs here
-  the fixed 1.875 MiB, so here is less for the same files; at 1 GiB the
-  fixed share is above Linux's bare table, equal to the table and some
-  1250 inodes cached. Rounded down, as before, 1 GiB had 8192 slots,
-  fewer than a directory of 10 000, and a multiplicative hash had them
-  push one another out at random; a cap at Linux's bare table (4369
-  slots with 1 GiB) would do the same.
+- **myfs's cache of inodes: one for every volume, a slot for every 16
+  pages of memory** (2026-12-13; before, from 2026-12-10, FS-103, each
+  mounted volume had a cache of that size of its own, so every volume
+  mounted added as much again). Slots of 120 bytes (an inode's 104
+  bytes on the disk, its number, its volume's number and a sequence
+  count), one for every 16 pages of memory, rounded up to a power of two,
+  from 1024 to 65536, for the whole machine however many volumes are
+  mounted: 4096 slots (480 KiB) with 256 MiB, 16384 (1.875 MiB) with
+  1 GiB, 65536 (7.5 MiB, the most) with 4 GiB, 16 GiB and more. One cache
+  for all volumes, made at the first mount and given back at the last
+  unmount; a volume's slots are emptied when it is unmounted. An inode's
+  slot is its number plus a start its volume's number gives (volumes'
+  starts spread by the golden ratio), masked to the slots' count: myfs
+  gives numbers in order and never again, so files of one volume made
+  together have slots of their own. Against Linux, for the same memory:
+  its inode hash table is an 8-byte bucket for every 16 KiB (512 KiB with
+  1 GiB), and beyond it Linux keeps the inodes themselves, about 1.1 KiB
+  each on ext4, for as long as memory is free, giving them back under
+  pressure: 16384 slots with 1 GiB is below what Linux holds on such a
+  machine with as many files in use (some 17.6 MiB), and more volumes no
+  longer multiply it. Held to Linux's bare table instead (4369 slots
+  with 1 GiB, measured the same day), a directory of 10 000 files no
+  longer fitted and `native_lookup` was 24 to 29% slower
+  ([development](development.md#storage-against-linux), "The inode cache
+  one for all volumes"); I chose this size over that. The slots are not
+  given back under pressure as Linux's inodes are (FS-125). An inode in
+  use is held by its number, not by its slot: one pushed out is read
+  from the tree again.
 - **myfs's whiteouts and opaque directories are its own format, not
   overlayfs's** (2026-12-07): myfs has no extended attributes, so a
   whiteout is a directory entry of the type `DT_WHT` with inode 0 (as
