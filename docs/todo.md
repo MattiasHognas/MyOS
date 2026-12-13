@@ -22,7 +22,6 @@ needed*.
 - A file is an object, not its path (FS-52, FS-110, FS-111, FS-112, FS-113)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
-- What meets at the page cache's lock and the scheduler's before the storage benchmarks start (IO-20)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
@@ -93,26 +92,28 @@ installed beside another system (HW-1, HW-2, HW-14).
 
 ## I/O core and the page cache
 
-Next free id: IO-21
-
-*Planned*
-
-- [ ] **IO-20 What meets at the page cache's lock and the scheduler's
-  before the benchmarks of storage start**: in the bench (4 CPUs), a dump
-  of `/proc/lockstat` just before the storage benchmarks shows
-  `cached_pages` contended 1 539 949 times (0.94 s waited) and the
-  scheduler's lock 1 913 373 times (0.49 s); the whole of `native_create`
-  after it, with 1, 2 and 4 copies, adds 3 and 14 (2026-12-10, FS-2). So
-  the waits come from the boot and what runs before the storage
-  benchmarks (with `--only native_create` those are skipped, so it is
-  the boot and the volumes' setup), not from creating files. Find which
-  calls they are (a dump at more points, or the lock's caller in the
-  profile), and whether a program at work meets them too; then fix it as
-  Linux would (per-CPU counts and batches for the cache's lists:
-  `percpu_counter`, `folio_batch`).
+Next free id: IO-23
 
 *When needed*
 
+- [ ] **IO-21 A file's `write` takes the cache's lock once, not three
+  times**: a `write` into a file's pages takes `cached_pages` to find
+  and pin them (`pagecache_core.Cache.copyInDirty`), to make them
+  written (`markWritten`) and to unpin them (`unpinAll`). Making 2000
+  files a copy with 4 copies, these were a fifth of the waits at the
+  lock (2026-12-13, [development](development.md)); all the waits at it
+  came to 20 ms in the whole benchmark, so it is not yet dear. Marking
+  them written and unpinning them in one turn, as Linux's `folio_batch`
+  puts a run of pages on their lists at once, is the first step.
+- [ ] **IO-22 Files let go are written back in batches, not one sync
+  through a syncer each**: each file object a myfs volume lets go
+  (`filemap.nodeRelease`, from the releaser) is synced through a
+  syncer (`pagecache.syncAway`), which wakes the syncer and then the
+  asker: making 2000 files a copy with 4 copies, two fifths of the
+  waits at the scheduler's lock were these sleeps and wake-ups
+  (2026-12-13, [development](development.md)). Linux writes back the
+  dirty inodes on its flusher's lists, many at a time, and lets an
+  inode go once it is clean.
 - [ ] **IO-18 Private mappings of EROFS and FAT32 files, and of the image
   in memory, share the cache's pages too**: only myfs (and the overlay
   over it) gives a file's object to a mapping (`vfs.Ops.map_object`), so
@@ -2078,7 +2079,7 @@ Next free id: HW-15
 
 ## Testing, CI and observability
 
-Next free id: TEST-19
+Next free id: TEST-20
 
 *Planned*
 
@@ -2103,6 +2104,13 @@ Next free id: TEST-19
   and after, so it also counts what the kernel's heap grew by when more
   of the eight `execve`s read the program at once than in the warm-up
   round. Count what the programs' own mappings took (TEST-14's rule).
+- [ ] **TEST-19 "the card's link down and up" check 10 on a loaded
+  host**: right after the link went down ARP knew the host again
+  (`helpers.networkLinkChange`, `stack.knows(host)`), once, in the whole
+  four-CPU suite under UEFI with two busy host CPUs beside QEMU
+  (2026-12-13). Most likely a frame of the host's taken in after the
+  link was seen down taught it again: find whether the stack takes
+  frames in then (its fault) or the check looks too early (the case's).
 - [ ] **TEST-15 A profile of a load that waits often**: `/proc/profile`
   samples at the tick, which is one timer 10 ms on, set again each time
   a CPU leaves its idle loop (`timer.arm(.running)`), so a load whose

@@ -525,7 +525,9 @@ pub const Object = struct {
     /// Its pages in `writeback` and in `failed`.
     writeback: usize = 0,
     failed: usize = 0,
-    /// Write-backs of it that failed, ever.
+    /// Write-backs of it that failed, ever. Changed under the lock and
+    /// read without it (`pagecache.errorCount`, at every `close`): a
+    /// count that only grows, read as Linux reads its `errseq_t`.
     errors: u64 = 0,
     /// A flush of it failed since it was last truncated: what was written
     /// before may not be on the medium.
@@ -1330,7 +1332,7 @@ pub fn Cache(comptime Env: type) type {
             } else {
                 // Its data stays, and so does the error: never made clean.
                 c.setState(e, .failed);
-                o.errors += 1;
+                @atomicStore(u64, &o.errors, o.errors + 1, .release);
                 o.volume.writeback_errors += 1;
             }
             e.redirtied = false;

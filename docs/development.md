@@ -1431,8 +1431,8 @@ Where the time was, with 4 copies, in kernels built for it and not kept
   next thread in microseconds`: its holder sleeps, so the next must be
   woken in any case) is 7.3–7.5 µs before and 7.4 µs after.
 - `/proc/lockstat` showed `cached_pages` contended 1.5 M times and the
-  scheduler's lock 1.9 M; a dump just before the storage benchmarks has
-  them all, and `native_create` adds 3 and 14 (IO-20).
+  scheduler's lock 1.9 M, all of them in the run's storage benchmarks,
+  none in the boot (below, 2026-12-13).
 
 What is left (FS-106): every change takes the whole tree, and readers
 take turns with it; the 4-copy profile is a fifth idle and a fifth
@@ -1443,6 +1443,49 @@ above explains it: 0.67 → 0.78 times Linux's with one copy, 1.49 → 1.71
 with two, where `create` and 4 copies of `unlink` got faster. It is
 one run each step, but the steps go one way. Found or explained in
 FS-117.
+
+**What meets at the page cache's lock and the scheduler's** (2026-12-13;
+`tools/bench/run.sh --only native_create --myos-only`, a ReleaseSafe
+kernel, 4 CPUs; `/proc/lockstat` dumped at more points of the run, and
+in a kernel built for it and not kept, each contended take's callers):
+- The boot and the volumes' setup meet neither lock: 0 waits at
+  `cached_pages` and 0 to 1 at the scheduler's before the first volume
+  is mounted, 1 to 3 and 15 to 21 once myfs is. The 1.5 million and 1.9
+  million of 2026-12-10 are the main run's own dump, taken after its
+  storage benchmarks (all of `native_`'s); the "3 and 14" they were
+  compared with are what the overlay's run added after that, which
+  makes no file.
+- So it is the program at work, making files: with 1, 2 and 4 copies,
+  a run of 2000 files a copy met `cached_pages` some 5 000, 18 000 and
+  22 000 times and the scheduler's lock 2 000, 13 000 and 50 000 times;
+  the program's own preparing (removing the last run's files, `sync`)
+  a few hundred to 5 000.
+- Where (all of `native_create`, the counting kernel): a third of the
+  waits at `cached_pages` were the syncers' queue, which was under the
+  cache's lock: the releaser and the committer asking a syncer to write
+  a file back (`syncAway`), the syncers taking work, and every sync done
+  waking every asker, which took the lock only to sleep again; another
+  tenth were `close` and a file's first `write` reading the count of
+  the object's failed write-backs (`errorCount`) under it. The writer's
+  three turns a `write` (`copyInDirty`, `markWritten`, `unpinAll`) were
+  a fifth; the lists and counts the task had in mind (per-CPU counts and
+  batches, as Linux's `percpu_counter` and `folio_batch`) were not where
+  the waits were. Of the scheduler's, two fifths were the syncers and
+  their askers sleeping and waking (one sync through a syncer for each
+  file the volume lets go), most of the rest myfs's mutex and
+  reader-writer lock (FS-106).
+- The fix: the syncers' queue has a lock of its own, and a done sync
+  wakes its asker only; the count of failed write-backs is read without
+  the lock, as Linux reads its `errseq_t`. Before (3 runs) and after (2
+  runs), the whole of `native_create`:
+
+| | `cached_pages` waits | waited | scheduler waits | waited | `create`, 1 / 2 / 4 copies |
+| --- | --- | --- | --- | --- | --- |
+| Before | 277 034–289 497 | 56–60 ms | 509 152–524 265 | 89–90 ms | 3.95–3.96 / 9.39–10.14 / 20.8–21.0 µs |
+| After | 104 704–107 341 | 20–21 ms | 457 084–464 938 | 75–77 ms | 3.73–3.76 / 9.24–9.34 / 20.4–20.8 µs |
+
+  What is left of them is in IO-21 (the writer's turns) and IO-22 (a
+  sync through a syncer for each file let go).
 
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
