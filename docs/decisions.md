@@ -1124,6 +1124,34 @@ A decision that is changed is changed here too, with the date and why.
   views that move were built on 2026-12-07, a mount table for each view
   takes their place and comes before the profiles, which come after a
   first desktop (below).
+- **A view's mount table is a set of the machine's mounts, made its own
+  at its first mount** (2026-12-13; VIEW-5). Every mount stays a slot
+  of the VFS's one table, which walks read without a lock; a table is a
+  bit for each slot (`mounttable.zig`). The machine has one; a view
+  sees the table of the view it was made from (or the machine's) until
+  a process in it mounts or unmounts, and then a copy of its own
+  (`view.ownTable`), as an `unshare(CLONE_NEWNS)` made on demand. So a
+  view no one mounts in costs nothing, a `chroot` (a view that moves)
+  sees what the machine mounts after it as on Linux, where it shares
+  the namespace, and what a view mounts is seen there (and in views
+  made from it after) and nowhere else. A walk goes into a mount only
+  if the caller's table holds it, asked once the slot is held: one
+  word says the mounts every table holds (all of them, while no view
+  has a table of its own), and only a mount outside it asks the
+  caller's table through its process and view. Measured with
+  `tools/bench` (development.md). Chosen over a table of slots for
+  each view (every walk's lock-free reading and the holds of mounts
+  made per table, and a copy of the boot's nine mounts for every
+  view) and over copying the table into every view when it is made,
+  which the entry first said: a `chroot` would then not see a mount
+  made outside it later, as it does on Linux. What it costs: 32 slots
+  for every table together (VIEW-30), and `umount2` of a mount two
+  tables hold is `EBUSY` while a process of either holds it
+  (VIEW-33). In a view, `devtmpfs` and `devpts` are mounted only where
+  the view shows all of `/dev` or `/dev/pts`: each would show the nodes
+  the view hides at another place. A view may take the kernel's own
+  mounts (`/proc`, `/sys`, `/dev`, `/tmp`) out of its table, as a
+  container does on Linux; the machine's table keeps them.
 - **A view that moves is pairs of a path shown and the path it is, and
   the paths stay the ones they are inside the kernel** (2026-12-07): a
   shown path goes by the pair whose shown path is the longest at or above

@@ -1755,6 +1755,20 @@ just asked for. Measured against f708952, one run each, one copy, ns
 2074, 2023 → 2031, 1993. Nothing moved beyond what two runs of one build
 differ by.
 
+A mount table for each view (2026-12-13): a walk goes into a mount only
+if the caller's table holds it, asked once the slot is held, through
+one word of the mounts every table holds (`mounttable.zig`). Measured
+against 1b79304, `tools/bench/run.sh --myos-only --only lookup` and
+`--only tree_walk`, two runs each, the trees taken in turn, median ns,
+main → the change (two runs: first, second): `native_lookup` one copy
+366, 396 → 375, 370; four copies 374, 402 → 382, 378;
+`overlay_lookup` one copy 914, 980 → 1121, 928 (a third run after:
+952); four copies 1833, 1843 → 1798, 1804; `native_tree_walk` 384, 388
+→ 386, 390; `overlay_tree_walk` 463, 467 → 461, 468. Nothing moved
+beyond what two runs of one build differ by (the one-copy
+`overlay_lookup` is the noisiest line: its minimum was 682, 747 → 711,
+697). The host was a busy development machine.
+
 ## The framebuffer, write-combining
 
 Since 2026-12-13 the kernel maps the framebuffer write-combining through

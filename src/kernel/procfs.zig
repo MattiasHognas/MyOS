@@ -402,9 +402,10 @@ pub fn findProc(path: []const u8) ?union(enum) { none, directory, file: File } {
 }
 
 /// `/proc/mounts` (`info` false) or `/proc/self/mountinfo` (true): the
-/// VFS's mounts (`vfs.eachMount`), the kernel's own (`/proc`, `/sys`,
+/// mounts of `p`'s table (`vfs.eachMountIn`: its view's, or the machine's),
+/// the kernel's own (`/proc`, `/sys`,
 /// `/dev`) among them, in Linux's formats.
-noinline fn mountsText(info: bool) error{OutOfMemory}![]u8 {
+noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
     const Out = struct {
         list: std.ArrayList(u8) = .empty,
         info: bool,
@@ -424,7 +425,7 @@ noinline fn mountsText(info: bool) error{OutOfMemory}![]u8 {
     };
     var out: Out = .{ .info = info };
     errdefer out.list.deinit(heap.allocator);
-    try vfs.eachMount(&out, Out.mount);
+    try vfs.eachMountIn(proc.mountTableOf(p), &out, Out.mount);
     return out.list.toOwnedSlice(heap.allocator);
 }
 
@@ -691,7 +692,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             };
             return std.fmt.allocPrint(heap.allocator, "{d} {d} 0 0 0 {d} 0\n", .{ size_pages, p.pages, p.pages });
         },
-        .mounts => return mountsText(false),
+        .mounts => return mountsText(p, false),
         .system_stat => return statText(),
         .uptime => {
             // Seconds since boot, and seconds the CPUs idled (not kept: 0).
@@ -730,7 +731,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             var buf: [24]u8 = undefined;
             return heap.allocator.dupe(u8, cpuinfo.rangeList(&buf, percpu.count()));
         },
-        .mountinfo => return mountsText(true),
+        .mountinfo => return mountsText(p, true),
         .cgroup => return heap.allocator.dupe(u8, "0::/\n"),
         .schedstat => {
             const t = proc.schedTotals(p);

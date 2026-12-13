@@ -32,14 +32,25 @@
 //! abstract Unix-domain names it reaches (`reaches`), and says which it
 //! may bind (`allowsName`; any, unless narrowed with `narrowNames`).
 //!
-//! A view is never changed once made. A narrower one keeps the one it
-//! narrowed (`parent`), so that a thread still looking at the old one in
-//! the middle of a system call is safe without a lock: views go when the
-//! process does.
+//! A view also says which mount table its processes see
+//! (`mounttable.zig`): the one of the view it was made from (an ancestor,
+//! `owner`), or the machine's, until a process in it mounts or unmounts
+//! something; then a copy of its own (`ownTable`), which views made from
+//! it later see too, and which goes with it (`vfs.dropTable`). The
+//! view's paths stay the outer limit of what any mount in it shows: the
+//! walk asks them of every name whatever is mounted there.
+//!
+//! A view is never changed once made, but for that: which table it sees,
+//! and the table's members. A narrower one keeps the one it narrowed
+//! (`parent`), so that a thread still looking at the old one in the
+//! middle of a system call is safe without a lock (and so is a table an
+//! ancestor owns): views go when the process does.
 
 const std = @import("std");
 
 const heap = @import("heap.zig");
+const vfs = @import("vfs.zig");
+const mounttable = vfs.mounttable;
 const viewids = @import("viewids.zig");
 pub const viewmoves = @import("viewmoves.zig");
 
@@ -79,6 +90,13 @@ pub const View = struct {
     /// without the privilege Linux asks for such a change (`markNosuid`).
     /// A view made from this one has it too.
     nosuid: bool = false,
+    /// The view whose mount table a process in it sees (`mounttable.zig`):
+    /// itself, once one of its processes mounted or unmounted something
+    /// (`ownTable`); else the one the view it was made from saw (an
+    /// ancestor, kept by `parent`), or none: the machine's.
+    owner: std.atomic.Value(?*View) = .init(null),
+    /// Its own table, once it has one (`owner` is itself).
+    table: mounttable.Table = .{},
 };
 
 /// The most prefixes a view's abstract names are given as, and the
@@ -127,7 +145,7 @@ pub fn reaches(from: ?*const View, made: ?*const View) bool {
 
 /// Whether everything of `wanted` is in `v` (under one of its paths, not
 /// only on the way): what a narrowing may keep.
-fn covers(v: ?*const View, wanted: []const u8) bool {
+pub fn covers(v: ?*const View, wanted: []const u8) bool {
     const view = v orelse return true;
     for (view.prefixes) |p| {
         if (within(wanted, p)) return true;
@@ -159,6 +177,7 @@ pub fn narrow(old: ?*View, paths: []const []const u8) Error!*View {
     }
     if (old) |o| retain(o);
     v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old) };
+    v.owner = .init(ownerOf(old));
     return v;
 }
 
@@ -221,6 +240,7 @@ pub fn narrowNames(old: ?*View, prefixes: []const []const u8) Error!*View {
         .names_storage = storage,
         .names_list = list,
     };
+    v.owner = .init(ownerOf(old));
     return v;
 }
 
@@ -236,6 +256,7 @@ pub fn narrowIds(old: ?*View, users: []const u32, groups: []const u32, now: view
     if (old) |o| retain(o);
     // The paths are `old`'s, kept by it while this view keeps it.
     v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old) };
+    v.owner = .init(ownerOf(old));
     return v;
 }
 
@@ -298,6 +319,7 @@ pub fn move(old: ?*View, moves: []const Move, strict: bool) Error!*View {
         .moves_list = moves_list,
         .nosuid = noSuid(old),
     };
+    v.owner = .init(ownerOf(old));
     return v;
 }
 
@@ -352,6 +374,31 @@ pub fn allowsOwner(v: ?*const View, uid: ?u32, gid: ?u32) bool {
     return true;
 }
 
+/// The view whose table a view made from `old` (null: everything) sees:
+/// the one `old` sees (`View.owner`).
+fn ownerOf(old: ?*View) ?*View {
+    const o = old orelse return null;
+    return o.owner.load(.acquire);
+}
+
+/// The mount table a process with view `v` sees: its own, the one of the
+/// view it was made from, or the machine's (`vfs.machineTable`). Stays
+/// while `v` does (an ancestor's, kept by `parent`).
+pub fn tableOf(v: ?*View) *mounttable.Table {
+    const view = v orelse return vfs.machineTable();
+    const o = view.owner.load(.acquire) orelse return vfs.machineTable();
+    return &o.table;
+}
+
+/// Give `v` a mount table of its own, a copy of the one it sees now, if
+/// it has none: before a process in it mounts or unmounts, so that what
+/// it changes is seen in `v` alone (and in views made from `v` after).
+pub fn ownTable(v: *View) void {
+    if (v.owner.load(.acquire) == v) return;
+    _ = vfs.copyTable(tableOf(v), &v.table);
+    v.owner.store(v, .release);
+}
+
 /// One more holder.
 pub fn retain(v: *View) void {
     _ = v.refs.fetchAdd(1, .monotonic);
@@ -363,6 +410,9 @@ pub fn release(v: *View) void {
     while (at) |one| {
         if (one.refs.fetchSub(1, .acq_rel) != 1) return;
         at = one.parent;
+        // Its own mount table goes with it: the mounts only it held are
+        // taken apart (`vfs.reapGone`).
+        if (one.table.counted) vfs.dropTable(&one.table);
         heap.allocator.free(one.storage);
         heap.allocator.free(one.list);
         heap.allocator.free(one.names_storage);

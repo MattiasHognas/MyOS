@@ -148,7 +148,7 @@ fn byPivot() noreturn {
     expect(std.mem.eql(u8, contents("/etc/motd", &buf) orelse "", "inside\n"), 52);
     expect(lib.syscall(Sys.umount2, @intFromPtr("/old"), abi.UMOUNT.DETACH, 0) == 0, 53);
     expect(stat("/old/test/moves") == lib.err(.NOENT) and stat("/old") == 0, 54);
-    expect(lib.syscall(Sys.umount2, @intFromPtr("/old"), 0, 0) == lib.err(.PERM), 55); // no move there now: a mount, which a view may not
+    expect(lib.syscall(Sys.umount2, @intFromPtr("/old"), 0, 0) == lib.err(.INVAL), 55); // no move there now, and no mount
     checkRooted(55);
     lib.exit(0);
 }

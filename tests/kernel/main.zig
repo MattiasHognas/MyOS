@@ -2367,6 +2367,23 @@ fn procMounts() TestError!void {
     try check(code == 0);
 }
 
+/// A mount table for each view (`/test/viewmounts`): two views mounting
+/// at one place at once, each seeing its own, the process outside
+/// neither; a held working directory's mount `EBUSY`; twenty mounts in
+/// one view; the machine's mount unmounted in a view alone; a view that
+/// never mounted seeing the machine's later mount. Then no slot of the
+/// table is left taken by what the views left mounted.
+fn viewMounts() TestError!void {
+    const vfs = root.kernel.vfs;
+    const before = vfs.slotsInUse();
+    const code = helpers.runProgram("/test/viewmounts") orelse return error.Failed;
+    if (code != 0) report("/test/viewmounts failed check", code);
+    try check(code == 0);
+    _ = vfs.reapGone();
+    if (vfs.slotsInUse() != before) report("mount slots left by views", vfs.slotsInUse() - before);
+    try check(vfs.slotsInUse() == before);
+}
+
 /// `select`, `pselect6` and `ppoll` from ring 3: the sets and what is
 /// written back, the waits, their signal masks. Two copies at once;
 /// nothing left behind.
@@ -5693,6 +5710,7 @@ fn runCases() noreturn {
         .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
         .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again, a disk written only when not in use (ring 3)", .func = deviceNodes },
         .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, the disks of /sys/block, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
+        .{ .name = "a mount table for each view: two views mounting at one place see their own, EBUSY under a held directory, twenty in one view, the machine's unmounted in a view alone, nothing left once the views end (ring 3)", .func = viewMounts },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },

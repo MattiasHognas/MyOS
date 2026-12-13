@@ -92,6 +92,22 @@
 //! mount held, its path and its filesystem stay as they are
 //! (`tests/models/mount_pin.zig`).
 //!
+//! **A mount table for each view** (`mounttable.zig`). The slots are the
+//! machine's mounts; which of them a process sees is its table's: the
+//! machine's, or one a view made its own when a process in it first
+//! mounted or unmounted (`view.ownTable`, a copy of the one it saw).
+//! `mount` puts a mount in the caller's table (`mountOwned`), and the
+//! walk, `resolve`, `isMountPoint`, `unmount` and `/proc/self/mounts`
+//! (`eachMountIn`) go by the caller's table: a slot is looked at only if
+//! its mount is in the table, asked once it is held (`inTable`), by one
+//! word for the mounts every table holds and the caller's table for the
+//! rest. A mount out of the caller's table stays where other tables
+//! hold it (`unmountFrom`); one no table holds any more (its last view
+//! went: `dropTable`) is taken apart once nothing holds it (`reapGone`,
+//! with its mounter's `Release`). Whether a directory with a mount on it
+//! may be removed or renamed is asked of every table's mounts
+//! (`holdsMount`): its path is in the slot.
+//!
 //! **The cache of names** (`names_core.zig`, whose top says what is kept
 //! and when it goes; the kernel's cache is `names.zig`'s, given here with
 //! `useNames`) is asked about each name in turn (`Walk.stepIn`), and the
@@ -122,6 +138,7 @@ const std = @import("std");
 pub const names_core = @import("names_core.zig");
 pub const viewmoves = @import("viewmoves.zig");
 pub const mountpoints = @import("mountpoints.zig");
+pub const mounttable = @import("mounttable.zig");
 /// The directories held (an open one, a working directory): `dirs.zig`.
 pub const dirs = @import("dirs.zig");
 pub const Dir = dirs.Dir;
@@ -176,6 +193,22 @@ const Mount = struct {
     path: []const u8,
     fs: Fs,
     flags: MountFlags = .{},
+    /// What takes the mount apart once no table holds it and the VFS
+    /// empties its slot itself (`reapGone`). Null: nothing to do.
+    release: ?*const Release = null,
+};
+
+/// The mounter's part in taking a mount apart that no table holds any
+/// more (`reapGone`): its filesystem is not the caller's of `unmount`.
+pub const Release = struct {
+    /// Before the slot is looked at: let go of what holds the filesystem
+    /// only to have it at hand (cached pages that hold its files).
+    prepare: ?*const fn (fs: *const Fs) void = null,
+    /// It was found in use, and stays: what `prepare` stopped goes on.
+    kept: ?*const fn (fs: *const Fs) void = null,
+    /// Out of the VFS, its slot empty: take it apart. `path` is the one
+    /// it was mounted with.
+    free: *const fn (path: []const u8, fs: *const Fs) void,
 };
 
 /// What of `mount`'s flags is kept with a mount, beyond what its
@@ -188,9 +221,10 @@ pub const MountFlags = struct {
 
 /// What a boot from the disk mounts (9), a Debian tree with `/proc`,
 /// `/sys`, `/dev` and `/dev/pts` mounted in it for its `dpkg` (4), and
-/// room for volumes. A walk does not pay for the size: it reads a slot
-/// only where `points` says a mount may be.
-pub const MAX_MOUNTS = 24;
+/// room for volumes and the mounts of views' own tables (`tables`),
+/// twenty in one view beside the boot's. A walk does not pay for the
+/// size: it reads a slot only where `points` says a mount may be.
+pub const MAX_MOUNTS = 32;
 
 comptime {
     std.debug.assert(MAX_MOUNTS <= 32); // a bit each in `Changing.held`
@@ -394,6 +428,41 @@ fn liveSlots() LiveSlots {
     return .{ .left = points.live() };
 }
 
+/// Which mounts each view's table holds (`mounttable.zig`): a walk goes
+/// only into a mount of its caller's table (`inTable`).
+var tables: mounttable.Tables(MAX_MOUNTS) = .{};
+
+/// The caller's table (the kernel's: its process's view's, or the
+/// machine's), set once at boot; null: the machine's, for everyone.
+var table_of: ?*const fn () *mounttable.Table = null;
+
+/// Ask `f` for the caller's mount table from now on (`callerTable`).
+pub fn useTables(f: ?*const fn () *mounttable.Table) void {
+    table_of = f;
+}
+
+/// The machine's table: a process with no view, the kernel's threads.
+pub fn machineTable() *mounttable.Table {
+    return &tables.machine;
+}
+
+/// The table of whoever calls.
+pub fn callerTable() *mounttable.Table {
+    return if (table_of) |f| f() else &tables.machine;
+}
+
+/// Whether the caller's table holds the mount in slot `i`: asked once it
+/// is held, so that a slot given to another table's mount since the
+/// caller first looked is not taken for the one it saw.
+inline fn inTable(i: usize) bool {
+    return tables.sees(i, callerTable);
+}
+
+/// The slots of the caller's table that may hold a mount.
+fn tableSlots() LiveSlots {
+    return .{ .left = tables.within(points.live(), callerTable) };
+}
+
 /// The most CPUs that count their holds of mounts apart (as many as the
 /// kernel has CPUs at most, `percpu.MAX_CPUS`); a CPU beyond shares a
 /// count with another.
@@ -555,8 +624,17 @@ fn mountAt(path: []const u8) ?Pinned {
     while (at) |i| : (at = points.next(key, i + 1)) {
         const s = &slots[i];
         const hit = sees(s, .at, path) orelse continue;
-        if (pinAs(s, hit.instance)) |p| return p;
+        if (pinInTable(s, i, hit.instance)) |p| return p;
     }
+    return null;
+}
+
+/// `pinAs`, if the caller's table holds the mount (`inTable`, asked once
+/// it is held).
+inline fn pinInTable(s: *Slot, i: usize, instance: u64) ?Pinned {
+    const p = pinAs(s, instance) orelse return null;
+    if (inTable(i)) return p;
+    p.done();
     return null;
 }
 
@@ -564,7 +642,7 @@ fn mountAt(path: []const u8) ?Pinned {
 /// first mount of a boot is (the first slot).
 fn rootMount() ?Pinned {
     if (sees(&slots[0], .at, "/")) |hit| {
-        if (pinAs(&slots[0], hit.instance)) |p| return p;
+        if (pinInTable(&slots[0], 0, hit.instance)) |p| return p;
     }
     return mountAt("/");
 }
@@ -2128,7 +2206,7 @@ pub fn mountRoot(fs: Fs) void {
         if (sees(s, .at, "/") == null) continue;
         while (s.state.cmpxchgWeak(LIVE, FILLING, .seq_cst, .seq_cst) != null) std.atomic.spinLoopHint();
         while (pinned(s)) std.atomic.spinLoopHint();
-        fill(s, "/", fs, .{});
+        fill(s, "/", fs, .{}, null);
         return;
     }
     mount("/", fs) catch unreachable; // the first mount
@@ -2137,11 +2215,11 @@ pub fn mountRoot(fs: Fs) void {
 /// The mount of `fs` at `path` with `flags` put in `s`, which is
 /// `FILLING`: in the order `sees` relies on, the id after what it vouches
 /// for, and `LIVE` last.
-fn fill(s: *Slot, path: []const u8, fs: Fs, flags: MountFlags) void {
+fn fill(s: *Slot, path: []const u8, fs: Fs, flags: MountFlags, release_fn: ?*const Release) void {
     const n = @min(path.len, HEAD);
     @memcpy(s.head[0..n], path[0..n]);
     s.len.store(@intCast(path.len), .release);
-    s.mount = .{ .path = path, .fs = fs, .flags = flags };
+    s.mount = .{ .path = path, .fs = fs, .flags = flags, .release = release_fn };
     heldOf(s).store(0, .release);
     // The count of held directories is told of a last holder by `dirs`
     // (`dirLeft`): set before any directory of a mount can be held.
@@ -2160,15 +2238,113 @@ pub fn mount(path: []const u8, fs: Fs) error{TooManyMounts}!void {
 /// `mount` with `flags` (`mount`'s flags kept with the mount), in place
 /// before any walk can find it.
 pub fn mountWith(path: []const u8, fs: Fs, flags: MountFlags) error{TooManyMounts}!void {
+    return mountOwned(path, fs, flags, null);
+}
+
+/// `mountWith` into the caller's table (`callerTable`: a view's own, if
+/// the caller is in one that has one; the machine's else), with what
+/// takes the mount apart if the VFS empties its slot itself once no
+/// table holds it (`Mount.release`, `reapGone`).
+pub fn mountOwned(path: []const u8, fs: Fs, flags: MountFlags, release_fn: ?*const Release) error{TooManyMounts}!void {
     for (&slots, 0..) |*s, i| {
         if (s.state.cmpxchgStrong(EMPTY, FILLING, .seq_cst, .seq_cst) != null) continue;
         // Known as a mount point before the slot says it holds one: a
         // walk that begins once this has returned finds it.
         points.add(i, mountpoints.keyOf(path));
-        fill(s, path, fs, flags);
+        fill(s, path, fs, flags, release_fn);
+        // In the table last: a walk that finds the slot before it is
+        // there passes it by, as if it came before the mount.
+        tables.add(callerTable(), i);
         return;
     }
     return error.TooManyMounts;
+}
+
+/// Mounts no table holds any more that are not yet taken apart
+/// (`dropTable`, `unmountFrom`): a bit each. A walk does not find them
+/// (`inTable`); `reapGone` empties their slots once nothing holds them.
+var gone_slots: std.atomic.Value(u32) = .init(0);
+
+/// The table `t` (a view's own) is no more: the mounts only it held are
+/// gone, to be taken apart by `reapGone`. Takes nothing that sleeps.
+pub fn dropTable(t: *mounttable.Table) void {
+    const gone = tables.drop(t);
+    if (gone != 0) _ = gone_slots.fetchOr(gone, .seq_cst);
+}
+
+/// Copy the table `from` into `to` (a view's, not yet a table) and count
+/// it: false if it is one already (`mounttable.Tables.copy`).
+pub fn copyTable(from: *const mounttable.Table, to: *mounttable.Table) bool {
+    return tables.copy(from, to);
+}
+
+/// How many tables hold the mount in slot `i`: for tests.
+pub fn holdersOf(i: usize) u16 {
+    return tables.holdersOf(i);
+}
+
+/// The mounts no table holds, taken apart where nothing holds them any
+/// more (no call in them, no directory of them held, their filesystem
+/// not busy): each slot emptied and its `Mount.release` called. One that
+/// is still held stays for a later call. To be called where the
+/// mounters' own locks are not held (`mount`, `umount2` before they
+/// begin). How many are left.
+pub fn reapGone() usize {
+    var left: usize = 0;
+    var todo = gone_slots.load(.seq_cst);
+    while (todo != 0) : (todo &= todo - 1) {
+        const i: usize = @ctz(todo);
+        const s = &slots[i];
+        // The mount's own way out (it stays meanwhile: no table holds
+        // it, so only this empties its slot).
+        const how = s.mount.release;
+        if (how) |r| if (r.prepare) |f| f(&s.mount.fs);
+        if (closeIdle(s)) {
+            const path = s.mount.path;
+            const fs = &s.mount.fs;
+            points.remove(i);
+            // Given back before the slot is empty: a new mount may take
+            // it then and write over what `free` is given.
+            if (how) |r| r.free(path, fs);
+            _ = gone_slots.fetchAnd(~(@as(u32, 1) << @intCast(i)), .seq_cst);
+            s.state.store(EMPTY, .seq_cst);
+        } else {
+            if (how) |r| if (r.kept) |f| f(&s.mount.fs);
+            left += 1;
+        }
+    }
+    return left;
+}
+
+/// The slot `s` closed (`FILLING`) if no call is in it, no directory of
+/// it is held and its filesystem is not busy, for the caller to empty;
+/// false, and the slot `LIVE` as it was, else.
+fn closeIdle(s: *Slot) bool {
+    // Closed first, the holds looked for after (`pin`): no call is inside
+    // the filesystem, and none can start.
+    if (s.state.cmpxchgStrong(LIVE, FILLING, .seq_cst, .seq_cst) != null) return false;
+    // A call inside it now (a walk through it, another process reading
+    // the table of mounts, which holds every mount: `eachMount`) ends
+    // soon, and none can start: waited for, a moment at most, so that a
+    // mount no one uses is not `Busy` because the table was being read.
+    // (Linux's `umount` waits for those readers, `namespace_sem`.)
+    var spins: u32 = 0;
+    while (pinned(s) and spins < UNMOUNT_SPINS) : (spins += 1) std.atomic.spinLoopHint();
+    // A directory of it held (an open one, a working directory): counted
+    // with the mount held, so one being opened now is seen by one of the
+    // two looks; after the calls above, so one that was being opened is
+    // counted by now.
+    if (pinned(s) or heldOf(s).load(.seq_cst) != 0 or fsBusy(&s.mount.fs)) {
+        s.state.store(LIVE, .seq_cst);
+        return false;
+    }
+    return true;
+}
+
+/// Whether the filesystem says it is in use (`Fs.busy`).
+fn fsBusy(fs: *const Fs) bool {
+    const busy = fs.busy orelse return false;
+    return busy(fs.ctx);
 }
 
 /// Whether the file at `path` (absolute, normalized, as walked) is in a
@@ -2195,52 +2371,92 @@ pub const UnmountError = error{
 /// enough that a mount truly in use is `Busy` at once to a person.
 const UNMOUNT_SPINS = 1 << 20;
 
-/// Remove the mount at `path` (normalized), and return its filesystem for
-/// the caller to take apart: nothing reaches it through the table any
-/// more. Calls to `mount` and `unmount` must not be made at once (the
-/// kernel's mount call holds a lock); calls walking paths may be. While
-/// an unmount that turns out to be `Busy` looks for holds of the mount
-/// and asks the filesystem, paths below the mount point go to the
-/// filesystem it is on, for that moment.
+/// What `unmountFrom` took out of the caller's table: the mount's path
+/// (the mounter's memory: what a mounter knows its mount by) and its
+/// filesystem's context, and whether it was the last table that held it
+/// (then its slot is empty and the caller takes the filesystem apart;
+/// else it stays where other tables hold it, or is taken apart by
+/// `reapGone` with its `Mount.release` once nothing holds it).
+pub const Unmounted = struct {
+    path: []const u8,
+    ctx: *anyopaque,
+    last: bool,
+};
+
+/// Remove the mount at `path` (normalized) from the caller's table, and
+/// return its filesystem for the caller to take apart: nothing reaches
+/// it through the table any more. `error.Busy` also for a mount another
+/// table holds too (`unmountFrom` takes it out of the caller's alone).
+/// Calls to `mount` and `unmount` must not be made at once (the kernel's
+/// mount call holds a lock); calls walking paths may be. While an
+/// unmount that turns out to be `Busy` looks for holds of the mount and
+/// asks the filesystem, paths below the mount point go to the filesystem
+/// it is on, for that moment.
 pub fn unmount(path: []const u8) UnmountError!Fs {
+    var fs: Fs = undefined;
+    _ = try unmountIn(path, .alone, &fs);
+    return fs;
+}
+
+/// `unmount` of a mount of the caller's table, whether or not other
+/// tables hold it, as Linux's `umount` in a namespace of its own: one
+/// other tables hold too goes out of the caller's only, if no directory
+/// of it is held and its filesystem is not busy anywhere (`Busy` else:
+/// which table's process holds it is not known here).
+pub fn unmountFrom(path: []const u8) UnmountError!Unmounted {
+    return unmountIn(path, .any, null);
+}
+
+/// `unmountFrom` of a mount other tables hold too, and only of such a
+/// one (`NotMounted` for one only the caller's table holds): a mount a
+/// view did not make, out of its table alone, never taken apart.
+pub fn unmountShared(path: []const u8) UnmountError!void {
+    _ = try unmountIn(path, .shared, null);
+}
+
+/// Which mounts `unmountIn` takes out of the caller's table: one no other
+/// table holds (`unmount`), any (`unmountFrom`), or one others hold too
+/// (`unmountShared`).
+const Holders = enum { alone, any, shared };
+
+/// `unmount` (`.alone`: `Busy` for a mount another table holds too, and
+/// its filesystem into `fs`), `unmountFrom` and `unmountShared`.
+noinline fn unmountIn(path: []const u8, which: Holders, fs: ?*Fs) UnmountError!Unmounted {
     var found: ?*Slot = null;
-    var live = liveSlots();
+    var live = tableSlots();
     while (live.next()) |s| {
         if (sees(s, .at, path) != null) {
             found = s;
         } else if (sees(s, .below, path) != null) return error.Busy;
     }
     const s = found orelse return error.NotMounted;
-    // Closed first, the holds looked for after (`pin`): no call is inside
-    // the filesystem, and none can start.
-    if (s.state.cmpxchgStrong(LIVE, FILLING, .seq_cst, .seq_cst) != null) return error.Busy;
-    // A call inside it now (a walk through it, another process reading
-    // the table of mounts, which holds every mount: `eachMount`) ends
-    // soon, and none can start: waited for, a moment at most, so that a
-    // mount no one uses is not `Busy` because the table was being read.
-    // (Linux's `umount` waits for those readers, `namespace_sem`.)
-    var spins: u32 = 0;
-    while (pinned(s) and spins < UNMOUNT_SPINS) : (spins += 1) std.atomic.spinLoopHint();
-    // A directory of it held (an open one, a working directory): counted
-    // with the mount held, so one being opened now is seen by one of the
-    // two looks; after the calls above, so one that was being opened is
-    // counted by now.
-    if (pinned(s) or heldOf(s).load(.seq_cst) != 0) {
+    const i = slotIndex(s);
+    const t = callerTable();
+    if (tables.holdersOf(i) > 1) {
+        if (which == .alone) return error.Busy;
+        // Held elsewhere: out of this table, the slot as it is.
+        const p = pin(s) orelse return error.Busy;
+        defer p.done();
+        if (heldOf(s).load(.seq_cst) != 0 or fsBusy(&s.mount.fs)) return error.Busy;
+        // (The other tables gone meanwhile: the last, taken apart later.)
+        if (tables.remove(t, i)) _ = gone_slots.fetchOr(@as(u32, 1) << @intCast(i), .seq_cst);
+        return .{ .path = s.mount.path, .ctx = s.mount.fs.ctx, .last = false };
+    }
+    if (which == .shared) return error.NotMounted;
+    if (!closeIdle(s)) return error.Busy;
+    const out: Unmounted = .{ .path = s.mount.path, .ctx = s.mount.fs.ctx, .last = true };
+    if (!tables.remove(t, i)) {
+        // Copied into a view's table meanwhile: it stays there.
         s.state.store(LIVE, .seq_cst);
-        return error.Busy;
+        if (which == .alone) return error.Busy;
+        return .{ .path = out.path, .ctx = out.ctx, .last = false };
     }
-    const fs = s.mount.fs;
-    if (fs.busy) |busy| {
-        if (busy(fs.ctx)) {
-            s.state.store(LIVE, .seq_cst);
-            return error.Busy;
-        }
-    }
+    if (fs) |f| f.* = s.mount.fs;
     // Out of the mount points while the slot is closed: once it is
     // empty, a new mount may take it and put its own key there.
-    points.remove(slotIndex(s));
+    points.remove(i);
     s.state.store(EMPTY, .seq_cst);
-    return fs;
+    return out;
 }
 
 /// Remove every mount: for tests.
@@ -2249,20 +2465,24 @@ pub fn unmountAll() void {
     held_dirs = @splat(.{});
     points = .{};
     pins = @splat(.{});
+    tables = .{};
+    gone_slots.store(0, .seq_cst);
 }
 
 /// Remove every mount for a reboot or a power-off, after the syncs: each
-/// filesystem is out of the table, so nothing reaches it while the
+/// filesystem is out of every table, so nothing reaches it while the
 /// firmware ends the machine. The deepest first, the root last. A mount a
 /// caller still holds stays where it is (its data is synced by the syncs)
 /// and is counted in the answer. The filesystems are not taken apart:
 /// there is nothing left to flush, and the machine is going down.
 pub fn unmountForShutdown() usize {
-    var paths: [MAX_MOUNTS][]const u8 = undefined;
+    var order: [MAX_MOUNTS]u8 = undefined;
+    var depths: [MAX_MOUNTS]usize = undefined;
     var n: usize = 0;
-    for (&slots) |*s| {
+    for (&slots, 0..) |*s, k| {
         if (pin(s)) |p| {
-            paths[n] = p.mount().path;
+            order[n] = @intCast(k);
+            depths[n] = depth(p.mount().path);
             n += 1;
             p.done();
         }
@@ -2271,17 +2491,20 @@ pub fn unmountForShutdown() usize {
     var i: usize = 1;
     while (i < n) : (i += 1) {
         var j = i;
-        while (j > 0 and depth(paths[j]) > depth(paths[j - 1])) : (j -= 1) {
-            const t = paths[j];
-            paths[j] = paths[j - 1];
-            paths[j - 1] = t;
+        while (j > 0 and depths[j] > depths[j - 1]) : (j -= 1) {
+            std.mem.swap(u8, &order[j], &order[j - 1]);
+            std.mem.swap(usize, &depths[j], &depths[j - 1]);
         }
     }
     var left: usize = 0;
-    for (paths[0..n]) |p| {
-        if (unmount(p)) |_| {} else |_| {
+    for (order[0..n]) |k| {
+        const s = &slots[k];
+        if (!closeIdle(s)) {
             left += 1;
+            continue;
         }
+        points.remove(k);
+        s.state.store(EMPTY, .seq_cst);
     }
     return left;
 }
@@ -2345,7 +2568,7 @@ fn resolve(path: []const u8) ?At {
     while (true) {
         var best: ?*Slot = null;
         var best_hit: Hit = undefined;
-        var live = liveSlots();
+        var live = tableSlots();
         while (live.next()) |s| {
             const hit = sees(s, .above, path) orelse continue;
             if (best == null or hit.len > best_hit.len) {
@@ -2354,8 +2577,9 @@ fn resolve(path: []const u8) ?At {
             }
         }
         const s = best orelse return null;
-        // (Gone since it was seen: the table is looked at again.)
-        const p = pinAs(s, best_hit.instance) orelse continue;
+        // (Gone since it was seen, or out of the caller's table: the
+        // table is looked at again.)
+        const p = pinInTable(s, slotIndex(s), best_hit.instance) orelse continue;
         return At.of(p, path);
     }
 }
@@ -2382,9 +2606,10 @@ const Answer = struct {
 /// that shows its paths at other places (`viewmoves.zig`) does not
 /// change those: `walk` makes the shown path the path it is before each
 /// pass (`moveIn`), so the walk goes through the names of the place a
-/// move shows as through any. Mounts of a view's own (`docs/todo.md`,
-/// "Mounts into per-process views") would change `mountAt`. Whether a
-/// path is a mount point does not depend on the table's size (`points`).
+/// move shows as through any. A mount is gone into only if the caller's
+/// table holds it (`mountAt`, `inTable`: one word for a mount every
+/// table holds). Whether a path is a mount point does not depend on the
+/// table's size (`points`).
 const Walk = struct {
     /// The mount the walk is in, held (`leave`); null: in none.
     slot: ?*Slot = null,
@@ -2904,9 +3129,9 @@ noinline fn nodeByHandle(at: *const At, a: *const Answer) ?Node {
     return null;
 }
 
-/// Whether a mount lies below `path` (not at it).
+/// Whether a mount of the caller's table lies below `path` (not at it).
 fn mountBelow(path: []const u8) bool {
-    var live = liveSlots();
+    var live = tableSlots();
     while (live.next()) |s| {
         if (sees(s, .below, path) != null) return true;
     }
@@ -3168,9 +3393,10 @@ fn holdsMount(path: []const u8) bool {
     return false;
 }
 
-/// Whether a filesystem is mounted at `path` itself.
+/// Whether a filesystem is mounted at `path` itself, in the caller's
+/// table.
 pub fn isMountPoint(path: []const u8) bool {
-    var live = liveSlots();
+    var live = tableSlots();
     while (live.next()) |s| {
         if (sees(s, .at, path) != null) return true;
     }
@@ -3611,9 +3837,11 @@ noinline fn listMounts(at: *const At, dir: []const u8, cookie: *u64, to: *List) 
 /// filesystem's (which can be deep: one on a disk reads it).
 noinline fn nextMount(at: *const At, dir: []const u8, cookie: *u64, name_buf: []u8) ?DirEntry {
     var index: usize = @intCast(cookie.* & ~MOUNTS_PHASE);
+    // The mounts of the caller's table only: another view's are not seen.
+    const mine = tableSlots().left;
     while (index < slots.len) : (index += 1) {
         const s = &slots[index];
-        if (points.live() >> @intCast(index) & 1 == 0) continue; // not its line
+        if (mine >> @intCast(index) & 1 == 0) continue; // not its line, or not its table
         const held = pin(s) orelse continue;
         defer held.done();
         const m = held.mount();
@@ -3622,7 +3850,8 @@ noinline fn nextMount(at: *const At, dir: []const u8, cookie: *u64, name_buf: []
         // Once only: not if a mount earlier in the table gives the same
         // name, nor if the filesystem has listed a directory of that name.
         var seen = false;
-        for (slots[0..index]) |*e| {
+        for (slots[0..index], 0..) |*e, k| {
+            if (mine >> @intCast(k) & 1 == 0) continue;
             const other = pin(e) orelse continue;
             defer other.done();
             if (mountNameIn(other.mount(), dir)) |n| seen = seen or std.mem.eql(u8, n, name);
@@ -4404,9 +4633,15 @@ pub const MountLine = struct {
     nosuid: bool,
 };
 
-/// `f(ctx, line)` for every mount in the table, a mount before those
-/// mounted in it (the root first), each held meanwhile.
+/// `f(ctx, line)` for every mount in the caller's table, a mount before
+/// those mounted in it (the root first), each held meanwhile.
 pub fn eachMount(ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutOfMemory}!void) error{OutOfMemory}!void {
+    return eachMountIn(callerTable(), ctx, f);
+}
+
+/// `eachMount` of the table `table` (a process's, for its
+/// `/proc/<pid>/mounts`).
+pub fn eachMountIn(table: *const mounttable.Table, ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutOfMemory}!void) error{OutOfMemory}!void {
     // The mounts held: a bit each, and the count each hold is on (small:
     // the frame is the same whatever the table's size brings).
     var held: u32 = 0;
@@ -4417,10 +4652,15 @@ pub fn eachMount(ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutO
     }
     var order: [MAX_MOUNTS]u8 = undefined;
     var n: usize = 0;
-    var live = liveSlots();
+    var live: LiveSlots = .{ .left = points.live() & table.members.load(.acquire) };
     while (live.next()) |s| {
         const p = pin(s) orelse continue;
         const i = slotIndex(s);
+        // (Out of the table since it was read: left out.)
+        if (table.members.load(.seq_cst) & @as(u32, 1) << @intCast(i) == 0) {
+            p.done();
+            continue;
+        }
         held |= @as(u32, 1) << @intCast(i);
         stripes[i] = @intCast(p.stripe);
         // In order of depth: a mount point is deeper than the one it is in
@@ -4458,4 +4698,19 @@ pub fn fsMountedAt(path: []const u8) ?Fs {
     const p = mountAt(path) orelse return null;
     defer p.done();
     return p.mount().fs;
+}
+
+/// Where the text of the path the mount at `path` (in the caller's
+/// table) was mounted with is: the mounter's memory, by which a mounter
+/// tells its own mount from another's at the same path. Only compared.
+pub fn mountTextAt(path: []const u8) ?[*]const u8 {
+    const p = mountAt(path) orelse return null;
+    defer p.done();
+    return p.mount().path.ptr;
+}
+
+/// How many slots of the table hold a mount, in any table or none: for
+/// tests, which count what is left once views end.
+pub fn slotsInUse() usize {
+    return @popCount(points.live());
 }

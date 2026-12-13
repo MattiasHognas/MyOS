@@ -247,7 +247,7 @@ noinline fn undo(m: *Mounted) void {
 /// `vfs.Fs` and its log line would be in `mountDevice`'s frame, under
 /// which the volume is read (deep, on a kernel stack).
 noinline fn install(slot: *?*Mounted, m: *Mounted, fsOf: *const fn (m: *Mounted) vfs.Fs, device: []const u8, read_only: bool, flags: vfs.MountFlags) MountError!void {
-    try vfs.mountWith(m.path, onDevice(m, fsOf), flags);
+    try vfs.mountOwned(m.path, onDevice(m, fsOf), flags, &gone);
     slot.* = m;
     log.info("{s}: mounted {s} at {s}", .{ device, if (read_only) "read-only" else "read-write", m.path });
 }
@@ -294,23 +294,74 @@ pub fn unmount(path: []const u8) UnmountError!void {
     drainLater();
     table_lock.lock();
     defer table_lock.unlock();
+    // The caller's table's mount at the path (another view's may be at
+    // the same path), if it is a volume: out of that table, and taken
+    // apart if no other holds it.
+    const at = vfs.mountTextAt(path) orelse return error.NotMounted;
+    const mine = for (volumes) |slot| {
+        if (slot) |m| if (m.path.ptr == at) break true;
+    } else false;
+    if (!mine) return error.NotMounted;
+    const u = vfs.unmountFrom(path) catch |e| {
+        for (volumes) |slot| {
+            const m = slot orelse continue;
+            if (std.mem.eql(u8, m.path, path)) if (m.kept) |f| f(m);
+        }
+        return switch (e) {
+            error.Busy => error.Busy,
+            error.NotMounted => error.NotMounted,
+        };
+    };
     for (&volumes) |*slot| {
         const m = slot.* orelse continue;
-        if (!std.mem.eql(u8, m.path, path)) continue;
-        _ = vfs.unmount(path) catch |e| {
+        if (m.path.ptr != u.path.ptr) continue;
+        // Still in another table: it goes when the last lets it go
+        // (`gone`); what `uncache` stopped goes on meanwhile.
+        if (!u.last) {
             if (m.kept) |f| f(m);
-            return switch (e) {
-                error.Busy => error.Busy,
-                error.NotMounted => error.NotMounted,
-            };
-        };
+            return;
+        }
         slot.* = null;
         log.info("{s}: unmounted from {s}", .{ m.dev.name, m.path });
         heap.allocator.free(m.path);
         m.destroy(m);
         return;
     }
-    return error.NotMounted;
+    return;
+}
+
+/// A volume no mount table holds any more, taken apart by the VFS
+/// (`vfs.reapGone`): what `unmount` does, for a mount whose last table
+/// went with the last process of a view.
+const gone: vfs.Release = .{ .prepare = goneUncache, .kept = goneKept, .free = goneFree };
+
+fn goneUncache(fs: *const vfs.Fs) void {
+    {
+        table_lock.lock();
+        defer table_lock.unlock();
+        const m = mountedOf(fs.ctx);
+        if (m.uncache) |f| f(m);
+    }
+    drainLater();
+}
+
+fn goneKept(fs: *const vfs.Fs) void {
+    const m = mountedOf(fs.ctx);
+    if (m.kept) |f| f(m);
+}
+
+fn goneFree(_: []const u8, fs: *const vfs.Fs) void {
+    table_lock.lock();
+    defer table_lock.unlock();
+    const m = mountedOf(fs.ctx);
+    for (&volumes) |*slot| {
+        if (slot.* != m) continue;
+        slot.* = null;
+        log.info("{s}: unmounted from {s}, with the last view that had it", .{ m.dev.name, m.path });
+        heap.allocator.free(m.path);
+        m.destroy(m);
+        return;
+    }
 }
 
 /// How many volumes are mounted: for tests.

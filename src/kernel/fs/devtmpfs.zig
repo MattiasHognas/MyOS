@@ -160,27 +160,56 @@ pub fn mountAt(target: []const u8, fs_: vfs.Fs, flags: vfs.MountFlags) MountErro
         if (slot.* == null) break slot;
     } else return error.TooManyMounts;
     const path = try heap.allocator.dupe(u8, target);
-    vfs.mountWith(path, fs_, flags) catch |e| {
+    // Recorded before it is in the VFS: the slot is taken under the lock,
+    // which `goneFree` takes too.
+    free.* = path;
+    vfs.mountOwned(path, fs_, flags, &gone) catch |e| {
+        free.* = null;
         heap.allocator.free(path);
         return e;
     };
-    free.* = path;
 }
 
-/// The mount `mountAt` put at `target` taken away; `error.NotMounted` if
-/// it put none there.
+/// The mount `mountAt` put at `target` in the caller's table taken out of
+/// it (another view's may be at the same path); `error.NotMounted` if
+/// the mount there is none of `mountAt`'s.
 pub fn unmountAt(target: []const u8) vfs.UnmountError!void {
     mounts_lock.lock();
     defer mounts_lock.unlock();
+    // Whether the mount there is one of these: by its path's own memory
+    // (a mount of another kind, or another view's, may be at that path).
+    const at = vfs.mountTextAt(target) orelse return error.NotMounted;
+    const mine = for (mounted_paths) |slot| {
+        const path = slot orelse continue;
+        if (path.ptr == at) break true;
+    } else false;
+    if (!mine) return error.NotMounted;
+    const u = try vfs.unmountFrom(target);
     for (&mounted_paths) |*slot| {
         const path = slot.* orelse continue;
-        if (!std.mem.eql(u8, path, target)) continue;
-        _ = try vfs.unmount(path);
+        if (path.ptr != u.path.ptr) continue;
+        // Still in another table: kept until the last lets it go (`gone`).
+        if (!u.last) return;
         slot.* = null;
         heap.allocator.free(path);
         return;
     }
-    return error.NotMounted;
+}
+
+/// A mount of `mountAt`'s no table holds any more, taken apart by the VFS
+/// (`vfs.reapGone`): its path given back.
+const gone: vfs.Release = .{ .free = goneFree };
+
+fn goneFree(path: []const u8, _: *const vfs.Fs) void {
+    mounts_lock.lock();
+    defer mounts_lock.unlock();
+    for (&mounted_paths) |*slot| {
+        const own = slot.* orelse continue;
+        if (own.ptr != path.ptr) continue;
+        slot.* = null;
+        heap.allocator.free(own);
+        return;
+    }
 }
 
 /// A change of `path` through one mount, told to the others (a change
