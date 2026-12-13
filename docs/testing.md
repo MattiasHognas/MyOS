@@ -138,6 +138,21 @@ machine (four emulated CPUs, a loaded runner):
   status, and the first one's failures go unseen.
 - A failure that is explained but not reproduced says so in the commit,
   and the check stays loud enough to say more the next time.
+- A case that takes more than 90 s is stopped by the test watchdog, and
+  its report says where every CPU was, where every kernel thread and
+  every sleeping thread of a program waits in the kernel, what each NVMe
+  queue has in flight and who took its completions (its interrupt, or a
+  waiter that looked after a second: many of the second kind mean
+  interrupts or wake-ups came late), and TCP's table.
+
+Seen once and not explained (2026-12-13, the four-CPU suite under UEFI
+in CI): "I/O stress" stopped by the watchdog in its second run on the
+FAT32 volume, a run that takes under a second. Nothing was deadlocked:
+three CPUs ran ordinary code in `unlink` and `stat`, the eight workers
+had made 170 to 205 calls each. More than 300 runs of the case, with
+QEMU held to two loaded host CPUs, did not show it (TEST-17).
+The report had no word on the disk's queues or the sleeping threads
+then; it has now.
 
 Found so (2026-12-01): the case "a thread woken after a third took the
 CPU for a moment does not wait a slice", which failed its check 7 in
@@ -559,7 +574,7 @@ kernel killed the process for a fault), or two copies at once with
 | `fpu`, `fpu_clean` | x87, SSE and AVX registers survive switches between two processes; a new process starts clean (`fpu_regs.zig` holds the shared assembly) |
 | `fuzz` | 20 000 random syscalls from a fixed seed: the kernel survives and leaks nothing |
 | `select` | `select`, `pselect6` and `ppoll`: the three sets and what is written back, descriptors past the first word, counts, refusals, timeouts and the time left, the signal mask for the wait, a hang-up |
-| `dirobj` | A directory is an object: a descriptor of one, a working directory and a child's follow a `rename` of it and of the directory above it (`openat`, `fstatat`, `getdents64`, `fchdir`, `getcwd`, `..`), processes that look names up from them and open them during 200 renames of the directory above miss nothing and hold the directory where it is after; a removed one is `ENOENT` for names in it and for `getdents64` (as Linux's), and says ` (deleted)`, and `stat(".")`, `fstat` and `openat(fd, ".")` are the directory with no link left; `umount2` of a filesystem with a directory of it open or worked in is `EBUSY`; `/proc/self/fd/<n>` of a pipe, a file removed since, a file renamed and a directory opens the object, with no more than the descriptor's rights; `/proc/self/cwd`, `/proc/self/root`, `/dev/stdout`; given a directory only a read-only layer of an overlay has and a file in it (the suite gives it one of the test disk's EROFS volume under a myfs volume), that directory held by a descriptor and worked in while a file made through the descriptor copies it up: the names in it, the new one and the layer's, are found from both before and after, its inode number is what it was, and a directory made in it and renamed there is followed; with `locked <dir>`, a file opened and one made from the working directory by `openat`, whose tries the kernel case turns back but the last, made with no move of a directory beside it (`syscall.force_locked_opens`) |
+| `dirobj` | A directory is an object: a descriptor of one, a working directory and a child's follow a `rename` of it and of the directory above it (`openat`, `fstatat`, `getdents64`, `fchdir`, `getcwd`, `..`), processes that look names up from them and open them during 200 renames of the directory above miss nothing and hold the directory where it is after; a removed one is `ENOENT` for names in it and for `getdents64` (as Linux's), and says ` (deleted)`, and `stat(".")`, `fstat` and `openat(fd, ".")` are the directory with no link left, and `fchmod`, `fchown`, `fsync` and `futimens` of it change it as Linux's (`fstat` and `stat(".")` then say so); `umount2` of a filesystem with a directory of it open or worked in is `EBUSY`; `/proc/self/fd/<n>` of a pipe, a file removed since, a file renamed and a directory opens the object, with no more than the descriptor's rights; `/proc/self/cwd`, `/proc/self/root`, `/dev/stdout`; given a directory only a read-only layer of an overlay has and a file in it (the suite gives it one of the test disk's EROFS volume under a myfs volume), that directory held by a descriptor and worked in while a file made through the descriptor copies it up: the names in it, the new one and the layer's, are found from both before and after, its inode number is what it was, and a directory made in it and renamed there is followed; with `locked <dir>`, a file opened and one made from the working directory by `openat`, whose tries the kernel case turns back but the last, made with no move of a directory beside it (`syscall.force_locked_opens`) |
 | `recurse` | A program that starts itself until the kernel refuses: `ENOMEM` when memory runs out, `EAGAIN` at the descendant limit |
 | `open_count`, `run_many` | The descriptor limit; children that have exited no longer count against the descendant limit |
 | `getchar` | Waits for one key; the kernel test starts several and feeds them keys with `keyboard.inject` |

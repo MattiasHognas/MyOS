@@ -133,6 +133,11 @@ fn unlockDirs(ctx: *anyopaque) void {
     m.unlock();
 }
 
+fn dirsMine(ctx: *anyopaque) bool {
+    const m: *Mutex = @ptrCast(@alignCast(ctx));
+    return m.heldByMe();
+}
+
 /// Make the cache and have the VFS walk paths through it, its holds of
 /// mounts counted a CPU each, and its held directories kept with the
 /// kernel's heap and locks. Once, at boot, before the first filesystem
@@ -140,7 +145,7 @@ fn unlockDirs(ctx: *anyopaque) void {
 /// filesystems, as without a cache.
 pub fn init() void {
     vfs.useStripes(cpuNumber);
-    vfs.dirs.use(.{ .gpa = heap.allocator, .ctx = &dirs_lock, .lock = lockDirs, .unlock = unlockDirs, .quiet = cpu.saveAndDisableInterrupts, .wake = cpu.restoreInterrupts, .moves_ctx = &moves_lock, .moves_lock = lockDirs, .moves_unlock = unlockDirs });
+    vfs.dirs.use(.{ .gpa = heap.allocator, .ctx = &dirs_lock, .lock = lockDirs, .unlock = unlockDirs, .quiet = cpu.saveAndDisableInterrupts, .wake = cpu.restoreInterrupts, .moves_ctx = &moves_lock, .moves_lock = lockDirs, .moves_unlock = unlockDirs, .moves_mine = dirsMine });
     const total = pmm.totalPages();
     low_free = pagecache.defaultLimits().low_free;
     const limit = total * pmm.PAGE_SIZE / BYTES_PER_ENTRY;

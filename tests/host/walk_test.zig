@@ -1319,6 +1319,10 @@ const DirFs = struct {
     last_dir: u64 = 0,
     last_name: [32]u8 = undefined,
     last_len: usize = 0,
+    /// A file's node is given by its handle too (`vfs.Fs.node_of`), as
+    /// myfs gives it by its inode number: set before `fs`.
+    by_handle: bool = false,
+    node_ofs: usize = 0,
 
     fn init(self: *DirFs) void {
         self.* = .{ .count = CountFs.init() };
@@ -1435,12 +1439,40 @@ const DirFs = struct {
         return of(ctx).count.ram.modeOf(path);
     }
 
+    const File = @FieldType(CountFs, "ram").File;
+
+    /// A file's node, which is cut where it is (`truncate`).
+    const file_ops: vfs.Ops = .{ .read = readNone, .truncate = cut };
+
+    fn readNone(_: *const vfs.Node, _: u64, _: []u8) usize {
+        return 0;
+    }
+
+    fn cut(node: *const vfs.Node, size: u64) vfs.Error!void {
+        const f: *File = @ptrFromInt(node.ctx);
+        f.size = size;
+    }
+
+    /// `vfs.Fs.node_of`: the file whose entry's handle is `h`, as long as
+    /// it has that name (`by_handle`).
+    fn nodeOf(ctx: *anyopaque, h: u64, _: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        self.node_ofs += 1;
+        for (self.count.ram.entries.items) |e| {
+            if (e.seq != h) continue;
+            const f = e.file orelse return null;
+            return .{ .size = f.size, .ctx = @intFromPtr(f), .ops = &file_ops };
+        }
+        return null;
+    }
+
     fn fs(self: *DirFs) vfs.Fs {
         return .{
             .ctx = self,
             .root = ramfs.ROOT,
             .lookup = lookup,
             .what = what,
+            .node_of = if (self.by_handle) nodeOf else null,
             .create = create,
             .mkdir = mkdir,
             .unlink = unlink,
@@ -1450,6 +1482,12 @@ const DirFs = struct {
             .set_mode = setMode,
             .mode_of = modeOf,
         };
+    }
+
+    /// The size of the file at `path`.
+    fn sizeAt(self: *DirFs, path: []const u8) ?u64 {
+        const f = self.count.ram.fileAt(path) orelse return null;
+        return f.size;
     }
 
     fn handle(self: *DirFs, path: []const u8) u64 {
@@ -1671,6 +1709,252 @@ test "a filesystem is given the directory and the last name: two changes of one 
     try expect(!exists("/d/f") and !exists("/d/g"));
     try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
 }
+
+test "the file the walk found is cut and opened where it is now: a directory above renamed between the walk and the call" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.by_handle = true;
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/d");
+    _ = try vfs.create("/a/d/f");
+
+    // The directory above renamed after the walk: the file the walk
+    // found is cut where it is now (by its node: the path's lookup
+    // gives a node that cannot be cut), and opened there.
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/a/d/f", false, &w);
+    try vfs.rename("/a", "/b");
+    try vfs.truncateWalked("/a/d/f", &w, 7);
+    try expectEqual(@as(?u64, 7), root.sizeAt("/b/d/f"));
+    const n = (try vfs.fileWalked("/a/d/f", &w)) orelse return error.TestUnexpectedResult;
+    defer vfs.release(&n);
+    try expectEqual(@intFromPtr(root.count.ram.fileAt("/b/d/f").?), n.ctx);
+    // And another put where the old one was: still the walk's file.
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/d");
+    _ = try vfs.create("/a/d/f");
+    try vfs.truncateWalked("/a/d/f", &w, 3);
+    try expectEqual(@as(?u64, 3), root.sizeAt("/b/d/f"));
+    try expectEqual(@as(?u64, 0), root.sizeAt("/a/d/f"));
+
+    // The file the walk found is no more (another renamed over its
+    // name): refused, and walked again, the one there now is cut.
+    _ = try vfs.create("/b/d/g");
+    _ = try walkOf("/b/d/f", false, &w);
+    try vfs.rename("/b/d/g", "/b/d/f");
+    try expectError(error.Stale, vfs.truncateWalked("/b/d/f", &w, 1));
+    try expectError(error.Stale, vfs.fileWalked("/b/d/f", &w));
+    try expectEqual(@as(?u64, 0), root.sizeAt("/b/d/f"));
+    _ = try walkOf("/b/d/f", false, &w);
+    try vfs.truncateWalked("/b/d/f", &w, 1);
+    try expectEqual(@as(?u64, 1), root.sizeAt("/b/d/f"));
+
+    // Its filesystem gives no node by a handle: by the path, and only in
+    // the directory the walk found (`lookupStill`).
+    root.by_handle = false;
+    vfs.unmountAll();
+    vfs.mountRoot(root.fs());
+    _ = try walkOf("/b/d/f", false, &w);
+    try vfs.rename("/b", "/c");
+    try expectError(error.Stale, vfs.fileWalked("/b/d/f", &w));
+}
+
+test "a rename races unlinkat, openat and truncate through a held directory, each by its walk's answer and walked again" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    // The held directories' list and the moves under real locks: the
+    // renames and the calls run at once.
+    const Locks = struct {
+        var list: fixtures.HostEnv.Lock = .{};
+        var moves: fixtures.HostEnv.Lock = .{};
+        fn lock(ctx: *anyopaque) void {
+            const m: *fixtures.HostEnv.Lock = @ptrCast(@alignCast(ctx));
+            _ = m.acquire();
+        }
+        fn unlock(ctx: *anyopaque) void {
+            const m: *fixtures.HostEnv.Lock = @ptrCast(@alignCast(ctx));
+            m.release({});
+        }
+    };
+    vfs.dirs.use(.{ .gpa = std.testing.allocator, .ctx = &Locks.list, .lock = Locks.lock, .unlock = Locks.unlock, .moves_ctx = &Locks.moves, .moves_lock = Locks.lock, .moves_unlock = Locks.unlock });
+    defer vfs.dirs.use(null);
+    var inner: DirFs = undefined;
+    inner.init();
+    defer inner.deinit();
+    inner.by_handle = true;
+    var shared: SharedFs = .{ .inner = inner.fs() };
+    vfs.mountRoot(shared.fs());
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/d");
+    const d = try vfs.holdDir("/a/d", null, true);
+    defer vfs.dirs.release(d);
+
+    const Race = struct {
+        var stop: std.atomic.Value(bool) = .init(false);
+
+        /// The directory above the held one renamed back and forth.
+        fn rename() void {
+            while (!stop.load(.acquire)) {
+                vfs.rename("/a", "/b") catch @panic("rename");
+                vfs.rename("/b", "/a") catch @panic("rename");
+            }
+        }
+
+        /// `name` in the held directory, walked from it as a relative
+        /// path is (`syscall.Path`), and `op` made of it by the walk's
+        /// answer; walked again while a directory moved beside the walk
+        /// or the call refused it (`error.Stale`), or found nothing with
+        /// a move beside it, as the system calls make them again; the
+        /// last time with the moves held off (`dirs.movesLock`).
+        fn tries(held: *vfs.Dir, name: []const u8, comptime op: anytype, refused: *usize) !void {
+            for (0..8) |_| {
+                if (try once(held, name, op, refused)) return;
+                vfs.dirs.awaitMoves();
+            }
+            vfs.dirs.movesLock();
+            defer vfs.dirs.movesUnlock();
+            if (!try once(held, name, op, refused)) return error.TestUnexpectedResult;
+        }
+
+        /// A try of `tries`: false if it is to be made again.
+        fn once(held: *vfs.Dir, name: []const u8, comptime op: anytype, refused: *usize) !bool {
+            var out: [128]u8 = undefined;
+            var scratch: [128]u8 = undefined;
+            var text: [128]u8 = undefined;
+            var full: [128]u8 = undefined;
+            const c = vfs.dirs.copy(held, &text) orelse return error.TestUnexpectedResult;
+            const path = try std.fmt.bufPrint(&full, "{s}/{s}", .{ c.text, name });
+            const from: vfs.From = .of(held, c.text.len, c.seen);
+            var w: vfs.Walked = undefined;
+            const walked = vfs.walk(&out, &scratch, path, false, null, &w, false, &from) catch |e| {
+                if (!vfs.dirs.steady(c.seen)) return false;
+                return e;
+            };
+            if (!vfs.dirs.steady(c.seen)) return false;
+            op(walked, &w) catch |e| switch (e) {
+                error.Stale => {
+                    refused.* += 1;
+                    return false;
+                },
+                error.NotFound => if (!vfs.dirs.steady(c.seen)) return false else return e,
+                else => return e,
+            };
+            return true;
+        }
+
+        fn create(path: []const u8, w: *const vfs.Walked) vfs.ChangeError!void {
+            if (w.kind != .none) return error.Exists;
+            const n = try vfs.createWalked(path, w);
+            vfs.release(&n);
+        }
+
+        fn open(path: []const u8, w: *const vfs.Walked) vfs.ChangeError!void {
+            if (w.kind != .file) return error.NotFound;
+            const n = (try vfs.fileWalked(path, w)) orelse return error.NotFound;
+            vfs.release(&n);
+        }
+
+        fn cut(path: []const u8, w: *const vfs.Walked) vfs.ChangeError!void {
+            if (w.kind != .file) return error.NotFound;
+            try vfs.truncateWalked(path, w, 5);
+        }
+
+        fn unlink(path: []const u8, w: *const vfs.Walked) vfs.ChangeError!void {
+            if (w.kind != .file) return error.NotFound;
+            try vfs.unlinkWalked(path, w);
+        }
+    };
+    const renamer = try std.Thread.spawn(.{}, Race.rename, .{});
+    var opens_refused: usize = 0;
+    var others_refused: usize = 0;
+    const result = run: {
+        for (0..300) |_| {
+            Race.tries(d, "f", Race.create, &others_refused) catch |e| break :run e;
+            Race.tries(d, "f", Race.open, &opens_refused) catch |e| break :run e;
+            Race.tries(d, "f", Race.cut, &opens_refused) catch |e| break :run e;
+            Race.tries(d, "f", Race.unlink, &others_refused) catch |e| break :run e;
+        }
+        break :run {};
+    };
+    Race.stop.store(true, .release);
+    renamer.join();
+    try result;
+    // Every file made was taken away again, and none went elsewhere.
+    try expect(!exists("/a/d/f") and !exists("/b/d/f"));
+    // A file is opened and cut by what the walk found, wherever the
+    // directory above it is by then: never refused for a rename.
+    try expectEqual(@as(usize, 0), opens_refused);
+}
+
+/// A filesystem's calls one at a time, under a lock (`DirFs` is not made
+/// for several threads), for the test above.
+const SharedFs = struct {
+    inner: vfs.Fs,
+    mutex: fixtures.HostEnv.Lock = .{},
+
+    fn of(ctx: *anyopaque) *SharedFs {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        const held = self.mutex.acquire();
+        defer self.mutex.release(held);
+        return self.inner.lookup(self.inner.ctx, path);
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+        const self = of(ctx);
+        const held = self.mutex.acquire();
+        defer self.mutex.release(held);
+        self.inner.what.?(self.inner.ctx, path, out, target);
+    }
+
+    fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
+        const self = of(ctx);
+        const held = self.mutex.acquire();
+        defer self.mutex.release(held);
+        return self.inner.node_of.?(self.inner.ctx, handle, path);
+    }
+
+    fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
+        const self = of(ctx);
+        const held = self.mutex.acquire();
+        defer self.mutex.release(held);
+        return self.inner.create.?(self.inner.ctx, at);
+    }
+
+    fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
+        const self = of(ctx);
+        const held = self.mutex.acquire();
+        defer self.mutex.release(held);
+        return self.inner.mkdir.?(self.inner.ctx, at, mode, uid, gid);
+    }
+
+    fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+        const self = of(ctx);
+        const held = self.mutex.acquire();
+        defer self.mutex.release(held);
+        return self.inner.unlink.?(self.inner.ctx, at);
+    }
+
+    fn rename(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
+        const self = of(ctx);
+        const held = self.mutex.acquire();
+        defer self.mutex.release(held);
+        return self.inner.rename.?(self.inner.ctx, old, new);
+    }
+
+    fn fs(self: *SharedFs) vfs.Fs {
+        return .{ .ctx = self, .root = self.inner.root, .lookup = lookup, .what = what, .node_of = nodeOf, .create = create, .mkdir = mkdir, .unlink = unlink, .rename = rename };
+    }
+};
 
 /// A `chmod`'s decision for the tests below: by the mode the object has,
 /// so that which object it was made for shows in the mode set.

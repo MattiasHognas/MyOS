@@ -1225,6 +1225,21 @@ pub fn syncAt(path: []const u8) Error!void {
     return f(at.fs().ctx);
 }
 
+/// `fsync` of the held directory `d`: its filesystem's `Fs.sync`, of the
+/// mount it was held in (`dirs.Place`), wherever it has been renamed to,
+/// and removed or not, as Linux syncs the filesystem of the inode. One
+/// with no mount known is synced where its path is (`syncAt`); nothing
+/// if that mount has gone.
+pub fn syncHeld(d: *const Dir, path: []const u8) Error!void {
+    const place = &d.place;
+    if (place.instance == 0) return if (dirs.isGone(d)) {} else syncAt(path);
+    const p = pinAs(&slots[place.slot], place.instance) orelse return;
+    defer p.done();
+    const m = p.mount();
+    const f = m.fs.sync orelse return;
+    return f(m.fs.ctx);
+}
+
 /// `Fs.sync` of every filesystem mounted (`sync`). False if one failed.
 pub fn syncAll() bool {
     var ok = true;
@@ -1291,7 +1306,7 @@ pub fn setMode(path: []const u8, mode: u16) Error!void {
 
 /// `setMode` of what the walk of `path` found (`walked`; null: by the
 /// path alone): `error.Stale` if the path names something else now
-/// (`actOn`).
+/// (`OfObject`).
 pub fn setModeWalked(path: []const u8, walked: ?*const Walked, mode: u16) ChangeError!void {
     return settle(setModeOnce, .{ path, walked, mode }, walked == null);
 }
@@ -1798,10 +1813,14 @@ noinline fn twoNamed(from: *const At, ow: ?*const Walked, gen_from: u64, to: *co
 /// the name, so that the cache of names lets go of the old file's handle.
 /// Nothing for any other file, and only a look in the cache: by what the
 /// walk of `path` found, if `walked` is given and still its mount's.
-/// The copy goes by the path, so a refusal (`error.Stale`) is made again
-/// as any call by the path (`settle`).
-pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) Error!void {
-    return byPath(settle(prepareWriteOnce, .{ path, walked, keep_data }, true));
+/// By a walk's answer, the filesystem is given the directory the walk
+/// found and what it found there (`named`), and copies only that, looked
+/// at under its own lock: `error.Stale` if the name names another by
+/// then, or the walk's directory is not where the path is (the caller
+/// walks again). Without, whatever the path names is copied, and a
+/// refusal is made again (`settle`).
+pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) ChangeError!void {
+    return settle(prepareWriteOnce, .{ path, walked, keep_data }, walked == null);
 }
 
 fn prepareWriteOnce(path: []const u8, walked: ?*const Walked, keep_data: bool) ChangeError!void {
@@ -1810,18 +1829,23 @@ fn prepareWriteOnce(path: []const u8, walked: ?*const Walked, keep_data: bool) C
     const at = heldFor(path, walked, &a, &answered) orelse return;
     defer at.done();
     const f = at.fs().copy_up orelse return;
+    // (Its mount gone since the walk: the path is another's now.)
+    if (walked != null and !answered) return stale();
     if (!answered) whatAt(&at, &.{}, &a);
     // (A file not in the cache, or with no cache, is asked of the
     // filesystem by `whatAt`; one it could not say is copied if it is to
     // be: `copy_up` finds out again.)
     if (!a.w.lower and a.w.kind != .unknown) return;
-    _ = beginChange(&at);
+    const gen = beginChange(&at);
+    var n: Name = .of(at.rest);
+    if (answered) named(&at, walked, gen, &n) catch |e| {
+        abandon(&at);
+        return e;
+    };
     defer endChange(&at);
-    // By the path, with nothing expected there: whatever the path names
-    // now is copied, if it is a lower layer's, and the caller then asks
-    // for its node by the path (the data's way, which goes by the object
-    // with the calls through a descriptor).
-    const n: Name = .of(at.rest);
+    // The caller then asks for the copy's node by the path (the data's
+    // way, which goes by the object with the calls through a
+    // descriptor).
     return f(at.fs().ctx, &n, keep_data) catch |e| refused(e);
 }
 
@@ -1886,25 +1910,62 @@ fn setTimesOnce(path: []const u8, walked: ?*const Walked, atime: ?i64, mtime: ?i
     try c.begin(path, walked);
     defer c.end();
     if (c.at.fs().set_times) |f| return f(c.at.fs().ctx, &c.name, atime, mtime) catch |e| refused(e);
-    const node = (if (c.w) |found| lookupWalked(path, found) else lookup(path)) orelse return error.ReadOnly;
+    const node = (if (c.w) |found| try fileWalked(path, found) else lookup(path)) orelse return error.ReadOnly;
     defer release(&node);
     return setTimes(&node, atime, mtime);
 }
 
 /// Make the file `path` names, which its walk found (`walked`), exactly
 /// `size` bytes (`truncate`): a file of a read-only layer copied first
-/// (without its data if it is to be emptied), and `error.Stale` as
-/// `setModeWalked`. `error.NotFound` if it is no file.
+/// (without its data if it is to be emptied, `prepareWrite`), then the
+/// file the walk found cut, by its node (`fileWalked`), wherever its name
+/// is by then. `error.Stale` if what the walk found is not there to be
+/// cut (the caller walks again); `error.NotFound` if it is no file.
 pub fn truncateWalked(path: []const u8, walked: ?*const Walked, size: u64) ChangeError!void {
     var w = walked;
     {
-        const at = try actOn(path, &w);
-        at.done();
+        const at = atFor(path, &w) orelse return error.NotFound;
+        defer at.done();
+        if (walked != null and w == null) return stale();
+        // A filesystem that goes by the path, whose handles are used
+        // again: the name is looked at here, as its changes are.
+        if (at.fs().root == 0 and !stillFoundBy(&at, w, at.slot.gen.load(.seq_cst))) return stale();
     }
     try prepareWrite(path, w, size != 0);
-    const node = (if (w) |found| lookupWalked(path, found) else lookup(path)) orelse return error.NotFound;
+    // (A file copied from a read-only layer just now: its copy is what
+    // the path names, asked for by it.)
+    if (w) |found| if (found.lower) {
+        w = null;
+    };
+    const node = (if (w) |found| try fileWalked(path, found) else lookup(path)) orelse return error.NotFound;
     defer release(&node);
     return truncate(&node, size);
+}
+
+/// The node of the file the walk of `path` found (`walked`), to act on
+/// it: by its handle wherever the filesystem's handles name one thing
+/// for as long as it is mounted (`Fs.root` not 0), whatever changed
+/// since the walk, as Linux acts on the inode its walk found; the name
+/// may have been renamed or a directory above it moved meanwhile. A file
+/// that has no handle there any more (removed) is `error.Stale`, and the
+/// caller walks again. Elsewhere (a filesystem whose handles are used
+/// again, a file of a read-only layer, a walk that could not say) as
+/// `lookupStill`.
+pub fn fileWalked(path: []const u8, walked: *const Walked) error{Stale}!?Node {
+    // (Whether or not a change of a name was in progress beside the walk:
+    // the handle it found names that file, or nothing, all the same.)
+    if (walked.kind == .file and !walked.lower and !walked.generated and walked.handle != 0) {
+        if (atWalked(path, walked)) |at| {
+            defer at.done();
+            const fs = at.fs();
+            if (fs.root != 0) if (fs.node_of) |f| {
+                var node = f(fs.ctx, walked.handle, at.rest) orelse return stale();
+                node.dev = at.dev();
+                return node;
+            };
+        }
+    }
+    return lookupStill(path, walked);
 }
 
 /// Whether the filesystem the walk of `path` ended in can be changed
@@ -2855,19 +2916,6 @@ fn atFor(path: []const u8, walked: *?*const Walked) ?At {
     if (walked.*) |w| if (atWalked(path, w)) |at| return at;
     walked.* = null;
     return resolve(path);
-}
-
-/// `atFor` for a call that acts on what the walk found: `error.Stale` if
-/// that mount has gone, or the path names something else now
-/// (`stillFound`, as of now).
-fn actOn(path: []const u8, walked: *?*const Walked) ChangeError!At {
-    const given = walked.* != null;
-    const at = atFor(path, walked) orelse return error.NotFound;
-    if (given and walked.* == null or !stillFoundBy(&at, walked.*, at.slot.gen.load(.seq_cst))) {
-        at.done();
-        return stale();
-    }
-    return at;
 }
 
 /// `stillFound`, and true without a walk's answer.

@@ -2288,6 +2288,65 @@ test "the VFS copies a file of the image up before it is changed, by the mark th
     try expect(k.untouched());
 }
 
+test "a file of the image opened for writing: what the walk found is copied up, or nothing" {
+    var u: @import("names_test.zig").Using = undefined;
+    try u.start();
+    defer u.done();
+    const k = try Stack.make();
+    defer k.deinit();
+    vfs.mountRoot(k.fs);
+    var out: [256]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    var walked: vfs.Walked = undefined;
+    var buf: [64]u8 = undefined;
+
+    // The image's file the walk found is taken away and another put at
+    // its name before the copy: the overlay refuses it under its lock,
+    // and neither the new file nor the image's is copied for it.
+    _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &walked, false, null);
+    try expect(walked.kind == .file and walked.lower);
+    {
+        const n = try vfs.create("/etc/new");
+        defer vfs.release(&n);
+        _ = try vfs.write(&n, 0, "new\n");
+    }
+    try vfs.rename("/etc/new", "/etc/motd");
+    try expectError(error.Stale, vfs.prepareWrite("/etc/motd", &walked, true));
+    // A file renamed over another of the image the same way: refused.
+    _ = try vfs.walk(&out, &scratch, "/etc/passwd", true, null, &walked, false, null);
+    try expect(walked.kind == .file and walked.lower);
+    try vfs.rename("/etc/motd", "/etc/passwd");
+    try expectError(error.Stale, vfs.prepareWrite("/etc/passwd", &walked, true));
+    try expectError(error.Stale, vfs.truncateWalked("/etc/passwd", &walked, 0));
+    {
+        const n = vfs.lookup("/etc/passwd").?;
+        defer vfs.release(&n);
+        try expectEqualStrings("new\n", buf[0..vfs.read(&n, 0, &buf)]);
+    }
+    // Walked again: what the walk finds is the state's, nothing to copy.
+    _ = try vfs.walk(&out, &scratch, "/etc/passwd", true, null, &walked, false, null);
+    try expect(walked.kind == .file and !walked.lower);
+    try vfs.prepareWrite("/etc/passwd", &walked, true);
+
+    // What the walk found, still there: copied up, its data kept, and
+    // cut by its walk's answer.
+    _ = try vfs.walk(&out, &scratch, "/usr/lib/libc.so", true, null, &walked, false, null);
+    try expect(walked.kind == .file and walked.lower);
+    try vfs.prepareWrite("/usr/lib/libc.so", &walked, true);
+    _ = try vfs.walk(&out, &scratch, "/usr/lib/libc.so", true, null, &walked, false, null);
+    try expect(!walked.lower);
+    _ = try vfs.walk(&out, &scratch, "/usr/bin/ls", true, null, &walked, false, null);
+    try expect(walked.lower);
+    try vfs.truncateWalked("/usr/bin/ls", &walked, 2);
+    {
+        const n = vfs.lookup("/usr/bin/ls").?;
+        defer vfs.release(&n);
+        try expectEqualStrings("ls", buf[0..vfs.read(&n, 0, &buf)]);
+    }
+    vfs.unmountAll();
+    try expect(k.untouched());
+}
+
 /// `path` as the VFS gives it to the overlay after a walk: the handle of
 /// the directory the name is in and of what the name names (0: nothing),
 /// both as the overlay says them now.

@@ -1539,15 +1539,16 @@ fn sysFtruncate(fd: u64, length: u64) u64 {
 /// the volume is mounted again; `docs/persistence.md`). A file kept in
 /// memory only (the image, `/tmp`) has nothing to put anywhere, nor has a
 /// directory of theirs; a directory of a filesystem on a disk is put on
-/// the medium with what is in it (`vfs.syncAt`: for myfs, a commit).
+/// the medium with what is in it (`vfs.syncHeld`: for myfs, a commit):
+/// the filesystem it was opened in, wherever it is renamed to, and one
+/// removed since too (its removal is put there), as Linux's.
 fn sysFsync(fd: u64, data_only: bool) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind == .directory) {
         const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
         defer dir.deinit();
-        // (A removed directory has nothing left to put anywhere.)
-        if (!dir.gone) vfs.syncAt(dir.text) catch |e| return vfsError(e);
+        vfs.syncHeld(of.dir.?, dir.text) catch |e| return vfsError(e);
         return 0;
     }
     if (of.kind != .file) return 0;
@@ -1653,13 +1654,28 @@ fn changeError(e: vfs.ChangeError) u64 {
 
 /// `f(args, by_path)` made until it gives something else than `STALE`,
 /// at most `TRIES` times, the last with `by_path` (when it hands the VFS
-/// no walk's answer and cannot be refused).
+/// no walk's answer and cannot be refused). A try that found nothing
+/// (`ENOENT`, `ENOTDIR`) while a directory was renamed or removed beside
+/// it is made again too: the name may have been asked for by a path a
+/// directory above it had left. The last try is walked and made with no
+/// move of a directory beside it (`vfs.dirs.movesLock`; one the call
+/// makes itself, a `rename` of a directory or an `rmdir`, is announced
+/// under it), so its path is the one the walk found all along, as
+/// `madeTries`' is.
 fn walkedTries(comptime f: anytype, args: anytype) u64 {
     for (0..TRIES - 1) |_| {
+        const seen = vfs.dirs.seen();
         const r = @call(.never_inline, f, args ++ .{false});
-        if (r != STALE) return r;
+        if (r == STALE) continue;
+        if ((r == err(.NOENT) or r == err(.NOTDIR)) and !vfs.dirs.steady(seen)) {
+            vfs.dirs.awaitMoves();
+            continue;
+        }
+        return r;
     }
     vfs.noteByPath();
+    vfs.dirs.movesLock();
+    defer vfs.dirs.movesUnlock();
     return @call(.never_inline, f, args ++ .{true});
 }
 
@@ -1853,7 +1869,9 @@ fn renamed(old: []const u8, new: []const u8, is_dir: bool) void {
 /// bit dropped for a caller outside the file's group without
 /// `CAP_FSETID`. The rule is decided by the object changed: the open
 /// file's node, a held directory with no rename of a directory beside
-/// (`vfs.dirs.movesLock`), a terminal's node by its number.
+/// (`vfs.dirs.movesLock`), a terminal's node by its number. A directory
+/// removed since it was opened is changed where it is kept
+/// (`changeGoneDir`), as Linux changes the inode of one.
 fn sysFchmod(fd: u64, mode: u64) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
@@ -1871,7 +1889,7 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
             defer vfs.dirs.movesUnlock();
             const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
             defer dir.deinit();
-            if (dir.gone) return err(.NOENT);
+            if (dir.gone) return changeGoneDir(of.dir.?, dir.text, .{ .mode = mode });
             vfs.setModeChecked(dir.text, null, chmodDecision(&mode)) catch |e| return byPathError(e);
             kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
             return 0;
@@ -2032,7 +2050,7 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
             defer vfs.dirs.movesUnlock();
             const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
             defer dir.deinit();
-            if (dir.gone) return err(.NOENT);
+            if (dir.gone) return changeGoneDir(of.dir.?, dir.text, .{ .owner = .{ uid, gid } });
             if (!vfs.isWritablePath(dir.text)) return err(.ROFS);
             const asked = [2]u64{ uid, gid };
             vfs.setOwnerChecked(dir.text, null, false, chownDecision(&asked)) catch |e| return byPathError(e);
@@ -2071,6 +2089,71 @@ fn ownerChange(now: [2]u32, uid: u64, gid: u64) ?[2]?u32 {
     const new_gid: ?u32 = if (change[1]) |g| (if (g != now[1]) g else null) else null;
     if (!proc.viewAllowsOwner(new_uid, new_gid)) return null;
     return change;
+}
+
+/// What `fchmod`, `fchown` or `futimens` asks of a directory that is no
+/// more (`changeGoneDir`).
+const GoneChange = union(enum) {
+    mode: u64,
+    /// The user and group asked (`-1`: as it is).
+    owner: [2]u64,
+    /// The access and modification times (null: as it is).
+    times: [2]?i64,
+};
+
+/// `GoneChange` of the directory `d`, removed (its path was `was_at`),
+/// on what is kept of it (`vfs.dirs.changeLast`), as Linux changes the
+/// inode of a removed directory still open: decided by Linux's rules on
+/// its mode and owner as kept, and made only if they are still that by
+/// the time it is made (else decided again). Its change time is now.
+/// The system call's result.
+fn changeGoneDir(d: *vfs.Dir, was_at: []const u8, asked: GoneChange) u64 {
+    const Change = struct {
+        /// What the change was decided by (made up as `fstat` makes it,
+        /// if nobody noted it), and what it sets.
+        by: abi.Stat,
+        to: abi.Stat,
+
+        fn apply(ctx: *anyopaque, last: *[vfs.dirs.LAST]u8, noted: bool) bool {
+            const c: *const @This() = @ptrCast(@alignCast(ctx));
+            const st: *abi.Stat = @ptrCast(@alignCast(last));
+            if (!noted) st.* = c.by;
+            if (st.mode != c.by.mode or st.uid != c.by.uid or st.gid != c.by.gid) return false;
+            st.mode = c.to.mode;
+            st.uid = c.to.uid;
+            st.gid = c.to.gid;
+            st.atime = c.to.atime;
+            st.mtime = c.to.mtime;
+            st.ctime = c.to.ctime;
+            return true;
+        }
+    };
+    const now: i64 = @intCast(kclock.wallNanos());
+    while (true) {
+        var c: Change = undefined;
+        statGoneDir(d, was_at, &c.by);
+        c.to = c.by;
+        const attrs: vfs.Attrs = .{ .mode = @truncate(c.by.mode & 0o7777), .uid = c.by.uid, .gid = c.by.gid };
+        switch (asked) {
+            .mode => |m| {
+                const bits = modeChange(attrs, m) catch |e| return vfsError(e);
+                c.to.mode = abi.S.IFDIR | bits;
+            },
+            .owner => |o| {
+                const change = ownerChange(.{ attrs.uid, attrs.gid }, o[0], o[1]) orelse return err(.PERM);
+                if (change[0]) |u| c.to.uid = u;
+                if (change[1]) |g| c.to.gid = g;
+            },
+            .times => |t| {
+                if (t[0] == null and t[1] == null) return 0; // (nothing to change, as Linux's)
+                if (t[0]) |a| c.to.atime = timeSpecOf(a);
+                if (t[1]) |m| c.to.mtime = timeSpecOf(m);
+            },
+        }
+        c.to.ctime = timeSpecOf(now);
+        // (Gone for good: never null here.)
+        if (vfs.dirs.changeLast(d, &c, Change.apply) orelse true) return 0;
+    }
 }
 
 /// `umask`: set the calling process's creation mask, return the old one.
@@ -3036,7 +3119,7 @@ noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64,
         // Another thread made it between the look and now: opened as it
         // is, its mode and owner the other's (as on Linux).
         error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else blk: {
-            if (access != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return vfsError(e2);
+            if (access != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return byPathError(e2);
             made = false;
             break :blk vfs.lookup(path) orelse return err(.NOENT);
         },
@@ -3240,27 +3323,33 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
 /// `/proc/self/exe`).
 ///
 /// `walked`: the path was found to name a file of its filesystem by its
-/// walk, whose node is asked for by what the walk found (null if it was
+/// walk, whose node is the file the walk found (`vfs.fileWalked`: by its
+/// handle where that lasts, wherever its name is by then; null if it was
 /// removed just now); null: what it names is asked (`fileAt`). `AGAIN` if
-/// the node was asked for by the path and the directory the walk found
-/// the file in is not the one the path names by then (`vfs.lookupStill`),
-/// unless the caller keeps directories where they are (`sure`).
+/// what the walk found is not there any more (removed, or asked for by
+/// the path and the directory the walk found it in is not the one the
+/// path names by then), unless the caller keeps directories where they
+/// are (`sure`): then it is asked for by the path, which names what the
+/// walk found but for a file renamed over it meanwhile.
 noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, sure: bool, opened: *OpenFile) ?u64 {
     const access = flags & abi.O.ACCMODE;
     // A file of the image, under the state laid over it, is copied to the
-    // state first (its data too, unless it is to be emptied); after that,
-    // what the walk found is not what the path names.
+    // state first (its data too, unless it is to be emptied): the one the
+    // walk found, as the overlay looks under its lock. After that, what
+    // the walk found is not what the path names.
     var w = walked;
     if (access != abi.O.RDONLY) {
-        vfs.prepareWrite(path, walked, flags & abi.O.TRUNC == 0) catch |e| return vfsError(e);
+        vfs.prepareWrite(path, if (sure) null else walked, flags & abi.O.TRUNC == 0) catch |e| switch (e) {
+            error.Stale => return AGAIN,
+            else => |other| return vfsError(other),
+        };
         if (walked) |found| if (found.lower) {
             w = null;
         };
     }
-    const node = if (w) |found| (vfs.lookupStill(path, found) catch {
-        // (Not so on the last try, with the moves held off.)
-        return if (sure) err(.NOENT) else AGAIN;
-    }) else fileAt(path);
+    const node = if (w) |found| (vfs.fileWalked(path, found) catch
+        // (On the last try, with the moves held off: by the path.)
+        if (sure) fileAt(path) else return AGAIN) else fileAt(path);
     opened.node = node orelse return err(.NOENT);
     if (access != abi.O.RDONLY and !vfs.isWritable(&opened.node)) {
         vfs.release(&opened.node);
@@ -4269,16 +4358,43 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
         atime = pick.one(ts[0], now) catch return err(.INVAL);
         mtime = pick.one(ts[1], now) catch return err(.INVAL);
     }
-    // A null path: the descriptor itself (`futimens`).
-    if (path_ptr == 0) {
-        const of = getFile(dirfd) orelse return err(.BADF);
-        defer putFile(of);
-        if (of.kind != .file or of.generated != null) return err(.ROFS);
-        vfs.setTimes(&of.node, atime, mtime) catch |e| return vfsError(e);
-        if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
-        return 0;
+    // A null path, or an empty one with `AT_EMPTY_PATH`: the descriptor
+    // itself (`futimens`).
+    if (path_ptr == 0) return futimens(dirfd, atime, mtime);
+    if (flags & abi.AT_EMPTY_PATH != 0) {
+        var first: [1]u8 = undefined;
+        uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
+        if (first[0] == 0) return futimens(dirfd, atime, mtime);
     }
     return walkedTries(utimensTry, .{ dirfd, path_ptr, atime, mtime, flags });
+}
+
+/// `utimensat` of the descriptor `fd` itself: an open file's node; an
+/// open directory where it is now, with no rename of a directory beside
+/// (`vfs.dirs.movesLock`), or where it is kept once it was removed
+/// (`changeGoneDir`), as Linux sets the times of the inode.
+fn futimens(fd: u64, atime: ?i64, mtime: ?i64) u64 {
+    const of = getFile(fd) orelse return err(.BADF);
+    defer putFile(of);
+    switch (of.kind) {
+        .file => {
+            if (of.generated != null) return err(.ROFS);
+            vfs.setTimes(&of.node, atime, mtime) catch |e| return vfsError(e);
+            if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
+            return 0;
+        },
+        .directory => {
+            vfs.dirs.movesLock();
+            defer vfs.dirs.movesUnlock();
+            const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
+            defer dir.deinit();
+            if (dir.gone) return changeGoneDir(of.dir.?, dir.text, .{ .times = .{ atime, mtime } });
+            vfs.setTimesAt(dir.text, atime, mtime) catch |e| return vfsError(e);
+            kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
+            return 0;
+        },
+        else => return err(.ROFS),
+    }
 }
 
 fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, by_path: bool) u64 {

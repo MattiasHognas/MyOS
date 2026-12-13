@@ -570,6 +570,22 @@ pub fn main() noreturn {
     expect(openAt(CWD, ".", O.WRONLY) == lib.err(.ISDIR) and openAt(dot, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 69);
     _ = lib.close(dot);
     _ = lib.close(dot_fd);
+    // Changed as Linux changes the inode of a removed directory: its mode,
+    // owner and times, which `fstat` of it and `stat(".")` (the working
+    // directory, another object of it) then say; and synced.
+    expect(lib.syscall(Sys.fchmod, gfd, 0o700, 0) == 0, 75);
+    expect((fstat(gfd) orelse fail(75)).mode == S.IFDIR | 0o700 and (stat(".") orelse fail(75)).mode == S.IFDIR | 0o700, 75);
+    expect(lib.syscall(Sys.fchown, gfd, std.math.maxInt(u32), std.math.maxInt(u32)) == 0, 76);
+    expect(lib.syscall(Sys.fchown, gfd, was.uid, was.gid) == 0 and (fstat(gfd) orelse fail(76)).uid == was.uid, 76);
+    expect(lib.syscall(Sys.fsync, gfd, 0, 0) == 0, 77);
+    const times = [2]abi.TimeSpec{ .{ .sec = 1000, .nsec = 5 }, .{ .sec = 2000, .nsec = 7 } };
+    expect(lib.syscall6(Sys.utimensat, gfd, 0, @intFromPtr(&times), 0, 0, 0) == 0, 78);
+    const timed = fstat(gfd) orelse fail(78);
+    expect(timed.atime.sec == 1000 and timed.atime.nsec == 5 and timed.mtime.sec == 2000 and timed.mtime.nsec == 7, 78);
+    expect((stat(".") orelse fail(78)).mtime.sec == 2000, 78);
+    // An empty path with `AT_EMPTY_PATH` is the descriptor too: now.
+    expect(lib.syscall6(Sys.utimensat, gfd, @intFromPtr(""), 0, abi.AT_EMPTY_PATH, 0, 0) == 0, 79);
+    expect((fstat(gfd) orelse fail(79)).mtime.sec > 2000 and (fstat(gfd) orelse fail(79)).mode == S.IFDIR | 0o700, 79);
     // A directory made where it was is another: nothing is made in it
     // through the removed one.
     expect(mkdir(at(0, "/gone")) == 0, 59);

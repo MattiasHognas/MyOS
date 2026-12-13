@@ -405,6 +405,13 @@ fn dumpThread(comptime print: fn (comptime []const u8, anytype) void, t: *const 
         if (t.wait_queue != null) ", on a wait queue" else "",
         if (t.wake_pending) ", a wake pending" else "",
     });
+    dumpStack(print, t);
+}
+
+/// For a panic or a hang's report: where `t`, which is not running, is
+/// in the kernel, from its saved stack. Nothing for one that is on a
+/// CPU (`otherCpusReport` says where those are) or has ended.
+pub fn dumpStack(comptime print: fn (comptime []const u8, anytype) void, t: *const Thread) void {
     if (t.on_cpu or t.state == .dead) return;
     // The saved stack: r15 r14 r13 r12 rbp rbx, then the return address
     // into `switchTo`'s caller (`context.zig`).

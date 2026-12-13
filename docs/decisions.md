@@ -1713,6 +1713,38 @@ A decision that is changed is changed here too, with the date and why.
   (`walk_test.zig`: another directory put where the walk's was is
   never taken for it; the in-kernel case of `openat`'s last try).
 
+- **The calls after the walk act on what it found, and on a directory
+  that is no more** (2026-12-13; FS-109). A file opened or cut
+  (`open`, `O_TRUNC`, `truncate`, and `utimensat` where its filesystem
+  sets times by the node) is the file the walk found, by its handle
+  where the filesystem's handles name one thing while it is mounted
+  (`vfs.fileWalked`), wherever its name has gone since, as Linux acts on
+  the inode its walk found; before, a change of a name in the mount had
+  it asked for by the path again, and `truncate` had the VFS look at
+  the name first. A file of the image is copied up only if it is what
+  the walk found, which the overlay looks at under its lock
+  (`vfs.prepareWrite` gives it the walk's directory and handle);
+  `error.Stale` else, and the call walks again. The calls that act on a
+  name (`unlink`, `rmdir`, `rename`, `link`, `chmod`, `chown`,
+  `utimensat`, `truncate`) are made again when they found nothing while
+  a directory moved beside them, and their last try is walked and made
+  with no move of a directory beside it, as `mkdir`'s; a `rename` of a
+  directory or an `rmdir` in it is announced under that lock
+  (`dirs.Env.moves_mine`). Before, such a call was `ENOENT` once where
+  a directory above was renamed between its walk and the change. And
+  `fchmod`, `fchown` and `futimens` of a directory removed since it was
+  opened change what is kept of it (`dirs.changeLast`, in every object
+  of it alike: `fstat` through each says the new mode), by Linux's
+  rules on its kept mode and owner; `fsync` of it syncs the filesystem
+  it was in, by the mount it was opened in (`vfs.syncHeld`), as Linux's
+  all return 0 there (checked on Linux 7.3, tmpfs) where these were
+  `ENOENT`. Chosen over taking each such answer as the path's error: the
+  object is there, and a program that holds it acts on it (`walk_test`:
+  a directory above renamed, the file cut and opened where it is now,
+  and a rename racing `unlinkat`, `openat` and `truncate` through a
+  held directory, none of the opens refused; `overlay_test`: what the
+  walk found copied up, or nothing; `dirs_test`; `dirobj.zig`).
+
 - **A directory over a whiteout is made with its mode and owner**
   (2026-12-13). `mkdir` through the overlay where a lower layer's name
   was taken away made the opaque directory on the top 0755 and root's,
