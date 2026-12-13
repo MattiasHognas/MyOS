@@ -394,6 +394,11 @@ pub const Sys = struct {
     /// `close_range(first, last, flags) -> 0`: close (or mark
     /// close-on-exec) the descriptors from `first` to `last`.
     pub const close_range = 436;
+    /// `pidfd_open(pid, flags) -> fd`: a descriptor for the process `pid`;
+    /// `pidfd_send_signal(pidfd, sig, info, flags) -> 0`: a signal sent
+    /// through one.
+    pub const pidfd_open = 434;
+    pub const pidfd_send_signal = 424;
     /// MyOS's own, above every Linux number (Linux will not come near
     /// it): `myos_view(paths, count)` narrows the caller's view of the
     /// filesystem to `count` absolute paths (`view.zig`).
@@ -1288,6 +1293,8 @@ pub const P = struct {
     pub const PGID = 2;
     pub const PIDFD = 3;
 };
+/// `pidfd_open`'s flag: the descriptor's `O_NONBLOCK`.
+pub const PIDFD_NONBLOCK = 0o4000;
 /// `si_code` of a `SIGCHLD` report (`waitid`).
 pub const CLD = struct {
     pub const EXITED = 1;

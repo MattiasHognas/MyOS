@@ -1753,3 +1753,17 @@ A decision that is changed is changed here too, with the date and why.
   other makers over a whiteout (a file, a FIFO, a device's node) go
   through the top's own, which take the whiteout's place with what they
   are given; a link has no owner of its own anywhere yet.
+
+- **A pidfd holds a handle of the process, not the process** (2026-12-13;
+  PROG-5). `pidfd_open`, `CLONE_PIDFD`, `pidfd_send_signal` and
+  `waitid(P_PIDFD)` as Linux 6.1, the version MyOS says it is: no
+  `PIDFD_THREAD`, no flags to `pidfd_send_signal`, no `POLLHUP` once
+  the process was collected. The descriptor holds a small handle
+  (`pidfd.zig`) that the process points to and that points back at
+  the process until its structure is freed, so a descriptor kept open
+  keeps no process structure and is never the way to another process:
+  IDs are never given twice here, and the handle goes by the structure,
+  not the number. Chosen over a reference to the process itself, which
+  would keep a collected process in the list that `kill` and `/proc`
+  look in. GLib's watch of a child takes the pidfd and installs no
+  `SIGCHLD` handler (the `userland` scenario, `glib-child-watch`).

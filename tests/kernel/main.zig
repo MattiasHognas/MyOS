@@ -1687,6 +1687,19 @@ fn queuedSignals() TestError!void {
     try expectFootprint(memory);
 }
 
+/// pidfds from ring 3: a child waited for and signalled through its
+/// descriptor and no later one, `CLONE_PIDFD`; nothing left behind (the
+/// handles go with their processes and descriptors).
+fn pidfds() TestError!void {
+    _ = helpers.runProgram("/test/pidfd"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/pidfd") orelse return error.Failed;
+    if (code != 0) report("/test/pidfd failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/pidfd"));
+    try expectFootprint(memory);
+}
+
 /// Every system call from ring 3 with arguments whose result Linux
 /// documents: mostly the error numbers.
 fn documentedErrors() TestError!void {
@@ -5456,6 +5469,7 @@ fn runCases() noreturn {
         .{ .name = "debug exception with the user GS base in ring 0", .func = debugTrapEntry },
         .{ .name = "FS and GS base set by the program itself (FSGSBASE)", .func = fsgsbase },
         .{ .name = "fork, vfork, clone of a process, wait4 (ring 3)", .func = forkWait, .fxsave = true },
+        .{ .name = "pidfds: a child waited for with poll, epoll and waitid, signalled through its descriptor and never a later one, CLONE_PIDFD (ring 3)", .func = pidfds },
         .{ .name = "job control: stop, continue, the terminal's background (ring 3)", .func = jobControl },
         .{ .name = "pseudo-terminals: master and slave, the controlling terminal, hang-up, a shell (ring 3)", .func = pseudoTerminals },
         .{ .name = "every system call's documented errors (ring 3)", .func = documentedErrors },

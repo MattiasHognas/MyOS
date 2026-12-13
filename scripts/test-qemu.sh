@@ -2063,6 +2063,11 @@ run_scenario() {
                 expect_line '^dbus-daemon ok [1-9][0-9]* not-ok 0$'
                 expect_line '^dbus-uid-test=0$'
                 expect_line '^dbus-uid ok [1-9][0-9]* not-ok 0$'
+                # GLib's watch of a child (the GLib the install brought):
+                # through a pidfd, polled and collected by it, with no
+                # SIGCHLD handler, which GLib installs only without one.
+                expect_line '^glib-child-watch pidfd=1 sigchld=default status=7$'
+                expect_line '^glib-child-watch=0$'
                 grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"
                 grep -q '^serve: 200 /file/debian/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's InRelease from the host ($serve_log)"
                 grep -Eq '^serve: 200 /file/debian/dists/trixie/main/binary-amd64/by-hash/SHA256/[0-9a-f]{64} ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's index by its checksum from the host ($serve_log)"

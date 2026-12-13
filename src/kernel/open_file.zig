@@ -71,6 +71,8 @@ pub const OpenFile = struct {
     socket: *@import("socket.zig").Socket = undefined,
     /// The pseudo-terminal, for its two ends.
     pty: *@import("pty.zig").Pty = undefined,
+    /// The process, for a pidfd (`pidfd.zig`): its handle, held.
+    pidfd: *@import("pidfd.zig").Handle = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -194,6 +196,9 @@ pub const Kind = enum {
     /// `/dev/ptmx` and `/dev/pts/<n>`.
     pty_master,
     pty_slave,
+    /// A process (`pidfd_open`, `CLONE_PIDFD`): signalled and waited for
+    /// through it, readable once it has ended (`pidfd.zig`).
+    pidfd,
 };
 
 /// A node for a file that is `text` in memory, numbered `ino` (not where
@@ -239,6 +244,7 @@ pub fn destroy(of: *OpenFile) void {
         .pty_master => @import("pty.zig").closeMaster(of.pty),
         .pty_slave => @import("pty.zig").closeSlave(of.pty),
         .epoll => epoll.destroyEpoll(of.epoll),
+        .pidfd => @import("pidfd.zig").put(of.pidfd),
         .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd => {},
     }
     freeContents(of);

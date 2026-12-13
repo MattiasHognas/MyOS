@@ -25,7 +25,7 @@ needed*.
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
-- The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17, PROG-5)
+- The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
@@ -966,9 +966,10 @@ Next free id: NET-27
 - [ ] **NET-24 The other end of a Unix-domain socket as a pidfd**:
   `SO_PEERPIDFD`, `SO_PASSPIDFD` and `SCM_PIDFD`, which newer systemd,
   D-Bus brokers and polkit ask before falling back to the process's
-  number (`SO_PEERCRED`, NET-19). Needs pidfds (`pidfd_open`, a
-  process kept by reference rather than by number), which MyOS has not
-  got; until then the options are `ENOPROTOOPT`.
+  number (`SO_PEERCRED`, NET-19). The pidfds are there (`pidfd.zig`:
+  the process kept by a handle, not by its number), so it is a pidfd
+  made for the peer and passed; until then the options are
+  `ENOPROTOOPT`.
   - *Done when*: a server gets a pidfd of its client that stays the
     client's after the client has ended and its number is given again.
 
@@ -1583,7 +1584,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-42
+Next free id: PROG-45
 
 *Planned*
 
@@ -1600,14 +1601,6 @@ Next free id: PROG-42
     on each clock) and is woken through `epoll`; two processes share
     a segment, which goes when it was removed and the last one let go;
     and LTP's cases for both that fit pass.
-- [ ] **PROG-5 pidfds**: `pidfd_open`, `pidfd_send_signal`,
-  `waitid(P_PIDFD)` and `CLONE_PIDFD` (newer glibc's `posix_spawn`,
-  GLib's watch of a child).
-  - Decided 2026-12-08: planned, with PROG-17 (it was "when a runtime
-    asks").
-  - *Done when*: a child is waited for through its descriptor with
-    `poll` and `waitid`, a signal sent through one reaches that process
-    and no later one with its number, and GLib's child watch uses it.
 
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS, what is left**:
   Debian's own `dpkg` and `apt` run as they are on the seed's tree, as
@@ -1920,6 +1913,31 @@ Next free id: PROG-42
   and so does Linux's `connect` and `sendmsg` of a socket with no name
   that has `SO_PASSCRED`, so its peer learns where it is (today it
   stays without one).
+- [ ] **PROG-42 `/proc/<pid>/fdinfo`, with a pidfd's `Pid` line**:
+  MyOS has no `fdinfo` directory. Linux's has a file for each
+  descriptor (`pos`, `flags`, `mnt_id`, `ino`, and what its kind adds);
+  a pidfd's says `Pid:` and `NSpid:` (-1 once the process was
+  collected), which glibc's `pidfd_getpid` reads (`EBADF` without the
+  file, so a program that asks gets no answer). Found with pidfds
+  (2026-12-13); when a program asks.
+- [ ] **PROG-43 `pidfd_send_signal` through a `/proc/<pid>` directory**:
+  Linux takes a descriptor of a process's directory in `/proc` as well
+  as a pidfd (`pidfd_to_pid`); here it is `EBADF`, as for any
+  descriptor that is no pidfd (`pidfd.zig`). Nor is `pidfd_getfd`
+  (Linux 5.6: a copy of another process's descriptor, `ENOSYS` here).
+  When a program asks. (What came after 6.1, `PIDFD_THREAD`, the
+  `PIDFD_SIGNAL_*` flags and `PIDFD_GET_INFO`, is not offered while
+  MyOS says it is 6.1.)
+- [ ] **PROG-44 `kill` of a process just collected**: once a parent
+  has waited for a child, the child's structure stays in the list of
+  processes until its thread is freed (a moment later, by the next
+  thread on that CPU), and `kill` of its ID meanwhile finds it as a
+  zombie and answers 0 where Linux answers `ESRCH`
+  (`process.signalPidInfo`; `/proc/<pid>` shows it too). A pidfd
+  already counts a process that has ended with nobody left to collect
+  it as gone (`pidfd.zig`); `kill` could ask the same, minding the
+  processes the kernel starts, which have no parent. Found with pidfds
+  (2026-12-13); when a program meets it.
 
 *Ideas, not plans* (the native ABI is Linux's, and there is one of it)
 
