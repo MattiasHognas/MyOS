@@ -1048,9 +1048,11 @@ mounted (`Fs.dev`: `/proc` 0:20, `/sys` 0:21, `/sys/fs/cgroup` 0:22,
 -xdev` and `mountpoint` go by. What a filesystem numbers not (a
 directory, link or FIFO in memory) is numbered by a
 hash of its path, the same in `stat` and in a listing, kept below 2^56.
-`/proc/mounts` and `/proc/self/mountinfo` are made from the mount table
-(`vfs.eachMount`: each mount's type, device and parent), the kernel's
-own among them; `/proc`'s files and directories are numbered by their
+`/proc/mounts` and `/proc/self/mountinfo` are made from the process's
+mount table (`vfs.eachMountIn`: each mount's type, device and parent),
+the kernel's own among them: a view's own table once a process in it
+mounted or unmounted, else the one it was made in, or the machine's
+(`mounttable.zig`, [decisions](decisions.md)); `/proc`'s files and directories are numbered by their
 handles (`procfs_core.Handle`).
 
 **Inode numbers that are no addresses.** No inode number is where a

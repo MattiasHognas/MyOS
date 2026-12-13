@@ -145,6 +145,7 @@ fn dirsMine(ctx: *anyopaque) bool {
 /// filesystems, as without a cache.
 pub fn init() void {
     vfs.useStripes(cpuNumber);
+    vfs.useTables(@import("process.zig").callerMountTable);
     vfs.dirs.use(.{ .gpa = heap.allocator, .ctx = &dirs_lock, .lock = lockDirs, .unlock = unlockDirs, .quiet = cpu.saveAndDisableInterrupts, .wake = cpu.restoreInterrupts, .moves_ctx = &moves_lock, .moves_lock = lockDirs, .moves_unlock = unlockDirs, .moves_mine = dirsMine });
     const total = pmm.totalPages();
     low_free = pagecache.defaultLimits().low_free;

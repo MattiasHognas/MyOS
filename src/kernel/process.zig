@@ -2519,6 +2519,19 @@ const Following = struct {
     }
 };
 
+/// The mount table of the caller (`vfs.useTables`): its process's view's
+/// (`view.tableOf`), the machine's for a process with no view and for
+/// the kernel's own threads.
+pub fn callerMountTable() *vfs.mounttable.Table {
+    return kview.tableOf(callerView());
+}
+
+/// The mount table of `p` (its `/proc/<pid>/mounts`): its view's, or the
+/// machine's. Stays while `p` does.
+pub fn mountTableOf(p: *Process) *vfs.mounttable.Table {
+    return kview.tableOf(@atomicLoad(?*kview.View, &p.view, .acquire));
+}
+
 /// The calling process's view (null: a kernel thread's, or all of it).
 fn callerView() ?*kview.View {
     const p = thread.current().process orelse return null;

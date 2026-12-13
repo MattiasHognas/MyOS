@@ -9746,9 +9746,15 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// set-group-ID bits of its files count for nothing at `execve`, and
 /// `/proc/mounts` says `nosuid`), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
-/// looked at. Only with `CAP_SYS_ADMIN` (as Linux) and no view (`EPERM`):
-/// mounts are seen by every process, so one in a
-/// view (`view.zig`) could change what others see. `ENOTBLK` for a source
+/// looked at. Only with `CAP_SYS_ADMIN` (as Linux; `EPERM`). The mount is
+/// in the caller's table (`vfs.mountOwned`): a process in a view mounts
+/// into a table of the view's own, made a copy of the one it saw at its
+/// first mount or unmount (`view.ownTable`), so what it mounts is seen in
+/// that view alone; one with no view, into the machine's. In a view, a
+/// block device is one the view shows (its node is walked as any path),
+/// and `devtmpfs` and `devpts` only if the view shows all of `/dev` or
+/// `/dev/pts` (`EPERM` else: each would show the nodes the view hides,
+/// at another place). `ENOTBLK` for a source
 /// that is no block device's node, `ENOENT` for none there, `ENXIO` for
 /// a node of a number no device has, `EBUSY` for a device or
 /// directory that has a filesystem mounted, `EINVAL` for a device that
@@ -9757,13 +9763,14 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// for `target`.
 fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
     _ = data;
-    if (mayNotPrivileged(.sys_admin)) |e| return e;
+    if (mayMount()) |e| return e;
     var text: [64]u8 = undefined;
     const type_len = uaccess.copyStringFromUser(&text, type_ptr) catch |e| return switch (e) {
         error.Fault => err(.FAULT),
         error.TooLong => err(.NODEV),
     };
     const kind = std.meta.stringToEnum(MountType, text[0..type_len]) orelse return err(.NODEV);
+    if (mayMountKind(kind)) |e| return e;
     // The magic number old programs put in the high half is ignored.
     const bits = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
@@ -9789,6 +9796,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     // `MS_NOSUID` is kept with the mount (`vfs.nosuidAt`); the other
     // flags taken change nothing.
     const mount_flags: vfs.MountFlags = .{ .nosuid = bits & abi.MS.NOSUID != 0 };
+    ownCallerTable();
     if (device) |d| return mountAs(kind, d.name, target.text, read_only, mount_flags);
     devtmpfs.mountAt(target.text, kernelFs(kind), mount_flags) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
@@ -9858,27 +9866,83 @@ noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, rea
 /// `EBUSY` while a file of it is open; `EINVAL` for a directory nothing
 /// was mounted at by `mount` (the kernel's own mounts, the root and
 /// `/tmp`, stay) and for flags other than `UMOUNT_NOFOLLOW` (no forcing,
-/// detaching or expiring); `EPERM` as for `mount`.
+/// detaching or expiring); `EPERM` as for `mount`. Out of the caller's
+/// table (`mount`): in a view, a mount it saw in the table of the view
+/// it was made from (or the machine's) goes from a copy of the view's
+/// own, and stays where else it is, the kernel's own too
+/// (`unmountInView`); `EBUSY` for one with a directory of
+/// it held or a file of it open by any process (which table's process
+/// holds it is not known), or with another mounted below it in the
+/// caller's table.
 fn sysUmount2(target_ptr: u64, flags: u64) u64 {
     // A place the caller's view shows by a move (`chroot`, `pivot_root`):
     // the view's, not the machine's.
     if (thread.current().process) |p| if (unmountMoved(p, target_ptr, flags)) |r| return r;
-    if (mayNotPrivileged(.sys_admin)) |e| return e;
+    if (mayMount()) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW) != 0) return err(.INVAL);
     var target = switch (Path.fromFollowing(CWD, target_ptr, flags & abi.UMOUNT.NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer target.deinit();
+    ownCallerTable();
     fatfs.unmount(target.text) catch |e| switch (e) {
         error.Busy => return err(.BUSY),
         // Not a volume's: the kernel's own filesystem mounted there?
         error.NotMounted => devtmpfs.unmountAt(target.text) catch |e2| return switch (e2) {
             error.Busy => err(.BUSY),
-            error.NotMounted => if (named(target.text) == .none) missing(target.text, &target.walked) else err(.INVAL),
+            error.NotMounted => if (unmountInView(target.text)) |r| r else if (named(target.text) == .none) missing(target.text, &target.walked) else err(.INVAL),
         },
     };
     return 0;
+}
+
+/// In a view, a mount of the kernel's own (`/proc`, `/sys`, `/dev`,
+/// `/tmp`), which the machine's table keeps, out of the view's table
+/// alone (`vfs.unmountShared`), as Linux's `umount` in a mount namespace
+/// of its own; null for none such there.
+fn unmountInView(target: []const u8) ?u64 {
+    const p = thread.current().process orelse return null;
+    if (@atomicLoad(?*kview.View, &p.view, .acquire) == null) return null;
+    vfs.unmountShared(target) catch |e| return switch (e) {
+        error.Busy => err(.BUSY),
+        error.NotMounted => null,
+    };
+    return 0;
+}
+
+/// `EPERM` unless the calling thread may mount and unmount in its
+/// table: with `CAP_SYS_ADMIN`, in a view or not (`sysMount`). The
+/// mounts no table holds any more are taken apart first, where nothing
+/// holds them (`vfs.reapGone`: a view whose last process ended took its
+/// table with it).
+noinline fn mayMount() ?u64 {
+    const me = thread.current();
+    if (me.process == null) return err(.NOSYS);
+    if (!kcred.capable(&me.cred, .sys_admin)) return err(.PERM);
+    _ = vfs.reapGone();
+    return null;
+}
+
+/// `EPERM` for a mount of `kind` that would show, in the caller's view,
+/// nodes the view hides: `devtmpfs` and `devpts` in a view that does not
+/// show all of `/dev` or `/dev/pts`.
+fn mayMountKind(kind: MountType) ?u64 {
+    const home = switch (kind) {
+        .devtmpfs => "/dev",
+        .devpts => "/dev/pts",
+        else => return null,
+    };
+    const p = thread.current().process orelse return null;
+    const v = @atomicLoad(?*kview.View, &p.view, .acquire);
+    return if (kview.covers(v, home)) null else err(.PERM);
+}
+
+/// The caller's view given a mount table of its own (`view.ownTable`)
+/// before it mounts or unmounts: what it changes is seen in it alone.
+fn ownCallerTable() void {
+    const p = thread.current().process orelse return;
+    if (@atomicLoad(?*kview.View, &p.view, .acquire)) |v| kview.ownTable(v);
 }
 
 /// `EPERM` unless the calling process may do a privileged machine or
@@ -9960,8 +10024,8 @@ fn sysMlock(addr: u64, len: u64, flags: u64, on: bool) u64 {
 }
 
 /// `sethostname` and `setdomainname`: the machine's name `which`
-/// (`uts.zig`), for a thread with `CAP_SYS_ADMIN` and no view, as
-/// `mount` (`EPERM`); `EINVAL` for a length above 64; `EFAULT`.
+/// (`uts.zig`), for a thread with `CAP_SYS_ADMIN` and no view
+/// (`EPERM`: the name is the machine's); `EINVAL` for a length above 64; `EFAULT`.
 fn sysSetUtsName(which: uts.Which, ptr: u64, len: u64) u64 {
     if (mayNotPrivileged(.sys_admin)) |e| return e;
     if (len > uts.MAX) return err(.INVAL);

@@ -7,7 +7,8 @@
 //! answered from one line that only `mount` and `unmount` write
 //! (`Index.line`), whatever the table's size:
 //!
-//! - a **filter** of 256 bits: a mount point sets the bit its path's key
+//! - a **filter** of 256 bits (128 for a table of more than 24 slots,
+//!   whose tags take the room): a mount point sets the bit its path's key
 //!   says (`Key.bit`). A path whose bit is clear is no mount point, and
 //!   that is all a walk reads for it: one word.
 //! - a **tag** for each slot, a byte (`Key.tag`, never 0; 0: the slot has
@@ -79,6 +80,10 @@ pub fn Index(comptime slots: usize) type {
     return struct {
         const Self = @This();
         const WORDS = (slots + 7) / 8;
+        /// The filter's words: four, or two where the tags take more
+        /// than three (a table of more than 24 slots).
+        const FILTER = if (WORDS <= 3) 4 else 2;
+        const FILTER_MASK: u8 = FILTER * 64 - 1;
 
         /// What walks read: a cache line, written only when a mount
         /// comes or goes.
@@ -90,7 +95,7 @@ pub fn Index(comptime slots: usize) type {
         bits: [slots]u8 = @splat(0),
 
         const Line = struct {
-            filter: [4]std.atomic.Value(u64) = @splat(.init(0)),
+            filter: [FILTER]std.atomic.Value(u64) = @splat(.init(0)),
             tags: [WORDS]std.atomic.Value(u64) = @splat(.init(0)),
             live: std.atomic.Value(u32) = .init(0),
         };
@@ -103,7 +108,8 @@ pub fn Index(comptime slots: usize) type {
         /// False: no mount has the key (its path is no mount point).
         /// True: one may have; `next` says which slots to look at.
         pub inline fn mayHold(ix: *const Self, key: Key) bool {
-            return ix.line.filter[key.bit >> 6].load(.acquire) >> @as(u6, @truncate(key.bit)) & 1 != 0;
+            const b = key.bit & FILTER_MASK;
+            return ix.line.filter[b >> 6].load(.acquire) >> @as(u6, @truncate(b)) & 1 != 0;
         }
 
         /// The first slot at or after `from` whose mount has the key's
@@ -141,9 +147,10 @@ pub fn Index(comptime slots: usize) type {
         pub fn add(ix: *Self, i: usize, key: Key) void {
             ix.lock();
             defer ix.unlock();
-            ix.bits[i] = key.bit;
+            const b = key.bit & FILTER_MASK;
+            ix.bits[i] = b;
             _ = ix.line.tags[i / 8].fetchOr(@as(u64, key.tag) << @intCast(i % 8 * 8), .seq_cst);
-            _ = ix.line.filter[key.bit >> 6].fetchOr(@as(u64, 1) << @as(u6, @truncate(key.bit)), .seq_cst);
+            _ = ix.line.filter[b >> 6].fetchOr(@as(u64, 1) << @as(u6, @truncate(b)), .seq_cst);
             _ = ix.line.live.fetchOr(@as(u32, 1) << @intCast(i), .seq_cst);
         }
 
@@ -156,7 +163,7 @@ pub fn Index(comptime slots: usize) type {
             defer ix.unlock();
             _ = ix.line.live.fetchAnd(~(@as(u32, 1) << @intCast(i)), .seq_cst);
             _ = ix.line.tags[i / 8].fetchAnd(~(@as(u64, 0xff) << @intCast(i % 8 * 8)), .seq_cst);
-            var filter: [4]u64 = @splat(0);
+            var filter: [FILTER]u64 = @splat(0);
             for (ix.bits, 0..) |bit, k| {
                 const tag: u8 = @truncate(ix.line.tags[k / 8].load(.monotonic) >> @intCast(k % 8 * 8));
                 if (tag != 0) filter[bit >> 6] |= @as(u64, 1) << @as(u6, @truncate(bit));

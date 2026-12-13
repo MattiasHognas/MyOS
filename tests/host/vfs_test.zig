@@ -648,7 +648,7 @@ test "VFS: mount points with one key in the table's index are told apart, in a t
     var mounted: usize = 3;
     while (vfs.mount("/c/12345678", rest.fs())) |_| mounted += 1 else |e| try std.testing.expectEqual(error.TooManyMounts, e);
     try std.testing.expectEqual(vfs.MAX_MOUNTS, mounted);
-    try std.testing.expectEqual(24, vfs.MAX_MOUNTS);
+    try std.testing.expectEqual(32, vfs.MAX_MOUNTS);
     try std.testing.expectEqual(@as(*anyopaque, &a), vfs.fsMountedAt("/a/12345678").?.ctx);
     try std.testing.expectEqual(@as(*anyopaque, &b), vfs.fsMountedAt("/b/12345678").?.ctx);
     try std.testing.expectEqual(@as(*anyopaque, &rest), vfs.fsMountedAt("/c/12345678").?.ctx);
@@ -666,4 +666,128 @@ test "VFS: mount points with one key in the table's index are told apart, in a t
     for (3..vfs.MAX_MOUNTS) |_| _ = try vfs.unmount("/c/12345678");
     try std.testing.expectError(error.NotMounted, vfs.unmount("/c/12345678"));
     try std.testing.expect(vfs.fsMountedAt("/c/12345678") == null and !exists("/b/12345678/in-b") and exists("/etc/motd"));
+}
+
+/// The table the VFS takes for the caller's in the tests of mount tables
+/// (`vfs.useTables`).
+var caller_table: *vfs.mounttable.Table = undefined;
+
+fn callerTable() *vfs.mounttable.Table {
+    return caller_table;
+}
+
+/// The mount points `eachMount` lists for the caller, one after another.
+const Points = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    fn add(l: *Points, m: *const vfs.MountLine) error{OutOfMemory}!void {
+        try l.text.print(std.testing.allocator, "{s};", .{m.path});
+    }
+};
+
+fn pointsOf(table: *const vfs.mounttable.Table) ![]u8 {
+    var p: Points = .{};
+    try vfs.eachMountIn(table, &p, Points.add);
+    return p.text.toOwnedSlice(std.testing.allocator);
+}
+
+/// What `reapGone` took apart: the paths given to `Release.free`.
+var freed: usize = 0;
+
+fn freeMount(_: []const u8, _: *const vfs.Fs) void {
+    freed += 1;
+}
+
+const counted: vfs.Release = .{ .free = freeMount };
+
+test "VFS: each view's mount table, seen by its own walks alone" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    caller_table = vfs.machineTable();
+    vfs.useTables(callerTable);
+    defer vfs.useTables(null);
+    var root: ListFs = .{ .files = &.{ "/etc/motd", "/mnt/.keep", "/srv/.keep" } };
+    var shared: ListFs = .{ .files = &.{"/shared"} };
+    var in_a: ListFs = .{ .files = &.{"/only-a"} };
+    var in_b: ListFs = .{ .files = &.{"/only-b"} };
+    var later: ListFs = .{ .files = &.{"/later"} };
+    vfs.mountRoot(root.fs());
+    try vfs.mount("/srv", shared.fs());
+
+    // Two views, each with a table of its own, a copy of the machine's.
+    var a: vfs.mounttable.Table = .{};
+    var b: vfs.mounttable.Table = .{};
+    try std.testing.expect(vfs.copyTable(vfs.machineTable(), &a));
+    try std.testing.expect(vfs.copyTable(vfs.machineTable(), &b));
+    // Each mounts something else at one path.
+    caller_table = &a;
+    try vfs.mountOwned("/mnt", in_a.fs(), .{}, &counted);
+    caller_table = &b;
+    try vfs.mountOwned("/mnt", in_b.fs(), .{}, &counted);
+    try std.testing.expect(exists("/mnt/only-b") and !exists("/mnt/only-a") and vfs.isMountPoint("/mnt"));
+    caller_table = &a;
+    try std.testing.expect(exists("/mnt/only-a") and !exists("/mnt/only-b"));
+    try std.testing.expect(exists("/srv/shared") and exists("/etc/motd"));
+    // The machine sees neither, and what it mounts now neither view does.
+    caller_table = vfs.machineTable();
+    try std.testing.expect(!exists("/mnt/only-a") and !exists("/mnt/only-b") and exists("/mnt/.keep"));
+    try std.testing.expect(!vfs.isMountPoint("/mnt"));
+    try vfs.mount("/etc", later.fs());
+    try std.testing.expect(exists("/etc/later"));
+    caller_table = &a;
+    try std.testing.expect(!exists("/etc/later") and exists("/etc/motd"));
+
+    // A mount point its filesystem does not have shows in the listing,
+    // and leads a path, in the table it is in alone.
+    var deep: ListFs = .{ .files = &.{"/deep"} };
+    try vfs.mountOwned("/opt/a", deep.fs(), .{}, &counted);
+    var dir_out: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("etc/ mnt/ srv/ opt/", list("/", &dir_out));
+    try std.testing.expect(vfs.isDirectory("/opt"));
+    caller_table = &b;
+    try std.testing.expectEqualStrings("etc/ mnt/ srv/", list("/", &dir_out));
+    try std.testing.expect(!vfs.isDirectory("/opt"));
+    caller_table = &a;
+    try std.testing.expect((try vfs.unmountFrom("/opt/a")).last);
+
+    // Each table's listing is its own.
+    const machine_text = try pointsOf(vfs.machineTable());
+    defer std.testing.allocator.free(machine_text);
+    try std.testing.expectEqualStrings("/;/srv;/etc;", machine_text);
+    const a_text = try pointsOf(&a);
+    defer std.testing.allocator.free(a_text);
+    try std.testing.expectEqualStrings("/;/srv;/mnt;", a_text);
+
+    // `a` unmounts the machine's `/srv`: gone from `a`, there for `b`
+    // and the machine; `unmount`, which takes apart, says it is busy.
+    try std.testing.expectError(error.Busy, vfs.unmount("/srv"));
+    // `unmountShared` takes out only what another table holds too.
+    try std.testing.expectError(error.NotMounted, vfs.unmountShared("/mnt"));
+    try std.testing.expect(exists("/mnt/only-a"));
+    const out = try vfs.unmountFrom("/srv");
+    try std.testing.expect(!out.last and out.ctx == @as(*anyopaque, &shared));
+    try std.testing.expect(!exists("/srv/shared"));
+    caller_table = &b;
+    try std.testing.expect(exists("/srv/shared"));
+    // `b`'s own mount, out of its last table: emptied at once.
+    const own = try vfs.unmountFrom("/mnt");
+    try std.testing.expect(own.last and own.ctx == @as(*anyopaque, &in_b));
+    try std.testing.expect(!exists("/mnt/only-b"));
+
+    // `a` goes: its own mount is no table's, and is taken apart by
+    // `reapGone`; `b` and the machine see what they saw.
+    freed = 0;
+    vfs.dropTable(&a);
+    caller_table = vfs.machineTable();
+    try std.testing.expect(!exists("/mnt/only-a"));
+    try std.testing.expectEqual(@as(usize, 0), vfs.reapGone());
+    try std.testing.expectEqual(@as(usize, 1), freed);
+    try std.testing.expectEqual(@as(usize, 0), vfs.reapGone());
+    try std.testing.expectEqual(@as(usize, 1), freed);
+    vfs.dropTable(&b);
+    try std.testing.expect(exists("/srv/shared") and exists("/etc/later"));
+    // All the slots back: the table can be filled again.
+    var n: usize = 3;
+    while (vfs.mount("/x", later.fs())) |_| n += 1 else |e| try std.testing.expectEqual(error.TooManyMounts, e);
+    try std.testing.expectEqual(vfs.MAX_MOUNTS, n);
 }

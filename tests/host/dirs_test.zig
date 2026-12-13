@@ -920,3 +920,51 @@ test "held directories: the tree keeps what is held and nothing more" {
     dirs.release(mid);
     try expect(!dirs.anyNodes());
 }
+
+/// The table the VFS takes for the caller's in the tests of mount
+/// tables (`vfs.useTables`).
+var caller_table: *vfs.mounttable.Table = undefined;
+
+fn callerTable() *vfs.mounttable.Table {
+    return caller_table;
+}
+
+test "held directories: a mount a view's table unmounts is not, while a directory of it is held" {
+    var u: fixtures.Using = undefined;
+    try u.start();
+    defer u.done();
+    start();
+    defer done();
+    caller_table = vfs.machineTable();
+    vfs.useTables(callerTable);
+    defer vfs.useTables(null);
+    var root = fixtures.CountFs.init();
+    defer root.deinit();
+    var other = fixtures.CountFs.init();
+    defer other.deinit();
+    other.lasting = true;
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/mnt");
+    try other.ram.mkdir("/sub");
+    try vfs.mount("/mnt", other.fs(true));
+
+    // A view's own table, a copy of the machine's: `/mnt` is in both.
+    var view: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &view));
+    caller_table = &view;
+    // A directory of it held (a working directory in the view): the
+    // view's unmount is refused, as Linux's `umount` of a busy mount.
+    const sub = try vfs.holdDir("/mnt/sub", null, true);
+    try std.testing.expectError(error.Busy, vfs.unmountFrom("/mnt"));
+    try expect(vfs.isDirectory("/mnt/sub"));
+    dirs.release(sub);
+    // Let go of: out of the view's table, still in the machine's.
+    const gone = try vfs.unmountFrom("/mnt");
+    try expect(!gone.last);
+    try expect(!vfs.isDirectory("/mnt/sub") and vfs.isDirectory("/mnt"));
+    caller_table = vfs.machineTable();
+    try expect(vfs.isDirectory("/mnt/sub"));
+    vfs.dropTable(&view);
+    try expectEqual(@as(usize, 0), vfs.reapGone());
+    _ = try vfs.unmount("/mnt");
+}

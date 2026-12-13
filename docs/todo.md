@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52, FS-111, FS-112, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
-- A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
+- A mount table for each view (VIEW-12, VIEW-28, VIEW-29, VIEW-31, VIEW-32, VIEW-13)
 - The desktop's groundwork (DESK-30, DESK-32, DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -1265,7 +1265,7 @@ Next free id: MEM-14
 
 ## Views, rights and profiles
 
-Next free id: VIEW-28
+Next free id: VIEW-34
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1310,7 +1310,7 @@ Linux) or the view's (said in one place).
     its programs, D-Bus and a portal open and whom they start), not
     worked out ahead of one. The first desktop runs with no profile
     meanwhile, in QEMU.
-  - *Needs* VIEW-5, VIEW-9, DESK-6. *Done when*: a program started
+  - *Needs* VIEW-9, DESK-6. *Done when*: a program started
     from a shell with no profile cannot write under `/usr` or read
     another person's home; the same program with a profile that takes
     the network away cannot connect, started by anyone; the ready
@@ -1328,48 +1328,76 @@ Linux) or the view's (said in one place).
     to, in its children and where it was passed on, and a mapping made
     through it is gone or refused as decided; `EVIOCREVOKE` and the
     drop of DRM master (`drm/drm.zig`) are built on it.
-- [ ] **VIEW-5 A mount table for each view**: mounts are global today,
-  eight of them for the machine (`vfs.zig`), so `mount` is only for
-  processes without a view, and what a view shows elsewhere is pairs of
-  paths (`viewmoves.zig`). To do: the table is the view's, as a mount
-  namespace is a process's on Linux: each entry a filesystem (or a
-  directory of one, for a bind), the place it is shown, and its flags
-  (`MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`, `MS_NOEXEC`, looked at by the
-  walk, `execve` and `open`; `MS_NOSUID` is kept with each mount of the
-  machine's table already, `vfs.MountFlags`, since VIEW-16); as many entries as memory allows; the
-  filesystem in memory, `/proc` and `/dev` mounted into it by
-  `mount`; `mount` and `umount2` on the caller's table;
-  `/proc/self/mountinfo` and `/proc/mounts` saying it. A view made from
-  another has a copy of its table. `chroot` and `pivot_root` act on the
-  table, and `viewmoves.zig` goes with the commit that does this;
-  `myos_view_move` is kept as a call onto the table, or goes.
-  - Decided 2026-11-30: with the views that move. Decided 2026-12-07:
-    a process in a view may mount into it only the devices the view
-    was given (they are in `/dev` since 0.1).
-  - Decided 2026-12-08: a table of mounts, not more pairs of paths. A
-    sandbox as `bwrap` makes one mounts a filesystem in memory as its
-    root, binds a dozen directories into it read-only, mounts `/proc`
-    and `/dev`, and makes the root its own; each is an entry with
-    flags, which a pair of paths cannot say. The view's paths stay the
-    outer limit of what any entry may show.
-  - *Needs* FS-52. *Done when*: a volume mounted by a process in
-    a view is seen there and nowhere else, and is unmounted when the
-    last process of the view ends; twenty mounts in one view work; a
-    write under a mount made read-only is `EROFS` there and goes
-    through where the same directory is shown writable.
+- [ ] **VIEW-28 `chroot` and `pivot_root` on the view's mount table, and
+  `viewmoves.zig` gone**: a view has a mount table of its own since
+  2026-12-13 (`mounttable.zig`: a view sees the table of the view it
+  was made from, or the machine's, until a process in it mounts or
+  unmounts; then a copy), but what a view shows elsewhere is still
+  pairs of paths (`viewmoves.zig`), and `chroot`, `pivot_root` and
+  `umount2` of a moved place change those. To do: a table's root (a
+  directory of a mount, not only `/`) and the entries over it, so that
+  `chroot` changes the process's root, `pivot_root` moves the table's
+  root mount below the new one (as Linux's, `put_old` a mount of the
+  table), and `viewmoves.zig` goes with the commit that does this;
+  `myos_view_move` becomes a call onto the table, or goes. The walk's
+  `moveIn` and `Allowed.moves` go with it; `/proc/self/mountinfo`
+  then says each entry's root within its filesystem (field 4, `/`
+  today).
+  - *Needs* VIEW-12 (a bind is what a moved directory is). *Done
+    when*: the `moves`, `procmount` and `view` cases pass with no
+    `viewmoves.zig`, `pivot_root(".", ".")` then `umount2(".",
+    MNT_DETACH)` leaves the new root alone in the table, and
+    `getcwd` under a `chroot` says the path from its root.
+- [ ] **VIEW-29 A mount's own flags: `MS_RDONLY`, `MS_NODEV`,
+  `MS_NOEXEC`**: read-only is its filesystem's today, and only
+  `MS_NOSUID` is kept with a mount (`vfs.MountFlags`). To do: the
+  three kept with each mount of a table, looked at by the walk's
+  callers that write (`EROFS`), by `open` of a device node (`EACCES`
+  under `MS_NODEV`) and by `execve` and `mmap` with `PROT_EXEC`
+  (`EACCES`, `EPERM`), and said in `/proc/self/mounts`; with
+  `MS_REMOUNT` (VIEW-12) to change them.
+  - *Needs* VIEW-12. *Done when*: a write under a bind made read-only
+    is `EROFS` there and goes through where the same directory is
+    shown writable; a device node under a `nodev` mount does not
+    open; a program under a `noexec` mount does not run.
+- [ ] **VIEW-31 A filesystem in memory per `mount -t tmpfs`**: `tmpfs.zig`
+  is one filesystem, mounted at `/tmp` at boot; `mount` has no
+  `tmpfs`. A sandbox as `bwrap` makes one mounts a filesystem in
+  memory as its root and binds into it. To do: an instance of
+  `ramfs.zig` for each mount, with its own lock and limit (`size=`),
+  taken apart with its last mount (`vfs.Release`).
+  - *Needs* VIEW-28. *Done when*: two views each mount a `tmpfs` at one
+    place, write a file there and see only their own; it is gone, its
+    pages given back, when the view ends.
+- [ ] **VIEW-32 A mount no table holds, taken apart when its view
+  ends**: since 2026-12-13 a mount whose last table went (its view's
+  last process ended) is taken out of every walk at once but taken
+  apart (its slot emptied, a volume closed) by the next `mount` or
+  `umount2`, or at shutdown (`vfs.reapGone`): its view ends where
+  sleeping may not be allowed (`process.release`, from the scheduler),
+  and a volume's way out (`blockfs`) sleeps. Until then its device is
+  busy to an open for writing and to another `mount`, and a held
+  directory of it from another view keeps it longer still. To do: the
+  taking apart handed to a thread of the kernel's (as `blockfs`'s
+  releaser), and tried again when the last directory or file held in
+  it is let go of.
+  - *Done when*: a volume mounted in a view is closed when the view's
+    last process ends, with no call made after; its device opens for
+    writing at once.
 - [ ] **VIEW-12 `mount` with `MS_BIND`, `MS_MOVE` and `MS_REMOUNT` on the
   caller's table, and `unshare(CLONE_NEWNS)`**: what container runtimes
   and `unshare -m` do before `pivot_root` (a bind of the new root onto
   itself, `MS_PRIVATE` on `/`, a bind made read-only by a second
-  `mount` with `MS_REMOUNT|MS_BIND|MS_RDONLY`) is `EINVAL` today (and
-  `EPERM` in a view). A bind is an entry of the caller's table (VIEW-5)
-  for a directory of a filesystem; `unshare(CLONE_NEWNS)` and
-  `clone` with it give the caller a table of its own, a copy; the
+  `mount` with `MS_REMOUNT|MS_BIND|MS_RDONLY`) is `EINVAL` today. A bind is an entry of the caller's table
+  (`mounttable.zig`) for a directory of a filesystem;
+  `unshare(CLONE_NEWNS)` and `clone` with it give the caller a table
+  of its own, a copy (what a view's first `mount` does,
+  `view.ownTable`; outside a view, a view made for it); the
   propagation flags (`MS_PRIVATE`, `MS_SLAVE`, `MS_SHARED`, `MS_REC`)
   are taken, and every table is private.
   - Changed 2026-12-08: it was a move of the caller's view, with an
     `unshare` that only said yes.
-  - *Needs* VIEW-5. *Done when*: `unshare -m` from util-linux and a
+  - *Done when*: `unshare -m` from util-linux and a
     container runtime's root setup (bind, `pivot_root(".", ".")`,
     `umount2(".", MNT_DETACH)`) run in QEMU, the binds are seen in the
     caller's table only, and a bind made read-only refuses a write.
@@ -1524,6 +1552,27 @@ Linux) or the view's (said in one place).
 
 *When needed*
 
+- [ ] **VIEW-30 A mount table as large as memory allows**: the machine's
+  mounts are 32 slots (`vfs.MAX_MOUNTS`), every table's together (a
+  table is a bit for each slot), which twenty mounts in one view beside
+  the boot's fill; Linux has no fixed limit (`mount-max`, 100000 a
+  namespace). To do: slots that grow (the mount points' line,
+  `mountpoints.zig`, says a slot in a cache line for 32 of them; more
+  need a second level, or a table of its own per view), with the walk
+  as fast as it is with 32 (`native_lookup`, `overlay_lookup`).
+  - When a sandbox or a desktop session needs more than a dozen
+    mounts of its own beside another's.
+- [ ] **VIEW-33 `umount` of a mount another table holds too, busy by the
+  caller's table alone**: a mount two tables hold is one slot, and
+  `umount2` of it in one says `EBUSY` while a directory of it is held
+  or a file of it open by a process of any table (`vfs.unmountFrom`);
+  Linux says it by the mount of the caller's namespace alone (each
+  namespace has its own `struct mount`). To do: holds counted per
+  table (a held directory, an open file knowing the table it was
+  reached through), or a slot made for each table that holds a mount
+  once one of them unmounts it.
+  - When a program meets it (a container's runtime unmounting what its
+    host has busy).
 - [ ] **VIEW-21 Capabilities kept with a file**: `execve` of a file
   with `security.capability` (versions 2 and 3, the latter's root ID)
   gives its permitted, inheritable and effective sets by
@@ -1870,7 +1919,7 @@ Next free id: PROG-46
   pinned list and its own way of making its database. Nothing in the
   ISO or on the disk stands in its way after PROG-19; what it costs is
   that every one is its own run through what its programs ask of the
-  kernel. Two at once, each the root of its own sessions, is VIEW-5's.
+  kernel. Two at once, each the root of its own sessions, is VIEW-28's.
   When there is a program that Debian does not have.
 - [ ] **PROG-16 The shell runs other files in its own variables (`.`)**:
   MyOS's shell runs `/etc/profile` and `~/.profile` as a login shell,
