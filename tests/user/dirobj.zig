@@ -611,6 +611,24 @@ pub fn main() noreturn {
     _ = lib.close(t2);
     expect(rmdir(at(0, "/t2")) == 0, 74);
 
+    // `..` from a removed directory is the one it was in, as Linux's
+    // `d_parent`: removed too, with another made at its path, nothing is
+    // found through it, and the one above that is there. (Where the
+    // filesystem's handles of directories last: not the overlay over the
+    // image in memory, `/mnt`, whose directories go by their text.)
+    if (!std.mem.eql(u8, where, "/mnt")) {
+        expect(mkdir(at(0, "/p")) == 0 and mkdir(at(0, "/p/c")) == 0, 170);
+        const pc = openDir(at(0, "/p/c"));
+        expect(!lib.isError(pc), 170);
+        expect(statAt(pc, "..", 0) != null, 171);
+        expect(rmdir(at(0, "/p/c")) == 0 and rmdir(at(0, "/p")) == 0 and mkdir(at(0, "/p")) == 0, 172);
+        writeFile(at(0, "/p/x"), "x");
+        expect(statAt(pc, "../x", 0) == null, 173);
+        expect(statAt(pc, "../../p/x", 0) != null, 174);
+        _ = lib.close(pc);
+        expect(unlink(at(0, "/p/x")) == 0 and rmdir(at(0, "/p")) == 0, 175);
+    }
+
     // `/proc/self/fd/<n>` of a pipe: the pipe itself, either end.
     var fds: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe, @intFromPtr(&fds), 0, 0) == 0, 80);

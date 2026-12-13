@@ -211,11 +211,20 @@ const Path = struct {
     /// it is handed over held (`w.object`), as Linux's `stat(".")` and
     /// `openat(fd, ".")` there are of the directory that is no more. One
     /// that leaves it by `..` is taken from where it was.
+    ///
+    /// A path that leaves the directory by `..` starts at the directory
+    /// above it that it stays in, where the tree of held directories
+    /// knows it (`vfs.dirs.handlesOf`): `..` is the directory's parent,
+    /// as Linux's `d_parent`, wherever it is now, and is walked from its
+    /// object, not from the root; in one that was removed, nothing is
+    /// found. One moved out of its mount's reach through another mount
+    /// (`vfs.dirs.isOutside`) is taken as removed.
     fn fromHeld(d: *vfs.Dir, v: ?*const kview.View, raw: []const u8, out: []u8, base_buf: []u8, w: *Walking) vfs.Error![]const u8 {
         const moving = kview.isMoving(v);
         while (true) {
             const s = vfs.dirs.seen();
             const text = vfs.dirs.textOf(d);
+            const handles = vfs.dirs.handlesOf(d);
             var is_shown = moving;
             const base = if (moving) kview.shownOf(v, text, base_buf) orelse blk: {
                 is_shown = false;
@@ -225,6 +234,7 @@ const Path = struct {
             var inside = false;
             var itself = false;
             var starts = false;
+            var up: ?vfs.Above = null;
             if (result) |plain| {
                 inside = kview.within(plain, base);
                 itself = inside and plain.len == base.len;
@@ -233,13 +243,23 @@ const Path = struct {
                 // that is done by the move the directory is shown by.)
                 starts = inside and (!is_shown or kview.viewmoves.sameMove(v.?.moves, text, plain));
             } else |_| {}
-            const gone = vfs.dirs.isGone(d);
-            const start: vfs.From = .of(d, text.len, s);
+            // (Most paths have no `..`: nothing more is read of them.)
+            if (!is_shown and handles.len > 1 and std.mem.indexOf(u8, raw, "..") != null) up = vfs.Above.of(d, text, handles, raw, s);
+            const outside = vfs.dirs.isOutside(d);
+            const gone = vfs.dirs.isGone(d) or outside;
+            const start: vfs.From = if (up) |a| a.from else .of(d, text.len, s);
             if (!vfs.dirs.still(s)) continue;
             w.relative = true;
             w.shown = is_shown;
             w.seen = s;
             w.from = start;
+            // (Its text is where it was last seen through its mount, which
+            // nothing goes by: no path is made from it.)
+            if (outside) inside = true;
+            if (up) |a| if (!outside) {
+                if (a.gone) return error.NotFound;
+                return result;
+            };
             if (!starts or gone) w.from.id = 0;
             if (gone and inside) {
                 if (!(w.objects and itself)) return error.NotFound;
@@ -4793,12 +4813,12 @@ fn sysGetcwd(buf: u64, size: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     const cwd = cwdHeld(p);
     defer vfs.dirs.release(cwd);
-    const now = DirText.of(cwd) orelse return err(.NOMEM);
-    defer now.deinit();
-    if (now.gone) return err(.NOENT);
-    // A copy with its NUL (and where a view that moves makes its path).
-    const copy = heap.allocator.alloc(u8, 2 * abi.PATH_MAX) catch return err(.NOMEM);
+    // A copy with its NUL (and where a view that moves makes its path),
+    // after the path made from the tree (`vfs.dirs.pathOf`).
+    const copy = heap.allocator.alloc(u8, 3 * abi.PATH_MAX) catch return err(.NOMEM);
     defer heap.allocator.free(copy);
+    const now = vfs.dirs.pathOf(cwd, copy[2 * abi.PATH_MAX ..]) orelse return err(.NAMETOOLONG);
+    if (now.gone) return err(.NOENT);
     const shown = kview.shownOf(viewNow(), now.text, copy[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1]) orelse return err(.NOENT);
     const len = shown.len;
     if (len >= abi.PATH_MAX) return err(.NAMETOOLONG);

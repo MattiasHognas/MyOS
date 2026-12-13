@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-110, FS-111, FS-112, FS-113)
+- A file is an object, not its path (FS-52, FS-111, FS-112, FS-122, FS-113)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
@@ -228,7 +228,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-122
+Next free id: FS-124
 
 *Planned*
 
@@ -284,9 +284,13 @@ Next free id: FS-122
     file it found and on a directory that is no more, the last try of a
     change made with no move of a directory beside it (FS-109,
     [decisions](decisions.md); `walk_test.zig` races `rename` against
-    `unlinkat`, `openat` and `truncate` through a held directory). The
+    `unlinkat`, `openat` and `truncate` through a held directory). A
+    directory held is a node of a tree of the held directories, one for
+    every mount it is seen through, told of a `rename` and an `rmdir` by
+    the object; `..` from it is its parent, and `getcwd` and `/proc` make
+    its path from the tree (`dirs.zig`, [decisions](decisions.md)). The
     rest is split into tasks, each a pull request of its own that
-    leaves every test passing: FS-110, FS-111, FS-112 and FS-113.
+    leaves every test passing: FS-111, FS-112, FS-122 and FS-113.
   - *Done when*: no call asks a filesystem by a path after its walk,
     the names' benchmarks are measured before and after,
     and a `stat` of a name in the working directory or through a
@@ -295,23 +299,6 @@ Next free id: FS-122
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-110 A directory seen through two mounts, and the text of a
-  held directory**: a directory seen through two mounts (a userland's
-  tree and the volume it is on) follows a rename made through the other
-  today only by the path the rename was given; the held directories are
-  told by the object. And the text of a held directory is kept and
-  rewritten by each rename of a directory; it is made only when asked
-  for (`getcwd`, `/proc`), from the parents, once nothing else goes by
-  it. `..` from a held directory is taken from the directory's parent
-  (FS-29), not from the text. And a walk from a held directory still
-  makes the whole path's text, the directory's and the names after it
-  (`syscall.Path.fromHeld`, `vfs.normalize`), though it asks the names
-  by the handle: the text is copied only where a view or a mount point
-  asks for it. Where: `vfs.zig`, `dirs.zig`, `syscall.zig` (`getcwd`,
-  the `..` walk, `Path.fromHeld`). *Done when*: a rename through one
-  mount reaches a directory held through the other, `..` is taken from
-  the parent, the held directory's text is built on demand, and a walk
-  from it copies no text where no view or mount point asks.
 - [ ] **FS-111 The pseudo-filesystems keep objects**: `/proc`, `/sys`
   and `/dev/pts` keep nothing of a directory, so a walk from a held one
   goes by its text, and a relative path costs more the deeper its
@@ -338,6 +325,21 @@ Next free id: FS-122
   when*: `vfs.Name.path` is gone, FAT32 and the overlay are asked by a
   directory's handle and a name, and the overlay keeps which layers are
   merged with a directory of its top.
+- [ ] **FS-122 A walk from a held directory copies no text**: a walk
+  from a held directory starts at its object, but still makes the whole
+  path's text, the directory's and the names after it
+  (`syscall.Path.fromHeld`, `vfs.normalize`), and the held directory
+  keeps a text, rebuilt from the tree with each move of a directory
+  above it, for that. The text is still what the calls after the walk
+  ask a filesystem by (`vfs.Name.path`), what a mount point is found by
+  and what a view is asked about. Once the calls after the walk go by
+  the handle, the text is copied only where a view or a mount point asks
+  for it, and a held directory of the tree keeps none (`getcwd` and
+  `/proc` make it already: `dirs.pathOf`). *Needs* FS-112. Where:
+  `syscall.zig` (`Path.fromHeld`), `vfs.zig` (`normalize`, the walk),
+  `dirs.zig`. *Done when*: a walk from a held directory copies no text
+  where no view or mount point asks, and a held directory of the tree
+  keeps no text.
 - [ ] **FS-113 The overlay's record of an open file and inotify's
   watches go by the object**: the overlay's record of an open file
   (`Follow`) and inotify's watches go by the path today; they go by the
@@ -475,6 +477,19 @@ Next free id: FS-122
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
 
+*When needed*
+
+- [ ] **FS-123 A held directory moved where its mount does not reach**:
+  a directory held through a mount of a directory (a tree mounted from
+  a volume) and moved, through the volume, out from under that
+  directory, says so (`dirs.isOutside`), and is then `ENOENT` for every
+  name walked from it, for `getcwd`, and has no link in `/proc`. Linux
+  walks names from it (its `dentry` is where it is), refuses `..` from
+  it (`path_connected`), and `getcwd` still gives a path (what it is to
+  be checked on Linux). To be done as Linux's when a program needs it.
+  Where: `syscall.zig` (`Path.fromHeld`, `sysGetcwd`), `dirs.zig`. *Done when*: a name in
+  such a directory is found, `..` from it is `ENOENT` and `getcwd` says
+  what Linux's says, in a test.
 *When needed*
 
 - [ ] **FS-120 `execve` runs what its walk found**: `execve` walks its

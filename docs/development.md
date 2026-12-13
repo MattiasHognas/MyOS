@@ -1774,6 +1774,24 @@ What QEMU can and cannot show here:
   in a Debug kernel), the price of a way of scrolling that does not
   read the screen.
 
+A held directory as a node of a tree of the held directories, told of a
+move by the object, with `..` from it walked from its parent
+(2026-12-13). Measured against d31df7a, each benchmark alone and the two
+trees taken in turn, one copy, ns (medians of the runs):
+`native_tree_walk` 394, 394, 394, 393, 394 → 412, 417, 416, 411, 410
+(+4–5%); `overlay_tree_walk` 471, 474, 476, 472, 473 → 503, 509, 492,
+496, 493 (+4–7%); `native_lookup` 543, 533, 372 → 542, 543, 380 (no
+change: a lookup by an absolute path holds no directory). The tree walk
+opens 273 directories a pass, each now a node put in the tree and taken
+out again on `close` (a node keeps a short name in itself, so it is one
+block of memory). No benchmark walks a relative path from a deep
+directory; what such a walk asks of its filesystem is counted in
+`walk_test` (`..` from a directory twelve deep: one name asked). The
+host was a busy development machine: about one run in three of either
+tree, `overlay_tree_walk` and `erofs_tree_walk` above all, came out 15
+to 20 times slower, the before tree's as often as the after's (two of
+five each, alone); those runs are left out above.
+
 ## Project layout
 
 | Path | Contents |

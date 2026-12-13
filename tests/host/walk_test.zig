@@ -1315,6 +1315,8 @@ const DirFs = struct {
     /// anything: a change by another that began after this one did and
     /// took the filesystem's turn first.
     first: ?*const fn () void = null,
+    /// How often a name was asked by its path (`what`).
+    whats: usize = 0,
     /// The directory and name the last change was given.
     last_dir: u64 = 0,
     last_name: [32]u8 = undefined,
@@ -1361,6 +1363,7 @@ const DirFs = struct {
 
     fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
         const self = of(ctx);
+        self.whats += 1;
         out.* = .{ .kind = .none };
         const info = self.count.ram.info(path) orelse return;
         defer out.handle = self.count.ram.handleAt(path);
@@ -1481,6 +1484,7 @@ const DirFs = struct {
             .link = link,
             .set_mode = setMode,
             .mode_of = modeOf,
+            .dirs_last = self.count.lasting,
         };
     }
 
@@ -2049,4 +2053,152 @@ test "statfs: the space of the filesystem the walk found the path in, by the wal
     try expect(vfs.spaceAt("/a/b/f", &sp2));
     try expectEqual(sp.magic, sp2.magic);
     try expectEqual(sp.blocks, sp2.blocks);
+}
+
+// Held directories in the tree (`dirs.zig`): one seen through two mounts,
+// and `..` from one.
+
+var held_out: [512]u8 = undefined;
+var held_scratch: [512]u8 = undefined;
+
+/// The path of the held directory `d` now, as `getcwd` asks for it
+/// (`dirs.pathOf`).
+fn heldPath(d: *const vfs.Dir) []const u8 {
+    return vfs.dirs.pathOf(d, &held_out).?.text;
+}
+
+/// `rest` (relative, perhaps with `..`) walked from the held directory
+/// `d` as the system call layer does (`syscall.Path.fromHeld`): from it,
+/// or from the directory above it that the path stays in, by the tree.
+/// Null where that one was removed (`ENOENT`).
+fn walkHeld(d: *const vfs.Dir, rest: []const u8, w: *vfs.Walked) !?[]const u8 {
+    var plain_buf: [512]u8 = undefined;
+    const s = vfs.dirs.seen();
+    const text = vfs.dirs.textOf(d);
+    const plain = try vfs.normalize(&plain_buf, text, rest);
+    var from: vfs.From = .of(d, text.len, s);
+    if (vfs.Above.of(d, text, vfs.dirs.handlesOf(d), rest, s)) |up| {
+        if (up.gone) return null;
+        from = up.from;
+    }
+    return try vfs.walk(&held_out, &held_scratch, plain, true, null, w, false, &from);
+}
+
+test "held directories: a rename through one mount reaches a directory held through another" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/vol");
+    try vfs.mkdir("/tree");
+    // A volume whose handles of directories last, mounted whole and as
+    // its directory /u (`subtree.zig`), as a userland's tree and the
+    // volume it is on.
+    var vol: DirFs = undefined;
+    vol.init();
+    defer vol.deinit();
+    vol.count.lasting = true;
+    try vfs.mount("/vol", vol.fs());
+    try vfs.mkdir("/vol/u");
+    try vfs.mkdir("/vol/u/a");
+    try vfs.mkdir("/vol/u/a/b");
+    try vfs.mkdir("/vol/out");
+    var tree: vfs.Fs = undefined;
+    const inner = vol.fs();
+    try expect(vfs.subtree.make(std.testing.allocator, &inner, "/u", &tree));
+    defer vfs.subtree.destroy(tree);
+    try vfs.mount("/tree", tree);
+    defer _ = vfs.unmount("/tree") catch {};
+
+    const by_tree = try vfs.holdDir("/tree/a/b", null, true);
+    defer vfs.dirs.release(by_tree);
+    const by_vol = try vfs.holdDir("/vol/u/a", null, true);
+    defer vfs.dirs.release(by_vol);
+    try expect(by_tree.node != null and by_vol.node != null);
+
+    // Renamed through the volume: the one held through the tree follows,
+    // though the path the rename was given is not its; and the other way.
+    try vfs.rename("/vol/u/a", "/vol/u/z");
+    try expectEqualStrings("/tree/z/b", heldPath(by_tree));
+    try expectEqualStrings("/vol/u/z", heldPath(by_vol));
+    try vfs.rename("/tree/z", "/tree/y");
+    try expectEqualStrings("/tree/y/b", heldPath(by_tree));
+    try expectEqualStrings("/vol/u/y", heldPath(by_vol));
+    // A walk from it finds what is there now, by its path in its mount.
+    _ = try vfs.create("/vol/u/y/b/f");
+    var w: vfs.Walked = undefined;
+    try expectEqualStrings("/tree/y/b/f", (try walkHeld(by_tree, "f", &w)).?);
+    try expect(w.kind == .file);
+    // `..` from it: its parent, where the other mount's rename put it.
+    _ = try vfs.create("/vol/u/y/g");
+    try expectEqualStrings("/tree/y/g", (try walkHeld(by_tree, "../g", &w)).?);
+    try expect(w.kind == .file);
+
+    // Moved out of the tree's reach through the volume, and back.
+    try vfs.rename("/vol/u/y", "/vol/out/y");
+    try expect(vfs.dirs.isOutside(by_tree));
+    try expectEqualStrings("/vol/out/y", heldPath(by_vol));
+    try vfs.rename("/vol/out/y", "/vol/u/w");
+    try expect(!vfs.dirs.isOutside(by_tree));
+    try expectEqualStrings("/tree/w/b", heldPath(by_tree));
+
+    // Removed through the volume: gone through the tree too.
+    try vfs.unlink("/vol/u/w/b/f");
+    try vfs.rmdir("/vol/u/w/b");
+    try expect(vfs.dirs.isGone(by_tree));
+    try expect(!vfs.dirs.isGone(by_vol));
+}
+
+test "held directories: `..` from one is its parent, walked from the parent's object" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    for (0..12) |i| {
+        len += (try std.fmt.bufPrint(buf[len..], "/d{d}", .{i})).len;
+        try vfs.mkdir(buf[0..len]);
+    }
+    const deep_path = buf[0..len];
+    const parent_len = std.mem.lastIndexOfScalar(u8, deep_path, '/').?;
+    var file_buf: [512]u8 = undefined;
+    _ = try vfs.create(try std.fmt.bufPrint(&file_buf, "{s}/f", .{deep_path[0..parent_len]}));
+    const deep = try vfs.holdDir(deep_path, null, true);
+    defer vfs.dirs.release(deep);
+
+    // `../f`, with no name kept: the filesystem asked for the one name,
+    // in the parent, not for each directory above it.
+    var w: vfs.Walked = undefined;
+    u.cache.clear();
+    const asked = root.whats;
+    _ = (try walkHeld(deep, "../f", &w)).?;
+    try expect(w.kind == .file);
+    try expectEqual(@as(usize, 1), root.whats - asked);
+
+    // Removed, and the directory it was in too, with another made at
+    // that one's path: `..` is the removed parent, in which nothing is
+    // found, not the one at its old path.
+    try vfs.mkdir("/d0/p");
+    try vfs.mkdir("/d0/p/c");
+    const c = try vfs.holdDir("/d0/p/c", null, true);
+    defer vfs.dirs.release(c);
+    try vfs.rmdir("/d0/p/c");
+    try vfs.rmdir("/d0/p");
+    try vfs.mkdir("/d0/p");
+    _ = try vfs.create("/d0/p/x");
+    try expect(try walkHeld(c, "../x", &w) == null);
+    // Its grandparent is there: found from it.
+    try expectEqualStrings("/d0/p/x", (try walkHeld(c, "../../p/x", &w)).?);
+    try expect(w.kind == .file);
 }
