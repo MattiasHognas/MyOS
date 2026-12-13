@@ -138,6 +138,21 @@ machine (four emulated CPUs, a loaded runner):
   status, and the first one's failures go unseen.
 - A failure that is explained but not reproduced says so in the commit,
   and the check stays loud enough to say more the next time.
+- A case that takes more than 90 s is stopped by the test watchdog, and
+  its report says where every CPU was, where every kernel thread and
+  every sleeping thread of a program waits in the kernel, what each NVMe
+  queue has in flight and who took its completions (its interrupt, or a
+  waiter that looked after a second: many of the second kind mean
+  interrupts or wake-ups came late), and TCP's table.
+
+Seen once and not explained (2026-12-13, the four-CPU suite under UEFI
+in CI): "I/O stress" stopped by the watchdog in its second run on the
+FAT32 volume, a run that takes under a second. Nothing was deadlocked:
+three CPUs ran ordinary code in `unlink` and `stat`, the eight workers
+had made 170 to 205 calls each. More than 300 runs of the case, with
+QEMU held to two loaded host CPUs, did not show it (TEST-17).
+The report had no word on the disk's queues or the sleeping threads
+then; it has now.
 
 Found so (2026-12-01): the case "a thread woken after a third took the
 CPU for a moment does not wait a slice", which failed its check 7 in

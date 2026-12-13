@@ -800,6 +800,7 @@ pub fn signalThreadInfo(p: *Process, tid: u64, sig: u32, info: signal.SigInfo) S
 pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void {
     var p = all_processes;
     var shown: usize = 0;
+    var stacks: usize = 0;
     while (p) |one| : (p = one.all_next) {
         shown += 1;
         if (shown > 64) return print("  (more processes)\n", .{});
@@ -818,6 +819,12 @@ pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void
             if (th.syscall_now != thread.NO_SYSCALL) {
                 print("      in system call {d} (its {d}th)\n", .{ th.syscall_now, th.syscalls });
             } else print("      in no system call ({d} made)\n", .{th.syscalls});
+            // Where it waits in the kernel, for the first of them (a hang
+            // is most often a few threads waiting for one another).
+            if (th.state == .blocked and stacks < 16) {
+                stacks += 1;
+                thread.dumpStack(print, th);
+            }
             if (th.signals_handled != 0) print("      {d} signals handled, the last at 0x{x}, {d} in a row there\n", .{ th.signals_handled, th.signal_at, th.signals_at_same });
             // Its name (".NET Finalizer", a runtime's thread), what waits
             // in its queue, and how many handlers in a row it has gone

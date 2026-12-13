@@ -1040,6 +1040,37 @@ pub fn queueStats(i: usize) QueueStats {
     return .{ .commands = q.commands, .by_interrupt = q.by_interrupt, .by_waiter = q.by_waiter, .irq_cpu = q.irq_cpu };
 }
 
+/// For a hang's report: what each I/O queue has in flight, who took its
+/// completions so far (its interrupt, or a thread or the watchdog that
+/// looked after waiting), whether a completion lies in the queue that
+/// nobody has taken, and where its MSI-X entry points. Takes no lock (the
+/// other CPUs are stopped, and one may hold any), and changes nothing.
+pub fn dumpForPanic(comptime print: fn (comptime []const u8, anytype) void) void {
+    if (!io_ready) return;
+    print("nvme: {t}, completions {s}, {d} commands started and not ended, {d} rounds of the watchdog, wanted: {t}\n", .{
+        state.load(.monotonic),         if (interrupts_on) "by interrupt" else "polled for",
+        started_count.load(.monotonic), watchdog_rounds.load(.monotonic),
+        wanted.load(.monotonic),
+    });
+    for (io_queues[0..io_count]) |*q| {
+        const untaken = q.cq[q.cq_cursor.head].status & 1 == q.cq_cursor.phase;
+        var entry: [4]u32 = @splat(0);
+        if (msix_table) |t| {
+            if (q.msix_entry < t.size) for (&entry, 0..) |*word, i| {
+                word.* = t.entries[@as(usize, q.msix_entry) * 4 + i];
+            };
+        }
+        print("  queue {d}: {d} commands, {d} in flight, taken by interrupt {d}, by a waiter {d}{s}; interrupt to CPU {d}, MSI-X entry {d}: address 0x{x}, vector {d}{s}\n", .{
+            q.id,                                      q.commands,
+            @popCount(busySet(q)),                     q.by_interrupt,
+            q.by_waiter,                               if (untaken) ", A COMPLETION NOT TAKEN" else "",
+            q.irq_cpu,                                 q.msix_entry,
+            entry[0],                                  entry[2] & 0xFF,
+            if (entry[3] & 1 != 0) ", masked" else "",
+        });
+    }
+}
+
 /// The number of I/O queue pairs (0 before `init`).
 pub fn ioQueues() u16 {
     return if (io_ready) io_count else 0;

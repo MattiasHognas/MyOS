@@ -2078,10 +2078,31 @@ Next free id: HW-15
 
 ## Testing, CI and observability
 
-Next free id: TEST-17
+Next free id: TEST-19
+
+*Planned*
+
+- [ ] **TEST-17 "I/O stress" stopped by the watchdog, once**: in CI
+  (2026-12-13, the four-CPU suite under UEFI, Debug) the case's second
+  run on the FAT32 volume, which takes under a second, was not done
+  after 90 s. Nothing was deadlocked: three CPUs ran ordinary code in
+  `unlink` and `stat` on the volume, the eight workers had made 170 to
+  205 calls each, and the NVMe watchdog had just ended a round, which
+  fits completions or wake-ups that came a second late; the report did
+  not say. More than 300 runs of the case with QEMU held to two loaded
+  host CPUs did not show it. The hang's report says the disk's queues
+  and where the sleeping threads wait since then (docs/testing.md):
+  read it the next time it is seen, find the cause and fix it.
 
 *When needed*
 
+- [ ] **TEST-18 `/test/filemap` check 199 fails on a loaded host**: the
+  eight programs that map one file "took 1798 pages" where fewer than
+  794 are allowed (1 of 6 runs, four emulated CPUs on two loaded host
+  CPUs, 2026-12-13). `runHolders` counts the machine's free pages before
+  and after, so it also counts what the kernel's heap grew by when more
+  of the eight `execve`s read the program at once than in the warm-up
+  round. Count what the programs' own mappings took (TEST-14's rule).
 - [ ] **TEST-15 A profile of a load that waits often**: `/proc/profile`
   samples at the tick, which is one timer 10 ms on, set again each time
   a CPU leaves its idle loop (`timer.arm(.running)`), so a load whose

@@ -343,6 +343,7 @@ fn hangReport() void {
         backtrace.print(.{ .pc = at.rip }, at.rbp);
     }
     kernel.thread.dumpForPanic(print);
+    nvme.dumpForPanic(print);
     kernel.net.stack.dumpForPanic(print);
 }
 
