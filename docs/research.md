@@ -69,10 +69,14 @@ anything. The table describes the code as it was reviewed.
   the lazy switch. *Unverified*: written from memory. Done in part:
   a switch saves with XSAVEOPT where the CPU has it; the restore is not
   deferred to the return to user mode.
-- **Framebuffer.** The framebuffer is reached through the direct map
-  with ordinary caching. Write-combining (through the PAT) is the usual
-  setting and much faster for drawing. *Unverified*. A task under the
-  roadmap's Desktop.
+- **Framebuffer.** Write-combining through the PAT is the usual setting
+  for a framebuffer (Linux maps `efifb` and `simpledrm` so). Done:
+  the direct map has it so, with Linux's PAT, and the console redraws
+  cells instead of reading the screen back, as Linux's fbcon does where
+  reads are slow. Under KVM writing gained nothing measurable and reading
+  back cost 220 times as much ([development](development.md#the-framebuffer-write-combining));
+  what it gains on a real machine, where the firmware's MTRRs made the
+  framebuffer uncached before, is HW-15.
 - **Speculation.** KASLR without page-table isolation can be probed from
   ring 3 by timing (prefetch attacks). *Unverified*. See LASS below, and
   the roadmap's Hardening tasks.

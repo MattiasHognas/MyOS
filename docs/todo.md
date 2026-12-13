@@ -25,7 +25,7 @@ needed*.
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
-- The desktop's groundwork (DESK-1, DESK-2, DESK-3, PROG-17)
+- The desktop's groundwork (DESK-2, DESK-3, PROG-17)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
@@ -1952,7 +1952,7 @@ Next free id: PROG-45
 
 ## Hardware and platform
 
-Next free id: HW-15
+Next free id: HW-16
 
 *Planned* (the first boot on a real machine; decided 2026-12-01)
 
@@ -2094,6 +2094,18 @@ Next free id: HW-15
   CPU's own node, and `/sys/devices/system/node` saying so (today one
   node with everything: `procfs.zig`). When a machine with several nodes
   is a target.
+- [ ] **HW-15 The framebuffer's speed on the test machine**: the
+  framebuffer is mapped write-combining (`arch/x86_64/pat.zig`), measured
+  so far only in QEMU, where it shows what reading the screen back costs
+  and little of what writing to it gains
+  ([development](development.md#the-framebuffer-write-combining)).
+  On a real machine the firmware's MTRRs most often made it uncached
+  before; the boot log's `info(pat)` line says what they make of it there.
+  - *Done when*: the test kernel's framebuffer case (a fill, a line and
+    its scroll, a scroll) has run on the test machine with the framebuffer
+    write-combining and with it write-back as before (a command-line word
+    that leaves the PAT alone, added for this), and both sets of numbers
+    and the `info(pat)` line are in development.md.
 
 ## Testing, CI and observability
 
@@ -2258,20 +2270,17 @@ them, and a graphical terminal runs.
 
 *Groundwork* (with the profiles)
 
-- [ ] **DESK-1 The framebuffer mapped write-combining** (through the PAT), not
-  with ordinary caching: the usual setting, and much faster for drawing
-  ([research](research.md)).
-  - *Done when*: the time to fill and to scroll the screen is measured
-    before and after (in [development](development.md)), and the
-    screen cases still match their reference images.
 - [ ] **DESK-2 A KMS core with Linux's uAPI**: `/dev/dri/card0` with DRM master,
   atomic commits and the legacy calls libdrm still uses, dumb buffers,
   `dma-buf` export, `/sys/class/drm`. Its first device the firmware's
   framebuffer (as Linux's `simpledrm`); the kernel still draws a panic
   over whatever the compositor showed. Tested by a program that sets a
   mode and draws, the screen (QEMU's `screendump`) compared with
-  reference images.
-  - *Needs* DESK-1. *Done when*: that program, and libdrm's own
+  reference images. The framebuffer is mapped write-combining in the
+  kernel (`vmm.framebuffer`); a program's mapping of it is to be
+  write-combining too, never write-back: a page with two types at once
+  is undefined.
+  - *Done when*: that program, and libdrm's own
     `modetest`, set a mode and show a pattern that matches the
     reference, and a panic is still drawn over it.
 - [ ] **DESK-3 Input devices as evdev**: `/dev/input/event*` with the `EVIOC*`

@@ -176,7 +176,7 @@ A 48-bit virtual address splits into four 9-bit table indexes and a 12-bit offse
 | 4 | PCD | Cache disable (use for MMIO) |
 | 5 | A | Accessed (set by CPU) |
 | 6 | D | Dirty (set by CPU, last level only) |
-| 7 | PS / PAT | Huge page in PDPT/PD; PAT bit in a PTE |
+| 7 | PS / PAT | Huge page in PDPT/PD; PAT bit in a PTE (a huge page's PAT bit is bit 12) |
 | 8 | G | Global (survives CR3 reload) |
 | 9–11 | — | Free for OS use |
 | 12–51 | Address | Physical address of the next table or page |
@@ -184,6 +184,8 @@ A 48-bit virtual address splits into four 9-bit table indexes and a 12-bit offse
 | 63 | NX | No execute (needs EFER.NXE) |
 
 Index helper: `(vaddr >> (12 + 9 * level)) & 0x1FF`, with level 3 = PML4 down to 0 = page table. Address mask: `0x000FFFFFFFFFF000`.
+
+**Memory types.** PWT, PCD and the PAT bit, low to high, choose one of IA32\_PAT's eight entries. MyOS gives every CPU Linux's table (`src/arch/x86_64/pat_core.zig`): 0 write-back, 1 write-combining, 2 UC-, 3 uncached, 4 write-back, 5 write-protect, 6 UC-, 7 write-through, MSR value `0x0407050600070106`. Entries 0, 2 and 3 mean what they mean at power-on; write-combining (PWT alone) is the same in both page sizes. Where the PAT says write-combining the page is write-combining whatever the MTRRs say; where it says write-back, the MTRRs' type stands. Changing an entry in use takes the MTRR sequence (CR0.CD, WBINVD, TLB flushes) on every CPU at once; see `pat.zig` for why MyOS's once-per-CPU load at boot needs no rendezvous.
 
 ## GDT layout
 

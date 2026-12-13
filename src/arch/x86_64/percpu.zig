@@ -42,6 +42,8 @@ pub const Setup = extern struct {
     xcr0: u64 = 0,
     gs_base: u64 = 0,
     kernel_gs_base: u64 = 0,
+    /// IA32_PAT, or 0 where the kernel does not use the PAT (`pat.zig`).
+    pat: u64 = 0,
 };
 
 /// State of one CPU. The assembly entry paths use the first fields by

@@ -1726,6 +1726,54 @@ just asked for. Measured against f708952, one run each, one copy, ns
 2074, 2023 → 2031, 1993. Nothing moved beyond what two runs of one build
 differ by.
 
+## The framebuffer, write-combining
+
+Since 2026-12-13 the kernel maps the framebuffer write-combining through
+the PAT (`src/arch/x86_64/pat.zig`), and the console scrolls by drawing
+again, from the characters it keeps, each cell that changes, instead of
+copying the screen onto itself: reading a write-combining framebuffer is
+not cached. The test kernel's case "framebuffer: time to fill and to
+scroll the screen" (`tests/kernel/fb_cases.zig`) measures it: a line as
+wide as the screen printed at its bottom, which scrolls it; a scroll
+alone; and a fill of the whole screen, 32 of each, the median (and the
+fastest) in µs. Its lines differ in every cell, the most a scroll can
+have to draw; real output, with blank cells left blank, draws less. The
+screen is 1280 by 800 at 32 bits (4000 KiB), the kernel the Debug test
+kernel, run with `MYOS_TEST_CASES=framebuffer scripts/test-qemu.sh
+<scenario>` on the AMD Zen 5 development machine, three runs each under
+KVM and one under TCG, 2026-12-13:
+
+| | A line and its scroll | A scroll | A fill |
+| --- | --- | --- | --- |
+| KVM, before: write-back, the screen copied | 111 (110) | 51 (50) | 283 (279) |
+| KVM, write-combining, the screen copied | 11 339 – 11 396 | 11 275 – 11 333 | 285 – 288 |
+| KVM, write-combining, the cells drawn again | 331 (318) | 322 (308) | 286 (282) |
+| TCG, before | 1621 (1612) | 1216 (1213) | 3009 (3000) |
+| TCG, write-combining, the cells drawn again | 2681 (2588) | 2575 (2487) | 3015 (3011) |
+
+What QEMU can and cannot show here:
+
+- Under KVM on this AMD host the guest's PAT counts (nested paging
+  combines the guest's memory type with the host's), so write-combining
+  is real: reading the screen back cost 220 times as much, which is why
+  the console no longer does. The first way of drawing the cells again,
+  a cell at a time, took 490 µs a scroll; a line of pixels at a time,
+  as now, 320 µs.
+- Writing gained nothing measurable (a fill 283 µs before, 286 after):
+  the framebuffer is the host's ordinary memory, as fast written back as
+  combined. And "before" here was write-back: KVM does not apply the
+  guest's MTRRs, which make the PCI hole uncached (the boot log:
+  `info(pat): framebuffer at 0xfd000000, 4000 KiB: mapped
+  write-combining; the MTRRs say uncached there; so it is
+  write-combining`). On a real machine with such MTRRs, before was
+  uncached for reads and writes, and a scroll read and wrote the whole
+  screen uncached. What that cost there and what write-combining gains
+  is HW-15 in the [roadmap](todo.md), on the test machine.
+- TCG ignores memory types: its numbers are the code's own cost. The
+  drawing costs twice the copy there (2.6 ms a scroll against 1.2 ms,
+  in a Debug kernel), the price of a way of scrolling that does not
+  read the screen.
+
 ## Project layout
 
 | Path | Contents |
