@@ -10,13 +10,14 @@
 //!
 //! A CPU comes up in `apEntry`, on a stack of the bootloader's and on the
 //! bootloader's page tables, and makes itself like the boot CPU step by
-//! step: the kernel's page tables, its GDT and TSS, its GS base, the IDT,
-//! its own stack; then the settings every CPU must have before a program
-//! may run on it (write protection, SMEP, SMAP, UMIP, the `syscall` MSRs,
-//! extended state), its local APIC and its timer. What it set is compared
-//! with the boot CPU's: a CPU that came out different would be a hole in
-//! exactly the protections that are checked once at boot, so the kernel
-//! refuses to go on.
+//! step: the kernel's page tables with the kernel's PAT, its GDT and
+//! TSS, its GS base, the IDT, its own stack; then the settings every CPU
+//! must have before a program may run on it (write protection, SMEP,
+//! SMAP, UMIP, the `syscall` MSRs, extended state), its local APIC and
+//! its timer. What it set is compared with the boot CPU's: a CPU that
+//! came out different would be a hole in exactly the protections that
+//! are checked once at boot, or would see the framebuffer with another
+//! memory type, so the kernel refuses to go on.
 //!
 //! Once it is up, a CPU takes threads from its own ready queue, and from
 //! another CPU's when its own is empty, like the boot CPU (`thread.zig`); the context it started in
@@ -44,6 +45,7 @@ const fpu = @import("fpu.zig");
 const gdt = @import("gdt.zig");
 const idt = @import("idt.zig");
 const meltdown = @import("meltdown.zig");
+const pat = @import("pat.zig");
 const percpu = @import("percpu.zig");
 const PerCpu = percpu.PerCpu;
 const syscall = @import("syscall.zig");
@@ -94,6 +96,7 @@ pub fn readSetup() percpu.Setup {
         .xcr0 = if (fpu.currentMode() == .xsave) fpu.readXcr0() else 0,
         .gs_base = cpu.rdmsr(percpu.MSR_GS_BASE),
         .kernel_gs_base = cpu.rdmsr(percpu.MSR_KERNEL_GS_BASE),
+        .pat = pat.read(),
     };
 }
 
@@ -102,7 +105,7 @@ pub fn readSetup() percpu.Setup {
 pub fn sameSetup(a: percpu.Setup, b: percpu.Setup) bool {
     return a.cr0 == b.cr0 and a.cr4 == b.cr4 and a.efer == b.efer and a.star == b.star and
         a.lstar == b.lstar and a.sfmask == b.sfmask and a.xcr0 == b.xcr0 and
-        a.kernel_gs_base == b.kernel_gs_base;
+        a.kernel_gs_base == b.kernel_gs_base and a.pat == b.pat;
 }
 
 /// Start every CPU the bootloader found, one at a time, and report how
@@ -217,9 +220,10 @@ fn apMain() callconv(.c) noreturn {
     c.setup = readSetup();
     const boot = percpu.get(0).setup;
     if (!sameSetup(c.setup, boot)) {
-        panicFmt("smp: CPU with APIC ID {d} differs from the boot CPU: CR0 {x}/{x} CR4 {x}/{x} EFER {x}/{x} XCR0 {x}/{x}", .{
+        panicFmt("smp: CPU with APIC ID {d} differs from the boot CPU: CR0 {x}/{x} CR4 {x}/{x} EFER {x}/{x} XCR0 {x}/{x} PAT {x}/{x}", .{
             c.apic_id,    c.setup.cr0, boot.cr0,     c.setup.cr4, boot.cr4,
-            c.setup.efer, boot.efer,   c.setup.xcr0, boot.xcr0,
+            c.setup.efer, boot.efer,   c.setup.xcr0, boot.xcr0,   c.setup.pat,
+            boot.pat,
         });
     }
 

@@ -1767,3 +1767,22 @@ A decision that is changed is changed here too, with the date and why.
   would keep a collected process in the list that `kill` and `/proc`
   look in. GLib's watch of a child takes the pidfd and installs no
   `SIGCHLD` handler (the `userland` scenario, `glib-child-watch`).
+
+- **The framebuffer write-combining, with Linux's PAT, and a console
+  that does not read the screen** (2026-12-13). Every CPU gets Linux's
+  PAT (write-back, write-combining, UC-, uncached, write-back,
+  write-protect, UC-, write-through): the entries the kernel and the
+  power-on table share stay as they were, and write-combining needs no
+  PAT bit, so a 4 KiB and a 2 MiB page say it alike. Chosen over
+  Limine's table (write-combining in entry 5), which needs the PAT bit,
+  and over leaving the power-on table and redefining an upper entry
+  only, which would give Linux's layout up for nothing. The
+  framebuffer is mapped once, in the direct map, write-combining; a
+  page with two types at once is undefined. Reading it back is then
+  uncached, so the console keeps the character of each cell and scrolls
+  by drawing the cells that change, as Linux's fbcon does where reads
+  are slow (`SCROLL_REDRAW`); a copy of the screen in memory beside it
+  (Linux's DRM fbdev emulation keeps one) was not taken: as large as
+  the screen, against 64 KiB of cells. Without a PAT the framebuffer
+  stays write-back (`pat.zig`); measured in
+  [development](development.md#the-framebuffer-write-combining).

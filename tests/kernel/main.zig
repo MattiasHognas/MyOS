@@ -26,6 +26,7 @@ const walk_cases = @import("walk_cases.zig");
 const image_cases = @import("image_cases.zig");
 const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
+const fb_cases = @import("fb_cases.zig");
 
 const log = std.log.scoped(.tests);
 
@@ -989,6 +990,23 @@ fn fwCfgScenario() TestError!void {
     const want = if (expect_fxsave) "tests_fxsave" else if (expect_cpus > 1) "tests_smp" else if (expect_hpet_off) "hpet_off" else "tests";
     try check(std.mem.eql(u8, scenario, want));
     try check(fw_cfg.readFile("opt/myos/does-not-exist", &buf) == null);
+}
+
+/// How long the console takes to fill and to scroll the screen
+/// (`fb_cases.drawTimes`): printed for the record, not checked.
+fn framebufferDrawTimes() TestError!void {
+    try check(fb_cases.drawTimes());
+}
+
+/// The framebuffer mapped write-combining on every CPU
+/// (`fb_cases.writeCombining`).
+fn framebufferWriteCombining() TestError!void {
+    try expectChecks("framebuffer write-combining", fb_cases.writeCombining());
+}
+
+/// A scroll draws the screen from the console's cells (`fb_cases.scrollShowsText`).
+fn consoleScrollRedraws() TestError!void {
+    try expectChecks("console scroll", fb_cases.scrollShowsText());
 }
 
 // ELF loading
@@ -5665,6 +5683,9 @@ fn runCases() noreturn {
             .func = fwCfgScenario,
             .fxsave = true,
         },
+        .{ .name = "framebuffer mapped write-combining, the PAT the same on every CPU", .func = framebufferWriteCombining },
+        .{ .name = "console: a scroll draws the text from the cells, not from the screen", .func = consoleScrollRedraws },
+        .{ .name = "framebuffer: time to fill and to scroll the screen", .func = framebufferDrawTimes },
     };
 
     // A test runs with every CPU taking threads, so its threads and the

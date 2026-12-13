@@ -4,6 +4,8 @@
 //! (HHDM) of all physical memory in 2 MiB pages, the kernel image with
 //! per-section permissions, and an MMIO window for device registers. Every
 //! user address space shares the kernel half (entries 256-511) of that PML4.
+//! The framebuffer's pages are write-combining in the direct map, the
+//! rest of it write-back (`pat.zig`).
 //!
 //! Kernel memory is never writable and executable at once, under any
 //! address: the image's code, constants and relocated tables are read-only
@@ -41,6 +43,7 @@ const std = @import("std");
 
 const limine = @import("../../boot/limine.zig");
 const cpu = @import("cpu.zig");
+const pat = @import("pat.zig");
 const assert = @import("../../kernel/debug/assert.zig");
 const panicFmt = @import("../../kernel/debug/panic.zig").panicFmt;
 const pmm = @import("../../kernel/pmm.zig");
@@ -1177,20 +1180,27 @@ pub fn mapMmio(phys: u64, size: usize) usize {
 
 /// Map the 2 MiB of physical memory starting at `phys` into the direct map
 /// at offset `hhdm`: as one 2 MiB page, or, where it holds part of the
-/// kernel image's read-only pages (`[ro_start, ro_end)`, physical), in
-/// 4 KiB pages, so that exactly those pages are read-only here too. Memory
-/// that is already mapped (two regions of the memory map can share a 2 MiB
-/// page) is left as it is.
+/// kernel image's read-only pages (`[ro_start, ro_end)`, physical) or
+/// part of the framebuffer, in 4 KiB pages, so that exactly those pages
+/// are read-only, or write-combining, here too. The framebuffer's pages
+/// are write-combining (`framebuffer`), in a 2 MiB page where it fills
+/// one. Memory that is already mapped (two regions of the memory map can
+/// share a 2 MiB page) is left as it is.
 fn mapDirect(phys: u64, hhdm: u64, ro_start: u64, ro_end: u64) void {
-    if (phys >= ro_end or phys + MIB2 <= ro_start) {
-        return map(kernel_root, hhdm + phys, phys, WRITABLE | NX, true) catch |err| switch (err) {
+    const fb = framebuffer;
+    const in_ro = phys < ro_end and phys + MIB2 > ro_start;
+    const in_fb = phys < fb.end and phys + MIB2 > fb.start;
+    if (!in_ro and (!in_fb or (phys >= fb.start and phys + MIB2 <= fb.end))) {
+        const cache = if (in_fb) pat.writeCombining(true) else 0;
+        return map(kernel_root, hhdm + phys, phys, WRITABLE | NX | cache, true) catch |err| switch (err) {
             error.AlreadyMapped => {},
             error.OutOfMemory => @panic("vmm: no memory for the kernel page tables"),
         };
     }
     var p = phys;
     while (p < phys + MIB2) : (p += pmm.PAGE_SIZE) {
-        const flags: u64 = if (p >= ro_start and p < ro_end) NX else WRITABLE | NX;
+        var flags: u64 = if (p >= ro_start and p < ro_end) NX else WRITABLE | NX;
+        if (p >= fb.start and p < fb.end) flags |= pat.writeCombining(false);
         map(kernel_root, hhdm + p, p, flags, false) catch |err| switch (err) {
             error.AlreadyMapped => {},
             error.OutOfMemory => @panic("vmm: no memory for the kernel page tables"),
@@ -1198,28 +1208,43 @@ fn mapDirect(phys: u64, hhdm: u64, ro_start: u64, ro_end: u64) void {
     }
 }
 
+/// A range of physical addresses, `[start, end)`.
+pub const PhysRange = struct { start: u64 = 0, end: u64 = 0 };
+
+/// The framebuffer's pages, mapped write-combining in the direct map (the
+/// only place it is mapped: the SDM leaves a page mapped with two types at
+/// once undefined). Set by `init`; empty without one.
+pub var framebuffer: PhysRange = .{};
+
 /// Build the kernel's page tables and switch to them.
 ///
 /// Enables the NX bit and global pages, preallocates all kernel-half PDPTs
 /// (so later address spaces can share them), maps every memory map region
 /// into the HHDM at offset `hhdm` with 2 MiB pages (4 KiB ones around the
-/// kernel image, see `mapDirect`), maps the kernel's text, read-only data,
-/// relocated constants and data with their own permissions, and finally
-/// loads the new PML4.
+/// kernel image, see `mapDirect`), the framebuffer at `fb` (physical, page
+/// aligned, or empty) write-combining there too, maps the kernel's text,
+/// read-only data, relocated constants and data with their own
+/// permissions, and finally loads the new PML4, with this CPU's PAT.
 /// Requires `pmm.init` to have run. Panics if memory runs out: there is
 /// nothing to fall back to this early.
-pub fn init(mm: *const limine.MemmapResponse, k: *const limine.KernelAddressResponse, hhdm: u64) void {
+pub fn init(mm: *const limine.MemmapResponse, k: *const limine.KernelAddressResponse, hhdm: u64, fb: PhysRange) void {
+    pat.init();
+    framebuffer = fb;
     kernel_root = allocTable() catch @panic("vmm: no memory for the kernel page tables");
 
     const kh = table(kernel_root);
     for (256..512) |i| kh[i] = (allocTable() catch @panic("vmm: no memory for the kernel page tables")) | PRESENT | WRITABLE;
 
-    // 1. HHDM: every memory map region, in 2 MiB pages. The image's
-    //    read-only part (everything below its data) is read-only here too.
+    // 1. HHDM: every memory map region, in 2 MiB pages, and the
+    //    framebuffer, also if the memory map should not name it. The
+    //    image's read-only part (everything below its data) is read-only
+    //    here too.
     const ro_start = @intFromPtr(&__text_start) - k.virtual_base + k.physical_base;
     const ro_end = @intFromPtr(&__relro_end) - k.virtual_base + k.physical_base;
+    var p = fb.start & ~(MIB2 - 1);
+    while (p < fb.end) : (p += MIB2) mapDirect(p, hhdm, ro_start, ro_end);
     for (mm.entries[0..mm.entry_count]) |e| {
-        var p = e.base & ~(MIB2 - 1);
+        p = e.base & ~(MIB2 - 1);
         const end = (e.base + e.length + MIB2 - 1) & ~(MIB2 - 1);
         while (p < end) : (p += MIB2) mapDirect(p, hhdm, ro_start, ro_end);
     }
@@ -1238,21 +1263,43 @@ pub fn init(mm: *const limine.MemmapResponse, k: *const limine.KernelAddressResp
 /// False while `init` builds the kernel's first page tables.
 var counting_tables = false;
 
+const CR0_NW: u64 = 1 << 29;
+const CR0_CD: u64 = 1 << 30;
+
 /// Move this CPU from the bootloader's page tables to the kernel's: allow
-/// the NX bit, which they use, and load them. Global pages go off for the
-/// load, so that nothing the bootloader's page tables left in the TLB
-/// survives it (changing CR4.PGE flushes everything), and on again
-/// afterwards. Uses nothing that is mapped only in the kernel's tables, so
-/// a CPU can run it as its first step, before its `PerCpu` is reachable;
-/// `noteKernelTables` follows once it is.
+/// the NX bit, which they use, give the CPU the kernel's PAT
+/// (`pat.zig`, which says why this sequence), and load them. Global pages
+/// go off for the load, so that nothing the bootloader's page tables left
+/// in the TLB survives it (changing CR4.PGE flushes everything), and on
+/// again afterwards. Uses nothing that is mapped only in the kernel's
+/// tables, so a CPU can run it as its first step, before its `PerCpu` is
+/// reachable; `noteKernelTables` follows once it is. Interrupts are off.
 pub fn enterKernelTables() void {
     cpu.wrmsr(0xC0000080, cpu.rdmsr(0xC0000080) | (1 << 11)); // EFER.NXE
-    cpu.writeCr4(cpu.readCr4() & ~CR4_PGE);
+    // A CPU without a PAT beside a boot CPU with one writes none, and is
+    // refused once it can say so (`smp.sameSetup`).
+    const with_pat = pat.on and pat.cpuHas();
+    const cr0 = cpu.readCr0();
+    const cr4 = cpu.readCr4();
+    if (with_pat) {
+        cpu.writeCr0((cr0 | CR0_CD) & ~CR0_NW); // no-fill cache mode
+        writeBackCaches();
+    }
+    cpu.writeCr4(cr4 & ~CR4_PGE);
+    if (with_pat) cpu.wrmsr(pat.MSR_PAT, pat.core.MSR_VALUE);
     asm volatile ("mov %[r], %%cr3"
         :
         : [r] "r" (kernel_root),
         : .{ .memory = true });
-    cpu.writeCr4(cpu.readCr4() | CR4_PGE);
+    if (with_pat) {
+        writeBackCaches();
+        cpu.writeCr0(cr0);
+    }
+    cpu.writeCr4(cr4 | CR4_PGE);
+}
+
+fn writeBackCaches() void {
+    asm volatile ("wbinvd" ::: .{ .memory = true });
 }
 
 /// Record in this CPU's `PerCpu` what `enterKernelTables` loaded.

@@ -27,6 +27,7 @@ pub const arch = struct {
         pub const ipi = @import("arch/x86_64/ipi.zig");
         pub const meltdown = @import("arch/x86_64/meltdown.zig");
         pub const nospec = @import("arch/x86_64/nospec.zig");
+        pub const pat = @import("arch/x86_64/pat.zig");
         pub const percpu = @import("arch/x86_64/percpu.zig");
         pub const smp = @import("arch/x86_64/smp.zig");
         pub const syscall = @import("arch/x86_64/syscall.zig");
@@ -507,6 +508,16 @@ fn serialIrq(_: *idt.Frame) void {
     serial.irqHandler();
 }
 
+/// Take the console lock, for drawing on the screen apart from `print`
+/// (tests). Give it back with `unlockConsole`.
+pub fn lockConsole() kernel.sync.spinlock.SpinLock.Held {
+    return console_lock.acquire();
+}
+
+pub fn unlockConsole(held: kernel.sync.spinlock.SpinLock.Held) void {
+    console_lock.release(held);
+}
+
 /// Write `s` to the serial port and (once initialized) the console, under
 /// the console lock so the whole message comes out in one piece.
 pub fn write(s: []const u8) void {
@@ -518,7 +529,9 @@ pub fn write(s: []const u8) void {
 
 fn writeUnlocked(s: []const u8) void {
     serial.puts(s);
-    if (console.ready) for (s) |c| console.putc(c);
+    if (!console.ready) return;
+    for (s) |c| console.putc(c);
+    console.flush();
 }
 
 /// `std.log` handler: format the message as `level(scope): message` and
@@ -540,6 +553,16 @@ pub fn halt() noreturn {
     firmware.power.halt();
 }
 
+/// The physical pages of the framebuffer `f`, which the bootloader gives
+/// by its address in the direct map at offset `hhdm`.
+fn framebufferRange(f: *const limine.Framebuffer, hhdm: u64) vmm.PhysRange {
+    const virt = @intFromPtr(f.address);
+    if (virt < hhdm) return .{};
+    const start = (virt - hhdm) & ~@as(u64, 0xFFF);
+    const end = (virt - hhdm + f.pitch * f.height + 0xFFF) & ~@as(u64, 0xFFF);
+    return .{ .start = start, .end = end };
+}
+
 /// Kernel entry point, jumped to by Limine on the bootloader's stack.
 ///
 /// Brings up the CPU tables, the console and memory management, then moves
@@ -558,7 +581,9 @@ export fn kmain() callconv(.c) noreturn {
     const mm = response(&memmap_request);
     const hhdm = response(&hhdm_request).offset;
     pmm.init(mm, hhdm);
-    vmm.init(mm, response(&kaddr_request), hhdm);
+    const fb_range = framebufferRange(fb.framebuffers[0], hhdm);
+    vmm.init(mm, response(&kaddr_request), hhdm, fb_range);
+    arch.x86_64.pat.logFramebuffer(fb_range.start, fb_range.end);
     arch.x86_64.usercopy.init(); // SMEP/SMAP: from here on, user memory only through kernel.uaccess
     arch.x86_64.meltdown.init(); // refuses CPUs on which user programs can read kernel memory
     arch.x86_64.fpu.init(); // SSE/AVX for user code, and how their state is saved

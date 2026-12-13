@@ -712,6 +712,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "erofs", "src/kernel/fs/erofs.zig" },
         .{ "mkerofs", "tools/mkerofs/image.zig" },
         .{ "lz4_fixtures", "tests/fixtures/lz4/fixtures.zig" },
+        .{ "pat_core", "src/arch/x86_64/pat_core.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

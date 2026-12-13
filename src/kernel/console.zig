@@ -1,4 +1,5 @@
-//! Text console on the bootloader's framebuffer.
+//! Text console on the bootloader's framebuffer, which the kernel maps
+//! write-combining (`arch/x86_64/vmm.zig`).
 //!
 //! Renders characters with a PSF1/PSF2 bitmap font embedded at compile time,
 //! wraps at the right edge and scrolls when the cursor passes the last row.
@@ -46,13 +47,60 @@ const font: Font = blk: {
 /// True once `init` has run and `putc` may be called.
 pub var ready = false;
 
-/// Draw character `c` at character cell (`cx`, `cy`), overwriting the whole cell.
+/// The character in each cell, row after row, `cols` to a row: what the
+/// screen shows, 0 for an empty cell. Scrolling draws the screen anew
+/// from it, each cell whose character changes, instead of copying the
+/// framebuffer onto itself: reading a write-combining framebuffer is not
+/// cached, and a copy of the whole screen took 11 ms instead of 51 us
+/// (`docs/development.md`). Linux's console does the same where reading
+/// the framebuffer is slow (fbcon's `SCROLL_REDRAW`).
+var cells: [MAX_CELLS]u8 = @splat(0);
+/// Room for a 4K screen in 8x16 cells (480 by 135). A screen with more
+/// cells than that has its rows cut to fit, and one wider than
+/// `MAX_COLS` its columns.
+const MAX_CELLS = 64 * 1024;
+/// The widest row kept: an 8K screen in 8-pixel cells.
+const MAX_COLS = 1024;
+
+/// Whether the space's glyph is empty: then a space is kept as an empty
+/// cell, and erased and blank cells look alike to a scroll.
+const space_is_empty = blk: {
+    @setEvalBranchQuota(10_000);
+    for (font.glyphs[' ' * font.bpg ..][0..font.bpg]) |b| {
+        if (b != 0) break :blk false;
+    }
+    break :blk true;
+};
+
+/// The eight pixels of a glyph's row of eight, for each byte of the bitmap.
+const row_pixels: [256][8]u32 = blk: {
+    @setEvalBranchQuota(10_000);
+    var t: [256][8]u32 = undefined;
+    for (0..256) |b| {
+        for (0..8) |x| t[b][x] = if (b & (0x80 >> x) != 0) fg else bg;
+    }
+    break :blk t;
+};
+
+/// Draw character `c` at character cell (`cx`, `cy`), overwriting the
+/// whole cell, and keep it in `cells`.
 fn drawGlyph(c: u8, cx: usize, cy: usize) void {
+    const kept: u8 = if (c == ' ' and space_is_empty) 0 else c;
+    cells[cy * cols + cx] = kept;
+    paint(kept, cx, cy);
+}
+
+/// Draw what cell (`cx`, `cy`) holds when it holds `c` (0: nothing).
+fn paint(c: u8, cx: usize, cy: usize) void {
     const glyph = font.glyphs[@as(usize, c) * font.bpg ..][0..font.bpg];
     const bytes_per_row = (font.w + 7) / 8;
     for (0..font.h) |y| {
         const line = fb + (cy * font.h + y) * stride + cx * font.w;
-        for (0..font.w) |x| {
+        if (c == 0) {
+            @memset(line[0..font.w], bg);
+        } else if (font.w == 8) {
+            line[0..8].* = row_pixels[glyph[y]];
+        } else for (0..font.w) |x| {
             const bit = @as(u8, 0x80) >> @intCast(x % 8);
             const on = (glyph[y * bytes_per_row + x / 8] & bit) != 0;
             line[x] = if (on) fg else bg;
@@ -60,30 +108,51 @@ fn drawGlyph(c: u8, cx: usize, cy: usize) void {
     }
 }
 
-/// Move every text row up by one and clear the bottom row.
-///
-/// The move is one `rep movsl` (source above destination, so copying
-/// upwards is safe). A copy loop in Zig does the same on a real CPU, but
-/// under QEMU's emulation its speed depends on where the linker happens to
-/// put it: when the loop straddles a page boundary it runs at half speed,
-/// and since nearly every line printed scrolls the screen, so does
-/// everything that prints. That made test runs twice as slow from one
-/// build to the next for no reason in the code.
-fn scroll() void {
-    const line_px = stride * font.h;
-    const total = line_px * rows;
-    var dst: [*]u32 = fb;
-    var src: [*]u32 = fb + line_px;
-    var count: usize = total - line_px;
-    asm volatile ("rep movsl"
-        : [dst] "={rdi}" (dst),
-          [src] "={rsi}" (src),
-          [count] "={rcx}" (count),
-        : [d] "{rdi}" (dst),
-          [s] "{rsi}" (src),
-          [c] "{rcx}" (count),
-        : .{ .memory = true });
-    @memset(fb[total - line_px .. total], bg);
+/// Move every text row up by one and clear the bottom row: in `cells`,
+/// and on the screen each cell whose character changes. Nothing is read
+/// from the framebuffer.
+pub fn scroll() void {
+    for (0..rows - 1) |r| {
+        const now = cells[r * cols ..][0..cols];
+        const next = cells[(r + 1) * cols ..][0..cols];
+        var changed: usize = 0;
+        for (now, next, 0..) |c, n, x| {
+            if (c == n) continue;
+            todo[changed] = @intCast(x);
+            changed += 1;
+        }
+        @memcpy(now, next);
+        repaint(r, todo[0..changed]);
+    }
+    eraseCells(rows - 1, 0, cols);
+}
+
+/// The cells of a row `scroll` draws anew.
+var todo: [MAX_COLS]u16 = undefined;
+
+/// Draw the cells `which` of text row `r` from `cells`, a line of pixels
+/// at a time: on a write-combining framebuffer, writes to neighbouring
+/// cells then fill whole lines of the CPU's buffers.
+fn repaint(r: usize, which: []const u16) void {
+    if (which.len == 0) return;
+    if (font.w != 8) {
+        for (which) |x| paint(cells[r * cols + x], x, r);
+        return;
+    }
+    // The hot loop of a scroll: unchecked, since every index is in range
+    // by construction, and the checks cost more than the work in a
+    // Debug build.
+    @setRuntimeSafety(false);
+    const row_cells = cells[r * cols ..].ptr;
+    var line = fb + r * font.h * stride;
+    for (0..font.h) |y| {
+        for (which) |x| {
+            const c = row_cells[x];
+            const bits = if (c == 0) 0 else font.glyphs[@as(usize, c) * font.bpg + y];
+            (line + @as(usize, x) * 8)[0..8].* = row_pixels[bits];
+        }
+        line += stride;
+    }
 }
 
 /// Write one character at the cursor and advance it.
@@ -136,10 +205,10 @@ fn run(cmd: ansi.Command) void {
         .cursor_down => |n| row = @min(row + n, rows - 1),
         .cursor_right => |n| col = @min(col + n, cols - 1),
         .cursor_left => |n| col -|= n,
-        .erase_screen => @memset(fb[0 .. stride * font.h * rows], bg),
+        .erase_screen => eraseRows(0),
         .erase_below => {
             eraseCells(row, col, cols);
-            if (row + 1 < rows) @memset(fb[(row + 1) * stride * font.h .. stride * font.h * rows], bg);
+            eraseRows(row + 1);
         },
         .erase_line_right => eraseCells(row, col, cols),
         .erase_line => eraseCells(row, 0, cols),
@@ -148,10 +217,18 @@ fn run(cmd: ansi.Command) void {
 
 /// Clear the cells `[from, to)` of text row `r`.
 fn eraseCells(r: usize, from: usize, to: usize) void {
+    @memset(cells[r * cols + from .. r * cols + to], 0);
     for (0..font.h) |y| {
         const line = fb + (r * font.h + y) * stride;
         @memset(line[from * font.w .. to * font.w], bg);
     }
+}
+
+/// Clear the text rows from `first` to the last.
+fn eraseRows(first: usize) void {
+    if (first >= rows) return;
+    @memset(cells[first * cols .. rows * cols], 0);
+    @memset(fb[first * stride * font.h .. stride * font.h * rows], bg);
 }
 
 /// Set up the console on framebuffer `f`, clear the screen and set `ready`.
@@ -160,8 +237,52 @@ pub fn init(f: *const limine.Framebuffer) void {
     if (f.bpp != 32) @panic("framebuffer is not 32 bpp");
     fb = @ptrCast(@alignCast(f.address));
     stride = f.pitch / 4;
-    cols = f.width / font.w;
-    rows = f.height / font.h;
-    @memset(fb[0 .. stride * f.height], bg);
+    cols = @min(f.width / font.w, MAX_COLS);
+    rows = @min(f.height / font.h, MAX_CELLS / @max(cols, 1));
+    height = f.height;
+    fill();
     ready = true;
+}
+
+/// Rows of pixels on the screen.
+var height: usize = 0;
+
+/// Clear the screen: paint every pixel of it in the background colour.
+pub fn fill() void {
+    @memset(cells[0 .. rows * cols], 0);
+    @memset(fb[0 .. stride * height], bg);
+}
+
+/// The framebuffer's bytes, as the console draws on them.
+pub fn pixels() []u8 {
+    return @as([*]u8, @ptrCast(fb))[0 .. stride * height * 4];
+}
+
+/// Send what has been drawn on to the screen. The framebuffer is
+/// write-combining (`arch/x86_64/pat.zig`): writes wait in the CPU's
+/// buffers until a fence or a serializing instruction, and a CPU that
+/// halts after a panic's last line must not keep it there.
+pub fn flush() void {
+    asm volatile ("sfence" ::: .{ .memory = true });
+}
+
+/// The screen's size in character cells.
+pub fn size() struct { cols: usize, rows: usize } {
+    return .{ .cols = cols, .rows = rows };
+}
+
+/// Whether cell (`cx`, `cy`) shows `c` on the screen, pixel for pixel
+/// (tests: a scroll draws from `cells`, never from the screen). Reads the
+/// framebuffer, which is slow.
+pub fn shows(c: u8, cx: usize, cy: usize) bool {
+    const glyph = font.glyphs[@as(usize, c) * font.bpg ..][0..font.bpg];
+    const bytes_per_row = (font.w + 7) / 8;
+    for (0..font.h) |y| {
+        const line = fb + (cy * font.h + y) * stride + cx * font.w;
+        for (0..font.w) |x| {
+            const on = c != 0 and (glyph[y * bytes_per_row + x / 8] & (@as(u8, 0x80) >> @intCast(x % 8))) != 0;
+            if (line[x] != (if (on) fg else bg)) return false;
+        }
+    }
+    return true;
 }
