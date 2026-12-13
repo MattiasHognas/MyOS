@@ -77,6 +77,8 @@ pub const OpenFile = struct {
     timerfd: *@import("timerfd.zig").TimerFd = undefined,
     /// The open file of an input device, for `input`.
     input: *@import("input/evdev.zig").Client = undefined,
+    /// The open file of the DRM device, for its descriptors (`drm/drm.zig`).
+    drm: *@import("drm/drm.zig").File = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -208,6 +210,9 @@ pub const Kind = enum {
     /// An input device's event device (`input/evdev.zig`):
     /// `/dev/input/event<n>`.
     input,
+    /// `/dev/dri/card0`: the display, through Linux's DRM ioctls, readable
+    /// when an event is there (`drm/drm.zig`).
+    drm,
 };
 
 /// A node for a file that is `text` in memory, numbered `ino` (not where
@@ -256,6 +261,7 @@ pub fn destroy(of: *OpenFile) void {
         .epoll => epoll.destroyEpoll(of.epoll),
         .pidfd => @import("pidfd.zig").put(of.pidfd),
         .timerfd => @import("timerfd.zig").destroy(of.timerfd),
+        .drm => @import("drm/drm.zig").close(of.drm),
         .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd => {},
     }
     freeContents(of);

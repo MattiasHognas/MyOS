@@ -134,6 +134,8 @@ pub const kernel = struct {
     pub const user_range = @import("kernel/user_range.zig");
     pub const vfs = @import("kernel/vfs.zig");
     pub const view = @import("kernel/view.zig");
+    /// The display through Linux's DRM uAPI (`/dev/dri/card0`).
+    pub const drm = @import("kernel/drm/drm.zig");
 
     /// Locks, wait queues and the timer queue.
     pub const sync = struct {
@@ -400,6 +402,7 @@ var console_seized = false;
 pub fn seizeConsole() void {
     if (!arch.x86_64.ipi.stopOthers()) arch.x86_64.ipi.haltIfStopped();
     console_seized = true;
+    console.takeForPanic(); // the report goes over whatever DRM showed
     kernel.sync.spinlock.stopChecking();
 }
 
@@ -595,6 +598,7 @@ export fn kmain() callconv(.c) noreturn {
     const fb_range = framebufferRange(fb.framebuffers[0], hhdm);
     vmm.init(mm, response(&kaddr_request), hhdm, fb_range);
     arch.x86_64.pat.logFramebuffer(fb_range.start, fb_range.end);
+    kernel.drm.init(fb.framebuffers[0]); // the screen as a DRM device, now that it is mapped
     arch.x86_64.usercopy.init(); // SMEP/SMAP: from here on, user memory only through kernel.uaccess
     arch.x86_64.meltdown.init(); // refuses CPUs on which user programs can read kernel memory
     arch.x86_64.fpu.init(); // SSE/AVX for user code, and how their state is saved

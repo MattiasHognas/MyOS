@@ -58,6 +58,10 @@ test "a character device's number finds its driver, Linux's numbers" {
     // A number no device has.
     try expectEqual(@as(?devices.Char, null), devices.charOf(devices.makedev(1, 4)));
     try expectEqual(@as(?devices.Char, null), devices.charOf(devices.makedev(42, 0)));
+    // DRM's primary nodes, `/dev/dri/card<n>`.
+    const card = devices.charOf(devices.makedev(226, 0)).?;
+    try expectEqual(devices.Driver.drm, card.driver);
+    try expectEqual(@as(u32, 0), card.index);
     try expectEqual(@as(?devices.Char, null), devices.charOf(0));
     for (devices.standard) |s| try expectEqual(s.driver, devices.charOf(s.rdev()).?.driver);
 }
@@ -106,6 +110,10 @@ test "/dev as the kernel fills it, and changed as programs change it" {
     try expectEqual(@as(?u16, devices.BLOCK_MODE), fs.modeOf("/nvme0n1"));
     try expectEqual(ramfs.Kind.directory, fs.info("/pts").?.kind);
     try testing.expectEqualStrings("/proc/self/fd/1", fs.readlink("/stdout").?);
+    // The display, as Linux's devtmpfs names DRM's first card.
+    try expectEqual(devices.Node{ .type = .char, .rdev = devices.makedev(226, 0) }, nodeAt(&fs, "/dri/card0").?);
+    try expectEqual(@as(?u16, 0o600), fs.modeOf("/dri/card0"));
+    try expectEqual(ramfs.Kind.directory, fs.info("/dri").?.kind);
     // Listed in the order a listing of `/dev` has always had.
     var cookie: u64 = 0;
     var buf: [64]u8 = undefined;

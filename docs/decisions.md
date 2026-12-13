@@ -1944,3 +1944,36 @@ A decision that is changed is changed here too, with the date and why.
   the screen, against 64 KiB of cells. Without a PAT the framebuffer
   stays write-back (`pat.zig`); measured in
   [development](development.md#the-framebuffer-write-combining).
+
+- **A KMS core as `simpledrm`, legacy calls first, the screen shown by
+  copying** (2026-12-13). `/dev/dri/card0` is the firmware's
+  framebuffer as Linux's `simpledrm` presents it, with Linux's uAPI
+  (`src/kernel/drm/`). Three choices:
+  - It presents itself as a Linux driver without atomic commits
+    (`DRIVER_ATOMIC` unset): wlroots, weston and `modetest` all fall
+    back to `SETCRTC` and `PAGE_FLIP` for such a driver, and one CRTC
+    with one plane gains nothing from atomic state yet. Atomic commits
+    (DESK-30) and `dma-buf` export (DESK-31) are tasks of their own;
+    a program asking for them gets the answer a Linux driver without
+    them gives.
+  - The screen is never mapped into a program. A dumb buffer is
+    ordinary memory (write-back, as Linux's shmem-backed dumb buffers
+    are), and what a framebuffer shows is copied into the screen
+    through the kernel's one write-combining mapping when it is set,
+    flipped to, or said to have changed (`DIRTYFB`), as `simpledrm`'s
+    shadow plane does. So no page ever has two memory types, and a
+    program cannot draw on the console's screen behind DRM's back.
+    The page-flip event is sent at once, as `simpledrm`, which has no
+    vertical blank, sends it.
+  - The console and DRM share the screen by a rule: DRM has it while a
+    file is master and its CRTC shows a framebuffer, the console
+    otherwise. The console keeps its text while it is off the screen
+    and draws all of it again when the screen comes back (master
+    dropped or closed, the framebuffer removed). Linux gives the
+    screen back to fbcon only at the last close of the device; here it
+    comes back as soon as nobody shows anything, which is what a
+    compositor that crashed or was killed leaves. A panic or a kernel
+    fault takes the screen whoever has it (`seizeConsole`) and is
+    drawn over the picture.
+  The node is mode 0600, owner 0, as Linux's devtmpfs makes it, and
+  another user's `open` of it is `EACCES` (a check of `/test/drm`).

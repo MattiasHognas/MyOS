@@ -1,0 +1,112 @@
+//! Kernel test cases of the display through DRM (`src/kernel/drm`):
+//! `/test/drm` drives it from ring 3, and asks the kernel what reached
+//! the screen through a call of its own (`screenHook`).
+
+const std = @import("std");
+const kernel_root = @import("root");
+const drm = kernel_root.kernel.drm;
+const console = kernel_root.kernel.console;
+const cpu = kernel_root.arch.x86_64.cpu;
+const arch_syscall = kernel_root.arch.x86_64.syscall;
+const abi = kernel_root.abi;
+
+const SYS_SCREEN = abi.Sys.PRIVATE_BASE + 0x120;
+var before: ?arch_syscall.Handler = null;
+
+/// How many times the screen was asked: the program checked it, not
+/// only ran.
+var asked: u64 = 0;
+
+/// The call `/test/drm` asks the screen by. The first argument says
+/// what: 0 the pixel at (second, third); 1 whether DRM has the screen;
+/// 2 how many DRM files, buffers and framebuffers there are (16 bits
+/// each, from the lowest); 3 a panic's text drawn over the picture, 1 if
+/// it is there and the rest of the picture too (and the picture shown
+/// again after); 4 the screen's size, width in the low half; 5 an
+/// FNV-1a hash of the screen's row (second).
+fn screenHook(f: *arch_syscall.Frame) void {
+    if (f.rax != SYS_SCREEN) return before.?(f);
+    _ = @atomicRmw(u64, &asked, .Add, 1, .monotonic);
+    f.rax = switch (f.rdi) {
+        0 => drm.pixelAt(@truncate(f.rsi), @truncate(f.rdx)),
+        1 => @intFromBool(drm.isShowing()),
+        2 => blk: {
+            const c = drm.counts();
+            break :blk c.files | c.gems << 16 | c.fbs << 32;
+        },
+        3 => @intFromBool(panicOver()),
+        4 => blk: {
+            const s = drm.screenSize();
+            break :blk s.width | @as(u64, s.height) << 32;
+        },
+        5 => rowHash(@truncate(f.rsi)),
+        else => abi.err(.INVAL),
+    };
+}
+
+fn rowHash(y: u32) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (0..drm.screenSize().width) |x| {
+        const p = drm.pixelAt(@intCast(x), y);
+        for (0..4) |i| {
+            h ^= @as(u8, @truncate(p >> @intCast(i * 8)));
+            h *%= 0x100000001b3;
+        }
+    }
+    return h;
+}
+
+const PANIC_TEXT = "KERNEL PANIC";
+
+/// What a panic does to the screen while DRM shows a picture
+/// (`seizeConsole`): the console takes it, and what it prints is drawn
+/// over the picture, on the bottom line; the rest stays as it was. Then
+/// the picture is shown again, as if nothing had happened.
+fn panicOver() bool {
+    if (!drm.isShowing() or !console.ready) return false;
+    const s = drm.screenSize();
+    const corner = drm.pixelAt(s.width - 1, 0);
+    var ok = true;
+    {
+        const held = kernel_root.lockConsole();
+        defer kernel_root.unlockConsole(held);
+        console.takeForPanic();
+        // To the bottom line, its first cell.
+        for ("\r\x1b[999;1H") |c| console.putc(c);
+        for (PANIC_TEXT) |c| console.putc(c);
+        console.flush();
+        const row = console.size().rows - 1;
+        for (PANIC_TEXT, 0..) |c, x| ok = ok and console.shows(c, x, row);
+        for ("\r") |c| console.putc(c);
+    }
+    ok = ok and drm.pixelAt(s.width - 1, 0) == corner;
+    drm.redraw();
+    return ok and !console.isOnScreen() and drm.pixelAt(s.width - 1, 0) == corner;
+}
+
+/// Have `/test/drm`'s call answered, or not.
+pub fn setScreenCall(on: bool) void {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    if (on and before == null) {
+        @atomicStore(u64, &asked, 0, .monotonic);
+        before = arch_syscall.setHandler(screenHook);
+    } else if (!on) {
+        if (before) |h| _ = arch_syscall.setHandler(h);
+        before = null;
+    }
+}
+
+/// After the program: nothing of DRM left, the console on the screen
+/// again, and the screen asked about all along. 0, or the number of the
+/// first check that failed.
+pub fn leftBehind() u32 {
+    const c = drm.counts();
+    if (c.files != 0) return 1;
+    if (c.gems != 0) return 2;
+    if (c.fbs != 0) return 3;
+    if (drm.isShowing()) return 4;
+    if (!console.isOnScreen()) return 5;
+    if (@atomicLoad(u64, &asked, .monotonic) < 100) return 6;
+    return 0;
+}

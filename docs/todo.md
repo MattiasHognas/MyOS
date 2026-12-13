@@ -23,7 +23,7 @@ needed*.
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
-- The desktop's groundwork (DESK-2)
+- The desktop's groundwork (DESK-30, DESK-32, DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
@@ -1327,7 +1327,7 @@ Linux) or the view's (said in one place).
     then revoked fails with a clean error in the process it was given
     to, in its children and where it was passed on, and a mapping made
     through it is gone or refused as decided; `EVIOCREVOKE` and the
-    drop of DRM master (DESK-2) are built on it.
+    drop of DRM master (`drm/drm.zig`) are built on it.
 - [ ] **VIEW-5 A mount table for each view**: mounts are global today,
   eight of them for the machine (`vfs.zig`), so `mount` is only for
   processes without a view, and what a view shows elsewhere is pairs of
@@ -2288,7 +2288,7 @@ Next free id: TEST-20
 
 ## Desktop
 
-Next free id: DESK-29
+Next free id: DESK-33
 
 As decided on 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
 Wayland is the only display protocol, MyOS's own programs included;
@@ -2304,19 +2304,32 @@ them, and a graphical terminal runs.
 
 *Groundwork* (with the profiles)
 
-- [ ] **DESK-2 A KMS core with Linux's uAPI**: `/dev/dri/card0` with DRM master,
-  atomic commits and the legacy calls libdrm still uses, dumb buffers,
-  `dma-buf` export, `/sys/class/drm`. Its first device the firmware's
-  framebuffer (as Linux's `simpledrm`); the kernel still draws a panic
-  over whatever the compositor showed. Tested by a program that sets a
-  mode and draws, the screen (QEMU's `screendump`) compared with
-  reference images. The framebuffer is mapped write-combining in the
-  kernel (`vmm.framebuffer`); a program's mapping of it is to be
-  write-combining too, never write-back: a page with two types at once
-  is undefined.
-  - *Done when*: that program, and libdrm's own
-    `modetest`, set a mode and show a pattern that matches the
-    reference, and a panic is still drawn over it.
+- [ ] **DESK-29 libdrm's `modetest` and the screen compared**: the KMS
+  core (`src/kernel/drm/`) is tested by `/test/drm`, a program of
+  MyOS's own that runs `modetest`'s sequence with the kernel checking
+  the pixels that reached the framebuffer. Still to do: Debian's own
+  `modetest` (`libdrm-tests`), unmodified, sets the mode and shows its
+  pattern (`modetest -M simpledrm -s <connector>@<crtc>:<mode>`, and
+  `-v` for page flips), and the screen, taken by QEMU's `screendump`,
+  is compared with reference images, as a test scenario of
+  `scripts/test-qemu.sh`; and a panic drawn over it is seen there too
+  (today the test kernel draws one over a picture and checks the
+  glyphs, but no real panic is caught on the screen).
+  - *Needs* PROG-1. *Done when*: `modetest` from Debian's package
+    shows its pattern under the scenario, the `screendump` matches the
+    reference, and a panic forced after it is drawn over the pattern.
+- [ ] **DESK-32 The display card in sysfs as udev and libdrm find it**:
+  `/sys/class/drm` has `card0` (`dev`, `uevent`) and its connector
+  (`status`, `enabled`, `dpms`, `modes`), as directories of their own
+  (`procfs.zig`). Linux's are symbolic links into `/sys/devices`, with
+  `device` and `subsystem` links, and `/sys/dev/char/226:0` names the
+  card; libdrm's `drmGetDevices2` and libudev go by them, and a
+  `card0-<connector>` name follows the connector's type (`Unknown`
+  today, simpledrm's). To be done the way DESK-3 lays out
+  `/sys/class/input` and `/sys/dev/char`, with the same links.
+  - *Done when*: `drmGetDevices2` (libdrm's `drmdevice`
+    test) lists the card with its bus, and `udevadm info /dev/dri/card0`
+    shows it.
 
 *A first desktop, without a GPU*
 
@@ -2336,7 +2349,7 @@ them, and a graphical terminal runs.
     comes after the first desktop): the compositor is started as user 0
     with no profile, and is given its devices through one when there
     are profiles.
-  - *Needs* DESK-2. *Done when*: `seatd` runs, a
+  - *Needs* DESK-32. *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.
@@ -2440,9 +2453,34 @@ them, and a graphical terminal runs.
 
 *The GPU*
 
+- [ ] **DESK-30 Atomic mode setting**: the KMS core is a driver without
+  atomic commits today, as Linux presents one (`DRM_CLIENT_CAP_ATOMIC`
+  is `EOPNOTSUPP`, `DRM_IOCTL_MODE_ATOMIC` and
+  `CREATEPROPBLOB`/`DESTROYPROPBLOB` `EINVAL`), so compositors use the
+  legacy calls (`SETCRTC`, `PAGE_FLIP`). To do: the atomic properties
+  of each object (the plane's `FB_ID`, `CRTC_ID`, `SRC_*`, `CRTC_*`;
+  the CRTC's `ACTIVE` and `MODE_ID`; the connector's `CRTC_ID`), mode
+  blobs, `DRM_IOCTL_MODE_ATOMIC` with `TEST_ONLY`, `NONBLOCK`,
+  `ALLOW_MODESET` and its page-flip event, `GETFB2`, checked against
+  Linux's `drm_atomic_uapi.c` and the legacy calls built on the same
+  state, as Linux's helpers do. virtio-gpu's several outputs are its
+  first user.
+  - *Needs* nothing. *Done when*: `modetest -a` sets the mode and flips
+    atomically, wlroots's DRM backend runs with atomic commits (not its
+    legacy fallback), and a ring-3 test covers each property and error.
+- [ ] **DESK-31 `dma-buf` export, PRIME**: a dumb buffer given out as a
+  `dma-buf` descriptor (`PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE`,
+  `DRM_CAP_PRIME`, `mmap` of the descriptor, `DMA_BUF_IOCTL_SYNC`), the
+  same buffer behind every handle and descriptor of it, and GEM's
+  `FLINK`/`OPEN` left out as Linux's newer drivers leave them. Today
+  PRIME is `ENOSYS`, as a Linux driver without it.
+  - *Needs* nothing. *Done when*: a buffer exported by one file is
+    imported by another and by another process (passed over a Unix
+    socket) and both see the same pixels, and closing every handle and
+    descriptor frees it.
 - [ ] **DESK-14 virtio-gpu, the display**: its 2D side under the KMS core, with
   several outputs, a size that follows QEMU's window, EDID and hotplug.
-  - *Needs* DESK-2. *Done when*: the compositor runs on it with two
+  - *Needs* DESK-30. *Done when*: the compositor runs on it with two
     outputs, and follows a window of QEMU's that is resized.
 - [ ] **DESK-15 Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
   programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a
@@ -2456,7 +2494,7 @@ them, and a graphical terminal runs.
   so Mesa's virgl, Venus (and Zink on it) and DRM native contexts run
   unmodified. Find out whether CI can test it without a GPU
   (virglrenderer on the host's lavapipe).
-  - *Needs* DESK-14, DESK-15. *Done when*: `glmark2` and `vkcube` say
+  - *Needs* DESK-14, DESK-15, DESK-31. *Done when*: `glmark2` and `vkcube` say
     they render through virgl and Venus, not the CPU, and the
     compositor itself renders with the GPU.
 - [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO

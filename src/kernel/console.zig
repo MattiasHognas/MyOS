@@ -9,6 +9,11 @@
 //! `ESC[<row>;<col>H`, `ESC[<n>A` to `D`), erasing the screen and the line
 //! (`ESC[2J`, `ESC[J`, `ESC[K`), and carriage return. Colours and the rest
 //! are swallowed, not drawn.
+//!
+//! The screen is shared with DRM (`drm/drm.zig`): while a program shows
+//! its picture through it, the console keeps its cells and draws nothing,
+//! and draws them all again when it has the screen back. A panic takes
+//! the screen back at once and draws over the picture.
 
 const std = @import("std");
 
@@ -92,6 +97,7 @@ fn drawGlyph(c: u8, cx: usize, cy: usize) void {
 
 /// Draw what cell (`cx`, `cy`) holds when it holds `c` (0: nothing).
 fn paint(c: u8, cx: usize, cy: usize) void {
+    if (!on_screen) return;
     const glyph = font.glyphs[@as(usize, c) * font.bpg ..][0..font.bpg];
     const bytes_per_row = (font.w + 7) / 8;
     for (0..font.h) |y| {
@@ -134,7 +140,7 @@ var todo: [MAX_COLS]u16 = undefined;
 /// at a time: on a write-combining framebuffer, writes to neighbouring
 /// cells then fill whole lines of the CPU's buffers.
 fn repaint(r: usize, which: []const u16) void {
-    if (which.len == 0) return;
+    if (which.len == 0 or !on_screen) return;
     if (font.w != 8) {
         for (which) |x| paint(cells[r * cols + x], x, r);
         return;
@@ -218,6 +224,7 @@ fn run(cmd: ansi.Command) void {
 /// Clear the cells `[from, to)` of text row `r`.
 fn eraseCells(r: usize, from: usize, to: usize) void {
     @memset(cells[r * cols + from .. r * cols + to], 0);
+    if (!on_screen) return;
     for (0..font.h) |y| {
         const line = fb + (r * font.h + y) * stride;
         @memset(line[from * font.w .. to * font.w], bg);
@@ -228,6 +235,7 @@ fn eraseCells(r: usize, from: usize, to: usize) void {
 fn eraseRows(first: usize) void {
     if (first >= rows) return;
     @memset(cells[first * cols .. rows * cols], 0);
+    if (!on_screen) return;
     @memset(fb[first * stride * font.h .. stride * font.h * rows], bg);
 }
 
@@ -250,7 +258,49 @@ var height: usize = 0;
 /// Clear the screen: paint every pixel of it in the background colour.
 pub fn fill() void {
     @memset(cells[0 .. rows * cols], 0);
+    if (!on_screen) return;
     @memset(fb[0 .. stride * height], bg);
+}
+
+/// Whether the console draws on the screen. Not while DRM shows a
+/// program's picture there (`drm/drm.zig`): the console then keeps the
+/// characters of its cells, and the cursor, and draws nothing.
+var on_screen = true;
+
+/// Give the screen up to DRM. Under the console lock.
+pub fn leaveScreen() void {
+    on_screen = false;
+}
+
+/// Take the screen back from DRM, and draw every cell on it anew. Under
+/// the console lock.
+pub fn returnToScreen() void {
+    if (on_screen) return;
+    on_screen = true;
+    if (!ready) return;
+    @memset(fb[0 .. stride * height], bg);
+    for (0..rows) |r| {
+        var n: usize = 0;
+        for (cells[r * cols ..][0..cols], 0..) |c, x| {
+            if (c == 0) continue;
+            todo[n] = @intCast(x);
+            n += 1;
+        }
+        repaint(r, todo[0..n]);
+    }
+    flush();
+}
+
+/// For a panic or a kernel fault (`seizeConsole`): the screen is the
+/// console's again whoever had it, and what is printed from now on is
+/// drawn over what DRM showed. Takes no lock: the other CPUs are halted.
+pub fn takeForPanic() void {
+    on_screen = true;
+}
+
+/// Whether the console draws on the screen now (tests).
+pub fn isOnScreen() bool {
+    return on_screen;
 }
 
 /// The framebuffer's bytes, as the console draws on them.

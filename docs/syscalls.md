@@ -92,7 +92,7 @@ Linux calls, with Linux's numbers:
 | 13 | `rt_sigaction(sig, act, oldact, size)` | What a signal does: default, ignore, or a handler with `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND` and `sa_mask`. A handler needs `SA_RESTORER` (C libraries always set it); without, delivering to it kills the program, as on Linux. `EINVAL` for `SIGKILL` and `SIGSTOP`. |
 | 14 | `rt_sigprocmask(how, set, oldset, size)` | The thread's blocked signals; `SIGKILL` and `SIGSTOP` cannot be blocked. A signal unblocked here is delivered as the call returns. |
 | 15 | `rt_sigreturn()` | Back from a handler: registers, signal mask, alternate stack and FP state as the frame says, with what the handler changed in it. Selectors are user mode's whatever it says, flags only user-settable ones, the return address checked like any; an FP image cannot make the kernel fault. A frame that cannot be read kills the program. |
-| 16 | `ioctl(fd, request, arg)` | The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends; a group is one with a process not yet waited for, so a shell hands the terminal to a pipeline whose first program ended already). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. A pseudo-terminal, either end: the same, with its own settings (output processing, `OPOST` with `ONLCR`, too), window size (0 by 0 until set) and foreground group, which needs it to be the caller's controlling terminal (`ENOTTY`), as do `TIOCGPGRP` and `TIOCGSID` on the slave; `TIOCSCTTY` (a session leader with none takes it; another session's only with 1 and `CAP_SYS_ADMIN`, which takes it from every process of that session; `EPERM`), `TIOCNOTTY` (a session leader gives it up for its session, and the foreground group gets `SIGHUP` and `SIGCONT`), `TIOCOUTQ`, `TCSBRK` and `TCXONC` (nothing is held); on the master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` and `TIOCGPTPEER` (the slave as a new descriptor, with `O_NOCTTY`, `O_NONBLOCK`, `O_CLOEXEC`); `ENOTTY` for other requests on it. Ctrl+C typed on its master goes to its foreground group. `EINVAL` for other requests. A socket: `FIONREAD`, and the interfaces' questions of `struct ifreq` (`SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`: what `if_nametoindex` and `if_indextoname` ask; `ENODEV`, `EADDRNOTAVAIL`), answered from what route netlink tells. An input device: the `EVIOC*` requests of Linux's evdev (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCSREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ` (`ENOENT` for none), `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (which flush what waits of their type), `EVIOCGBIT`, `EVIOCGABS`, `EVIOCSABS`, `EVIOCGRAB`, `EVIOCREVOKE`, `EVIOCGMASK`, `EVIOCSMASK`, `EVIOCSCLOCKID`, `EVIOCGEFFECTS`; `EVIOCGKEYCODE`, `EVIOCSKEYCODE` and `EVIOCGMTSLOTS` are `EINVAL`, force feedback `ENOSYS`), `EINVAL` for any other request, `ENODEV` once revoked. `ENOTTY` for every other request on a descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
+| 16 | `ioctl(fd, request, arg)` | The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends; a group is one with a process not yet waited for, so a shell hands the terminal to a pipeline whose first program ended already). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. A pseudo-terminal, either end: the same, with its own settings (output processing, `OPOST` with `ONLCR`, too), window size (0 by 0 until set) and foreground group, which needs it to be the caller's controlling terminal (`ENOTTY`), as do `TIOCGPGRP` and `TIOCGSID` on the slave; `TIOCSCTTY` (a session leader with none takes it; another session's only with 1 and `CAP_SYS_ADMIN`, which takes it from every process of that session; `EPERM`), `TIOCNOTTY` (a session leader gives it up for its session, and the foreground group gets `SIGHUP` and `SIGCONT`), `TIOCOUTQ`, `TCSBRK` and `TCXONC` (nothing is held); on the master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` and `TIOCGPTPEER` (the slave as a new descriptor, with `O_NOCTTY`, `O_NONBLOCK`, `O_CLOEXEC`); `ENOTTY` for other requests on it. Ctrl+C typed on its master goes to its foreground group. `EINVAL` for other requests. A socket: `FIONREAD`, and the interfaces' questions of `struct ifreq` (`SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`: what `if_nametoindex` and `if_indextoname` ask; `ENODEV`, `EADDRNOTAVAIL`), answered from what route netlink tells. An input device: the `EVIOC*` requests of Linux's evdev (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCSREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ` (`ENOENT` for none), `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (which flush what waits of their type), `EVIOCGBIT`, `EVIOCGABS`, `EVIOCSABS`, `EVIOCGRAB`, `EVIOCREVOKE`, `EVIOCGMASK`, `EVIOCSMASK`, `EVIOCSCLOCKID`, `EVIOCGEFFECTS`; `EVIOCGKEYCODE`, `EVIOCSKEYCODE` and `EVIOCGMTSLOTS` are `EINVAL`, force feedback `ENOSYS`), `EINVAL` for any other request, `ENODEV` once revoked. `/dev/dri/card0`: DRM's requests, as below (The display, through DRM); `EINVAL` for one it does not have. `ENOTTY` for every other request on a descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
 | 17 | `pread64(fd, buf, count, offset)` | |
 | 18 | `pwrite64(fd, buf, count, offset)` | `write` to a file at an offset; the descriptor's own stays. |
 | 19 | `readv(fd, iov, iovcnt)` | `read` into up to 1024 buffers. |
@@ -380,6 +380,45 @@ Every other number returns `ENOSYS`.
   while the master is open), and `/dev/tty` is the caller's controlling
   pseudo-terminal, or the console for a process that has none
   (`pty.zig`). `/dev/full` reads zeros and refuses writes (`ENOSPC`).
+- **The display, through DRM** (`/dev/dri/card0`, 226:0, mode 0600;
+  `drm/drm.zig`). The firmware's framebuffer as Linux's `simpledrm`
+  presents it, a driver without atomic commits: one CRTC, one encoder,
+  one connector (always connected, with one mode, the screen's) and
+  one primary plane (XRGB8888, linear). The calls libdrm's `modetest`
+  and a compositor's DRM backend make, with Linux 6.1's structures,
+  numbers and errors: `VERSION`, `GET_UNIQUE`, `GET_CAP`,
+  `SET_CLIENT_CAP` (`UNIVERSAL_PLANES`, `STEREO_3D`, `ASPECT_RATIO`;
+  `ATOMIC` is `EOPNOTSUPP`), `SET_VERSION`, `GET_MAGIC` and
+  `AUTH_MAGIC`, `SET_MASTER` and `DROP_MASTER`, `GETRESOURCES`,
+  `GETCONNECTOR`, `GETENCODER`, `GETCRTC` and `SETCRTC`,
+  `GETPLANERESOURCES`, `GETPLANE` and `SETPLANE`, `GETPROPERTY`,
+  `GETPROPBLOB`, `OBJ_GETPROPERTIES`, `SETPROPERTY` and
+  `OBJ_SETPROPERTY` (DPMS alone may be set), `GETGAMMA` and `SETGAMMA`
+  (no gamma table: `gamma_size` 0, `SETGAMMA` `ENOSYS`), `CURSOR` and
+  `CURSOR2` (no cursor plane:
+  `ENXIO`), dumb buffers (`CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB`,
+  `GEM_CLOSE`), framebuffers (`ADDFB`, `ADDFB2`, `GETFB`, `RMFB`,
+  `DIRTYFB`) and `PAGE_FLIP`, whose event is read from the
+  descriptor (`read`, `poll`, `epoll`: Linux's `struct
+  drm_event_vblank`, whole events only, at once, as simpledrm sends it
+  having no vertical blank). A dumb buffer is ordinary memory, mapped
+  shared by its offset (`mmap`, `EINVAL` for a private mapping or an
+  offset no buffer has, `EACCES` for a buffer the file has no handle
+  on); the mapping keeps it after its handle is gone. What is shown is
+  copied from the framebuffer's buffer into the screen when it is set,
+  flipped to or said to have changed (`DIRTYFB`), so no program maps
+  the screen itself. The first file opened is master; only the master
+  sets modes and flips (`EACCES`), and `SET_MASTER` is for a file that
+  was master in the caller's own process or a caller with
+  `CAP_SYS_ADMIN` (`EACCES`), while no other file is (`EBUSY`).
+  While a master shows a framebuffer the console draws nothing on the
+  screen (it keeps its text, and draws it all again when no master
+  shows anything: master dropped or closed, the framebuffer removed);
+  a panic is drawn over the picture. Atomic commits, PRIME and
+  `WAIT_VBLANK` are not there (`EINVAL`, `ENOSYS`, `EOPNOTSUPP`, as a
+  Linux driver without them). `/sys/class/drm` has `version`, `card0`
+  (`dev`, `uevent`) and `card0-Unknown-1` (`status`, `enabled`,
+  `dpms`, `modes`).
 - **Route netlink** (`socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM,
   NETLINK_ROUTE)`, `netlink.zig`, `net/rtnetlink.zig`) tells what
   `getifaddrs`, `if_nameindex`, Go's `net.Interfaces`, .NET's
