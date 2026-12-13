@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
-# Test a release as it is published: the files scripts/build.sh --release
+# Test a release as scripts/build.sh --release makes it: the files it
 # writes, and its one ISO booted in QEMU with the release kernel (the
-# QEMU scenarios boot the test kernel), an empty disk beside it.
+# QEMU scenarios boot the test kernel), an empty disk beside it. Built
+# here with one program more in its image (MYOS_INITRD_EXTRA: the
+# dynamically linked program of 2.), so the ISO booted is not byte for
+# byte the one a release publishes: everything else on it is the same.
 #
 # 1. The files: myos-<version>.iso, myos-<version>-kernel.elf and
 #    SHA256SUMS, no other, and the checksums right. On the ISO: the
 #    kernel, Limine, the system's image (boot/system.erofs) and an initrd
 #    of only the drivers; no seed; a command line that names the image in
 #    memory as the root and no disk's partition, state or userland.
-# 2. That very ISO booted with an empty disk: it comes to MyOS's prompt
+# 2. That ISO booted with an empty disk: it comes to MyOS's prompt
 #    and says that it runs from memory; nothing of Debian's is there (no
 #    dpkg, no C library: a dynamically linked program put in the image
 #    for this, with MYOS_INITRD_EXTRA, cannot start, and the shell says
@@ -27,8 +30,8 @@
 #    of 2. runs now, and `apt` installs a package by name from the host
 #    (a small one made here, with one it depends on), which runs.
 #
-# So one run takes the file a release publishes from an empty disk to a
-# program `apt` installed. 4. and 5. need the seed
+# So one run takes a release's ISO (with that one program more) from an
+# empty disk to a program `apt` installed. 4. and 5. need the seed
 # (zig-out/seed/seed.tar, scripts/fetch-seed.sh; MYOS_SEED names
 # another): without one they are left out, saying so, which is a failure
 # with MYOS_SEED_REQUIRED=1. They take 1 min 43 s under the emulator on
@@ -215,7 +218,7 @@ else
         log="$out/debian-install.log"
         s=$(date +%s)
         run none "$log" \
-            "userland install debian --archive $host/ --list $host/file/seed.list" \
+            "userland install debian --archive $host/ --list $host/file/seed.list --sha256 $(sha256sum "$served/seed.list" | cut -d' ' -f1)" \
             'echo install-status $?' \
             'ls -l /var/lib/myos' \
             'ls /usr/bin/dpkg'

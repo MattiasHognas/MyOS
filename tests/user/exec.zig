@@ -121,12 +121,16 @@ fn child(args: []const [*:0]const u8) noreturn {
         const env = lib.environ();
         if (env.len != BIG_ENV) lib.exit(94);
         for (env) |e| if (!eql(e, "E=v")) lib.exit(95);
-        // Its own arguments as /proc gives them: the first page of them.
-        var line: [8192]u8 = undefined;
-        const fd = lib.open("/proc/self/cmdline");
-        if (lib.isError(fd)) lib.exit(96);
-        const got = lib.syscall(Sys.read, fd, @intFromPtr(&line), line.len);
-        if (got != 4096 or !std.mem.startsWith(u8, &line, "exec\x00big\x00abcdef")) lib.exit(97);
+        // Its own arguments as /proc gives them: all of them, as on Linux.
+        const want = "exec\x00big\x00".len + BIG_STRING + 1 + BIG_ARGS * "arg\x00".len;
+        const got = readCmdline();
+        if (got.len != want or !std.mem.startsWith(u8, got, "exec\x00big\x00abcdef")) lib.exit(97);
+        if (!std.mem.eql(u8, got[want - 8 ..], "arg\x00arg\x00")) lib.exit(96);
+        // Read from its memory: a change made there is seen (what
+        // `setproctitle` does).
+        const first: [*]u8 = @constCast(args[0]);
+        first[0] = 'E';
+        if (!std.mem.startsWith(u8, readCmdline(), "Exec\x00big\x00")) lib.exit(89);
         lib.exit(46);
     }
     if (eql(mode, "long")) {
@@ -202,6 +206,29 @@ fn child(args: []const [*:0]const u8) noreturn {
 }
 
 var spin_stack: [8192]u8 align(16) = undefined;
+
+/// `RLIMIT_STACK` set to `bytes` (its ceiling as it is).
+fn stackLimit(bytes: u64) void {
+    const small: abi.RLimit = .{ .cur = bytes, .max = abi.RLIM_INFINITY };
+    if (lib.syscall6(Sys.prlimit64, 0, abi.RLIMIT.STACK, @intFromPtr(&small), 0, 0, 0) != 0) lib.exit(107);
+}
+
+var cmdline_buf: [256 * 1024]u8 = undefined;
+
+/// `/proc/self/cmdline`, read to its end.
+fn readCmdline() []const u8 {
+    const fd = lib.open("/proc/self/cmdline");
+    if (lib.isError(fd)) lib.exit(88);
+    defer _ = lib.close(fd);
+    var len: usize = 0;
+    while (true) {
+        const n = lib.syscall(Sys.read, fd, @intFromPtr(&cmdline_buf) + len, cmdline_buf.len - len);
+        if (lib.isError(n)) lib.exit(87);
+        if (n == 0) break;
+        len += n;
+    }
+    return cmdline_buf[0..len];
+}
 
 pub fn main() noreturn {
     const args = lib.argv();
@@ -364,6 +391,33 @@ pub fn main() noreturn {
     big_argv[3] = null;
     expect(execve("/test/exec", &big_argv, &.{null}) == lib.err(.@"2BIG"), 20);
     expect(execve("/test/exec", &.{ "exec", "plain", null }, big_argv[2..]) == lib.err(.@"2BIG"), 21);
+
+    // Under a smaller stack limit, a quarter of it (as Linux's
+    // `bprm_stack_limits`): with 1 MiB, one of the longest strings is
+    // allowed and two are not; with 64 KiB, still the 128 KiB Linux
+    // always allows (a string of 64 KiB and more).
+    big_string[abi.ARG_STRLEN_MAX - 1] = 0;
+    big_argv[1] = "long";
+    big_argv[2] = @ptrCast(&big_string);
+    big_argv[3] = @ptrCast(&big_string);
+    big_argv[4] = null;
+    const spid1 = lib.syscall(Sys.fork, 0, 0, 0);
+    if (spid1 == 0) {
+        stackLimit(1 << 20);
+        if (execve("/test/exec", &big_argv, &.{null}) != lib.err(.@"2BIG")) lib.exit(108);
+        big_argv[3] = null;
+        const r = execve("/test/exec", &big_argv, &.{null});
+        lib.exit(@intCast(100 + (~r +% 1) % 100));
+    }
+    expect(wait4(spid1, &status) == spid1 and exitCode(status) == 1, 22);
+    const spid2 = lib.syscall(Sys.fork, 0, 0, 0);
+    if (spid2 == 0) {
+        stackLimit(64 << 10);
+        big_string[70_000] = 0;
+        const r = execve("/test/exec", &.{ "exec", "plain", @ptrCast(&big_string), null }, &.{null});
+        lib.exit(@intCast(100 + (~r +% 1) % 100));
+    }
+    expect(wait4(spid2, &status) == spid2 and exitCode(status) == 43, 23);
 
     _ = lib.close(@intCast(pfd[0]));
     _ = lib.close(@intCast(pfd[1]));

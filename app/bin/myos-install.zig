@@ -10,7 +10,9 @@
 //! `app/disk_layout.zig` (Limine's for the BIOS and for UEFI, the image
 //! twice, the state), Limine's stages, the kernel and its archive of
 //! drivers on the EFI system partition with a `limine.conf` that names
-//! the partitions by label, the system's image on `root-a`, and an empty
+//! the partitions by their unique GUIDs (`root=PARTUUID=`), in two
+//! entries: the system, and MyOS alone with no userland laid over the
+//! image (`userland=none`), the system's image on `root-a`, and an empty
 //! myfs volume as the state. What is written is the machine's own: the
 //! image the ISO started with (`/dev/boot-image`), its kernel
 //! (`/dev/boot-kernel`) and archive (`/dev/boot-initrd`), the kernel's
@@ -27,10 +29,14 @@
 //! before its name is typed again. Without a terminal to ask at, the disk
 //! and the word `--yes-erase` must both be given.
 //!
-//! Then what was written is read back where that is cheap: the table
-//! with the kernel's parser, the image against the SHA-256 of what was
-//! copied and opened with the kernel's EROFS reader (its superblock's
-//! checksum, its root), the state opened with myfs's own code.
+//! What was written is read back where that is cheap: the table with the
+//! kernel's parser, the image against the SHA-256 of what was copied and
+//! opened with the kernel's EROFS reader (its superblock's checksum, its
+//! root), the state opened with myfs's own code. What makes the disk
+//! start comes after that: the boot code an earlier system left in block
+//! 0 and its EFI system partition's boot sector are cleared first, and
+//! the EFI system partition and Limine's stages for the BIOS are written
+//! last, so a disk an install stopped on half way starts nothing.
 //!
 //! Exit status: 0 installed (or listed), 1 failed (said why; a disk half
 //! written is to be installed again), 2 wrong arguments, 3 stopped before
@@ -501,59 +507,20 @@ fn install(d: *Disk, plan: *const layout.Layout, src: *Sources) u8 {
         say("  {s}  {s}  blocks {d}..{d}  {s}", .{ pname, p.label(), r.first, r.last, sizeOf(r.blocks() * bs) });
     }
 
+    // What makes the disk start is written last, once everything it
+    // starts is there and reads back: until then nothing on it starts, so
+    // a disk an install stopped on half way is not booted into. First
+    // what an earlier system on it starts with is taken away: the boot
+    // code of block 0, and the start of where the EFI system partition
+    // goes (its boot sector).
+    if (!clearBoot(fd, plan)) return fail("{s}: its boot code: cannot be cleared", .{d.nameText()});
+
     // The partition table.
     var guids: [layout.COUNT]gpt.Guid = undefined;
     for (&guids) |*g| g.* = randomGuid();
     const parts = plan.table(&guids);
     gpt.write(&disk, scratch, randomGuid(), &parts) catch |e| return fail("{s}: the partition table: {s}", .{ d.nameText(), @errorName(e) });
     say("  the partition table: written", .{});
-
-    // Limine for the BIOS: its second stage in the BIOS boot partition
-    // (the rest of the partition zeros), its first in the MBR.
-    {
-        const r = plan.of(.bios_boot);
-        const stage2 = gpa.alloc(u8, layout.BIOS_BYTES) catch return fail("no memory", .{});
-        defer gpa.free(stage2);
-        @memset(stage2, 0);
-        @memcpy(stage2[0 .. src.bios_hdd.len - 512], src.bios_hdd[512..]);
-        if (!pwriteAll(fd, stage2, r.first * bs)) return fail("{s}: Limine's second stage: cannot be written", .{d.nameText()});
-        var old: [512]u8 = undefined;
-        if (!preadAll(fd, &old, 0)) return fail("{s}: cannot be read", .{d.nameText()});
-        const sector = layout.bootSector(src.bios_hdd[0..512], &old, r.first * bs);
-        if (!pwriteAll(fd, &sector, 0)) return fail("{s}: Limine's first stage: cannot be written", .{d.nameText()});
-        say("  Limine for the BIOS: written", .{});
-    }
-
-    // The EFI system partition.
-    {
-        const r = plan.of(.esp);
-        var part: image_file.File = .{ .fd = fd, .block_size = bs, .offset = r.first * bs };
-        const dev = part.device(r.blocks(), true);
-        var kernel: Stream = .{ .fd = src.kernel };
-        var initrd: Stream = .{ .fd = src.initrd };
-        const efi_boot = [_]mkfat.Node{.{ .name = "BOOTX64.EFI", .data = src.efi }};
-        const efi = [_]mkfat.Node{.{ .name = "BOOT", .children = &efi_boot }};
-        const limine_dir = [_]mkfat.Node{
-            .{ .name = "limine-bios.sys", .data = src.bios_sys },
-            .{ .name = "limine.conf", .data = layout.LIMINE_CONF },
-        };
-        const boot = [_]mkfat.Node{
-            .{ .name = "initrd.tar", .source = .{ .len = src.initrd_bytes, .ctx = &initrd, .read = Stream.read } },
-            .{ .name = "kernel.elf", .source = .{ .len = src.kernel_bytes, .ctx = &kernel, .read = Stream.read } },
-            .{ .name = "limine", .children = &limine_dir },
-        };
-        const root = [_]mkfat.Node{
-            .{ .name = "EFI", .children = &efi },
-            .{ .name = "boot", .children = &boot },
-        };
-        _ = mkfat.make(gpa, &dev, &root, .{
-            .sector_size = @max(512, bs),
-            .label = "MYOS-ESP",
-            .time = now(),
-            .hidden = std.math.cast(u32, r.first) orelse 0,
-        }) catch |e| return fail("{s}: the EFI system partition: {s}", .{ d.nameText(), @errorName(e) });
-        say("  the EFI system partition: Limine, the kernel ({s}) and its archive ({s})", .{ sizeOf(src.kernel_bytes), sizeOf(src.initrd_bytes) });
-    }
 
     // The image, on root-a; root-b's start cleared.
     const written_sum = copyImage(fd, plan.of(.root_a).first * bs, src) orelse return fail("{s}: the image: cannot be copied", .{d.nameText()});
@@ -589,12 +556,82 @@ fn install(d: *Disk, plan: *const layout.Layout, src: *Sources) u8 {
     if (!checkImage(fd, plan, written_sum, src.image_bytes)) return fail("{s}: the image on root-a is not the one copied", .{d.nameText()});
     if (!checkState(fd, plan)) return fail("{s}: the state does not open", .{d.nameText()});
     say("  read back: the table, the image (SHA-256, its superblock's checksum) and the state", .{});
+
+    // The EFI system partition, with the configuration that names the
+    // image and the state by their partitions' unique GUIDs.
+    {
+        const r = plan.of(.esp);
+        var part: image_file.File = .{ .fd = fd, .block_size = bs, .offset = r.first * bs };
+        const dev = part.device(r.blocks(), true);
+        var kernel: Stream = .{ .fd = src.kernel };
+        var initrd: Stream = .{ .fd = src.initrd };
+        var conf_buf: [layout.LIMINE_CONF_MAX]u8 = undefined;
+        const conf = layout.limineConf(&conf_buf, guids[@backingInt(layout.Part.root_a)], guids[@backingInt(layout.Part.state)]);
+        const efi_boot = [_]mkfat.Node{.{ .name = "BOOTX64.EFI", .data = src.efi }};
+        const efi = [_]mkfat.Node{.{ .name = "BOOT", .children = &efi_boot }};
+        const limine_dir = [_]mkfat.Node{
+            .{ .name = "limine-bios.sys", .data = src.bios_sys },
+            .{ .name = "limine.conf", .data = conf },
+        };
+        const boot = [_]mkfat.Node{
+            .{ .name = "initrd.tar", .source = .{ .len = src.initrd_bytes, .ctx = &initrd, .read = Stream.read } },
+            .{ .name = "kernel.elf", .source = .{ .len = src.kernel_bytes, .ctx = &kernel, .read = Stream.read } },
+            .{ .name = "limine", .children = &limine_dir },
+        };
+        const root = [_]mkfat.Node{
+            .{ .name = "EFI", .children = &efi },
+            .{ .name = "boot", .children = &boot },
+        };
+        _ = mkfat.make(gpa, &dev, &root, .{
+            .sector_size = @max(512, bs),
+            .label = "MYOS-ESP",
+            .time = now(),
+            .hidden = std.math.cast(u32, r.first) orelse 0,
+        }) catch |e| return fail("{s}: the EFI system partition: {s}", .{ d.nameText(), @errorName(e) });
+        say("  the EFI system partition: Limine, the kernel ({s}) and its archive ({s})", .{ sizeOf(src.kernel_bytes), sizeOf(src.initrd_bytes) });
+    }
+    if (u.isErr(u.sys1(.fsync, @intCast(fd)))) return fail("{s}: what was written cannot be put on the disk (fsync)", .{d.nameText()});
+
+    // Limine for the BIOS, the very last: its second stage in the BIOS
+    // boot partition (the rest of the partition zeros), its first in the
+    // MBR.
+    {
+        const r = plan.of(.bios_boot);
+        const stage2 = gpa.alloc(u8, layout.BIOS_BYTES) catch return fail("no memory", .{});
+        defer gpa.free(stage2);
+        @memset(stage2, 0);
+        @memcpy(stage2[0 .. src.bios_hdd.len - 512], src.bios_hdd[512..]);
+        if (!pwriteAll(fd, stage2, r.first * bs)) return fail("{s}: Limine's second stage: cannot be written", .{d.nameText()});
+        if (u.isErr(u.sys1(.fsync, @intCast(fd)))) return fail("{s}: what was written cannot be put on the disk (fsync)", .{d.nameText()});
+        var old: [512]u8 = undefined;
+        if (!preadAll(fd, &old, 0)) return fail("{s}: cannot be read", .{d.nameText()});
+        const sector = layout.bootSector(src.bios_hdd[0..512], &old, r.first * bs);
+        if (!pwriteAll(fd, &sector, 0)) return fail("{s}: Limine's first stage: cannot be written", .{d.nameText()});
+        say("  Limine for the BIOS: written", .{});
+    }
+    if (u.isErr(u.sys1(.fsync, @intCast(fd)))) return fail("{s}: what was written cannot be put on the disk (fsync)", .{d.nameText()});
     _ = u.sys0(.sync);
 
     say("", .{});
     say("MyOS is installed on {s}. Take the ISO out and restart (reboot):", .{d.nameText()});
     say("the machine then starts from {s}, under UEFI or a BIOS.", .{d.nameText()});
     return 0;
+}
+
+/// What an earlier system on the disk starts with, taken away before
+/// anything else is written: the boot code of block 0
+/// (`layout.clearedBootSector`), and the first MiB of where the EFI
+/// system partition goes, where a FAT volume has its boot sector.
+fn clearBoot(fd: i32, plan: *const layout.Layout) bool {
+    var old: [512]u8 = undefined;
+    if (!preadAll(fd, &old, 0)) return false;
+    const cleared = layout.clearedBootSector(&old);
+    if (!pwriteAll(fd, &cleared, 0)) return false;
+    const zeros = gpa.alloc(u8, 1 << 20) catch return false;
+    defer gpa.free(zeros);
+    @memset(zeros, 0);
+    if (!pwriteAll(fd, zeros, plan.of(.esp).first * plan.block_size)) return false;
+    return !u.isErr(u.sys1(.fsync, @intCast(fd)));
 }
 
 /// The image copied to byte `at` of the disk; the SHA-256 of what was copied.

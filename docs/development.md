@@ -1438,6 +1438,12 @@ What is left (FS-106): every change takes the whole tree, and readers
 take turns with it; the 4-copy profile is a fifth idle and a fifth
 spinning. The plan is in [filesystem](filesystem.md#locking-in-the-kernel).
 
+`unlink` got slower with 1 and 2 copies over these steps, and nothing
+above explains it: 0.67 → 0.78 times Linux's with one copy, 1.49 → 1.71
+with two, where `create` and 4 copies of `unlink` got faster. It is
+one run each step, but the steps go one way. Found or explained in
+FS-117.
+
 **What is left** (every gap above 1.5 times is a task in the roadmap;
 the profiles are in `storage-ea27d6a-profile.txt`):
 - **A cached read took the page cache's one lock twice a page** (done
@@ -2072,7 +2078,13 @@ $ reboot
   does not matter while nothing is configured as it is unpacked); a host
   test holds the two files against each other
   (`tests/host/deb_test.zig`). It is made again, with the snapshot of
-  `tools/seed/make.sh`, in the commit that pins another seed.
+  `tools/seed/make.sh`, in the commit that pins another seed. The QEMU
+  scenario `userland` holds it against the index in the pinned archive
+  (`zig-out/bin/userland-list --check app/userlands/debian.list
+  Packages.xz`), whose InRelease `tools/archive/make.sh` checked: each
+  package the index has at its version must have the index's path, size
+  and SHA-256, and all 69 must be there (the two are of one snapshot,
+  and are pinned again together).
 - **Fetched** into the tree's `var/cache/apt/archives/` (where `apt`
   keeps what it fetched and `dpkg` will take it from), through
   `partial/` under the same name until its size and checksum are right,
@@ -2190,8 +2202,11 @@ $ reboot
   ```
 
   `--archive URL` fetches from another copy of the archive, `--list
-  FILE` by another list (`--list URL` fetches it first, as the
-  packages are fetched: the tests' lists come so). With the image's
+  FILE` by another list (`--list URL --sha256 HEX` fetches it first, as
+  the packages are fetched, and takes it only if its SHA-256 is the one
+  given: it holds the checksums the packages are checked against, and
+  comes over plain HTTP; the tests' lists come so, with the SHA-256 the
+  host computes of the file it serves). With the image's
   list, from this host (2026-12-09): the 69 packages (29,549 KiB) fetched in 4.2 s, and
   3,101 files (103 MiB), 2,036 directories and 156 symbolic links
   unpacked in 1.4 s. That is more than the seed's tree, which was made

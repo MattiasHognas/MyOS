@@ -4,7 +4,9 @@
 //! echo and the newline the master gets back, the slave locked until
 //! unlocked, `stat` of `/dev/pts/<n>` agreeing with `fstat` of the slave,
 //! `TIOCGPTPEER`, a session's controlling terminal and `/dev/tty` (and
-//! `/proc/self/stat`'s `tty_nr` and `tpgid` for it), Ctrl+C
+//! `/proc/self/stat`'s `tty_nr` and `tpgid` for it), none from a slave
+//! opened for writing only (but by `TIOCSCTTY`), `fchmod` and `fchown` of
+//! the slave as of its node, Ctrl+C
 //! to its foreground group, the hang-up when the master is closed, `EIO`
 //! for the master once the slaves are closed, and a shell driven through
 //! one. Exits with 0, or with the number of the first failing check.
@@ -181,6 +183,20 @@ fn hangUpChild(n: u32, master: u64, ignore: bool) noreturn {
     exitNow(42);
 }
 
+/// A session leader that opens the slave for writing only.
+fn writeOnlyChild(n: u32, master: u64) noreturn {
+    _ = lib.close(master);
+    if (lib.isError(lib.syscall(Sys.setsid, 0, 0, 0))) exitNow(131);
+    const s = openFlags(ptsPath(n), abi.O.WRONLY);
+    if (lib.isError(s)) exitNow(132);
+    const none = statTty() orelse exitNow(133);
+    if (none.nr != 0) exitNow(134);
+    if (ioctl(s, abi.TIOC.TIOCSCTTY, 0) != 0) exitNow(135);
+    const mine = statTty() orelse exitNow(136);
+    if (mine.nr == 0) exitNow(137);
+    exitNow(0);
+}
+
 /// A shell on the slave as descriptors 0, 1 and 2.
 fn shellChild(n: u32, master: u64) noreturn {
     _ = lib.close(master);
@@ -265,6 +281,9 @@ pub fn main() noreturn {
     expect(a.uid == 0 and a.gid == 5 and a.mode & 0o7777 == 0o600 and b.gid == 5 and b.mode == a.mode and a.ino == b.ino, 45);
     expect(lib.syscall(Sys.chown, @intFromPtr("/dev/pts"), 0, 5) == lib.err(.PERM), 46);
     expect(lib.syscall(Sys.chown, @intFromPtr("/dev/pts/4096"), 0, 5) == lib.err(.NOENT), 47);
+    // By the slave's descriptor as by the node's name.
+    expect(lib.syscall(Sys.fchmod, s, 0o640, 0) == 0 and lib.syscall(Sys.fchown, s, 0xFFFF_FFFF, 7) == 0, 48);
+    expect(stat(ptsPath(n), &a) == 0 and a.mode & 0o7777 == 0o640 and a.gid == 7, 49);
 
     // /dev/pts lists it.
     const dir = openFlags("/dev/pts", abi.O.RDONLY | abi.O.DIRECTORY);
@@ -334,6 +353,19 @@ pub fn main() noreturn {
         _ = lib.close(pty.master);
         var status: i32 = 0;
         expect(wait4(child, &status) == child and status == 42 << 8, 57);
+    }
+
+    // Opened for writing only, by a session leader with every capability:
+    // no controlling terminal (Linux's `tty_open_proc_set_tty`); taken
+    // with `TIOCSCTTY`, which `CAP_SYS_ADMIN` lets have it.
+    {
+        const pty = openPty(64);
+        const child = fork();
+        if (child == 0) writeOnlyChild(pty.n, pty.master);
+        var status: i32 = 0;
+        expect(wait4(child, &status) == child, 65);
+        expect(status == 0, if (status & 0x7F == 0) @intCast((status >> 8) & 0xFF) else 66);
+        _ = lib.close(pty.master);
     }
 
     // The master reads EIO once every slave is closed and nothing is left.

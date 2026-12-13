@@ -48,9 +48,9 @@
 # on the switching benchmarks for both kernels alike.
 #
 # Each virtual CPU is pinned to a physical core of the host's and the
-# cores' sibling threads are left idle (TEST-16), for MyOS and Linux
-# alike: two virtual CPUs on the two threads of one core run some 1.4
-# times slower, on and off from run to run (FS-103, development.md). The
+# cores' sibling threads are left idle, for MyOS and Linux alike: two
+# virtual CPUs on the two threads of one core run some 1.4 times slower,
+# on and off from run to run (docs/development.md). The
 # pinning is left out, saying so, without taskset or with fewer physical
 # cores than CPUs plus one.
 set -euo pipefail
@@ -193,7 +193,7 @@ qemu_common=(-machine q35 -enable-kvm -cpu host,+invtsc -smp "$cpus" -m "$memory
     -drive file="$disk",if=none,id=disk,format=raw,cache=none,aio=native
     -device nvme,serial=bench,drive=disk)
 
-# TEST-16: each virtual CPU on a core of its own. The physical cores of the
+# Each virtual CPU on a core of its own. The physical cores of the
 # host, one logical CPU of each (the first of its thread_siblings_list), in
 # order; the cores' sibling threads are the ones left idle, nothing run
 # there.
@@ -260,8 +260,9 @@ pin_qemu_threads() { # $1: the QEMU process's pid; its vCPU threads pinned
 }
 
 # Starts QEMU with qemu_common and the given arguments, pins its threads
-# once it has started (TEST-16), and waits for it. $1: the output file; the
-# rest: QEMU's arguments beyond qemu_common.
+# once it has started, and waits for it; a QEMU that fails or runs out of
+# its time is said, and the run goes on (the results show what it gave).
+# $1: the output file; the rest: QEMU's arguments beyond qemu_common.
 start_qemu() {
     local logfile=$1; shift
     rm -f "$out/qemu.pid"
@@ -273,7 +274,13 @@ start_qemu() {
     else
         echo "bench: QEMU left no pid file: its threads are not pinned" >&2
     fi
-    wait "$job" || true
+    local status=0
+    wait "$job" || status=$?
+    if ((status == 124)); then
+        echo "bench: QEMU ran out of its time (1800 s): $logfile is cut short" >&2
+    elif ((status > 1)); then # (MyOS ends through isa-debug-exit: its 0 is QEMU's 1)
+        echo "bench: QEMU ended with status $status: $logfile may be incomplete" >&2
+    fi
 }
 
 # (A whole run, with the storage benchmarks, takes some minutes a guest.)

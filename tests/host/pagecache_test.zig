@@ -623,6 +623,8 @@ test "a dirty page is never dropped to make room: it is written back first" {
     var f: Fake = .{ .size = 8 * PAGE };
     var vol: pc.Volume = .{};
     var o: pc.Object = .{ .backing = f.backing(), .volume = &vol };
+    var held: std.atomic.Value(usize) = .init(0);
+    o.pages_group = &held;
     var page: [PAGE]u8 = undefined;
     for (0..8) |i| {
         pattern(&page, @intCast(i));
@@ -638,7 +640,12 @@ test "a dirty page is never dropped to make room: it is written back first" {
         try expectEqualSlices(u8, &page, &got);
     }
     try expect(c.counts.evictions > 0);
+    // Counted for the object too, page for page; and its pages held,
+    // in its group, until it is discarded.
+    try expectEqual(c.counts.evictions, o.evicted);
+    try expectEqual(c.counts.pages, held.load(.monotonic));
     c.discard(&o);
+    try expectEqual(@as(usize, 0), held.load(.monotonic));
 }
 
 test "a failed write-back sticks: every sync fails until the page is rewritten whole" {

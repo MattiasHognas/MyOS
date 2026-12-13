@@ -14,6 +14,8 @@ pub const partition = @import("partition.zig");
 pub const table = @import("table.zig");
 /// GUID Partition Tables, read and written.
 pub const gpt = @import("gpt.zig");
+/// How the kernel's command line names a partition.
+pub const named = @import("named.zig");
 
 pub const Device = device.Device;
 pub const Ops = device.Ops;

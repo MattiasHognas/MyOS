@@ -708,11 +708,11 @@ const State = struct {
         s.vol.rmdirWhiteout(at.dir, at.name) catch |e| return err(e);
     }
 
-    fn mkdirOpaque(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!void {
+    fn mkdirOpaque(ctx: *anyopaque, path: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
-        _ = s.vol.mkdirOpaque(at.dir, at.name, 0o755, 0, 0) catch |e| return err(e);
+        _ = s.vol.mkdirOpaque(at.dir, at.name, mode, uid, gid) catch |e| return err(e);
     }
 
     /// As `myfsfs.zig`'s: the copy given the times it was made with, its
@@ -1213,12 +1213,16 @@ test "directories: copied up with the image's metadata, removed and made again, 
     try expect(k.kind("/usr/lib/myos") == .none);
     try expect(k.kind("/usr/lib/myos/init") == .none);
     try expectListing(k, "/usr/lib", "libc.so");
-    try ov.mkdir.?(ov.ctx, &vfs.Name.of("/usr/lib/myos"), 0o755, 0, 0);
+    try ov.mkdir.?(ov.ctx, &vfs.Name.of("/usr/lib/myos"), 0o700, 1234, 567);
     try expectListing(k, "/usr/lib/myos", "");
     try expect(k.kind("/usr/lib/myos/init") == .none);
     var w: vfs.What = undefined;
     k.state.fs.what.?(k.state.fs.ctx, "/usr/lib/myos", &w, &.{});
     try expect(w.opaque_dir);
+    // Made over the whiteout with the mode and owner it was asked for,
+    // as anywhere else.
+    try expectEqual(@as(u16, 0o700), ov.mode_of.?(ov.ctx, "/usr/lib/myos").?);
+    try expectEqual([2]u32{ 1234, 567 }, ov.owner_of.?(ov.ctx, "/usr/lib/myos").?);
     // A directory only the image has removed whole (no copy of it made).
     try ov.unlink.?(ov.ctx, &vfs.Name.of("/usr/share/doc/deep/file"));
     try ov.rmdir.?(ov.ctx, &vfs.Name.of("/usr/share/doc/deep"));
@@ -1695,7 +1699,7 @@ test "three layers: a whiteout and an opaque directory of a middle one" {
     vfs.release(&n);
     try mf.mkdir.?(middle, &vfs.Name.of("/usr"), 0o755, 0, 0);
     try mf.mkdir.?(middle, &vfs.Name.of("/usr/lib"), 0o755, 0, 0);
-    try mf.mkdir_opaque.?(middle, &vfs.Name.of("/usr/lib/myos"));
+    try mf.mkdir_opaque.?(middle, &vfs.Name.of("/usr/lib/myos"), 0o755, 0, 0);
     try mf.mkdir.?(middle, &vfs.Name.of("/usr/bin"), 0o755, 0, 0);
     const ls = try mf.create.?(middle, &vfs.Name.of("/usr/bin/ls"));
     _ = try vfs.write(&ls, 0, "middle ls");
@@ -1887,7 +1891,7 @@ test "three layers: a directory's handle is the topmost lower layer's that appli
     const mf = &middle.fs;
     try mf.mkdir.?(middle, &vfs.Name.of("/usr"), 0o755, 0, 0);
     try mf.mkdir.?(middle, &vfs.Name.of("/usr/lib"), 0o755, 0, 0);
-    try mf.mkdir_opaque.?(middle, &vfs.Name.of("/usr/lib/myos"));
+    try mf.mkdir_opaque.?(middle, &vfs.Name.of("/usr/lib/myos"), 0o755, 0, 0);
     try mf.mkdir.?(middle, &vfs.Name.of("/etc"), 0o755, 0, 0);
     try mf.whiteout.?(middle, &vfs.Name.of("/etc/conf.d"));
     const file = try mf.create.?(middle, &vfs.Name.of("/usr/share"));
@@ -2260,6 +2264,26 @@ test "the VFS copies a file of the image up before it is changed, by the mark th
     var m: vfs.Meta = undefined;
     try expect(vfs.metaAt("/usr/lib", &m));
     try expectEqual(@as(i64, 5), m.mtime);
+    // A `chmod` decided by what the object has now, of a file and of a
+    // directory the image alone has: read of the image, then copied up
+    // and changed, by the path and by a walk's answer.
+    const Decided = struct {
+        fn all(_: *const anyopaque, now: vfs.Attrs) vfs.Error!u16 {
+            return (now.mode & 0o7000) | 0o711;
+        }
+        const by_what_it_has: vfs.ModeDecision = .{ .ctx = undefined, .f = all };
+    };
+    try vfs.setModeChecked("/usr/lib/libc.so", null, Decided.by_what_it_has);
+    try expectEqual(@as(?u16, 0o711), vfs.modeOf("/usr/lib/libc.so"));
+    _ = try vfs.walk(&out, &scratch, "/usr/share/doc/deep/file", true, null, &walked, false, null);
+    try expect(walked.kind == .file and walked.lower);
+    try vfs.setModeChecked("/usr/share/doc/deep/file", &walked, Decided.by_what_it_has);
+    try expectEqual(@as(?u16, 0o711), vfs.modeOf("/usr/share/doc/deep/file"));
+    _ = try vfs.walk(&out, &scratch, "/usr/share/doc", true, null, &walked, false, null);
+    try expect(walked.kind == .directory);
+    try vfs.setModeChecked("/usr/share/doc", &walked, Decided.by_what_it_has);
+    try expect(vfs.metaAt("/usr/share/doc", &m));
+    try expectEqual(@as(u16, 0o711), m.mode & 0o777);
     vfs.unmountAll();
     try expect(k.untouched());
 }

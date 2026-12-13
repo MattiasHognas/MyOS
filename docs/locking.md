@@ -44,8 +44,14 @@ protocols have also been model-checked (see
   rewritten (`dirs.moveBegin`): it is taken first, before a
   filesystem's own locks and before `dirs_lock`, never under them; a
   walk of a relative path that was turned back four times takes it
-  around its walk, and a reader that finds a move in progress takes
-  and releases it to wait, holding nothing else.
+  around its walk, the last try of `openat`, `stat`, `chdir` and of the
+  calls that make a name (`syscall.madeTries`) around its walk and what
+  it asks the filesystem after it, `fchmod` and `fchown` of a
+  directory's descriptor around the look at its owner and the change
+  (so the path stays the held directory's), and a reader that finds a
+  move in progress takes and releases it to wait, holding nothing else.
+  (What `stat` said of a directory about to be removed is asked of its
+  filesystem with `dirs_lock` let go: `dirs.noteLast`.)
   A `write` to a file on a disk copies into the file's pages with no
   volume's mutex held (myfs keeps room for it with no lock), and its
   pages' write-back takes the volume's lock (myfs: a change, `filemap.Fs.write`): so a writer

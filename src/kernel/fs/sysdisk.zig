@@ -15,6 +15,11 @@
 //!   userland=<name>     the userland tree of the state volume laid over
 //!                       the image in its place (below), whatever the
 //!                       volume names; made, empty, if it is not there.
+//!   userland=none       no userland: the volume's root laid over the
+//!                       image, whatever the volume names. MyOS alone,
+//!                       the way back when a userland's tree does not
+//!                       start (the installed disk's second boot entry),
+//!                       from where `userland remove` deletes it.
 //!
 //! **Userlands.** A distribution installed on the machine (Debian's tree,
 //! `app/bin/seed.zig`) is a tree of its own on the state volume, at
@@ -157,11 +162,17 @@ var tree_fs: vfs.Fs = undefined;
 var home_fs: [2]vfs.Fs = undefined;
 const HOMES = [_]struct { path: []const u8, mode: u16 }{ .{ .path = "/root", .mode = 0o700 }, .{ .path = "/home", .mode = 0o755 } };
 
+/// The word of the command line that lays no userland over the image
+/// (`userland=none`), whatever the volume names: no userland has it as
+/// its name.
+pub const NO_USERLAND = "none";
+
 /// A userland's name: a directory's name, no more (no `/`, not `.` or
-/// `..`), of `NAME_MAX` bytes at most.
+/// `..`), of `NAME_MAX` bytes at most, and not `NO_USERLAND`.
 pub fn isUserlandName(name: []const u8) bool {
     if (name.len == 0 or name.len > NAME_MAX) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    if (std.mem.eql(u8, name, NO_USERLAND)) return false;
     return std.mem.indexOfAny(u8, name, "/\x00") == null;
 }
 
@@ -176,8 +187,13 @@ pub fn userlandOfLink(target: []const u8) ?[]const u8 {
 
 /// What is laid over the image: the userland tree the command line
 /// (`word`) or else the volume's link names, made if it is not there;
-/// the volume's root if none is named, or it cannot be had.
+/// the volume's root if none is named, if the command line says
+/// `NO_USERLAND`, or if the tree cannot be had.
 noinline fn userlandOf(word: ?[]const u8) *const vfs.Fs {
+    if (word) |w| if (std.mem.eql(u8, w, NO_USERLAND)) {
+        log.info("userland=" ++ NO_USERLAND ++ ": no userland; the volume's root is laid over the image, whatever it names", .{});
+        return &state_fs;
+    };
     var target: [USERLANDS.len + NAME_MAX]u8 = undefined;
     const name = if (word) |w| w else blk: {
         const read = state_fs.readlink orelse return &state_fs;

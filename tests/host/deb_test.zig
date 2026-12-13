@@ -187,7 +187,7 @@ fn debWith(comptime suffix: []const u8, tool: ?[]const []const u8) !void {
     try dir.symLink(io, "usr/bin", "root/bin", .{});
     const out: i32 = @intCast(linux.openat(dir.handle, "out.tar", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600));
     defer _ = linux.close(out);
-    const len = try deb.decompress(d.data_compression, d.data, out, &copy_buf);
+    const len = try deb.decompress(d.data_compression, d.data, out, &copy_buf, deb.DATA_MAX);
     const plain = try dir.readFileAlloc(io, "data.tar", gpa, .unlimited);
     defer gpa.free(plain);
     try expectEqual(@as(u64, plain.len), len);
@@ -249,9 +249,38 @@ test "a damaged data.tar.xz is refused" {
     _ = linux.pipe2(&fds, .{ .CLOEXEC = true });
     defer _ = linux.close(fds[0]);
     defer _ = linux.close(fds[1]);
-    try expectError(error.Corrupt, deb.decompress(.xz, &bytes, fds[1], &copy_buf));
-    try expectError(error.Corrupt, deb.decompress(.zstd, "not zstd at all", fds[1], &copy_buf));
-    try expectError(error.Corrupt, deb.decompress(.gzip, "not gzip at all", fds[1], &copy_buf));
+    try expectError(error.Corrupt, deb.decompress(.xz, &bytes, fds[1], &copy_buf, deb.DATA_MAX));
+    try expectError(error.Corrupt, deb.decompress(.zstd, "not zstd at all", fds[1], &copy_buf, deb.DATA_MAX));
+    try expectError(error.Corrupt, deb.decompress(.gzip, "not gzip at all", fds[1], &copy_buf, deb.DATA_MAX));
+}
+
+test "a data.tar that decompresses to more than the most it may is refused" {
+    var fds: [2]i32 = undefined;
+    _ = linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true });
+    defer _ = linux.close(fds[0]);
+    defer _ = linux.close(fds[1]);
+    // Uncompressed: its length is what it is.
+    try expectError(error.TooLarge, deb.decompress(.none, "0123456789", fds[1], &copy_buf, 9));
+    // gzip of 3000 bytes in one stored block, which may come to 1000.
+    var plain: [3000]u8 = @splat('a');
+    var gz: std.ArrayList(u8) = .empty;
+    defer gz.deinit(gpa);
+    try gz.appendSlice(gpa, &.{ 0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3 });
+    try gz.append(gpa, 1); // the last block, stored
+    var lens: [4]u8 = undefined;
+    std.mem.writeInt(u16, lens[0..2], plain.len, .little);
+    std.mem.writeInt(u16, lens[2..4], ~@as(u16, plain.len), .little);
+    try gz.appendSlice(gpa, &lens);
+    try gz.appendSlice(gpa, &plain);
+    var tail: [8]u8 = undefined;
+    std.mem.writeInt(u32, tail[0..4], std.hash.Crc32.hash(&plain), .little);
+    std.mem.writeInt(u32, tail[4..8], plain.len, .little);
+    try gz.appendSlice(gpa, &tail);
+    try expectError(error.TooLarge, deb.decompress(.gzip, gz.items, fds[1], &copy_buf, 1000));
+    // And taken whole where it may be that long.
+    var drained: [4096]u8 = undefined;
+    while (linux.errno(linux.read(fds[0], &drained, drained.len)) == .SUCCESS) {}
+    try expectEqual(@as(u64, plain.len), try deb.decompress(.gzip, gz.items, fds[1], &copy_buf, plain.len));
 }
 
 test "the list made from a Packages index, in the order of the names" {
@@ -297,6 +326,29 @@ test "the list made from a Packages index, in the order of the names" {
     try expectEqual(@as(usize, 2), missing.items.len);
     try expectEqualStrings("none", missing.items[1]);
     try expectEqual(@as(usize, 0), out2.written().len);
+
+    // A list held against the index (`userland-list --check`): what it
+    // made is the index's; a size, a checksum or a path changed is found;
+    // a package the index has not at its version is not covered.
+    var wrong: std.ArrayList([]const u8) = .empty;
+    defer wrong.deinit(gpa);
+    var c = try list_gen.check(gpa, index, out.written(), &wrong);
+    try expectEqual(@as(usize, 2), c.packages);
+    try expectEqual(@as(usize, 2), c.covered);
+    try expectEqual(@as(usize, 0), wrong.items.len);
+    const OTHER = "0" ++ SUM[1..];
+    const changed = "archive http://a/debian/\n" ++
+        "dash 0.5.12-12 98505 " ++ SUM ++ " pool/main/d/dash/dash_0.5.12-12_amd64.deb\n" ++
+        "base-files 13.8 88296 " ++ OTHER ++ " pool/main/b/base-files/base-files_13.8_amd64.deb\n" ++
+        "dash 0.5.12-11 1 " ++ SUM ++ " pool/main/d/dash/other.deb\n" ++
+        "zsh 5.9 1 " ++ SUM ++ " pool/main/z/zsh/zsh_5.9_amd64.deb\n";
+    c = try list_gen.check(gpa, index, changed, &wrong);
+    try expectEqual(@as(usize, 4), c.packages);
+    try expectEqual(@as(usize, 3), c.covered);
+    try expectEqual(@as(usize, 3), wrong.items.len);
+    try expectEqualStrings("dash", wrong.items[0]);
+    try expectEqualStrings("base-files", wrong.items[1]);
+    try expectEqualStrings("dash", wrong.items[2]);
 }
 
 test "what packages need beyond those installed: dependencies, alternatives, what is provided" {
@@ -517,7 +569,7 @@ test "what dpkg is given in the tree: the first packages, its own entry, apt's s
 fn memberNames(dir: std.Io.Dir, c: deb.Compression, bytes: []const u8, out: *std.ArrayList(u8)) !void {
     const fd: i32 = @intCast(linux.openat(dir.handle, "members.tar", .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o600));
     defer _ = linux.close(fd);
-    _ = try deb.decompress(c, bytes, fd, &copy_buf);
+    _ = try deb.decompress(c, bytes, fd, &copy_buf, deb.DATA_MAX);
     const reader = try gpa.create(untar.Reader);
     defer gpa.destroy(reader);
     reader.* = .{ .fd = fd };

@@ -216,6 +216,9 @@ const Volume = struct {
     /// that writes are copying in now: the room kept for them
     /// (`ROOM_PER_PAGE` blocks each, `keepRoom`).
     unwritten: std.atomic.Value(usize) = .init(0),
+    /// The page cache's pages of its files' objects, for tests: those of
+    /// a file removed go with its object (`pagecache_core.Object.pages_group`).
+    file_pages: std.atomic.Value(usize) = .init(0),
     promised: std.atomic.Value(usize) = .init(0),
     /// The volume's room for writes (`myfs.Volume.room`), as the last
     /// change or commit left it: what `keepRoom` keeps room below.
@@ -813,6 +816,17 @@ pub fn objectCountOf(path: []const u8) ?usize {
     defer list_lock.unlock();
     var it = volumes;
     while (it) |v| : (it = v.next) if (std.mem.eql(u8, v.common.path, path)) return v.object_count.load(.acquire);
+    return null;
+}
+
+/// For tests: how many pages of its files' objects the page cache holds
+/// for the volume mounted at `path` (null: none is mounted there),
+/// counting pages left behind by an object that has gone.
+pub fn filePagesOf(path: []const u8) ?usize {
+    list_lock.lock();
+    defer list_lock.unlock();
+    var it = volumes;
+    while (it) |v| : (it = v.next) if (std.mem.eql(u8, v.common.path, path)) return v.file_pages.load(.acquire);
     return null;
 }
 
@@ -1789,13 +1803,14 @@ fn rmdirWhiteout(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     noteChange(v);
 }
 
-/// `vfs.Fs.mkdir_opaque`: as `mkdir` makes one (0755, root's).
-fn mkdirOpaque(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+/// `vfs.Fs.mkdir_opaque`: as `mkdir` makes one, with its mode and owner
+/// and group in the same change.
+fn mkdirOpaque(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
     setNow(v);
-    _ = v.vol.mkdirOpaque(at.dir, at.name, 0o755, 0, 0) catch |e| return toVfs(v, e);
+    _ = v.vol.mkdirOpaque(at.dir, at.name, mode, uid, gid) catch |e| return toVfs(v, e);
     noteChange(v);
 }
 
@@ -2081,6 +2096,7 @@ const ops: vfs.Ops = .{
     .release = release,
     .hold_map = holdMap,
     .map_object = mapObject,
+    .file_object = fileObject,
     .sync = syncNode,
     .flush = flush,
     .on_disk = true,
@@ -2170,6 +2186,7 @@ noinline fn objectFor(v: *Volume, of: *const File) vfs.Error!*filemap.FileObject
     // Its pages written and not yet written back are counted in the
     // volume's, for the room kept for them (`keepRoom`).
     fo.obj.group = &v.unwritten;
+    fo.obj.pages_group = &v.file_pages;
     // The volume's own hold: its pages stay from call to call.
     filemap.get(fo);
     fo.cached = true;
@@ -2259,6 +2276,17 @@ fn keptMounted(m: *blockfs.Mounted) void {
 /// `vfs.Ops.map_object`: the file's object (made now, if it was neither
 /// read nor mapped before), held once for the caller.
 fn mapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
+    return objectNode(node, true);
+}
+
+/// `vfs.Ops.file_object`: `mapObject` for a caller that does not map it,
+/// so the object is not marked mapped (`FileObject.mapped`), and the
+/// volume may let it go once nobody holds it.
+fn fileObject(node: *const vfs.Node) vfs.Error!vfs.Node {
+    return objectNode(node, false);
+}
+
+fn objectNode(node: *const vfs.Node, mapped: bool) vfs.Error!vfs.Node {
     const f = fileOf(node);
     const v = f.vol;
     readBegin(v);
@@ -2266,7 +2294,7 @@ fn mapObject(node: *const vfs.Node) vfs.Error!vfs.Node {
     v.objects_lock.lock();
     defer v.objects_lock.unlock();
     const fo = objectFor(v, f) catch |e| return if (e == error.IsDirectory) error.Invalid else e;
-    {
+    if (mapped) {
         const g = objectGroup(v, f.ino);
         const held = g.acquire();
         defer g.release(held);

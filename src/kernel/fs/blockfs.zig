@@ -23,6 +23,7 @@ const std = @import("std");
 const vfs = @import("../vfs.zig");
 const blk = @import("../block/device.zig");
 const registry = @import("../block/registry.zig");
+const Partition = @import("../block/partition.zig").Partition;
 const heap = @import("../heap.zig");
 const Mutex = @import("../sync/mutex.zig").Mutex;
 const SpinLock = @import("../sync/spinlock.zig").SpinLock;
@@ -135,8 +136,7 @@ pub fn attach(dev: *const blk.Device, device: []const u8, read_only: bool, open:
 }
 
 /// Whether a volume is open on `dev`: mounted, the root, or laid under
-/// it (`attach`). What keeps a device from being written as a whole
-/// (`block/devnode.zig`).
+/// it (`attach`).
 pub fn holds(dev: *const blk.Device) bool {
     table_lock.lock();
     defer table_lock.unlock();
@@ -144,6 +144,72 @@ pub fn holds(dev: *const blk.Device) bool {
         if (slot) |m| if (m.dev == dev) return true;
     }
     return false;
+}
+
+// A block device written as a whole (`block/devnode.zig`) and a volume
+// on it exclude each other, both ways: a device, its disk or a partition
+// of it that has a volume open on it is not opened for writing, and one
+// open for writing has no volume opened on it, its disk or a partition
+// of it (`error.Busy`). As Linux built without `BLK_DEV_WRITE_MOUNTED`
+// (a writer and a mount each refuse the other with `EBUSY`). Claimed and
+// checked under `table_lock`; given back without it.
+
+/// The opens for writing of each device of the registry, by its place
+/// there (a place is never another device's).
+var writers: [registry.CAPACITY]std.atomic.Value(u32) = @splat(.init(0));
+
+/// `dev`'s place in the registry, or null if it is not there.
+fn placeOf(dev: *const blk.Device) ?usize {
+    var it = registry.iterator();
+    var i: usize = 0;
+    while (it.next()) |one| : (i += 1) {
+        if (one == dev) return i;
+    }
+    return null;
+}
+
+/// Whether `a` and `b` share blocks: one device, or a disk and a
+/// partition of it.
+fn overlaps(a: *const blk.Device, b: *const blk.Device) bool {
+    return a == b or Partition.diskOf(a) == b or Partition.diskOf(b) == a;
+}
+
+/// Whether a device that shares blocks with `dev` is open for writing.
+/// Under `table_lock`.
+fn written(dev: *const blk.Device) bool {
+    var it = registry.iterator();
+    var i: usize = 0;
+    while (it.next()) |one| : (i += 1) {
+        if (writers[i].load(.acquire) != 0 and overlaps(one, dev)) return true;
+    }
+    return false;
+}
+
+/// `dev` (of the registry) taken for writing as a whole, once more:
+/// false, and nothing taken, while a volume is open on it, on its disk
+/// or on a partition of it. Given back with `releaseWrite`.
+pub fn claimWrite(dev: *const blk.Device) bool {
+    table_lock.lock();
+    defer table_lock.unlock();
+    for (volumes) |slot| {
+        if (slot) |m| if (overlaps(m.dev, dev)) return false;
+    }
+    const i = placeOf(dev) orelse return false;
+    _ = writers[i].fetchAdd(1, .acq_rel);
+    return true;
+}
+
+/// One more holder of a claim `claimWrite` gave (a second holder of the
+/// open file's node), given back with `releaseWrite` as well.
+pub fn retainWrite(dev: *const blk.Device) void {
+    const i = placeOf(dev) orelse return;
+    _ = writers[i].fetchAdd(1, .acq_rel);
+}
+
+/// A claim of `claimWrite` (or `retainWrite`) given back.
+pub fn releaseWrite(dev: *const blk.Device) void {
+    const i = placeOf(dev) orelse return;
+    _ = writers[i].fetchSub(1, .acq_rel);
 }
 
 const Opened = struct { slot: *?*Mounted, m: *Mounted };
@@ -155,6 +221,7 @@ const Opened = struct { slot: *?*Mounted, m: *Mounted };
 /// volume is read under them (deep, on a kernel stack), so what is done
 /// with its `vfs.Fs` is done by functions of their own, after.
 fn openInto(dev: *const blk.Device, device: []const u8, path: []const u8, read_only: bool, open: Open) MountError!Opened {
+    if (written(dev)) return error.Busy;
     var free: ?*?*Mounted = null;
     for (&volumes) |*slot| {
         if (slot.*) |m| {
@@ -363,8 +430,11 @@ pub const Cached = struct {
     /// without it since the last flush. A filesystem's commit block,
     /// written after a flush of what it points to: one request where a
     /// write and a `flush` would be two, and two waits for the disk's
-    /// cache. Anything else written and not yet written back goes with
-    /// it (none, in a commit: a filesystem's writer is alone then).
+    /// cache. Anything else written to the device and not yet written
+    /// back goes with it, with Force Unit Access too: in a commit, the
+    /// blocks of the changes it lets in while it waits for the device
+    /// (`docs/filesystem.md`, "Changes while a commit flushes"), so the
+    /// commit's wait grows with what other writers wrote meanwhile.
     fn devWriteFua(ctx: *anyopaque, lba: u64, _: u32, data: []const u8) blk.Error!void {
         const c = of(ctx);
         const n = pagecache.write(c.obj, lba * c.inner.block_size, data) catch return error.Io;

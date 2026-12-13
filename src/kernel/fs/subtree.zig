@@ -444,12 +444,12 @@ fn rmdirWhiteout(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     return s.inner.rmdir_whiteout.?(s.inner.ctx, &in);
 }
 
-fn mkdirOpaque(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
+fn mkdirOpaque(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
     var in: vfs.Name = undefined;
     const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.mkdir_opaque.?(s.inner.ctx, &in);
+    return s.inner.mkdir_opaque.?(s.inner.ctx, &in, mode, uid, gid);
 }
 
 fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.Node {

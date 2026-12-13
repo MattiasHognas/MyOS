@@ -20,6 +20,17 @@
 //! Exits with 1, naming them, if a package of NAMES is not in PACKAGES at
 //! its version, or one that WANTED needs is in nothing of PACKAGES; 2 for
 //! wrong arguments.
+//!
+//! `userland-list --check LIST PACKAGES`: the list LIST (the image's,
+//! `app/userlands/debian.list`) held against PACKAGES, an index whose
+//! signature was checked (the one in the pinned archive CI's `apt` is
+//! served, `tools/archive/make.sh`, which checks it against Debian's
+//! signed `InRelease`): every package of the list that PACKAGES has at
+//! its version must have the index's path, size and SHA-256. Says how
+//! many of the list's packages that covers; exits with 1, naming them,
+//! if one differs, and with 1 if the index lacks any of them at its
+//! version (the list and the archive are of one snapshot, so all are
+//! covered or one of them was pinned without the other).
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -37,6 +48,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     var comments: std.ArrayList([]const u8) = .empty;
     var needed_by: ?[]const u8 = null;
+    if (argv.len == 4 and std.mem.eql(u8, std.mem.span(argv[1]), "--check"))
+        return checkList(std.mem.span(argv[2]), std.mem.span(argv[3]));
     var plain: [3][]const u8 = undefined;
     var n: usize = 0;
     var i: usize = 1;
@@ -97,6 +110,22 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         done += rc;
     }
     return 0;
+}
+
+/// `--check LIST PACKAGES`.
+fn checkList(list_path: []const u8, packages_path: []const u8) u8 {
+    const list_text = readFile(list_path) orelse return 1;
+    const packages = readFile(packages_path) orelse return 1;
+    const index = if (std.mem.startsWith(u8, packages, "\xFD7zXZ\x00")) unxz(packages) orelse return 1 else packages;
+    var wrong: std.ArrayList([]const u8) = .empty;
+    const c = list.check(gpa, index, list_text, &wrong) catch |e| {
+        say("{s}: {s}", .{ list_path, @errorName(e) });
+        return 1;
+    };
+    for (wrong.items) |name| say("{s}: its path, size or SHA-256 in {s} is not the one {s} has", .{ name, list_path, packages_path });
+    say("{s}: {d} of its {d} packages are in {s} at their version, {d} of them as the index has them", .{ list_path, c.covered, c.packages, packages_path, c.covered - wrong.items.len });
+    if (c.covered != c.packages) say("{s}: {d} of its packages are not in {s} at their version: the two are not of one snapshot", .{ list_path, c.packages - c.covered, packages_path });
+    return if (wrong.items.len == 0 and c.covered == c.packages) 0 else 1;
 }
 
 fn readFile(path: []const u8) ?[]const u8 {

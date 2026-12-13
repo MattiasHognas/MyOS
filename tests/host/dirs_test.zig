@@ -132,6 +132,74 @@ test "held directories: removed, and what was where another was moved to" {
     try expectAt(new, "/t/n", false);
 }
 
+test "held directories: a removed one does not follow a rename of another made where the one it was in was" {
+    start();
+    defer done();
+    const c = dirs.hold("/a/b/c").?;
+    defer dirs.release(c);
+    // Removed, then the directory it was in: a new one made at that path
+    // and renamed is not the one it was in.
+    dirs.removed("/a/b/c");
+    dirs.removed("/a/b");
+    const b2 = dirs.hold("/a/b").?;
+    defer dirs.release(b2);
+    dirs.moved("/a/b", "/a/q");
+    try expectAt(b2, "/a/q", false);
+    try expectAt(c, "/a/b/c", true);
+    // Nor does a rename above it take it along any more.
+    dirs.moved("/a", "/z");
+    try expectAt(c, "/a/b/c", true);
+    try expectAt(b2, "/z/q", false);
+
+    // The same where the one it was in had another renamed onto it.
+    const d = dirs.hold("/m/n/d").?;
+    defer dirs.release(d);
+    dirs.removed("/m/n/d");
+    dirs.moved("/m/other", "/m/n");
+    const n2 = dirs.hold("/m/n").?;
+    defer dirs.release(n2);
+    dirs.moved("/m/n", "/m/r");
+    try expectAt(n2, "/m/r", false);
+    try expectAt(d, "/m/n/d", true);
+
+    // While the one it was in is there, it follows a rename of it.
+    const e = dirs.hold("/k/l/e").?;
+    defer dirs.release(e);
+    dirs.removed("/k/l/e");
+    dirs.moved("/k/l", "/k/m");
+    try expectAt(e, "/k/m/e", true);
+}
+
+test "held directories: what stat said of one is asked for with the list's lock let go" {
+    const Env = struct {
+        var held: bool = false;
+        var asked_under: bool = false;
+        fn lock(_: *anyopaque) void {
+            held = true;
+        }
+        fn unlock(_: *anyopaque) void {
+            held = false;
+        }
+        fn fill(_: []const u8, out: *[dirs.LAST]u8) bool {
+            if (held) asked_under = true;
+            @memset(out, 7);
+            return true;
+        }
+    };
+    dirs.use(.{ .gpa = std.testing.allocator, .lock = Env.lock, .unlock = Env.unlock });
+    defer done();
+    const a = dirs.hold("/x").?;
+    defer dirs.release(a);
+    const again = dirs.hold("/x").?;
+    defer dirs.release(again);
+    dirs.noteLast("/x", false, Env.fill);
+    try expect(!Env.asked_under);
+    dirs.removed("/x");
+    var out: [dirs.LAST]u8 = undefined;
+    try expect(dirs.lastOf(a, &out) and out[0] == 7);
+    try expect(dirs.lastOf(again, &out) and out[dirs.LAST - 1] == 7);
+}
+
 test "held directories: every holder lets go, and the last frees it" {
     start();
     defer done();

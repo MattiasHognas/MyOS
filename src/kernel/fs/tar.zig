@@ -461,22 +461,8 @@ pub const Index = struct {
 /// What a listing gives of a name (`nextInDirectory`, `Index.nextIn`).
 pub const Listed = struct { name: []const u8, directory: bool, link: bool = false, ino: u64 = 0 };
 
-/// A name hashed eight bytes at a time, each mixed in by a whole product
-/// of 128 bits folded to 64, keyed with `seed`: as the VFS's cache of
-/// names hashes (`names_core.hashOf`).
+/// A name hashed, keyed with `seed`: as the VFS's cache of names hashes
+/// (`name_hash.hashOf`).
 fn hashOf(seed: u64, name: []const u8) u32 {
-    var h = mix(seed ^ 0x2d358dccaa6c78a5, 0x8bb84b93962eacc9 ^ name.len);
-    var at: usize = 0;
-    while (name.len - at >= 8) : (at += 8) h = mix(h ^ std.mem.readInt(u64, name[at..][0..8], .little), 0x4b33a62ed433d4a3);
-    if (at < name.len) {
-        var tail: u64 = 0;
-        for (name[at..], 0..) |c, i| tail |= @as(u64, c) << @intCast(8 * i);
-        h = mix(h ^ tail, 0x4d5a2da51de1aa47);
-    }
-    return @truncate(h ^ (h >> 32));
-}
-
-inline fn mix(a: u64, b: u64) u64 {
-    const product = @as(u128, a) * b;
-    return @as(u64, @truncate(product)) ^ @as(u64, @truncate(product >> 64));
+    return @import("name_hash").hashOf(seed, name, false);
 }

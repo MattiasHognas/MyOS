@@ -272,6 +272,14 @@ pub fn timerOneShot(ns: u64) void {
     setLvtDeadline(false);
 }
 
+/// Whether this CPU's timer interrupt is pending, raised and not yet
+/// taken (its bit in the In-Request Register): for a test that sets the
+/// timer with interrupts off and watches when it comes by the clock.
+pub fn timerPending() bool {
+    const v: usize = TIMER_VECTOR;
+    return readReg(0x200 + 0x10 * (v / 32)) & (@as(u32, 1) << @intCast(v % 32)) != 0;
+}
+
 /// True once `timerInit` has measured the timer.
 pub fn timerReady() bool {
     return ticks_per_ms != 0;

@@ -526,6 +526,10 @@ pub const Thread = struct {
     /// Where the thread's exit is to be announced (`set_tid_address`), a
     /// user address; 0 if nowhere. Used once there are threads to wait for.
     clear_child_tid: u64 = 0,
+    /// For the thread of a child of `fork` with `CLONE_CHILD_SETTID`: where
+    /// it writes its ID in its own memory as it starts, a user address
+    /// (`process.cloneStart`); 0 once it has, or if nowhere.
+    set_child_tid: u64 = 0,
     /// Link in its process's list of threads (`Process.thread_list`,
     /// under the process-tree lock).
     proc_next: ?*Thread = null,

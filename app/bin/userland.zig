@@ -73,9 +73,14 @@
 //! One `userland install` works in a tree at a time (`lockTree`).
 //!
 //! `--archive URL` fetches from another copy of the archive (the tests'
-//! server), `--list FILE` takes another list (or `--list URL`, fetched
-//! as the packages are), `--root DIR` another tree
-//! (the program runs on the host too, for trying it there).
+//! server), `--list FILE` takes another list, `--root DIR` another tree
+//! (the program runs on the host too, for trying it there). A list from
+//! an address, `--list URL`, is fetched as the packages are, over plain
+//! HTTP, and holds the checksums everything else is checked against: it
+//! is taken only with its own SHA-256 given, `--sha256 HEX`, and checked
+//! against that before it is read (without it, the command refuses; a
+//! list that differs is refused, and nothing is done). `--sha256` checks
+//! a list from a file too, where it is given.
 //!
 //! Run where Debian is the userland already (its `dpkg` is at
 //! `/usr/bin/dpkg`; the volume's own root, with the tree and the link, is
@@ -144,7 +149,7 @@ const deb = @import("deb");
 const http = @import("http_get");
 
 const USAGE =
-    "usage: userland install debian [--archive URL] [--list FILE|URL] [--root DIR]\n" ++
+    "usage: userland install debian [--archive URL] [--list FILE | --list URL --sha256 HEX] [--root DIR]\n" ++
     "       userland remove debian [--yes] [--root DIR]\n";
 const DEFAULT_ROOT = "/var/lib/myos/userlands/debian";
 const ARCHIVES = "var/cache/apt/archives";
@@ -177,6 +182,8 @@ var second_path_buf: [untar.PATH_MAX + 1]u8 = undefined;
 const Args = struct {
     archive: ?[]const u8 = null,
     list: ?[*:0]const u8 = null,
+    /// The SHA-256 the list must have (`--sha256`), as given.
+    list_sha256: ?[]const u8 = null,
     root: [*:0]const u8 = DEFAULT_ROOT,
 };
 
@@ -206,6 +213,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             args.archive = u.span(argv[i + 1]);
         } else if (!removing and u.eql(a, "--list")) {
             args.list = argv[i + 1];
+        } else if (!removing and u.eql(a, "--sha256")) {
+            args.list_sha256 = u.span(argv[i + 1]);
         } else if (u.eql(a, "--root")) {
             args.root = argv[i + 1];
             // A tree of its own, never the system that runs: the
@@ -218,6 +227,16 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         i += 1;
     }
     if (removing) return remove(.{ .tree = args.root, .yes = yes });
+    if (args.list_sha256) |hex| {
+        if (args.list == null) return usage();
+        if (parseSha256(hex) == null) {
+            u.print(2, "userland: --sha256 {s}: not a SHA-256 (64 hexadecimal digits)\n", .{hex});
+            return 2;
+        }
+    } else if (args.list) |list| if (isAddress(u.span(list))) {
+        u.print(2, "userland: --list {s}: a list from an address is taken only with its SHA-256 (--sha256 HEX): it holds the checksums every package is checked against, and comes over plain HTTP. Nothing was done.\n", .{u.span(list)});
+        return 2;
+    };
     return install(args);
 }
 
@@ -228,6 +247,15 @@ fn usage() u8 {
 
 fn install(args: Args) u8 {
     const list_text = if (args.list) |path| readList(path) orelse return 1 else DEBIAN_LIST;
+    if (args.list_sha256) |hex| {
+        const want = parseSha256(hex).?; // checked in `main`
+        var sum: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(list_text, &sum, .{});
+        if (!std.mem.eql(u8, &sum, &want)) {
+            u.print(2, "userland: {s}: its SHA-256 is {s}, --sha256 says {s}: the list is refused, and nothing was done\n", .{ u.span(args.list.?), &std.fmt.bytesToHex(sum, .lower), &std.fmt.bytesToHex(want, .lower) });
+            return 1;
+        }
+    }
     // The list read through once: wrong lines are found before anything
     // is fetched.
     var count: usize = 0;
@@ -331,10 +359,23 @@ fn install(args: Args) u8 {
     return 0;
 }
 
+/// Whether `--list`'s value is an address, not a file.
+fn isAddress(list: []const u8) bool {
+    return std.mem.indexOf(u8, list, "://") != null;
+}
+
+/// The SHA-256 written as 64 hexadecimal digits (either case), or null.
+fn parseSha256(hex: []const u8) ?[32]u8 {
+    if (hex.len != 64) return null;
+    var out: [32]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, hex) catch return null;
+    return out;
+}
+
 /// A list given by `--list`: a file, or an address it is fetched from
 /// (`http://`, as the packages are).
 fn readList(path: [*:0]const u8) ?[]const u8 {
-    if (std.mem.indexOf(u8, u.span(path), "://") != null) return fetchList(u.span(path));
+    if (isAddress(u.span(path))) return fetchList(u.span(path));
     const fd = u.open(path, u.O.RDONLY | u.O.CLOEXEC, 0);
     if (u.isErr(fd)) {
         u.complain("userland", u.span(path), fd);
@@ -517,6 +558,10 @@ fn fetch(root: i32, archive: []const u8, p: deb.Package) Fetched {
         } else |_| {}
         if (result) |_| {
             if (verdict != .right) {
+                if (verdict == .too_long) {
+                    u.print(2, "userland: {s}: longer than the list's {d} bytes\n", .{ name, p.size });
+                    return removeRefused(root, partial);
+                }
                 if (verdict != .wrong_sum) {
                     u.print(2, "userland: {s}: {d} bytes came, the list says {d}\n", .{ name, sink.check.got, p.size });
                     return removeRefused(root, partial);
@@ -541,7 +586,7 @@ fn fetch(root: i32, archive: []const u8, p: deb.Package) Fetched {
             if (e == error.Sink) {
                 if (sink.other_length) |len| {
                     u.print(2, "userland: {s}: the archive says it is {d} bytes, the list {d}\n", .{ name, len, p.size });
-                } else if (sink.check.got > p.size) {
+                } else if (sink.check.over) {
                     u.print(2, "userland: {s}: longer than the list's {d} bytes\n", .{ name, p.size });
                 } else {
                     u.complain("userland", name, sink.write_failed);
@@ -689,7 +734,7 @@ fn unpackOne(root: i32, p: deb.Package) bool {
         _ = linux.close(tar);
         _ = linux.unlinkat(root, DATA_TAR, 0);
     }
-    _ = deb.decompress(d.data_compression, d.data, tar, &copy_buf) catch |e| {
+    _ = deb.decompress(d.data_compression, d.data, tar, &copy_buf, deb.DATA_MAX) catch |e| {
         u.print(2, "userland: {s}: its data.tar: {s}\n", .{ name, @errorName(e) });
         return false;
     };
@@ -1225,8 +1270,8 @@ fn makeLink() bool {
 /// its name), and the mark of a removal asked for under Debian, as it is
 /// named there and as the kernel looks for it in the tree
 /// (`sysdisk.REMOVE_MARK`).
-const REMOVING = ".removing";
-const MARK = "/var/lib/myos/userland.remove";
+const REMOVING = u.USERLAND_REMOVING;
+const MARK = "/" ++ u.USERLAND_REMOVE_MARK;
 
 const Removal = struct {
     tree: [*:0]const u8,
@@ -1333,11 +1378,14 @@ fn remove(r: Removal) u8 {
             // here on never has a tree half deleted as its root.
             linux.sync();
         }
-        // The rest of an older removal in the way of the new name.
+        // The rest of an older removal in the way of the new name,
+        // counted apart from the tree's.
         if (have_rest) {
             const old = openDir(rest) orelse return 1;
             defer _ = linux.close(old);
             if (!deleteTree(old) or !removeDir(rest)) return stopped(rest);
+            u.print(1, "userland: the rest of an earlier removal ({s}) is deleted: {d} files and links, {d} directories\n", .{ u.span(rest), deleted.files, deleted.directories });
+            deleted = .{};
         }
         const rc = linux.rename(r.tree, rest);
         if (linux.errno(rc) != .SUCCESS) {

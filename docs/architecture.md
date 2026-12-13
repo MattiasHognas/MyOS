@@ -88,7 +88,7 @@ tree of its own on the state volume, `/var/lib/myos/userlands/<name>`,
 and the volume names the one laid over the root with the symbolic link
 `/var/lib/myos/userland` (target `userlands/<name>`); `userland=<name>`
 on the command line names one in its place (made, empty, where it is
-not there). With one named, the kernel lays that tree over the image
+not there), and `userland=none` lays none, whatever the link names. With one named, the kernel lays that tree over the image
 instead of the volume's root (`fs/subtree.zig`: a directory of a
 filesystem as one of its own, its root the volume's handle of that
 directory, the handles in a change passed on), so everything written goes into the tree,
@@ -198,17 +198,30 @@ Each partition starts on a whole MiB. Block 0 holds Limine's first stage
 for a BIOS over the protective MBR. Its bytes, and the second stage's, come from
 the pinned `limine bios-install` at build time
 (`/usr/lib/myos/boot/limine-bios-hdd.bin`). `limine.conf` boots with
-`root=LABEL=root-a state=LABEL=state`, so the disk's name does not
-matter. The installer makes the table with the kernel's own GPT writer
-(`src/kernel/block/gpt.zig`), the ESP with `tools/mkfat`'s module and the
-state with `tools/mkfs-myfs`'s, and reads back what it wrote before it
-says it is done.
+`root=PARTUUID=<guid> state=PARTUUID=<guid>`, the partitions' random
+unique GUIDs in the table (Linux's spelling; `src/kernel/block/named.zig`),
+so neither the disk's name nor a second MyOS disk in the machine, with
+the same labels, matters. It has two entries, shown for a second: the
+system, and **MyOS alone (no userland)**, the same with `userland=none`,
+which lays no userland over the image whatever the volume's link names:
+the way back to MyOS's own prompt, and `userland remove`, when a
+userland's tree does not start. The installer makes the table with the
+kernel's own GPT writer (`src/kernel/block/gpt.zig`), the ESP with
+`tools/mkfat`'s module and the state with `tools/mkfs-myfs`'s, and reads
+back what it wrote before it says it is done. What makes the disk start
+comes last: the boot code an earlier system left in block 0 and the
+ESP's boot sector are cleared first, and the ESP and Limine's stages are
+written only after the image and the state read back, so a disk an
+install stopped on half way starts nothing.
 
 A block device opened for writing is the kernel's to refuse: only user 0
 may, and never while the device, its disk or any partition of it is
-mounted, the root, or a layer of it (`EBUSY`, `devnode.busy` in
-`src/kernel/block/devnode.zig`). So the installer run from an installed
-system refuses the disk it runs from. It also lists disks only, never
+mounted, the root, or a layer of it (`EBUSY`, `devnode.claimWrite` in
+`src/kernel/block/devnode.zig`); and while it is open for writing, none
+of them is mounted (`EBUSY` again, `fs/blockfs.zig`), both ways, as Linux
+built without `BLK_DEV_WRITE_MOUNTED`. So the installer run from an
+installed system refuses the disk it runs from, and nothing is mounted
+on a disk while it installs. It also lists disks only, never
 picks one by default, shows what is on the chosen one, and asks for the
 disk's name typed back (`--disk NAME --yes-erase` for scripts and tests).
 The disks' sizes and models come from `BLKGETSIZE64`, `BLKSSZGET` and

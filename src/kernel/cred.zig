@@ -624,6 +624,56 @@ pub fn chown(c: *const Cred, groups: []const u32, owner: [2]u32, uid: u32, gid: 
     return .{ u, g };
 }
 
+/// The permission bits a `chmod` to `mode` of a file owned by `owner`
+/// (user, group) gives it, or `error.NotPermitted` (Linux's
+/// `setattr_prepare`): only the owner (the filesystem user) or a thread
+/// with `CAP_FOWNER` may change them (`inode_owner_or_capable`); the
+/// set-group-ID bit is dropped unless the caller is in the file's group
+/// or has `CAP_FSETID` (`in_group_or_capable`), whatever the file is.
+pub fn chmod(c: *const Cred, groups: []const u32, owner: [2]u32, mode: u32) Error!u32 {
+    if (c.uid[FS] != owner[0] and !capable(c, .fowner)) return error.NotPermitted;
+    var bits = mode & 0o7777;
+    if (!inGroup(c, groups, owner[1]) and !capable(c, .fsetid)) bits &= ~S_ISGID;
+    return bits;
+}
+
+/// The directory a file or directory is made in, as `made` asks it.
+pub const Parent = struct { mode: u32, gid: u32 };
+
+/// What a file or directory is made with: its permission bits and group.
+pub const Made = struct { mode: u32, gid: u32 };
+
+/// The permission bits and group of a file (`dir` false) or directory
+/// made by a thread with `c` and the sorted supplementary `groups` in
+/// `parent` (null: not known), asked for with `mode` under `umask`
+/// (Linux's `vfs_prepare_mode` and `inode_init_owner`):
+///
+/// - A file asking for set-group-ID with the group's execute bit, in a
+///   set-group-ID directory whose group the caller is not in, without
+///   `CAP_FSETID`, loses set-group-ID (`mode_strip_sgid`); then the
+///   umask, then a directory keeps only `0o1777` (no set-user-ID or
+///   set-group-ID of its own asking: `mkdir`'s `S_IRWXUGO | S_ISVTX`).
+/// - In a set-group-ID directory the new one takes the directory's
+///   group, and a directory the set-group-ID bit too; elsewhere the
+///   group is the caller's filesystem group.
+pub fn made(c: *const Cred, groups: []const u32, parent: ?Parent, mode: u32, umask: u32, dir: bool) Made {
+    var bits = mode;
+    const sgid_parent: ?Parent = if (parent) |d| (if (d.mode & S_ISGID != 0) d else null) else null;
+    if (sgid_parent) |d| if (!dir and bits & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP and
+        !inGroup(c, groups, d.gid) and !capable(c, .fsetid))
+    {
+        bits &= ~S_ISGID;
+    };
+    bits &= ~umask;
+    bits &= if (dir) @as(u32, 0o1777) else 0o7777;
+    var gid = c.gid[FS];
+    if (sgid_parent) |d| {
+        gid = d.gid;
+        if (dir) bits |= S_ISGID;
+    }
+    return .{ .mode = bits, .gid = gid };
+}
+
 /// `RLIM_INFINITY`: no limit.
 pub const NO_LIMIT: u64 = ~@as(u64, 0);
 

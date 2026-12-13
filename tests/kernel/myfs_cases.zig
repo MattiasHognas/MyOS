@@ -459,21 +459,31 @@ noinline fn cachedAfterRemount() u32 {
     for (big_back[5 * 4096 + 10 .. 7 * 4096]) |b| if (b != 0) return 28;
 
     // Removed: its object goes, its pages with it (counted as the
-    // volume's objects: the cache's count of files' pages is every
-    // file's).
+    // volume's files' pages, `myfsfs.filePagesOf`, which a page left in
+    // the cache by an object that has gone stays in; the cache's count of
+    // files' pages is every file's).
     const with = blk: {
         const node = vfs.lookup("/mnt/big") orelse return 31;
         defer vfs.release(&node);
         const own = ownPages(&node) orelse return 31;
         if (own.file < 7) return 31;
-        break :blk myfsfs.objectCountOf("/mnt") orelse return 31;
+        const objects = myfsfs.objectCountOf("/mnt") orelse return 31;
+        const pages = myfsfs.filePagesOf("/mnt") orelse return 31;
+        if (pages < own.file) return 31;
+        break :blk .{ .objects = objects, .pages = pages, .own = own.file };
     };
     vfs.unlink("/mnt/big") catch return 29;
     if (vfs.lookup("/mnt/big") != null) return 30;
     // (Let go of by the releaser thread, a moment later.)
     var tries: usize = 0;
-    while ((myfsfs.objectCountOf("/mnt") orelse return 32) + 1 > with) : (tries += 1) {
+    while ((myfsfs.objectCountOf("/mnt") orelse return 32) + 1 > with.objects) : (tries += 1) {
         if (tries == 200) return 32;
+        timer.sleepTicks(1);
+    }
+    // (Its pages go after it is off the volume's list.)
+    tries = 0;
+    while ((myfsfs.filePagesOf("/mnt") orelse return 33) + with.own > with.pages) : (tries += 1) {
+        if (tries == 200) return 33;
         timer.sleepTicks(1);
     }
     return 0;
@@ -1394,7 +1404,7 @@ noinline fn lookAtKept(me: usize, round: usize) ?u32 {
         const p = std.fmt.bufPrint(&path, "/mnt/kept/k{d}", .{i}) catch return 1;
         var fm: vfs.FileMeta = undefined;
         switch (vfs.statFile(p, null, &fm)) {
-            .none => return 2,
+            .none, .stale => return 2,
             .meta => if (fm.size != 600 + i or fm.meta.nlink != 1) return 2,
             .node => |n| vfs.release(&n),
         }
@@ -1477,7 +1487,7 @@ fn statSize(path: []const u8) ?u64 {
     if (!walkTo(path, &w)) return null;
     var fm: vfs.FileMeta = undefined;
     switch (vfs.statFile(path, &w, &fm)) {
-        .none => return null,
+        .none, .stale => return null,
         .meta => return fm.size,
         .node => |n| {
             defer vfs.release(&n);
@@ -1667,7 +1677,7 @@ fn persistLayers() u32 {
     vfs.nameIn(&fs, "/l/d", 0, &at) catch return 205;
     rmdir_whiteout(fs.ctx, &at) catch return 205;
     if (!layerMark(5)) return 225;
-    mkdir_opaque(fs.ctx, &at) catch return 206;
+    mkdir_opaque(fs.ctx, &at, 0o755, 0, 0) catch return 206;
     if (!layerMark(6)) return 226;
     // 7: a file with no name, half written and synced (on the orphan list
     // in that commit), the rest written, then named over the whiteout at

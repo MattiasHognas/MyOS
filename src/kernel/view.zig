@@ -73,6 +73,12 @@ pub const View = struct {
     names: ?[]const []const u8 = null,
     names_storage: []u8 = &.{},
     names_list: [][]const u8 = &.{},
+    /// Set-user-ID and set-group-ID bits count for nothing in a process
+    /// with it, as under a mount with `MS_NOSUID` (`process.execCred`):
+    /// it, or a view it was made from, was narrowed or moved by a caller
+    /// without the privilege Linux asks for such a change (`markNosuid`).
+    /// A view made from this one has it too.
+    nosuid: bool = false,
 };
 
 /// The most prefixes a view's abstract names are given as, and the
@@ -152,7 +158,7 @@ pub fn narrow(old: ?*View, paths: []const []const u8) Error!*View {
         at += p.len;
     }
     if (old) |o| retain(o);
-    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{} };
+    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old) };
     return v;
 }
 
@@ -211,6 +217,7 @@ pub fn narrowNames(old: ?*View, prefixes: []const []const u8) Error!*View {
         .ids = if (old) |o| o.ids else .{},
         .moves = if (old) |o| o.moves else &.{},
         .names = list,
+        .nosuid = noSuid(old),
         .names_storage = storage,
         .names_list = list,
     };
@@ -228,7 +235,7 @@ pub fn narrowIds(old: ?*View, users: []const u32, groups: []const u32, now: view
     const v = try heap.allocator.create(View);
     if (old) |o| retain(o);
     // The paths are `old`'s, kept by it while this view keeps it.
-    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{} };
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old) };
     return v;
 }
 
@@ -289,6 +296,7 @@ pub fn move(old: ?*View, moves: []const Move, strict: bool) Error!*View {
         .moves = moves_list,
         .moves_storage = moves_storage,
         .moves_list = moves_list,
+        .nosuid = noSuid(old),
     };
     return v;
 }
@@ -306,6 +314,26 @@ pub fn shownOf(v: ?*const View, real: []const u8, out: []u8) ?[]const u8 {
     const view = v orelse return real;
     if (view.moves.len == 0) return real;
     return viewmoves.toShown(view.moves, real, out);
+}
+
+/// Whether set-user-ID and set-group-ID bits count for nothing in a
+/// process with view `v` (`View.nosuid`).
+pub fn noSuid(v: ?*const View) bool {
+    const view = v orelse return false;
+    return view.nosuid;
+}
+
+/// Mark `v`, made just now and not yet given to any process, as one in
+/// which set-ID bits count for nothing (`View.nosuid`): a view a caller
+/// narrowed or moved without `CAP_SYS_ADMIN` (`CAP_SYS_CHROOT` for
+/// `chroot`). On Linux such a caller can change what it sees only in a
+/// user namespace of its own, where a set-user-ID program of another
+/// user gives nothing; a view never grants what Linux denies, so a
+/// program run inside one never runs as another with what the caller
+/// arranged (a moved `/etc`, a hidden configuration, IDs it cannot take
+/// back).
+pub fn markNosuid(v: *View) void {
+    v.nosuid = true;
 }
 
 /// Whether a process with view `v` may take the IDs `h`.

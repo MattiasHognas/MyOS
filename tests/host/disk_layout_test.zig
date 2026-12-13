@@ -14,6 +14,7 @@ const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 const expectError = std.testing.expectError;
 const expectEqualStrings = std.testing.expectEqualStrings;
+const expectEqualSlices = std.testing.expectEqualSlices;
 
 const MiB: u64 = 1 << 20;
 const GiB: u64 = 1 << 30;
@@ -187,6 +188,20 @@ test "Limine's boot sector: its code, the disk's table and stamp kept, the secon
     try expect(std.mem.eql(u8, s[440..], old[440..]));
 }
 
+test "the boot sector cleared first: no code of the system that was there, the table and stamp kept" {
+    // Block 0 of a disk with Limine's first stage on it already.
+    var head: [512]u8 = @splat(0x90);
+    var blank: [512]u8 = @splat(0);
+    for (blank[440..], 440..) |*b, i| b.* = @truncate(i);
+    @memcpy(blank[218..224], "STAMP!");
+    const before = layout.bootSector(&head, &blank, 1 << 20);
+    const c = layout.clearedBootSector(&before);
+    try expect(std.mem.allEqual(u8, c[0..218], 0));
+    try expectEqualStrings("STAMP!", c[218..224]);
+    try expect(std.mem.allEqual(u8, c[224..440], 0));
+    try expect(std.mem.eql(u8, c[440..], before[440..]));
+}
+
 test "partitions are told from disks by name, as the kernel names them" {
     try expect(layout.isPartitionOf("nvme0n1p1", "nvme0n1"));
     try expect(layout.isPartitionOf("nvme0n1p12", "nvme0n1"));
@@ -220,12 +235,25 @@ test "the confirmation is the disk's name typed, and nothing else" {
     try expect(!layout.confirmed("", ""));
 }
 
-test "limine.conf names the partitions by label, and the kernel and its archive on its own partition" {
-    try expectEqualStrings("root=LABEL=root-a state=LABEL=state", layout.COMMAND_LINE);
-    try expect(std.mem.indexOf(u8, layout.LIMINE_CONF, "    cmdline: root=LABEL=root-a state=LABEL=state\n") != null);
-    try expect(std.mem.indexOf(u8, layout.LIMINE_CONF, "    path: boot():/boot/kernel.elf\n") != null);
-    try expect(std.mem.indexOf(u8, layout.LIMINE_CONF, "    module_path: boot():/boot/initrd.tar\n") != null);
-    try expect(std.mem.startsWith(u8, layout.LIMINE_CONF, "timeout: 0\n\n/MyOS\n"));
+test "limine.conf names the partitions by their unique GUIDs, and the kernel and its archive on its own partition" {
+    const root = gpt.guid("0FC63DAF-8483-4772-8E79-3D69D8477DE4");
+    const state = gpt.guid("01234567-89AB-CDEF-0123-456789ABCDEF");
+    var buf: [layout.LIMINE_CONF_MAX]u8 = undefined;
+    const conf = layout.limineConf(&buf, root, state);
+    const line = "    cmdline: root=PARTUUID=0fc63daf-8483-4772-8e79-3d69d8477de4 state=PARTUUID=01234567-89ab-cdef-0123-456789abcdef";
+    // The system as it is, first, and started after a second's menu.
+    try expect(std.mem.startsWith(u8, conf, "timeout: 1\n\n/MyOS\n"));
+    try expect(std.mem.indexOf(u8, conf, line ++ "\n") != null);
+    // MyOS alone, second: the same, with no userland laid over the image.
+    const alone = std.mem.indexOf(u8, conf, "\n/MyOS alone (no userland)\n") orelse return error.NoSecondEntry;
+    try expect(std.mem.indexOf(u8, conf[alone..], line ++ " userland=none\n") != null);
+    try expect(std.mem.indexOf(u8, conf[0..alone], "userland=") == null);
+    try expectEqual(@as(usize, 2), std.mem.count(u8, conf, "    path: boot():/boot/kernel.elf\n"));
+    try expectEqual(@as(usize, 2), std.mem.count(u8, conf, "    module_path: boot():/boot/initrd.tar\n"));
+    try expect(std.mem.indexOf(u8, conf, "LABEL=") == null);
+    // The GUID's text is what the kernel reads back.
+    var text: [36]u8 = undefined;
+    try expectEqualSlices(u8, &state, &(gpt.parseGuid(layout.partuuid(&text, state)) orelse return error.NotAGuid));
 }
 
 test "sizes for a person" {

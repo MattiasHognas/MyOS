@@ -112,6 +112,8 @@ pub const Check = struct {
     size: u64,
     sha256: [32]u8,
     got: u64 = 0,
+    /// More came than the list's size.
+    over: bool = false,
     hash: std.crypto.hash.sha2.Sha256 = .init(.{}),
 
     pub const Verdict = enum { right, too_short, too_long, wrong_sum };
@@ -127,8 +129,8 @@ pub const Check = struct {
 
     /// The next bytes; false if they are more than the list's size.
     pub fn update(c: *Check, bytes: []const u8) bool {
-        if (bytes.len > c.size - c.got) {
-            c.got = c.size + 1;
+        if (c.over or bytes.len > c.size - c.got) {
+            c.over = true;
             return false;
         }
         c.hash.update(bytes);
@@ -139,7 +141,7 @@ pub const Check = struct {
     /// What all of it came to, and the checksum it had (when it was as
     /// long as the list says).
     pub fn verdict(c: *Check, sum: *[32]u8) Verdict {
-        if (c.got > c.size) return .too_long;
+        if (c.over) return .too_long;
         if (c.got < c.size) return .too_short;
         c.hash.final(sum);
         return if (std.mem.eql(u8, sum, &c.sha256)) .right else .wrong_sum;
@@ -251,26 +253,37 @@ pub fn openDeb(bytes: []const u8) DebError!Deb {
 pub const DecompressError = error{
     /// The compressed data is not what its compression says, or is cut off.
     Corrupt,
+    /// It decompresses to more than the most it may (`DATA_MAX`).
+    TooLarge,
     /// Memory for the decoder could not be had.
     OutOfMemory,
     /// The output could not be written.
     Write,
 };
 
+/// The most a package's `data.tar` may decompress to: far more than any
+/// package of Debian's smallest tree (none of the image's list is more
+/// than 3 MiB compressed), so that what a few KiB of compressed data can
+/// grow to (a decompression bomb) is refused before it fills the state
+/// volume.
+pub const DATA_MAX: u64 = 4 << 30;
+
 /// `data`, compressed by `c`, decompressed into the descriptor `out`
-/// through `buf`; the decompressed length.
-pub fn decompress(c: Compression, data: []const u8, out: i32, buf: []u8) DecompressError!u64 {
+/// through `buf`; the decompressed length. `TooLarge` past `max` bytes,
+/// with what came before it written.
+pub fn decompress(c: Compression, data: []const u8, out: i32, buf: []u8, max: u64) DecompressError!u64 {
     var in: std.Io.Reader = .fixed(data);
     const gpa = std.heap.page_allocator;
     switch (c) {
         .none => {
+            if (data.len > max) return error.TooLarge;
             try writeAll(out, data);
             return data.len;
         },
         .xz => {
             var d = std.compress.xz.Decompress.init(&in, gpa, &.{}) catch return error.Corrupt;
             defer d.deinit();
-            return copyOut(&d.reader, out, buf);
+            return copyOut(&d.reader, out, buf, max);
         },
         .zstd => {
             const window = gpa.alloc(u8, std.compress.zstd.default_window_len + std.compress.zstd.block_size_max) catch return error.OutOfMemory;
@@ -278,22 +291,23 @@ pub fn decompress(c: Compression, data: []const u8, out: i32, buf: []u8) Decompr
             // The frame's own checksum is not checked (this version of the
             // standard library cannot yet): the package's SHA-256 was.
             var d: std.compress.zstd.Decompress = .init(&in, window, .{});
-            return copyOut(&d.reader, out, buf);
+            return copyOut(&d.reader, out, buf, max);
         },
         .gzip => {
             const window = gpa.alloc(u8, std.compress.flate.max_window_len) catch return error.OutOfMemory;
             defer gpa.free(window);
             var d: std.compress.flate.Decompress = .init(&in, .gzip, window);
-            return copyOut(&d.reader, out, buf);
+            return copyOut(&d.reader, out, buf, max);
         },
     }
 }
 
-fn copyOut(r: *std.Io.Reader, out: i32, buf: []u8) DecompressError!u64 {
+fn copyOut(r: *std.Io.Reader, out: i32, buf: []u8, max: u64) DecompressError!u64 {
     var total: u64 = 0;
     while (true) {
         const n = r.readSliceShort(buf) catch return error.Corrupt;
         if (n == 0) return total;
+        if (n > max - total) return error.TooLarge;
         try writeAll(out, buf[0..n]);
         total += n;
         if (n < buf.len) return total;

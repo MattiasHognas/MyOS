@@ -16,6 +16,7 @@ test {
     std.testing.refAllDecls(@import("fpu_test.zig"));
     std.testing.refAllDecls(@import("page_bitmap_test.zig"));
     std.testing.refAllDecls(@import("heap_ahead_test.zig"));
+    std.testing.refAllDecls(@import("heap_free_test.zig"));
     std.testing.refAllDecls(@import("raw_spinlock_test.zig"));
     std.testing.refAllDecls(@import("lock_order_test.zig"));
     std.testing.refAllDecls(@import("startup_stack_test.zig"));

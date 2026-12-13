@@ -466,29 +466,32 @@ jobs:
 
       # The hosted Linux runners have KVM; only the device's permissions
       # keep the runner's user from it. The scenario tests_kvm then runs
-      # on the runner's own CPU, whatever it is (and is skipped, saying so,
-      # where there is no KVM). The Debug "others" has it too, for the
-      # scenario userland's boots that install with Debian's dpkg: under
-      # the emulator a Debug build took 25 minutes over them and left
-      # them out, and with KVM the install after the removal is all of
-      # Debian again, with a boot into it. Every other scenario of that
-      # job asks for the emulator's CPU whatever /dev/kvm is, and the
+      # on the runner's own CPU, whatever it is. The Debug "others" has it
+      # too, for the scenario userland's boots that install with Debian's
+      # dpkg: under the emulator a Debug build took 25 minutes over them
+      # and left them out, and with KVM the install after the removal is
+      # all of Debian again, with a boot into it. Every other scenario of
+      # that job asks for the emulator's CPU whatever /dev/kvm is, and the
       # release "others" stay under the emulator throughout (they are
       # where slow boots and other interleavings showed timing bugs).
-      # A runner without KVM, or one where this fails, goes on without:
-      # scripts/test-qemu.sh then skips or leaves out, saying so.
+      # These two jobs need KVM: a runner without it, or one where this
+      # fails, fails the job, rather than passing it with tests_kvm skipped
+      # or the dpkg boots left out (scripts/test-qemu.sh would only say so).
       - name: Enable KVM
         if: matrix.part == 'tests_kvm' || (matrix.part == 'others' && matrix.optimize == 'Debug')
         run: |
           if [ -e /dev/kvm ]; then
-            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules || true
-            sudo udevadm control --reload-rules || true
-            sudo udevadm trigger --name-match=kvm || true
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+            # (The trigger is handled in the background: waited for.)
+            sudo udevadm settle --timeout=30
           fi
           if [ -w /dev/kvm ]; then
             echo "/dev/kvm can be used"
           else
-            echo "::warning::no KVM on this runner: tests_kvm is skipped, and the Debug userland scenario leaves out its boots with Debian's dpkg"
+            echo "::error::no KVM on this runner: tests_kvm would be skipped, and the Debug userland scenario would leave out its boots with Debian's dpkg"
+            exit 1
           fi
 
       - name: QEMU integration tests

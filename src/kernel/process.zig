@@ -270,10 +270,17 @@ pub const Process = struct {
     /// a process that never ran one; `/proc/self/exe` links to `name`,
     /// the program file itself, not to this.
     exec_name: []const u8 = &.{},
-    /// Its arguments as `/proc/<pid>/cmdline` gives them, each ending in a
-    /// NUL; on the heap (empty for a structure that never ran). Replaced by
-    /// `execve` under `files_lock`.
-    cmdline: []u8 = &.{},
+    /// The object of the program file it runs (`execve`), held, with the
+    /// file's writers denied (`filemap.denyWriting`) until it runs
+    /// another or ends: Linux's `mm->exe_file`. Null for a program read
+    /// from a file without one, and for one the kernel started.
+    exe_object: ?*filemap.FileObject = null,
+    /// Where the strings of its arguments are in its memory, from the
+    /// first to past the last (`startup_stack.argStrings`; 0 and 0 for a
+    /// structure that never ran): what `/proc/<pid>/cmdline` reads there
+    /// (`argsText`), as Linux reads `arg_start` to `arg_end`. Changed by
+    /// `execve` under the address-space lock.
+    args: [2]u64 = .{ 0, 0 },
     /// File descriptor table, indexed by fd. A process starts with 0, 1
     /// and 2 open on the console. Several descriptors can refer to one
     /// open file (`dup`), which is counted (`OpenFile.refs`).
@@ -448,7 +455,8 @@ pub const Process = struct {
     /// The limits not enforced (`RLIMIT_STACK`, `RLIMIT_CORE`,
     /// `RLIMIT_CPU`, ...), by number: kept as the program sets them and
     /// reported (`Limits` has those that are). Inherited like `limits`.
-    /// The stack is reserved at 8 MiB whatever `RLIMIT_STACK` says.
+    /// The stack is reserved at 8 MiB whatever `RLIMIT_STACK` says; only
+    /// what `execve`'s arguments may take goes by it (`syscall.argLimit`).
     other_limits: [abi.RLIMIT.COUNT]abi.RLimit = default_other_limits,
 };
 
@@ -697,36 +705,33 @@ pub fn counts() struct { alive: u64, newest: u64 } {
     return .{ .alive = alive, .newest = newest };
 }
 
-/// The arguments as `/proc/<pid>/cmdline` gives them: each followed by a
-/// NUL, on the heap. The first `CMDLINE_MAX` bytes of them: the kernel
-/// keeps this copy for as long as the process lives and for each of its
-/// children, and arguments may be megabytes (`abi.ARG_MAX`). (Linux reads
-/// them from the process's own memory, all of them; it gave the first
-/// page only until 4.2.)
-fn joinArgs(argv: []const []const u8, name: []const u8) error{OutOfMemory}![]u8 {
-    const list: []const []const u8 = if (argv.len != 0) argv else &.{name};
-    var len: usize = 0;
-    for (list) |a| {
-        len += a.len + 1;
-        if (len >= CMDLINE_MAX) break;
+/// What `/proc/<pid>/cmdline` gives of `p`, on the heap: its argument
+/// strings as they are in its memory now, read there (`Process.args`),
+/// each with its NUL, all of them, as Linux's `get_mm_cmdline` gives
+/// them. (The kernel keeps no copy: arguments may be megabytes.) A
+/// program that wrote over the NUL at their end (`setproctitle`) gets what
+/// it wrote from the first on, up to a NUL within a page, as on Linux.
+/// Empty for a process whose memory is gone, and short where its pages
+/// are not there.
+pub fn argsText(p: *Process) error{OutOfMemory}![]u8 {
+    const range = blk: {
+        const held = p.mem.lock.acquire();
+        defer p.mem.lock.release(held);
+        break :blk p.args;
+    };
+    if (range[0] >= range[1]) return heap.allocator.alloc(u8, 0);
+    var last: [1]u8 = undefined;
+    const retitled = user_memory.readOther(p, range[1] - 1, &last) == 1 and last[0] != 0;
+    const want: usize = if (retitled) pmm.PAGE_SIZE else @intCast(range[1] - range[0]);
+    const buf = try heap.allocator.alloc(u8, want);
+    var got = user_memory.readOther(p, range[0], buf);
+    if (retitled) {
+        if (std.mem.indexOfScalar(u8, buf[0..got], 0)) |nul| got = nul + 1;
     }
-    len = @min(len, CMDLINE_MAX);
-    const out = try heap.allocator.alloc(u8, len);
-    var at: usize = 0;
-    for (list) |a| {
-        if (at == len) break;
-        const n = @min(a.len, len - at);
-        @memcpy(out[at..][0..n], a[0..n]);
-        at += n;
-        if (at == len) break; // cut off inside an argument: no NUL of its own
-        out[at] = 0;
-        at += 1;
-    }
-    return out;
+    if (got == buf.len) return buf;
+    defer heap.allocator.free(buf);
+    return heap.allocator.dupe(u8, buf[0..got]);
 }
-
-/// Most bytes of a process's arguments kept for `/proc/<pid>/cmdline`.
-pub const CMDLINE_MAX = pmm.PAGE_SIZE;
 
 /// Send `sig` to the process with ID `pid` (`kill`); 0 checks only. False
 /// if there is no such process, or it has ended (as a zombie it gets
@@ -1002,6 +1007,7 @@ pub fn exit(code: u64) noreturn {
     // No thread of it writes to memory any more: no longer a mapper of the
     // files it mapped shared (`filemap.zig`), before its memory goes.
     filemap.forgetProcess(p);
+    setExeObject(p, null); // its program file may be written again
     closeFiles(p); // nothing else uses them now
     freeAddressSpace(p); // before anyone is told: the memory is back when they hear
     tree_lock.take();
@@ -1439,9 +1445,9 @@ pub const AcquireError = error{ NotLeader, HasOne, Taken };
 /// Its group becomes the foreground. Already its own: nothing to do.
 /// With `steal` (`TIOCSCTTY` with 1 by a thread with `CAP_SYS_ADMIN`,
 /// as Linux's `tiocsctty`) another session's is taken from it: none of
-/// its processes has it any more. `readable` false (the descriptor not
-/// open for reading, without `CAP_SYS_ADMIN`) refuses it besides
-/// (`error.Taken`, Linux's `EPERM`).
+/// its processes has it any more. `readable` false (a slave opened for
+/// writing only; for `TIOCSCTTY`, without `CAP_SYS_ADMIN`) refuses it
+/// besides (`error.Taken`, Linux's `EPERM`).
 pub fn acquirePty(t: *pty.Pty, steal: bool, readable: bool) AcquireError!void {
     const me = thread.current().process.?;
     const held = tree_lock.acquire();
@@ -1832,10 +1838,20 @@ pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ Out
     return tid;
 }
 
-/// First kernel code of a thread made by `cloneThread`: take the registers
-/// it was given and go to ring 3 with them.
+/// First kernel code of a thread made by `cloneThread` or `forkProcess`:
+/// take the registers it was given and go to ring 3 with them. A child of
+/// `fork` first writes its ID where `CLONE_CHILD_SETTID` asked, in its own
+/// memory, as Linux's `schedule_tail` does: as a write of its program's
+/// would, so that a page still shared copy-on-write, or a page of a
+/// private mapping of a file not written yet, gets its own copy first,
+/// and an address it may not write is let be.
 fn cloneStart() void {
     const me = thread.current();
+    if (me.set_child_tid != 0) {
+        const tid: u32 = @truncate(me.id);
+        uaccess.copyToUser(me.set_child_tid, std.mem.asBytes(&tid)) catch {};
+        me.set_child_tid = 0;
+    }
     const given: *arch_syscall.Frame = @ptrCast(@alignCast(me.user_frame.?));
     const frame = given.*; // on this thread's kernel stack, which stays
     heap.allocator.destroy(given);
@@ -2010,8 +2026,6 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     child.cwd = cwd;
     child.signal_actions = try newActions(null);
     errdefer heap.allocator.destroy(child.signal_actions);
-    child.cmdline = try heap.allocator.dupe(u8, parent.cmdline);
-    errdefer heap.allocator.free(child.cmdline);
     if (parent.exec_name.len != 0) {
         child.exec_name = try heap.allocator.dupe(u8, parent.exec_name);
     }
@@ -2038,9 +2052,10 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     const tid = thread.assignId(t);
     unnumbered = false;
     const tid32: u32 = @truncate(tid);
-    // Told in the parent's memory, and in the child's copy.
+    // Told in the parent's memory now, and in the child's by the child as
+    // it starts (`cloneStart`).
     if (args.flags & CLONE.PARENT_SETTID != 0) uaccess.copyToUser(args.parent_tid, std.mem.asBytes(&tid32)) catch {};
-    if (args.flags & CLONE.CHILD_SETTID != 0) writeInto(root, args.child_tid, tid32);
+    if (args.flags & CLONE.CHILD_SETTID != 0) t.set_child_tid = args.child_tid;
 
     // A mapper of the files' objects its regions map (`filemap.zig`)
     // before it runs: its writes to them are then always found.
@@ -2067,6 +2082,9 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
         // a reference of its own, `inheritCred`).
         if (me.groups) |g| g.retain();
         child.groups = me.groups;
+        // It runs its parent's program file, denied writers as long as it
+        // does (as Linux's `dup_mm_exe_file`).
+        setExeObject(child, parent.exe_object);
         files_given = true;
         thread.start(t);
         break :blk true;
@@ -2102,6 +2120,7 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
         .entry = parent.entry,
         .stack_top = parent.stack_top,
         .entry_rsp = parent.entry_rsp,
+        .args = parent.args,
         .name = name,
         .limits = parent.limits,
         .other_limits = parent.other_limits,
@@ -2224,23 +2243,6 @@ noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files:
     }
 }
 
-/// Write `value` at the user address `addr` of the address space `root`,
-/// which need not be loaded: through the kernel's mapping of the page.
-/// Nothing is written if the page is not there or not writable. A page
-/// shared copy-on-write (the child of a `fork`, before it runs) gets its
-/// own copy first. For a new child only: nothing else uses `root` yet.
-fn writeInto(root: u64, addr: u64, value: u32) void {
-    if (addr % 4 != 0 or addr >= vmm.USER_END) return;
-    var e = vmm.leafEntry(root, addr) orelse return;
-    if (e & vmm.COW != 0 and e & vmm.USER != 0) {
-        _ = vmm.breakCow(root, addr) catch return;
-        e = vmm.leafEntry(root, addr) orelse return;
-    }
-    if (e & vmm.WRITABLE == 0 or e & vmm.USER == 0) return;
-    const phys = vmm.translate(root, addr) orelse return;
-    @as(*u32, @ptrCast(@alignCast(pmm.physToVirt(phys)))).* = value;
-}
-
 /// Wait for `p` to exit and return its exit status, giving up the caller's
 /// reference: `p` must not be used afterwards. Returns at once if it has
 /// already exited, however long ago. Several threads may wait for the same
@@ -2285,7 +2287,6 @@ pub fn release(p: *Process) void {
     if (p.net) |g| releaseNetGrant(g);
     if (p.groups) |g| g.release(heap.allocator);
     if (p.signal_actions != &none_set) heap.allocator.destroy(p.signal_actions);
-    heap.allocator.free(p.cmdline);
     if (p.exec_name.len != 0) {
         heap.allocator.free(p.exec_name);
     }
@@ -2595,8 +2596,9 @@ pub fn viewAllowsOwner(uid: ?u32, gid: ?u32) bool {
 /// Narrow the users and groups `p`'s view allows to `users` and `groups`
 /// (`view.narrowIds`): `error.Wider` if that would allow an ID it does
 /// not now, `error.Held` if one of `p`'s threads holds one they leave
-/// out.
-pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32) kview.IdsError!void {
+/// out. With `nosuid`, set-ID bits count for nothing in it
+/// (`view.markNosuid`).
+pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32, nosuid: bool) kview.IdsError!void {
     const tree = tree_lock.acquire();
     defer tree_lock.release(tree);
     const held = p.files_lock.acquire();
@@ -2604,6 +2606,7 @@ pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32) kview.Id
     const me = thread.current();
     const old = p.view;
     const new = try kview.narrowIds(old, users, groups, heldIds(&me.cred, me.groups));
+    if (nosuid) kview.markNosuid(new);
     var t = p.thread_list;
     while (t) |one| : (t = one.proc_next) {
         if (!kview.allowsIds(new, heldIds(&one.cred, one.groups))) {
@@ -2618,24 +2621,26 @@ pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32) kview.Id
 
 /// Narrow the abstract Unix-domain names `p` may bind to those that begin
 /// with one of `prefixes` (`view.narrowNames`): `error.Wider` if that
-/// would allow one it may not bind now.
-pub fn setViewNames(p: *Process, prefixes: []const []const u8) kview.Error!void {
+/// would allow one it may not bind now. `nosuid` as `setViewIds`.
+pub fn setViewNames(p: *Process, prefixes: []const []const u8, nosuid: bool) kview.Error!void {
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
     const old = p.view;
     const new = try kview.narrowNames(old, prefixes);
+    if (nosuid) kview.markNosuid(new);
     // As `setView`: the old one stays, kept by the new.
     @atomicStore(?*kview.View, &p.view, new, .release);
     if (old) |o| kview.release(o);
 }
 
 /// Narrow `p`'s view to `paths` (normalized, absolute): `error.Wider` if
-/// that would show anything it does not see now.
-pub fn setView(p: *Process, paths: []const []const u8) kview.Error!void {
+/// that would show anything it does not see now. `nosuid` as `setViewIds`.
+pub fn setView(p: *Process, paths: []const []const u8, nosuid: bool) kview.Error!void {
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
     const old = p.view;
     const new = try kview.narrow(old, paths);
+    if (nosuid) kview.markNosuid(new);
     // The old one stays, kept by the new (`view.zig`): a thread looking
     // at it now is safe; the process's own reference is the new one's.
     @atomicStore(?*kview.View, &p.view, new, .release);
@@ -2728,9 +2733,16 @@ pub fn spawnPath(path: []const u8, options: SpawnOptions) !*Process {
 /// the address space, back on a CPU.
 fn freeAddressSpace(p: *Process) void {
     assert.check(.process, p.root != 0, "process '{s}' frees its address space twice", .{p.name});
-    vmm.unloadRoot(p.root);
-    vmm.destroyAddressSpace(p.root);
-    p.root = 0;
+    const root = p.root;
+    {
+        // Gone for whoever reads it under the lock (`user_memory.readOther`)
+        // before it is freed.
+        const held = p.mem.lock.acquire();
+        defer p.mem.lock.release(held);
+        p.root = 0;
+    }
+    vmm.unloadRoot(root);
+    vmm.destroyAddressSpace(root);
     user_memory.deinit(p);
 }
 
@@ -2746,8 +2758,9 @@ pub fn teardown(p: *Process) void {
 /// (`startup_stack.zig`), ending at `data_top`. `interp_base` is where
 /// the interpreter was loaded, 0 without one. Returns the stack pointer
 /// the program starts with. What does not fit the stack's first pages
-/// gets pages of its own in `root`, counted in `extra_pages`. Not
-/// inlined, for the reason given at `loadInterpreter`.
+/// gets pages of its own in `root`, counted in `extra_pages`. Where the
+/// argument strings are goes into `args_at` (`startup_stack.argStrings`).
+/// Not inlined, for the reason given at `loadInterpreter`.
 noinline fn writeStartupData(
     root: u64,
     name: []const u8,
@@ -2761,6 +2774,7 @@ noinline fn writeStartupData(
     stack_top: u64,
     data_top: u64,
     extra_pages: *u64,
+    args_at: *[2]u64,
 ) !u64 {
     var random_bytes: [16]u8 = undefined;
     random.bytes(&random_bytes);
@@ -2788,6 +2802,8 @@ noinline fn writeStartupData(
     defer heap.allocator.free(start_block);
     const entry_rsp = startup_stack.build(start_block, data_top, start_args) catch unreachable; // it has the size asked for
     try copyToStack(root, stack_pages, stack_top, entry_rsp, start_block, extra_pages);
+    const at = startup_stack.argStrings(data_top, start_args);
+    args_at.* = .{ at.start, at.end };
     return entry_rsp;
 }
 
@@ -2891,7 +2907,7 @@ pub const Rights = packed struct(u16) {
     }
 };
 
-pub const ExecError = error{ FileNotFound, ReadFailed, OutOfMemory, TooLarge, ArgumentsTooLong, NotExecutable, Interrupted, AccessDenied };
+pub const ExecError = error{ FileNotFound, ReadFailed, OutOfMemory, TooLarge, ArgumentsTooLong, NotExecutable, Interrupted, AccessDenied, TextBusy };
 
 /// `error.AccessDenied` for a file whose mode has no execute bit (Linux's
 /// `EACCES`, which root gets too); files whose filesystem keeps no modes
@@ -2976,7 +2992,7 @@ const ExecFiles = struct {
         // (A script's interpreter is read from here, not from under
         // `programOf`: one frame less above its lookup, which goes deep.)
         if (files.programOf(first, object)) return;
-        if (object) |fo| filemap.put(fo); // a script's: not mapped
+        putObject(object); // a script's: not mapped, nor denied writers any more
         return readScript(files, first, shown, argv);
     }
 
@@ -2992,12 +3008,14 @@ const ExecFiles = struct {
 
     /// The interpreter the program names, read whole as `readWhole` reads
     /// it; a file that is there but cannot be run or read is
-    /// `error.NotExecutable`.
+    /// `error.NotExecutable`, one open for writing `error.TextBusy` (as
+    /// Linux's `open_exec` of it).
     noinline fn readInterpreter(files: *ExecFiles) ExecError!void {
         const path = try interpreterOf(files.program.?.image) orelse return;
         const node = lookupFollowing(path) catch |e| return e;
         files.interp_image = readFile(node, &files.interp_object, null) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
+            error.TextBusy => error.TextBusy,
             else => error.NotExecutable,
         };
     }
@@ -3007,10 +3025,10 @@ const ExecFiles = struct {
             heap.allocator.free(file.image);
             if (file.argv_storage) |a| heap.allocator.free(a);
             if (file.argv) |a| heap.allocator.free(a);
-            if (file.object) |fo| filemap.put(fo);
+            putObject(file.object);
         }
         if (files.interp_image) |i| heap.allocator.free(i);
-        if (files.interp_object) |fo| filemap.put(fo);
+        putObject(files.interp_object);
     }
 };
 
@@ -3055,7 +3073,24 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
         else => error.NotExecutable,
     };
     errdefer img.destroy();
-    return execWith(frame, p, me, &img, &cred, req.path, req.name, run_argv, run_path);
+    try execWith(frame, p, me, &img, &cred, req.path, req.name);
+    // (The other threads are gone: nothing else reads it now.)
+    setExeObject(p, file.object);
+}
+
+/// `p` runs the program of the file of `object` from now on (null: of a
+/// file without one), and no longer the one it ran: a hold on the object
+/// with its writers denied (`Process.exe_object`). The caller has them
+/// denied already (`execve`'s own denial, or a `fork` parent's), so this
+/// is never refused.
+fn setExeObject(p: *Process, object: ?*filemap.FileObject) void {
+    if (object) |fo| {
+        filemap.get(fo);
+        filemap.denyWritingAgain(fo);
+    }
+    const old = p.exe_object;
+    p.exe_object = object;
+    putObject(old);
 }
 
 /// The rest of `execve`, once the new program is loaded into `img`: the
@@ -3063,15 +3098,13 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
 /// inlined, so that `execve`'s frame, which is on the stack while the
 /// program is looked up and loaded (deep, in a Debug build), stays small.
 /// On an error `execve` destroys `img`.
-noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, cred: *const Cred, path: []const u8, name: []const u8, run_argv: []const []const u8, run_path: []const u8) ExecError!void {
+noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, cred: *const Cred, path: []const u8, name: []const u8) ExecError!void {
     const name_copy = try heap.allocator.dupe(u8, path);
     errdefer heap.allocator.free(name_copy);
     const exec_name = if (name.len != 0) try heap.allocator.dupe(u8, name) else &.{};
     errdefer if (exec_name.len != 0) {
         heap.allocator.free(exec_name);
     };
-    const cmdline = try joinArgs(run_argv, run_path);
-    errdefer heap.allocator.free(cmdline);
 
     // The other threads end; this one, if another got here first or the
     // process is ending, goes with them.
@@ -3088,7 +3121,7 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
     p.exec_thread.store(null, .release);
     if (p.killed.load(.acquire)) return error.Interrupted;
 
-    replaceProgram(p, img, name_copy, exec_name, cmdline);
+    replaceProgram(p, img, name_copy, exec_name);
     resetForExec(p, me);
     commitExecCred(p, me, cred);
 
@@ -3106,7 +3139,7 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
 /// `execve`'s switch to the new program's address space, name and
 /// arguments, freeing the old ones. Not inlined, to keep `execve`'s frame
 /// small.
-noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exec_name: []const u8, cmdline: []u8) void {
+noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exec_name: []const u8) void {
     // The new address space in, the old one out.
     const old_root = p.root;
     var old_regions: vm_regions.Regions = undefined;
@@ -3123,6 +3156,7 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
         p.mem.brk_end = img.brk;
         p.mem.mmap_top = img.mmap_top;
         p.root = img.root;
+        p.args = img.args;
         p.pages = img.pages + kstack.STACK_PAGES;
     }
     vmm.unloadRoot(old_root); // no other CPU should have it, but make sure
@@ -3138,15 +3172,6 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
         heap.allocator.free(p.exec_name);
     }
     p.exec_name = exec_name;
-    const old_cmdline = blk: {
-        // Under the descriptor lock, which readers of it take (`procfs`).
-        const held = p.files_lock.acquire();
-        defer p.files_lock.release(held);
-        const before = p.cmdline;
-        p.cmdline = cmdline;
-        break :blk before;
-    };
-    heap.allocator.free(old_cmdline);
 }
 
 /// The credentials the program `execve` runs from `file` starts under
@@ -3154,7 +3179,9 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
 /// and set-group-ID bits count for nothing where they would give an ID
 /// the process's view does not allow (`viewids.zig`): the program runs
 /// as its caller then, as under a `nosuid` mount, for a process never
-/// holds an ID its view leaves out. (Only the calling thread changes its
+/// holds an ID its view leaves out; and in a view narrowed or moved by a
+/// caller without the privilege Linux asks for that (`view.noSuid`), as
+/// in a user namespace there. (Only the calling thread changes its
 /// own credentials. The view's lists are narrowed only by the process
 /// itself, `setViewIds`, which another of its threads can still do
 /// between this and `execWith` ending them: the program then holds an
@@ -3166,7 +3193,8 @@ fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec 
     const allowed = blk: {
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
-        break :blk kview.allowsIds(p.view, heldIds(&after.cred, me.groups));
+        // A view narrowed or moved without the privilege: as `nosuid`.
+        break :blk !kview.noSuid(p.view) and kview.allowsIds(p.view, heldIds(&after.cred, me.groups));
     };
     if (allowed) return after;
     var bare = file;
@@ -3304,7 +3332,7 @@ const Script = struct { storage: []u8, interp_len: usize, arg_len: usize };
 noinline fn scriptProgram(files: *ExecFiles, image: []u8, object: ?*filemap.FileObject, parsed: *const Script, argv: []const []const u8) ExecError!void {
     errdefer heap.allocator.free(parsed.storage);
     errdefer heap.allocator.free(image);
-    errdefer if (object) |fo| filemap.put(fo);
+    errdefer putObject(object);
     if (image.len >= 2 and image[0] == '#' and image[1] == '!') return error.NotExecutable; // one level, as on Linux
     files.program = try scriptArgs(image, parsed.storage, parsed.interp_len, parsed.arg_len, argv);
     files.program.?.object = object;
@@ -3366,16 +3394,35 @@ fn readWhole(path: []const u8, object: ?*?*filemap.FileObject, setid: ?*cred_mod
 /// segments to be mapped from (`elf.loadAt`); else null there, and they
 /// are copied. With `setid`, what `execve` asks of the file it runs
 /// there too (`setidOf`).
+///
+/// A file with an object is denied writers (`filemap.denyWriting`,
+/// given up with the object: `putObject`) before its mode is looked at
+/// and its bytes read: `error.TextBusy` while it is open for writing, as
+/// on Linux. So the mode asked, the headers checked and the pages mapped
+/// are of the same file, which nobody writes meanwhile.
 fn readFile(node: vfs.Node, object: ?*?*filemap.FileObject, setid: ?*cred_mod.File) ExecError![]u8 {
     defer vfs.release(&node);
+    const fo = if (object != null) objectOf(&node) else null;
+    if (fo) |o| filemap.denyWriting(o) catch {
+        filemap.put(o);
+        return error.TextBusy;
+    };
+    errdefer putObject(fo);
     try checkExecutable(&node);
     if (setid) |out| out.* = setidOf(&node);
     const size = vfs.sizeOf(&node);
     const image = try heap.allocator.alloc(u8, size);
     errdefer heap.allocator.free(image);
     if (vfs.read(&node, 0, image) != size) return error.ReadFailed;
-    if (object) |out| out.* = objectOf(&node);
+    if (object) |out| out.* = fo;
     return image;
+}
+
+/// Give up an object `readFile` gave: its hold, and its denial of writers.
+fn putObject(object: ?*filemap.FileObject) void {
+    const fo = object orelse return;
+    filemap.allowWriting(fo);
+    filemap.put(fo);
 }
 
 /// What `execve` asks of the file of `node` it runs (`cred.File`): its
@@ -3423,6 +3470,8 @@ const Image = struct {
     mmap_top: u64,
     /// Where the `brk` heap begins: the end of the program.
     brk: u64,
+    /// Where its argument strings are on its stack (`Process.args`).
+    args: [2]u64,
     /// Pages it takes: program, interpreter, stack, page tables.
     pages: u64,
 
@@ -3494,7 +3543,8 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: *const Spaw
     }
 
     var start_pages: u64 = 0; // of the stack, beyond its first ones
-    const entry_rsp = try writeStartupData(root, name, options, loaded, interp_base, vdso_base, uid, gid, &stack_pages, stack_top, data_top, &start_pages);
+    var args_at: [2]u64 = undefined;
+    const entry_rsp = try writeStartupData(root, name, options, loaded, interp_base, vdso_base, uid, gid, &stack_pages, stack_top, data_top, &start_pages, &args_at);
 
     // Everything the program takes, now that its page tables exist (the
     // thread's kernel stack comes on top).
@@ -3503,6 +3553,7 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: *const Spaw
     out.root = root;
     out.entry = first_entry;
     out.entry_rsp = entry_rsp;
+    out.args = args_at;
     out.stack_top = stack_top;
     out.mmap_top = mmap_top;
     out.brk = loaded.end;
@@ -3600,8 +3651,6 @@ noinline fn spawnWith(name: []const u8, img: *const Image, options: SpawnOptions
     p.cwd = cwd;
     p.signal_actions = try newActions(null);
     errdefer heap.allocator.destroy(p.signal_actions);
-    p.cmdline = try joinArgs(options.argv, name);
-    errdefer heap.allocator.free(p.cmdline);
     // (On an error below, the list is freed through `regions`, which
     // still refers to it; the structure goes separately.)
 
@@ -3642,6 +3691,7 @@ noinline fn initNew(p: *Process, img: *const Image, name: []u8, limits: Limits, 
         .entry = img.entry,
         .stack_top = img.stack_top,
         .entry_rsp = img.entry_rsp,
+        .args = img.args,
         .name = name,
         .limits = limits,
         .pages = pages,

@@ -97,10 +97,15 @@ pub const Reader = struct {
     extended: [EXTENDED_MAX]u8 = undefined,
     /// What pax's global headers said, for every member after them.
     global: Pending = .{},
+    /// Where the archive ends: its length when the descriptor is a
+    /// regular file's, found at the first header; otherwise as far as an
+    /// offset of `pread` goes. Every size a header gives is held to it.
+    end: ?u64 = null,
 
     /// The next member, or null at the end of the archive.
     pub fn next(r: *Reader) Error!?Member {
         var pending: Pending = .{};
+        const end = r.end orelse r.findEnd();
         while (true) {
             try r.readAll(&r.header, r.offset);
             const h = &r.header;
@@ -108,14 +113,14 @@ pub const Reader = struct {
             if (!checksumOk(h)) return error.BadHeader;
             const typ = h[156];
             const stored_size = number(h[124..136]);
-            const data = r.offset + 512;
+            const data = try after(r.offset, 512, end);
             switch (typ) {
                 'x', 'g' => {
                     if (stored_size > EXTENDED_MAX) return error.NameTooLong;
                     const text = r.extended[0..@intCast(stored_size)];
                     try r.readAll(text, data);
                     try parsePax(text, if (typ == 'x') &pending else &r.global, if (typ == 'x') &r.name_buf else null, if (typ == 'x') &r.link_buf else null);
-                    r.offset = data + std.mem.alignForward(u64, stored_size, 512);
+                    r.offset = try after(data, stored_size, end);
                     continue;
                 },
                 'L', 'K' => {
@@ -125,7 +130,7 @@ pub const Reader = struct {
                     try r.readAll(text, data);
                     const len = std.mem.indexOfScalar(u8, text, 0) orelse text.len;
                     if (typ == 'L') pending.name = len else pending.link = len;
-                    r.offset = data + std.mem.alignForward(u64, stored_size, 512);
+                    r.offset = try after(data, stored_size, end);
                     continue;
                 },
                 else => {},
@@ -159,21 +164,33 @@ pub const Reader = struct {
             if (pending.mtime orelse r.global.mtime) |t| {
                 m.mtime = t;
                 m.mtime_ns = if (pending.mtime != null) pending.mtime_ns else r.global.mtime_ns;
-            } else m.mtime = @intCast(number(h[136..148]));
+            } else m.mtime = std.math.cast(i64, number(h[136..148])) orelse return error.BadHeader;
             m.size = pending.size orelse stored_size;
             m.xattrs = pending.xattrs;
             m.data = data;
             // A link or a directory has no data, whatever its size says
             // (pax: a hard link's size may be the file's).
             const has_data = m.kind == .file or m.kind == .unknown;
-            r.offset = data + if (has_data) std.mem.alignForward(u64, m.size, 512) else 0;
+            r.offset = if (has_data) try after(data, m.size, end) else data;
             if (!has_data) m.size = 0;
             return m;
         }
     }
 
+    /// Where the archive read from `r.fd` ends (`end`), found now.
+    fn findEnd(r: *Reader) u64 {
+        var st: linux.Statx = undefined;
+        const whole: u64 = std.math.maxInt(i64);
+        const asked = linux.statx(r.fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .SIZE = true }, &st);
+        const e: u64 = if (linux.errno(asked) == .SUCCESS and linux.S.ISREG(st.mode)) @min(st.size, whole) else whole;
+        r.end = e;
+        return e;
+    }
+
     /// `buf.len` bytes from `offset`, all of them.
     pub fn readAll(r: *Reader, buf: []u8, offset: u64) Error!void {
+        // (No offset past what `pread` takes: the archive ends before.)
+        if (offset > std.math.maxInt(i64) - buf.len) return error.Truncated;
         var done: usize = 0;
         while (done < buf.len) {
             const rc = linux.pread(r.fd, buf[done..].ptr, buf.len - done, @intCast(offset + done));
@@ -187,6 +204,16 @@ pub const Reader = struct {
         }
     }
 };
+
+/// Where what follows `size` bytes at `at` starts, padded to a whole
+/// block of 512: `Truncated` past `end`, or past what a `u64` holds (a
+/// size the archive gives can be anything up to 2^64).
+pub fn after(at: u64, size: u64, end: u64) Error!u64 {
+    const padded = std.math.add(u64, size, 511) catch return error.Truncated;
+    const next = std.math.add(u64, at, padded & ~@as(u64, 511)) catch return error.Truncated;
+    if (next > end) return error.Truncated;
+    return next;
+}
 
 fn kindOf(typ: u8) Kind {
     return switch (typ) {
@@ -339,7 +366,7 @@ pub fn paxTime(value: []const u8) Error!struct { sec: i64, ns: u32 } {
         while (digits < 9) : (digits += 1) ns *= 10;
     }
     // "-1.5" is a second and a half before the epoch.
-    if (ns != 0 and value.len != 0 and value[0] == '-') return .{ .sec = sec - 1, .ns = 1_000_000_000 - ns };
+    if (ns != 0 and value.len != 0 and value[0] == '-') return .{ .sec = std.math.sub(i64, sec, 1) catch return error.BadExtended, .ns = 1_000_000_000 - ns };
     return .{ .sec = sec, .ns = ns };
 }
 

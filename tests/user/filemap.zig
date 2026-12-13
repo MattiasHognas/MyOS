@@ -52,12 +52,21 @@
 //!             a child made by `fork` has the parent's copies and the
 //!             file's pages, and its write is its own; a mapping made
 //!             writable by `mprotect` copies too;
+//!   settid    a child's `CLONE_CHILD_SETTID` into a page of a writable
+//!             private mapping that was only read: in its own copy; into
+//!             one it may only read: not written;
 //!   cut       pages past a cut, read and written ones alike, `SIGBUS`;
 //!   once      eight processes mapping the same 1 MiB and reading it
 //!             take its pages once;
 //!   exec      this program copied onto the volume and run eight times
 //!             (`hold`): its data and `.bss` as linked, its writes its
-//!             own, and the eight take its segments' pages once.
+//!             own, and the eight take its segments' pages once;
+//!   busy      while that copy is open for writing it is not run, and
+//!             while it runs it is not opened for writing nor cut by its
+//!             path (`ETXTBSY`), but read, and renamed over; it may be
+//!             written again once the process that ran it has ended or
+//!             run another program, and not while a child it made by
+//!             `fork` is there.
 //!
 //! Everything made is removed and the volume unmounted. Exits with 0, or
 //! with the number of the first failing check.
@@ -88,6 +97,8 @@ const CLONE_SIGHAND = 0x800;
 const CLONE_THREAD = 0x10000;
 const CLONE_PARENT_SETTID = 0x100000;
 const CLONE_CHILD_CLEARTID = 0x200000;
+const CLONE_CHILD_SETTID = 0x1000000;
+const SIGCHLD = 17;
 const THREAD_FLAGS = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
 
 // clone_raw(flags, stack, ptid, ctid, tls) -> tid, as in `/test/threads`;
@@ -292,7 +303,13 @@ fn futexWait(addr: *const std.atomic.Value(u32), value: u32) void {
 
 pub fn main() noreturn {
     const argv = lib.argv();
-    if (argv.len == 2 and std.mem.eql(u8, std.mem.span(argv[1]), "hold")) holdMode();
+    if (argv.len == 2) {
+        const mode = std.mem.span(argv[1]);
+        if (std.mem.eql(u8, mode, "hold")) holdMode();
+        if (std.mem.eql(u8, mode, "exit")) lib.exit(0);
+        if (std.mem.eql(u8, mode, "rerun")) rerunMode();
+        if (std.mem.eql(u8, mode, "forked")) forkedMode();
+    }
     expect(mount(DEVICE, "/mnt", "myfs", 0) == 0, 1);
     var dir_buf: [32]u8 = undefined;
     const dir = std.fmt.bufPrint(&dir_buf, "/mnt/fm{d}\x00", .{lib.syscall(Sys.getpid, 0, 0, 0)}) catch unreachable;
@@ -831,6 +848,34 @@ fn privateParts() void {
         expect(lib.munmap(a, 4 * PAGE) == 0 and lib.munmap(b, 4 * PAGE) == 0 and lib.close(fd) == 0 and unlink("own") == 0, 167);
     }
 
+    // settid: a child made with `CLONE_CHILD_SETTID` pointed into a page
+    // of a private writable mapping that was read and never written (the
+    // cache's page, mapped read-only until a write copies it) finds its
+    // ID there, in a copy of its own: the parent's page and the file are
+    // as they were. Pointed into a mapping it may only read, nothing is
+    // written, and the child runs all the same, as on Linux.
+    {
+        const fd = patterned("settid", 2);
+        const m = mmap(0, 2 * PAGE, RW, PRIVATE, fd, 0);
+        const r = mmap(0, PAGE, R, PRIVATE, fd, 0);
+        expect(!lib.isError(m) and !lib.isError(r), 228);
+        const bytes: [*]const volatile u8 = @ptrFromInt(m);
+        const rbytes: [*]const volatile u8 = @ptrFromInt(r);
+        expect(bytes[PAGE + 64] == patternByte(PAGE + 64) and rbytes[64] == patternByte(64), 229);
+        for ([_]u64{ m + PAGE + 64, r + 64 }) |at| {
+            const pid = lib.syscall6(Sys.clone, CLONE_CHILD_SETTID | SIGCHLD, 0, 0, at, 0, 0);
+            if (pid == 0) {
+                const tid: u32 = @intCast(lib.syscall(Sys.gettid, 0, 0, 0));
+                const got = @as(*const volatile u32, @ptrFromInt(at)).*;
+                if (at == r + 64) lib.exit(if (got == std.mem.readInt(u32, &[4]u8{ patternByte(64), patternByte(65), patternByte(66), patternByte(67) }, .little)) 0 else 2);
+                lib.exit(if (got == tid) 0 else 1);
+            }
+            expect(!lib.isError(pid) and wait(pid) == 0, 230);
+        }
+        expect(isPattern(@volatileCast(bytes[PAGE .. 2 * PAGE]), PAGE) and byteAt("settid", PAGE + 64) == patternByte(PAGE + 64), 231);
+        expect(lib.munmap(m, 2 * PAGE) == 0 and lib.munmap(r, PAGE) == 0 and lib.close(fd) == 0 and unlink("settid") == 0, 232);
+    }
+
     // cut: pages past a cut are taken out of a private mapping,
     // read ones and written ones alike (Linux: `SIGBUS` for both).
     {
@@ -922,6 +967,27 @@ fn holdMode() noreturn {
     lib.exit(if (exec_data == 7 and exec_bss[PAGE] == 0xEE) 0 else 3);
 }
 
+/// `prog rerun`: `/test/filemap hold` run in its place.
+fn rerunMode() noreturn {
+    const args = [_:null]?[*:0]const u8{ "filemap", "hold" };
+    const env = [_:null]?[*:0]const u8{};
+    _ = lib.syscall(Sys.execve, @intFromPtr("/test/filemap"), @intFromPtr(&args), @intFromPtr(&env));
+    lib.exit(5);
+}
+
+/// `prog forked`: a child made by `fork` writes a byte to standard output
+/// and waits for the end of standard input; this one ends at once.
+fn forkedMode() noreturn {
+    const pid = lib.syscall(Sys.fork, 0, 0, 0);
+    if (pid == 0) {
+        var one: [1]u8 = .{0};
+        _ = lib.syscall(Sys.write, 1, @intFromPtr(&one), 1);
+        while (lib.read(0, &one) > 0) {}
+        lib.exit(0);
+    }
+    lib.exit(if (lib.isError(pid)) 6 else 0);
+}
+
 const EXEC_CHILDREN = 8;
 
 fn execParts() void {
@@ -941,24 +1007,130 @@ fn execParts() void {
         size += n;
     }
     expect(image_pages > 32, 188);
+    // Open for writing, it is not run (`ETXTBSY`), as on Linux.
+    expect(runOnce() == @backingInt(abi.E.TXTBSY), 206);
+    expect(lib.close(dst) == 0, 207);
     // Twice: the first round's `execve`s grow the kernel's heap (each
     // reads the program whole, 1.2 MiB, at once), which it keeps; the
     // second is what the programs take.
     _ = runHolders();
     const taken = runHolders();
     // Their writes were their own: the file is as copied.
+    const copied = open("prog", O.RDONLY);
+    expect(!lib.isError(copied), 208);
     var at: u64 = 0;
     var mine: [PAGE]u8 = undefined;
     while (at < size) : (at += PAGE) {
         const n = pread(src, &mine, at);
-        expect(pread(dst, page_buf[0..n], at) == n and std.mem.eql(u8, page_buf[0..n], mine[0..n]), 198);
+        expect(pread(copied, page_buf[0..n], at) == n and std.mem.eql(u8, page_buf[0..n], mine[0..n]), 198);
     }
     _ = lib.close(src);
+    _ = lib.close(copied);
     // Each copied whole, the eight took its pages eight times over; each
     // mapping it, its own pages only (data, `.bss`, stack, tables).
     if (taken >= EXEC_CHILDREN * image_pages * 2 / 3) lib.print("filemap: {d} programs of {d} pages took {d} pages\n", .{ EXEC_CHILDREN, image_pages, taken });
     expect(taken < EXEC_CHILDREN * image_pages * 2 / 3, 199);
-    expect(lib.close(dst) == 0 and unlink("prog") == 0, 189);
+    busyParts();
+    expect(unlink("prog") == 0, 189);
+}
+
+/// `prog exit` run in a child: the exit status, 0 if it ran, the error's
+/// number if `execve` failed.
+fn runOnce() u64 {
+    const args = [_:null]?[*:0]const u8{ "prog", "exit" };
+    const env = [_:null]?[*:0]const u8{};
+    const pid = lib.syscall(Sys.fork, 0, 0, 0);
+    if (pid == 0) {
+        const r = lib.syscall(Sys.execve, @intFromPtr("prog"), @intFromPtr(&args), @intFromPtr(&env));
+        lib.exit(@truncate(~r +% 1));
+    }
+    expect(!lib.isError(pid), 209);
+    return @intCast((wait(pid) >> 8) & 0xFF);
+}
+
+/// A program file that a process runs is not written while it does, and
+/// one open for writing is not run, as on Linux (`filemap.zig`, "Programs
+/// that run from it"); it is read, renamed over and removed all the
+/// same. `prog` is this program on the volume, closed.
+fn busyParts() void {
+    var ready_pipe: [2]i32 = undefined;
+    var hold_pipe: [2]i32 = undefined;
+    // Running: not opened for writing, nor cut by its path; opened for
+    // reading. A process that ends lets it be written again.
+    {
+        const pid = startHolder("hold", &ready_pipe, &hold_pipe);
+        expect(open("prog", O.WRONLY) == lib.err(.TXTBSY), 210);
+        expect(open("prog", O.RDWR | O.TRUNC) == lib.err(.TXTBSY), 211);
+        expect(lib.syscall(Sys.truncate, @intFromPtr("prog"), 0, 0) == lib.err(.TXTBSY), 212);
+        const r = open("prog", O.RDONLY);
+        expect(!lib.isError(r) and lib.close(r) == 0, 213);
+        stopHolder(pid, &ready_pipe, &hold_pipe, 214);
+        const w = open("prog", O.WRONLY);
+        expect(!lib.isError(w) and lib.close(w) == 0, 215);
+    }
+    // One that runs another program (`execve` again) lets it be written:
+    // `prog rerun` runs `/test/filemap hold`.
+    {
+        const pid = startHolder("rerun", &ready_pipe, &hold_pipe);
+        const w = open("prog", O.WRONLY);
+        expect(!lib.isError(w) and lib.close(w) == 0, 216);
+        stopHolder(pid, &ready_pipe, &hold_pipe, 217);
+    }
+    // A child made by `fork` runs it too: `prog forked` forks a child that
+    // waits, and ends. While the child is there, the file is not written;
+    // once it has ended (the ready pipe's last writer gone), it is.
+    {
+        const pid = startHolder("forked", &ready_pipe, &hold_pipe);
+        expect(wait(pid) == 0, 218);
+        expect(open("prog", O.WRONLY) == lib.err(.TXTBSY), 219);
+        _ = lib.close(@intCast(hold_pipe[1]));
+        _ = lib.close(@intCast(ready_pipe[1]));
+        var one: [1]u8 = undefined;
+        expect(lib.read(@intCast(ready_pipe[0]), &one) == 0, 220);
+        _ = lib.close(@intCast(ready_pipe[0]));
+        const w = open("prog", O.WRONLY);
+        expect(!lib.isError(w) and lib.close(w) == 0, 221);
+    }
+    // Running, a new file is renamed over it (how a package manager
+    // replaces a program), and the one that runs goes on.
+    {
+        const pid = startHolder("hold", &ready_pipe, &hold_pipe);
+        const fd = open("prog.new", O.WRONLY | O.CREAT | O.TRUNC);
+        expect(!lib.isError(fd) and pwrite(fd, "new", 0) == 3 and lib.close(fd) == 0, 222);
+        expect(lib.syscall(Sys.rename, @intFromPtr("prog.new"), @intFromPtr("prog"), 0) == 0, 223);
+        stopHolder(pid, &ready_pipe, &hold_pipe, 224);
+    }
+}
+
+/// `prog <mode>` started in a child, its standard input the end of
+/// `hold_pipe` to wait on and its standard output `ready_pipe`, which
+/// it has written a byte to when this returns.
+fn startHolder(mode: [*:0]const u8, ready_pipe: *[2]i32, hold_pipe: *[2]i32) u64 {
+    expect(lib.syscall(Sys.pipe, @intFromPtr(ready_pipe), 0, 0) == 0 and lib.syscall(Sys.pipe, @intFromPtr(hold_pipe), 0, 0) == 0, 225);
+    const args = [_:null]?[*:0]const u8{ "prog", mode };
+    const env = [_:null]?[*:0]const u8{};
+    const pid = lib.syscall(Sys.fork, 0, 0, 0);
+    if (pid == 0) {
+        _ = lib.close(@intCast(hold_pipe[1]));
+        _ = lib.close(@intCast(ready_pipe[0]));
+        _ = lib.syscall(Sys.dup2, @intCast(hold_pipe[0]), 0, 0);
+        _ = lib.syscall(Sys.dup2, @intCast(ready_pipe[1]), 1, 0);
+        _ = lib.syscall(Sys.execve, @intFromPtr("prog"), @intFromPtr(&args), @intFromPtr(&env));
+        lib.exit(99);
+    }
+    expect(!lib.isError(pid), 226);
+    _ = lib.close(@intCast(hold_pipe[0]));
+    var one: [1]u8 = undefined;
+    expect(lib.read(@intCast(ready_pipe[0]), &one) == 1, 227);
+    return pid;
+}
+
+/// The child `startHolder` started let go of, and its exit status 0.
+fn stopHolder(pid: u64, ready_pipe: *[2]i32, hold_pipe: *[2]i32, check: u64) void {
+    _ = lib.close(@intCast(hold_pipe[1]));
+    expect(wait(pid) == 0, check);
+    _ = lib.close(@intCast(ready_pipe[0]));
+    _ = lib.close(@intCast(ready_pipe[1]));
 }
 
 /// `prog hold` run `EXEC_CHILDREN` times at once: the pages the machine

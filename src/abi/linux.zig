@@ -249,8 +249,8 @@ pub const Sys = struct {
     pub const unlinkat = 263;
     pub const renameat = 264;
     pub const renameat2 = 316;
-    /// `fchmod(fd, mode)`: there are no permissions to change; accepted
-    /// for a file that can be written, `EROFS` otherwise.
+    /// `fchmod(fd, mode)`: by the owner or with `CAP_FOWNER` (`EPERM`);
+    /// `EROFS` where the bits are not kept.
     pub const fchmod = 91;
     /// `mknod(path, mode, dev)` and `mknodat(dirfd, path, mode, dev)`:
     /// device nodes, FIFOs, files, sockets' names.
@@ -539,6 +539,9 @@ pub const E = enum(u16) {
     NOLCK = 37,
     /// Function not implemented: unknown syscall number.
     NOSYS = 38,
+    /// Text file busy: a program runs from the file, which is to be
+    /// written, or the file is open for writing, and is to be run.
+    TXTBSY = 26,
     /// File too large.
     FBIG = 27,
     /// No space left on the device.

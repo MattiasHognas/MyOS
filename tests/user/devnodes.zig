@@ -8,7 +8,9 @@
 //! (`EPERM` in `/dev/pts`); `/dev` mounted a second time; a disk opened
 //! for writing through a node made outside `/dev`, refused while a
 //! partition of it or that partition is mounted (`EBUSY`; another
-//! partition may be), and to another user (`EACCES`).
+//! partition may be), and to another user (`EACCES`); and a partition
+//! not mounted while it or its disk is open for writing (`EBUSY`), until
+//! the last descriptor of that is closed.
 //!
 //! Its names are its process's, and are removed again. Exits with 0, or
 //! with the number of the first failing check.
@@ -216,7 +218,22 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.umount2, @intFromPtr(at), 0, 0) == 0 and lib.syscall(Sys.rmdir, @intFromPtr(at), 0, 0) == 0, 78);
     fd = open(disk_node, O.RDWR);
     expect(!lib.isError(fd), 79);
+    // And the other way: while the disk is open for writing, neither a
+    // partition of it nor the partition opened so is mounted (`EBUSY`);
+    // once the last descriptor of it is closed, it is.
+    expect(lib.syscall(Sys.mkdir, @intFromPtr(at), 0o755, 0) == 0, 83);
+    expect(lib.syscall6(Sys.mount, @intFromPtr("/dev/nvme0n1p3"), @intFromPtr(at), @intFromPtr("erofs"), RDONLY_MOUNT, 0, 0) == lib.err(.BUSY), 84);
+    const again_fd = lib.syscall(Sys.dup, fd, 0, 0);
+    expect(!lib.isError(again_fd), 85);
     _ = lib.close(fd);
+    expect(lib.syscall6(Sys.mount, @intFromPtr("/dev/nvme0n1p3"), @intFromPtr(at), @intFromPtr("erofs"), RDONLY_MOUNT, 0, 0) == lib.err(.BUSY), 86);
+    _ = lib.close(again_fd);
+    fd = open(part_node, O.WRONLY);
+    expect(!lib.isError(fd), 87);
+    expect(lib.syscall6(Sys.mount, @intFromPtr("/dev/nvme0n1p3"), @intFromPtr(at), @intFromPtr("erofs"), RDONLY_MOUNT, 0, 0) == lib.err(.BUSY), 88);
+    _ = lib.close(fd);
+    expect(lib.syscall6(Sys.mount, @intFromPtr("/dev/nvme0n1p3"), @intFromPtr(at), @intFromPtr("erofs"), RDONLY_MOUNT, 0, 0) == 0, 89);
+    expect(lib.syscall(Sys.umount2, @intFromPtr(at), 0, 0) == 0 and lib.syscall(Sys.rmdir, @intFromPtr(at), 0, 0) == 0, 90);
     const grandchild = lib.syscall(Sys.fork, 0, 0, 0);
     if (grandchild == 0) {
         if (lib.syscall(Sys.setuid, 1000, 0, 0) != 0) lib.exit(1);

@@ -542,6 +542,11 @@ pub const Object = struct {
     /// Where such pages are counted for a group of objects as well (a
     /// filesystem's: the room its volume keeps for them), or null.
     group: ?*std.atomic.Value(usize) = null,
+    /// Where its pages in the cache are counted for a group of objects (a
+    /// filesystem's files', for tests), or null: changed as they are
+    /// linked and unlinked, so a page left behind by an object that has
+    /// gone stays counted.
+    pages_group: ?*std.atomic.Value(usize) = null,
     /// Pages of it asked of its backing: counted when the read is
     /// started (a reader's, read-ahead's), not when it ends, under the
     /// cache's lock. Unlike `Counts.reads`, which counts a read when it
@@ -549,6 +554,10 @@ pub const Object = struct {
     /// a stretch of work asked of this object, even while requests
     /// started before it are still in flight (tests).
     asked: u64 = 0,
+    /// Pages of it dropped to make room, ever (`Counts.evictions` counts
+    /// every object's): what a test that reads again what it has cached
+    /// counts of its own objects, under the cache's lock.
+    evicted: u64 = 0,
 
     /// The object's size in bytes, as its backing says.
     pub fn size(o: *const Object) u64 {
@@ -769,6 +778,7 @@ pub fn Cache(comptime Env: type) type {
             e.object.entries.append(e);
             c.counts.pages += 1;
             if (e.object.is_file) c.counts.file_pages += 1;
+            if (e.object.pages_group) |g| _ = g.fetchAdd(1, .monotonic);
             c.enter(e, e.state);
         }
 
@@ -800,6 +810,7 @@ pub fn Cache(comptime Env: type) type {
             e.object.entries.remove(e);
             c.counts.pages -= 1;
             if (e.object.is_file) c.counts.file_pages -= 1;
+            if (e.object.pages_group) |g| _ = g.fetchSub(1, .monotonic);
             return true;
         }
 
@@ -1030,6 +1041,7 @@ pub fn Cache(comptime Env: type) type {
                     continue;
                 }
                 if (!c.droppable(e) or !c.tryUnlink(e)) continue;
+                e.object.evicted += 1;
                 c.free(e);
                 c.counts.evictions += 1;
                 return true;
@@ -1085,6 +1097,7 @@ pub fn Cache(comptime Env: type) type {
                 _ = c.env.lock();
                 c.unpin(e);
                 if (did == .gone and e.state == .clean and !c.env.isMapped(e.page) and c.tryUnlink(e)) {
+                    o.evicted += 1;
                     c.free(e);
                     c.counts.evictions += 1;
                     c.counts.unmapped += 1;

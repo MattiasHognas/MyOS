@@ -12,6 +12,10 @@
 //! - With `no_new_privs`, under a `nosuid` mount (`/dev` mounted again
 //!   with `MS_NOSUID`, which `/proc/self/mounts` says), and in a view
 //!   whose users leave the owner out: the bits count for nothing.
+//! - In a view a user moved or narrowed (`myos_view_move`, `myos_view`,
+//!   `myos_names`, `myos_ids` without `CAP_SYS_ADMIN`): nothing either,
+//!   as in a user namespace on Linux. In one user 0 moved, and inside its
+//!   `chroot`, they count.
 //! - A script with the bits runs as its caller; a script whose
 //!   interpreter has them runs as the interpreter's owner.
 //! - A write, a truncation and a `chown` clear the bits as Linux's
@@ -181,6 +185,7 @@ pub fn main() noreturn {
         if (std.mem.eql(u8, mode, "as-root")) asRoot();
         if (std.mem.eql(u8, mode, "as-caller")) asCaller();
         if (std.mem.eql(u8, mode, "script")) asCaller();
+        if (std.mem.eql(u8, mode, "ids-other")) idsOther();
         lib.exit(99);
     }
     const self = av[0];
@@ -206,6 +211,12 @@ pub fn main() noreturn {
     run(scripts);
     run(nosuidMount);
     run(viewLeavesOut);
+    run(viewMovedByUser);
+    run(viewNarrowedByUser);
+    run(namesNarrowedByUser);
+    run(idsNarrowedByUser);
+    run(viewMovedByRoot);
+    run(chrootByRoot);
     run(clearing);
     for ([_][*:0]const u8{ p(&names.other), p(&names.root), p(&names.script), p(&names.via), p(&names.written), p(&names.made), p(&names.fifo), p(&names.node) }) |path| {
         _ = lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0);
@@ -474,4 +485,67 @@ fn capsetEffective(e: u64) u64 {
         .{ .effective = @truncate(e >> 32), .permitted = @truncate(ALL >> 32), .inheritable = 0 },
     };
     return lib.syscall(Sys.capset, @intFromPtr(&h), @intFromPtr(&d), 0);
+}
+
+// Views a user arranged: the bits count for nothing (a user could
+// otherwise show `su` another `/etc`). One user 0 arranged: they count.
+
+/// The program of another user run as `ids-other`, its IDs checked only
+/// (inside a `chroot` there is no `/proc` or `/tmp` to look at).
+fn idsOther() noreturn {
+    expect(eql(ids(Sys.getresuid), .{ 1000, 4321, 4321 }), 140);
+    expect(eql(ids(Sys.getresgid), .{ 100, 4322, 4322 }), 141);
+    lib.exit(0);
+}
+
+/// `myos_view_move` of `/` at `/` alone: nothing moves, but it is a
+/// view made by a move all the same.
+fn moveRoot() u64 {
+    const moves = [_]abi.ViewMove{.{ .shown = @intFromPtr("/"), .path = @intFromPtr("/") }};
+    return lib.syscall(Sys.myos_view_move, @intFromPtr(&moves), moves.len, 0);
+}
+
+fn viewMovedByUser() noreturn {
+    becomeUser();
+    expect(moveRoot() == 0, 142);
+    execAs(p(&names.other), "as-caller", 143);
+}
+
+fn viewNarrowedByUser() noreturn {
+    becomeUser();
+    const paths = [_][*:0]const u8{"/"};
+    expect(lib.syscall(Sys.myos_view, @intFromPtr(&paths), paths.len, 0) == 0, 144);
+    execAs(p(&names.other), "as-caller", 145);
+}
+
+fn namesNarrowedByUser() noreturn {
+    becomeUser();
+    const prefix = "setid";
+    const list = [_]abi.IoVec{.{ .base = @intFromPtr(prefix.ptr), .len = prefix.len }};
+    expect(lib.syscall(Sys.myos_names, @intFromPtr(&list), list.len, 0) == 0, 146);
+    execAs(p(&names.other), "as-caller", 147);
+}
+
+fn idsNarrowedByUser() noreturn {
+    becomeUser();
+    // The owner listed: only the user's own narrowing keeps the bits out.
+    const users = [_]u32{ 1000, 4321 };
+    const groups = [_]u32{ 100, 4322 };
+    expect(lib.syscall6(Sys.myos_ids, @intFromPtr(&users), users.len, @intFromPtr(&groups), groups.len, 0, 0) == 0, 148);
+    execAs(p(&names.other), "as-caller", 149);
+}
+
+fn viewMovedByRoot() noreturn {
+    expect(moveRoot() == 0, 150);
+    becomeUser();
+    execAs(p(&names.other), "ids-other", 151);
+}
+
+fn chrootByRoot() noreturn {
+    expect(lib.syscall(Sys.chroot, @intFromPtr("/tmp"), 0, 0) == 0, 152);
+    expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 153);
+    becomeUser();
+    // The copy, as the new root shows it.
+    const inside: [*:0]const u8 = @ptrCast(p(&names.other) + "/tmp".len);
+    execAs(inside, "ids-other", 154);
 }

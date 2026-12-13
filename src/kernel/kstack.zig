@@ -258,7 +258,7 @@ pub noinline fn recordAll() void {
             if (@intFromPtr(c) == low) break true;
         } else false;
         if (kept) continue;
-        const bytes = used(@as([*]const u8, @ptrFromInt(low))[0..STACK_SIZE]) orelse return;
+        const bytes = used(@as([*]const u8, @ptrFromInt(low))[0..STACK_SIZE]) orelse continue;
         peak_bytes = @max(peak_bytes, bytes);
         if (bytes > WARN_BYTES) log.warn("the stack in slot {d} was used to {d} of {d} bytes", .{ slot, bytes, STACK_SIZE });
     }

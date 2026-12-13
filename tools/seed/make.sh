@@ -54,7 +54,17 @@ mirror="http://snapshot.debian.org/archive/debian/$SNAPSHOT"
 # The keys trixie is signed with, from Debian's own package of them at
 # that moment (the runner's Ubuntu has an older one, without them): the
 # package fetched, checked against the checksum here, and its keys
-# unpacked for apt to verify the archive with.
+# unpacked for apt to verify the archive with. Where the checksum was
+# taken from when it was pinned is not recorded: it anchors to the
+# snapshot alone, not to a key held from elsewhere, so the trust in the
+# seed's packages is the trust in snapshot.debian.org at that first
+# fetch, and from then on the same bytes are required. It is the one
+# app/userlands/debian.list has for the package, which the QEMU
+# scenario `userland` holds against the index in the pinned archive
+# (`userland-list --check`), whose InRelease is pinned the same way
+# (tools/archive/make.sh) and verified with these keys by the installed
+# Debian's apt: the three agree, none is checked against a key from
+# outside the snapshot.
 KEYRING_DEB=pool/main/d/debian-archive-keyring/debian-archive-keyring_2025.1_all.deb
 KEYRING_SHA256=9ea7778e443144ca490668737a8ab22dd3e748bb99e805e22ec055abeb3c7fac
 keys="$(mktemp -d)"
@@ -72,9 +82,14 @@ excludes=(
     --dpkgopt='path-exclude=/usr/share/locale/*'
     --dpkgopt='path-exclude=/usr/share/lintian/*'
 )
-# The snapshot's Release files are past their Valid-Until: apt is told
-# not to mind (the snapshot is pinned on purpose), and to try a fetch
-# again before it gives up.
+# apt is told not to mind a Release file past its Valid-Until (the
+# snapshot is pinned on purpose, and an old one of a suite that has the
+# field would be refused), and to try a fetch again before it gives up.
+# Whether trixie's own InRelease at this snapshot has a Valid-Until is
+# not checked here: the installed Debian's `apt-get update` against the
+# same InRelease passes without this option (the QEMU scenario
+# `userland`, session-userland-apt.txt), so it is past none that apt
+# minds; the option is a guard, not a need found.
 mmdebstrap \
     --mode=root \
     --variant="$VARIANT" \

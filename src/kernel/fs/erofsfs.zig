@@ -186,6 +186,22 @@ pub fn pagesAsked(node: *const vfs.Node) u64 {
     return n;
 }
 
+/// The pages of the objects `pagesAsked` counts that the cache has
+/// dropped to make room, ever (`pagecache.evictedOf`): a page of them
+/// evicted is a page the volume may rightly be asked for again.
+pub fn pagesEvicted(node: *const vfs.Node) u64 {
+    std.debug.assert(node.ops == &ops);
+    const v: *Volume = @fieldParentPtr("common", Files.of(node).mounted);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    var n = pagecache.evictedOf(v.cached.obj);
+    for (v.objects) |head| {
+        var it = head;
+        while (it) |fo| : (it = fo.next) n += pagecache.evictedOf(&fo.obj);
+    }
+    return n;
+}
+
 fn destroy(m: *blockfs.Mounted) void {
     const v: *Volume = @fieldParentPtr("common", m);
     // (No object is left: each holds a file, and the volume was not busy.)
