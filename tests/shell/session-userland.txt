@@ -11,7 +11,8 @@
 # host does not have: refused, nothing done; then one whose last
 # checksum is wrong: refused, nothing unpacked, the two right
 # ones kept; then the right list, which fetches only the third and
-# unpacks all three, and then fails as it must: these three are no
+# unpacks all three, with dpkg's empty database and debootstrap's
+# etc/fstab, and then fails as it must: these three are no
 # Debian, so the tree has no dpkg to install them with, what was done is
 # kept, and the tree is not made the userland (no link); then the same
 # again, which fetches nothing and does not unpack again.
@@ -46,6 +47,7 @@ cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
 cat /var/lib/myos/userlands/debian/bin/gamma-tool
 cat /var/lib/myos/userlands/debian/var/lib/dpkg/arch
 ls /var/lib/myos/userlands/debian/var/lib/dpkg
+wc -l -w -c /var/lib/myos/userlands/debian/etc/fstab
 userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list --sha256 @GOOD_SHA@
 echo again-status $?
 echo not-the-trees > /root/kept-file

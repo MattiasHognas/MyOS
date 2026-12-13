@@ -1655,27 +1655,35 @@ Next free id: PROG-42
     programs, a removal, and all of it there after a restart. They are
     not in the archive (the scenario `apt` fetches them from Debian's
     snapshot, by hand), and `userland`'s boot after the one that
-    installs removes Debian. What it would be: those packages in
-    `tools/archive/names.txt` (the archive grows by what they need),
-    and the boot into Debian twice. It changes what CI's runs cost.
-    Decided 2026-12-10: yes; the cost is accepted in the one job that
-    runs `userland` with the archive (ReleaseSafe's `others`, which is
-    the one that fetches it), and nowhere else.
-  - `apt upgrade` of `libc6` to a newer version (the snapshot has one
-    version: the session installs the same one again).
+    installs removes Debian. What it would be: `openssh-server` and
+    `git` in `tools/archive/names.txt` and `tools/archive/packages.list`
+    made again (`tools/userland-list --needed-by`), the "Seed" workflow
+    run on `main` and the new `archive.sha256` pinned; `libc6` is one
+    of the seed's 69, which the archive leaves out, so its `.deb` has
+    to be put in the archive's `pool/` beside them (the tool names only
+    what the seed has not), or the one `tools/seed-debs` makes again
+    taken instead, which is not Debian's file; then the session's lines
+    (`apt-get install`, `apt-get install --reinstall libc6`, an
+    `apt-get remove`) and a boot into Debian a second time, between
+    the fourth and the one that removes it, with the removal asked for
+    there. It changes what CI's runs cost. Decided 2026-12-10: yes; the
+    cost is accepted in the one job that runs `userland` with the
+    archive (ReleaseSafe's `others`, which is the one that fetches it),
+    and nowhere else. The archive's list changes only with my yes,
+    package by package.
+  - `apt upgrade` of `libc6` to a newer version: the snapshot has one
+    version (the session installs the same one again). It needs a
+    second, newer `libc6` (and `libc-bin`) in the archive with an index
+    that has it, signed: a later snapshot's, or trixie's updates
+    suite's, beside the seed's, which changes what the archive is.
   - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
     `tests/fixtures/sysroot/`; what is left of `tools/add-glibc`,
     retired 2026-12-09) goes when the cases that use it (the kernel
     suite's glibc, .NET and Rust programs, `script`, tmux) run on the
-    seed's C library.
-  - The real `curl` is installed by `apt` and tested against the host's
-    servers in CI, over TLS too (decided 2026-12-07 as the first case);
-    MyOS's own `curl` is gone (2026-12-10). Decided 2026-12-10: `ping`
-    and `nc` stay MyOS's own (PROG-3), where `curl` did not go: they
-    are asked in the base image, before any userland is installed (the
-    `shell` session's checks and the kernel suite's ping), they are
-    small where `curl` was not, and Debian's ones (`iputils-ping`,
-    `netcat-openbsd`) come with the userland when it is there.
+    seed's C library. The kernel suite runs its programs from the
+    initrd, with no userland, and the seed is fetched only for the
+    scenarios that boot it: decide whether the suite's cases
+    of a C library move to a scenario with the seed, or keep their own.
   - Decided 2026-12-07: as early as it can be, so that fetching,
     installing and running real packages is what tests the system, and
     as user 0 at first (who may install is VIEW-8).
@@ -1700,36 +1708,10 @@ Next free id: PROG-42
   link made ([development](development.md#debian-from-the-prompt);
   decided 2026-12-08 and 2026-12-09, [decisions](decisions.md)). The
   QEMU scenario `userland` runs all of it in CI against the seed's
-  packages made into `.deb` files again, with a run cut off and gone on
-  with, and `debian`, run by hand, against Debian's archive itself
-  ([testing](testing.md)). Left:
-  - The install itself from Debian's own `.deb` files in CI, byte for
-    byte: what `userland install debian` fetches there are the seed's
-    packages made again from its tree (`tools/seed-debs`: the seed
-    holds no `.deb`), and the image's own list is only fetched by in the
-    scenario `debian`, by hand. Decided 2026-12-09 that this stays so:
-    the archive CI keeps (PROG-1) is without the seed's 69 packages
-    (29 MiB more with them). What `apt` installs after the restart does
-    come from Debian's own files there since then. When a difference
-    between a package made again and Debian's own is seen to matter.
-  - A cut (Ctrl+C) ends `dpkg`'s process group and waits until it is
-    empty. A process a package's script started that left the group
-    (`setsid`) is not found: nothing of the 69 packages does that with
-    `policy-rc.d` in place. Following those too needs the kernel to
-    hand a dead parent's children to `userland`
-    (`PR_SET_CHILD_SUBREAPER`, which MyOS lacks) and a wait for every
-    one of them. Ctrl+Z stops `userland` only, and `dpkg` works on in
-    the background until `fg`.
-  - A ring-3 case for locks on a file opened through the overlay and
-    by its lower layer's name: `/test/flock` runs on tmpfs and on a
-    myfs volume (two opens, and from a `chroot`); through the overlay
-    only the `userland` scenario asks (the second install refused).
-  - What `debootstrap` also leaves and this does not: `/etc/fstab` and
-    a time zone (`/etc/localtime`; `tzdata` is not among the packages;
-    the kernel stands in for `/etc/resolv.conf`, and the image's
-    `/etc/hostname` and `/etc/hosts`, which name the machine since
-    2026-12-09, show through the tree). When a program is seen to want
-    one.
+  packages made into `.deb` files again, with a run cut off (what a
+  script started in a session of its own ended too) and gone on with,
+  and one stopped with Ctrl+Z, and `debian`, run by hand, against
+  Debian's archive itself ([testing](testing.md)). Left:
   - The packages stay in the tree's `var/cache/apt/archives` (29 MiB)
     once they are installed, for `apt clean` to remove: decide whether
     the command removes them when the link is made.

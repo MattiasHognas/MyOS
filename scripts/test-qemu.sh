@@ -1743,6 +1743,8 @@ run_scenario() {
             expect_line '^echo gamma$' # below /bin, through merged /usr's link
             expect_line '^amd64$'
             expect_line '^info$'
+            # debootstrap's etc/fstab: "# UNCONFIGURED FSTAB FOR BASE SYSTEM".
+            expect_line '^ +1 +6 +37 /var/lib/myos/userlands/debian/etc/fstab$'
             expect_line '^d +\+0 userlands$'
             if grep -q ' userland -> ' "$log"; then fail "the tree was made the userland though dpkg installed nothing in it"; fi
             # Once more: nothing fetched, and a tree unpacked whole is
@@ -1835,9 +1837,9 @@ run_scenario() {
             # The two cuts: the command ended with the signal's status,
             # saying so; at the prompt after each (and at the end) no
             # process of it is left (`ps` three times, with nothing of
-            # dpkg's and no userland), nothing is mounted in the tree,
-            # the guards against services are gone, the tree not the
-            # userland.
+            # dpkg's and no userland; a fourth while it is stopped),
+            # nothing is mounted in the tree, the guards against
+            # services are gone, the tree not the userland.
             expect_line '^cut-status 130$'
             expect_line '^configure-cut-status 130$'
             local cuts ps_runs
@@ -1846,9 +1848,27 @@ run_scenario() {
             cuts=$(grep -ao 'userland: cut off (signal 2)\. dpkg and everything it started in the tree were ended first' "$log" | wc -l)
             ((cuts == 2)) || fail "userland said $cuts times that it was cut off and had ended what it started, not twice"
             ps_runs=$(grep -Ec '^ *PID +PPID S CMD$' "$log" || true)
-            ((ps_runs == 3)) || fail "ps ran $ps_runs times in the session, not 3"
-            if grep -Eq '^ *[0-9]+ +[0-9]+ [A-Z] .*(dpkg|userland|/var/lib/dpkg|preinst|postinst)' "$log"; then
-                fail "a process of the install was still there at a prompt after it: $(grep -aE -m1 '^ *[0-9]+ +[0-9]+ [A-Z] .*(dpkg|userland|/var/lib/dpkg|preinst|postinst)' "$log")"
+            ((ps_runs == 4)) || fail "ps ran $ps_runs times in the session, not 4"
+            # (The `ps` between stopped-begin and stopped-end is the one
+            # while the install is stopped, which is there.)
+            local after_ps stopped_ps
+            after_ps=$(sed '/^stopped-begin$/,/^stopped-end$/d' "$log")
+            stopped_ps=$(sed -n '/^stopped-begin$/,/^stopped-end$/p' "$log")
+            if grep -Eq '^ *[0-9]+ +[0-9]+ [A-Z] .*(dpkg|userland|/var/lib/dpkg|preinst|postinst)' <<<"$after_ps"; then
+                fail "a process of the install was still there at a prompt after it: $(grep -aE -m1 '^ *[0-9]+ +[0-9]+ [A-Z] .*(dpkg|userland|/var/lib/dpkg|preinst|postinst)' <<<"$after_ps")"
+            fi
+            # Nor the one a hook started in a session of its own
+            # (`setsid`), outside dpkg's process group.
+            if grep -Eq '^ *[0-9]+ +[0-9]+ [A-Z] sleep 601' "$log"; then
+                fail "a process the install started that left its process group (setsid) was still there after the cut: $(grep -aE -m1 '^ *[0-9]+ +[0-9]+ [A-Z] sleep 601' "$log")"
+            fi
+            # Ctrl+Z in the third run: userland stopped, and dpkg with it
+            # (its hook did not go on, though its file was there).
+            expect_line '^\[[0-9]+\]\+ +Stopped +userland install debian '
+            grep -Eq '^ *[0-9]+ +[0-9]+ T userland install debian ' <<<"$stopped_ps" || fail "userland was not stopped by Ctrl+Z"
+            grep -Eq '^ *[0-9]+ +[0-9]+ T /usr/bin/dpkg ' <<<"$stopped_ps" || fail "dpkg was not stopped with userland by Ctrl+Z: $(grep -aE -m1 '^ *[0-9]+ +[0-9]+ [A-Z] /usr/bin/dpkg ' <<<"$stopped_ps")"
+            if grep -Eq '^ *[0-9]+ +[0-9]+ [RS] .*(/usr/bin/dpkg|sleep 0\.1)' <<<"$stopped_ps"; then
+                fail "something of the install ran on while it was stopped: $(grep -aE -m1 '^ *[0-9]+ +[0-9]+ [RS] .*(/usr/bin/dpkg|sleep 0\.1)' <<<"$stopped_ps")"
             fi
             if grep -q 'still runs .* after it was killed' "$log"; then fail "something in the tree outlived SIGKILL: $(grep -a -m1 'still runs' "$log")"; fi
             if grep -q 'subprocess was interrupted' "$log"; then fail "dpkg saw the Ctrl+C itself (a script of it was interrupted)"; fi

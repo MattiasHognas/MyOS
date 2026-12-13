@@ -38,8 +38,12 @@
 //!
 //! A process started by another one is its child. Each process counts the
 //! processes alive below it (for `Limits.max_descendants`). When a process
-//! exits while it has children, they become children of its own parent, or
-//! of nobody if it had none, so `parent` always points at a live process.
+//! exits while it has children, they are adopted, as on Linux
+//! (`find_new_reaper`): by the nearest ancestor that asked to be a
+//! subreaper (`PR_SET_CHILD_SUBREAPER`) and is not ending itself, else by
+//! `init` if the process is one of its descendants, else by its own
+//! parent, or by nobody if it had none; so `parent` always points at a
+//! live process. The ancestors passed over stop counting them.
 //!
 //! ## Threads
 //!
@@ -315,6 +319,10 @@ pub const Process = struct {
     parent: ?*Process = null,
     /// Processes alive below this one (see `Limits.max_descendants`).
     descendants: u32 = 0,
+    /// Whether it adopts the children its descendants leave when they end
+    /// (`PR_SET_CHILD_SUBREAPER`; `reparentChildren`). Not inherited by a
+    /// child, kept across `execve`, as on Linux. Under the tree lock.
+    child_subreaper: bool = false,
     /// The ID programs know the process by (`getpid`): its first thread's.
     pid: usize = 0,
     /// Its threads, linked through `Thread.proc_next`, and how many there
@@ -926,20 +934,23 @@ fn unlinkChild(child: *Process) void {
     assert.check(.process, false, "process '{s}' is not in its parent's child list", .{child.name});
 }
 
-/// Give the children of `p`, which is exiting, to `init` if `p` is one of
-/// its descendants, or else to `p`'s parent (or to nobody). The ancestors
-/// on the way already count them as descendants, so only the links
-/// change. Children that have exited (zombies) nobody will collect now,
-/// nor those that go to nobody: they are returned, linked through
-/// `next_sibling`, for the caller to release once the lock is dropped.
-/// The tree lock must be held.
+/// Give the children of `p`, which is exiting, to the nearest of its
+/// ancestors that is a subreaper (`child_subreaper`) and not ending, as
+/// Linux's `find_new_reaper`; else to `init` if `p` is one of its
+/// descendants, or else to `p`'s parent (or to nobody). The adopter and
+/// those above it already count them as descendants; the ancestors
+/// between `p` and the adopter, which they are no longer below, stop
+/// counting them and what is below them. Children that have exited
+/// (zombies) nobody will collect now, nor those that go to nobody: they
+/// are returned, linked through `next_sibling`, for the caller to release
+/// once the lock is dropped. The tree lock must be held.
 fn reparentChildren(p: *Process) ?*Process {
     const adopter: ?*Process = blk: {
-        const init = init_process orelse break :blk p.parent;
-        if (init == p) break :blk null;
+        if (init_process) |init| if (init == p) break :blk null;
         var a = p.parent;
         while (a) |anc| : (a = anc.parent) {
-            if (anc == init) break :blk init;
+            if (anc == init_process) break :blk anc;
+            if (anc.child_subreaper and !anc.killed.load(.acquire)) break :blk anc;
         }
         break :blk p.parent;
     };
@@ -947,6 +958,15 @@ fn reparentChildren(p: *Process) ?*Process {
     while (p.first_child) |child| {
         p.first_child = child.next_sibling;
         child.next_sibling = null;
+        if (child.exit_code == null) {
+            // The child and the live processes below it.
+            const moved = 1 + child.descendants;
+            var a = p.parent;
+            while (a) |anc| : (a = anc.parent) {
+                if (anc == adopter) break;
+                anc.descendants -|= moved;
+            }
+        }
         if (child.exit_code != null or adopter == null) {
             setParentLocked(child, null);
             child.next_sibling = gone;
@@ -955,11 +975,26 @@ fn reparentChildren(p: *Process) ?*Process {
         }
         setParentLocked(child, adopter);
         linkChild(child);
-        // Adopted by init: it collects them (`waitChild`); an orphan that
-        // ended already is news for it.
+        // The adopter collects them (`waitChild`); an orphan that ended
+        // already is news for it.
         if (adopter) |a| _ = a.children_changed.wakeAll();
     }
     return gone;
+}
+
+/// `PR_SET_CHILD_SUBREAPER`: whether `p` adopts what its descendants
+/// leave when they end.
+pub fn setChildSubreaper(p: *Process, on: bool) void {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    p.child_subreaper = on;
+}
+
+/// `PR_GET_CHILD_SUBREAPER`.
+pub fn isChildSubreaper(p: *Process) bool {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    return p.child_subreaper;
 }
 
 /// The `siginfo` of the signal `sig` (`SIGCHLD`, mostly) a parent is sent

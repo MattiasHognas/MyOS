@@ -2563,8 +2563,9 @@ fn backgroundStopsOn(sig: u32) ?u64 {
 /// (`PR_GET_SECUREBITS`, `PR_SET_SECUREBITS`, `PR_GET_KEEPCAPS`,
 /// `PR_SET_KEEPCAPS`), the ambient set (`PR_CAP_AMBIENT`) and
 /// `PR_SET_NO_NEW_PRIVS` with `PR_GET_NO_NEW_PRIVS`; `PR_GET_PDEATHSIG`
-/// (none). Other options are not offered (`EINVAL`): runtimes try a few
-/// (naming their mappings, for one) and go on.
+/// (none); `PR_SET_CHILD_SUBREAPER` and `PR_GET_CHILD_SUBREAPER`. Other
+/// options are not offered (`EINVAL`): runtimes try a few (naming their
+/// mappings, for one) and go on.
 fn sysPrctl(option: u64, arg: u64, arg3: u64, arg4: u64, arg5: u64) u64 {
     const PR = abi.PR;
     const me = thread.current();
@@ -2602,6 +2603,13 @@ fn sysPrctl(option: u64, arg: u64, arg3: u64, arg4: u64, arg5: u64) u64 {
         // The parent-death signal: none, as `PR_SET_PDEATHSIG` is not
         // offered yet; `setpriv --dump` asks.
         PR.GET_PDEATHSIG => return if (toUser(arg, @as(i32, 0))) 0 else err(.FAULT),
+        // Whether it adopts what its descendants leave when they end
+        // (`proc.reparentChildren`).
+        PR.SET_CHILD_SUBREAPER => {
+            proc.setChildSubreaper(p, arg != 0);
+            return 0;
+        },
+        PR.GET_CHILD_SUBREAPER => return if (toUser(arg, @as(i32, @intFromBool(proc.isChildSubreaper(p))))) 0 else err(.FAULT),
         PR.CAPBSET_READ => {
             if (!kcred.validCap(arg)) return err(.INVAL);
             return (me.cred.bounding >> @intCast(arg)) & 1;

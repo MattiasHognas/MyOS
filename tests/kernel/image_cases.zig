@@ -731,6 +731,30 @@ noinline fn coldChecks() u32 {
     return 0;
 }
 
+/// `/test/flock` in a directory of the overlay, whose top is a directory
+/// of the volume as a userland tree's is: its two opens of one file
+/// through the overlay, and the one from a `chroot` to the directory, are
+/// one file to its locks (the overlay's device and the file's inode),
+/// as two `userland install` runs in one tree find apt's lock taken.
+/// For `onThread`: 0, or the check that failed.
+pub fn overlayLocks() u32 {
+    case_tree = true;
+    defer case_tree = false;
+    if (!myfs_cases.openDisk(8)) return 1;
+    defer myfs_cases.closeDisk();
+    return coldMounted(lockRun) orelse 0;
+}
+
+noinline fn lockRun() u32 {
+    vfs.mkdir("/mnt/locks") catch return 4;
+    const code = helpers.runProgramArgs("/test/flock", &.{ "/test/flock", "/mnt/locks" }, &.{}) orelse return 5;
+    if (code != 0) {
+        say("  overlay locks: /test/flock failed check", @intCast(code));
+        return 6;
+    }
+    return 0;
+}
+
 /// What `coldCall` asks `/test/exec` to do, and of which path.
 var cold_call: [2][]const u8 = .{ "", "" };
 
