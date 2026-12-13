@@ -45,7 +45,9 @@
 //! ended meanwhile (`steady`), else reads and asks again; one that was
 //! turned back often enough takes the lock itself for its walk
 //! (`movesLock`), and no move runs beside it. So no lookup goes by a
-//! text its filesystem has already left.
+//! text its filesystem has already left. A call that holds the lock so
+//! and then renames or removes a directory itself announces its move
+//! under it (`Env.moves_mine`).
 //!
 //! **Held by what a walk found** (`holdAt`). The object of a directory
 //! just walked to is put on the list only if no change of a name began
@@ -69,7 +71,10 @@
 //! is gone (`isGone`), and keeps what `stat` said of it just before it
 //! went (`Dir.last`, which whoever removes it has filled in:
 //! `noteLast`), so that `fstat` of it and `stat(".")` in it answer as
-//! Linux's: the directory's own metadata, with no link left.
+//! Linux's: the directory's own metadata, with no link left. Its mode,
+//! owner and times are changed there (`changeLast`), in every object of
+//! it alike, as Linux's `fchmod`, `fchown` and `futimens` change the
+//! inode of a directory that is no more.
 //!
 //! No kernel dependencies: tested on the host.
 
@@ -94,6 +99,9 @@ pub const Env = struct {
     moves_ctx: *anyopaque = undefined,
     moves_lock: ?*const fn (ctx: *anyopaque) void = null,
     moves_unlock: ?*const fn (ctx: *anyopaque) void = null,
+    /// Whether the caller holds it (`movesLock`): a move it makes then is
+    /// announced under it, not taken again (`moveBegin`). Null: never.
+    moves_mine: ?*const fn (ctx: *anyopaque) bool = null,
 };
 
 var env: ?Env = null;
@@ -179,6 +187,11 @@ pub const Dir = struct {
     fold: bool = false,
     /// `last` was filled in (`noteLast`): read once it is gone.
     has_last: bool = false,
+    /// The objects whose `last` one `noteLast` filled in share this
+    /// number (0: none): they are of the one directory, and a change of
+    /// it once it is gone is a change of each (`changeLast`). Under the
+    /// lock.
+    kin: u64 = 0,
     /// Gone, and the directory it was in is no more either (removed, or
     /// another put in its place): it follows no rename from now on, as
     /// whatever is at the path it was in is another. Under the lock.
@@ -330,14 +343,32 @@ pub inline fn steadyAround(s: u64, comptime between: fn () void) bool {
 /// begins: before its filesystem is asked. One at a time; may sleep.
 /// `moveEnd` once the texts are rewritten (`moved`, `removed`), or the
 /// filesystem refused.
+/// A caller that holds the lock already (`movesLock`: a call made again
+/// with no move beside its walk, which then renames or removes a
+/// directory itself) announces its move under it.
 pub fn moveBegin() void {
-    movesLock();
+    if (movesMine()) {
+        nested = true;
+    } else movesLock();
     moving.store(1, .seq_cst);
 }
 
 pub fn moveEnd() void {
     moving.store(0, .seq_cst);
-    movesUnlock();
+    if (nested) {
+        nested = false;
+    } else movesUnlock();
+}
+
+/// The move in progress was begun by the holder of the lock, which lets
+/// go of it itself (`moveBegin`). Written by that holder only.
+var nested = false;
+
+/// Whether the caller holds the lock of the moves.
+fn movesMine() bool {
+    const e = env orelse return false;
+    const f = e.moves_mine orelse return false;
+    return f(e.moves_ctx);
 }
 
 /// No move of a directory begins until `movesUnlock`: for a reader that
@@ -374,14 +405,45 @@ pub fn isGone(d: *const Dir) bool {
     return d.gone.load(.seq_cst);
 }
 
-/// What `stat` said of `d` just before it was removed, into `out`; false
-/// if nobody noted it (the caller makes it up then). For a directory
-/// that is gone: nothing writes its `last` any more.
+/// What `stat` said of `d` just before it was removed, with the changes
+/// made of it since (`changeLast`), into `out`; false if nobody noted it
+/// (the caller makes it up then). For a directory that is gone.
 pub fn lastOf(d: *const Dir, out: *[LAST]u8) bool {
+    lock();
+    defer unlock();
     if (!d.has_last) return false;
     out.* = d.last;
     return true;
 }
+
+/// A change of a directory that is gone, made on what is kept of it
+/// (`Dir.last`), as Linux changes the inode of a removed directory that
+/// is still open (its mode, owner, times): `f` is given `last` under the
+/// list's lock, and `noted` false if nobody noted it (`f` makes it up
+/// then, as `stat` does), and changes it, or says false if it is not
+/// what the change was decided by (another changed it meanwhile: the
+/// caller decides again). What it changed is then what each object of
+/// the same directory keeps (`Dir.kin`). Null if `d` is not gone (the
+/// caller changes the directory in its filesystem); else what `f` said.
+/// `f` takes no lock and no memory.
+pub fn changeLast(d: *Dir, ctx: *anyopaque, f: *const fn (ctx: *anyopaque, last: *[LAST]u8, noted: bool) bool) ?bool {
+    lock();
+    defer unlock();
+    if (!d.gone.load(.seq_cst)) return null;
+    const changed = f(ctx, &d.last, d.has_last);
+    if (!changed) return false;
+    d.has_last = true;
+    if (d.kin == 0) return true;
+    var it = first;
+    while (it) |other| : (it = other.next) {
+        if (other != d and other.kin == d.kin and other.gone.load(.monotonic)) other.last = d.last;
+    }
+    return true;
+}
+
+/// The number the next `noteLast` gives the objects it fills in
+/// (`Dir.kin`): under the lock.
+var next_kin: u64 = 1;
 
 /// What `copy` gives.
 pub const Copy = struct {
@@ -571,12 +633,15 @@ pub fn noteLast(path: []const u8, fold: bool, fill: *const fn (path: []const u8,
     if (!fill(path, &got.last)) return;
     lock();
     defer unlock();
+    const kin = next_kin;
+    next_kin += 1;
     var it = first;
     while (it) |d| : (it = d.next) {
         if (d.gone.load(.monotonic)) continue;
         if (!same(textNow(d), path, fold and d.fold)) continue;
         if (d != got) d.last = got.last;
         d.has_last = true;
+        d.kin = kin;
     }
 }
 

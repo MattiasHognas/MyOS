@@ -200,6 +200,104 @@ test "held directories: what stat said of one is asked for with the list's lock 
     try expect(dirs.lastOf(again, &out) and out[dirs.LAST - 1] == 7);
 }
 
+/// A change of a removed directory's kept `stat` for the tests below
+/// (`dirs.changeLast`): its first byte set to `to`, if it is `by`.
+const Change = struct {
+    by: u8,
+    to: u8,
+    /// What `noted` said.
+    noted: ?bool = null,
+
+    fn apply(ctx: *anyopaque, last: *[dirs.LAST]u8, noted: bool) bool {
+        const c: *Change = @ptrCast(@alignCast(ctx));
+        c.noted = noted;
+        if (!noted) @memset(last, c.by);
+        if (last[0] != c.by) return false;
+        last[0] = c.to;
+        return true;
+    }
+
+    fn fill(_: []const u8, out: *[dirs.LAST]u8) bool {
+        @memset(out, 1);
+        return true;
+    }
+};
+
+test "held directories: a removed one is changed where it is kept, in every object of it" {
+    start();
+    defer done();
+    const a = dirs.hold("/x").?;
+    defer dirs.release(a);
+    const again = dirs.hold("/x").?;
+    defer dirs.release(again);
+    const other = dirs.hold("/y").?;
+    defer dirs.release(other);
+
+    // Not removed: changed in its filesystem, not here.
+    var c: Change = .{ .by = 1, .to = 2 };
+    try expectEqual(@as(?bool, null), dirs.changeLast(a, &c, Change.apply));
+    try expectEqual(@as(?bool, null), c.noted);
+
+    dirs.noteLast("/x", false, Change.fill);
+    dirs.removed("/x");
+    // A change of one object is a change of the directory: the other
+    // object of it says it too; another directory's does not.
+    try expectEqual(@as(?bool, true), dirs.changeLast(a, &c, Change.apply));
+    try expectEqual(@as(?bool, true), c.noted);
+    var out: [dirs.LAST]u8 = undefined;
+    try expect(dirs.lastOf(a, &out) and out[0] == 2 and out[1] == 1);
+    try expect(dirs.lastOf(again, &out) and out[0] == 2);
+    // Decided by what it no longer is: refused, nothing changed.
+    c = .{ .by = 1, .to = 3 };
+    try expectEqual(@as(?bool, false), dirs.changeLast(again, &c, Change.apply));
+    try expect(dirs.lastOf(a, &out) and out[0] == 2);
+
+    // One nobody noted: made up by the change, and kept from then on.
+    dirs.removed("/y");
+    try expect(!dirs.lastOf(other, &out));
+    c = .{ .by = 9, .to = 8 };
+    try expectEqual(@as(?bool, true), dirs.changeLast(other, &c, Change.apply));
+    try expectEqual(@as(?bool, false), c.noted);
+    try expect(dirs.lastOf(other, &out) and out[0] == 8 and out[1] == 9);
+    try expect(dirs.lastOf(a, &out) and out[0] == 2);
+}
+
+test "held directories: a move by the holder of the lock of the moves is announced under it" {
+    const Env = struct {
+        var held: bool = false;
+        var takes: usize = 0;
+        fn lock(_: *anyopaque) void {
+            if (held) @panic("taken twice");
+            held = true;
+            takes += 1;
+        }
+        fn unlock(_: *anyopaque) void {
+            if (!held) @panic("let go of twice");
+            held = false;
+        }
+        fn mine(_: *anyopaque) bool {
+            return held;
+        }
+    };
+    dirs.use(.{ .gpa = std.testing.allocator, .moves_lock = Env.lock, .moves_unlock = Env.unlock, .moves_mine = Env.mine });
+    defer done();
+    // By another: the lock taken for it and let go after.
+    dirs.moveBegin();
+    try expect(Env.held and dirs.isMoving());
+    dirs.moveEnd();
+    try expect(!Env.held and !dirs.isMoving());
+    try expectEqual(@as(usize, 1), Env.takes);
+    // By the holder: not taken again, and still held after.
+    dirs.movesLock();
+    dirs.moveBegin();
+    try expect(dirs.isMoving());
+    dirs.moveEnd();
+    try expect(Env.held and !dirs.isMoving());
+    dirs.movesUnlock();
+    try expect(!Env.held);
+    try expectEqual(@as(usize, 2), Env.takes);
+}
+
 test "held directories: every holder lets go, and the last frees it" {
     start();
     defer done();

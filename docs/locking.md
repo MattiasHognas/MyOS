@@ -34,8 +34,10 @@ protocols have also been model-checked (see
   The list of held directories (open ones and working directories,
   `dirs.zig`) and their paths are changed under a mutex too
   (`names.zig`, `dirs_lock`): taken by `open` and `close` of a
-  directory, `chdir`, and by the VFS after a filesystem made a `rename`
-  of a directory or an `rmdir`, with no other lock held and none taken
+  directory, `chdir`, `fstat` and the changes of a removed directory
+  (`dirs.lastOf`, `dirs.changeLast`), and by the VFS after a filesystem
+  made a `rename` of a directory or an `rmdir`, with no other lock held
+  (but `moves_lock`, below) and none taken
   under it but the heap's; while a path is rewritten, interrupts are
   off and a count is odd, which readers of a path spin on and take no
   lock for (a seqlock: `dirs.seq`). A mutex before both (`names.zig`,
@@ -45,8 +47,11 @@ protocols have also been model-checked (see
   filesystem's own locks and before `dirs_lock`, never under them; a
   walk of a relative path that was turned back four times takes it
   around its walk, the last try of `openat`, `stat`, `chdir` and of the
-  calls that make a name (`syscall.madeTries`) around its walk and what
-  it asks the filesystem after it, `fchmod` and `fchown` of a
+  calls that make a name (`syscall.madeTries`) and of those that change
+  one (`syscall.walkedTries`) around its walk and what it asks the
+  filesystem after it (a `rename` of a directory or an `rmdir` made so
+  announces its move under it, not taking it again:
+  `dirs.Env.moves_mine`), `fchmod`, `fchown` and `futimens` of a
   directory's descriptor around the look at its owner and the change
   (so the path stays the held directory's), and a reader that finds a
   move in progress takes and releases it to wait, holding nothing else.

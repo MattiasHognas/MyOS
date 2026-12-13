@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-109, FS-110, FS-111, FS-112, FS-113)
+- A file is an object, not its path (FS-52, FS-110, FS-111, FS-112, FS-113)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What meets at the page cache's lock and the scheduler's before the storage benchmarks start (IO-20)
@@ -227,7 +227,7 @@ Next free id: IO-21
 
 ## Storage and filesystems
 
-Next free id: FS-120
+Next free id: FS-122
 
 *Planned*
 
@@ -279,39 +279,21 @@ Next free id: FS-120
     and a FIFO, a socket's name and a device node made with theirs in
     the one change (#151), a name looked up by its directory's handle
     (#152), and `statfs`, the error of a missing path and `readlink` by
-    the walk's answer (#153). The rest is split into tasks, each a pull
-    request of its own that leaves every test passing: FS-109, FS-110,
-    FS-111, FS-112 and FS-113.
-  - *Done when*: no call asks a filesystem by a path after its walk, a
-    host test races `rename` against `unlinkat` and `openat` through a
-    descriptor, the names' benchmarks are measured before and after,
+    the walk's answer (#153), and the calls after the walk acting on the
+    file it found and on a directory that is no more, the last try of a
+    change made with no move of a directory beside it (FS-109,
+    [decisions](decisions.md); `walk_test.zig` races `rename` against
+    `unlinkat`, `openat` and `truncate` through a held directory). The
+    rest is split into tasks, each a pull request of its own that
+    leaves every test passing: FS-110, FS-111, FS-112 and FS-113.
+  - *Done when*: no call asks a filesystem by a path after its walk,
+    the names' benchmarks are measured before and after,
     and a `stat` of a name in the working directory or through a
     directory's descriptor costs the same one, four and eight
     directories deep (it is walked from the root today, every name
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-109 The calls after the walk act on what they found, and on
-  a directory that is no more**: `stat`, `open`, and the calls that make
-  a name (`mkdir`, `symlink`, `mknod`, a socket's `bind`) act in the
-  directory the walk found or are walked again, the last time with no
-  move of a directory beside them ([decisions](decisions.md)). Left:
-  the other calls through a held directory are not made again when a
-  directory above is renamed between the walk and the call (`ENOENT`
-  once, where Linux acts on what the walk found); a file opened for
-  writing or cut short (`open` with `O_TRUNC`, `truncate`) is found by
-  the path after the walk, the name looked at again by the VFS, not by
-  the filesystem under its lock (`vfs.prepareWrite`, `actOn`); and
-  `fchmod`, `fchown`, `fsync` and `utimensat` on the descriptor of a
-  directory go by the path it has now, and are `ENOENT` once it is
-  removed, where Linux acts on the directory that is no more (a removed
-  `vfs.Dir` keeps only what `stat` said of it, not its mode, owner or
-  times to change). Where: `syscall.zig` (the `fchmod`, `fchown`,
-  `fsync`, `utimensat` calls, and the calls through a held directory
-  that are not walked again), `vfs.zig` (`prepareWrite`, `actOn`).
-  *Done when*: those calls act on the walk's answer and on the
-  directory's object, and a host test races `rename` against
-  `unlinkat` and `openat` through a descriptor.
 - [ ] **FS-110 A directory seen through two mounts, and the text of a
   held directory**: a directory seen through two mounts (a userland's
   tree and the volume it is on) follows a rename made through the other
@@ -494,6 +476,24 @@ Next free id: FS-120
 
 *When needed*
 
+- [ ] **FS-120 `execve` runs what its walk found**: `execve` walks its
+  path, and then `proc.execve` walks it again by the text it came to
+  (`process.zig`, `vfs.lookupWalked` of its own walk), so a directory
+  above renamed between the two makes it `ENOENT` once, where Linux
+  runs the file its walk found. The file is to be taken from the
+  system call's walk (`vfs.fileWalked`), or the call made again as the
+  calls that change a name are (`syscall.walkedTries`). *Done when*: a
+  program run by a path relative to a directory whose parent is renamed
+  meanwhile runs, in a test.
+- [ ] **FS-121 `chmod`, `chown` and `utimensat` of `.` in a directory
+  that is no more**: Linux changes the removed directory itself by
+  `fchmodat(fd, ".")`, `fchownat` and `utimensat(fd, ".")` (0, checked
+  on Linux 7.3); here these walk the path, which names nothing, and are
+  `ENOENT`. `fchmod`, `fchown` and `futimens` of its descriptor change
+  it (`syscall.changeGoneDir`); the calls by a path are to take the
+  held directory itself (`Path.fromObjects`, `walked.object`), as
+  `stat(".")` does. *Done when*: `dirobj.zig` changes a removed
+  directory by `.` and `fstat` of it says so.
 - [ ] **FS-117 Why `unlink` of many small files got slower with 1 and 2
   copies**: over the steps that let changes in while a commit waits,
   made a file with its mode in one change and made the locks spin
