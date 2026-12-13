@@ -581,6 +581,14 @@ pub fn askedOf(o: *const Object) u64 {
     return o.asked;
 }
 
+/// How many pages of `o` have been dropped to make room, ever
+/// (`Object.evicted`).
+pub fn evictedOf(o: *const Object) u64 {
+    const held = cache.env.lock();
+    defer cache.env.unlock(held);
+    return o.evicted;
+}
+
 /// How many pages of `o` the cache holds now. For tests that count an
 /// object's own pages rather than every object's (`stats().pages`).
 pub fn pagesOf(o: *const Object) usize {

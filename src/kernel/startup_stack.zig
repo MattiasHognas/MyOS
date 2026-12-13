@@ -168,6 +168,18 @@ pub fn build(mem: []u8, top: u64, a: Args) Error!u64 {
     return rsp;
 }
 
+/// Where `build` puts the argument strings of `a` below `top`: one after
+/// the other, each with its NUL, the first lowest, from `start` up to
+/// `end` (where the environment's start). What `/proc/<pid>/cmdline`
+/// reads, as Linux's `mm->arg_start` and `arg_end`.
+pub fn argStrings(top: u64, a: Args) struct { start: u64, end: u64 } {
+    var above: u64 = a.execfn.len + 1 + platform.len + 1 + a.random.len;
+    for (a.envp) |s| above += s.len + 1;
+    var len: u64 = 0;
+    for (a.argv) |s| len += s.len + 1;
+    return .{ .start = top - above - len, .end = top - above };
+}
+
 /// Copy `s` and a terminating NUL to just below `at`, move `at` down, and
 /// return the address the string has in the new address space.
 fn pushString(mem: []u8, at: *usize, base: u64, s: []const u8) u64 {

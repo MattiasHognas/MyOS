@@ -1340,7 +1340,7 @@ noinline fn mkdirTop(o: *const Overlay, path: []const u8, mode: u16, uid: u32, g
     whatIn(o, 0, path, &w, &.{});
     var n: vfs.Name = undefined;
     try topAt(o, path, 0, &n);
-    if (w.whiteout) if (top.mkdir_opaque) |f| return f(top.ctx, &n);
+    if (w.whiteout) if (top.mkdir_opaque) |f| return f(top.ctx, &n, mode, uid, gid);
     const f = top.mkdir orelse return error.ReadOnly;
     return f(top.ctx, &n, mode, uid, gid);
 }

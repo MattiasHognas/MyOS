@@ -20,6 +20,12 @@
 //!   2000, by `kill`, by group or by `rt_sigqueueinfo`, but may continue
 //!   it.
 //! - Supplementary groups: sorted, up to 65536, -1 and more refused.
+//! - Permission bits: only the owner changes them, by path, by descriptor
+//!   and by a directory's descriptor; set-group-ID dropped outside the
+//!   file's group; what `mkdir` and `open` make in a set-group-ID
+//!   directory (its group, a directory its bit), and `mkdir` never makes
+//!   a set-user-ID directory.
+//! - `kill(-1)` leaves the caller out.
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -115,6 +121,8 @@ pub fn main() noreturn {
     run(eachThread);
     run(signals);
     run(groupLists);
+    run(modes);
+    run(killEveryone);
     lib.exit(0);
 }
 
@@ -411,9 +419,117 @@ fn groupLists() noreturn {
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     if (child == 0) lib.exit(if (lib.syscall(Sys.getgroups, 0, 0, 0) == MAX_GROUPS) 0 else 1);
     expect(wait(child) == 0, 111);
-    // Without the privilege: too many is still EINVAL first, then EPERM.
+    // Without the privilege: EPERM, too many or not (Linux asks
+    // `may_setgroups` before the size).
     expect(lib.syscall(Sys.setresuid, 1000, 1000, 1000) == 0, 112);
-    expect(lib.syscall(Sys.setgroups, MAX_GROUPS + 1, area, 0) == EINVAL and lib.syscall(Sys.setgroups, 1, area, 0) == EPERM, 113);
+    expect(lib.syscall(Sys.setgroups, MAX_GROUPS + 1, area, 0) == EPERM and lib.syscall(Sys.setgroups, 1, area, 0) == EPERM, 113);
     expect(lib.syscall(Sys.getgroups, 0, 0, 0) == MAX_GROUPS, 114);
+    lib.exit(0);
+}
+
+// Permission bits, and what is made in a set-group-ID directory.
+
+var names_buf: [5][48]u8 = undefined;
+
+/// `/tmp/creds-<pid>-<what>` in the `i`th buffer.
+fn tmpName(i: usize, pid: u64, what: []const u8) [*:0]const u8 {
+    const s = std.fmt.bufPrint(names_buf[i][0..47], "/tmp/creds-{d}-{s}", .{ pid, what }) catch unreachable;
+    names_buf[i][s.len] = 0;
+    return @ptrCast(&names_buf[i]);
+}
+
+fn modeOf(path: [*:0]const u8) u32 {
+    const st = statOf(path) orelse return 0xFFFF_FFFF;
+    return st.mode & 0o7777;
+}
+
+fn modes() noreturn {
+    const pid = lib.syscall(Sys.getpid, 0, 0, 0);
+    const root_file = tmpName(0, pid, "root");
+    const shared = tmpName(1, pid, "sgid");
+    const mine = tmpName(2, pid, "mine");
+    var in_buf: [64]u8 = undefined;
+    const made = std.fmt.bufPrintSentinel(&in_buf, "{s}/made", .{std.mem.span(shared)}, 0) catch unreachable;
+    var sub_buf: [64]u8 = undefined;
+    const sub = std.fmt.bufPrintSentinel(&sub_buf, "{s}/sub", .{std.mem.span(shared)}, 0) catch unreachable;
+    // User 0's file, and a set-group-ID directory of group 4322 anyone
+    // may write in.
+    const f = lib.syscall(Sys.open, @intFromPtr(root_file), abi.O.WRONLY | abi.O.CREAT, 0o644);
+    expect(!lib.isError(f), 120);
+    _ = lib.close(f);
+    expect(lib.syscall(Sys.mkdir, @intFromPtr(shared), 0o777, 0) == 0, 121);
+    expect(lib.syscall(Sys.chown, @intFromPtr(shared), 0, 4322) == 0 and lib.syscall(Sys.chmod, @intFromPtr(shared), 0o2777, 0) == 0, 122);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        expect(lib.syscall(Sys.setgroups, 0, 0, 0) == 0, 123);
+        expect(lib.syscall(Sys.setresgid, 100, 100, 100) == 0 and lib.syscall(Sys.setresuid, 1000, 1000, 1000) == 0, 124);
+        _ = lib.syscall(Sys.umask, 0o022, 0, 0);
+        // Another's file: not by path, not by descriptor; nothing changed.
+        expect(lib.syscall(Sys.chmod, @intFromPtr(root_file), 0o666, 0) == EPERM, 125);
+        expect(lib.syscall6(Sys.fchmodat, @bitCast(@as(i64, abi.AT_FDCWD)), @intFromPtr(root_file), 0o666, 0, 0, 0) == EPERM, 126);
+        const fd = lib.open(root_file);
+        expect(!lib.isError(fd), 127);
+        expect(lib.syscall(Sys.fchmod, fd, 0o666, 0) == EPERM, 128);
+        _ = lib.close(fd);
+        expect(modeOf(root_file) == 0o644, 129);
+        // Another's directory, by its descriptor too.
+        expect(lib.syscall(Sys.chmod, @intFromPtr(shared), 0o777, 0) == EPERM, 130);
+        const dfd = lib.syscall(Sys.open, @intFromPtr(shared), abi.O.RDONLY | abi.O.DIRECTORY, 0);
+        expect(!lib.isError(dfd), 131);
+        expect(lib.syscall(Sys.fchmod, dfd, 0o777, 0) == EPERM, 132);
+        _ = lib.close(dfd);
+        expect(modeOf(shared) == 0o2777, 133);
+        // Its own: any bits, set-group-ID within its group.
+        const g = lib.syscall(Sys.open, @intFromPtr(mine), abi.O.WRONLY | abi.O.CREAT, 0o644);
+        expect(!lib.isError(g), 134);
+        expect(lib.syscall(Sys.fchmod, g, 0o6750, 0) == 0 and modeOf(mine) == 0o6750, 135);
+        _ = lib.close(g);
+        expect(lib.syscall(Sys.chmod, @intFromPtr(mine), 0o640, 0) == 0 and modeOf(mine) == 0o640, 136);
+        // Made in the set-group-ID directory: its group. A file asking
+        // for set-group-ID, its maker not in that group, has it dropped,
+        // and a chmod of it later too.
+        const h = lib.syscall(Sys.open, @intFromPtr(made.ptr), abi.O.WRONLY | abi.O.CREAT, 0o2755);
+        expect(!lib.isError(h), 137);
+        _ = lib.close(h);
+        const st = statOf(made.ptr) orelse lib.exit(138);
+        expect(st.gid == 4322 and st.mode & 0o7777 == 0o755, 139);
+        expect(lib.syscall(Sys.chmod, @intFromPtr(made.ptr), 0o2755, 0) == 0 and modeOf(made.ptr) == 0o755, 140);
+        // A directory made there: the group and the bit; never set-user-ID.
+        expect(lib.syscall(Sys.mkdir, @intFromPtr(sub.ptr), 0o6777, 0) == 0, 141);
+        const sd = statOf(sub.ptr) orelse lib.exit(142);
+        expect(sd.gid == 4322 and sd.mode & 0o7777 == 0o2755, 143);
+        expect(lib.syscall(Sys.rmdir, @intFromPtr(sub.ptr), 0, 0) == 0, 144);
+        // Elsewhere mkdir keeps only 01777 of what it is asked.
+        expect(lib.syscall(Sys.unlink, @intFromPtr(mine), 0, 0) == 0, 145);
+        expect(lib.syscall(Sys.mkdir, @intFromPtr(mine), 0o7777, 0) == 0 and modeOf(mine) == 0o1755, 146);
+        const st_mine = statOf(mine) orelse lib.exit(147);
+        expect(st_mine.gid == 100, 148);
+        expect(lib.syscall(Sys.rmdir, @intFromPtr(mine), 0, 0) == 0, 149);
+        expect(lib.syscall(Sys.unlink, @intFromPtr(made.ptr), 0, 0) == 0, 150);
+        lib.exit(0);
+    }
+    const status = wait(child);
+    _ = lib.syscall(Sys.unlink, @intFromPtr(root_file), 0, 0);
+    _ = lib.syscall(Sys.rmdir, @intFromPtr(shared), 0, 0);
+    expect(status & 0x7F == 0, 151);
+    if (status != 0) lib.exit(@intCast((status >> 8) & 0xFF));
+    lib.exit(0);
+}
+
+// kill(-1).
+
+fn killEveryone() noreturn {
+    // A user no other process is (made of the process ID, so that two
+    // copies of the test at once do not meet): no one may be signalled,
+    // and the caller is left out (Linux's `kill_something_info`): 0,
+    // nothing pending.
+    const uid = 40000 + lib.syscall(Sys.getpid, 0, 0, 0) % 20000;
+    expect(lib.syscall(Sys.setresuid, uid, uid, uid) == 0, 160);
+    const set: u64 = 1 << (SIGUSR1 - 1);
+    expect(lib.syscall6(Sys.rt_sigprocmask, 0, @intFromPtr(&set), 0, 8, 0, 0) == 0, 161); // SIG_BLOCK
+    expect(lib.syscall(Sys.kill, @bitCast(@as(i64, -1)), SIGUSR1, 0) == 0, 162);
+    var pending: u64 = 0xdead;
+    expect(lib.syscall(Sys.rt_sigpending, @intFromPtr(&pending), 8, 0) == 0 and pending & set == 0, 163);
+    expect(lib.syscall(Sys.kill, @bitCast(@as(i64, -1)), 0, 0) == 0, 164);
     lib.exit(0);
 }

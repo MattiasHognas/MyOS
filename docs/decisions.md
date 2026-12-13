@@ -98,7 +98,12 @@ A decision that is changed is changed here too, with the date and why.
     reached from MyOS's own prompt, where an install unpacks into it
     and a removal deletes it), named for laying over the root by the
     volume's link `/var/lib/myos/userland` -> `userlands/<name>`, or
-    by `userland=<name>` on the command line (CI's image). The tree is
+    by `userland=<name>` on the command line (CI's image);
+    `userland=none` lays none, whatever the link names (decided
+    2026-12-13: the installed disk's second boot entry, "MyOS alone",
+    so a userland whose shell or C library is broken can still be
+    removed from MyOS's own prompt; `none` is therefore no userland's
+    name). The tree is
     the overlay's writable layer in place of the volume's root, so all
     a userland writes is in it; the volume's `/root` and `/home` are
     mounted over it, so the homes outlive it. Chosen over the volume's
@@ -246,7 +251,10 @@ A decision that is changed is changed here too, with the date and why.
   a TCP connection 256 KiB filled and read and made a test case run
   as fast as one loop the emulator can run slowly (`docs/testing.md`).
   Small blocks, where most use-after-free bugs are, are still
-  poisoned all through.
+  poisoned all through, and checked all through also where one is
+  freed beside a large block and merged into its chunk: a free chunk
+  keeps where its unchecked bytes are, rather than being unchecked as
+  a whole once a large block is in it (`src/kernel/heap_free.zig`).
 
 - **Kernel stacks are 16 KiB, as Linux's**: not larger, and smaller
   is not a goal. A deep path is made shallower instead (a frame of the
@@ -516,7 +524,10 @@ A decision that is changed is changed here too, with the date and why.
 - **The system on a disk** (2026-11-30, done 2026-12-01): the kernel's
   command line names an EROFS partition as the root and a myfs partition
   as the state (`root=LABEL=root state=LABEL=state` in `limine.conf`;
-  `src/kernel/fs/sysdisk.zig`). The archive in memory stays for a
+  `src/kernel/fs/sysdisk.zig`). The installed disk names them by their
+  unique GUIDs in the table instead (`root=PARTUUID=`, as Linux; decided
+  2026-12-13), so two MyOS disks in one machine, with the same labels,
+  cannot have one's image booted with the other's state. The archive in memory stays for a
   machine without the disk and for the tests. Until 2026-12-07 `/var`,
   `/home` and `/root` were the state's and its `/etc` lay over the
   image's; since then the state lies over the whole tree (below).
@@ -1028,9 +1039,26 @@ A decision that is changed is changed here too, with the date and why.
   entry (`Walk.begin`) because the calls after the walk take paths, and
   would all have had to learn the view's root; the cost is the names of
   the moved place, walked on each pass. `chroot` and `pivot_root` keep
-  Linux's `EPERM` without an effective user 0 and act on the caller's view
-  only (an unshared mount namespace); `myos_view_move` narrows for
-  anyone. Where Linux tells a path outside the root (`getcwd`'s
+  Linux's `EPERM` without its capability (`CAP_SYS_CHROOT`,
+  `CAP_SYS_ADMIN`) and act on the caller's view only (an unshared mount
+  namespace); `myos_view_move` narrows for anyone.
+  - Changed 2026-12-13: a view never grants what Linux denies. A user
+    who could move `/etc` (or the loader's directory, `ld.so.preload`,
+    `pam.d`) and then run `su` would be user 0, as a `chroot` by anyone
+    was on old Unix. On Linux an unprivileged caller changes what it
+    sees only in a user namespace of its own, where a set-user-ID
+    program of another user gives nothing. So a view narrowed or moved
+    by a caller without `CAP_SYS_ADMIN` (`myos_view`, `myos_view_move`,
+    `myos_names`, and `myos_ids`, whose narrowed IDs could make a
+    set-user-ID program's `setuid` fail where it expects it to work)
+    is marked (`view.markNosuid`), every view made from it inherits
+    the mark, and in a process with it the set-user-ID and set-group-ID
+    bits count for nothing, as under a `nosuid` mount
+    (`process.execCred`). A `chroot` or `pivot_root` by a caller with
+    the capability keeps them, as on Linux. Tested from ring 3
+    (`/test/setid`). Chosen over refusing the calls to users (a
+    launcher of a user's own needs them) and over a check of what was
+    moved (`/etc` is not the only place a set-user-ID program trusts). Where Linux tells a path outside the root (`getcwd`'s
   "(unreachable)", `/proc/self/exe`), MyOS says `ENOENT`; `pivot_root`'s
   new root need not be a mount point.
 - **A research session comes before any graphics work** (2026-11-27):
@@ -1406,6 +1434,23 @@ A decision that is changed is changed here too, with the date and why.
     with the bits still set, and an `execve` then runs as the new
     owner. A copy-up keeps the image's owner and bits, which were
     already together.
+  - Added 2026-12-13: `chmod` (by path, by descriptor, of a file, a
+    directory and a terminal's node) by Linux's rule (`cred.chmod`):
+    only the owner or a thread with `CAP_FOWNER` (`EPERM`), the
+    set-group-ID bit dropped for a caller outside the file's group
+    without `CAP_FSETID`. Before, anyone could set the set-user-ID bit
+    of anyone's file. The rule of `chmod` and `chown` is decided by the
+    object changed (`vfs.setModeChecked`, `vfs.setOwnerChecked`): its
+    mode and owner are read by its handle, or by the path with no change
+    of a name in the mount around the reading, and the filesystem
+    refuses the change (`error.Stale`, the call walked again) if the
+    name names another object by then; a directory's descriptor is
+    changed with no rename of a directory beside it
+    (`dirs.movesLock`). What is made in a set-group-ID directory takes
+    its group, a directory its bit too, and `mkdir` keeps only `01777`
+    of the mode asked (`cred.made`, Linux's `vfs_prepare_mode` and
+    `inode_init_owner`). A change of the same file's mode between the
+    reading and the change is VIEW-25.
   - Not there, so nothing to keep from it: `ptrace` (PROG-18, whose
     rule for a set-user-ID program comes with it), and filesystem state
     shared between processes (Linux's `LSM_UNSAFE_SHARE`: a `clone`
@@ -1493,7 +1538,9 @@ A decision that is changed is changed here too, with the date and why.
   - Raw IPv4 and packet sockets: `EPERM` without `CAP_NET_RAW`, then
     none (NET-26). `TIOCSCTTY` takes another session's terminal with 1
     and `CAP_SYS_ADMIN`, and a terminal not open for reading becomes a
-    controlling one only with it. `sethostname` and `setdomainname` are
+    controlling one only by `TIOCSCTTY` with it (opening one for writing
+    only never makes it one, whatever the capabilities, as Linux's
+    `tty_open_proc_set_tty`). `sethostname` and `setdomainname` are
     there (`uts.zig`), as `mount` is: `CAP_SYS_ADMIN` and no view, the
     names being the machine's. `linkat` with `AT_EMPTY_PATH` needs
     `CAP_DAC_READ_SEARCH` (Linux 6.1). `MAP_FIXED` below 64 KiB is
@@ -1622,14 +1669,44 @@ A decision that is changed is changed here too, with the date and why.
   that is not a directory is noted, and one that is not there is not;
   `ramfs_test.zig`: a link's target by its handle).
 
-- **A removed directory lists as the empty directory it was**
-  (2026-12-12; FS-52). `getdents64` of a directory removed since it
-  was opened gave `ENOENT`. Now it lists the directory as it was: "."
-  and ".." only, and nothing of the filesystem (Linux: empty). Its
-  path names nothing now, and asking the filesystem by it would list
-  another directory made where it was. Chosen over `ENOENT` -- the
-  directory is still there as far as the descriptor is concerned --
-  and over listing by the path -- a name made where it was would be
-  listed as if it were the removed one. It lists so whether or not a
-  stat of it was kept when it was removed (`dirobj.zig`: a removed
-  working directory, one held and one a child's, list as empty).
+- **A removed directory's listing is `ENOENT`, as Linux's**
+  (2026-12-13; FS-109). For a day `getdents64` of a directory removed
+  since it was opened listed "." and ".." and nothing more, taken to be
+  what Linux does. It is not: Linux's `iterate_dir` gives `ENOENT` for
+  a directory that is no more (`IS_DEADDIR`), and glibc's `readdir`
+  takes that for the end of the listing, which is why `ls` there prints
+  nothing. The call is `ENOENT` again. Either way the filesystem is not
+  asked by the path the directory had, so another directory made at
+  that path is never listed for it (`dirobj.zig`: a removed working
+  directory, one held, one renamed over, each `ENOENT`).
+
+- **A call after the walk acts in the walk's directory, or is walked
+  again** (2026-12-13; FS-109). Where a change of a name came in the
+  mount between a walk and the call after it, the directory a name is
+  made in, and the one a file is opened from by the path, were the ones
+  the path named then (`dirNow`), whatever directory that was: with the
+  working directory renamed and another made at its old path, a file
+  made by a relative path went into the new one. Now that directory is
+  taken only if it is the one the walk found (`Walked.dir`); else the
+  call is `error.Stale` (`FileFound.stale` for a file asked for by the
+  path), and the system call walks again, from the held directory
+  wherever it is by then, the last time with no move of a directory
+  beside it (`openat`, `stat`, and `mkdir`, `symlink`, `mknod` and a
+  socket's `bind`: `madeTries`). Chosen over acting in the walk's
+  directory by its handle whatever its path is now -- the overlay and
+  the cache of names still go by the path, which would be another's --
+  and over taking it as `ENOENT`, which a name that is there is not. A
+  call with no walk's answer that its filesystem refuses (the overlay,
+  whose directory moved under it) is made again, the moves waited for,
+  and is never `ENOENT` for it; one refused every time is `EIO`
+  (`walk_test.zig`: another directory put where the walk's was is
+  never taken for it; the in-kernel case of `openat`'s last try).
+
+- **A directory over a whiteout is made with its mode and owner**
+  (2026-12-13). `mkdir` through the overlay where a lower layer's name
+  was taken away made the opaque directory on the top 0755 and root's,
+  whatever was asked; `Fs.mkdir_opaque` takes the mode, owner and group
+  as `Fs.mkdir` does, in the same change (`overlay_test.zig`). The
+  other makers over a whiteout (a file, a FIFO, a device's node) go
+  through the top's own, which take the whiteout's place with what they
+  are given; a link has no owner of its own anywhere yet.

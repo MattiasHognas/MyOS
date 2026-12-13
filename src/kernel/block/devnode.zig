@@ -5,11 +5,13 @@
 //! cache's pages of it, and a second view of them here could show them
 //! as they were before a write). Written the same way, straight to the
 //! device, by user 0 only and only while no volume is open on it, on the
-//! disk it is a partition of, or on a partition of it (`busy`): a mounted
-//! filesystem, or the system's own image and state, would not survive a
-//! write under it, and no page of the cache is of a device that is not
-//! mounted. What `myos-install` writes a disk with; `fsync` flushes the
-//! device's cache.
+//! disk it is a partition of, or on a partition of it (`claimWrite`): a
+//! mounted filesystem, or the system's own image and state, would not
+//! survive a write under it, and no page of the cache is of a device
+//! that is not mounted. The other way too: while it is open for writing,
+//! no volume is mounted on it, its disk or a partition of it
+//! (`fs/blockfs.zig`). What `myos-install` writes a disk with; `fsync`
+//! flushes the device's cache.
 //!
 //! Its node in `/dev` (`fs/devtmpfs.zig`), by the registry's name, or
 //! one `mknod` made anywhere, opens it by its number (`byNumber`);
@@ -21,7 +23,6 @@ const vfs = @import("../vfs.zig");
 const blk = @import("device.zig");
 const registry = @import("registry.zig");
 const heap = @import("../heap.zig");
-const Partition = @import("partition.zig").Partition;
 const blockfs = @import("../fs/blockfs.zig");
 
 pub const ops: vfs.Ops = .{
@@ -33,9 +34,35 @@ pub const ops: vfs.Ops = .{
     .on_disk = true,
 };
 
+/// The same for a device opened for writing: the node holds its claim
+/// (`claimWrite`), given back when the last holder lets go of it.
+const writer_ops: vfs.Ops = blk: {
+    var o = ops;
+    o.retain = retainWriter;
+    o.release = releaseWriter;
+    break :blk o;
+};
+
 /// A node for `d` (which the registry keeps for good: nothing is held).
 pub fn node(d: *const blk.Device) vfs.Node {
     return .{ .size = bytes(d), .ctx = @intFromPtr(d), .ops = &ops, .ino = ino(d) };
+}
+
+/// A node for `d` that writes it as a whole: null, and nothing held,
+/// while a volume is open on it, on the disk it is a partition of, or on
+/// a partition of it. As long as the node is held (`vfs.release` lets go
+/// of it), no volume is mounted on any of them.
+pub fn claimWrite(d: *const blk.Device) ?vfs.Node {
+    if (!blockfs.claimWrite(d)) return null;
+    return .{ .size = bytes(d), .ctx = @intFromPtr(d), .ops = &writer_ops, .ino = ino(d) };
+}
+
+fn retainWriter(n: *const vfs.Node) void {
+    blockfs.retainWrite(of(n).?);
+}
+
+fn releaseWriter(n: *const vfs.Node) void {
+    blockfs.releaseWrite(of(n).?);
 }
 
 /// The inode number of `d` in `/dev`: its device number, over those of
@@ -46,7 +73,7 @@ pub fn ino(d: *const blk.Device) u64 {
 
 /// The device behind `n`, if it is one of these nodes.
 pub fn of(n: *const vfs.Node) ?*const blk.Device {
-    return if (n.ops == &ops) @ptrFromInt(n.ctx) else null;
+    return if (n.ops == &ops or n.ops == &writer_ops) @ptrFromInt(n.ctx) else null;
 }
 
 /// The device's size in bytes.
@@ -111,20 +138,6 @@ fn readChecked(n: *const vfs.Node, offset: u64, buf: []u8) vfs.Error!usize {
         done += k;
     }
     return done;
-}
-
-/// Whether `d` may not be written as a whole now: a volume is open on it
-/// (mounted, the root, or laid under the root), on the disk it is a
-/// partition of, or on a partition of it. Asked when it is opened for
-/// writing (`EBUSY`), as Linux's exclusive open of a block device asks.
-pub fn busy(d: *const blk.Device) bool {
-    if (blockfs.holds(d)) return true;
-    if (Partition.diskOf(d)) |disk| return blockfs.holds(disk);
-    var it = registry.iterator();
-    while (it.next()) |one| {
-        if (Partition.diskOf(one) == d and blockfs.holds(one)) return true;
-    }
-    return false;
 }
 
 /// Any bytes of the device: whole blocks straight from `data`, the parts

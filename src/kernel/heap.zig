@@ -111,21 +111,10 @@ const Cache = struct {
 /// Each CPU's, by CPU number, made on its first use.
 var caches: [percpu.MAX_CPUS]?*Cache = @splat(null);
 
-/// Header of a free chunk, stored inside the free memory itself. With
-/// poisoning on, the lowest bit of `size` (sizes are multiples of 16) is
-/// `RAW`: the chunk is not poison all through. Read the size with `bytes`.
-const Chunk = struct {
-    size: usize,
-    next: ?*Chunk,
-
-    fn bytes(c: *const Chunk) usize {
-        return c.size & ~RAW;
-    }
-
-    fn isRaw(c: *const Chunk) bool {
-        return c.size & RAW != 0;
-    }
-};
+/// The free list and its poisoning (`heap_free.zig`).
+const free_list_mod = @import("heap_free.zig");
+const Chunk = free_list_mod.Chunk;
+const Fill = free_list_mod.Fill;
 
 const vtable = std.mem.Allocator.VTable{
     .alloc = alloc,
@@ -139,7 +128,7 @@ pub const allocator = std.mem.Allocator{ .ptr = undefined, .vtable = &vtable };
 
 /// Protects the free list, the slabs, the end of the heap and `bytes_mapped`.
 var lock: SpinLock = .{ .rank = .kernel_region };
-var free_list: ?*Chunk = null; // sorted by address
+var free_list: free_list_mod.FreeList(poison, ListHooks) = .{};
 var heap_end: usize = HEAP_START;
 
 /// Heap usage counters, as returned by `stats`. Byte counts include the
@@ -260,129 +249,146 @@ fn round(n: usize) usize {
 /// handed out again (`-Dpoison`).
 pub const poison = build_options.poison;
 /// The byte free heap memory is filled with.
-pub const POISON: u8 = 0xDD;
+pub const POISON: u8 = free_list_mod.POISON;
 
 /// A freed block up to this size is poisoned all through, and checked
 /// all through when it is handed out again: Linux's limit for what its
 /// slab caches serve (and SLUB poisons), two pages. A larger one is
-/// poisoned only for `POISON_EDGE` bytes at each end, and the chunk it
-/// goes into is `RAW`: what is cut from that chunk is not checked. So a
-/// free costs at most a fixed amount, whatever the block's size, and so
-/// does an allocation (a 64 KiB buffer of a TCP connection had 64 KiB
-/// written at its free and read at its next allocation).
-pub const POISON_ALL_MAX: usize = 2 * pmm.PAGE_SIZE;
+/// poisoned only for `POISON_EDGE` bytes at each end, and its interior is
+/// raw: what is cut from there is not checked, while what is cut from the
+/// rest of its chunk is (`heap_free.zig`). So a free costs at most a fixed
+/// amount, whatever the block's size, and so does an allocation (a 64 KiB
+/// buffer of a TCP connection had 64 KiB written at its free and read at
+/// its next allocation).
+pub const POISON_ALL_MAX: usize = free_list_mod.POISON_ALL_MAX;
+comptime {
+    std.debug.assert(POISON_ALL_MAX == 2 * pmm.PAGE_SIZE);
+}
 /// The bytes poisoned at each end of a larger freed block.
-pub const POISON_EDGE: usize = 256;
-/// `Chunk.size`'s bit for a chunk that is not poison all through.
-const RAW: usize = if (poison) 1 else 0;
-
-/// What `insertFree` does with the bytes of the range it is given.
-const Fill = enum {
-    /// Poison them, all of them up to `POISON_ALL_MAX` bytes, the ends
-    /// of a larger range (which makes its chunk raw).
-    freed,
-    /// Poison them all, whatever the size: memory new to the heap, and
-    /// whole slabs.
-    all,
-    /// They are poison already: what was cut from a chunk that was.
-    poisoned,
-    /// They are not known to be poison: what was cut from a raw chunk.
-    raw,
-};
+pub const POISON_EDGE: usize = free_list_mod.POISON_EDGE;
 
 /// With poisoning on, the bytes poisoned and checked since boot: what
 /// poisoning costs, for the tests that keep it bounded.
-pub var poison_bytes: usize = 0;
+var poison_bytes: usize = 0;
+
+pub fn poisonBytes() usize {
+    return @atomicLoad(usize, &poison_bytes, .monotonic);
+}
+
+/// `poison_bytes` by CPU number, kept in the test kernel only: each
+/// written by its own CPU with interrupts off.
+var poison_here: [if (build_options.is_test) percpu.MAX_CPUS else 0]usize = @splat(0);
+
+/// The bytes poisoned and checked on this CPU (test kernel only; 0
+/// otherwise). For a test that runs with interrupts off: its change is
+/// what the test's own frees and allocations cost, whatever other CPUs
+/// free meanwhile.
+pub fn poisonBytesHere() usize {
+    if (comptime !build_options.is_test) return 0;
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const me = percpu.currentIfReady() orelse return 0;
+    return poison_here[me.id];
+}
+
+/// Test kernel only: the CPU whose checks of the free list report a
+/// written byte in `poison_found` instead of panicking
+/// (`writeAfterFreeFound`), and the byte found.
+var poison_watch_cpu: ?usize = null;
+var poison_found: usize = 0;
+
+/// What the free list calls: a check that found a byte written after the
+/// free panics; the bytes poisoned and checked are counted; a range given
+/// back is checked against the chunks around it where assertions are on.
+const ListHooks = struct {
+    pub const check_ranges = assert.enabled;
+
+    pub fn written(addr: usize, byte: u8, offset: usize, size: usize) void {
+        if (build_options.is_test and poison_watch_cpu != null) {
+            if (percpu.currentIfReady()) |me| {
+                if (me.id == poison_watch_cpu.?) {
+                    poison_found = addr;
+                    return;
+                }
+            }
+        }
+        panicFmt("heap: freed memory at 0x{x} was written to (0x{x} at offset {d} of a {d}-byte block)", .{ addr, byte, offset, size });
+    }
+
+    pub fn counted(bytes: usize) void {
+        _ = @atomicRmw(usize, &poison_bytes, .Add, bytes, .monotonic);
+        if (comptime !build_options.is_test) return;
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        const me = percpu.currentIfReady() orelse return;
+        poison_here[me.id] +%= bytes;
+    }
+
+    /// The checks of the range `[addr, addr + size)` that goes between the
+    /// free chunk ending at `before_end` and the one at `after`. (A
+    /// function of its own: every allocation of a large block comes
+    /// through `insertFree`, on top of deep paths, and the messages'
+    /// arguments would be in its frame.)
+    pub noinline fn overlaps(addr: usize, size: usize, before_end: usize, after: usize) void {
+        assert.check(.heap, addr % MIN == 0 and size % MIN == 0 and size >= MIN, "bad free range 0x{x}+{d}", .{ addr, size });
+        assert.check(.heap, addr >= HEAP_START and addr + size <= heap_end, "free range 0x{x}+{d} outside the heap", .{ addr, size });
+        assert.check(.heap, addr + size <= after, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
+        assert.check(.heap, before_end <= addr, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
+    }
+};
 
 /// Fill `len` bytes at `addr` with the poison byte.
 fn poisonRange(addr: usize, len: usize) void {
-    _ = @atomicRmw(usize, &poison_bytes, .Add, len, .monotonic);
-    @memset(@as([*]u8, @ptrFromInt(addr))[0..len], POISON);
+    free_list.poisonRange(addr, len);
 }
 
 /// With poisoning on, check that the `size` bytes of free memory at `addr`
-/// still hold the poison byte after their `Chunk` header. If not, something
-/// wrote to the memory after it was freed: panic, naming the first byte.
+/// still hold the poison byte after the word a free list keeps in it. If
+/// not, something wrote to the memory after it was freed: panic, naming
+/// the first byte.
 fn checkPoison(addr: usize, size: usize) void {
-    checkPoisonIn(addr, size, @sizeOf(Chunk), size);
-}
-
-/// `checkPoison` of the bytes `from` to `to` of the block of `size` at `addr`.
-fn checkPoisonIn(addr: usize, size: usize, from: usize, to: usize) void {
-    if (!poison or to <= from) return;
-    _ = @atomicRmw(usize, &poison_bytes, .Add, to - from, .monotonic);
-    const bytes = @as([*]const u8, @ptrFromInt(addr))[0..size];
-    for (bytes[from..to], from..) |b, i| {
-        if (b != POISON) panicFmt("heap: freed memory at 0x{x} was written to (0x{x} at offset {d} of a {d}-byte block)", .{ addr + i, b, i, size });
-    }
-}
-
-/// `checkPoison` of a large block about to be handed out from a chunk
-/// that is poison all through: all of it up to `POISON_ALL_MAX` bytes,
-/// `POISON_EDGE` bytes at each end of a larger one.
-fn checkTaken(addr: usize, size: usize) void {
-    if (size <= POISON_ALL_MAX) return checkPoison(addr, size);
-    checkPoisonIn(addr, size, @sizeOf(Chunk), POISON_EDGE);
-    checkPoisonIn(addr, size, size - POISON_EDGE, size);
+    if (poison) free_list.checkPoison(addr, size);
 }
 
 /// Return `size` bytes at `addr` to the free list, keeping it sorted by
-/// address and merging with adjacent free chunks. The range must not overlap
-/// any free chunk. Callers must have interrupts disabled.
-///
-/// With poisoning on, everything in a free chunk after its header holds the
-/// poison byte, unless the chunk is raw: `fill` says how the range comes
-/// to (see `Fill`), and the headers that disappear when chunks merge are
-/// filled here. A chunk merged with a raw one is raw.
+/// address and merging with adjacent free chunks, poisoned as `fill` says
+/// (`heap_free.zig`). The range must not overlap any free chunk. Callers
+/// must have interrupts disabled.
 fn insertFree(addr: usize, size: usize, fill: Fill) void {
-    var prev: ?*Chunk = null;
-    var cur = free_list;
-    while (cur) |c| : (cur = c.next) {
-        if (@intFromPtr(c) > addr) break;
-        prev = c;
-    }
-    if (assert.enabled) checkFreeRange(addr, size, prev, cur);
-
-    var raw = false;
-    if (poison) switch (fill) {
-        .all => poisonRange(addr, size),
-        .freed => if (size <= POISON_ALL_MAX) poisonRange(addr, size) else {
-            poisonRange(addr, POISON_EDGE);
-            poisonRange(addr + size - POISON_EDGE, POISON_EDGE);
-            raw = true;
-        },
-        .poisoned => {},
-        .raw => raw = true,
-    };
-    const new: *Chunk = @ptrFromInt(addr);
-    new.* = .{ .size = size | (if (raw) RAW else 0), .next = cur };
-
-    if (cur) |c| { // merge with the following chunk
-        if (addr + size == @intFromPtr(c)) {
-            new.size += c.bytes();
-            new.size |= c.size & RAW;
-            new.next = c.next;
-            if (poison) poisonRange(@intFromPtr(c), @sizeOf(Chunk)); // its header is inside the chunk now
-        }
-    }
-    if (prev) |p| { // merge with the preceding chunk
-        if (@intFromPtr(p) + p.bytes() == addr) {
-            p.size = (p.size + new.bytes()) | (new.size & RAW);
-            p.next = new.next;
-            if (poison) poisonRange(addr, @sizeOf(Chunk));
-        } else p.next = new;
-    } else free_list = new;
+    free_list.insert(addr, size, fill);
 }
 
-/// `insertFree`'s checks of the range `[addr, addr + size)` that goes
-/// between the free chunks `prev` and `cur`. (A function of its own: every
-/// allocation of a large block comes through `insertFree`, on top of deep
-/// paths, and the messages' arguments would be in its frame.)
-noinline fn checkFreeRange(addr: usize, size: usize, prev: ?*Chunk, cur: ?*Chunk) void {
-    assert.check(.heap, addr % MIN == 0 and size % MIN == 0 and size >= MIN, "bad free range 0x{x}+{d}", .{ addr, size });
-    assert.check(.heap, addr >= HEAP_START and addr + size <= heap_end, "free range 0x{x}+{d} outside the heap", .{ addr, size });
-    if (cur) |c| assert.check(.heap, addr + size <= @intFromPtr(c), "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
-    if (prev) |p| assert.check(.heap, @intFromPtr(p) + p.bytes() <= addr, "free range 0x{x}+{d} overlaps a free chunk (double free?)", .{ addr, size });
+/// Test kernel only: whether a byte written `offset` bytes into a block of
+/// `len` bytes after its free is found when the block is handed out again,
+/// with a block of `before` bytes (0 for none) freed right before it. On a
+/// free list of its own, over memory taken from the heap: on the heap's
+/// own list a block's neighbours are whatever other CPUs left there, and
+/// which of them it merges with decides what is checked. This CPU's
+/// checks report instead of panicking meanwhile. Null where there is no
+/// poisoning or no memory.
+pub fn writeAfterFreeFound(before: usize, len: usize, offset: usize) ?bool {
+    if (comptime !build_options.is_test or !poison) return null;
+    const a = if (before == 0) 0 else round(before);
+    const n = round(len);
+    const total = a + n + POISON_ALL_MAX;
+    const region = allocator.rawAlloc(total, .@"16", 0) orelse return null;
+    defer allocator.rawFree(region[0..total], .@"16", 0);
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    const me = percpu.currentIfReady() orelse return null;
+    var list: free_list_mod.FreeList(true, ListHooks) = .{};
+    list.insert(@intFromPtr(region), total, .all);
+    const first = if (a == 0) 0 else (list.take(a, MIN) orelse return null).at;
+    const block = (list.take(n, MIN) orelse return null).at;
+    if (a != 0) list.insert(first, a, .freed);
+    list.insert(block, n, .freed);
+    @as(*u8, @ptrFromInt(block + offset)).* = POISON +% 1;
+    poison_found = 0;
+    poison_watch_cpu = me.id;
+    defer poison_watch_cpu = null;
+    if (a != 0 and (list.take(a, MIN) orelse return null).at != first) return null;
+    if ((list.take(n, MIN) orelse return null).at != block) return null;
+    return poison_found == block + offset;
 }
 
 /// The least the heap grows by at a time.
@@ -418,42 +424,22 @@ fn grow(min_bytes: usize) bool {
 /// this: how deep an allocation that has to grow the heap goes is
 /// measured so (`tests/kernel/helpers.zig`, `allocDepthOf`). Looked at
 /// only there, not where a block is taken from a CPU's own or from a
-/// slab.
+/// slab. Test kernel only: elsewhere it is never looked at.
 pub var grow_next: bool = false;
 
 /// Take `n` bytes, aligned to `alignment`, from the first free chunk with
 /// room for them, growing the heap if none has. Null when out of memory.
 /// The heap lock must be held.
 fn takeChunk(n: usize, alignment: usize) ?usize {
-    if (grow_next and !keeping) {
+    if (build_options.is_test and grow_next and !keeping) {
         grow_next = false;
         _ = growAway(n + alignment);
     }
     while (true) {
-        var prev: ?*Chunk = null;
-        var cur = free_list;
-        while (cur) |c| : ({
-            prev = c;
-            cur = c.next;
-        }) {
-            const at = @intFromPtr(c);
-            const start = std.mem.alignForward(usize, at, alignment);
-            if (start + n > at + c.bytes()) continue;
-            const raw = c.isRaw();
-            if (!raw) checkTaken(start, n); // the part about to be handed out
-            const end = at + c.bytes();
-            const next = c.next;
-            // Take the chunk off the list, and give the parts around the
-            // block back (always multiples of 16): poison still if they
-            // were, not filled again (the rest of the chunk can be most
-            // of the heap).
-            const rest: Fill = if (raw) .raw else .poisoned;
-            if (prev) |p| p.next = next else free_list = next;
-            if (start > at) insertFree(at, start - at, rest);
-            if (end > start + n) insertFree(start + n, end - start - n, rest);
+        if (free_list.take(n, alignment)) |t| {
             // Cut from the end of the heap, and little is left of it.
-            if (end == heap_end and end - start - n < ahead.TAIL_LOW) noteShort();
-            return start;
+            if (t.end == heap_end and t.end - t.at - n < ahead.TAIL_LOW) noteShort();
+            return t.at;
         }
         if (!growAway(n + alignment)) return null;
     }
@@ -561,9 +547,7 @@ fn pushSpare(at: usize) void {
 /// The free bytes that end where the heap ends: what a large block is cut
 /// from when nothing lower fits. The heap lock must be held.
 fn tailFree() usize {
-    var last = free_list orelse return 0;
-    while (last.next) |n| last = n;
-    return if (@intFromPtr(last) + last.bytes() == heap_end) last.bytes() else 0;
+    return free_list.tailFree(heap_end);
 }
 
 /// Fill what is kept ahead of need up to its levels again: slabs cut for

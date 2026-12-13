@@ -167,6 +167,25 @@ test "no arguments and no environment" {
     try expect(v.auxValue(rsp + 24, AT.PAGESZ).? == 4096);
 }
 
+test "the argument strings lie together where argStrings says, the environment's right above" {
+    var mem: [2048]u8 = @splat(0xAA);
+    const argv = [_][]const u8{ "/bin/prog", "one", "", "two words" };
+    const envp = [_][]const u8{ "HOME=/", "TERM=myos" };
+    const args = sample(&argv, &envp);
+    const rsp = try startup_stack.build(&mem, TOP, args);
+    const v = View{ .mem = &mem, .top = TOP };
+    const at = startup_stack.argStrings(TOP, args);
+    try expectEqual(v.word(rsp + 8), at.start);
+    try expectEqual(v.word(rsp + 8 + 8 * (argv.len + 1)), at.end);
+    try expectEqualStrings("/bin/prog\x00one\x00\x00two words\x00", v.bytes(at.start, @intCast(at.end - at.start)));
+    // With none, an empty range where the environment starts.
+    const bare = sample(&.{}, &envp);
+    const rsp2 = try startup_stack.build(&mem, TOP, bare);
+    const none = startup_stack.argStrings(TOP, bare);
+    try expectEqual(none.start, none.end);
+    try expectEqual(v.word(rsp2 + 16), none.end);
+}
+
 test "what does not fit is refused, and exactly the size asked for is enough" {
     const long: [300]u8 = @splat('a');
     const argv = [_][]const u8{ "prog", &long };

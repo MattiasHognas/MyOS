@@ -86,6 +86,7 @@ pub fn message(e: u16) []const u8 {
 }
 
 pub const AT_FDCWD: usize = @bitCast(@as(isize, -100));
+pub const AT_SYMLINK_NOFOLLOW: usize = 0x100;
 
 /// `open` flags.
 pub const O = struct {
@@ -443,6 +444,41 @@ pub fn rootKind(mounts: []const u8) ?[]const u8 {
         if (eql(at, "/")) kind = k;
     }
     return kind;
+}
+
+/// Where a userland's tree has the mark of a removal asked for under it
+/// (`userland remove`, `app/bin/userland.zig`), by its path in the tree;
+/// and the name a tree has after its own while it is deleted.
+pub const USERLAND_REMOVE_MARK = "var/lib/myos/userland.remove";
+pub const USERLAND_REMOVING = ".removing";
+
+/// Whether the directory of userland trees `dir` (as `init` sees the
+/// state volume, `/var/lib/myos/userlands`) has a removal to finish: a
+/// tree under its removal's name (`<name>.removing`, a removal that was
+/// cut off) or one with the mark in it. False where `dir` is not there
+/// or holds neither: then there is nothing for `userland remove
+/// --pending` to do, and `init` does not start it.
+pub fn userlandRemovalPending(dir: [*:0]const u8) bool {
+    const fd = open(dir, O.RDONLY | O.DIRECTORY | O.CLOEXEC, 0);
+    if (isErr(fd)) return false;
+    defer close(fd);
+    var buf: [4096]u8 align(8) = undefined;
+    while (true) {
+        const n = sys3(.getdents64, fd, @intFromPtr(&buf), buf.len);
+        if (isErr(n) or n == 0) return false;
+        var at: usize = 0;
+        while (at < n) {
+            const reclen = std.mem.readInt(u16, buf[at + 16 ..][0..2], .little);
+            const name = std.mem.sliceTo(buf[at + 19 .. at + reclen], 0);
+            at += reclen;
+            if (eql(name, ".") or eql(name, "..")) continue;
+            if (std.mem.endsWith(u8, name, USERLAND_REMOVING)) return true;
+            var path_buf: [512]u8 = undefined;
+            const mark = bufZ(&path_buf, "{s}/{s}/" ++ USERLAND_REMOVE_MARK, .{ span(dir), name }) catch continue;
+            var st: Stat = undefined;
+            if (!isErr(sys4(.newfstatat, AT_FDCWD, @intFromPtr(mark.ptr), @intFromPtr(&st), AT_SYMLINK_NOFOLLOW))) return true;
+        }
+    }
 }
 
 /// Whether what is written below `/` is kept: a state volume is laid

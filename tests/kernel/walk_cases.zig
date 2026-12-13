@@ -78,7 +78,7 @@ fn metaAgrees(path: []const u8, want: vfs.names_core.Kind) bool {
     return true;
 }
 
-/// What `stat` says by the handle a walk found (`Fs.meta_at`, FS-52): a
+/// What `stat` says by the handle a walk found (`Fs.meta_at`): a
 /// directory's and a link's meta is what the path says too, on a
 /// filesystem whose handles last; and a rename of a directory's parent
 /// leaves the walk's handle saying what it found, where the old path

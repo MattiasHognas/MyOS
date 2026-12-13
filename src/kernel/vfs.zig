@@ -45,8 +45,10 @@
 //! handles are never another thing's while it is mounted). The directory
 //! is the one the walk found the name in (`Walked.dir`) if no change of a
 //! name began in the mount between the walk and the call's own; else the
-//! one the path names once the call's change has begun (`dirNow`), so a
-//! directory renamed before is not acted in under its old path. The
+//! one the path names once the call's change has begun (`dirNow`), if
+//! that is still the walk's directory (`error.Stale` if another was put
+//! at its path), so a directory renamed before is not acted in under its
+//! old path, and one made at that path since is not taken for it. The
 //! filesystem acts in that directory wherever it is by then, and looks
 //! itself, under what makes its changes take turns, whether the name is
 //! what the walk found (`Name.was`): a change of the same name that got
@@ -724,6 +726,10 @@ pub const Ops = struct {
     /// mapping maps, made on the first use and held once for the caller.
     /// Sleeps.
     map_object: ?*const fn (node: *const Node) Error!Node = null,
+    /// `map_object` for a caller that does not map the object: a writer of
+    /// the file counted (`filemap.writerOf`). Null: the file has no object
+    /// to count its writers by.
+    file_object: ?*const fn (node: *const Node) Error!Node = null,
     /// A file on a disk, whose reads may wait for it: a page fault of a
     /// private mapping of it reads the page with the address-space lock let
     /// go (`user_memory.handleFault`); and `read` and `write` move its data
@@ -1003,7 +1009,8 @@ pub const Fs = struct {
     rmdir_whiteout: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
     /// `mkdir` over a whiteout (or where nothing is), the directory opaque
     /// (`What.opaque_dir`): the layers below are not looked into under it.
-    mkdir_opaque: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!void = null,
+    /// Made with its mode and owner and group, as `mkdir`.
+    mkdir_opaque: ?*const fn (ctx: *anyopaque, at: *const Name, mode: u16, uid: u32, gid: u32) ChangeError!void = null,
     /// A file with no name, of mode `mode`, owner `uid` and group `gid`:
     /// its node (to be released), read and written as any file's. Freed
     /// when it is let go of, or by a crash, unless `link_unnamed` names it
@@ -1297,6 +1304,131 @@ fn setModeOnce(path: []const u8, walked: ?*const Walked, mode: u16) ChangeError!
     return f(c.at.fs().ctx, &c.name, mode) catch |e| refused(e);
 }
 
+/// A file's permission bits, owner and group, which a `chmod` or `chown`
+/// is decided by.
+pub const Attrs = struct { mode: u16, uid: u32, gid: u32 };
+
+/// What a `chmod` sets, decided by what the object has now: the bits, or
+/// the error (`error.NotPermitted`).
+pub const ModeDecision = struct {
+    ctx: *const anyopaque,
+    f: *const fn (ctx: *const anyopaque, now: Attrs) Error!u16,
+};
+
+/// What a `chown` sets (null: unchanged), decided the same way.
+pub const OwnerDecision = struct {
+    ctx: *const anyopaque,
+    f: *const fn (ctx: *const anyopaque, now: Attrs) Error![2]?u32,
+};
+
+/// `setModeWalked` with the bits `decide` gives from the mode, owner and
+/// group of the very object changed (Linux decides under the inode's
+/// lock): read of the object the walk found (or, without a walk's
+/// answer, the path names now), and the change refused (`error.Stale`)
+/// if the name names another by the time its filesystem acts, so that a
+/// rename between the two never has one object decide for another.
+pub fn setModeChecked(path: []const u8, walked: ?*const Walked, decide: ModeDecision) ChangeError!void {
+    return settle(setModeCheckedOnce, .{ path, walked, decide }, walked == null);
+}
+
+fn setModeCheckedOnce(path: []const u8, walked: ?*const Walked, decide: ModeDecision) ChangeError!void {
+    var c: OfObject = undefined;
+    var seen: AttrsSeen = .{};
+    try c.beginSeen(path, walked, &seen);
+    defer c.end();
+    const f = c.at.fs().set_mode orelse return error.ReadOnly;
+    const mode = try decide.f(decide.ctx, seen.attrs);
+    return f(c.at.fs().ctx, &c.name, mode) catch |e| refused(e);
+}
+
+/// `setOwnerWalked` with the owner and group `decide` gives, as
+/// `setModeChecked`.
+pub fn setOwnerChecked(path: []const u8, walked: ?*const Walked, clear_setid: bool, decide: OwnerDecision) ChangeError!void {
+    return settle(setOwnerCheckedOnce, .{ path, walked, clear_setid, decide }, walked == null);
+}
+
+fn setOwnerCheckedOnce(path: []const u8, walked: ?*const Walked, clear_setid: bool, decide: OwnerDecision) ChangeError!void {
+    var c: OfObject = undefined;
+    var seen: AttrsSeen = .{};
+    try c.beginSeen(path, walked, &seen);
+    defer c.end();
+    const f = c.at.fs().set_owner orelse return error.ReadOnly;
+    const owner = try decide.f(decide.ctx, seen.attrs);
+    return f(c.at.fs().ctx, &c.name, owner[0], owner[1], clear_setid) catch |e| refused(e);
+}
+
+/// The mode and owner of what a name names, as `attrsSeen` read them,
+/// with what ties them to the change after: the object's handle (`was`)
+/// for a filesystem that goes by directories, or the mount's change count
+/// they were read at (`gen`) for one that goes by the path.
+const AttrsSeen = struct {
+    attrs: Attrs = .{ .mode = 0, .uid = 0, .gid = 0 },
+    was: u64 = 0,
+    /// The mount's change count they were read at, for a filesystem that
+    /// goes by the path; null: read beside a change of a name, by the
+    /// path alone (`attrsSeen`), and not tied to the count.
+    gen: ?u64 = null,
+};
+
+/// The mode and owner of what `at.rest` names (what the walk `w` found,
+/// if given), into `out`. By the handle, where its filesystem says what
+/// it keeps of one (`Fs.meta_at`); else by the path, with no change of a
+/// name begun or in progress in the mount around the reading, and the
+/// handle the name had then. The filesystem then refuses the change if
+/// the name names another by the time it acts (`Name.was`); one that
+/// goes by the path is changed only if no change of a name began in the
+/// mount since (`OfObject.beginSeen`).
+///
+/// Read beside a change of a name: `error.Stale` for a call by a walk's
+/// answer, which is walked again. A call by the path alone is not turned
+/// back for that, so that changes of other names in the mount never make
+/// it fail: the name must name the same handle before and after the
+/// reading (a name taken away and given back to that object meanwhile is
+/// not seen).
+noinline fn attrsSeen(at: *const At, w: ?*const Walked, out: *AttrsSeen) ChangeError!void {
+    const fs = at.fs();
+    var handle: u64 = 0;
+    if (w) |found| if (found.kind != .unknown) {
+        handle = found.handle;
+    };
+    if (fs.root != 0 and at.rest.len == 1) handle = fs.root;
+    // (By the path alone: the handle the name has now, where the
+    // filesystem reads by one.)
+    if (fs.root != 0 and handle == 0 and fs.meta_at != null) handle = try handleNow(at, w, 0);
+    if (fs.root != 0 and handle != 0) if (fs.meta_at) |f| {
+        var m: Meta = undefined;
+        if (f(fs.ctx, handle, &m)) {
+            out.* = .{ .attrs = .{ .mode = m.mode, .uid = m.uid, .gid = m.gid }, .was = handle };
+            return;
+        }
+    };
+    const gen = at.slot.gen.load(.seq_cst);
+    const quiet_before = at.slot.changing.load(.seq_cst) == 0;
+    if (!quiet_before and w != null) return stale();
+    if (fs.root != 0 and at.rest.len != 1) {
+        handle = try handleNow(at, w, handle);
+    }
+    const mode_of = fs.mode_of orelse return error.ReadOnly;
+    const mode = mode_of(fs.ctx, at.rest) orelse return if (w != null) stale() else error.NotFound;
+    const owner: [2]u32 = if (fs.owner_of) |f| f(fs.ctx, at.rest) orelse .{ 0, 0 } else .{ 0, 0 };
+    out.* = .{ .attrs = .{ .mode = mode, .uid = owner[0], .gid = owner[1] }, .was = handle, .gen = gen };
+    if (quiet_before and at.slot.changing.load(.seq_cst) == 0 and at.slot.gen.load(.seq_cst) == gen) return;
+    if (w != null) return stale();
+    out.gen = null;
+    if (fs.root != 0 and at.rest.len != 1 and try handleNow(at, null, handle) != handle) return stale();
+}
+
+/// The handle `at.rest` names now, which must be `handle` if that is not
+/// 0 (else `error.Stale`).
+fn handleNow(at: *const At, w: ?*const Walked, handle: u64) ChangeError!u64 {
+    var now: What = .{};
+    whatIn(at.fs(), at.rest, &now, &.{});
+    if (now.kind == .unknown) return error.Io;
+    if (now.kind == .none) return if (w != null or handle != 0) stale() else error.NotFound;
+    if (handle != 0 and now.handle != handle) return stale();
+    return now.handle;
+}
+
 /// A change of what a name names (its mode, owner or times), begun: its
 /// mount held and the name made ready for its filesystem (`Name`).
 ///
@@ -1316,12 +1448,23 @@ const OfObject = struct {
     gen: u64,
 
     noinline fn begin(c: *OfObject, path: []const u8, walked: ?*const Walked) ChangeError!void {
+        return c.beginSeen(path, walked, null);
+    }
+
+    /// `begin`, with the mode and owner of what the name names read
+    /// first into `seen` (if given, `attrsSeen`), and the change then
+    /// made only if the name still names that object: what is decided by
+    /// them is decided by the object it changes.
+    fn beginSeen(c: *OfObject, path: []const u8, walked: ?*const Walked, seen: ?*AttrsSeen) ChangeError!void {
         var w = walked;
         const at = atFor(path, &w) orelse return error.NotFound;
         errdefer at.done();
         if (walked != null and w == null) return stale();
+        if (seen) |s| try attrsSeen(&at, w, s);
         c.* = .{ .at = at, .w = w, .name = .of(at.rest), .counted = false, .gen = at.slot.gen.load(.seq_cst) };
         if (at.fs().root == 0) {
+            // (Read by the path: no change of a name may have begun since.)
+            if (seen) |s| if (s.gen) |g| if (g != c.gen) return stale();
             if (!stillFoundBy(&at, w, c.gen)) return stale();
             return prepareWrite(path, w, true);
         }
@@ -1330,7 +1473,10 @@ const OfObject = struct {
             c.counted = true;
         }
         errdefer if (c.counted) abandon(&at);
-        return named(&at, w, c.gen, &c.name);
+        try named(&at, w, c.gen, &c.name);
+        if (seen) |s| {
+            if (c.name.was == 0) c.name.was = s.was else if (c.name.was != s.was) return stale();
+        }
     }
 
     fn end(c: *const OfObject) void {
@@ -1348,22 +1494,28 @@ noinline fn isLower(at: *const At, w: ?*const Walked) bool {
     return a.w.lower or a.w.kind == .unknown;
 }
 
-/// How often a call with no walk's answer is made again when its
+/// How often a call with no walk's answer is made again at once when its
 /// filesystem refuses it (`error.Stale`: the directory its path named
 /// when the call began is another by the time the filesystem acts, which
-/// a filesystem laid over others says), before it is `error.NotFound`.
+/// a filesystem laid over others says); as often again after waiting for
+/// the move of a directory in progress, if any (`dirs.awaitMoves`).
 const BY_PATH_TRIES = 8;
 
 /// `f(args)`; with `by_path` (a call with no walk's answer, which nobody
 /// walks again for) made again while it is refused (`error.Stale`), so
-/// that such a call is never `Stale`.
+/// that such a call is never `Stale`. The name is there all the while: a
+/// refusal is never taken for a name that is not (`error.NotFound`). One
+/// refused every time, with the moves waited for, is `error.Io`: a
+/// directory moved without end beside it, or a filesystem that refuses
+/// what it is given.
 inline fn settle(comptime f: anytype, args: anytype, by_path: bool) @typeInfo(@TypeOf(f)).@"fn".return_type.? {
     var tries: u8 = 0;
     while (true) : (tries += 1) {
         return @call(.auto, f, args) catch |e| {
             if (e != error.Stale or !by_path) return e;
-            if (tries < BY_PATH_TRIES) continue;
-            return error.NotFound;
+            if (tries >= 2 * BY_PATH_TRIES) return error.Io;
+            if (tries >= BY_PATH_TRIES) dirs.awaitMoves();
+            continue;
         };
     }
 }
@@ -1376,10 +1528,13 @@ inline fn settle(comptime f: anytype, args: anytype, by_path: bool) @typeInfo(@T
 /// The directory: the one the walk found the name in (`Walked.dir`), if
 /// no change of a name began in the mount between the walk and `gen`;
 /// else the one the path names now, asked of the filesystem (`dirNow`),
-/// so a directory renamed since is never handed over under the old path.
-/// Either way the filesystem acts in that directory, wherever it is by
-/// then, and only if the name there is still what the walk found
-/// (`Name.was`). For a filesystem that goes by the path, the path only.
+/// and only if that is still the directory the walk found: one put at the
+/// path since (the walk's renamed or removed, another made there) is
+/// never acted in for it (`error.Stale`, and the call is walked again,
+/// from the walk's directory wherever it is by then). Either way the
+/// filesystem acts in that directory, wherever it is by then, and only
+/// if the name there is still what the walk found (`Name.was`). For a
+/// filesystem that goes by the path, the path only.
 noinline fn named(at: *const At, w: ?*const Walked, gen: u64, out: *Name) ChangeError!void {
     out.* = .of(at.rest);
     if (w) |found| if (found.kind != .unknown) {
@@ -1398,6 +1553,7 @@ noinline fn named(at: *const At, w: ?*const Walked, gen: u64, out: *Name) Change
         return;
     };
     out.dir = try dirNow(at, out.was != 0);
+    if (w) |found| if (found.dir != 0 and out.dir != found.dir) return stale();
 }
 
 /// The handle of the directory the last name of `at.rest` is in, as its
@@ -1532,15 +1688,17 @@ pub fn setNodeMode(node: *const Node, mode: u16) Error!void {
 
 /// Make a symbolic link at `path` to `target` (stored as given).
 pub fn symlink(path: []const u8, target: []const u8) Error!void {
-    return symlinkWalked(path, null, target);
+    return byPath(symlinkWalked(path, null, target));
 }
 
 /// `symlink` where the walk of `path` found nothing (`walked`): in its
 /// mount, and its entry in the cache of names removed by the directory
 /// the walk found it in (`endChangeOf`). What is there now is the
 /// filesystem's to say (`error.Exists`): nothing is looked at again.
-pub fn symlinkWalked(path: []const u8, walked: ?*const Walked, target: []const u8) Error!void {
-    return byPath(settle(symlinkOnce, .{ path, walked, target }, true));
+/// `error.Stale` if the directory the walk found is not the one the path
+/// names by then (`namedNew`): the caller walks again.
+pub fn symlinkWalked(path: []const u8, walked: ?*const Walked, target: []const u8) ChangeError!void {
+    return settle(symlinkOnce, .{ path, walked, target }, walked == null);
 }
 
 fn symlinkOnce(path: []const u8, walked: ?*const Walked, target: []const u8) ChangeError!void {
@@ -1558,13 +1716,11 @@ fn symlinkOnce(path: []const u8, walked: ?*const Walked, target: []const u8) Cha
 /// `named` for a call that makes a name where the walk found nothing:
 /// nothing is expected there (what is there now is the filesystem's to
 /// say, `error.Exists`), and the directory is the walk's or the path's.
-/// Such a call is not walked again: a directory that is none any more
-/// is what the path is now (`error.NotFound`, `error.NotDirectory`).
+/// A directory that is none any more is what the path is now
+/// (`error.NotFound`, `error.NotDirectory`); another put at the path
+/// since the walk is `error.Stale`, and the call is walked again.
 fn namedNew(at: *const At, w: ?*const Walked, gen: u64, out: *Name) ChangeError!void {
-    named(at, w, gen, out) catch |e| switch (e) {
-        error.Stale => return error.NotFound,
-        else => return e,
-    };
+    try named(at, w, gen, out);
     out.was = 0;
 }
 
@@ -1624,7 +1780,13 @@ noinline fn twoNamed(from: *const At, ow: ?*const Walked, gen_from: u64, to: *co
 /// the name, so that the cache of names lets go of the old file's handle.
 /// Nothing for any other file, and only a look in the cache: by what the
 /// walk of `path` found, if `walked` is given and still its mount's.
+/// The copy goes by the path, so a refusal (`error.Stale`) is made again
+/// as any call by the path (`settle`).
 pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) Error!void {
+    return byPath(settle(prepareWriteOnce, .{ path, walked, keep_data }, true));
+}
+
+fn prepareWriteOnce(path: []const u8, walked: ?*const Walked, keep_data: bool) ChangeError!void {
     var a: Answer = undefined;
     var answered = false;
     const at = heldFor(path, walked, &a, &answered) orelse return;
@@ -1642,10 +1804,7 @@ pub fn prepareWrite(path: []const u8, walked: ?*const Walked, keep_data: bool) E
     // for its node by the path (the data's way, which goes by the object
     // with the calls through a descriptor).
     const n: Name = .of(at.rest);
-    return f(at.fs().ctx, &n, keep_data) catch |e| switch (e) {
-        error.Stale => error.NotFound,
-        else => |other| other,
-    };
+    return f(at.fs().ctx, &n, keep_data) catch |e| refused(e);
 }
 
 /// A change of the name `rest` that the filesystem whose context is `ctx`
@@ -1756,14 +1915,14 @@ pub fn fifoAt(path: []const u8) ?u64 {
 /// Make a FIFO at `path`, known as `id`, root's and `0o644`. `error.ReadOnly`
 /// on a filesystem that cannot have one.
 pub fn makeFifo(path: []const u8, id: u64) Error!void {
-    return makeFifoWalked(path, null, id, 0o644, 0, 0);
+    return byPath(makeFifoWalked(path, null, id, 0o644, 0, 0));
 }
 
 /// `makeFifo` where the walk of `path` found nothing, as `symlinkWalked`:
 /// the special file is made with its mode and owner and group, in the same
 /// change.
-pub fn makeFifoWalked(path: []const u8, walked: ?*const Walked, id: u64, mode: u16, uid: u32, gid: u32) Error!void {
-    return byPath(settle(makeFifoOnce, .{ path, walked, id, mode, uid, gid }, true));
+pub fn makeFifoWalked(path: []const u8, walked: ?*const Walked, id: u64, mode: u16, uid: u32, gid: u32) ChangeError!void {
+    return settle(makeFifoOnce, .{ path, walked, id, mode, uid, gid }, walked == null);
 }
 
 fn makeFifoOnce(path: []const u8, walked: ?*const Walked, id: u64, mode: u16, uid: u32, gid: u32) ChangeError!void {
@@ -1801,6 +1960,9 @@ fn fill(s: *Slot, path: []const u8, fs: Fs, flags: MountFlags) void {
     s.len.store(@intCast(path.len), .release);
     s.mount = .{ .path = path, .fs = fs, .flags = flags };
     heldOf(s).store(0, .release);
+    // The count of held directories is told of a last holder by `dirs`
+    // (`dirLeft`): set before any directory of a mount can be held.
+    dirs.on_last = dirLeft;
     s.instance.store(newInstance(), .release);
     s.state.store(LIVE, .seq_cst);
 }
@@ -2389,8 +2551,16 @@ pub fn lookup(path: []const u8) ?Node {
 
 /// `lookup` of the path `walked` is of (`walk`), by what the walk found.
 pub fn lookupWalked(path: []const u8, walked: *const Walked) ?Node {
+    return lookupStill(path, walked) catch null;
+}
+
+/// `lookupWalked`, and `error.Stale` where the directory the walk found
+/// the file in is not the one its path names by the time the file is
+/// asked for by the path (`FileFound.stale`): the caller walks again.
+pub fn lookupStill(path: []const u8, walked: *const Walked) error{Stale}!?Node {
     return switch (lookupFile(path, null, walked)) {
         .node => |n| n,
+        .stale => error.Stale,
         else => null,
     };
 }
@@ -2403,6 +2573,12 @@ pub const FileFound = union(enum) {
     meta,
     /// Its node, to be released.
     node: Node,
+    /// Nothing that can be said: the file was asked for by the path, and
+    /// the directory the walk found it in is not the one the path names
+    /// now (renamed or removed since, another put at its path), so what
+    /// the path names is not what the walk was of (`lookupFile`). The
+    /// caller walks again.
+    stale,
 };
 
 /// What `stat` needs of the file at `path`: its metadata by the handle
@@ -2440,7 +2616,12 @@ noinline fn heldFor(path: []const u8, walked: ?*const Walked, a: *Answer, answer
 }
 
 /// `lookup`, or with `meta` `statFile`; with `walked`, by what the walk
-/// of `path` found, as long as its mount is there.
+/// of `path` found, as long as its mount is there. A file asked for by
+/// the path after the walk (its handle could not be used: a change of a
+/// name began in the mount since) is the walk's only if the directory
+/// the walk found it in is still the one the path names once it was
+/// asked (`dirStill`); else `.stale`, so that a file of another
+/// directory made at the old path is never opened for it.
 fn lookupFile(path: []const u8, meta: ?*FileMeta, walked: ?*const Walked) FileFound {
     var a: Answer = undefined;
     var answered = false;
@@ -2456,7 +2637,27 @@ fn lookupFile(path: []const u8, meta: ?*FileMeta, walked: ?*const Walked) FileFo
         if (foundBy(&at, &a, meta, &found)) return found;
     }
     nodeFound(&at, at.fs().lookup(at.fs().ctx, at.rest), &found);
+    if (answered) dirStill(&at, walked.?, &found);
     return found;
+}
+
+/// For `lookupFile`, once the file was asked for by the path: `found`
+/// made `.stale` (its node let go of) if the directory the walk `w` found
+/// it in is not the one the path names now (`dirNow`). Nothing to look at
+/// if no change of a name began in the mount since the walk (the path
+/// names what it named then), where the walk did not say which directory
+/// that was, or where the filesystem goes by the path (its handles are
+/// used again).
+noinline fn dirStill(at: *const At, w: *const Walked, found: *FileFound) void {
+    if (w.dir == 0 or at.fs().root == 0 or at.rest.len == 1) return;
+    if (w.seen) |seen| if (at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == seen) return;
+    const now = dirNow(at, false) catch 0;
+    if (now == w.dir) return;
+    switch (found.*) {
+        .node => |*n| release(n),
+        else => {},
+    }
+    found.* = .stale;
 }
 
 /// For `lookupFile`: what the answer `a` gives without asking the
@@ -2799,16 +3000,16 @@ pub fn isWritablePath(path: []const u8) bool {
 /// Make an empty file at `path`; `error.Exists` if anything is there.
 /// The node is to be released like one from `lookup`.
 pub fn create(path: []const u8) Error!Node {
-    return createWalked(path, null);
-}
-
-/// `create` where the walk of `path` found nothing, as `symlinkWalked`.
-pub fn createWalked(path: []const u8, walked: ?*const Walked) Error!Node {
-    var as_given = false;
-    return settle(createOnce, .{ path, walked, null, &as_given }, true) catch |e| switch (e) {
+    return createWalked(path, null) catch |e| switch (e) {
         error.Stale => unreachable,
         else => |other| other,
     };
+}
+
+/// `create` where the walk of `path` found nothing, as `symlinkWalked`.
+pub fn createWalked(path: []const u8, walked: ?*const Walked) ChangeError!Node {
+    var as_given = false;
+    return settle(createOnce, .{ path, walked, null, &as_given }, walked == null);
 }
 
 /// The mode and owner a new file is made with (`createAs`).
@@ -2823,12 +3024,10 @@ pub const Made = struct {
 /// where the filesystem can (`create_as`); else made, then given them
 /// (an owner of 0:0 is what every filesystem here gives a new file).
 /// Never applied to a file that was there already (`error.Exists`).
-pub fn createAs(path: []const u8, walked: ?*const Walked, as: Made) Error!Node {
+/// `error.Stale` as `createWalked`.
+pub fn createAs(path: []const u8, walked: ?*const Walked, as: Made) ChangeError!Node {
     var as_given = false;
-    var node = settle(createOnce, .{ path, walked, &as, &as_given }, true) catch |e| switch (e) {
-        error.Stale => unreachable,
-        else => |other| return other,
-    };
+    var node = try settle(createOnce, .{ path, walked, &as, &as_given }, walked == null);
     if (as_given) return node;
     setNodeMode(&node, as.mode) catch {};
     if (as.uid != 0 or as.gid != 0) setOwner(path, as.uid, as.gid) catch {};
@@ -2882,14 +3081,14 @@ fn endChangeMade(at: *const At, w: ?*const Walked, gen: u64, made: ?u64) void {
 /// Make the directory `path` with its mode `mode` and owner and group
 /// `uid` and `gid`, in the filesystem it falls in.
 pub fn mkdir(path: []const u8) Error!void {
-    return mkdirWalked(path, null, 0o755, 0, 0);
+    return byPath(mkdirWalked(path, null, 0o755, 0, 0));
 }
 
 /// `mkdir` where the walk of `path` found nothing, as `symlinkWalked`:
 /// the directory is made with its mode and owner and group, in the same
 /// change.
-pub fn mkdirWalked(path: []const u8, walked: ?*const Walked, mode: u16, uid: u32, gid: u32) Error!void {
-    return byPath(settle(mkdirOnce, .{ path, walked, mode, uid, gid }, true));
+pub fn mkdirWalked(path: []const u8, walked: ?*const Walked, mode: u16, uid: u32, gid: u32) ChangeError!void {
+    return settle(mkdirOnce, .{ path, walked, mode, uid, gid }, walked == null);
 }
 
 fn mkdirOnce(path: []const u8, walked: ?*const Walked, mode: u16, uid: u32, gid: u32) ChangeError!void {
@@ -3388,7 +3587,6 @@ pub const HoldError = dirs.HoldError || error{NotFound};
 /// walked with no move of a directory beside it (`dirs.movesLock`).
 /// `error.NotFound` if no mount has the path.
 pub fn holdDir(path: []const u8, walked: ?*const Walked, sure: bool) HoldError!*Dir {
-    dirs.on_last = dirLeft;
     var a: Answer = undefined;
     var answered = false;
     const at = heldFor(path, walked, &a, &answered) orelse return error.NotFound;

@@ -1,0 +1,19 @@
+# Typed in the "userland" scenario's boot after the install by dpkg
+# (scripts/test-qemu.sh), on the disk it left: the link names Debian's
+# tree, which is not marked to be removed, but the command line says
+# `userland=none` (the installed disk's second boot entry, "MyOS
+# alone"), so the volume's root is laid over the image and the shell is
+# MyOS's own: the way back when Debian's tree does not start. The link
+# and the tree are there, Debian's dpkg is not on the path; `userland
+# remove debian` from here would delete the tree and its link, and is
+# answered with n (`\x6e`, then Enter), so the boots after this one find
+# Debian as the install left it.
+ls -l /var/lib/myos
+ls /usr/bin/dpkg
+ls /var/lib/myos/userlands/debian/usr/bin/dpkg
+userland remove debian
+#until Delete it? [y/N]
+\x6e
+\x0d
+echo alone-declined $?
+exit 0

@@ -658,6 +658,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "fpu", "src/arch/x86_64/fpu.zig" },
         .{ "page_bitmap", "src/kernel/page_bitmap.zig" },
         .{ "heap_ahead", "src/kernel/heap_ahead.zig" },
+        .{ "heap_free", "src/kernel/heap_free.zig" },
         .{ "raw_spinlock", "src/kernel/sync/raw_spinlock.zig" },
         .{ "lock_order", "src/kernel/sync/lock_order.zig" },
         .{ "random_core", "src/kernel/random_core.zig" },
@@ -681,6 +682,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "disk_layout", "app/disk_layout.zig" },
         .{ "vm_regions", "src/kernel/vm_regions.zig" },
         .{ "tar", "src/kernel/fs/tar.zig" },
+        .{ "name_hash", "src/kernel/name_hash.zig" },
         .{ "ramfs", "src/kernel/fs/ramfs.zig" },
         .{ "devices", "src/kernel/devices.zig" },
         .{ "procfs_core", "src/kernel/procfs_core.zig" },
@@ -728,6 +730,9 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
+    // The cache of names (in `vfs`) and the tar index hash names alike.
+    imports.get("vfs").?.addImport("name_hash", imports.get("name_hash").?);
+    imports.get("tar").?.addImport("name_hash", imports.get("name_hash").?);
     // `userland`'s HTTP client, with the system calls and the URLs of
     // the programs' own modules.
     imports.get("util").?.addImport("dns_text", imports.get("dns_text").?);
@@ -845,6 +850,18 @@ fn kernelArtifact(
     // the kernel itself (no red zone: interrupts use the same stack).
     kernel.root_module.addImport("abi", b.createModule(.{
         .root_source_file = b.path("src/abi/linux.zig"),
+        .target = target,
+        .optimize = optimize,
+        .red_zone = false,
+        .pic = true,
+        .sanitize_c = .off,
+        .omit_frame_pointer = false,
+        .error_tracing = false,
+    }));
+    // The keyed hash of names that the cache of names and the tar index
+    // share, a module of its own for the same reason.
+    kernel.root_module.addImport("name_hash", b.createModule(.{
+        .root_source_file = b.path("src/kernel/name_hash.zig"),
         .target = target,
         .optimize = optimize,
         .red_zone = false,

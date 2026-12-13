@@ -28,6 +28,7 @@ const kfifo = @import("fifo.zig");
 const memfd = @import("memfd.zig");
 const rseq = @import("rseq.zig");
 const root = @import("root");
+const build_options = @import("build_options");
 
 const abi = @import("abi");
 const Sys = abi.Sys;
@@ -589,7 +590,9 @@ pub fn dropPathBuffers() void {
 /// from then on see that much; it can never see more again. In a view that
 /// moves the paths are shown ones, kept as the paths they are. `EPERM` for a
 /// path it does not see all of now; `EINVAL` for none, more than 64, or
-/// one that is not absolute; `EFAULT`, `ENOMEM`, `ENAMETOOLONG`.
+/// one that is not absolute; `EFAULT`, `ENOMEM`, `ENAMETOOLONG`. Narrowed
+/// without `CAP_SYS_ADMIN`, set-ID programs run in it as their caller
+/// (`unprivilegedView`).
 fn sysView(paths_ptr: u64, count: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (count == 0 or count > 64) return err(.INVAL);
@@ -617,7 +620,7 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
             };
         } else plain;
     }
-    proc.setView(p, list[0..count]) catch |e| return switch (e) {
+    proc.setView(p, list[0..count], unprivilegedView()) catch |e| return switch (e) {
         error.Wider => err(.PERM),
         error.OutOfMemory => err(.NOMEM),
     };
@@ -633,7 +636,8 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
 /// abstract Unix-domain names, `view.reaches`). `EPERM` for an ID it may
 /// not take now; `EINVAL` for an empty list, one of more than 16, or
 /// lists that leave out an ID it holds (real, effective, saved, or a
-/// supplementary group); `EFAULT`, `ENOMEM`.
+/// supplementary group); `EFAULT`, `ENOMEM`. Without `CAP_SYS_ADMIN`, set-ID
+/// programs run in it as their caller (`unprivilegedView`).
 fn sysViewIds(users_ptr: u64, nusers: u64, groups_ptr: u64, ngroups: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (nusers == 0 or nusers > kviewids.MAX or ngroups == 0 or ngroups > kviewids.MAX) return err(.INVAL);
@@ -641,7 +645,7 @@ fn sysViewIds(users_ptr: u64, nusers: u64, groups_ptr: u64, ngroups: u64) u64 {
     var groups: [kviewids.MAX]u32 = undefined;
     for (0..nusers) |i| users[i] = fromUser(u32, users_ptr + i * 4) orelse return err(.FAULT);
     for (0..ngroups) |i| groups[i] = fromUser(u32, groups_ptr + i * 4) orelse return err(.FAULT);
-    proc.setViewIds(p, users[0..nusers], groups[0..ngroups]) catch |e| return switch (e) {
+    proc.setViewIds(p, users[0..nusers], groups[0..ngroups], unprivilegedView()) catch |e| return switch (e) {
         error.Wider => err(.PERM),
         error.Invalid, error.Held => err(.INVAL),
         error.OutOfMemory => err(.NOMEM),
@@ -658,7 +662,9 @@ fn sysViewIds(users_ptr: u64, nusers: u64, groups_ptr: u64, ngroups: u64) u64 {
 /// then on may bind that much (`bind` says `EACCES` for any other); names
 /// it has bound stay. A view of its own, narrowed from the one it had.
 /// `EPERM` for a prefix it may not bind all of now; `EINVAL` for more
-/// than 16, or one longer than 107 bytes; `EFAULT`, `ENOMEM`.
+/// than 16, or one longer than 107 bytes; `EFAULT`, `ENOMEM`. Without
+/// `CAP_SYS_ADMIN`, set-ID programs run in it as their caller
+/// (`unprivilegedView`).
 fn sysViewNames(names_ptr: u64, count: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (count > kview.NAMES_MAX) return err(.INVAL);
@@ -675,7 +681,7 @@ fn sysViewNames(names_ptr: u64, count: u64) u64 {
         }
         list[i] = bytes;
     }
-    proc.setViewNames(p, list[0..count]) catch |e| return switch (e) {
+    proc.setViewNames(p, list[0..count], unprivilegedView()) catch |e| return switch (e) {
         error.Wider => err(.PERM),
         error.OutOfMemory => err(.NOMEM),
     };
@@ -700,9 +706,10 @@ const MoveChange = union(enum) {
 /// threads and the children it makes from then on have. With `strict`
 /// (`myos_view_move`), `EPERM` for a move that shows anything the view
 /// does not reach all of now; else what it reaches stays what it was, of
-/// what the moves show. `EINVAL`, `EBUSY` as `viewmoves` says; `ENOMEM`
+/// what the moves show. With `nosuid`, set-ID bits count for nothing in the
+/// new view (`view.markNosuid`). `EINVAL`, `EBUSY` as `viewmoves` says; `ENOMEM`
 /// (more than `viewmoves.MAX` moves too), `ENAMETOOLONG`.
-fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool) u64 {
+fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool, nosuid: bool) u64 {
     const M = kview.viewmoves;
     // The shown paths made from two (`pivot_root`), and those `toShown`
     // gives here.
@@ -742,6 +749,7 @@ fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool) u64 {
             error.Wider => err(.PERM),
             error.OutOfMemory => err(.NOMEM),
         };
+        if (nosuid) kview.markNosuid(new);
         if (proc.swapView(p, v, new)) return 0;
         // Another thread changed the view meanwhile: made again from it.
     }
@@ -751,6 +759,14 @@ fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool) u64 {
 fn seedMayNotFree() ?u64 {
     const p = thread.current().process orelse return err(.PERM);
     return mayNotMove(p, .sys_admin);
+}
+
+/// Whether a view the calling thread narrows or moves now is one in
+/// which set-ID bits count for nothing (`view.markNosuid`): it has no
+/// `CAP_SYS_ADMIN`, which Linux asks to change what a process sees
+/// outside a user namespace of its own.
+fn unprivilegedView() bool {
+    return !kcred.capable(&thread.current().cred, .sys_admin);
 }
 
 /// `EPERM` unless the calling thread has `cap` (`cred.capable`):
@@ -766,7 +782,7 @@ fn mayNotMove(p: *proc.Process, cap: kcred.Cap) ?u64 {
 /// gone. As Linux's: `..` at the new root stays there, links are read
 /// from it, the working directory is left where it is (a path relative
 /// to it, if it is outside, reaches only what the view does);
-/// `EPERM` without an effective user 0; `ENOTDIR`, and the path errors.
+/// `EPERM` without `CAP_SYS_CHROOT`; `ENOTDIR`, and the path errors.
 /// It acts on the caller's view only, as in a mount namespace of its own.
 fn sysChroot(path_ptr: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
@@ -781,7 +797,7 @@ fn sysChroot(path_ptr: u64) u64 {
         else => return err(.NOTDIR),
     }
     if (mayNotMove(p, .sys_chroot)) |e| return e;
-    return changeMoves(p, .{ .root = given.text }, false);
+    return changeMoves(p, .{ .root = given.text }, false, false);
 }
 
 /// `pivot_root(new_root, put_old)`: the directory `new_root` is the
@@ -791,7 +807,7 @@ fn sysChroot(path_ptr: u64) u64 {
 /// directory, if it was the old root, is the new one. On the caller's view
 /// only, as in a mount namespace of its own. Unlike Linux's, `new_root`
 /// need not be a mount point (a view can show any directory as `/`).
-/// `EPERM` without an effective user 0; `EINVAL` for a `put_old` not at
+/// `EPERM` without `CAP_SYS_ADMIN`; `EINVAL` for a `put_old` not at
 /// or below `new_root`, or either not shown by the view; `EBUSY` for
 /// `new_root` the root already; `ENOTDIR`, and the path errors.
 fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
@@ -823,8 +839,11 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
         defer now.deinit();
         break :blk !now.gone and std.mem.eql(u8, now.text, root_was);
     };
-    const r = changeMoves(p, .{ .pivot = .{ .new = new.text, .old = old.text } }, false);
-    if (r == 0 and was_there) setCwdTo(vfs.holdDirAt(new.text) orelse return err(.NOMEM));
+    // The new working directory held before the view changes: with no
+    // memory for it, nothing has changed (`ENOMEM`).
+    const new_cwd: ?*vfs.Dir = if (was_there) vfs.holdDirAt(new.text) orelse return err(.NOMEM) else null;
+    const r = changeMoves(p, .{ .pivot = .{ .new = new.text, .old = old.text } }, false, false);
+    if (new_cwd) |d| if (r == 0) setCwdTo(d) else vfs.dirs.release(d);
     return r;
 }
 
@@ -838,7 +857,10 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
 /// it before. For a launcher, and anyone: `EPERM` for a directory it does
 /// not see all of now (nothing is widened); `EINVAL` for none, more than
 /// 16, a shown path that is not absolute, or none at `/`; `ENOTDIR`, and
-/// the path errors for a directory; `EFAULT`, `ENOMEM`.
+/// the path errors for a directory; `EFAULT`, `ENOMEM`. Moved without
+/// `CAP_SYS_ADMIN`, set-ID programs run in it as their caller
+/// (`unprivilegedView`): a caller cannot show `/etc` or the loader's
+/// directory from elsewhere to `su`.
 fn sysViewMove(moves_ptr: u64, count: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (count == 0 or count > kview.viewmoves.MAX / 2) return err(.INVAL);
@@ -857,7 +879,7 @@ fn sysViewMove(moves_ptr: u64, count: u64) u64 {
         n += 1;
     }
     if (!has_root) return err(.INVAL);
-    return changeMoves(p, .{ .given = list[0..n] }, true);
+    return changeMoves(p, .{ .given = list[0..n] }, true, unprivilegedView());
 }
 
 /// One pair of `myos_view_move`, at the user address `at`, read into
@@ -918,7 +940,7 @@ fn unmountMoved(p: *proc.Process, target_ptr: u64, flags: u64) ?u64 {
     } else return null;
     if (mayNotMove(p, .sys_admin)) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW | abi.UMOUNT.DETACH) != 0) return err(.INVAL);
-    return changeMoves(p, .{ .without = .{ .at = plain.plain, .detach = flags & abi.UMOUNT.DETACH != 0 } }, false);
+    return changeMoves(p, .{ .without = .{ .at = plain.plain, .detach = flags & abi.UMOUNT.DETACH != 0 } }, false, false);
 }
 
 /// `myos_net(rules, count)` (MyOS's own): narrow what of the network the
@@ -1250,7 +1272,7 @@ const ExecArgs = struct {
     /// The lists at `argv` and `envp` copied; 0, or the system call's
     /// error (then nothing is held).
     noinline fn copy(exec: *ExecArgs, given: *const Path, argv: u64, envp: u64) u64 {
-        var bytes_left: usize = abi.ARG_MAX;
+        var bytes_left: usize = argLimit();
         exec.args = switch (copyStringList(argv, &bytes_left)) {
             .list => |l| l,
             .fail => |e| return e,
@@ -1291,6 +1313,19 @@ const ExecArgs = struct {
     }
 };
 
+/// How many bytes `execve` lets the arguments and the environment take
+/// together (each string with its NUL, and its pointer), as Linux's
+/// `bprm_stack_limits`: a quarter of the caller's stack limit
+/// (`RLIMIT_STACK`), so that the new program has the rest of its stack,
+/// but never under 32 pages (Linux's `ARG_MAX`, which it has always
+/// allowed). At most `abi.ARG_MAX`, 2 MiB, a quarter of the default
+/// limit (Linux allows up to 6 MiB with a larger one).
+fn argLimit() usize {
+    const p = thread.current().process.?;
+    const stack = @atomicLoad(u64, &p.other_limits[abi.RLIMIT.STACK].cur, .monotonic);
+    return @max(@min(stack / 4, abi.ARG_MAX), 32 * 4096);
+}
+
 /// The system call's error for what `proc.execve` said.
 noinline fn execErrno(e: proc.ExecError) u64 {
     return switch (e) {
@@ -1300,6 +1335,7 @@ noinline fn execErrno(e: proc.ExecError) u64 {
         error.Interrupted => err(.INTR),
         error.ReadFailed, error.NotExecutable => err(.NOEXEC),
         error.AccessDenied => err(.ACCES),
+        error.TextBusy => err(.TXTBSY),
     };
 }
 
@@ -1557,8 +1593,9 @@ pub fn rebootCommand(cmd: u32) noreturn {
 /// machine, as Linux's `reboot` gives it -- the magic numbers and the
 /// commands as Linux's, the arguments as Linux reads them (the lower
 /// halves of the registers; `arg` is ignored, as with Linux's RESTART).
-/// User 0 only, as Linux's `CAP_SYS_BOOT` is, until the profiles say
-/// who. What a command cannot be is refused as Linux refuses it: the
+/// Only with `CAP_SYS_BOOT`, as on Linux, and no view
+/// (`mayNotPrivileged`). What a command cannot be is refused as Linux
+/// refuses it: the
 /// permission first, then the magic, then the command.
 fn sysReboot(magic1: u64, magic2: u64, cmd: u64, arg: u64) u64 {
     _ = arg;
@@ -1626,6 +1663,28 @@ fn walkedTries(comptime f: anytype, args: anytype) u64 {
     return @call(.never_inline, f, args ++ .{true});
 }
 
+/// `f(args)` for a call that makes a name where the walk of its path
+/// found nothing (`mkdir`, `symlink`, `mknod`, a socket's `bind`), made
+/// again from a new walk while it gives `STALE` (the directory the walk
+/// found is not the one the path names by the time the name is made: a
+/// directory was renamed or removed and another put at its path, which
+/// is never made in for it), the last time with no move of a directory
+/// beside its walk and the making (`vfs.dirs.movesLock`), when what the
+/// walk found is what the path names.
+fn madeTries(comptime f: anytype, args: anytype) u64 {
+    for (0..TRIES - 1) |_| {
+        const r = @call(.never_inline, f, args);
+        if (r != STALE) return r;
+        vfs.dirs.awaitMoves();
+    }
+    vfs.dirs.movesLock();
+    defer vfs.dirs.movesUnlock();
+    const r = @call(.never_inline, f, args);
+    // (Not so with the moves held off; if it were, the directory is not
+    // the one walked to.)
+    return if (r == STALE) err(.NOENT) else r;
+}
+
 /// What the walk of `given` found, for the VFS; null on the last try of
 /// `walkedTries` (by the path).
 fn answerOf(given: *const Path, by_path: bool) ?*const vfs.Walked {
@@ -1654,6 +1713,9 @@ fn truncateTry(path_ptr: u64, length: u64, by_path: bool) u64 {
         .file => {},
         else => return err(.INVAL),
     }
+    var writer: ?*@import("filemap.zig").FileObject = null;
+    if (truncateWriter(given.text, &writer)) |e| return e;
+    defer if (writer) |fo| @import("filemap.zig").putWriter(fo);
     // (A file of the image: copied to the state first.)
     if (removePrivsAt(given.text, answerOf(&given, by_path))) |e| return e;
     vfs.truncateWalked(given.text, answerOf(&given, by_path), length) catch |e| return changeError(e);
@@ -1667,6 +1729,10 @@ fn truncateTry(path_ptr: u64, length: u64, by_path: bool) u64 {
 /// the directory the walk found (`vfs.mkdirWalked`); its mode and owner
 /// are given after, by its path (the filesystem's `mkdir` takes none).
 fn sysMkdir(dirfd: u64, path_ptr: u64, mode: u64) u64 {
+    return madeTries(mkdirTry, .{ dirfd, path_ptr, mode });
+}
+
+fn mkdirTry(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
@@ -1675,9 +1741,8 @@ fn sysMkdir(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (namedWalked(&given) != .none) return err(.EXIST);
     // The directory is made with its mode and owner in the same change,
     // as Linux does; no separate `setMode` and owner call follows.
-    const cred = credNow();
-    const made_mode = if (thread.current().process) |p| createMode(p, mode) else 0o755;
-    vfs.mkdirWalked(given.text, &given.walked, made_mode, cred.uid[proc.Cred.FS], cred.gid[proc.Cred.FS]) catch |e| return vfsError(e);
+    const made = madeBy(given.text, mode, true, 0o755);
+    vfs.mkdirWalked(given.text, &given.walked, made.mode, made.uid, made.gid) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, true);
     return 0;
 }
@@ -1782,36 +1847,97 @@ fn renamed(old: []const u8, new: []const u8, is_dir: bool) void {
 }
 
 /// `fchmod`: a file's or directory's permission bits, where they are kept
-/// (`/tmp`, myfs, and FAT32's read-only bit); `EROFS` elsewhere. Kept and
-/// reported by `stat`; not enforced between processes: what keeps them
-/// apart is views and rights (`docs/decisions.md`, "User identities").
+/// (`/tmp`, myfs, and FAT32's read-only bit); `EROFS` elsewhere. Kept,
+/// reported by `stat`, and changed by Linux's rule (`cred.chmod`): only
+/// by the owner or a thread with `CAP_FOWNER` (`EPERM`), the set-group-ID
+/// bit dropped for a caller outside the file's group without
+/// `CAP_FSETID`. The rule is decided by the object changed: the open
+/// file's node, a held directory with no rename of a directory beside
+/// (`vfs.dirs.movesLock`), a terminal's node by its number.
 fn sysFchmod(fd: u64, mode: u64) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
-    const bits: u16 = @truncate(mode & 0o7777);
     switch (of.kind) {
         .file => {
-            if (of.generated != null) return err(.ROFS);
+            if (of.generated != null or of.node.ops.set_mode == null) return err(.ROFS);
+            const bits = modeChange(nodeAttrs(&of.node), mode) catch |e| return vfsError(e);
             vfs.setNodeMode(&of.node, bits) catch |e| return vfsError(e);
             if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
             return 0;
         },
         .directory => {
+            vfs.dirs.movesLock();
+            defer vfs.dirs.movesUnlock();
             const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
             defer dir.deinit();
             if (dir.gone) return err(.NOENT);
-            vfs.setMode(dir.text, bits) catch |e| return vfsError(e);
+            vfs.setModeChecked(dir.text, null, chmodDecision(&mode)) catch |e| return byPathError(e);
             kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
             return 0;
         },
+        // The terminal's node in `/dev/pts`, as `chmod` of it (`mesg`).
+        .pty_slave => {
+            const t = kpty.find(of.pty.index) orelse return err(.NOENT);
+            const bits = modeChange(.{ .mode = t.mode, .uid = t.uid, .gid = t.gid }, mode) catch |e| return vfsError(e);
+            return if (kpty.setMode(of.pty.index, bits)) 0 else err(.NOENT);
+        },
         // A socket: taken and not kept. (The .NET runtime sets the bits of
         // its diagnostics socket before binding it. On Linux they become
-        // the bits of the name `bind` makes; here every name is the
-        // owner's alone already, as there is one user.)
+        // the bits of the name `bind` makes; here the name is made with
+        // the umask's.) Its inode is its maker's on Linux, which a socket
+        // here does not keep: every caller is taken for it, so the rule
+        // has nothing to refuse.
         .socket => return 0,
         else => return err(.ROFS),
     }
+}
+
+/// The mode, owner and group of the file of `node`, which a `chmod` or
+/// `chown` of it is decided by; the image's files are user 0's.
+fn nodeAttrs(node: *const vfs.Node) vfs.Attrs {
+    if (vfs.metaOf(node)) |m| return .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
+    return .{ .mode = vfs.modeOfNode(node) orelse 0, .uid = 0, .gid = 0 };
+}
+
+/// The bits a `chmod` to `mode` gives a file that has `now`, by the
+/// calling thread (`cred.chmod`), or `error.NotPermitted`.
+fn modeChange(now: vfs.Attrs, mode: u64) vfs.Error!u16 {
+    const me = thread.current();
+    const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
+    const bits = kcred.chmod(&me.cred, groups, .{ now.uid, now.gid }, @truncate(mode & 0o7777)) catch return error.NotPermitted;
+    return @intCast(bits);
+}
+
+/// `modeChange` to the mode at `mode`, for the VFS to decide by the
+/// object it changes (`vfs.setModeChecked`).
+fn chmodDecision(mode: *const u64) vfs.ModeDecision {
+    return .{ .ctx = mode, .f = struct {
+        fn f(ctx: *const anyopaque, now: vfs.Attrs) vfs.Error!u16 {
+            const m: *const u64 = @ptrCast(@alignCast(ctx));
+            return modeChange(now, m.*);
+        }
+    }.f };
+}
+
+/// `ownerChange` to the user and group at `asked`, for the VFS to decide
+/// by the object it changes (`vfs.setOwnerChecked`).
+fn chownDecision(asked: *const [2]u64) vfs.OwnerDecision {
+    return .{ .ctx = asked, .f = struct {
+        fn f(ctx: *const anyopaque, now: vfs.Attrs) vfs.Error![2]?u32 {
+            const a: *const [2]u64 = @ptrCast(@alignCast(ctx));
+            return ownerChange(.{ now.uid, now.gid }, a[0], a[1]) orelse error.NotPermitted;
+        }
+    }.f };
+}
+
+/// The error number of a change by the path alone, which is never
+/// refused as stale (`vfs.settle`).
+fn byPathError(e: vfs.ChangeError) u64 {
+    return switch (e) {
+        error.Stale => err(.NOENT),
+        else => |other| vfsError(other),
+    };
 }
 
 /// `chmod`, `fchmodat` and `fchmodat2`: the same by path (links followed;
@@ -1819,8 +1945,10 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
 /// the C library's `fchmodat` gets its own: `AT_SYMLINK_NOFOLLOW` (what
 /// is named is not followed if it is a link, and a link is refused,
 /// `EOPNOTSUPP`, as on Linux) and `AT_EMPTY_PATH` (an empty path: the
-/// descriptor itself, as `fchmod`). `ENOENT`, `EROFS`, `EINVAL` for
-/// other flags.
+/// descriptor itself, as `fchmod`). `ENOENT`, `EROFS`, `EPERM` (Linux's
+/// rule, as `fchmod`), `EINVAL` for other flags. The rule is decided by
+/// what the walk found, and the change made only if the name still names
+/// it (`vfs.setModeChecked`).
 fn sysChmod(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
     if (flags & abi.AT_EMPTY_PATH != 0) {
@@ -1840,22 +1968,23 @@ fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, no_follow: bool, by_path: bool
     const what = namedTry(&given, by_path);
     if (what == .none) return missing(given.text, answerOf(&given, by_path));
     if (what == .symlink) return err(.OPNOTSUPP);
-    vfs.setModeWalked(given.text, answerOf(&given, by_path), @truncate(mode & 0o7777)) catch |e| return changeError(e);
+    vfs.setModeChecked(given.text, answerOf(&given, by_path), chmodDecision(&mode)) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
 
 /// The `chown` family: a file's owner and group (`-1` leaves one as it
 /// is), kept where its filesystem keeps them (`/tmp`; `EROFS` elsewhere).
-/// As on Linux: an effective user 0 may give any; another may give its
-/// own file to a group it is in, and nothing else (`EPERM`). Links are
+/// As on Linux: a thread with `CAP_CHOWN` may give any; another may give
+/// its own file to a group it is in, and nothing else (`EPERM`). Links are
 /// followed but by `lchown` and `AT_SYMLINK_NOFOLLOW`. Of what is not a
 /// directory (a file, a device node, a FIFO, a socket), the set-user-ID
 /// bit and the set-group-ID bit (where the group may run it) are cleared,
 /// whoever makes the call (`vfs.withoutSetid`, Linux's `chown_common`),
 /// in the same change as the owner (`vfs.Fs.set_owner`, as Linux's
 /// `notify_change` with `ATTR_UID` and `ATTR_KILL_SUID` together): an
-/// `execve` never finds the new owner with the bits still set.
+/// `execve` never finds the new owner with the bits still set. The rule
+/// is decided by the object changed (`vfs.setOwnerChecked`).
 fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: bool) u64 {
     if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
     if (flags & abi.AT_EMPTY_PATH != 0) {
@@ -1878,9 +2007,8 @@ fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_p
     const what = namedTry(&given, by_path);
     if (what == .none) return missing(given.text, w);
     if (!vfs.isWritableWalked(given.text, w)) return err(.ROFS);
-    const now = vfs.ownerOfWalked(given.text, w) orelse return err(.ROFS);
-    const change = ownerChange(now, uid, gid) orelse return err(.PERM);
-    vfs.setOwnerWalked(given.text, w, change[0], change[1], what != .directory) catch |e| return changeError(e);
+    const asked = [2]u64{ uid, gid };
+    vfs.setOwnerChecked(given.text, w, what != .directory, chownDecision(&asked)) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
 }
@@ -1892,22 +2020,40 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
     switch (of.kind) {
         .file => {
             if (of.generated != null or of.node.ops.set_owner == null) return err(.ROFS);
-            const m = vfs.metaOf(&of.node) orelse return err(.ROFS);
-            const change = ownerChange(.{ m.uid, m.gid }, uid, gid) orelse return err(.PERM);
+            const now = nodeAttrs(&of.node);
+            const change = ownerChange(.{ now.uid, now.gid }, uid, gid) orelse return err(.PERM);
             vfs.setNodeOwner(&of.node, change[0], change[1], true) catch |e| return vfsError(e);
             return 0;
         },
         .directory => {
+            // No rename of a directory meanwhile: the path is the held
+            // directory's from the look to the change.
+            vfs.dirs.movesLock();
+            defer vfs.dirs.movesUnlock();
             const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
             defer dir.deinit();
             if (dir.gone) return err(.NOENT);
             if (!vfs.isWritablePath(dir.text)) return err(.ROFS);
-            const now = vfs.ownerOf(dir.text) orelse return err(.ROFS);
-            const change = ownerChange(now, uid, gid) orelse return err(.PERM);
-            vfs.setOwner(dir.text, change[0], change[1]) catch |e| return vfsError(e);
+            const asked = [2]u64{ uid, gid };
+            vfs.setOwnerChecked(dir.text, null, false, chownDecision(&asked)) catch |e| return byPathError(e);
             return 0;
         },
-        else => return 0, // a pipe's or a socket's: an inode of their own, as on Linux
+        // The terminal's node in `/dev/pts`, as `chown` of it.
+        .pty_slave => {
+            const t = kpty.find(of.pty.index) orelse return err(.NOENT);
+            const change = ownerChange(.{ t.uid, t.gid }, uid, gid) orelse return err(.PERM);
+            return if (kpty.setOwner(of.pty.index, change[0], change[1], true)) 0 else err(.NOENT);
+        },
+        // A pipe's or a socket's: an inode of their own on Linux, its
+        // maker's, which they do not keep here (every caller is taken for
+        // it). Linux's rule is asked all the same, and nothing is kept.
+        .pipe_read, .pipe_write, .pipe_both, .socket => {
+            const cred = credNow();
+            const own = [2]u32{ cred.uid[proc.Cred.FS], cred.gid[proc.Cred.FS] };
+            _ = ownerChange(own, uid, gid) orelse return err(.PERM);
+            return 0;
+        },
+        else => return 0,
     }
 }
 
@@ -1933,9 +2079,34 @@ fn sysUmask(mask: u64) u64 {
     return p.umask.swap(@truncate(mask & 0o777), .acq_rel);
 }
 
-/// The bits a new file or directory of `p` asked for with `mode` gets.
-fn createMode(p: *proc.Process, mode: u64) u16 {
-    return @truncate(mode & 0o7777 & ~@as(u64, p.umask.load(.monotonic)));
+/// The mode and owner a new file (`dir` false) or directory at `path`
+/// asked for with `mode` gets (`cred.made`, Linux's `vfs_prepare_mode`
+/// and `inode_init_owner`): the bits less the calling process's umask (a
+/// directory only `0o1777` of them), the calling thread's filesystem
+/// user, and its filesystem group or, in a set-group-ID directory, that
+/// directory's group (a directory its set-group-ID bit too). A kernel
+/// thread's gets `fallback`.
+fn madeBy(path: []const u8, mode: u64, dir: bool, fallback: u16) vfs.Made {
+    const me = thread.current();
+    const fs_uid = me.cred.uid[proc.Cred.FS];
+    const p = me.process orelse return .{ .mode = fallback, .uid = fs_uid, .gid = me.cred.gid[proc.Cred.FS] };
+    const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
+    const m = kcred.made(&me.cred, groups, parentAttrs(path), @truncate(mode & 0o7777), p.umask.load(.monotonic), dir);
+    return .{ .mode = @intCast(m.mode), .uid = fs_uid, .gid = m.gid };
+}
+
+/// The mode and group of the directory `path` is to be made in, where
+/// its filesystem keeps them; null elsewhere. (Read by its path just
+/// before the file is made: a rename of the directory between the two
+/// gives the file the group the directory had.)
+fn parentAttrs(path: []const u8) ?kcred.Parent {
+    const cut = std.mem.lastIndexOfScalar(u8, path, '/') orelse return null;
+    const dir = if (cut == 0) "/" else path[0..cut];
+    var m: vfs.Meta = undefined;
+    if (vfs.metaAt(dir, &m)) return .{ .mode = m.mode, .gid = m.gid };
+    const mode = vfs.modeOf(dir) orelse return null;
+    const owner = vfs.ownerOf(dir) orelse return .{ .mode = mode, .gid = 0 };
+    return .{ .mode = mode, .gid = owner[1] };
 }
 
 /// A write to a thread's `comm` in `/proc`: its new name, the first 15
@@ -2095,7 +2266,7 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
         // the boot files), else 0.
         0x125e => return if (toUser(arg, @as(i32, @intFromBool(d.ops.write == null)))) 0 else err(.FAULT),
         // `BLKFLSBUF`: the seed's memory given back (`block/seed.zig`), by
-        // user 0 only, as Linux asks `CAP_SYS_ADMIN`; nothing is cached
+        // `CAP_SYS_ADMIN` only, as on Linux; nothing is cached
         // for another device.
         0x1261 => return if (seedMayNotFree()) |e| e else blk: {
             _ = seed_dev.giveBack(d);
@@ -2169,9 +2340,10 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
 }
 
 /// Whether a terminal opened for reading (`readable`), or not, may become
-/// the caller's controlling terminal: only one open for reading, or by a
-/// thread with `CAP_SYS_ADMIN` (Linux's `tiocsctty` and
-/// `tty_open_proc_set_tty`).
+/// the caller's controlling terminal by `TIOCSCTTY`: only one open for
+/// reading, or by a thread with `CAP_SYS_ADMIN` (Linux's `tiocsctty`).
+/// Opening one makes it the controlling terminal only if it is open for
+/// reading, whatever the capabilities (`tty_open_proc_set_tty`).
 fn cttyReadable(readable: bool) bool {
     return readable or kcred.capable(&thread.current().cred, .sys_admin);
 }
@@ -2273,7 +2445,7 @@ fn openPeer(t: *kpty.Pty, flags: u64) u64 {
             error.Locked => err(.IO),
         };
     };
-    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t, false, cttyReadable(flags & abi.O.ACCMODE != abi.O.WRONLY)) catch {};
+    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t, false, flags & abi.O.ACCMODE != abi.O.WRONLY) catch {};
     var opened: OpenFile = .{ .kind = .pty_slave, .pty = t, .writable = true };
     return installOpened(p, "", flags, &opened);
 }
@@ -2582,8 +2754,25 @@ fn isOpen(fd: u64) bool {
 /// names something else. `ENOENT`, `EMFILE`, `ENOMEM`, and what `Path.from`
 /// says.
 fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+    if (comptime build_options.is_test) if (lockedOpenForced()) return openAtAgain(dirfd, ptr, flags, mode, true);
     const r = @call(hot_call, openAtOnce, .{ dirfd, ptr, flags, mode, false });
-    return if (r == AGAIN) openAtAgain(dirfd, ptr, flags, mode) else r;
+    return if (r == AGAIN) openAtAgain(dirfd, ptr, flags, mode, false) else r;
+}
+
+/// How many `openat` calls came to the last try, with the moves of
+/// directories held off (`openAtAgain`). Read by tests.
+pub var locked_opens: std.atomic.Value(u64) = .init(0);
+
+/// In the test kernel: how many of the next `openat` calls have every try
+/// but the last turned back (`AGAIN`) before they are made, so that the
+/// last try is seen to open what it is to (set by tests).
+pub var force_locked_opens: std.atomic.Value(u32) = .init(0);
+
+/// One of `force_locked_opens` taken, if any is left.
+fn lockedOpenForced() bool {
+    var left = force_locked_opens.load(.monotonic);
+    while (left != 0) left = force_locked_opens.cmpxchgWeak(left, left - 1, .monotonic, .monotonic) orelse return true;
+    return false;
 }
 
 /// `sysOpenAt`, once: its result, or `AGAIN` if it is to be made again
@@ -2619,13 +2808,16 @@ fn openAtOnce(dirfd: u64, ptr: u64, flags: u64, mode: u64, comptime sure: bool) 
     return r;
 }
 
-noinline fn openAtAgain(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+/// `sysOpenAt` made again; `forced`: every try but the last is taken to
+/// be turned back, unmade (`force_locked_opens`).
+noinline fn openAtAgain(dirfd: u64, ptr: u64, flags: u64, mode: u64, forced: bool) u64 {
     var tries: u8 = 0;
     while (tries < Path.AGAIN_TRIES) : (tries += 1) {
         vfs.dirs.awaitMoves();
-        const r = openAtOnce(dirfd, ptr, flags, mode, false);
+        const r = if (forced) AGAIN else openAtOnce(dirfd, ptr, flags, mode, false);
         if (r != AGAIN) return r;
     }
+    _ = locked_opens.fetchAdd(1, .monotonic);
     return openAtOnce(dirfd, ptr, flags, mode, true);
 }
 
@@ -2730,12 +2922,15 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
             opened.readable = reads;
             opened.writable = writes;
             opened.append = flags & abi.O.APPEND != 0;
+            if (writes) if (startWriting(opened)) |e| return e;
             if (flags & abi.O.TRUNC != 0 and writes) {
                 if (removePrivs(&opened.node)) |e| {
+                    open_file.stopWriting(opened);
                     vfs.release(&opened.node);
                     return e;
                 }
                 vfs.truncate(&opened.node, 0) catch |e| {
+                    open_file.stopWriting(opened);
                     vfs.release(&opened.node);
                     return vfsError(e);
                 };
@@ -2806,28 +3001,30 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
     const failed: ?u64 = switch (what) {
         .symlink => err(.LOOP),
-        .none => openCreated(p, path, &given.walked, flags, mode, directory_wanted, &opened),
+        .none => openCreated(path, &given.walked, flags, mode, directory_wanted, sure, &opened),
         .directory => openDirectory(path, &given.walked, access, sure, &opened),
         .node => |n| if (directory_wanted) err(.NOTDIR) else openNode(path, n, flags, &opened),
         // A socket's name is not opened: it is connected to (Linux's error).
         .socket => err(.NXIO),
         .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, &opened),
         .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, path, access, &opened),
-        .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, &opened),
-        .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, null, flags, &opened),
+        .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, sure, &opened),
+        .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, null, flags, sure, &opened),
     };
     if (failed) |e| return e;
     return installOpened(p, path, flags, &opened);
 }
 
-/// `openNamed` of a path that names nothing: made with `O_CREAT`.
-noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.Walked, flags: u64, mode: u64, directory_wanted: bool, opened: *OpenFile) ?u64 {
+/// `openNamed` of a path that names nothing: made with `O_CREAT`. `AGAIN`
+/// if the directory the walk found is not the one the path names by the
+/// time the file is made (`vfs.createAs`' `error.Stale`), unless the
+/// caller keeps directories where they are (`sure`).
+noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64, mode: u64, directory_wanted: bool, sure: bool, opened: *OpenFile) ?u64 {
     if (flags & abi.O.CREAT == 0) return missing(path, walked);
     if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
     const access = flags & abi.O.ACCMODE;
     var made = true;
-    opened.node = vfs.createAs(path, walked, madeAs(p, mode)) catch |e| switch (e) {
-        // Another thread made it between the look and now.
+    opened.node = vfs.createAs(path, walked, madeBy(path, mode, false, 0o644)) catch |e| switch (e) {
         // Another thread made it between the look and now: opened as it
         // is, its mode and owner the other's (as on Linux).
         error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else blk: {
@@ -2835,20 +3032,16 @@ noinline fn openCreated(p: *proc.Process, path: []const u8, walked: *const vfs.W
             made = false;
             break :blk vfs.lookup(path) orelse return err(.NOENT);
         },
-        else => return vfsError(e),
+        // (Not so on the last try, with the moves held off.)
+        error.Stale => return if (sure) err(.NOENT) else AGAIN,
+        else => |other| return vfsError(other),
     };
     opened.readable = access != abi.O.WRONLY;
     opened.writable = access != abi.O.RDONLY;
     opened.append = flags & abi.O.APPEND != 0;
+    if (opened.writable) if (startWriting(opened)) |e| return e;
     if (made) kinotify.notify(path, kinotify.IN.CREATE, 0, false);
     return null;
-}
-
-/// The mode and owner a file `p` makes gets: `mode` less the umask, and
-/// the filesystem IDs of the calling thread.
-fn madeAs(p: *proc.Process, mode: u64) vfs.Made {
-    const cred = credNow();
-    return .{ .mode = createMode(p, mode), .uid = cred.uid[proc.Cred.FS], .gid = cred.gid[proc.Cred.FS] };
 }
 
 /// `openNamed` of a directory: for reading only. The open file holds
@@ -2891,19 +3084,20 @@ noinline fn openNode(path: []const u8, node: devices.Node, flags: u64, opened: *
 
 /// `openNode` of a block device: its bytes (`devnode.zig`), by whichever
 /// node names its number, `/dev`'s or one `mknod` made anywhere. Written
-/// only by user 0 (`EACCES`), only a device that can be (`EROFS`), and
+/// only with `CAP_DAC_OVERRIDE` and no view (`EACCES`), only a device
+/// that can be (`EROFS`), and
 /// only while no volume is open on it or on its disk or partitions
-/// (`EBUSY`, `devnode.busy`).
+/// (`EBUSY`, `devnode.claimWrite`), which then is not mounted until it
+/// is closed.
 fn openBlock(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
     const d = devnode.byNumber(rdev) orelse return err(.NXIO);
     const access = flags & abi.O.ACCMODE;
     if (access != abi.O.RDONLY) {
         if (mayNotPrivileged(.dac_override) != null) return err(.ACCES);
         if (d.ops.write == null) return err(.ROFS);
-        if (devnode.busy(d)) return err(.BUSY);
+        opened.node = devnode.claimWrite(d) orelse return err(.BUSY);
         opened.writable = true;
-    }
-    opened.node = devnode.node(d);
+    } else opened.node = devnode.node(d);
     opened.readable = access != abi.O.WRONLY;
     return null;
 }
@@ -2955,7 +3149,7 @@ noinline fn openPts(n: u32, flags: u64, opened: *OpenFile) ?u64 {
     opened.kind = .pty_slave;
     opened.pty = t;
     opened.writable = true;
-    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t, false, cttyReadable(flags & abi.O.ACCMODE != abi.O.WRONLY)) catch {};
+    if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t, false, flags & abi.O.ACCMODE != abi.O.WRONLY) catch {};
     return null;
 }
 
@@ -3039,8 +3233,11 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
 ///
 /// `walked`: the path was found to name a file of its filesystem by its
 /// walk, whose node is asked for by what the walk found (null if it was
-/// removed just now); null: what it names is asked (`fileAt`).
-noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, opened: *OpenFile) ?u64 {
+/// removed just now); null: what it names is asked (`fileAt`). `AGAIN` if
+/// the node was asked for by the path and the directory the walk found
+/// the file in is not the one the path names by then (`vfs.lookupStill`),
+/// unless the caller keeps directories where they are (`sure`).
+noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, sure: bool, opened: *OpenFile) ?u64 {
     const access = flags & abi.O.ACCMODE;
     // A file of the image, under the state laid over it, is copied to the
     // state first (its data too, unless it is to be emptied); after that,
@@ -3052,7 +3249,11 @@ noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, o
             w = null;
         };
     }
-    opened.node = (if (w) |found| vfs.lookupWalked(path, found) else fileAt(path)) orelse return err(.NOENT);
+    const node = if (w) |found| (vfs.lookupStill(path, found) catch {
+        // (Not so on the last try, with the moves held off.)
+        return if (sure) err(.NOENT) else AGAIN;
+    }) else fileAt(path);
+    opened.node = node orelse return err(.NOENT);
     if (access != abi.O.RDONLY and !vfs.isWritable(&opened.node)) {
         vfs.release(&opened.node);
         return err(.ROFS);
@@ -3060,17 +3261,48 @@ noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, o
     opened.readable = access != abi.O.WRONLY;
     opened.writable = access != abi.O.RDONLY;
     opened.append = flags & abi.O.APPEND != 0;
+    if (opened.writable) if (startWriting(opened)) |e| return e;
     if (flags & abi.O.TRUNC != 0 and opened.writable) {
         if (removePrivs(&opened.node)) |e| {
+            open_file.stopWriting(opened);
             vfs.release(&opened.node);
             return e;
         }
         vfs.truncate(&opened.node, 0) catch |e| {
+            open_file.stopWriting(opened);
             vfs.release(&opened.node);
             return vfsError(e);
         };
         kinotify.notify(path, kinotify.IN.MODIFY, 0, false);
     }
+    return null;
+}
+
+/// For `truncate` by a path: the file at `path` one of its writers while
+/// it is cut (`filemap.writerOf`, into `writer`), before anything of it
+/// changes; `ETXTBSY` while a program runs from it, as on Linux. Null to
+/// go on.
+fn truncateWriter(path: []const u8, writer: *?*@import("filemap.zig").FileObject) ?u64 {
+    const node = vfs.lookup(path) orelse return null; // (gone: the cut says so)
+    defer vfs.release(&node);
+    writer.* = @import("filemap.zig").writerOf(&node) catch |e| return switch (e) {
+        error.TextBusy => err(.TXTBSY),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    return null;
+}
+
+/// `opened`, a file being opened for writing, one of its file's writers
+/// (`open_file.startWriting`): `ETXTBSY` while a program runs from it, and
+/// then its node let go.
+fn startWriting(opened: *OpenFile) ?u64 {
+    open_file.startWriting(opened) catch |e| {
+        vfs.release(&opened.node);
+        return switch (e) {
+            error.TextBusy => err(.TXTBSY),
+            error.OutOfMemory => err(.NOMEM),
+        };
+    };
     return null;
 }
 
@@ -3081,6 +3313,7 @@ fn installOpened(p: *proc.Process, path: []const u8, flags: u64, opened: *OpenFi
     // is told to watchers by it (`inotify`), and its closing too.
     if (opened.kind == .file and opened.writable and opened.generated == null and opened.comm_target == null) {
         opened.path = heap.allocator.dupe(u8, path) catch {
+            open_file.stopWriting(opened);
             vfs.release(&opened.node);
             return err(.NOMEM);
         };
@@ -3088,6 +3321,7 @@ fn installOpened(p: *proc.Process, path: []const u8, flags: u64, opened: *OpenFi
 
     // Allocated before the table is locked, and freed again if it is full.
     const of = heap.allocator.create(OpenFile) catch {
+        open_file.stopWriting(opened);
         if (opened.kind == .file and opened.generated == null) vfs.release(&opened.node);
         if (opened.kind == .pty_master) kpty.closeMaster(opened.pty);
         if (opened.kind == .pty_slave) kpty.closeSlave(opened.pty);
@@ -3944,13 +4178,17 @@ fn sysSymlink(target_ptr: u64, dirfd: u64, path_ptr: u64) u64 {
         error.TooLong => err(.NAMETOOLONG),
     }];
     if (target.len == 0) return err(.NOENT);
+    return madeTries(symlinkTry, .{ target, dirfd, path_ptr });
+}
+
+fn symlinkTry(target: []const u8, dirfd: u64, path_ptr: u64) u64 {
     var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
     if (nameTaken(namedWalked(&given))) return err(.EXIST);
-    vfs.symlinkWalked(given.text, &given.walked, target) catch |e| return vfsError(e);
+    vfs.symlinkWalked(given.text, &given.walked, target) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
 }
@@ -4106,6 +4344,9 @@ fn statPath(dirfd: u64, path_ptr: u64, flags: u64, out: *abi.Stat, comptime sure
     defer given.deinit();
     if (given.walked.object) return statObject(&given, out);
     const r = statNamed(&given, flags, out);
+    // (`AGAIN` from what was found: not so on the last try, with the
+    // moves held off.)
+    if (sure and r == AGAIN) return err(.NOENT);
     if (r) |e| if (!sure and (e == err(.NOENT) or e == err(.NOTDIR)) and given.movedSince()) return AGAIN;
     return r;
 }
@@ -4206,11 +4447,14 @@ noinline fn statExeInto(path: []const u8, out: *abi.Stat) ?u64 {
 /// `stat` of the file at `path`, which `walked` is of: by the handle the
 /// cache of names kept, with no node made where its filesystem can
 /// (`vfs.statFile`: on myfs, no lock of the volume's), else by its node;
-/// nothing is walked again either way.
+/// nothing is walked again either way. `AGAIN` where the file was asked
+/// for by the path and the directory the walk found it in is not the one
+/// the path names by then (`vfs.FileFound.stale`).
 noinline fn statNamedFile(path: []const u8, walked: *const vfs.Walked, out: *abi.Stat) ?u64 {
     var fm: vfs.FileMeta = undefined;
     switch (vfs.statFile(path, walked, &fm)) {
         .none => return err(.NOENT),
+        .stale => return AGAIN,
         .meta => statOfMeta(fm.size, &fm.meta, out),
         .node => |node| {
             defer vfs.release(&node);
@@ -4256,11 +4500,15 @@ noinline fn statLinkInto(path: []const u8, walked: ?*const vfs.Walked, out: *abi
 /// a FIFO, a socket's name (bound by nobody: connecting is refused), a
 /// character or block device's node of number `dev` (Linux's encoding,
 /// as `stat` gives it), or a regular file. A node opens the device of its
-/// number wherever it is (`openNode`), so making one needs an effective
-/// user 0 and no view (`EPERM`, Linux's `CAP_MKNOD`): one made inside a
+/// number wherever it is (`openNode`), so making one needs `CAP_MKNOD`
+/// (as Linux) and no view (`EPERM`): one made inside a
 /// view would reach what the view hides. `EEXIST`, `EROFS` where nothing
 /// can be made, `EINVAL` for another type.
 fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
+    return madeTries(mknodTry, .{ dirfd, path_ptr, mode, dev });
+}
+
+fn mknodTry(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
     var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
         .path => |p| p,
         .fail => |e| return e,
@@ -4272,10 +4520,10 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
     const special: Special = switch (mode & S_IFMT) {
         // A regular file, as `open` with `O_CREAT | O_EXCL` makes one.
         0, 0o100000 => {
-            const node = if (thread.current().process) |p|
-                vfs.createAs(given.text, &given.walked, madeAs(p, mode)) catch |e| return vfsError(e)
+            const node = if (thread.current().process != null)
+                vfs.createAs(given.text, &given.walked, madeBy(given.text, mode, false, 0o644)) catch |e| return changeError(e)
             else
-                vfs.createWalked(given.text, &given.walked) catch |e| return vfsError(e);
+                vfs.createWalked(given.text, &given.walked) catch |e| return changeError(e);
             vfs.release(&node);
             kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
             return 0;
@@ -4290,9 +4538,8 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
         },
         else => return err(.INVAL),
     };
-    const cred = credNow();
-    const made_mode = if (thread.current().process) |p| createMode(p, mode) else 0o644;
-    vfs.makeFifoWalked(given.text, &given.walked, special.word, made_mode, cred.uid[proc.Cred.FS], cred.gid[proc.Cred.FS]) catch |e| return vfsError(e);
+    const made = madeBy(given.text, mode, false, 0o644);
+    vfs.makeFifoWalked(given.text, &given.walked, special.word, made.mode, made.uid, made.gid) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
 }
@@ -4300,8 +4547,8 @@ fn sysMknod(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
 /// `access`, `faccessat` and `faccessat2`: files can be read; written
 /// where their filesystem can be (`EROFS` elsewhere); run if their mode
 /// has an execute bit (`EACCES` otherwise, as on Linux even for root).
-/// Permissions are not enforced between users (`sysFchmod`), so only that
-/// bit is looked at. `ENOENT`, `EINVAL`
+/// The read and write bits are not yet looked at for another user (the
+/// walk and `open` do not check them), so only that bit is. `ENOENT`, `EINVAL`
 /// for an unknown mode.
 fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (mode & ~@as(u64, abi.ACCESS.R_OK | abi.ACCESS.W_OK | abi.ACCESS.X_OK) != 0) return err(.INVAL);
@@ -4501,16 +4748,16 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     // In a view: what it hides is not listed (`view.zig`).
     const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
     // The directory as it is named now (the listing goes by its path,
-    // and a call takes one path for all it lists); a removed one lists
-    // as the empty directory it was (Linux: empty, not `ENOENT`). A path
-    // longer than `PATH_MAX` (a directory renamed into a deep tree) from
-    // the heap.
+    // and a call takes one path for all it lists); a removed one has
+    // nothing, not "." either (Linux's `ENOENT`). A path longer than
+    // `PATH_MAX` (a directory renamed into a deep tree) from the heap.
     const now: DirText = if (vfs.dirs.copy(of.dir.?, room.text)) |c|
         .{ .storage = &.{}, .text = c.text, .gone = c.gone, .seen = c.seen }
     else
         DirText.of(of.dir.?) orelse return err(.NOMEM);
     defer now.deinit();
-    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = if (now.gone) &.{} else extraEntries(now.text), .view = v, .child = room.child, .gone = now.gone };
+    if (now.gone) return err(.NOENT);
+    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child };
     var position = open_file.getOffset(of);
     var done: u64 = 0;
     // A batch at a time (`Records`): the filesystem fills the records
@@ -4589,9 +4836,6 @@ const Records = struct {
     /// The caller's view, and room for an entry's path to ask it with.
     view: ?*kview.View,
     child: []u8,
-    /// The directory was removed: it lists "." and ".." only, nothing of
-    /// the filesystem (`batch`).
-    gone: bool = false,
     /// A record of the batch waits for its type (`DT_LATER`).
     special: bool = false,
 
@@ -4613,10 +4857,6 @@ const Records = struct {
             if (!r.add(e.name, e.type, entryIno(r.dir, e.name), position.* + 1)) return true;
             position.* += 1;
         }
-        // A removed directory lists "." and ".." only: its path names
-        // nothing now, and asking the filesystem by it would list another
-        // directory that may have been made where it was.
-        if (r.gone) return false;
         var cookie = position.* - LIST_BASE;
         var l: vfs.List = .{ .ctx = r, .take = take, .name_buf = name_buf, .stage = r.stage };
         vfs.list(r.dir, &cookie, &l);
@@ -6071,31 +6311,33 @@ fn unixBind(u: *kunix.Unix, addr: u64, len: u64) u64 {
             };
             return 0;
         },
-        .path => |name| {
-            var given = switch (Path.fromGiven(CWD, name.slice(), false)) {
-                .path => |p| p,
-                .fail => |e| return e,
-            };
-            defer given.deinit();
-            if (namedWalked(&given) != .none) return err(.ADDRINUSE);
-            // The directory it is to be in has to be there, whatever kind
-            // of filesystem that would be.
-            const slash = std.mem.lastIndexOfScalar(u8, given.text, '/') orelse 0;
-            const parent = if (slash == 0) "/" else given.text[0..slash];
-            if (named(parent) != .directory) return err(.NOENT);
-            if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
-            const id = Special.socket(kunix.newId()).word;
-            const cred = credNow();
-            const made_mode = if (thread.current().process) |p| createMode(p, 0o777) else 0o777;
-            vfs.makeFifoWalked(given.text, &given.walked, id, made_mode, cred.uid[proc.Cred.FS], cred.gid[proc.Cred.FS]) catch |e| return vfsError(e);
-            kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
-            kunix.bind(u, name, id, null) catch {
-                vfs.unlink(given.text) catch {};
-                return err(.INVAL);
-            };
-            return 0;
-        },
+        .path => |name| return madeTries(bindPathTry, .{ u, &name }),
     }
+}
+
+/// `unixBind` of a path: its entry made, as `madeTries` makes it.
+fn bindPathTry(u: *kunix.Unix, name: *const kunix.Name) u64 {
+    var given = switch (Path.fromGiven(CWD, name.slice(), false)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer given.deinit();
+    if (namedWalked(&given) != .none) return err(.ADDRINUSE);
+    // The directory it is to be in has to be there, whatever kind
+    // of filesystem that would be.
+    const slash = std.mem.lastIndexOfScalar(u8, given.text, '/') orelse 0;
+    const parent = if (slash == 0) "/" else given.text[0..slash];
+    if (named(parent) != .directory) return err(.NOENT);
+    if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
+    const id = Special.socket(kunix.newId()).word;
+    const made = madeBy(given.text, 0o777, false, 0o777);
+    vfs.makeFifoWalked(given.text, &given.walked, id, made.mode, made.uid, made.gid) catch |e| return changeError(e);
+    kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
+    kunix.bind(u, name.*, id, null) catch {
+        vfs.unlink(given.text) catch {};
+        return err(.INVAL);
+    };
+    return 0;
 }
 
 /// Where a `connect` or a `sendto` of the Unix domain is to go: the
@@ -7955,13 +8197,16 @@ fn sysClockGetTime(clock: u64, ptr: u64) u64 {
 }
 
 /// `clock_getres`: how fine a clock is, into the `timespec` at `ptr`
-/// (null: only whether there is such a clock). Every clock here is read
-/// from the one source, the coarse ones too: 1 ns, as Linux says of its
-/// high-resolution clocks.
+/// (null: only whether there is such a clock). 1 ns, as Linux says of its
+/// high-resolution clocks; for the coarse ones the length of a timer
+/// tick, as Linux says of them (they are read from the one source here
+/// too, finer than that: what is said is what a program may count on).
 fn sysClockGetRes(clock: u64, ptr: u64) u64 {
     _ = clockNanos(clock) orelse return err(.INVAL);
     if (ptr == 0) return 0;
-    return if (toUser(ptr, abi.TimeSpec{ .sec = 0, .nsec = 1 })) 0 else err(.FAULT);
+    const coarse = clock == abi.CLOCK.REALTIME_COARSE or clock == abi.CLOCK.MONOTONIC_COARSE;
+    const res: abi.TimeSpec = .{ .sec = 0, .nsec = if (coarse) @intCast(timer.NS_PER_TICK) else 1 };
+    return if (toUser(ptr, res)) 0 else err(.FAULT);
 }
 
 /// `time`: seconds of the real-time clock, also stored at `tloc` if that
@@ -8541,8 +8786,9 @@ fn sysPrlimit(pid: u64, resource_arg: u64, new: u64, old: u64) u64 {
 }
 
 /// `kill`: send `sig` to the process `pid`; to a process group for 0 (the
-/// caller's) or a negative `pid`; to every process but init for -1, the
-/// caller last. Only to a process the calling thread may signal
+/// caller's) or a negative `pid`; to every process but init and the
+/// caller for -1 (`ESRCH` if there is none). Only to a process the
+/// calling thread may signal
 /// (`proc.maySignalLocked`: Linux's rule of users, `SIGCONT` within the
 /// session): `EPERM` for one it may not, and for a group of which it may
 /// signal none; for -1 those are left out. Signal 0 only checks that it
@@ -8553,10 +8799,10 @@ fn sysKill(pid_arg: u64, sig: u64) u64 {
     if (sig > abi.NSIG) return err(.INVAL);
     const pid: i64 = @as(i32, @truncate(@as(i64, @bitCast(pid_arg))));
     if (pid == -1) {
-        // Everyone but init and the caller; then the caller too.
-        _ = proc.signalAll(@intCast(sig), p);
-        if (sig != 0) proc.signalProcess(p, @intCast(sig));
-        return 0;
+        // Everyone but init and the caller, as Linux's
+        // `kill_something_info`: `ESRCH` if there was nobody to try, else 0
+        // (one that may not be signalled is left out, not an error).
+        return if (proc.signalAll(@intCast(sig), p) == 0) err(.SRCH) else 0;
     }
     // A process group: the caller's for 0.
     if (pid <= 0) {
@@ -8840,8 +9086,9 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
     const me = thread.current();
     if (me.process == null) return err(.NOSYS);
     const size: u32 = @truncate(size_arg);
-    if (size > kcred.NGROUPS_MAX) return err(.INVAL);
+    // The privilege first, then the size, as Linux asks them.
     if (!kcred.capable(&me.cred, .setgid)) return err(.PERM);
+    if (size > kcred.NGROUPS_MAX) return err(.INVAL);
     const ids = heap.allocator.alloc(u32, size) catch return err(.NOMEM);
     var owned = true;
     defer if (owned) heap.allocator.free(ids);
@@ -8874,8 +9121,8 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// set-group-ID bits of its files count for nothing at `execve`, and
 /// `/proc/mounts` says `nosuid`), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
-/// looked at. Only for user 0 seeing the whole filesystem (`EPERM`; Linux
-/// needs `CAP_SYS_ADMIN`): mounts are seen by every process, so one in a
+/// looked at. Only with `CAP_SYS_ADMIN` (as Linux) and no view (`EPERM`):
+/// mounts are seen by every process, so one in a
 /// view (`view.zig`) could change what others see. `ENOTBLK` for a source
 /// that is no block device's node, `ENOENT` for none there, `ENXIO` for
 /// a node of a number no device has, `EBUSY` for a device or

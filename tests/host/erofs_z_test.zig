@@ -410,6 +410,25 @@ fn ran(dir: std.Io.Dir, argv: []const []const u8, required: bool) !?bool {
     return true;
 }
 
+/// A tool missing: in CI, which installs erofs-utils (`scripts/ci-debs.sh`),
+/// a failure, said, for a skip there is a check that never ran; elsewhere a
+/// skip, counted in the summary and quiet (a passing run writes nothing to
+/// stderr: `docs/testing.md`).
+fn missing(tool: []const u8) anyerror {
+    const ci = std.testing.environ.containsUnempty(gpa, "CI") catch false;
+    if (!ci) return error.SkipZigTest;
+    std.debug.print("{s}: not installed, though CI installs erofs-utils\n", .{tool});
+    return error.ToolMissing;
+}
+
+/// Whether the images of `argv` have blocks smaller than a page (`-b`).
+fn subPageBlocks(argv: []const []const u8) bool {
+    for (argv) |a| {
+        if (std.mem.eql(u8, a, "-b")) return true;
+    }
+    return false;
+}
+
 fn writeTree(tmp: *std.testing.TmpDir) !void {
     const io = std.testing.io;
     try tmp.dir.createDirPath(io, "tree");
@@ -445,11 +464,11 @@ test "Linux's mkfs.erofs -zlz4 and -zlz4hc: every file reads back as its source"
     var images: usize = 0;
     for (cases, 0..) |argv, i| {
         _ = tmp.dir.deleteFile(io, "z.img") catch {};
-        // No mkfs.erofs on this host: skipped, quietly (a passing run
-        // writes nothing to stderr: `docs/testing.md`).
-        const ok = (try ran(tmp.dir, argv, i < 2)) orelse return error.SkipZigTest;
+        // No mkfs.erofs on this host: `missing`.
+        const ok = (try ran(tmp.dir, argv, i < 2)) orelse return missing("mkfs.erofs");
         if (!ok) {
-            // The first two are what every mkfs.erofs with LZ4 does.
+            // The first two are what every mkfs.erofs with LZ4 does; the
+            // others ask for what an older one may not have.
             if (i < 2) return error.ToolFailed;
             continue;
         }
@@ -459,12 +478,17 @@ test "Linux's mkfs.erofs -zlz4 and -zlz4hc: every file reads back as its source"
         // header or indexes after their inodes (seen 2026-12-07, `-b
         // 1024`: the next inode stands where the header should), and its
         // fsck.erofs ends with SIGSEGV on such an image; 1.9.4 writes
-        // them whole.
+        // them whole. That crash, on such an image, is the one image not
+        // read; fsck.erofs refusing any image, or crashing on another,
+        // fails the test.
         if (i >= 2) {
             _ = tmp.dir.deleteTree(io, "chk") catch {};
-            // (Not taken: not read, and nothing said, as for a pass.)
-            const taken = (ran(tmp.dir, &.{ "fsck.erofs", "--extract=chk", "z.img" }, false) catch false) orelse false;
-            if (!taken) continue;
+            const taken = ran(tmp.dir, &.{ "fsck.erofs", "--extract=chk", "z.img" }, true) catch |e| {
+                if (e == error.ToolCrashed and subPageBlocks(argv)) continue;
+                std.debug.print("{s} {s}: fsck.erofs crashed on the image\n", .{ argv[1], argv[2] });
+                return e;
+            } orelse return missing("fsck.erofs");
+            if (!taken) return error.ToolFailed;
         }
         images += 1;
         const bytes = try tmp.dir.readFileAlloc(io, "z.img", gpa, .unlimited);
@@ -527,7 +551,7 @@ test "Linux's fsck.erofs accepts what mkerofs compresses and extracts it as it w
             // smaller than a page; 1.9.4 takes the same images.
             if (e == error.ToolCrashed and o.block_size != 4096) continue;
             return e;
-        }) orelse return error.SkipZigTest; // no fsck.erofs on this host: skipped, quietly
+        }) orelse return missing("fsck.erofs");
         if (!ok) {
             std.debug.print("options: {any}\n", .{o});
             return error.ToolFailed;

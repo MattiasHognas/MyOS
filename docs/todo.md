@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, split into FS-107 to FS-113)
+- A file is an object, not its path (FS-52, FS-109, FS-110, FS-111, FS-112, FS-113)
 - `dpkg` and `apt` on that tree (PROG-1)
 - Debian installed from MyOS's prompt (PROG-19)
 - What meets at the page cache's lock and the scheduler's before the storage benchmarks start (IO-20)
@@ -227,7 +227,7 @@ Next free id: IO-21
 
 ## Storage and filesystems
 
-Next free id: FS-114
+Next free id: FS-120
 
 *Planned*
 
@@ -277,9 +277,11 @@ Next free id: FS-114
     directory, a link and a FIFO by the handle the walk found (#149), a
     directory made with its mode and owner in the one change (#150),
     and a FIFO, a socket's name and a device node made with theirs in
-    the one change (#151). The rest is split into tasks, each a pull
-    request of its own that leaves every test passing: FS-107 to
-    FS-113, below.
+    the one change (#151), a name looked up by its directory's handle
+    (#152), and `statfs`, the error of a missing path and `readlink` by
+    the walk's answer (#153). The rest is split into tasks, each a pull
+    request of its own that leaves every test passing: FS-109, FS-110,
+    FS-111, FS-112 and FS-113.
   - *Done when*: no call asks a filesystem by a path after its walk, a
     host test races `rename` against `unlinkat` and `openat` through a
     descriptor, the names' benchmarks are measured before and after,
@@ -290,29 +292,26 @@ Next free id: FS-114
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
 - [ ] **FS-109 The calls after the walk act on what they found, and on
-  a directory that is no more**: if a directory above is renamed
-  between the walk and the call, `stat` and `open` are made again from
-  their walk (`syscall.statPath`, `openAtOnce`), and the other calls
-  through a held directory are not (`ENOENT` once, where Linux acts on
-  what the walk found); a file opened for writing or cut short (`open`
-  with `O_TRUNC`, `truncate`) is found by the path after the walk
-  (`vfs.prepareWrite`, `actOn`), the name looked at again by the VFS,
-  not by the filesystem under its lock. And a listing of a removed
-  directory is `ENOENT` (Linux: empty), while `fchmod`, `fchown`,
-  `fsync` and `utimensat` on its descriptor go by the path it has now,
-  and are `ENOENT` once it is removed (Linux acts on the directory that
-  is no more). All of them act on what the walk found. Where:
-  `syscall.zig` (`statPath`, `openAtOnce`, and the `getdents`,
-  `fchmod`, `fchown`, `fsync`, `utimensat` calls), `vfs.zig`
-  (`prepareWrite`, `actOn`). *Done when*: those calls act on the walk's
-  answer and on the directory's object, a host test races `rename`
-  against `unlinkat` and `openat` through a descriptor, and a listing
-  of a removed directory is empty. (The empty listing is done. Still
-  open: how `fchmod`, `fchown` and `utimensat` act on the object of a
-  directory that is no more -- a removed `vfs.Dir` keeps only a `last`
-  stat snapshot, not live mode, owner or times -- and how
-  `vfs.prepareWrite`/`actOn` look the name up again from the walk's
-  answer rather than the filesystem under its lock.)
+  a directory that is no more**: `stat`, `open`, and the calls that make
+  a name (`mkdir`, `symlink`, `mknod`, a socket's `bind`) act in the
+  directory the walk found or are walked again, the last time with no
+  move of a directory beside them ([decisions](decisions.md)). Left:
+  the other calls through a held directory are not made again when a
+  directory above is renamed between the walk and the call (`ENOENT`
+  once, where Linux acts on what the walk found); a file opened for
+  writing or cut short (`open` with `O_TRUNC`, `truncate`) is found by
+  the path after the walk, the name looked at again by the VFS, not by
+  the filesystem under its lock (`vfs.prepareWrite`, `actOn`); and
+  `fchmod`, `fchown`, `fsync` and `utimensat` on the descriptor of a
+  directory go by the path it has now, and are `ENOENT` once it is
+  removed, where Linux acts on the directory that is no more (a removed
+  `vfs.Dir` keeps only what `stat` said of it, not its mode, owner or
+  times to change). Where: `syscall.zig` (the `fchmod`, `fchown`,
+  `fsync`, `utimensat` calls, and the calls through a held directory
+  that are not walked again), `vfs.zig` (`prepareWrite`, `actOn`).
+  *Done when*: those calls act on the walk's answer and on the
+  directory's object, and a host test races `rename` against
+  `unlinkat` and `openat` through a descriptor.
 - [ ] **FS-110 A directory seen through two mounts, and the text of a
   held directory**: a directory seen through two mounts (a userland's
   tree and the volume it is on) follows a rename made through the other
@@ -321,11 +320,15 @@ Next free id: FS-114
   rewritten by each rename of a directory; it is made only when asked
   for (`getcwd`, `/proc`), from the parents, once nothing else goes by
   it. `..` from a held directory is taken from the directory's parent
-  (FS-29), not from the text. Where: `vfs.zig`, `dirs.zig`,
-  `syscall.zig` (`getcwd`, the `..` walk). *Done when*: a rename
-  through one mount reaches a directory held through the other, `..` is
-  taken from the parent, and the held directory's text is built on
-  demand.
+  (FS-29), not from the text. And a walk from a held directory still
+  makes the whole path's text, the directory's and the names after it
+  (`syscall.Path.fromHeld`, `vfs.normalize`), though it asks the names
+  by the handle: the text is copied only where a view or a mount point
+  asks for it. Where: `vfs.zig`, `dirs.zig`, `syscall.zig` (`getcwd`,
+  the `..` walk, `Path.fromHeld`). *Done when*: a rename through one
+  mount reaches a directory held through the other, `..` is taken from
+  the parent, the held directory's text is built on demand, and a walk
+  from it copies no text where no view or mount point asks.
 - [ ] **FS-111 The pseudo-filesystems keep objects**: `/proc`, `/sys`
   and `/dev/pts` keep nothing of a directory, so a walk from a held one
   goes by its text, and a relative path costs more the deeper its
@@ -491,6 +494,37 @@ Next free id: FS-114
 
 *When needed*
 
+- [ ] **FS-117 Why `unlink` of many small files got slower with 1 and 2
+  copies**: over the steps that let changes in while a commit waits,
+  made a file with its mode in one change and made the locks spin
+  (2026-12-10, [development](development.md#storage-against-linux),
+  "Many small files made at once"), `native_unlink` went from 0.67 to
+  0.78 times Linux's with one copy and from 1.49 to 1.71 with two, while
+  `create` and 4 copies of `unlink` got faster. One run a step: first
+  three runs of main against 1c5305c to see whether it is there; then,
+  with the profile of each, which step it came with (a spin that costs
+  where nobody else waits, or the commit's write-back of others' blocks,
+  FS-118).
+- [ ] **FS-118 A commit writes back only its own blocks before its
+  superblock**: myfs writes the superblock with Force Unit Access
+  (`blockfs.devWriteFua`), which writes back everything dirty on the
+  device's object first, and since a commit lets changes in while it
+  waits for the device, that is the data blocks other writers wrote
+  meanwhile too: a commit's `fsync` waits for them. Linux's journal
+  waits for the transaction's own buffers. Worth it once a measurement
+  shows it: `fsync` of a small file while other threads write large
+  files to the same volume, its time against the same `fsync` alone
+  (and against Linux's), and the blocks the superblock's write took
+  with it (counted in `pagecache.syncDurable`).
+- [ ] **FS-119 `ETXTBSY` for programs run from files without an object**:
+  a program file is denied writers through its page-cache object
+  (`filemap.zig`, "Programs that run from it"), which only myfs's files
+  have, so one run from `/tmp`, a FAT32 volume or a read-only layer of
+  the overlay may be opened for writing while it runs (`ETXTBSY` on
+  Linux; the overlay's layer is copied up, the others' processes have
+  copies of their pages, so no running code changes), and a program the
+  kernel starts (`process.spawnPath`) holds none. Wanted when a program
+  counts on the error there (a package's script that tests for it).
 - [ ] **FS-81 Every descriptor's path in `/proc/<pid>/fd`**: an open file
   keeps its path only when it is a directory or open for writing
   (`syscall.installOpened`), so the link of a file opened for reading
@@ -516,6 +550,39 @@ Next free id: FS-114
   may sleep in a filesystem); or lines only for the CPUs there are.
   *Done when*: the counts take 16 KiB or less with 24 slots, and the
   model (`tests/models/mount_pin.zig`) holds.
+- [ ] **FS-114 A name in a directory of the filesystem in memory found
+  without a look at every entry**: `ramfs.foundIn` (`tmpfs`'s
+  `Fs.what_in`) finds the directory by its handle, then the name by
+  comparing the path of every entry of the filesystem with the
+  directory's and the name, so a lookup in `/tmp` costs as many
+  comparisons as `/tmp` has entries. An index of the names by their
+  directory's handle (a hash of the two, as the cache of names keeps).
+  - Found 2026-12-13 (the walk by the handle, #152). *Done when*: a
+    lookup in a directory of the filesystem in memory costs the same
+    with 10 and with 10 000 entries in it (`native_lookup` on `/tmp`
+    measured before and after), and `ramfs_test.zig` still passes.
+- [ ] **FS-115 The moves of directories, not one lock for the whole
+  system**: a `rename` of what may be a directory and every `rmdir`
+  hold one mutex (`names.zig`, `moves_lock`) while their filesystem
+  makes the change, and every walk of a relative path waits while one
+  is in progress (`dirs.isMoving`, `awaitMoves`), on every volume: an
+  `rm -r` of a tree on one volume makes the relative lookups of every
+  other process wait for its disk. Narrowed, by the mount (a flag and
+  a lock for each) or by a count of moves that a reader checks (a
+  seqcount) in place of the flag, if a measure shows it.
+  - Found 2026-12-13. *Done when*: a benchmark of several processes,
+    one removing a tree of 10 000 names on one volume while the others
+    look relative paths up on another, is measured, and if the lookups
+    wait on the removal, they do not after the change.
+- [ ] **FS-116 A symbolic link made with its owner**: a link is made
+  root's whatever the caller's IDs (`Fs.symlink` takes no owner;
+  myfs's `symlink` is given 0 and 0), where Linux gives it the caller's
+  filesystem user and group. Wanted when a program made by a user
+  other than 0 looks at the owner of its links (`lchown` aside).
+  - Found 2026-12-13 (a directory over a whiteout made with its
+    owner). *Done when*: `symlink` gives the link the caller's
+    filesystem IDs in the same change, on myfs, the filesystem in
+    memory and through the overlay, and a ring-3 case shows it.
 - [ ] **FS-101 `seekdir` to a listing's position**: `lseek` of a
   directory takes only 0 (`syscall.zig`, `sysLseek`), so `seekdir` to a
   position `telldir` or `getdents64`'s `d_off` gave fails with
@@ -673,9 +740,6 @@ Next free id: FS-114
   - *Done when*: the cost of an open of the image's file over the overlay
     and without it is in [development](development.md), and the record's
     part of it is a task or is gone.
-- [ ] **FS-28 Partitions named by UUID** as well as by label
-  (`root=UUID=`, `state=UUID=`: `fs/sysdisk.zig`), when two disks carry
-  the same labels (left out of the overlay, 2026-12-07).
 - [ ] **FS-8 Where the tail of myfs's `create` comes from**: 97 µs on average
   with a 99th percentile of 22 µs, so a few take milliseconds (a commit
   every 8 MiB, or write-back, under the volume's lock; 2026-11-30).
@@ -1009,9 +1073,20 @@ Next free id: NET-27
 
 ## Memory and scheduling
 
-Next free id: MEM-12
+Next free id: MEM-13
 
 *When needed*
+
+- [ ] **MEM-12 `execve`'s arguments copied once, into the new stack**:
+  the strings are copied from the caller into the kernel's heap
+  (`syscall.copyStringList`, up to 2 MiB with their pointers), then laid
+  out in a second block on the heap (`process.writeStartupData`, up to
+  `START_MAX`), then copied to the new program's stack pages: two
+  copies and up to about 4 MiB of heap for a moment, each `execve`.
+  Linux copies them once, straight into the new stack's pages
+  (`copy_strings`). Worth it when a benchmark of `execve` with large
+  arguments (`xargs`, a package's script over a directory) shows the
+  copies, or the heap is short of the room.
 
 - [ ] **MEM-1 TSC-deadline mode's errata and a way to refuse it**: Linux turns
   the mode off on some Intel server CPUs with old microcode (Haswell-X,
@@ -1111,7 +1186,7 @@ Next free id: MEM-12
 
 ## Views, rights and profiles
 
-Next free id: VIEW-25
+Next free id: VIEW-27
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1262,6 +1337,13 @@ Linux) or the view's (said in one place).
   group and mode decide who may open, change, list and run it, and who
   may signal whom, as on Linux, on top of the identities, never in
   place of views and rights.
+  - Until this is done MyOS is not safe for more than one user, although
+    set-user-ID programs run as on Linux (`su`, `sudo`): the walk checks
+    no search permission, `open` no read or write permission, and
+    `execve` no execute permission for others, so any user can read and
+    change any file (`/etc/shadow`, `/etc/sudoers`, what `su` runs) and
+    become user 0 by it. What is enforced: `chmod` and `chown` (Linux's
+    owner rules), who may signal whom, the set-ID bits.
   - Decided 2026-12-07: planned (it waited for a reason). Debian's
     tools take it for granted (`apt` downloads as `_apt`, services have
     users of their own), and without it a person who is not user 0 can
@@ -1294,10 +1376,7 @@ Linux) or the view's (said in one place).
        the sticky bit of `/tmp`, whose others' names only the owner or
        `CAP_FOWNER` removes), `rename`, `truncate`, `utimensat` (times
        of one's own only, or `CAP_FOWNER`; now with write permission).
-    3. `execve`'s execute bit; `chmod` (the owner or `CAP_FOWNER`;
-       set-group-ID cleared for a group the caller is not in, unless
-       `CAP_FSETID`); set-group-ID directories (the group and the bit
-       passed on); `O_NOATIME` (the owner or `CAP_FOWNER`, `EPERM`);
+    3. `execve`'s execute bit; `O_NOATIME` (the owner or `CAP_FOWNER`, `EPERM`);
        Debian's `fs.protected_hardlinks` and `protected_symlinks` (a
        hard link to another's file only with read and write permission
        or `CAP_FOWNER`; a link in a sticky directory followed only by
@@ -1308,6 +1387,10 @@ Linux) or the view's (said in one place).
        (`mem`, `environ`, `maps`, `fd`) by it and `dumpable`.
     5. FAT32's owner and modes from the mount's `uid=`, `gid=` and
        `umask=`, as Linux's `vfat`.
+    6. Block devices' nodes by their modes: today any user reads a
+       disk or partition whole (`/dev/nvme0n1`, its state volume's
+       blocks too), and only writing is kept to user 0; Linux's `disk`
+       group and the node's mode (0660, root:disk) decide both.
 - [ ] **VIEW-23 LTP's cases for the set-user-ID and set-group-ID bits**:
   VIEW-16 built them as Linux's (`execve`, `MS_NOSUID`, the bits cleared
   by a write, a truncation and `chown`) and tests them against a model
@@ -1336,6 +1419,34 @@ Linux) or the view's (said in one place).
     ring-3 case where one thread narrows while another runs a
     set-user-ID program, many times, and the program never holds an ID
     the view leaves out.
+  - The same window holds for a view a thread without `CAP_SYS_ADMIN`
+    narrows or moves meanwhile (`view.markNosuid`): the program started
+    with the bits it would not have had a moment later. The fix is the
+    same: the view asked again in `commitExecCred`.
+- [ ] **VIEW-25 A change of a file's mode or owner decided in the
+  filesystem's own step**: `chmod`, `chown` and the clearing of the
+  set-ID bits by a write (`syscall.removePrivs`) read the file's mode
+  and owner, decide, and then set the new value in a second call to the
+  filesystem. The object is the same in both (`vfs.setModeChecked`: by
+  its handle, or refused if the name names another), but a change of the
+  same file between the two (another `chmod`, a `chown` by user 0) is
+  not seen: a `chmod` decided for the old owner lands after the file was
+  given away, and a write's clearing of the bits writes back the mode it
+  read, undoing a `chmod` made meanwhile. Linux decides under the
+  inode's lock.
+  - *Done when*: the filesystems' `set_mode` and `set_owner` (by name
+    and by node) take the decision (or the mode expected) and make it
+    under their own lock, and a ring-3 case running a `chmod` against
+    concurrent `chown`s and writes many times never ends with a mode
+    neither call would have given.
+- [ ] **VIEW-26 Pipes and sockets owned by who made them**: Linux gives
+  a pipe's and a socket's inode its maker's filesystem user and group;
+  `fstat` of one says user 0 here, `fchown` asks Linux's rule as if the
+  caller were the owner and keeps nothing, and `fchmod` of a socket is
+  taken and not kept.
+  - *Done when*: a pipe and a socket keep their maker's user, group and
+    bits; `fstat` says them, and `fchown` and `fchmod` of them by
+    another user without the capabilities are `EPERM`, from ring 3.
 
 *When needed*
 
@@ -1706,13 +1817,6 @@ Next free id: PROG-42
   `setpriv --pdeathsig`, `systemd` and browsers' helpers set one.
   - *Done when*: a child that asked for `SIGTERM` gets it when its
     parent ends, from ring 3 and with `setpriv --pdeathsig`.
-- [ ] **PROG-37 `kill(-1)` without the caller, and its `ESRCH`**: MyOS
-  sends the signal to the caller too, last, and returns 0 when there
-  was no other process; Linux leaves the caller out and says `ESRCH`
-  when there was none to try (seen while VIEW-9 gave `kill` Linux's
-  permission rule, 2026-12-09).
-  - *Done when*: a ring-3 case sends `kill(-1, SIGUSR1)` and the caller
-    does not get it, and gets `ESRCH` where it is alone with `init`.
 - [ ] **PROG-23 A boot entry in the firmware (`efibootmgr`)**: the
   installed disk starts under UEFI through the fallback path
   (`EFI/BOOT/BOOTX64.EFI`), which every firmware tries for a disk with

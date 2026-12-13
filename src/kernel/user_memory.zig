@@ -232,6 +232,31 @@ pub fn deinit(p: *Process) void {
     p.mem.regions.deinit(heap.allocator);
 }
 
+/// Copy the memory of `p` at `addr` into `buf`, as far as its pages are
+/// there (in its page tables, for its program to use): the bytes copied.
+/// For the kernel reading another process's memory (`/proc/<pid>/cmdline`,
+/// as Linux's `access_remote_vm`); nothing is faulted in. A page at a time
+/// under the address-space lock, so that none goes meanwhile: `munmap`
+/// and `execve` change them under it, and the end of the process takes
+/// the address space away under it (`process.freeAddressSpace`).
+pub fn readOther(p: *Process, addr: u64, buf: []u8) usize {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const at = addr +% done;
+        if (at < addr or at >= vmm.USER_END) break;
+        const n = @min(buf.len - done, PAGE - at % PAGE);
+        const held = p.mem.lock.acquire();
+        defer p.mem.lock.release(held);
+        if (p.root == 0) break;
+        const e = vmm.leafEntry(p.root, at) orelse break;
+        if (e & vmm.USER == 0) break;
+        const phys = vmm.translate(p.root, at) orelse break;
+        @memcpy(buf[done..][0..n], pmm.physToVirt(phys)[0..n]);
+        done += n;
+    }
+    return done;
+}
+
 /// Why a page fault could not be resolved.
 pub const FaultError = error{
     /// The address is in no region, or the region does not allow the access.

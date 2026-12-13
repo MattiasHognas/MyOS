@@ -64,7 +64,8 @@
 //! interrupts off themselves.
 //!
 //! **A removed directory** keeps the path it had (and follows a rename
-//! of a directory above that), so that `..` from it is right; it says it
+//! of a directory above that, until the directory it was in is no more
+//! either: `Dir.adrift`), so that `..` from it is right; it says it
 //! is gone (`isGone`), and keeps what `stat` said of it just before it
 //! went (`Dir.last`, which whoever removes it has filled in:
 //! `noteLast`), so that `fstat` of it and `stat(".")` in it answer as
@@ -178,6 +179,10 @@ pub const Dir = struct {
     fold: bool = false,
     /// `last` was filled in (`noteLast`): read once it is gone.
     has_last: bool = false,
+    /// Gone, and the directory it was in is no more either (removed, or
+    /// another put in its place): it follows no rename from now on, as
+    /// whatever is at the path it was in is another. Under the lock.
+    adrift: bool = false,
     /// What `stat` said of it just before it was removed, as the holder
     /// keeps it (the system calls': Linux's `struct stat`).
     last: [LAST]u8 align(8) = undefined,
@@ -422,11 +427,24 @@ fn textNow(d: *const Dir) []const u8 {
 
 /// Whether a `rename` of the directory `old` moves `d`: a held directory
 /// at it or below it; a removed one only below it (the one at `old` is
-/// then another, made since).
+/// then another, made since), and only while the directories above it
+/// are still the ones it was in (not `adrift`).
 fn moves(d: *const Dir, old: []const u8, fold: bool) bool {
+    if (d.adrift) return false;
     const text = textNow(d);
     if (!within(text, old, fold and d.fold)) return false;
     return !d.gone.load(.monotonic) or text.len > old.len;
+}
+
+/// The directory at `path` is no more (removed, or another put in its
+/// place): the removed ones held below it are `adrift`. Under the lock.
+fn setAdrift(path: []const u8, fold: bool) void {
+    var it = first;
+    while (it) |d| : (it = d.next) {
+        if (!d.gone.load(.monotonic)) continue;
+        const text = textNow(d);
+        if (text.len > path.len and within(text, path, fold and d.fold)) d.adrift = true;
+    }
 }
 
 /// The directory at `old` was given the name `new` (both absolute and
@@ -448,6 +466,9 @@ pub fn movedAs(old: []const u8, new: []const u8, fold: bool) void {
     const e = env orelse return;
     lock();
     defer unlock();
+    // What was at `new` is no more: the removed ones held below it were
+    // in it, and are not moved by a rename of what is there from now on.
+    setAdrift(new, fold);
     // Larger blocks first, where a path outgrows its own: memory is not
     // taken while the count is odd.
     var any = false;
@@ -514,6 +535,7 @@ pub fn removedAs(path: []const u8, fold: bool) void {
     if (env == null) return;
     lock();
     defer unlock();
+    setAdrift(path, fold);
     var it = first;
     while (it) |d| : (it = d.next) {
         if (d.gone.load(.monotonic)) continue;
@@ -525,25 +547,35 @@ pub fn removedAs(path: []const u8, fold: bool) void {
 /// The directory at `path` is about to be removed, or to have another
 /// put in its place: what `stat` says of it now is kept in each object
 /// held of it (`Dir.last`), asked of `fill` once, if there is such an
-/// object (under the list's lock, which may be slept under). Called by
+/// object (not under the list's lock: `fill` asks a filesystem). Called by
 /// whoever removes it, with the move announced (`moveBegin`) and the
 /// change counted in its mount, so that nobody comes to hold it between
 /// this and `removed`.
 pub fn noteLast(path: []const u8, fold: bool, fill: *const fn (path: []const u8, out: *[LAST]u8) bool) void {
     if (env == null) return;
+    // The first object of it, held meanwhile, is filled in with the
+    // list's lock let go: `fill` asks a filesystem, which is not done
+    // under it. (Nothing else writes `last` of a directory not gone, and
+    // nothing reads it before `has_last`, which is set under the lock.)
+    const got = found: {
+        lock();
+        defer unlock();
+        var it = first;
+        while (it) |d| : (it = d.next) {
+            if (d.gone.load(.monotonic)) continue;
+            if (same(textNow(d), path, fold and d.fold)) break :found retain(d);
+        }
+        return;
+    };
+    defer release(got);
+    if (!fill(path, &got.last)) return;
     lock();
     defer unlock();
-    var got: ?*Dir = null;
     var it = first;
     while (it) |d| : (it = d.next) {
         if (d.gone.load(.monotonic)) continue;
         if (!same(textNow(d), path, fold and d.fold)) continue;
-        if (got) |g| {
-            d.last = g.last;
-        } else {
-            if (!fill(path, &d.last)) return;
-            got = d;
-        }
+        if (d != got) d.last = got.last;
         d.has_last = true;
     }
 }

@@ -29,6 +29,7 @@ const epoll = @import("epoll.zig");
 const flock = @import("flock.zig");
 const pipe = @import("pipe.zig");
 const vfs = @import("vfs.zig");
+const filemap = @import("filemap.zig");
 
 /// What a file descriptor points at: the node plus the current read position.
 pub const OpenFile = struct {
@@ -99,7 +100,25 @@ pub const OpenFile = struct {
     /// For a device opened by its node (`syscall.openNode`): what `stat`
     /// said of the node, which `fstat` says too. `rdev` 0: not opened so.
     device: DeviceNode = .{},
+    /// For a file on a disk opened for writing: its object, held, with
+    /// this open file one of its writers (`filemap.writerOf`), so that no
+    /// program runs from it meanwhile (`ETXTBSY`). Given up when it goes.
+    writer: ?*filemap.FileObject = null,
 };
+
+/// `of`, a file being opened for writing, one of its file's writers
+/// (`writer`), before it is truncated: `TextBusy` (`ETXTBSY`) while a
+/// program runs from it, as on Linux.
+pub fn startWriting(of: *OpenFile) error{ TextBusy, OutOfMemory }!void {
+    of.writer = try filemap.writerOf(&of.node);
+}
+
+/// What `startWriting` took, given up (by `destroy`, or by an open that
+/// fails after it).
+pub fn stopWriting(of: *OpenFile) void {
+    if (of.writer) |fo| filemap.putWriter(fo);
+    of.writer = null;
+}
 
 /// What `stat` said of a device's node when it was opened by it.
 pub const DeviceNode = struct {
@@ -211,6 +230,7 @@ pub fn destroy(of: *OpenFile) void {
         .file => {
             // The last descriptor of a file written through: watchers hear it.
             if (of.writable and of.path.len != 0) @import("inotify.zig").notify(of.path, @import("inotify.zig").IN.CLOSE_WRITE, 0, false);
+            stopWriting(of);
             if (of.generated == null) vfs.release(&of.node);
         },
         .eventfd => epoll.destroyEventFd(of.eventfd),

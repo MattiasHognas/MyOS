@@ -625,11 +625,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
                 p.pages,
             });
         },
-        .cmdline => {
-            const held = p.files_lock.acquire();
-            defer p.files_lock.release(held);
-            return heap.allocator.dupe(u8, p.cmdline);
-        },
+        .cmdline => return proc.argsText(p),
         .comm => {
             // The thread the process is known by: its first.
             var buf: [16]u8 = undefined;

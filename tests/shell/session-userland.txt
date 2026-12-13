@@ -3,8 +3,12 @@
 # install debian` against a copy of Debian's archive the host serves
 # (`net-peer --serve`, at the port put in for @PORT@), with three tiny
 # packages made by the script, one for each compression; each list is
-# fetched by `userland` itself (`--list` with an address). First a list
-# the host does not have: refused, nothing done; then one whose last
+# fetched by `userland` itself (`--list` with an address), and taken
+# only with its own SHA-256 given (`--sha256`, the host's, put in for
+# @GOOD_SHA@ and @WRONG_SHA@). First a list from an address without its
+# SHA-256: refused before anything is fetched; then the right list with
+# another's SHA-256: fetched and refused, nothing done; then a list the
+# host does not have: refused, nothing done; then one whose last
 # checksum is wrong: refused, nothing unpacked, the two right
 # ones kept; then the right list, which fetches only the third and
 # unpacks all three, and then fails as it must: these three are no
@@ -14,19 +18,26 @@
 #
 # Then `userland remove debian`, with a file in /root that is not the
 # tree's: the question answered with n (nothing done, the tree there),
-# then with y (the tree deleted, the volume's room back, the file in
+# then with y, with the rest of an earlier removal beside the tree
+# (`debian.removing`, two files and a directory: deleted first and
+# counted apart; the tree deleted, the volume's room back, the file in
 # /root as it was), then once more with --yes (nothing to remove); and
 # the install again, which fetches and unpacks all three anew. The
 # answers are typed a key at a time (`\x6e` is n, `\x79` y, `\x0d`
 # Enter): the question is no prompt of the shell's. As
 # tests/shell/session.txt.
-userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/no-such.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
+echo no-sha-status $?
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list --sha256 @WRONG_SHA@
+echo list-sha-status $?
+ls /var/lib/myos/userlands/debian/var
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/no-such.list --sha256 @GOOD_SHA@
 echo no-list-status $?
-userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/wrong.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/wrong.list --sha256 @WRONG_SHA@
 echo refused-status $?
 ls /var/lib/myos/userlands/debian/usr
 ls /var/lib/myos/userlands/debian/var/cache/apt/archives
-userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list --sha256 @GOOD_SHA@
 echo installed-status $?
 ls -l /var/lib/myos
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/alpha
@@ -35,7 +46,7 @@ cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
 cat /var/lib/myos/userlands/debian/bin/gamma-tool
 cat /var/lib/myos/userlands/debian/var/lib/dpkg/arch
 ls /var/lib/myos/userlands/debian/var/lib/dpkg
-userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list --sha256 @GOOD_SHA@
 echo again-status $?
 echo not-the-trees > /root/kept-file
 userland remove debian
@@ -44,6 +55,10 @@ userland remove debian
 \x0d
 echo declined-status $?
 cat /var/lib/myos/userlands/debian/var/lib/dpkg/arch
+mkdir /var/lib/myos/userlands/debian.removing
+mkdir /var/lib/myos/userlands/debian.removing/old
+echo left > /var/lib/myos/userlands/debian.removing/old/one
+echo left > /var/lib/myos/userlands/debian.removing/two
 userland remove debian
 #until Delete it? [y/N]
 \x79
@@ -54,7 +69,7 @@ ls /var/lib/myos/userlands/debian.removing
 cat /root/kept-file
 userland remove debian --yes
 echo gone-status $?
-userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list --sha256 @GOOD_SHA@
 echo anew-status $?
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
 exit 0

@@ -10,6 +10,7 @@ const myfs_cases = @import("myfs_cases.zig");
 const kernel_root = @import("root");
 const vfs = kernel_root.kernel.vfs;
 const disks = kernel_root.kernel.block.disks;
+const gpt = kernel_root.kernel.block.gpt;
 const overlay = kernel_root.kernel.fs.overlay;
 const sysdisk = kernel_root.kernel.fs.sysdisk;
 const serial = kernel_root.drivers.serial;
@@ -516,16 +517,22 @@ noinline fn benchLaid() bool {
 /// with `dir` as the text of the directory's path (`buf`: room for three
 /// paths); null if the walk failed.
 noinline fn kindFrom(d: *const vfs.Dir, buf: []u8, dir: []const u8, name: []const u8) ?vfs.names_core.Kind {
+    var w: vfs.Walked = undefined;
+    if (!walkFrom(d, buf, dir, name, &w)) return null;
+    return w.kind;
+}
+
+/// `kindFrom`, what the walk found into `w`; false if it failed.
+noinline fn walkFrom(d: *const vfs.Dir, buf: []u8, dir: []const u8, name: []const u8, w: *vfs.Walked) bool {
     const third = buf.len / 3;
     const len = dir.len + 1 + name.len;
-    if (len > third) return null;
+    if (len > third) return false;
     @memcpy(buf[0..dir.len], dir);
     buf[dir.len] = '/';
     @memcpy(buf[dir.len + 1 ..][0..name.len], name);
     const from: vfs.From = .of(d, dir.len, vfs.dirs.seen());
-    var w: vfs.Walked = undefined;
-    _ = vfs.walk(buf[third .. 2 * third], buf[2 * third ..], buf[0..len], true, null, &w, false, &from) catch return null;
-    return w.kind;
+    _ = vfs.walk(buf[third .. 2 * third], buf[2 * third ..], buf[0..len], true, null, w, false, &from) catch return false;
+    return true;
 }
 
 noinline fn heldChecks() u32 {
@@ -551,13 +558,21 @@ noinline fn heldImage(buf: []u8) ?u32 {
     if (kindFrom(deep, buf, OVER_DEEP, "new") != .none) return 15;
     // From the object, not by the text: the name is found in the
     // directory held whatever the text says (the cache of names has it
-    // under the directory's id, and nothing above it is looked at).
+    // under the directory's id, and nothing above it is looked at). The
+    // text alone names nothing, and the walk says it looked the name up
+    // in the held directory: under its id, in the directory of its
+    // handle.
     // (Looked up again first: in a cache that is full by now, an entry
     // nobody looked up since it was kept may have gone for another, and
-    // the walk would go by the text. A lookup marks it used.)
+    // the walk would go by the text. A lookup marks it used. The overlay
+    // is asked a name by a path, not by a directory's handle, so from
+    // the object a name is found through the cache alone.)
     comptime std.debug.assert(OVER_WRONG.len == OVER_DEEP.len);
+    if (vfs.kindOf(OVER_WRONG ++ "/" ++ OVER_FILE).kind != .none) return 16;
     if (kindFrom(deep, buf, OVER_DEEP, OVER_FILE) != .file) return 14;
-    if (kindFrom(deep, buf, OVER_WRONG, OVER_FILE) != .file) return 16;
+    var by_object: vfs.Walked = undefined;
+    if (!walkFrom(deep, buf, OVER_WRONG, OVER_FILE, &by_object)) return 16;
+    if (by_object.kind != .file or by_object.parent != deep.place.id or by_object.dir != deep.place.handle) return 16;
     // Something made in it: it is copied to the volume, with those above
     // it, and is the same directory, by the same handle: what was held
     // before finds the new name and the image's, and what is held now
@@ -783,6 +798,23 @@ pub fn labels() u32 {
     if (!std.mem.eql(u8, sysdisk.option("quiet root=LABEL=a  state=b", "root") orelse "", "LABEL=a")) return 5;
     if (!std.mem.eql(u8, sysdisk.option("quiet root=LABEL=a  state=b", "state") orelse "", "b")) return 6;
     if (sysdisk.option("xroot=1 root=", "root") != null or sysdisk.option("", "state") != null) return 7;
+    // By its unique GUID in the table, in either case; and not by a GUID
+    // no partition has, nor by one that is no GUID.
+    const guid = disks.uniqueGuidOf(four) orelse return 8;
+    var text: [36]u8 = undefined;
+    var line: [9 + 36]u8 = undefined;
+    const upper = std.fmt.bufPrint(&line, "PARTUUID={s}", .{gpt.guidText(guid, &text)}) catch return 9;
+    if (disks.find(upper) != four) return 10;
+    for (line[9..]) |*c| c.* = std.ascii.toLower(c.*);
+    if (disks.find(&line) != four) return 11;
+    line[9] = if (line[9] == '0') '1' else '0';
+    if (disks.find(&line) != null) return 12;
+    if (disks.find("PARTUUID=") != null or disks.find("PARTUUID=four") != null) return 13;
+    const three = disks.find("LABEL=three") orelse return 14;
+    if (std.mem.eql(u8, &(disks.uniqueGuidOf(three) orelse return 15), &guid)) return 16;
+    // No userland is named `none`: that word lays none over the image.
+    if (sysdisk.isUserlandName(sysdisk.NO_USERLAND) or sysdisk.userlandOfLink("userlands/none") != null) return 17;
+    if (!sysdisk.isUserlandName("debian") or sysdisk.userlandOfLink("userlands/debian") == null) return 18;
     return 0;
 }
 

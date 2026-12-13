@@ -18,8 +18,10 @@
 //!   4 root-b     1 GiB     the other image's place (for updates), empty
 //!   5 state      the rest, at least 1 GiB: the machine's own files (myfs)
 //!
-//! The partitions are found by these names, their labels in the table:
-//! the command line names `root=LABEL=root-a state=LABEL=state`.
+//! The partitions have these names as their labels in the table, and
+//! random unique GUIDs, by which the command line names them
+//! (`root=PARTUUID=<guid> state=PARTUUID=<guid>`): a second MyOS disk in
+//! the machine has the same labels, never the same GUIDs.
 
 const std = @import("std");
 const block = @import("block");
@@ -131,25 +133,53 @@ pub fn plan(block_size: u32, blocks: u64) LayoutError!Layout {
 /// 16 KiB and a block).
 pub const MIN_BYTES: u64 = START_BYTES + BIOS_BYTES + ESP_BYTES + 2 * ROOT_BYTES + MIN_STATE_BYTES + MiB;
 
-/// The kernel's command line on the installed disk.
-pub const COMMAND_LINE = "root=LABEL=" ++ Part.root_a.label() ++ " state=LABEL=" ++ Part.state.label();
+/// `root=PARTUUID=<guid>`: a partition named on the kernel's command line
+/// by its unique GUID in the table, in Linux's spelling (lower case).
+/// Another MyOS disk in the same machine has the same labels, never the
+/// same GUIDs.
+pub fn partuuid(buf: *[36]u8, g: gpt.Guid) []const u8 {
+    const text = gpt.guidText(g, buf);
+    for (buf) |*c| c.* = std.ascii.toLower(c.*);
+    return text;
+}
 
-/// `limine.conf` on the EFI system partition: the kernel and the archive
-/// it is started with from the same partition (`boot():`), the image and
-/// the state by their labels.
-pub const LIMINE_CONF =
-    \\timeout: 0
-    \\
-    \\/MyOS
-    \\    protocol: limine
-    \\    path: boot():/boot/kernel.elf
-    \\    module_path: boot():/boot/initrd.tar
-    \\
-++ "    cmdline: " ++ COMMAND_LINE ++ "\n" ++
-    \\    kaslr: yes
-    \\    randomise_hhdm_base: no
-    \\
-;
+/// The longest `limineConf`.
+pub const LIMINE_CONF_MAX = 1024;
+
+/// The word of the command line that lays no userland over the image
+/// (`src/kernel/fs/sysdisk.zig`): the second entry's, MyOS alone.
+pub const NO_USERLAND = "userland=none";
+
+/// How long Limine shows its menu before it starts the first entry, in
+/// seconds: the shortest whole time it takes (`0` would start the entry
+/// at once, with no menu to choose the second one from). A key pressed
+/// then stops the count.
+pub const MENU_SECONDS = 1;
+
+/// `limine.conf` on the EFI system partition, in `buf`: the kernel and
+/// the archive it is started with from the same partition (`boot():`),
+/// the image and the state by their partitions' unique GUIDs `root` and
+/// `state`. Two entries: the system as it is, and the same with no
+/// userland laid over the image (`NO_USERLAND`), MyOS alone, from where
+/// a userland that does not start any more is removed.
+pub fn limineConf(buf: *[LIMINE_CONF_MAX]u8, root: gpt.Guid, state: gpt.Guid) []const u8 {
+    var r: [36]u8 = undefined;
+    var s: [36]u8 = undefined;
+    const entry =
+        \\    protocol: limine
+        \\    path: boot():/boot/kernel.elf
+        \\    module_path: boot():/boot/initrd.tar
+        \\    cmdline: root=PARTUUID={s} state=PARTUUID={s}{s}
+        \\    kaslr: yes
+        \\    randomise_hhdm_base: no
+        \\
+    ;
+    const head = std.fmt.comptimePrint("timeout: {d}\n\n", .{MENU_SECONDS});
+    return std.fmt.bufPrint(buf, head ++ "/MyOS\n" ++ entry ++ "\n/MyOS alone (no userland)\n" ++ entry, .{
+        partuuid(&r, root), partuuid(&s, state), "",
+        partuuid(&r, root), partuuid(&s, state), " " ++ NO_USERLAND,
+    }) catch unreachable;
+}
 
 // Limine's boot sector (`limine bios-install` in Limine's `limine.c`):
 // its code from the start of `limine-bios-hdd.bin`, with what the disk
@@ -170,6 +200,15 @@ pub fn bootSector(head: *const [512]u8, old: *const [512]u8, stage2: u64) [512]u
     @memcpy(b[MBR_TABLE..], old[MBR_TABLE..]);
     std.mem.writeInt(u64, b[STAGE2_AT..][0..8], stage2, .little);
     return b;
+}
+
+/// Block 0 of a disk whose block 0 was `old`, with no boot code: what is
+/// kept of `old` as `bootSector` keeps it, zeros in the rest. What the
+/// installer writes first, so that a disk it stops on half way does not
+/// start the system that was on it before.
+pub fn clearedBootSector(old: *const [512]u8) [512]u8 {
+    const none: [512]u8 = @splat(0);
+    return bootSector(&none, old, 0);
 }
 
 /// Whether `name` is the name of a partition of the disk named `disk`,

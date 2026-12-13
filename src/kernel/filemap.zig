@@ -126,6 +126,26 @@
 //! flush); then the cache's pages past it go. A program touching such a
 //! page afterwards gets `SIGBUS`, as on Linux.
 //!
+//! ## Programs that run from it
+//!
+//! A program's code and data are the cache's pages (`execve` maps its
+//! segments from the object, private), so writing the file would change
+//! the code of every process that runs it. As on Linux, it cannot be: the
+//! object counts who writes the file and who runs it (`writers`, Linux's
+//! `i_writecount`). Opening the file for writing (`O_WRONLY`, `O_RDWR`,
+//! `O_TRUNC`), `truncate` by its path and a shared mapping that may write
+//! count as writers (`startWriting`), refused with `ETXTBSY` while a
+//! process runs the file; `execve` denies writers (`denyWriting`), refused
+//! with `ETXTBSY` while the file is open for writing. `execve` denies them
+//! before it looks at the file's mode and reads it, so what it checks and
+//! what it maps are the same bytes. The program file itself stays denied
+//! while the process runs it (`Process.exe_object`, inherited by `fork`,
+//! given up at the next `execve` and at the end); a script and the
+//! dynamic loader only while `execve` reads them, and libraries never (as
+//! Linux, which has ignored `MAP_DENYWRITE` since 5.15). Removing or
+//! renaming the file is not writing it: a package manager replaces a
+//! running program by renaming a new file over it.
+//!
 //! ## Locking
 //!
 //! `mappers_lock` (a mutex) is taken without any spinlock held, before an
@@ -239,6 +259,12 @@ pub const FileObject = struct {
     /// asked for: a page filled below it finds its block ready, and its
     /// read says nothing to the device's own look for sequences.
     ahead_end: std.atomic.Value(u64) = .init(0),
+    /// Who may write the file and who runs it, as Linux's `i_writecount`
+    /// (see "Programs that run from it" at the top of the file): above 0,
+    /// how many write it (open files that may, shared mappings that may);
+    /// below 0, how many deny that (processes that run it, and `execve`s
+    /// reading it). Each of them holds the object too.
+    writers: std.atomic.Value(i32) = .init(0),
 };
 
 /// The mappers of every object, and each process's objects
@@ -385,10 +411,83 @@ fn removeFrom(list: *std.ArrayListUnmanaged(*FileObject), fo: *FileObject) void 
 }
 
 /// A region of a mapping comes or goes: a hold; given up by the releaser,
-/// since a region goes under its address-space lock.
-fn holdMap(n: *const vfs.Node, take: bool, _: bool) void {
+/// since a region goes under its address-space lock. A shared one that
+/// may write is one of the file's writers too, as long as it is there
+/// (`writers`): it was made from a descriptor open for writing, which is
+/// one already, so nothing runs the file and it cannot be refused.
+fn holdMap(n: *const vfs.Node, take: bool, may_write: bool) void {
     const fo = of(n).?;
-    if (take) get(fo) else put(fo);
+    if (take) {
+        get(fo);
+        if (may_write) _ = fo.writers.fetchAdd(1, .acq_rel);
+    } else {
+        if (may_write) _ = fo.writers.fetchSub(1, .acq_rel);
+        put(fo);
+    }
+}
+
+// Writers and the programs that run from it (see the top of the file)
+
+/// One more writer of `fo`'s file, which the caller holds: `TextBusy`
+/// (`ETXTBSY`) while a program runs from it. Linux's `get_write_access`.
+pub fn startWriting(fo: *FileObject) error{TextBusy}!void {
+    var have = fo.writers.load(.acquire);
+    while (true) {
+        if (have < 0) return error.TextBusy;
+        have = fo.writers.cmpxchgWeak(have, have + 1, .acq_rel, .acquire) orelse return;
+    }
+}
+
+/// A writer of `fo`'s file is done (`startWriting`).
+pub fn stopWriting(fo: *FileObject) void {
+    _ = fo.writers.fetchSub(1, .acq_rel);
+}
+
+/// No writer of `fo`'s file from now on, until `allowWriting`: `TextBusy`
+/// (`ETXTBSY`) if it has one now. Linux's `deny_write_access`.
+pub fn denyWriting(fo: *FileObject) error{TextBusy}!void {
+    var have = fo.writers.load(.acquire);
+    while (true) {
+        if (have > 0) return error.TextBusy;
+        have = fo.writers.cmpxchgWeak(have, have - 1, .acq_rel, .acquire) orelse return;
+    }
+}
+
+/// One more denial of writers of `fo`'s file, by a caller that holds one
+/// already (so there is no writer, and none can come): never refused.
+pub fn denyWritingAgain(fo: *FileObject) void {
+    _ = fo.writers.fetchSub(1, .acq_rel);
+}
+
+/// A denial of `denyWriting` given up.
+pub fn allowWriting(fo: *FileObject) void {
+    _ = fo.writers.fetchAdd(1, .acq_rel);
+}
+
+/// The object of the file of `file_node` held, with the caller one of its
+/// writers (`startWriting`): what an open file that may write keeps (and
+/// `truncate` by a path for the moment it takes). Null for a file that has
+/// no object (one that is not on a disk), whose pages no program runs.
+pub fn writerOf(file_node: *const vfs.Node) error{ TextBusy, OutOfMemory }!?*FileObject {
+    const find = file_node.ops.file_object orelse return null;
+    const n = find(file_node) catch |e| return switch (e) {
+        // (What the filesystem says when the object could not be made.)
+        error.NoSpace => error.OutOfMemory,
+        // (The volume failed: the open goes on, as it would have.)
+        else => null,
+    };
+    const fo = of(&n).?;
+    startWriting(fo) catch |e| {
+        put(fo);
+        return e;
+    };
+    return fo;
+}
+
+/// Give up what `writerOf` gave.
+pub fn putWriter(fo: *FileObject) void {
+    stopWriting(fo);
+    put(fo);
 }
 
 /// `msync(MS_SYNC)`, and `fsync` through the object: its dirty pages
@@ -471,7 +570,11 @@ fn backingSize(ctx: *anyopaque) u64 {
 pub fn addMapper(fo: *FileObject, p: *proc.Process) error{OutOfMemory}!void {
     mappers_lock.lock();
     defer mappers_lock.unlock();
-    for (fo.mappers.items) |x| if (x == p) return;
+    // Whether it is one already, by the process's list, which has the
+    // object exactly when the object's has the process: a few objects a
+    // process maps, where a library's object has every process that runs
+    // a program using it.
+    for (p.mem.file_maps.items) |x| if (x == fo) return;
     try fo.mappers.ensureUnusedCapacity(heap.allocator, 1);
     try p.mem.file_maps.ensureUnusedCapacity(heap.allocator, 1);
     fo.mappers.appendAssumeCapacity(p);

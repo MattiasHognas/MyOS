@@ -95,11 +95,14 @@
 #          then y) and installed again (session-userland.txt); then a
 #          boot where the tree has the name of one whose removal was cut
 #          off, which init has finished (session-userland-reboot.txt).
-#          With a seed, three more on an empty state volume of 1 GiB,
+#          With a seed, four more on an empty state volume of 1 GiB,
 #          with the seed's packages made into .deb files again
 #          (tools/seed-debs): the install cut off inside dpkg and gone
 #          on with, to the volume's link (session-userland-dpkg.txt);
-#          then the boot the link makes Debian's, with dpkg's database
+#          then a boot with `userland=none`, MyOS alone beside the tree
+#          the link names, where its removal is asked and declined
+#          (session-userland-alone.txt); then the boot the link makes
+#          Debian's, with dpkg's database
 #          whole and one more package installed by apt, where Debian is
 #          marked to be removed (session-userland-debian.txt; with the
 #          archive, zig-out/archive/archive.tar or MYOS_ARCHIVE, which
@@ -1033,7 +1036,13 @@ boot_scenario() {
             serve_pid=$!
             local waited=0
             while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
-            sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland.txt >"$out/userland/session.txt"
+            # A list fetched from an address is taken only with its
+            # SHA-256 given: the host's, of the files it serves.
+            local good_sha wrong_sha
+            good_sha=$(sha256sum "$served/good.list" | cut -d' ' -f1)
+            wrong_sha=$(sha256sum "$served/wrong.list" | cut -d' ' -f1)
+            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@GOOD_SHA@/$good_sha/g" -e "s/@WRONG_SHA@/$wrong_sha/g" \
+                tests/shell/session-userland.txt >"$out/userland/session.txt"
             boot_served userland max 2 userland "$out/userland/session.txt"
             echo "$status" >"$out/userland/first-status"
             boot_served userland_reboot max 2 userland_cut tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
@@ -1041,7 +1050,7 @@ boot_scenario() {
             # (`make_seed_archive`), on an empty state volume of 1 GiB as
             # the seed scenario's, the image without a seed: installed by
             # Debian's own dpkg in the tree; then a boot into it.
-            rm -rf "$out/userland/dpkg-status" "$out/userland/debian-status" "$out/userland/removed-status" "$out/userland/again" "$out/userland_dpkg" "$out/userland_debian" "$out/userland_removed" "$out/userland_again"
+            rm -rf "$out/userland/dpkg-status" "$out/userland/alone-status" "$out/userland_alone" "$out/userland/debian-status" "$out/userland/removed-status" "$out/userland/again" "$out/userland_dpkg" "$out/userland_debian" "$out/userland_removed" "$out/userland_again"
             if [[ -f "$served/seed.list" ]]; then
                 mem=1G
                 # (The limits are well under the 30 minutes CI gives a job: a
@@ -1059,9 +1068,16 @@ boot_scenario() {
                 rm -f "$out/userland/state.img"
                 zig-out/bin/mkgpt --size 1G "$out/userland/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
                 zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/userland/state.img" >/dev/null
-                sed "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-userland-dpkg.txt >"$out/userland/session-dpkg.txt"
+                local seed_sha
+                seed_sha=$(sha256sum "$served/seed.list" | cut -d' ' -f1)
+                sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@SEED_SHA@/$seed_sha/g" tests/shell/session-userland-dpkg.txt >"$out/userland/session-dpkg.txt"
                 boot_served userland_dpkg "$dpkg_cpu" 2 userland_install "$out/userland/session-dpkg.txt" "$out/userland/state.img"
                 echo "$status" >"$out/userland/dpkg-status"
+                # Between it and the boot into Debian: the same disk with
+                # `userland=none` (the installed disk's "MyOS alone"),
+                # MyOS's own root over a tree the link names.
+                boot_served userland_alone "$dpkg_cpu" 2 userland_alone tests/shell/session-userland-alone.txt "$out/userland/state.img"
+                echo "$status" >"$out/userland/alone-status"
                 # The fourth boot's session: with the archive
                 # (`make_debian_archive` unpacked it), the lines that have
                 # `apt` install from it, and in them, where the host
@@ -1120,7 +1136,8 @@ boot_scenario() {
                 echo "$again" >"$out/userland/again"
                 local again_list=good.list
                 [[ "$again" == full ]] && again_list=seed.list
-                sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@LIST@/$again_list/g" tests/shell/session-userland-removed.txt >"$out/userland/session-removed.txt"
+                sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@LIST@/$again_list/g" -e "s/@LIST_SHA@/$(sha256sum "$served/$again_list" | cut -d' ' -f1)/g" \
+                    tests/shell/session-userland-removed.txt >"$out/userland/session-removed.txt"
                 boot_served userland_removed "$dpkg_cpu" 2 userland_install "$out/userland/session-removed.txt" "$out/userland/state.img"
                 if [[ "$again" == full ]]; then
                     echo "$status" >"$out/userland/removed-status"
@@ -1247,6 +1264,19 @@ run_scenario() {
             return
         fi
         echo "note: no archive of Debian's own packages (scripts/fetch-seed.sh archive fetches one once it is pinned; MYOS_ARCHIVE names one): what the userland scenario's apt installs from it is left out"
+    fi
+    # The list the image carries (app/userlands/debian.list), held
+    # against Debian's own index in that archive, whose signature
+    # tools/archive/make.sh checked and whose archive is pinned: every
+    # one of its packages in the index at its version, with the index's
+    # path, size and SHA-256.
+    local signed_index="$out/userland/archive/debian/dists/trixie/main/binary-amd64/Packages.xz"
+    if [[ "$scenario" == userland && "${MYOS_USERLAND_APT:-1}" != 0 && -f "$signed_index" ]]; then
+        if ! zig-out/bin/userland-list --check app/userlands/debian.list "$signed_index" >"$out/userland/list-check.txt" 2>&1; then
+            fail "app/userlands/debian.list is not what Debian's signed index has: $(tr '\n' ' ' <"$out/userland/list-check.txt")"
+            return
+        fi
+        sed 's/^/note: /' "$out/userland/list-check.txt"
     fi
     if [[ "$scenario" == install && ! -f "$out/os-install.iso" ]]; then
         fail "there is no image to install from ($out/os-install.iso): run scripts/build.sh --package-test"
@@ -1530,6 +1560,16 @@ run_scenario() {
             expect_line '^  nvme0n1p5  state  blocks [0-9]+\.\.[0-9]+  '
             expect_line '^  read back: the table, the image \(SHA-256, its superblock.s checksum\) and the state$'
             expect_line '^MyOS is installed on nvme0n1\. '
+            # What makes the disk start, after everything it starts was
+            # read back: a disk an install stopped on half way starts
+            # nothing.
+            local read_back_at esp_at bios_at
+            read_back_at=$(grep -n -m1 '^  read back: ' "$log" | cut -d: -f1)
+            esp_at=$(grep -n -m1 '^  the EFI system partition: ' "$log" | cut -d: -f1)
+            bios_at=$(grep -n -m1 '^  Limine for the BIOS: written$' "$log" | cut -d: -f1)
+            if [[ -z "$read_back_at" || -z "$esp_at" || -z "$bios_at" ]] || ((esp_at < read_back_at || bios_at < esp_at)); then
+                fail "the installer did not write the EFI system partition and then Limine for the BIOS after the read-back (lines $read_back_at, $esp_at, $bios_at)"
+            fi
             expect_line '^status 0$'
             expect_line '^MYOS_SYSTEM_DONE status=0$'
             # What is on the disk, checked on the host: the table by
@@ -1552,7 +1592,10 @@ run_scenario() {
             s=$(cat "$out/install/install_bios.status" 2>/dev/null || echo none)
             [[ "$s" == 1 ]] || fail "the installed disk's boot under a BIOS ended with QEMU exit status $s, expected 1"
             log="$out/install_bios/serial-clean.log"
-            expect_line '^MYOS_SYSTEM_CMDLINE root=LABEL=root-a state=LABEL=state$'
+            # (The partitions by their unique GUIDs, which the installer
+            # made: the first entry of the disk's limine.conf.)
+            local guid_re='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+            expect_line "^MYOS_SYSTEM_CMDLINE root=PARTUUID=$guid_re state=PARTUUID=$guid_re\$"
             expect_line '^MYOS_SYSTEM_USED root=1 state=1$'
             expect_line 'nvme0n1p5: the system.s state, over the whole tree$'
             expect_line '^Welcome to MyOS!$'
@@ -1661,6 +1704,15 @@ run_scenario() {
             userland_first=$(cat "$out/userland/first-status" 2>/dev/null || echo none)
             [[ "$userland_first" == 1 ]] || fail "the first boot ended with QEMU exit status $userland_first, expected 1"
             log="$out/userland/serial-clean.log"
+            # A list from an address without its SHA-256: refused, status
+            # 2, before it is fetched; the right list with another's
+            # SHA-256: fetched, refused with both said, status 1, and no
+            # tree begun.
+            expect_line '^userland: --list http://10\.0\.2\.2:[0-9]+/file/good\.list: a list from an address is taken only with its SHA-256 \(--sha256 HEX\)'
+            expect_line '^no-sha-status 2$'
+            expect_line '^userland: http://10\.0\.2\.2:[0-9]+/file/good\.list: its SHA-256 is [0-9a-f]{64}, --sha256 says [0-9a-f]{64}: the list is refused, and nothing was done$'
+            expect_line '^list-sha-status 1$'
+            expect_line "^ls: cannot access '/var/lib/myos/userlands/debian/var': No such file or directory$"
             # A list the host does not have: refused before anything is done.
             expect_line "^userland: http://10\\.0\\.2\\.2:[0-9]+/file/no-such\\.list: the server answers 404\$"
             expect_line '^no-list-status 1$'
@@ -1710,6 +1762,10 @@ run_scenario() {
             expect_line '^declined-status 1$'
             (($(grep -c '^amd64$' "$log") == 2)) || fail "the tree was not whole after the removal that was answered with n"
             expect_line '^Delete it\? \[y/N\] y$'
+            # The rest of an earlier removal beside the tree: deleted
+            # first and counted apart (the tree's count is held below
+            # against the second boot's, of the tree alone).
+            expect_line '^userland: the rest of an earlier removal \(/var/lib/myos/userlands/debian\.removing\) is deleted: 2 files and links, 1 directories$'
             # (3 packages and the lock in the cache, 6 files of theirs,
             # dpkg's 3; the directories with merged /usr's links among
             # the files.)
@@ -1736,7 +1792,7 @@ run_scenario() {
             # in the third run; the three again after the removal, and a
             # third time where the fifth boot installs them.
             local serve_log="$out/userland/serve.log" tiny_installs=2 tiny_deleted
-            tiny_deleted=$(grep -m1 -o "[0-9]* files and links, [0-9]* directories" "$log")
+            tiny_deleted=$(grep -m1 -o "^userland: Debian's tree is deleted: [0-9]* files and links, [0-9]* directories" "$log" | sed 's/^.*deleted: //')
             [[ "$(cat "$out/userland/again" 2>/dev/null)" == tiny ]] && tiny_installs=3
             (($(grep -c '^serve: 302 /pool/[a-z]*_1\.0_amd64\.deb ' "$serve_log" 2>/dev/null) == 1 + 3 * tiny_installs)) || fail "the host did not redirect $((1 + 3 * tiny_installs)) fetches of the three packages ($serve_log: $(grep -a '_1\.0_amd64' "$serve_log" 2>/dev/null | tr '\n' ';'))"
             # (alpha is served once more, without a redirect, where the
@@ -1820,6 +1876,24 @@ run_scenario() {
             expect_line '^again-status 0$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the boot that installs with dpkg"
+            # Then MyOS alone (`userland=none`): the link names the tree,
+            # not marked, and none is laid over the root; the shell is
+            # MyOS's own, where the removal asks to delete the tree and
+            # its link (answered with n).
+            log="$out/userland_alone/serial-clean.log"
+            local userland_alone
+            userland_alone=$(cat "$out/userland/alone-status" 2>/dev/null || echo none)
+            [[ "$userland_alone" == 1 ]] || fail "the boot with userland=none ended with QEMU exit status $userland_alone, expected 1"
+            expect_line '^info\(boot\): userland=none: no userland; the volume.s root is laid over the image, whatever it names$'
+            expect_line "^info\(boot\): [a-z0-9]+: the system's state, over the whole tree$"
+            if grep -q 'the userland debian (/var/lib/myos/userlands/debian), over the whole tree' "$log"; then fail "a userland was laid over the root with userland=none"; fi
+            expect_line '^l +\+16 userland -> userlands/debian$'
+            expect_line "^ls: cannot access '/usr/bin/dpkg': No such file or directory$"
+            expect_line '^/var/lib/myos/userlands/debian/usr/bin/dpkg$'
+            expect_line "^userland: this deletes Debian's tree, /var/lib/myos/userlands/debian, with everything in it: .* /var/lib/myos/userland, which names it the userland, is removed, and MyOS starts with its own prompt\."
+            expect_line '^Delete it\? \[y/N\] n$'
+            expect_line '^alone-declined 1$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
             # The fourth: Debian laid over the root by the link alone,
             # every package installed, one more brought in by apt.
             log="$out/userland_debian/serial-clean.log"

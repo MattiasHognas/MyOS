@@ -1556,6 +1556,59 @@ test "a filesystem is given the directory and the last name: a directory above r
     try expect(!exists("/c/d/n") and !vfs.isDirectory("/c/d/n"));
 }
 
+test "a filesystem is given the directory and the last name: another directory put where the walk's was is never taken for it" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/b");
+    _ = try vfs.create("/a/b/g");
+
+    // A name to be made: the directory the walk found its place in is
+    // renamed and another made at its path before the change begins.
+    // Refused, and nothing is made in either.
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/a/b/f", false, &w);
+    try expect(w.kind == .none);
+    try expectEqual(root.handle("/a/b"), w.dir);
+    try vfs.rename("/a/b", "/a/c");
+    try vfs.mkdir("/a/b");
+    try expectError(error.Stale, vfs.createWalked("/a/b/f", &w));
+    try expectError(error.Stale, vfs.mkdirWalked("/a/b/f", &w, 0o755, 0, 0));
+    try expect(!exists("/a/b/f") and !exists("/a/c/f"));
+    // Walked again, it is made where the path names now.
+    _ = try walkOf("/a/b/f", false, &w);
+    _ = try vfs.createWalked("/a/b/f", &w);
+    try expect(exists("/a/b/f") and !exists("/a/c/f"));
+
+    // A file asked for by the path after the walk (a change of a name
+    // came between): the file of the directory now at the path is not
+    // taken for the walk's.
+    _ = try walkOf("/a/c/g", false, &w);
+    try expect(w.kind == .file);
+    try vfs.rename("/a/c", "/a/d");
+    try vfs.mkdir("/a/c");
+    _ = try vfs.create("/a/c/g");
+    try expectError(error.Stale, vfs.lookupStill("/a/c/g", &w));
+    try expect(vfs.lookupWalked("/a/c/g", &w) == null);
+    var fm: vfs.FileMeta = undefined;
+    try expect(vfs.statFile("/a/c/g", &w, &fm) == .stale);
+    // Walked again, it is found.
+    _ = try walkOf("/a/c/g", false, &w);
+    const n = (try vfs.lookupStill("/a/c/g", &w)) orelse return error.TestUnexpectedResult;
+    vfs.release(&n);
+    // A change of another name since the walk, the directory where it
+    // was: found by the path all the same.
+    _ = try walkOf("/a/c/g", false, &w);
+    _ = try vfs.create("/a/c/other");
+    const again = (try vfs.lookupStill("/a/c/g", &w)) orelse return error.TestUnexpectedResult;
+    vfs.release(&again);
+}
+
 test "a filesystem is given the directory and the last name: two changes of one name, the second refused by the filesystem itself" {
     var u: Using = undefined;
     try u.start();
@@ -1617,6 +1670,55 @@ test "a filesystem is given the directory and the last name: two changes of one 
     try vfs.unlink("/d/f");
     try expect(!exists("/d/f") and !exists("/d/g"));
     try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
+}
+
+/// A `chmod`'s decision for the tests below: by the mode the object has,
+/// so that which object it was made for shows in the mode set.
+const Decided = struct {
+    fn byMode(_: *const anyopaque, now: vfs.Attrs) vfs.Error!u16 {
+        return if (now.mode == 0o600) 0o700 else 0o744;
+    }
+    fn refuse(_: *const anyopaque, _: vfs.Attrs) vfs.Error!u16 {
+        return error.NotPermitted;
+    }
+    const by_mode: vfs.ModeDecision = .{ .ctx = undefined, .f = byMode };
+    const refused: vfs.ModeDecision = .{ .ctx = undefined, .f = refuse };
+};
+
+test "a chmod decided by the object it changes: a rename over the name between the decision and the change" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/d");
+    _ = try vfs.create("/d/f");
+    _ = try vfs.create("/d/g");
+    try vfs.setMode("/d/f", 0o600);
+    try vfs.setMode("/d/g", 0o644);
+
+    // By the path alone: decided for f, then g renamed over its name
+    // before the filesystem acts. The change is not made of g by f's
+    // decision; made again, it is decided for g.
+    root.first = Meanwhile.renameOver;
+    try vfs.setModeChecked("/d/f", null, Decided.by_mode);
+    try expectEqual(@as(?u16, 0o744), vfs.modeOf("/d/f"));
+
+    // By a walk's answer: refused, to be walked again.
+    _ = try vfs.create("/d/g");
+    try vfs.setMode("/d/f", 0o600);
+    try vfs.setMode("/d/g", 0o644);
+    var w: vfs.Walked = undefined;
+    _ = try walkOf("/d/f", false, &w);
+    root.first = Meanwhile.renameOver;
+    try expectError(error.Stale, vfs.setModeChecked("/d/f", &w, Decided.by_mode));
+    try expectEqual(@as(?u16, 0o644), vfs.modeOf("/d/f"));
+
+    // Refused by the decision: nothing changes.
+    try expectError(error.NotPermitted, vfs.setModeChecked("/d/f", null, Decided.refused));
+    try expectEqual(@as(?u16, 0o644), vfs.modeOf("/d/f"));
 }
 
 test "path walk: a name that is not a directory is noted, for the error of a path that names nothing below it" {

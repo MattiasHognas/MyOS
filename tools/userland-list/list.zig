@@ -73,6 +73,64 @@ pub fn write(w: *std.Io.Writer, archive: []const u8, comments: []const []const u
     }
 }
 
+/// What `check` found.
+pub const Checked = struct {
+    /// The packages of the list.
+    packages: usize = 0,
+    /// Those of them the index has at their version, each held against
+    /// its stanza.
+    covered: usize = 0,
+};
+
+/// Every package of `list_text` (a list as `write` makes it, as the image
+/// carries it) held against the index: where the index has a stanza of
+/// its name at its version, that stanza's path, size and SHA-256 must be
+/// the list's. `wrong` is given the name of each that differs; one the
+/// index does not have at its version is not covered (counted, not an
+/// error: the index may be of another snapshot).
+pub fn check(gpa: std.mem.Allocator, index: []const u8, list_text: []const u8, wrong: *std.ArrayList([]const u8)) Error!Checked {
+    const Entry = struct {
+        name: []const u8,
+        version: []const u8,
+        size: []const u8,
+        sha256: []const u8,
+        path: []const u8,
+        found: ?Stanza = null,
+    };
+    var entries: std.ArrayList(Entry) = .empty;
+    defer entries.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, list_text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const first = words.next().?;
+        if (std.mem.eql(u8, first, "archive")) continue;
+        var e: Entry = .{ .name = first, .version = "", .size = "", .sha256 = "", .path = "" };
+        e.version = words.next() orelse return error.BadName;
+        e.size = words.next() orelse return error.BadName;
+        e.sha256 = words.next() orelse return error.BadName;
+        e.path = words.next() orelse return error.BadName;
+        if (words.next() != null) return error.BadName;
+        try entries.append(gpa, e);
+    }
+    var stanzas = std.mem.splitSequence(u8, index, "\n\n");
+    while (stanzas.next()) |text| {
+        const s = parse(text);
+        for (entries.items) |*e| {
+            if (e.found == null and std.mem.eql(u8, s.name, e.name) and std.mem.eql(u8, s.version, e.version)) e.found = s;
+        }
+    }
+    var c: Checked = .{ .packages = entries.items.len };
+    for (entries.items) |e| {
+        const s = e.found orelse continue;
+        c.covered += 1;
+        if (!std.mem.eql(u8, s.filename, e.path) or !std.mem.eql(u8, s.size, e.size) or !std.ascii.eqlIgnoreCase(s.sha256, e.sha256))
+            try wrong.append(gpa, e.name);
+    }
+    return c;
+}
+
 /// The fields of one stanza.
 pub fn parse(text: []const u8) Stanza {
     var s: Stanza = .{};

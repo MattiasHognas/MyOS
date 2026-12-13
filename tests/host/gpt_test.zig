@@ -912,3 +912,51 @@ fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
         return &final;
     }
 }
+
+test "a partition named as the command line names it: two disks of one layout told apart by PARTUUID" {
+    const named = block.named;
+    // Two disks with the same labels, as two MyOS disks in one machine
+    // have, and each partition with a unique GUID of its own.
+    const other = [_]gpt.NewPartition{
+        .{ .unique_guid = gpt.guid("99999999-2222-3333-4444-555555555555"), .first_lba = 100, .last_lba = 499, .name = "one" },
+        .{ .type_guid = gpt.EFI_SYSTEM, .unique_guid = gpt.guid("BBBBBBBB-BBBB-CCCC-DDDD-EEEEEEEEEEEE"), .first_lba = 500, .last_lba = 999, .name = "two" },
+    };
+    const first = try Disk.partitioned(BLOCKS, BS);
+    defer first.deinit();
+    const second = try Disk.init(BLOCKS, BS);
+    defer second.deinit();
+    {
+        const dev = second.device();
+        try gpt.write(&dev, second.scratch, DISK_GUID, &other);
+    }
+    try first.parse();
+    try second.parse();
+    // Every partition of the machine, the first disk's first, as the
+    // kernel registers them.
+    var all: [4]gpt.Partition = undefined;
+    @memcpy(all[0..2], first.table.slice());
+    @memcpy(all[2..4], second.table.slice());
+    const Find = struct {
+        fn of(parts: []const gpt.Partition, what: []const u8) ?usize {
+            const n = named.parse(what) orelse return null;
+            for (parts, 0..) |*p, i| if (named.matches(n, p.name(), p.unique_guid)) return i;
+            return null;
+        }
+    };
+    // By label: the first disk's, whichever is meant.
+    try expectEqual(@as(?usize, 1), Find.of(&all, "LABEL=two"));
+    // By unique GUID: the one partition, on either disk, in either case.
+    try expectEqual(@as(?usize, 1), Find.of(&all, "PARTUUID=aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    try expectEqual(@as(?usize, 3), Find.of(&all, "PARTUUID=bbbbbbbb-bbbb-cccc-dddd-eeeeeeeeeeee"));
+    try expectEqual(@as(?usize, 2), Find.of(&all, "PARTUUID=99999999-2222-3333-4444-555555555555"));
+    try expectEqual(@as(?usize, 0), Find.of(&all, "PARTUUID=11111111-2222-3333-4444-555555555555"));
+    try expectEqual(@as(?usize, null), Find.of(&all, "PARTUUID=11111111-2222-3333-4444-555555555556"));
+    // Names that name nothing.
+    try expect(named.parse("PARTUUID=") == null);
+    try expect(named.parse("PARTUUID=one") == null);
+    try expect(named.parse("PARTUUID=11111111-2222-3333-4444-5555555555550") == null);
+    try expect(named.parse("LABEL=") == null);
+    try expect(named.parse("/dev/") == null);
+    try expectEqualStrings("nvme0n1p2", (named.parse("/dev/nvme0n1p2") orelse return error.Unnamed).device);
+    try expectEqualStrings("nvme0n1p2", (named.parse("nvme0n1p2") orelse return error.Unnamed).device);
+}

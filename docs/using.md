@@ -182,6 +182,19 @@ It deletes Debian's tree and what was written under `/etc`, `/var`,
 It asks first. At MyOS's own prompt it is done at once; under Debian,
 at the next boot. `userland install debian` brings Debian back.
 
+If Debian no longer starts (its shell or its C library broken), MyOS
+is still there under it. The disk's boot menu shows for a second
+before it starts the first entry; pick the second, **MyOS alone (no
+userland)** (a key pressed in that second stops the count). That boot
+lays nothing of Debian's over the system (`userland=none` on the
+kernel's command line), so the prompt is MyOS's own, and from it:
+
+```
+$ userland remove debian
+```
+
+The next boot from the first entry is then MyOS's own as well.
+
 ## Not yet
 
 - No desktop: the console and the serial line only.

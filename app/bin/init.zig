@@ -15,11 +15,13 @@
 //! nothing is unpacked, whatever the kernel has, and the shell is MyOS's
 //! own (a release's image has neither).
 //!
-//! Where the volume's own root is seen and has userland trees
-//! (`/var/lib/myos/userlands`), it runs `userland remove --pending`
-//! (`/usr/lib/myos/userland`) before the first shell and waits for it: a
-//! removal asked for under the userland itself, which is for this boot,
-//! or one that was cut off, is done then (`finishRemoval`).
+//! Where the volume's own root is seen and a userland's removal is to be
+//! finished there (in `/var/lib/myos/userlands`, a tree with the mark of
+//! one asked for under the userland itself, which is for this boot, or
+//! one under its removal's name, which was cut off), it runs `userland
+//! remove --pending` (`/usr/lib/myos/userland`) before the first shell
+//! and waits for it (`finishRemoval`); at every other boot it starts
+//! nothing.
 //!
 //! Where no state volume is laid over the root (MyOS started from its
 //! ISO, or from a disk whose state is not there), it says before the
@@ -170,12 +172,11 @@ const USERLANDS = "/var/lib/myos/userlands";
 /// A userland's removal that was asked for and is not done: one marked
 /// under the userland itself, which the kernel therefore did not lay
 /// over the root at this boot, or one that was cut off. MyOS's
-/// `userland remove --pending` does what there is (nothing, mostly, and
-/// then it says nothing), before the shell; waited for. Only where the
-/// volume's own root is seen and has userland trees.
+/// `userland remove --pending` does it, before the shell; waited for.
+/// Only where the volume's own root is seen and has such a tree
+/// (`u.userlandRemovalPending`).
 fn finishRemoval() void {
-    var st: u.Stat = undefined;
-    if (u.isErr(u.stat(USERLANDS, &st)) or !u.isDir(st.mode)) return;
+    if (!u.userlandRemovalPending(USERLANDS)) return;
     const argv = [_:null]?[*:0]const u8{ "userland", "remove", "--pending" };
     const raw = runFirst(USERLAND, &argv) orelse return;
     if (raw != 0) u.print(2, "init: {s} remove --pending ended with status {d}: `userland remove debian` at the prompt goes on with it\n", .{ USERLAND, statusOf(raw) });

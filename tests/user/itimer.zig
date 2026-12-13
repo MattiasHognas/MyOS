@@ -114,10 +114,14 @@ fn intervalTimers() void {
     expect(v.value.sec == 0 and v.value.usec <= 50_000 and @as(u64, @intCast(v.value.usec)) * 1000 + (got_at - set_at) >= 40_000_000);
 
     // The sleep is ended by the signal, with `EINTR`; the handler ran.
-    // (Unless the signal came before the sleep began: the host held this
-    // CPU up for the whole 50 ms.)
-    const before_sleep = @as(*volatile u64, &alarms).*;
-    expect(sleepMs(500) == err(.INTR) or before_sleep == 1); // 10
+    // (Unless the signal came before the sleep began, the host having held
+    // this CPU up for most of the 50 ms: then by the clock the alarm was
+    // nearly due when the sleep was asked for, and the sleep is not cut
+    // short but takes its whole 500 ms.)
+    const sleep_at = monoNs();
+    const slept = sleepMs(500);
+    const slept_ns = monoNs() - sleep_at;
+    expect(slept == err(.INTR) or (slept == 0 and sleep_at - set_at >= 30_000_000 and slept_ns >= 500_000_000)); // 10
     expect(alarms == 1); // 11
     // The one shot is spent: nothing left.
     v = .{};

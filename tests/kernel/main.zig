@@ -1701,8 +1701,10 @@ fn jobControl() TestError!void {
 /// a sleep of a few ticks takes them, not less, and the timer interrupt
 /// that ends it is set for its deadline, not a tick later. (How late that
 /// interrupt then comes is the host's: a virtual CPU held up for 15 ms
-/// made a sleep of 3 ticks take 4.5 by the clock.) Run in the FXSAVE
-/// scenario too, whose CPU has no TSC-deadline mode.
+/// made a sleep of 3 ticks take 4.5 by the clock.) And the timer comes
+/// when it was set for by the clock, a tenth either way at worst
+/// (`helpers.timerAgainstClock`). Run in the FXSAVE scenario too, whose
+/// CPU has no TSC-deadline mode.
 fn apicTimerMode() TestError!void {
     const apic = root.arch.x86_64.apic;
     const clock = root.kernel.clock;
@@ -1719,6 +1721,13 @@ fn apicTimerMode() TestError!void {
         if (!seen.onTime()) report("ns after its deadline the interrupt that ended a sleep was set for", seen.came_for_ns - seen.due_ns);
         try check(seen.took_ns > 2 * timer.NS_PER_TICK and seen.onTime());
     }
+    // And the timer against the clock, which what the kernel says it set
+    // its timer for (`onTime`) cannot show: a rate measured wrong, or a
+    // timer set in the wrong unit, comes early or late every time.
+    var rate: helpers.TimerRate = .{};
+    const off = helpers.timerAgainstClock(&rate);
+    if (off != 0) reportTimerRate(rate);
+    try check(off == 0);
 }
 
 /// Pseudo-terminals from ring 3 (`/test/pty`): typing on the master and
@@ -1835,7 +1844,17 @@ fn cpus() TestError!void {
         report("the sleeper woke on CPU", seen.woke_on);
         report("the timers count per ms", seen.apic_per_ms);
     }
+    if (failed == 11) reportTimerRate(helpers.cpu_timer_rate);
     try expectChecks("CPU", failed);
+}
+
+/// What `helpers.timerAgainstClock` saw, for a failed check of it.
+fn reportTimerRate(rate: helpers.TimerRate) void {
+    report("the timer set for (us)", helpers.TIMER_ASK_NS / 1000);
+    report("samples", rate.samples);
+    report("its interrupt seen pending at the soonest after (us)", rate.shortest_ns / 1000);
+    report("and last seen not pending at the soonest after (us)", rate.best_ns / 1000);
+    report("the timers count per ms", root.arch.x86_64.apic.ticks_per_ms);
 }
 
 /// What a Linux program relies on at startup and in its first calls: the
@@ -3355,6 +3374,11 @@ fn nvmeStartedRecovery() TestError!void {
             const more_aborts = nvme.aborts.load(.monotonic) - aborts;
             const more_resets = nvme.resets.load(.monotonic) - resets;
             if (seed == 91) {
+                // Sent again for its status, whatever else happened; and
+                // nothing lost: the lost command's own counts, which the
+                // host's timing does not move, stay as they were.
+                try checkAt(@src(), nvme.retries.load(.monotonic) >= retries + 1);
+                try checkAt(@src(), nvme.lost_aborts.load(.monotonic) == lost_aborts and nvme.lost_resets.load(.monotonic) == lost_resets);
                 if (more_aborts == 0) {
                     try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 1);
                     try checkAt(@src(), more_resets == 0);
@@ -3715,14 +3739,16 @@ fn erofsVolume() TestError!void {
     // of any object, and the first read above leaves the device's
     // read-ahead past the file's end in flight (32 pages, nobody waits
     // for them), which a busy host lets end inside this window. Only
-    // pages evicted under pressure meanwhile would have the volume asked
-    // again.
+    // pages of this volume evicted under pressure meanwhile would have the
+    // volume asked again (`erofsfs.pagesEvicted`: its own, not the cache's
+    // evictions of any object).
     {
         const cache = root.kernel.pagecache;
         const node = vfs.lookup("/mnt/data/pattern.bin") orelse return error.Failed;
         defer vfs.release(&node);
         const before = cache.stats();
         const asked = erofsfs.pagesAsked(&node);
+        const evicted = erofsfs.pagesEvicted(&node);
         try checkAt(@src(), before.file_pages >= fat_buf.len / 4096);
         const data = helpers.vfsContents("/mnt/data/pattern.bin", &fat_buf, 3000) orelse return error.Failed;
         try checkAt(@src(), data.len == fat_buf.len and data[70_000] == patternByte(70_000));
@@ -3730,7 +3756,7 @@ fn erofsVolume() TestError!void {
         _ = helpers.vfsListing("/mnt/data", &fat_names);
         const now = erofsfs.pagesAsked(&node);
         if (now != asked) report("pages asked of the volume again:", now - asked);
-        try checkAt(@src(), now == asked or cache.stats().evictions != before.evictions);
+        try checkAt(@src(), now == asked or erofsfs.pagesEvicted(&node) != evicted);
     }
     // The program (a megabyte, in a debug build): its start and its end.
     const hello = vfs.lookup("/mnt/bin/hello") orelse return error.Failed;
@@ -4138,6 +4164,34 @@ fn directoryObjects() TestError!void {
     defer helpers.restoreInterrupts(irq);
     try expectChecks("directories as objects on myfs and an overlay", myfs_cases.onThread(image_cases.dirObjects));
     try expectChecks("directories held in an overlay over an EROFS volume", myfs_cases.onThread(image_cases.overlayHeld));
+}
+
+/// The last try of `openat`, with the moves of directories held off
+/// (`syscall.openAtAgain`), made of a file opened and one made from the
+/// working directory, every try before it turned back
+/// (`syscall.force_locked_opens`): each opens or makes what it is to,
+/// in the directory it is to (`/test/dirobj locked`).
+fn openLockedTry() TestError!void {
+    const vfs = helpers.Vfs;
+    const sys = root.kernel.syscall;
+    vfs.mkdir("/tmp/locked") catch return error.Failed;
+    defer vfs.rmdir("/tmp/locked") catch {};
+    {
+        const f = vfs.create("/tmp/locked/f") catch return error.Failed;
+        defer vfs.release(&f);
+        _ = vfs.write(&f, 0, "data") catch return error.Failed;
+    }
+    defer vfs.unlink("/tmp/locked/f") catch {};
+    defer vfs.unlink("/tmp/locked/g") catch {};
+    const before = sys.locked_opens.load(.monotonic);
+    sys.force_locked_opens.store(2, .monotonic);
+    defer sys.force_locked_opens.store(0, .monotonic);
+    const code = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", "locked", "/tmp/locked" }, &.{}) orelse return error.Failed;
+    if (code != 0) report("/test/dirobj locked failed check", code);
+    try check(code == 0);
+    try check(sys.force_locked_opens.load(.monotonic) == 0);
+    try check(sys.locked_opens.load(.monotonic) - before == 2);
+    try check(vfs.kindOf("/tmp/locked/g").kind == .file);
 }
 
 /// The mount table filled beside the boot's mounts, walked and emptied
@@ -4590,8 +4644,13 @@ fn addressFromDhcp(tries: usize, ms: u64) bool {
 /// `userland remove debian` was asked under that Debian: the link names
 /// a tree marked to be removed, which is not laid over the root (the
 /// check below that no userland is), and `init` has it removed before
-/// the shell. `init` starts the shell once, and its status ends the run.
-const SeedBoot = enum { first, plain, linked, apt, install, installed };
+/// the shell. "userland_alone" is a boot of the installed Debian with
+/// `userland=none` on its command line, as the installed disk's second
+/// boot entry has it: the link names a tree not marked, and still none is
+/// laid over the root, so the shell is MyOS's own, from where the tree
+/// can be removed. `init` starts the shell once, and its status ends the
+/// run.
+const SeedBoot = enum { first, plain, linked, apt, install, installed, alone };
 
 fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
@@ -4600,6 +4659,7 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
         .first, .apt => root.commandLine(),
         .plain, .install, .installed => "state=LABEL=state",
         .linked => "state=LABEL=state -- seed",
+        .alone => "state=LABEL=state userland=none",
     };
     {
         const irq = helpers.enableInterrupts();
@@ -4607,7 +4667,7 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
         const used = sysdisk.use(cmdline);
         if (!used.state)
             panicFmt("seed scenario: the disk's state partition cannot be laid over the root ({s})", .{cmdline});
-        const none = boot == .plain or boot == .install;
+        const none = boot == .plain or boot == .install or boot == .alone;
         if (used.userland == none)
             panicFmt("seed scenario: a userland {s} laid over the root ({s})", .{ if (none) "was" else "was not", cmdline });
     }
@@ -5028,6 +5088,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "apt")) scenarioSeed(.apt);
     if (std.mem.eql(u8, scenario, "userland_install")) scenarioSeed(.install);
     if (std.mem.eql(u8, scenario, "userland_installed")) scenarioSeed(.installed);
+    if (std.mem.eql(u8, scenario, "userland_alone")) scenarioSeed(.alone);
     if (std.mem.eql(u8, scenario, "system")) scenarioSystem();
     if (std.mem.eql(u8, scenario, "reboot")) scenarioReboot();
     if (std.mem.eql(u8, scenario, "poweroff")) scenarioPowerOff();
@@ -5370,6 +5431,7 @@ fn runCases() noreturn {
         .{ .name = "held directories: renamed and removed under readers on several CPUs, each reads a path it had", .func = heldDirectories },
         .{ .name = "a file is an object: what stat says by the handle a walk found is what the path says, and a rename of a directory's parent does not lose it", .func = walkedMeta },
         .{ .name = "a directory is an object: a descriptor and a working directory follow renames, a removed one is ENOENT, .. is right; /proc/self/fd and cwd open the object (ring 3)", .func = directoryObjects },
+        .{ .name = "openat's last try, with no move of a directory beside it, opens and makes what it is to (ring 3)", .func = openLockedTry },
         .{ .name = "mounts: the table full beside the boot's, one more refused, each walked into, unmounted in another order, memory as before", .func = mountTableFull },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
         .{ .name = "views that move: chroot, pivot_root and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },

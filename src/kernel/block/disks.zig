@@ -12,6 +12,7 @@
 const std = @import("std");
 const blk = @import("device.zig");
 const gpt = @import("gpt.zig");
+const named = @import("named.zig");
 const table = @import("table.zig");
 const Partition = @import("partition.zig").Partition;
 const registry = @import("registry.zig");
@@ -25,10 +26,11 @@ const log = std.log.scoped(.block);
 /// under `lock`.
 var partitions: [registry.CAPACITY]Partition = undefined;
 var partition_count: usize = 0;
-/// Each partition's name in its table (its GPT label), for `find`: as
-/// `partitions`, by the same index.
+/// Each partition's name in its table (its GPT label) and its unique
+/// GUID there, for `find`: as `partitions`, by the same index.
 var labels: [registry.CAPACITY][gpt.MAX_NAME]u8 = undefined;
 var label_lens: [registry.CAPACITY]u8 = @splat(0);
+var uniques: [registry.CAPACITY]gpt.Guid = undefined;
 var partition_devs: [registry.CAPACITY]?*const blk.Device = @splat(null);
 /// One disk is added at a time: a mutex, since reading its table is I/O.
 var lock: Mutex = .{};
@@ -77,6 +79,7 @@ fn addPartitions(disk: *const blk.Device) void {
         const kept = @min(text.len, gpt.MAX_NAME);
         @memcpy(labels[partition_count][0..kept], text[0..kept]);
         label_lens[partition_count] = @intCast(kept);
+        uniques[partition_count] = p.unique_guid;
         partition_devs[partition_count] = dev;
         partition_count += 1;
         var type_text: [36]u8 = undefined;
@@ -88,24 +91,36 @@ fn addPartitions(disk: *const blk.Device) void {
     }
 }
 
-/// The device `what` names: `LABEL=<a partition's name in its table>`
+/// The device `what` names (`named.zig`): `PARTUUID=<a partition's
+/// unique GUID in its table>`, `LABEL=<a partition's name in its table>`
 /// (the first partition with that label), or a device's name in the
 /// registry (`nvme0n1p2`), with or without `/dev/` before it. Null if
 /// there is none. How the kernel's command line names the system's
 /// partitions (`root=`, `state=`).
 pub fn find(what: []const u8) ?*const blk.Device {
-    if (std.mem.startsWith(u8, what, "LABEL=")) {
-        const label = what["LABEL=".len..];
-        if (label.len == 0) return null;
-        lock.lock();
-        defer lock.unlock();
-        for (0..partition_count) |i| {
-            if (std.mem.eql(u8, labels[i][0..label_lens[i]], label)) return partition_devs[i];
-        }
-        return null;
+    const n = named.parse(what) orelse return null;
+    switch (n) {
+        .device => |name| return registry.find(name),
+        .label, .partuuid => {
+            lock.lock();
+            defer lock.unlock();
+            for (0..partition_count) |i| {
+                if (named.matches(n, labels[i][0..label_lens[i]], uniques[i])) return partition_devs[i];
+            }
+            return null;
+        },
     }
-    const name = if (std.mem.startsWith(u8, what, "/dev/")) what["/dev/".len..] else what;
-    return registry.find(name);
+}
+
+/// The unique GUID in its table of the partition `dev`, or null if it is
+/// not a partition of a table.
+pub fn uniqueGuidOf(dev: *const blk.Device) ?gpt.Guid {
+    lock.lock();
+    defer lock.unlock();
+    for (0..partition_count) |i| {
+        if (partition_devs[i] == dev) return uniques[i];
+    }
+    return null;
 }
 
 /// `text` (read from a disk) with every byte that is not printable ASCII

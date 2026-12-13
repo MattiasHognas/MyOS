@@ -946,6 +946,63 @@ test "chown: the owner within its groups, CAP_CHOWN anything" {
     try expect(c.chown(&who(.{ 0, 0, 0, 1000 }, .{ 0, 0, 0, 0 }), &.{}, .{ 1, 1 }, 5, N) == error.NotPermitted);
 }
 
+test "chmod: the owner or CAP_FOWNER; set-group-ID only within the file's group or with CAP_FSETID" {
+    const u = user(1000, 100);
+    const groups = [_]u32{ 10, 20 };
+    // The owner, in the file's group: every bit, and nothing above them.
+    try expectEqual(@as(u32, 0o6755), try c.chmod(&u, &groups, .{ 1000, 100 }, 0o106755));
+    // A supplementary group counts as the file's.
+    try expectEqual(@as(u32, 0o2770), try c.chmod(&u, &groups, .{ 1000, 20 }, 0o2770));
+    // The owner, not in the file's group: set-group-ID dropped, the rest kept.
+    try expectEqual(@as(u32, 0o5755), try c.chmod(&u, &groups, .{ 1000, 30 }, 0o7755));
+    // Not the owner: refused, whatever the bits.
+    try expect(c.chmod(&u, &groups, .{ 0, 100 }, 0o644) == error.NotPermitted);
+    try expect(c.chmod(&u, &groups, .{ 4321, 100 }, 0o4755) == error.NotPermitted);
+    // The filesystem user decides, not the effective one.
+    const fs_other = who(.{ 1000, 1000, 1000, 2000 }, .{ 100, 100, 100, 100 });
+    try expect(c.chmod(&fs_other, &.{}, .{ 1000, 100 }, 0o644) == error.NotPermitted);
+    try expectEqual(@as(u32, 0o644), try c.chmod(&fs_other, &.{}, .{ 2000, 100 }, 0o644));
+    // User 0 (CAP_FOWNER and CAP_FSETID): anyone's file, every bit.
+    const root: c.Cred = .{};
+    try expectEqual(@as(u32, 0o6755), try c.chmod(&root, &.{}, .{ 4321, 4322 }, 0o6755));
+    // CAP_FOWNER without CAP_FSETID: another's file, set-group-ID only in its group.
+    var fowner = u;
+    fowner.effective = c.bit(.fowner);
+    try expectEqual(@as(u32, 0o4755), try c.chmod(&fowner, &groups, .{ 4321, 4322 }, 0o6755));
+    try expectEqual(@as(u32, 0o6755), try c.chmod(&fowner, &groups, .{ 4321, 10 }, 0o6755));
+    // Neither: user 0 with no capabilities left is any other user here.
+    var bare = root;
+    bare.effective = 0;
+    try expect(c.chmod(&bare, &.{}, .{ 1, 1 }, 0o644) == error.NotPermitted);
+}
+
+test "what a file and a directory are made with: the umask, mkdir's 01777, a set-group-ID directory's group" {
+    const u = user(1000, 100);
+    const groups = [_]u32{ 10, 20 };
+    const plain: c.Parent = .{ .mode = 0o755, .gid = 50 };
+    const sgid: c.Parent = .{ .mode = 0o2775, .gid = 50 };
+    const sgid_mine: c.Parent = .{ .mode = 0o2775, .gid = 20 };
+    // A directory: no set-user-ID or set-group-ID of its own asking.
+    try expectEqual(c.Made{ .mode = 0o1755, .gid = 100 }, c.made(&u, &groups, plain, 0o7777, 0o022, true));
+    try expectEqual(c.Made{ .mode = 0o755, .gid = 100 }, c.made(&u, &groups, null, 0o6755, 0o022, true));
+    // A file keeps them (less the umask).
+    try expectEqual(c.Made{ .mode = 0o6755, .gid = 100 }, c.made(&u, &groups, plain, 0o6777, 0o022, false));
+    // In a set-group-ID directory: its group, and a directory its bit.
+    try expectEqual(c.Made{ .mode = 0o2750, .gid = 50 }, c.made(&u, &groups, sgid, 0o750, 0o022, true));
+    try expectEqual(c.Made{ .mode = 0o644, .gid = 50 }, c.made(&u, &groups, sgid, 0o644, 0o022, false));
+    // A file asking for set-group-ID there: dropped if the caller is not
+    // in the directory's group, kept if it is, or with CAP_FSETID.
+    try expectEqual(c.Made{ .mode = 0o755, .gid = 50 }, c.made(&u, &groups, sgid, 0o2755, 0o022, false));
+    try expectEqual(c.Made{ .mode = 0o2755, .gid = 20 }, c.made(&u, &groups, sgid_mine, 0o2755, 0o022, false));
+    const root: c.Cred = .{};
+    try expectEqual(c.Made{ .mode = 0o2755, .gid = 50 }, c.made(&root, &.{}, sgid, 0o2755, 0o022, false));
+    // Without the group's execute bit it is no set-group-ID program: kept.
+    try expectEqual(c.Made{ .mode = 0o2644, .gid = 50 }, c.made(&u, &groups, sgid, 0o2644, 0o022, false));
+    // The look is before the umask, as Linux's: a umask that takes the
+    // execute bit away leaves set-group-ID as it was decided.
+    try expectEqual(c.Made{ .mode = 0o2745, .gid = 20 }, c.made(&u, &groups, sgid_mine, 0o2755, 0o010, false));
+}
+
 test "groups: sorted, at most NGROUPS_MAX, no -1, found" {
     const a = std.testing.allocator;
     const list = try a.dupe(u32, &.{ 30, 10, 20, 10 });

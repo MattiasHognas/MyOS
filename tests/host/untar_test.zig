@@ -361,9 +361,84 @@ test "an archive that is not one, or ends early, or climbs out, is refused" {
         try a.header(.{ .name = "short", .size = 4096 }, "only a little\n");
         const src = try archiveFile(tmp.dir, "short.tar", a.bytes.items);
         defer _ = linux.close(src);
-        // The member is read; the next header is past the end.
+        // The member's data goes past the end of the archive.
         try std.testing.expectError(error.Truncated, readAll(src));
     }
+}
+
+/// The header at `at` of `bytes` with its checksum made right again,
+/// after a field of it was changed.
+fn resum(bytes: []u8, at: usize) void {
+    const b = bytes[at..][0..512];
+    @memset(b[148..156], ' ');
+    var sum: u32 = 0;
+    for (b) |c| sum += c;
+    _ = std.fmt.bufPrint(b[148..156], "{o:0>6}\x00 ", .{sum}) catch unreachable;
+}
+
+test "sizes and times an archive gives that no archive can hold are refused, not overflowed" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A pax size of 2^64 - 1: the next header would be past what a u64
+    // holds.
+    {
+        var a: Archive = .{};
+        defer a.deinit();
+        try a.pax(&.{.{ "size", "18446744073709551615" }});
+        try a.header(.{ .name = "huge" }, "x\n");
+        try a.end();
+        const src = try archiveFile(tmp.dir, "pax-size.tar", a.bytes.items);
+        defer _ = linux.close(src);
+        try std.testing.expectError(error.Truncated, readAll(src));
+    }
+    // GNU's base-256 size, all ones: the same.
+    {
+        var a: Archive = .{};
+        defer a.deinit();
+        try a.header(.{ .name = "huge" }, "x\n");
+        try a.end();
+        const b = a.bytes.items;
+        b[124] = 0xFF;
+        @memset(b[125..136], 0xFF);
+        resum(b, 0);
+        const src = try archiveFile(tmp.dir, "gnu-size.tar", b);
+        defer _ = linux.close(src);
+        try std.testing.expectError(error.Truncated, readAll(src));
+    }
+    // A size that fits a u64 but not the archive: refused at the member.
+    {
+        var a: Archive = .{};
+        defer a.deinit();
+        try a.pax(&.{.{ "size", "9223372036854775000" }});
+        try a.header(.{ .name = "big" }, "x\n");
+        try a.end();
+        const src = try archiveFile(tmp.dir, "pax-big.tar", a.bytes.items);
+        defer _ = linux.close(src);
+        try std.testing.expectError(error.Truncated, readAll(src));
+    }
+    // A base-256 time past what an i64 holds.
+    {
+        var a: Archive = .{};
+        defer a.deinit();
+        try a.header(.{ .name = "late" }, "x\n");
+        try a.end();
+        const b = a.bytes.items;
+        b[136] = 0xBF;
+        @memset(b[137..148], 0xFF);
+        resum(b, 0);
+        const src = try archiveFile(tmp.dir, "gnu-time.tar", b);
+        defer _ = linux.close(src);
+        try std.testing.expectError(error.BadHeader, readAll(src));
+    }
+    // A pax time a second and a half before the earliest an i64 holds.
+    try std.testing.expectError(error.BadExtended, untar.paxTime("-9223372036854775808.5"));
+    try expectEqual(@as(i64, std.math.minInt(i64)), (try untar.paxTime("-9223372036854775808")).sec);
+    // Where the next header goes: padded, held to the end, never past a u64.
+    try expectEqual(@as(u64, 1536), try untar.after(512, 513, 4096));
+    try expectEqual(@as(u64, 1024), try untar.after(512, 512, 1024));
+    try std.testing.expectError(error.Truncated, untar.after(512, 513, 1024));
+    try std.testing.expectError(error.Truncated, untar.after(512, std.math.maxInt(u64), std.math.maxInt(u64)));
+    try std.testing.expectError(error.Truncated, untar.after(std.math.maxInt(u64) - 100, 512, std.math.maxInt(u64)));
 }
 
 test "numbers, pax times and names" {
