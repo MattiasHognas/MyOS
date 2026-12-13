@@ -1414,6 +1414,40 @@ A decision that is changed is changed here too, with the date and why.
     within the session: for `kill`, `tgkill`, `rt_sigqueueinfo` and
     `rt_tgsigqueueinfo`. The kernel's own signals (a terminal's, a
     child's end) ask nothing.
+- **Permissions are checked where each kind of call goes through, as
+  Linux's** (2026-12-13). A file's owner, group and bits decide who
+  reads, writes, runs and searches it, by the filesystem user and group
+  and the supplementary groups, with `CAP_DAC_OVERRIDE` and
+  `CAP_DAC_READ_SEARCH` as Linux's `generic_permission` has them
+  (`cred.permission`, tested on the host over every mode against a
+  model written from path_resolution(7) and capabilities(7)). The
+  checks are made in one place for each kind of call
+  (`permission.zig`): the walk searches each directory it goes through,
+  `open` reads or writes (`O_TRUNC` writes; a file `O_CREAT` made is
+  opened as asked), making and removing a name writes and searches its
+  directory, the sticky bit keeps others' names (`EPERM`), a directory
+  moved to another is written itself, `truncate` writes, `utimensat`
+  names times only for the owner or `CAP_FOWNER` and sets the time now
+  for whoever may write, `chdir` and `chroot` search, and `execve` needs
+  an execute bit (user 0 one of the three). `access` and `faccessat`
+  ask by the real user and group, with user 0's capabilities only for a
+  real user 0, as Linux's `access_override_creds`; `AT_EACCESS` asks by
+  the effective ones. The view is asked first, and refuses more.
+  - User 0 with its capabilities is asked nothing: the walk looks once
+    whether its caller is checked at all, and a call whose answer the
+    capabilities give whatever the bits reads no mode. So user 0's walks
+    and calls do what they did, at no cost (the benchmarks run as user
+    0 and did not move: [development](development.md#permissions)).
+  - The cache of names keeps no modes, so the walk of a user who is
+    checked asks the filesystem for each directory's (by its handle,
+    `Fs.meta_at`, where the filesystem has one; else by the path), one
+    call more for each directory, which on the filesystem in memory
+    takes its lock. Keeping them in the cache would make that a read of
+    the entry, but every `chmod`, `chown` and change of owner by a
+    write would have to reach it; it is a task (FS-57).
+  - A relative path that cannot start at the directory it is relative
+    to is walked from the root, and the directories above that one are
+    searched too: stricter than Linux, which never looks at them.
 - **Who is at the other end of a Unix-domain socket, as Linux tells it**
   (2026-12-10; NET-19). `SO_PEERCRED` and `SO_PEERGROUPS` give the
   process, effective user and group, and supplementary groups as they

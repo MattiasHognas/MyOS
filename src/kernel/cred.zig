@@ -25,6 +25,13 @@
 //! group (`exec`, Linux's `bprm_fill_uid`), and a write or a `chown`
 //! clears them (`privsRemovedByWrite`, `privsRemovedByChown`).
 //!
+//! Who may read, write, run and search a file or directory is Linux's
+//! `generic_permission` (`permission`): the owner's, the group's or the
+//! others' bits, by the filesystem user and group and the supplementary
+//! groups, and `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`; who may
+//! remove a name from a sticky directory is `mayUnlinkIn`; `access`
+//! asks by the real IDs (`forAccess`).
+//!
 //! Only the logic is here, with no kernel dependencies (tested on the
 //! host, exhaustively over small sets of IDs and capabilities against
 //! models written from the man pages, `tests/host/cred_test.zig`);
@@ -672,6 +679,116 @@ pub fn made(c: *const Cred, groups: []const u32, parent: ?Parent, mode: u32, uma
         if (dir) bits |= S_ISGID;
     }
     return .{ .mode = bits, .gid = gid };
+}
+
+/// What a permission check asks for (Linux's `MAY_EXEC`, `MAY_WRITE`,
+/// `MAY_READ`, the bits `access` takes as `X_OK`, `W_OK` and `R_OK`):
+/// execute, or search for a directory.
+pub const MAY_EXEC: u32 = 1;
+pub const MAY_WRITE: u32 = 2;
+pub const MAY_READ: u32 = 4;
+
+/// What a permission is asked of: a file's or directory's permission
+/// bits (the type's left out), owner and group.
+pub const Attrs = struct { mode: u32, uid: u32, gid: u32 };
+
+/// Who a permission check is of: a thread's credentials and its sorted
+/// supplementary groups, for as long as a system call asks (only the
+/// thread itself changes them).
+pub const Who = struct {
+    cred: *const Cred,
+    groups: []const u32,
+};
+
+/// Whether `who` may do `mask` (`MAY_*`) to what has `a`, a directory
+/// if `dir` (Linux's `generic_permission`, with no ACLs):
+///
+/// - The owner (the filesystem user) is asked by the owner's bits, a
+///   member of the group (its filesystem group or a supplementary one)
+///   by the group's, anyone else by the others': all of `mask` must be
+///   there, and no other class is asked.
+/// - Refused so, a directory may still be read and searched with
+///   `CAP_DAC_READ_SEARCH`, and anything done to it with
+///   `CAP_DAC_OVERRIDE`; anything else may be read with
+///   `CAP_DAC_READ_SEARCH`, read and written with `CAP_DAC_OVERRIDE`,
+///   and run with it only if one of its three execute bits is set.
+///
+/// A filesystem mounted read-only, an immutable file and a view are the
+/// caller's to ask besides.
+pub fn permission(who: Who, a: Attrs, mask: u32, dir: bool) bool {
+    if (classAllows(who, a, mask)) return true;
+    return capsAllow(who.cred, a.mode, mask, dir);
+}
+
+/// Linux's `acl_permission_check`: the class `who` is in, and its bits.
+fn classAllows(who: Who, a: Attrs, mask: u32) bool {
+    const want = mask & 7;
+    var bits = a.mode & 7;
+    if (who.cred.uid[FS] == a.uid) {
+        bits = (a.mode >> 6) & 7;
+    } else if (inGroup(who.cred, who.groups, a.gid)) bits = (a.mode >> 3) & 7;
+    return want & ~bits == 0;
+}
+
+/// The capabilities' half of `permission`, once the bits refused.
+fn capsAllow(c: *const Cred, mode: u32, mask: u32, dir: bool) bool {
+    if (dir) {
+        if (mask & MAY_WRITE == 0 and capable(c, .dac_read_search)) return true;
+        return capable(c, .dac_override);
+    }
+    const want = mask & 7;
+    if (want == MAY_READ and capable(c, .dac_read_search)) return true;
+    if (want & MAY_EXEC == 0 or mode & 0o111 != 0) return capable(c, .dac_override);
+    return false;
+}
+
+/// Whether `c`'s capabilities allow `mask` to anything that is a
+/// directory if `dir`, whatever its bits and owner: a check that can
+/// then be left out, with nothing read of the file (`permission` says
+/// yes for every mode and owner). Never for running a file, which needs
+/// one of its execute bits even with `CAP_DAC_OVERRIDE`.
+pub fn allowedAnyway(c: *const Cred, mask: u32, dir: bool) bool {
+    if (!dir and mask & MAY_EXEC != 0) return false;
+    return capsAllow(c, 0, mask, dir);
+}
+
+/// The sticky bit (`S_ISVTX`): in a directory, a name is removed or
+/// renamed only by its file's owner or the directory's.
+pub const S_ISVTX: u32 = 0o1000;
+
+/// Whether `who`, which may write and search the directory `dir`, may
+/// remove or rename away a name in it whose file is owned by `owner`
+/// (Linux's `check_sticky`): in a directory without the sticky bit,
+/// yes; in one with it, only the file's owner or the directory's (the
+/// filesystem user), or with `CAP_FOWNER`.
+pub fn mayUnlinkIn(c: *const Cred, dir: Attrs, owner: u32) bool {
+    if (dir.mode & S_ISVTX == 0) return true;
+    const me = c.uid[FS];
+    if (me == owner or me == dir.uid) return true;
+    return capable(c, .fowner);
+}
+
+/// The credentials `access` and `faccessat` ask by (Linux's
+/// `access_override_creds`): the real user and group as the filesystem
+/// ones, and the capabilities of user 0 (the permitted set) only for a
+/// real user 0, none for any other; with `SECURE.NO_SETUID_FIXUP` the
+/// capabilities as they are. The supplementary groups are the same.
+pub fn forAccess(c: *const Cred) Cred {
+    var new = c.*;
+    new.uid[FS] = c.uid[REAL];
+    new.gid[FS] = c.gid[REAL];
+    if (c.securebits & SECURE.NO_SETUID_FIXUP == 0) {
+        new.effective = if (c.uid[REAL] == 0) c.permitted else 0;
+    }
+    return new;
+}
+
+/// Whether `who` may set a file's times to ones it names (`utimensat`
+/// with times given, Linux's `inode_owner_or_capable`): its owner, or
+/// with `CAP_FOWNER`. To the time now, writing it is enough besides
+/// (`permission` with `MAY_WRITE`).
+pub fn ownerOrCapable(c: *const Cred, owner: u32) bool {
+    return c.uid[FS] == owner or capable(c, .fowner);
 }
 
 /// `RLIM_INFINITY`: no limit.

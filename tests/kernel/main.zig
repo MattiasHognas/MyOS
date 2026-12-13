@@ -1623,6 +1623,37 @@ fn setidPrograms() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Who may read, write, run and search what, from ring 3, at `/tmp`
+/// (`permission.zig`): the owner's, group's and others' bits, the
+/// walk's search permission, making and removing in a directory, the
+/// sticky bit, `execve`, `access` by the real IDs, capabilities kept or
+/// dropped; two copies at once; nothing left behind.
+fn permissions() TestError!void {
+    _ = helpers.runProgram("/test/perms"); // warm up: the heap may grow
+    _ = helpers.runPair("/test/perms");
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/perms") orelse return error.Failed;
+    if (code != 0) report("/test/perms failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/perms"));
+    try check(helpers.tmpBlocksUsed() == 0);
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    try expectFootprint(memory);
+}
+
+/// `/test/perms` on the myfs partition mounted at /mnt: the same rules
+/// where the owners and bits are kept on a disk.
+fn myfsPermissions() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const code = helpers.runProgramArgs("/test/perms", &.{ "/test/perms", "/mnt" }, &.{}) orelse 255;
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/perms /mnt failed check", code);
+    try check(code == 0);
+}
+
 /// Identities bound to views from ring 3, two copies at once; nothing
 /// left behind.
 fn viewIdentities() TestError!void {
@@ -5481,6 +5512,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: the test disk's volume through NVMe, written, unmounted, read again", .func = myfsNvme },
         .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
+        .{ .name = "myfs: permissions as Linux's where owners and bits are kept on a disk, the volume at /mnt (ring 3)", .func = myfsPermissions },
         .{ .name = "myfs: flock and record locks know a file by two opens of it, from a chroot too (ring 3)", .func = myfsLockProgram },
         .{ .name = "overlay: flock and record locks know a file by two opens of it through the overlay, from a chroot too (ring 3)", .func = overlayLockProgram },
         .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
@@ -5561,6 +5593,7 @@ fn runCases() noreturn {
         .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
         .{ .name = "capabilities as Linux's: capget and capset, KEEPCAPS, the bounding and ambient sets, no_new_privs, the secure bits, privileges by capability (ring 3)", .func = capabilities },
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
+        .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
         .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },

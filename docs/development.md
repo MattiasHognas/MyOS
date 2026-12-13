@@ -1821,6 +1821,37 @@ tree, `overlay_tree_walk` and `erofs_tree_walk` above all, came out 15
 to 20 times slower, the before tree's as often as the after's (two of
 five each, alone); those runs are left out above.
 
+### Permissions
+
+The walk searches each directory by permission, and the calls check
+what they act on (2026-12-13; [decisions](decisions.md#after-010),
+"Permissions are checked where each kind of call goes through"). User 0
+with its capabilities is not checked: a walk asks once whether its
+caller is, and keeps the answer in a flag it looks at for each name.
+The benchmark runs as user 0. Main at 720084d (built beside it) against
+the change, two rounds in turn, `run.sh --only <name> --myos-only`,
+another guest running on the machine meanwhile, one copy unless said,
+median ns, main → the change: `native_lookup` 374 → 368, 370 (with 2
+copies 367 → 366, 365; with 4, 421 → 376, 375); `native_tree_walk`
+383, 382 → 388, 391; `overlay_lookup` 922 → 928, 942;
+`overlay_tree_walk` 462, 459 → 465, 467 (main's second `lookup` run
+met the other guest's load, 1823, and is left out). The walks are some
+5 ns (1 to 2%) slower, the flag and the question at the walk's start.
+
+As user 1000 (a local build of `bench.zig` that sets the filesystem
+user to 1000 around the timed part, not kept), the change, two rounds:
+`native_lookup` 570, 566 (2 copies 640, 633; 4 copies 882, 891);
+`native_tree_walk` 455, 451; `erofs_lookup` 1126, 1120 (4 copies 6926,
+7349); `overlay_lookup` 1829, 1824 (2 copies 2056, 2078; 4 copies
+10282, 10960); `overlay_tree_walk` 642, 639; `vfat_lookup` 1076, 1072
+(4 copies 16361, 16787). That is the cost of the cache of names
+keeping no modes: each directory of the path asks its filesystem for
+its bits (`Fs.meta_at` by its handle, else `meta_of` by its path),
+some 50 ns a directory alone, and much more with copies on other
+CPUs, where those calls take the filesystem's locks (the overlay asks
+its layers, and with 4 copies is five times what user 0 takes). The
+modes kept in the cache's entries would make it a read (FS-57).
+
 ## Project layout
 
 | Path | Contents |

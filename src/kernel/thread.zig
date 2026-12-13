@@ -589,6 +589,12 @@ pub const Thread = struct {
     /// by others under that lock. A kernel thread's are user 0's.
     cred: cred.Cred = .{},
     groups: ?*cred.Groups = null,
+    /// The credentials its permission checks go by for the rest of a
+    /// system call, if not `cred` (Linux's subjective credentials, as
+    /// `override_creds` sets them): `access` asks by its real IDs
+    /// (`cred.forAccess`), its walk included. Set and cleared by the
+    /// thread itself; what others see of it is `cred` all along.
+    checks_by: ?*const cred.Cred = null,
     /// The head of its list of robust mutexes in its program's memory
     /// (`set_robust_list`), 0 for none: walked when it ends (`robust.zig`).
     robust_head: u64 = 0,

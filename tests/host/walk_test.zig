@@ -2202,3 +2202,125 @@ test "held directories: `..` from one is its parent, walked from the parent's ob
     try expectEqualStrings("/d0/p/x", (try walkHeld(c, "../../p/x", &w)).?);
     try expect(w.kind == .file);
 }
+
+/// What the walks of a test are checked as (`vfs.useChecks`): a user
+/// with the credentials `cred`, and how often a directory was asked.
+const Searching = struct {
+    const cred = @import("cred");
+    var who: cred.Cred = .{};
+    var asked: usize = 0;
+
+    fn needed() bool {
+        return !cred.allowedAnyway(&who, cred.MAY_EXEC, true);
+    }
+
+    fn maySearch(a: vfs.Attrs) bool {
+        asked += 1;
+        return cred.permission(.{ .cred = &who, .groups = &.{} }, .{ .mode = a.mode, .uid = a.uid, .gid = a.gid }, cred.MAY_EXEC, true);
+    }
+
+    /// Checked as user `uid` (group `uid` too), with no capabilities.
+    fn as(uid: u32) void {
+        who = .{ .uid = @splat(uid), .gid = @splat(uid), .permitted = 0, .effective = 0, .bounding = 0 };
+        asked = 0;
+        vfs.useChecks(.{ .needed = needed, .may_search = maySearch });
+    }
+
+    /// The root of the mount of `ModesFs` whose context is `mounted`: its
+    /// bits (the others' are 0o755, user 0's).
+    var root_mode: u16 = 0o755;
+    var mounted: ?*anyopaque = null;
+};
+
+/// A `CountFs` that keeps the bits and owners of its names, and says
+/// them by path (`Fs.mode_of`, `Fs.owner_of`).
+const ModesFs = struct {
+    fn of(ctx: *anyopaque) *CountFs {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
+        if (path.len == 1) return if (ctx == Searching.mounted) Searching.root_mode else 0o755;
+        return of(ctx).ram.modeOf(path);
+    }
+
+    fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
+        if (path.len == 1) return .{ 0, 0 };
+        return of(ctx).ram.ownerOf(path);
+    }
+
+    fn fs(c: *CountFs) vfs.Fs {
+        var f = c.fs(true);
+        f.mode_of = modeOf;
+        f.owner_of = ownerOf;
+        return f;
+    }
+};
+
+test "path walk: each directory on the way searched by permission, the mounts' roots and where links lead too" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    Searching.root_mode = 0o755;
+    Searching.mounted = &other;
+    vfs.mountRoot(ModesFs.fs(&root));
+    try root.ram.mkdir("/open");
+    root.ram.release(try root.ram.create("/open/f"));
+    try root.ram.mkdir("/closed");
+    try root.ram.setMode("/closed", 0o700);
+    try root.ram.setOwner("/closed", 1, 1, false);
+    try root.ram.mkdir("/closed/sub");
+    try root.ram.setMode("/closed/sub", 0o777);
+    root.ram.release(try root.ram.create("/closed/sub/g"));
+    try root.ram.symlink("/link", "/closed/sub/g");
+    try root.ram.mkdir("/mnt");
+    try vfs.mount("/mnt", ModesFs.fs(&other));
+    other.ram.release(try other.ram.create("/x"));
+
+    var w: vfs.Walked = undefined;
+    // Cold and warm alike, with the cache of names and without.
+    for (0..2) |_| {
+        // User 2: searches / and /open, not /closed (0700, user 1's).
+        Searching.as(2);
+        try expectEqualStrings("/open/f", try walkOf("/open/f", true, &w));
+        try expectEqual(@as(usize, 2), Searching.asked); // "/" and "/open"
+        try expectError(error.AccessDenied, walkOf("/closed/sub/g", true, &w));
+        // Though what is below it allows anyone: the first refuses.
+        try expectError(error.AccessDenied, walkOf("/closed/sub", true, &w));
+        // A link in a directory it searches, to one it does not: the
+        // link itself is reached, where it leads is not.
+        try expectEqualStrings("/link", try walkOf("/link", false, &w));
+        try expect(w.kind == .symlink);
+        try expectError(error.AccessDenied, walkOf("/link", true, &w));
+        // The directory itself is reached (its parent is searched);
+        // what is in it is not.
+        try expectEqualStrings("/closed", try walkOf("/closed", true, &w));
+        try expectError(error.AccessDenied, walkOf("/closed/nothing", true, &w));
+        // The mount's root decides what is in the mount.
+        Searching.root_mode = 0o700;
+        try expectError(error.AccessDenied, walkOf("/mnt/x", true, &w));
+        try expectEqualStrings("/mnt", try walkOf("/mnt", true, &w));
+        Searching.root_mode = 0o755;
+        try expectEqualStrings("/mnt/x", try walkOf("/mnt/x", true, &w));
+        // Its owner: all of it.
+        Searching.as(1);
+        try expectEqualStrings("/closed/sub/g", try walkOf("/link", true, &w));
+        // A caller whose capabilities search everywhere: nothing asked.
+        Searching.as(2);
+        Searching.who.effective = @import("cred").bit(.dac_read_search);
+        try expectEqualStrings("/closed/sub/g", try walkOf("/closed/sub/g", true, &w));
+        try expectEqual(@as(usize, 0), Searching.asked);
+        // No checks given: nothing checked, as for the kernel's own.
+        vfs.useChecks(null);
+        Searching.as(2);
+        vfs.useChecks(null);
+        try expectEqualStrings("/closed/sub/g", try walkOf("/closed/sub/g", true, &w));
+        try expectEqual(@as(usize, 0), Searching.asked);
+        vfs.useNames(null);
+    }
+}

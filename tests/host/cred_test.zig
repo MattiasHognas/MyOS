@@ -1256,3 +1256,184 @@ test "System V IPC permissions are svipc(7)'s (exhaustive over modes and who ask
     try expect(c.ipcOwns(&user(1001, 5), perm_base));
     try expect(!c.ipcOwns(&who(.{ 1000, 2000, 1000, 1000 }, .{ 5, 5, 5, 5 }), perm_base));
 }
+
+// Who may read, write, run and search, against a model from the man
+// pages' words.
+
+/// path_resolution(7), "Permissions": "If the process is the owner of the
+/// file [its filesystem user is the file's], the first group of three
+/// bits is used. If the [filesystem] group ID of the process or one of
+/// its supplementary group IDs is that of the file, the second group of
+/// three bits is used. Otherwise the last group of three bits is used."
+/// And "the process ... has the required permissions ... if all of the
+/// requested bits are set in that group". capabilities(7):
+/// `CAP_DAC_READ_SEARCH` "bypass file read permission checks and
+/// directory read and execute permission checks"; `CAP_DAC_OVERRIDE`
+/// "bypass file read, write, and execute permission checks", and
+/// path_resolution(7): "Linux grants execute permission [so] only if at
+/// least one of the three execute bits is set" (a directory's search
+/// not so). A capability grants a request whole, or not at all: no bit
+/// of one is granted by the class and another by a capability.
+fn modelPermission(cr: *const c.Cred, groups: []const u32, a: c.Attrs, mask: u32, dir: bool) bool {
+    const class: u32 = if (cr.uid[F] == a.uid)
+        (a.mode >> 6) & 7
+    else if (cr.gid[F] == a.gid or std.mem.indexOfScalar(u32, groups, a.gid) != null)
+        (a.mode >> 3) & 7
+    else
+        a.mode & 7;
+    if (mask & ~class == 0) return true;
+    const r = c.MAY_READ;
+    const w = c.MAY_WRITE;
+    const x = c.MAY_EXEC;
+    if (c.capable(cr, .dac_read_search)) {
+        const granted: u32 = if (dir) r | x else r;
+        if (mask & ~granted == 0) return true;
+    }
+    if (c.capable(cr, .dac_override)) {
+        const granted: u32 = if (dir or a.mode & 0o111 != 0) r | w | x else r | w;
+        if (mask & ~granted == 0) return true;
+    }
+    return false;
+}
+
+test "who may read, write, run and search is path_resolution(7)'s and capabilities(7)'s (exhaustive over the bits)" {
+    const caps = [_]c.Cap{ .dac_override, .dac_read_search };
+    // The file's owner and group, and the caller's filesystem user and
+    // group, from users 0, 1 and 2 and groups 0, 1 and 2; the caller's
+    // supplementary groups none, or group 2.
+    const group_lists = [_][]const u32{ &.{}, &.{2} };
+    var cases: usize = 0;
+    for (0..3) |fuid| for (0..3) |fgid| for (0..3) |me| for (0..3) |my_group| for (group_lists) |groups| for (0..4) |cap_set| {
+        var cr = who(.{ 5, 5, 5, @intCast(me) }, .{ 5, 5, 5, @intCast(my_group) });
+        cr.effective = spread(cap_set, &caps);
+        for (0..0o1000) |mode| for (0..8) |mask| for ([_]bool{ false, true }) |dir| {
+            const a: c.Attrs = .{ .mode = @intCast(mode), .uid = @intCast(fuid), .gid = @intCast(fgid) };
+            const m: u32 = @intCast(mask);
+            const got = c.permission(.{ .cred = &cr, .groups = groups }, a, m, dir);
+            if (got != modelPermission(&cr, groups, a, m, dir)) {
+                std.debug.print("mode {o} owner {d}:{d} caller {d}:{d} groups {any} caps {b} mask {d} dir {}: {}\n", .{ mode, fuid, fgid, me, my_group, groups, cr.effective, m, dir, got });
+                return error.TestUnexpectedResult;
+            }
+            // What the capabilities allow anyway is allowed whatever
+            // the bits, and needs nothing read of the file.
+            if (c.allowedAnyway(&cr, m, dir) and !got) return error.TestUnexpectedResult;
+            cases += 1;
+        };
+    };
+    try expect(cases > 1_000_000);
+}
+
+test "permissions, written out: the owner's bits alone for the owner, groups, user 0 and its capabilities" {
+    const u = user(1000, 100);
+    const groups = [_]u32{ 10, 20 };
+    const me: c.Who = .{ .cred = &u, .groups = &groups };
+    const RD = c.MAY_READ;
+    const W = c.MAY_WRITE;
+    const X = c.MAY_EXEC;
+    // The owner is asked by the owner's bits only, though the others'
+    // would allow it (`chmod 077` keeps the owner out).
+    try expect(!c.permission(me, .{ .mode = 0o077, .uid = 1000, .gid = 100 }, RD, false));
+    try expect(c.permission(me, .{ .mode = 0o600, .uid = 1000, .gid = 100 }, RD | W, false));
+    try expect(!c.permission(me, .{ .mode = 0o600, .uid = 1000, .gid = 100 }, X, false));
+    // A member of the group by the group's, a supplementary group too.
+    try expect(!c.permission(me, .{ .mode = 0o607, .uid = 1, .gid = 100 }, RD, false));
+    try expect(c.permission(me, .{ .mode = 0o640, .uid = 1, .gid = 20 }, RD, false));
+    try expect(!c.permission(me, .{ .mode = 0o640, .uid = 1, .gid = 20 }, W, false));
+    // Anyone else by the others'.
+    try expect(c.permission(me, .{ .mode = 0o604, .uid = 1, .gid = 1 }, RD, false));
+    try expect(!c.permission(me, .{ .mode = 0o640, .uid = 1, .gid = 1 }, RD, false));
+    // A directory searched by its execute bits.
+    try expect(c.permission(me, .{ .mode = 0o711, .uid = 1, .gid = 1 }, X, true));
+    try expect(!c.permission(me, .{ .mode = 0o700, .uid = 1, .gid = 1 }, X, true));
+    // The filesystem user and group decide, not the effective ones.
+    const fs_other = who(.{ 1000, 1000, 1000, 2000 }, .{ 100, 100, 100, 200 });
+    try expect(!c.permission(.{ .cred = &fs_other, .groups = &.{} }, .{ .mode = 0o600, .uid = 1000, .gid = 1 }, RD, false));
+    try expect(c.permission(.{ .cred = &fs_other, .groups = &.{} }, .{ .mode = 0o060, .uid = 1, .gid = 200 }, RD | W, false));
+    // User 0: anything read and written, a directory searched, but a
+    // file run only with one of its execute bits.
+    const root: c.Cred = .{};
+    const r0: c.Who = .{ .cred = &root, .groups = &.{} };
+    try expect(c.permission(r0, .{ .mode = 0, .uid = 1, .gid = 1 }, RD | W, false));
+    try expect(c.permission(r0, .{ .mode = 0, .uid = 1, .gid = 1 }, RD | W | X, true));
+    try expect(!c.permission(r0, .{ .mode = 0o644, .uid = 0, .gid = 0 }, X, false));
+    try expect(c.permission(r0, .{ .mode = 0o601, .uid = 1, .gid = 1 }, X, false));
+    // `CAP_DAC_READ_SEARCH` alone: reading, and a directory's search; not
+    // a request with a write in it.
+    var rs = u;
+    rs.effective = c.bit(.dac_read_search);
+    const rsw: c.Who = .{ .cred = &rs, .groups = &.{} };
+    try expect(c.permission(rsw, .{ .mode = 0, .uid = 1, .gid = 1 }, RD, false));
+    try expect(!c.permission(rsw, .{ .mode = 0, .uid = 1, .gid = 1 }, X, false));
+    try expect(c.permission(rsw, .{ .mode = 0, .uid = 1, .gid = 1 }, RD | X, true));
+    try expect(!c.permission(rsw, .{ .mode = 0o002, .uid = 1, .gid = 1 }, RD | W, false));
+    // User 0 with no capabilities left is anyone.
+    var bare = root;
+    bare.effective = 0;
+    try expect(!c.permission(.{ .cred = &bare, .groups = &.{} }, .{ .mode = 0o700, .uid = 1, .gid = 1 }, RD, false));
+    try expect(c.permission(.{ .cred = &bare, .groups = &.{} }, .{ .mode = 0o700, .uid = 0, .gid = 1 }, RD, false));
+    // So nothing need be read for user 0's reads, writes and searches;
+    // for running a file, always.
+    try expect(c.allowedAnyway(&root, RD | W, false) and c.allowedAnyway(&root, X, true));
+    try expect(!c.allowedAnyway(&root, X, false) and !c.allowedAnyway(&u, RD, false));
+    try expect(c.allowedAnyway(&rs, X, true) and !c.allowedAnyway(&rs, W | X, true));
+}
+
+test "a sticky directory: a name removed by its file's owner, the directory's, or with CAP_FOWNER (exhaustive)" {
+    for (0..4) |me| for (0..4) |dir_owner| for (0..4) |file_owner| for ([_]u32{ 0o777, 0o1777 }) |mode| for ([_]bool{ false, true }) |fowner| {
+        var cr = user(@intCast(me), 7);
+        cr.effective = if (fowner) c.bit(.fowner) else 0;
+        const dir: c.Attrs = .{ .mode = mode, .uid = @intCast(dir_owner), .gid = 7 };
+        // unlink(2): "EPERM ... The directory containing pathname has
+        // the sticky bit set and the process's effective UID [its
+        // filesystem one] is neither the UID of the file to be deleted
+        // nor that of the directory containing it, and the process is
+        // not privileged (CAP_FOWNER)".
+        const want = mode & 0o1000 == 0 or me == file_owner or me == dir_owner or fowner;
+        try expectEqual(want, c.mayUnlinkIn(&cr, dir, @intCast(file_owner)));
+    };
+    // The filesystem user decides.
+    const fs_other = who(.{ 1, 1, 1, 2 }, .{ 1, 1, 1, 1 });
+    try expect(!c.mayUnlinkIn(&fs_other, .{ .mode = 0o1777, .uid = 0, .gid = 0 }, 1));
+    try expect(c.mayUnlinkIn(&fs_other, .{ .mode = 0o1777, .uid = 0, .gid = 0 }, 2));
+}
+
+test "access asks by the real IDs, with user 0's capabilities only for a real user 0 (access(2))" {
+    // A set-user-ID program of user 0 run by user 1000: its effective
+    // user 0 can read anything, access(2) by the real user cannot.
+    const root: c.Cred = .{};
+    var setuid = c.withUids(&root, .{ 1000, 0, 0, 0 });
+    setuid.gid = .{ 100, 100, 100, 100 };
+    const by = c.forAccess(&setuid);
+    try expectEqual(@as(u32, 1000), by.uid[F]);
+    try expectEqual(@as(u32, 100), by.gid[F]);
+    try expectEqual(@as(c.Caps, 0), by.effective);
+    try expect(c.permission(.{ .cred = &setuid, .groups = &.{} }, .{ .mode = 0o600, .uid = 0, .gid = 0 }, c.MAY_READ, false));
+    try expect(!c.permission(.{ .cred = &by, .groups = &.{} }, .{ .mode = 0o600, .uid = 0, .gid = 0 }, c.MAY_READ, false));
+    try expect(c.permission(.{ .cred = &by, .groups = &.{} }, .{ .mode = 0o600, .uid = 1000, .gid = 0 }, c.MAY_READ, false));
+    // The other way: a real user 0 that took another effective user has
+    // user 0's permitted capabilities back for the asking.
+    var down = c.withUids(&root, .{ 0, 1000, 0, 1000 });
+    try expectEqual(@as(c.Caps, 0), down.effective);
+    const up = c.forAccess(&down);
+    try expectEqual(@as(u32, 0), up.uid[F]);
+    try expectEqual(down.permitted, up.effective);
+    // With `SECURE_NO_SETUID_FIXUP` the capabilities stay as they are.
+    down.securebits = c.SECURE.NO_SETUID_FIXUP;
+    down.effective = c.bit(.chown);
+    try expectEqual(c.bit(.chown), c.forAccess(&down).effective);
+    // An ordinary user: the same.
+    const u = user(1000, 100);
+    const unchanged = c.forAccess(&u);
+    try expect(std.meta.eql(u, unchanged));
+}
+
+test "a file's times: named only by its owner or with CAP_FOWNER" {
+    const u = user(1000, 100);
+    try expect(c.ownerOrCapable(&u, 1000));
+    try expect(!c.ownerOrCapable(&u, 1001));
+    var fowner = u;
+    fowner.effective = c.bit(.fowner);
+    try expect(c.ownerOrCapable(&fowner, 1001));
+    const root: c.Cred = .{};
+    try expect(c.ownerOrCapable(&root, 1001));
+}
