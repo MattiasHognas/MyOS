@@ -286,9 +286,13 @@ fn heldOf(s: *const Slot) *std.atomic.Value(u32) {
 /// look. Apart from the cache's own ids (which count from 1) and the
 /// mounts' (the top bit). 0: no such id (the handle does not last, or
 /// one of the two does not fit: 2^22 mounts since boot, handles below
-/// 2^40), and the directory's entry gets an id of the cache's.
+/// 2^40), and the directory's entry gets an id of the cache's. Of a
+/// filesystem nothing is kept of (`Fs.uncached`: `/proc`, `/sys`), whose
+/// handles may be larger, the mount's own: no name is kept under it, and
+/// it only says that a walk can start at the directory (`From`).
 fn dirId(s: *const Slot, instance: u64, handle: u64) u64 {
     if (!s.mount.fs.dirs_last) return 0;
+    if (s.mount.fs.uncached) return if (handle == 0) 0 else instance;
     return dirIdOf(instance, handle);
 }
 
@@ -1040,11 +1044,13 @@ pub const Fs = struct {
     /// the names in a directory under an id made of the mount's and that
     /// handle (`dirId`), the same one whenever the directory is looked up
     /// again, and a walk from a held directory starts at it (`From`),
-    /// with no walk to it. False: a directory is known by where a walk
-    /// from the root finds it, and one held is walked to by its path:
-    /// FAT32 (a directory's handle is a place on the disk, used again)
-    /// and `/proc`, `/sys` and `/dev/pts`, of which nothing is kept
-    /// (`uncached`).
+    /// with no walk to it. So too the filesystems the kernel makes up,
+    /// `/proc`, `/sys` and `/dev/pts`, whose handles say what a directory
+    /// is (a process's, a thread's, the place of one in `/sys`), and whose
+    /// `what_in` finds the name by that (`fs/proc.zig`). False: a
+    /// directory is known by where a walk from the root finds it, and one
+    /// held is walked to by its path: FAT32 (a directory's handle is a
+    /// place on the disk, used again).
     dirs_last: bool = false,
     /// The filesystem whose handles this one's are, where it is a part of
     /// another (a directory of one as a filesystem of its own:
@@ -4119,7 +4125,9 @@ pub const Above = struct {
         }
         const handle = handles[level];
         const p = &d.place;
-        const id = if (level == 0) p.instance else dirIdOf(p.instance, handle);
+        // (A directory below the mount's own whose id is the mount's is
+        // of a filesystem nothing is kept of, `dirId`: so is each above.)
+        const id = if (level == 0 or p.id == p.instance) p.instance else dirIdOf(p.instance, handle);
         return .{
             .from = .{ .slot = p.slot, .instance = p.instance, .id = id, .handle = handle, .len = len, .seen = seen },
             .gone = handle == dirs.GONE,
@@ -4286,6 +4294,27 @@ fn dirLeft(place: *const dirs.Place) void {
     const s = &slots[place.slot];
     if (s.instance.load(.acquire) != place.instance) return;
     _ = heldOf(s).fetchSub(1, .seq_cst);
+}
+
+/// Whether the held directory `d` is of a filesystem the kernel makes up
+/// (`Fs.uncached`), which no longer has it: a process's directory in
+/// `/proc` once the process has ended, which nothing removed (no `rmdir`
+/// tells the object), asked of its filesystem by its handle
+/// (`Fs.meta_at`). A listing of it is then `ENOENT`, as Linux's. False
+/// for every other directory, and where its filesystem cannot say.
+pub fn heldLost(d: *const Dir) bool {
+    const place = &d.place;
+    if (place.instance == 0 or place.handle == 0) return false;
+    // (A directory of one is given the mount's id, `dirId`, as only a
+    // mount's own directory is besides: every other has nothing to ask.)
+    if (place.id != place.instance) return false;
+    const p = pinAs(&slots[place.slot], place.instance) orelse return false;
+    defer p.done();
+    const fs = &p.mount().fs;
+    if (!fs.uncached) return false;
+    const f = fs.meta_at orelse return false;
+    var m: Meta = undefined;
+    return !f(fs.ctx, place.handle, &m);
 }
 
 /// How many directories of the mount `path` is in are held: for tests.

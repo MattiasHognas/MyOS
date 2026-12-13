@@ -1931,6 +1931,34 @@ A decision that is changed is changed here too, with the date and why.
   are two nodes, as on Linux (`dirs_test`, `walk_test`: a rename
   through either mount followed by both).
 
+- **The filesystems the kernel makes up keep their directories as
+  objects** (2026-12-13). `/proc`, `/sys` and `/dev/pts` gave no handle
+  a directory could be found by, so a directory of theirs held was its
+  text, walked from the root, and the deeper it was the more a relative
+  path cost. Now their handles of directories last (`Fs.dirs_last`) and
+  say what the directory is: in `/proc` the process's or thread's ID and
+  which of its directories (as before: they are its inode numbers), in
+  `/sys` a hash of its path, found again from a table the build makes
+  of `procfs.sys_tree`'s directories, and by a search through the
+  listings for those the kernel adds (a disk's, an input device's, so a
+  directory added later needs nothing more); `/dev/pts` has its root
+  alone, and a terminal's node no handle, as its number is given again.
+  A name is found by the directory's handle (`Fs.what_in`) and `stat`
+  of a directory by it (`Fs.meta_at`), so a held one is a node of the
+  tree of held directories, `..` from it is its parent, and a walk from
+  it asks nothing above it; `/dev` (`devtmpfs.zig`) does as `/tmp`
+  does. As nothing of them is kept in the cache of names, a directory
+  of theirs is given the mount's id there (`vfs.dirId`: their handles
+  are larger than the ids are made of), which says only that a walk
+  starts at it. A process's directory held past the process's end
+  finds nothing (`ENOENT`) and its listing is `ENOENT`, as Linux's
+  (`vfs.heldLost`: its filesystem no longer knows the handle); it is
+  never another's, as IDs are not given again here (Linux checks the
+  `struct pid` it holds instead). A rename of the directory a mount
+  point is in, made through another mount of its filesystem, leaves
+  what is held below the mount point as it was (`walk_test`,
+  `dirobj.zig`).
+
 - **A directory over a whiteout is made with its mode and owner**
   (2026-12-13). `mkdir` through the overlay where a lower layer's name
   was taken away made the opaque directory on the top 0755 and root's,

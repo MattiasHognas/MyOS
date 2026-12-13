@@ -17,6 +17,14 @@
 //! (`procfs_core.fixedHandle`, which are their inode numbers too).
 //! Nothing of them is kept in the cache of names (`Fs.uncached`): the
 //! files of the disks come and go, and input devices are added. Read-only.
+//!
+//! A directory's handle is made from its path, which no directory leaves,
+//! so it lasts (`Fs.dirs_last`), and a name is found in the directory by
+//! its handle (`whatIn`): the path is found again from the handle
+//! (`dirPath`: a table made when the kernel is built for the directories
+//! of `procfs.sys_tree`, a search through the listings for those the
+//! kernel adds). A held directory is a node of the tree of held
+//! directories (`dirs.zig`), and a walk from it starts at it.
 
 const std = @import("std");
 
@@ -61,6 +69,12 @@ fn fsOf(i: *Instance, kind: []const u8, dev: u32) vfs.Fs {
         .dev = dev,
         .uncached = true,
         .generated = true,
+        // A directory's handle is its path's (`core.fixedHandle`), which
+        // never changes; a name in it is found by that (`whatIn`).
+        .root = core.fixedHandle(i.dir_kind, 0, 0, i.prefix),
+        .dirs_last = true,
+        .what_in = whatIn,
+        .meta_at = metaAt,
         .lookup = lookup,
         .is_dir = isDir,
         .next = next,
@@ -83,6 +97,13 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
     out.* = .{ .magic = instanceOf(ctx).magic, .block_size = 4096, .blocks = 0, .free = 0, .available = 0, .files = 0, .free_files = 0, .read_only = true };
 }
 
+/// Whether the path `full` (as `/sys` has it) is of the mount of `i`: the
+/// control groups' are not sysfs's, and only they are theirs.
+fn within(i: *const Instance, full: []const u8) bool {
+    if (i == &sys) return !std.mem.startsWith(u8, full, "/sys/fs/cgroup/");
+    return std.mem.eql(u8, full, i.prefix) or (std.mem.startsWith(u8, full, i.prefix) and full[i.prefix.len] == '/');
+}
+
 /// The path as `/sys` has it, of `path` inside the mount of `i`, into
 /// `buf`; null if it does not fit, or is the control groups' to sysfs.
 fn fullPath(i: *const Instance, path: []const u8, buf: []u8) ?[]const u8 {
@@ -90,8 +111,82 @@ fn fullPath(i: *const Instance, path: []const u8, buf: []u8) ?[]const u8 {
         std.fmt.bufPrint(buf, "{s}", .{i.prefix}) catch return null
     else
         std.fmt.bufPrint(buf, "{s}{s}", .{ i.prefix, path }) catch return null;
-    if (i == &sys and std.mem.startsWith(u8, full, "/sys/fs/cgroup/")) return null;
+    if (!within(i, full)) return null;
     return full;
+}
+
+/// A directory of `procfs.sys_tree`, by its handle without its kind
+/// (`core.fixedHandle` of its path, `>> 5`: the same for sysfs's and the
+/// control groups').
+const StaticDir = struct { hash: u64, path: []const u8 };
+
+const static_dirs = blk: {
+    @setEvalBranchQuota(200_000);
+    var n = 0;
+    for (procfs.sys_tree) |e| {
+        if (e.file == null) n += 1;
+    }
+    var list: [n]StaticDir = undefined;
+    var k = 0;
+    for (procfs.sys_tree) |e| {
+        if (e.file != null) continue;
+        list[k] = .{ .hash = core.fixedHandle(.sys_dir, 0, 0, e.path) >> 5, .path = e.path };
+        k += 1;
+    }
+    break :blk list;
+};
+
+/// The path (as `/sys` has it) of the directory of the mount of `i`
+/// whose handle `what` gave, found from the handle alone (a hash of the
+/// path: `core.fixedHandle`), into `buf`: one of `procfs.sys_tree` from a
+/// table, one the kernel adds (a disk's, an input device's) by a search
+/// through the listings, below the directories those are added in
+/// first. Null if it is none.
+fn dirPath(i: *const Instance, handle: u64, buf: []u8) ?[]const u8 {
+    if (handle & 0x1f != @backingInt(i.dir_kind)) return null;
+    for (&static_dirs) |*d| {
+        if (d.hash == handle >> 5 and within(i, d.path)) return d.path;
+    }
+    const roots: []const []const u8 = if (i == &sys) &.{ "/sys/devices/virtual/input", "/sys/block", i.prefix } else &.{i.prefix};
+    for (roots) |root| {
+        if (root.len > buf.len) continue;
+        @memcpy(buf[0..root.len], root);
+        if (search(i, handle, buf, root.len)) |n| return buf[0..n];
+    }
+    return null;
+}
+
+/// How deep `search` looks: deeper than any directory the kernel adds.
+const SEARCH_DEPTH = 6;
+
+/// The directory whose handle is `handle`, below the one whose path is
+/// `buf[0..start]`, at most `SEARCH_DEPTH` deep: the length of its path,
+/// written into `buf` after that one's. One frame, whatever the depth:
+/// it is asked under a walk (`whatIn`), deep in the kernel's stack.
+fn search(i: *const Instance, handle: u64, buf: []u8, start: usize) ?usize {
+    var cookies: [SEARCH_DEPTH]u64 = @splat(0);
+    var lens: [SEARCH_DEPTH]u16 = undefined;
+    var name_buf: [64]u8 = undefined;
+    var depth: usize = 0;
+    lens[0] = @intCast(start);
+    while (true) {
+        const len: usize = lens[depth];
+        const e = nextFull(i, buf[0..len], &cookies[depth], &name_buf) orelse {
+            if (depth == 0) return null;
+            depth -= 1;
+            continue;
+        };
+        if (e.kind != .directory) continue;
+        const end = len + 1 + e.name.len;
+        if (end > buf.len) continue;
+        buf[len] = '/';
+        @memcpy(buf[len + 1 .. end], e.name);
+        if (e.ino == handle) return end;
+        if (depth + 1 == SEARCH_DEPTH) continue;
+        depth += 1;
+        lens[depth] = @intCast(end);
+        cookies[depth] = 0;
+    }
 }
 
 fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
@@ -99,6 +194,31 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     const i = instanceOf(ctx);
     var buf: [160]u8 = undefined;
     const full = fullPath(i, path, &buf) orelse return;
+    whatFull(i, full, out, target);
+}
+
+/// `vfs.Fs.what_in`: `what` of `name` in the directory whose handle is
+/// `dir`, found by the handle (`dirPath`), not by the path it was
+/// opened by.
+fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    out.* = .{ .kind = .none };
+    const i = instanceOf(ctx);
+    var buf: [160]u8 = undefined;
+    const at = dirPath(i, dir, &buf) orelse return;
+    // (The name after it, in the same buffer: a table's path copied in.)
+    const len = at.len + 1 + name.len;
+    if (len > buf.len) return;
+    if (at.ptr != @as([*]const u8, &buf)) std.mem.copyForwards(u8, buf[0..at.len], at);
+    buf[at.len] = '/';
+    @memcpy(buf[at.len + 1 .. len], name);
+    const full = buf[0..len];
+    if (!within(i, full)) return;
+    whatFull(i, full, out, target);
+}
+
+/// `what` of the path `full`, as `/sys` has it.
+fn whatFull(i: *const Instance, full: []const u8, out: *vfs.What, target: []u8) void {
+    out.* = .{ .kind = .none };
     if (i == &sys) {
         var link: [96]u8 = undefined;
         const input = evdev.sysFind(full, &link) catch return;
@@ -148,9 +268,27 @@ fn isDir(ctx: *anyopaque, path: []const u8) bool {
 /// Directories 0555, files 0444 and links 0777, root's, numbered by
 /// their handles.
 fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
+    const i = instanceOf(ctx);
+    var buf: [160]u8 = undefined;
+    const full = fullPath(i, path, &buf) orelse return false;
+    return metaFull(i, full, out);
+}
+
+/// `vfs.Fs.meta_at`: `metaOf` of the directory whose handle is `handle`,
+/// found by it (`dirPath`). False for a file or a link: the VFS asks by
+/// the path then.
+fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+    const i = instanceOf(ctx);
+    var buf: [160]u8 = undefined;
+    const full = dirPath(i, handle, &buf) orelse return false;
+    return metaFull(i, full, out) and out.ino == handle;
+}
+
+/// `metaOf` of the path `full`, as `/sys` has it.
+fn metaFull(i: *const Instance, full: []const u8, out: *vfs.Meta) bool {
     var w: vfs.What = .{};
     var target: [96]u8 = undefined;
-    what(ctx, path, &w, &target);
+    whatFull(i, full, &w, &target);
     out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 1, .mode = 0o444, .ino = w.handle };
     switch (w.kind) {
         .directory => {
@@ -172,12 +310,17 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     const i = instanceOf(ctx);
     var buf: [160]u8 = undefined;
     const full = fullPath(i, dir, &buf) orelse return null;
+    return nextFull(i, full, cookie, name_buf);
+}
+
+/// `next` of the directory `full`, as `/sys` has it.
+fn nextFull(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     while (cookie.* < procfs.sys_tree.len) {
         const e = procfs.sys_tree[@intCast(cookie.*)];
         cookie.* += 1;
         const slash = std.mem.lastIndexOfScalar(u8, e.path, '/') orelse continue;
         if (!std.mem.eql(u8, e.path[0..slash], full)) continue;
-        if (i == &sys and std.mem.startsWith(u8, e.path, "/sys/fs/cgroup/")) continue;
+        if (!within(i, e.path)) continue;
         const name = e.path[slash + 1 ..];
         if (name.len > name_buf.len) return null;
         @memcpy(name_buf[0..name.len], name);
@@ -192,7 +335,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
         const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ full, e.name }) catch return null;
         var w: vfs.What = .{};
         var target: [96]u8 = undefined;
-        what(ctx, path[i.prefix.len..], &w, &target);
+        whatFull(i, path, &w, &target);
         return .{ .name = e.name, .kind = switch (e.kind) {
             .directory => .directory,
             .file => .file,

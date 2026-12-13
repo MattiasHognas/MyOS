@@ -92,8 +92,14 @@ pub fn get() vfs.Fs {
         .set_owner = setOwner,
         .what = what,
         .root = ramfs.ROOT,
-        // An entry's number is its own for good, and a rename keeps it.
+        // An entry's number is its own for good, and a rename keeps it:
+        // a name is found in a directory by its number, and what `stat`
+        // says of a directory or a link, and a link's target, are read
+        // by it, as `tmpfs.zig` does.
         .dirs_last = true,
+        .what_in = whatIn,
+        .meta_at = metaAt,
+        .link_of = linkOf,
     };
 }
 
@@ -287,6 +293,56 @@ fn what(_: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
             out.* = .{ .kind = .symlink, .target_len = t.len };
         },
     }
+}
+
+/// `vfs.Fs.what_in`: what `name` in the directory whose handle is `dir`,
+/// the directory found by its handle, not walked to by its path.
+fn whatIn(_: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    out.* = .{ .kind = .none };
+    const found = fs.foundIn(dir, name) orelse return;
+    defer out.handle = found.handle;
+    switch (found.kind) {
+        .file => out.kind = .file,
+        .directory => out.kind = .directory,
+        .fifo => out.* = .{ .kind = .fifo, .fifo = found.fifo },
+        .symlink => {
+            const t = found.link orelse "";
+            const n = @min(t.len, target.len);
+            @memcpy(target[0..n], t[0..n]);
+            out.* = .{ .kind = .symlink, .target_len = t.len };
+        },
+    }
+}
+
+/// `vfs.Fs.meta_at`: what `stat` says of the directory, node or link
+/// whose handle `what` gave, by the handle. The root is 0755, as
+/// `modeOf` says (the filesystem in memory's own is `/tmp`'s, 1777).
+fn metaAt(_: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const attr = fs.attrAt(handle) orelse return false;
+    out.* = .{
+        .atime = attr.times.atime,
+        .mtime = attr.times.mtime,
+        .ctime = attr.times.ctime,
+        .nlink = attr.nlink,
+        .mode = if (handle == ramfs.ROOT) 0o755 else attr.mode,
+        .uid = attr.uid,
+        .gid = attr.gid,
+    };
+    return true;
+}
+
+/// `vfs.Fs.link_of`: the target of the link whose handle is `handle`.
+fn linkOf(_: *anyopaque, handle: u64, buf: []u8) ?usize {
+    const held = lock.acquire();
+    defer lock.release(held);
+    const target = fs.linkAt(handle) orelse return null;
+    const n = @min(target.len, buf.len);
+    @memcpy(buf[0..n], target[0..n]);
+    return target.len;
 }
 
 fn isDirectory(_: *anyopaque, path: []const u8) bool {

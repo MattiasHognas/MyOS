@@ -496,8 +496,9 @@ before. With the count moved it walks from the root by the
 text, whose answers are kept by the names they were found under, and
 is made again. That is so where a
 directory's handle lasts (`Fs.dirs_last`: myfs, the filesystems in
-memory, EROFS, and an overlay of such layers); FAT32 and `/proc` are
-walked from the root by the text. An overlay's directory has one
+memory, EROFS, an overlay of such layers, and the filesystems the
+kernel makes up, `/proc`, `/sys` and `/dev/pts`, whose handles say what
+a directory is); FAT32 is walked from the root by the text. An overlay's directory has one
 handle for as long as it is there (`fs/overlay.zig`, `lasting`): the
 topmost read-only layer's handle of it if such a layer has it, before
 it is copied up and after (the read-only layers never change, and a
@@ -505,8 +506,8 @@ directory one of them has a part of is never renamed: `EXDEV`), and
 the top layer's own if the top alone has it; a directory made where a
 read-only layer's was taken away is another, the top's alone. A name
 the cache of names does not have is asked of the directory the walk
-stands in, by its handle, where the filesystem can (`Fs.what_in`: myfs
-and EROFS), not by the path from the filesystem's root. A
+stands in, by its handle, where the filesystem can (`Fs.what_in`: myfs,
+EROFS, the filesystems in memory and those the kernel makes up), not by the path from the filesystem's root. A
 listing is asked of a filesystem a batch at a time (`Fs.list`,
 `vfs.list`): `getdents64` fills a batch of records in kernel memory
 (in the buffer its CPU keeps for a path, so nothing from the heap) and
