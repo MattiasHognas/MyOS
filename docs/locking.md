@@ -56,7 +56,12 @@ protocols have also been model-checked (see
   (so the path stays the held directory's), and a reader that finds a
   move in progress takes and releases it to wait, holding nothing else.
   (What `stat` said of a directory about to be removed is asked of its
-  filesystem with `dirs_lock` let go: `dirs.noteLast`.)
+  filesystem with `dirs_lock` let go: `dirs.noteLast`.) The tree of
+  held directories and the directories above them (`dirs.Node`) is
+  under `dirs_lock` too: put in and pruned by `open`, `chdir` and
+  `close`, moved by a `rename` and marked by an `rmdir`, and read by
+  `getcwd` and `/proc` (`dirs.pathOf`); the handles a walk of `..`
+  starts at are read with no lock, by the same count as the path.
   A `write` to a file on a disk copies into the file's pages with no
   volume's mutex held (myfs keeps room for it with no lock), and its
   pages' write-back takes the volume's lock (myfs: a change, `filemap.Fs.write`): so a writer

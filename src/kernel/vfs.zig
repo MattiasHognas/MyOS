@@ -240,10 +240,22 @@ fn heldOf(s: *const Slot) *std.atomic.Value(u32) {
 /// one of the two does not fit: 2^22 mounts since boot, handles below
 /// 2^40), and the directory's entry gets an id of the cache's.
 fn dirId(s: *const Slot, instance: u64, handle: u64) u64 {
-    if (!s.mount.fs.dirs_last or handle == 0 or handle >> DIR_ID_HANDLE_BITS != 0) return 0;
+    if (!s.mount.fs.dirs_last) return 0;
+    return dirIdOf(instance, handle);
+}
+
+/// `dirId` in a mount whose filesystem's directory handles last.
+fn dirIdOf(instance: u64, handle: u64) u64 {
+    if (handle == 0 or handle >> DIR_ID_HANDLE_BITS != 0) return 0;
     const n = instance & ~@as(u64, 1 << 63);
     if (n >> DIR_ID_MOUNT_BITS != 0) return 0;
     return 1 << 62 | n << DIR_ID_HANDLE_BITS | handle;
+}
+
+/// What tells `fs` apart from every other filesystem in the tree of held
+/// directories (`Fs.ident`, `dirs.Key`): a part of another is the other.
+pub fn identOf(fs: *const Fs) usize {
+    return @intFromPtr(fs.ident orelse fs.ctx);
 }
 
 const DIR_ID_HANDLE_BITS = 40;
@@ -871,6 +883,13 @@ pub const Fs = struct {
     /// and `/proc`, `/sys` and `/dev/pts`, of which nothing is kept
     /// (`uncached`).
     dirs_last: bool = false,
+    /// The filesystem whose handles this one's are, where it is a part of
+    /// another (a directory of one as a filesystem of its own:
+    /// `fs/subtree.zig`); null: its own (`ctx`). A directory seen through
+    /// two mounts, such a part and the whole, is one in the tree of held
+    /// directories (`dirs.Key`, `identOf`), so a `rename` through either
+    /// is told to what is held through the other.
+    ident: ?*anyopaque = null,
     /// The functions that change the filesystem; all null for one that
     /// cannot be changed. Each is given the name it changes as the
     /// directory it is in and the name there (`Name`), and says
@@ -3231,6 +3250,9 @@ fn rmdirOnce(path: []const u8, walked: ?*const Walked) ChangeError!void {
     // path of one meanwhile.
     dirs.moveBegin();
     defer dirs.moveEnd();
+    // Its objects in the tree of held directories, held through whichever
+    // mount, are found by its handle.
+    const key = treeKey(&at, w);
     const gen = beginChange(&at);
     var n: Name = undefined;
     namedStill(&at, w, gen, &n) catch |e| {
@@ -3240,11 +3262,12 @@ fn rmdirOnce(path: []const u8, walked: ?*const Walked) ChangeError!void {
     defer endChangeOf(&at, w, gen);
     const fold = at.fs().fold_case;
     // What `stat` says of it now is kept by whoever holds it.
-    if (last_stat) |note| dirs.noteLast(path, fold, note);
+    if (last_stat) |note| dirs.noteLast(path, fold, key, note);
     f(at.fs().ctx, &n) catch |e| return refused(e);
     // A descriptor of it, and a working directory there, are of a
     // directory that is no more.
     dirs.removedAs(path, fold);
+    if (key) |k| dirs.removedNode(k);
 }
 
 /// What `stat` says of the directory at a path, in the form its holders
@@ -3286,6 +3309,11 @@ fn renameOnce(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_
     const dir = ow == null or ow.?.kind == .directory or ow.?.kind == .unknown;
     if (dir) dirs.moveBegin();
     defer if (dir) dirs.moveEnd();
+    // Its objects in the tree of held directories, held through whichever
+    // mount, are found by its handle, and put where `new` is.
+    var tree: TreeMove = .{};
+    defer tree.deinit();
+    if (dir) tree.prepare(&from, ow, &to, nw);
     const gen = beginChange(&from);
     const gen_to = if (two) beginChange(&to) else gen;
     var pair: [2]Name = undefined;
@@ -3299,11 +3327,88 @@ fn renameOnce(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_
     const fold = from.fs().fold_case;
     // (An empty directory at `new` goes: what `stat` says of it is kept
     // by whoever holds it.)
-    if (dir) if (last_stat) |note| dirs.noteLast(new, fold, note);
+    if (dir) if (last_stat) |note| dirs.noteLast(new, fold, tree.overKey(), note);
     f(from.fs().ctx, &pair[0], &pair[1]) catch |e| return refused(e);
     // The directories held at `old` and below it are at `new` from now.
     if (dir) dirs.movedAs(old, new, fold);
+    tree.tell(lastName(new));
 }
+
+/// The key in the tree of held directories (`dirs.Key`) of the directory
+/// at `at`, which the walk `w` found (null: asked here), for a change of
+/// it; null if the tree has nothing of its filesystem, whose handles of
+/// directories do not last, or if it is no directory with a handle.
+/// Asked with the move announced (`dirs.moveBegin`), before the change.
+fn treeKey(at: *const At, w: ?*const Walked) ?dirs.Key {
+    if (!dirs.anyNodes()) return null;
+    const fs = at.fs();
+    if (!fs.dirs_last or fs.root == 0) return null;
+    const h = handleOfDir(at, w);
+    return if (h == 0) null else .{ .ident = identOf(fs), .handle = h };
+}
+
+/// The handle of the directory at `at`, as the walk `w` found it or as
+/// asked here; 0 for what is no directory, or has no handle.
+fn handleOfDir(at: *const At, w: ?*const Walked) u64 {
+    if (w) |found| switch (found.kind) {
+        .directory => if (found.handle != 0) return found.handle,
+        .unknown => {},
+        else => return 0,
+    };
+    var a: Answer = undefined;
+    whatAt(at, &.{}, &a);
+    return if (a.w.kind == .directory) a.w.handle else 0;
+}
+
+/// How many handles the way to the directory `rest` has (`chainAt`).
+fn wayLen(rest: []const u8) usize {
+    return if (rest.len == 1) 1 else std.mem.count(u8, rest, "/") + 1;
+}
+
+/// What a `rename` of a directory tells the tree of held directories
+/// (`dirs.movedNode`), found before the change: the handle of what is
+/// moved and of what it replaces, and the way to the directory it is
+/// moved into, in the mount the new name is in. Nothing if the tree has
+/// neither.
+const TreeMove = struct {
+    moved: u64 = 0,
+    over: u64 = 0,
+    chain: dirs.Chain = .{ .ident = 0, .base = "/", .root = 0, .names = "/", .handles = &.{} },
+    handles: []u64 = &.{},
+
+    fn prepare(t: *TreeMove, from: *const At, ow: ?*const Walked, to: *const At, nw: ?*const Walked) void {
+        const old = treeKey(from, ow) orelse return;
+        const new_handle = handleOfDir(to, nw);
+        if (!dirs.hasNode(old) and !dirs.hasNode(.{ .ident = old.ident, .handle = new_handle })) return;
+        t.moved = old.handle;
+        t.over = new_handle;
+        const cut = std.mem.lastIndexOfScalar(u8, to.rest, '/') orelse return;
+        const rest = if (cut == 0) "/" else to.rest[0..cut];
+        const fs = to.fs();
+        t.chain = .{ .ident = old.ident, .base = to.slot.mount.path, .root = fs.root, .names = rest, .handles = &.{} };
+        const gpa = dirs.allocator() orelse return;
+        t.handles = gpa.alloc(u64, wayLen(rest)) catch return;
+        const where: At = .{ .slot = to.slot, .stripe = to.stripe, .rest = rest };
+        // (A way not found leaves the chain empty: what is moved is lost
+        // to the tree, and its objects say they are gone.)
+        if (chainAt(&where, t.handles)) t.chain.handles = t.handles;
+    }
+
+    /// The key of what is replaced, for `dirs.noteLast`.
+    fn overKey(t: *const TreeMove) ?dirs.Key {
+        return if (t.over == 0) null else .{ .ident = t.chain.ident, .handle = t.over };
+    }
+
+    /// Told, once the filesystem made the change, under the new `name`.
+    fn tell(t: *const TreeMove, name: []const u8) void {
+        if (t.moved == 0 and t.over == 0) return;
+        dirs.movedNode(t.moved, &t.chain, name, t.over);
+    }
+
+    fn deinit(t: *TreeMove) void {
+        if (t.handles.len != 0) if (dirs.allocator()) |gpa| gpa.free(t.handles);
+    }
+};
 
 /// What `path` names, as a change by the walk `w` checks it before it
 /// asks its filesystem: what the walk found, if it could say; else asked
@@ -3609,6 +3714,11 @@ pub const Walked = struct {
     /// `ENOENT` (`syscall.missing`). False for a walk with no cache of
     /// names, which does not look at the names above the last.
     notdir: bool = false,
+    /// The count of the moves of directories (`dirs.noteMoves`) when the
+    /// walk began: a directory it found is put in the tree of held ones
+    /// only if none was renamed or removed since (`holdDir`). Null: not
+    /// noted.
+    moves: ?u64 = null,
 };
 
 /// Where a walk of a path at or below a held directory starts (`walk`'s
@@ -3637,6 +3747,55 @@ pub const From = struct {
     }
 };
 
+/// Where a walk of a path that leaves a held directory by `..` starts:
+/// at the directory above it that the path stays in, as the tree of held
+/// directories has it (`dirs.handlesOf`): `..` from a held directory is
+/// its parent, wherever that is now (Linux's `d_parent`), and the walk
+/// from it asks none of the names above it.
+pub const Above = struct {
+    from: From,
+    /// That directory was removed: nothing is found in it.
+    gone: bool,
+
+    /// For the held directory `d`, whose path `text` and handles
+    /// `handles` were read at the count `seen` (and are used only if
+    /// `dirs.still` says so), and the relative path `raw` given from it:
+    /// the highest directory on its path that `raw`'s `..` reach, from
+    /// which the rest of the path is walked (the names after it looked up
+    /// there, as Linux's walk does, not taken from the tree). Null if
+    /// `raw` goes up to no directory above `d`, or above the directory of
+    /// the mount `d` is held through (the walk starts at the root then),
+    /// or `d` is not in the tree.
+    pub fn of(d: *const Dir, text: []const u8, handles: []const u64, raw: []const u8, seen: u64) ?Above {
+        if (handles.len < 2) return null;
+        const own: isize = @intCast(handles.len - 1);
+        var at = own;
+        var low = own;
+        var parts = std.mem.splitScalar(u8, raw, '/');
+        while (parts.next()) |part| {
+            if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+            if (std.mem.eql(u8, part, "..")) {
+                at -= 1;
+                low = @min(low, at);
+            } else at += 1;
+        }
+        if (low >= own or low < 0) return null;
+        const level: usize = @intCast(low);
+        var len = text.len;
+        for (level..handles.len - 1) |_| {
+            const cut = std.mem.lastIndexOfScalar(u8, text[0..len], '/') orelse return null;
+            len = if (cut == 0) 1 else cut;
+        }
+        const handle = handles[level];
+        const p = &d.place;
+        const id = if (level == 0) p.instance else dirIdOf(p.instance, handle);
+        return .{
+            .from = .{ .slot = p.slot, .instance = p.instance, .id = id, .handle = handle, .len = len, .seen = seen },
+            .gone = handle == dirs.GONE,
+        };
+    }
+};
+
 pub const HoldError = dirs.HoldError || error{NotFound};
 
 /// The object of the directory at `path` (walked: absolute, no links),
@@ -3653,6 +3812,9 @@ pub const HoldError = dirs.HoldError || error{NotFound};
 /// walked with no move of a directory beside it (`dirs.movesLock`).
 /// `error.NotFound` if no mount has the path.
 pub fn holdDir(path: []const u8, walked: ?*const Walked, sure: bool) HoldError!*Dir {
+    // (Before anything is looked up here: what the tree is given is
+    // checked against the moves since, `dirs.holdNode`.)
+    const moves_now = dirs.noteMoves();
     var a: Answer = undefined;
     var answered = false;
     const at = heldFor(path, walked, &a, &answered) orelse return error.NotFound;
@@ -3686,13 +3848,86 @@ pub fn holdDir(path: []const u8, walked: ?*const Walked, sure: bool) HoldError!*
         place.handle = a.w.handle;
     }
     const check: dirs.Check = .{ .gen = &s.gen, .changing = &s.changing, .seen = seen orelse 0 };
+    const checked: ?*const dirs.Check = if (sure or fixed) null else &check;
     // Counted before it is on the list, with the mount held: `unmount`
     // sees the hold or the count.
     _ = heldOf(s).fetchAdd(1, .seq_cst);
-    return dirs.holdAt(path, place, s.mount.fs.fold_case, if (sure or fixed) null else &check) catch |e| {
-        _ = heldOf(s).fetchSub(1, .seq_cst);
-        return e;
+    errdefer _ = heldOf(s).fetchSub(1, .seq_cst);
+    // In the tree, where its filesystem's handles of directories last:
+    // its text is made from the tree, and a move of it through another
+    // mount is told to it.
+    const fs = &s.mount.fs;
+    if (fs.dirs_last and fs.root != 0 and place.id != 0) {
+        const moves: ?u64 = if (sure) null else if (walked) |w| (w.moves orelse moves_now) else moves_now;
+        if (try holdInTree(&at, place, if (answered) walked else null, checked, moves)) |d| return d;
+    }
+    return dirs.holdAt(path, place, fs.fold_case, checked);
+}
+
+/// `holdDir` of a directory of a filesystem whose handles of directories
+/// last (`dirs.holdNode`): by the directory the walk found it in
+/// (`walked.dir`), if the tree has that one already, else by the handles
+/// of the directories on its way from the mount's own, looked up (in the
+/// cache of names, as `whatAt`). Null where one on the way has no handle
+/// (a layer without handles under an overlay): it goes by its text then.
+noinline fn holdInTree(at: *const At, place: dirs.Place, walked: ?*const Walked, check: ?*const dirs.Check, moves: ?u64) HoldError!?*Dir {
+    const fs = at.fs();
+    var chain: dirs.Chain = .{ .ident = identOf(fs), .base = at.slot.mount.path, .root = fs.root, .names = at.rest, .handles = &.{} };
+    if (walked) |w| if (w.dir != 0 and at.rest.len > 1) {
+        const pair = [2]u64{ w.dir, place.handle };
+        const cut = std.mem.lastIndexOfScalar(u8, at.rest, '/').?;
+        var near = chain;
+        near.names = at.rest[cut..];
+        near.handles = &pair;
+        near.from_parent = true;
+        if (dirs.holdNode(place, &near, check, moves)) |d| return d else |e| switch (e) {
+            error.Partial => {},
+            error.Stale => return error.Stale,
+            error.OutOfMemory => return error.OutOfMemory,
+        }
     };
+    const gpa = dirs.allocator() orelse return error.OutOfMemory;
+    const handles = gpa.alloc(u64, wayLen(at.rest)) catch return error.OutOfMemory;
+    defer gpa.free(handles);
+    if (!chainAt(at, handles)) return null;
+    if (handles[handles.len - 1] != place.handle) return error.Stale;
+    chain.handles = handles;
+    return dirs.holdNode(place, &chain, check, moves) catch |e| switch (e) {
+        error.Partial => unreachable,
+        error.Stale => error.Stale,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+}
+
+/// The handle of each directory `at.rest` goes through, into `out` (one
+/// more than its names): the mount's own (`Fs.root`), then each, from the
+/// cache of names as far as it has them, from the filesystem after.
+/// False if one is not a directory or has no handle. (A path the walk
+/// found, with no link left in it.)
+fn chainAt(at: *const At, out: []u64) bool {
+    const fs = at.fs();
+    out[0] = fs.root;
+    if (at.rest.len == 1) return out.len == 1;
+    // (The hold is the caller's: the walk does not `leave`.)
+    var st: Walk = .{};
+    st.enter(at.slot, at.stripe, 0);
+    const rest = at.rest;
+    var none: [0]u8 = .{};
+    var start: usize = 1;
+    var i: usize = 1;
+    while (start < rest.len) : (i += 1) {
+        if (i >= out.len) return false;
+        const end = nameEnd(rest, start);
+        var w: What = .{};
+        if (st.mode == .cached) {
+            if (st.stepIn(rest[0..end], rest[start..end], &none, true) != null) return false;
+            w = st.w;
+        } else whatIn(fs, rest[0..end], &w, &none);
+        if (w.kind != .directory or w.handle == 0) return false;
+        out[i] = w.handle;
+        start = end + 1;
+    }
+    return i == out.len;
 }
 
 /// `holdDir` for a caller with no walk of its own to make again (the
@@ -3809,6 +4044,8 @@ const Walker = struct {
     at_object: bool = false,
     /// As `walk`'s `from`, until the first pass has begun.
     from: ?*const From = null,
+    /// `Walked.moves`, noted as the walk begins.
+    dir_moves: u64 = 0,
 
     /// The first pass of the walk of `path` begun at the held directory
     /// `f` (`walk`'s `from`): the walk `st` stands in it, past its path;
@@ -3834,7 +4071,7 @@ const Walker = struct {
         if (walked) |w| w.* = .{};
         if (out.len < path.len) return error.NameTooLong;
         @memcpy(out[0..path.len], path);
-        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved, .objects = objects };
+        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved, .objects = objects, .dir_moves = if (walked != null) dirs.noteMoves() else 0 };
     }
 
     fn moves(wk: *const Walker) []const viewmoves.Move {
@@ -3916,6 +4153,7 @@ const Walker = struct {
         if (wk.walked) |w| {
             wk.st.tell(w);
             w.object = wk.at_object;
+            w.moves = wk.dir_moves;
         }
         return wk.out[0..wk.len];
     }

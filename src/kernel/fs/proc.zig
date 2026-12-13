@@ -260,12 +260,15 @@ fn cwdTarget(me: *proc.Process, buf: []u8) usize {
 /// `rename` of it or of a directory above it, its new one; with
 /// " (deleted)" after it, as Linux's, once it was removed. A directory
 /// the view does not show, or one of a path longer than this has room
-/// for, is not told.
+/// for, is not told; nor is one moved, through another mount of its
+/// filesystem, to where its own does not reach. The path is made from
+/// the tree of held directories when it is asked for (`vfs.dirs.pathOf`).
 noinline fn dirTarget(v: ?*kview.View, d: *const vfs.Dir, buf: []u8) usize {
     var text_buf: [512]u8 = undefined;
     var shown_buf: [512]u8 = undefined;
     const hidden = "anon_inode:[directory]";
-    const now = vfs.dirs.copy(d, &text_buf) orelse return copyTarget(hidden, buf);
+    const now = vfs.dirs.pathOf(d, &text_buf) orelse return copyTarget(hidden, buf);
+    if (now.outside) return copyTarget(hidden, buf);
     const shown = kview.shownOf(v, now.text, &shown_buf) orelse return copyTarget(hidden, buf);
     const n = copyTarget(shown, buf);
     if (!now.gone) return n;

@@ -148,7 +148,9 @@ pub fn init() vfs.Fs {
     const t = now();
     fs = .{ .gpa = heap.allocator, .blocks_max = pmm.totalPages() / 2, .root_times = .{ .atime = t, .mtime = t, .ctime = t } };
     return .{
-        .ctx = undefined,
+        // (Not read by its functions: what tells it apart from another
+        // filesystem, `vfs.identOf`.)
+        .ctx = @ptrCast(&fs),
         .kind = "tmpfs",
         .lookup = lookup,
         .is_dir = isDirectory,

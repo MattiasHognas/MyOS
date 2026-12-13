@@ -1782,6 +1782,39 @@ A decision that is changed is changed here too, with the date and why.
   held directory, none of the opens refused; `overlay_test`: what the
   walk found copied up, or nothing; `dirs_test`; `dirobj.zig`).
 
+- **A held directory is a node of a tree, told of a move by the object**
+  (2026-12-13; FS-110). A directory seen through two mounts (a tree mounted
+  from a directory of a volume, and the volume) followed a `rename`
+  made through the other only by the path the rename was given, and
+  `..` from a held directory was its path's text cut at the last slash,
+  so a removed directory whose removed parent was made again went to the
+  new one. Now a directory held on a filesystem whose handles of
+  directories last is a node of a tree of the held directories and those
+  above them (`dirs.Node`, Linux's `dentry` tree kept only as far as
+  something is held), known by the filesystem's identity and its handle
+  (`vfs.Fs.ident`, which a mount of a directory of it shares): a
+  `rename` and an `rmdir` tell the node, and every object of it and
+  below it, through whichever mount, makes its path again from the tree.
+  `..` from it starts at the parent's node and handle (`vfs.Above`):
+  nothing is found in a parent that was removed (`ENOENT`, as Linux's
+  `d_parent`, `dirobj.zig`), and the names above it are not looked up
+  again. `getcwd` and `/proc` make the path from the tree under the lock
+  (`dirs.pathOf`). The object keeps a text beside the tree, rebuilt with
+  each move above it, since the calls after a walk, the mount points
+  and the views still go by it (FS-122). A directory moved out from
+  under the mounted directory it is held through says so and is no
+  path (FS-123). The tree costs a node for each directory held and each
+  one above it to its mount's own (some 60 bytes and its name, in a
+  table of 64 buckets), put in by `open` of a directory and `chdir` and pruned by
+  `close`; a `rename` of a directory looks its handles up in the
+  table, which is empty where none is held. Chosen over a table from
+  handles to objects with no parents (which knows a rename but not where
+  to, without asking the filesystem by a path) and over asking the
+  filesystem for the parent (`..`) at each walk. An overlay keeps an
+  identity of its own: a directory held through it and through its top
+  are two nodes, as on Linux (`dirs_test`, `walk_test`: a rename
+  through either mount followed by both).
+
 - **A directory over a whiteout is made with its mode and owner**
   (2026-12-13). `mkdir` through the overlay where a lower layer's name
   was taken away made the opaque directory on the top 0755 and root's,

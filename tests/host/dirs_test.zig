@@ -192,7 +192,7 @@ test "held directories: what stat said of one is asked for with the list's lock 
     defer dirs.release(a);
     const again = dirs.hold("/x").?;
     defer dirs.release(again);
-    dirs.noteLast("/x", false, Env.fill);
+    dirs.noteLast("/x", false, null, Env.fill);
     try expect(!Env.asked_under);
     dirs.removed("/x");
     var out: [dirs.LAST]u8 = undefined;
@@ -238,7 +238,7 @@ test "held directories: a removed one is changed where it is kept, in every obje
     try expectEqual(@as(?bool, null), dirs.changeLast(a, &c, Change.apply));
     try expectEqual(@as(?bool, null), c.noted);
 
-    dirs.noteLast("/x", false, Change.fill);
+    dirs.noteLast("/x", false, null, Change.fill);
     dirs.removed("/x");
     // A change of one object is a change of the directory: the other
     // object of it says it too; another directory's does not.
@@ -531,25 +531,25 @@ test "held directories: what stat said of one is kept when it is removed" {
     var out: [dirs.LAST]u8 = undefined;
     try expect(!dirs.lastOf(a, &out));
     // Nobody holds it: the filesystem is not asked.
-    dirs.noteLast("/dir/c", false, Fill.fill);
+    dirs.noteLast("/dir/c", false, null, Fill.fill);
     try expectEqual(@as(usize, 0), Fill.calls);
     // Asked once for every object of it; others are left alone.
-    dirs.noteLast("/dir/a", false, Fill.fill);
+    dirs.noteLast("/dir/a", false, null, Fill.fill);
     dirs.removed("/dir/a");
     try expectEqual(@as(usize, 1), Fill.calls);
     try expect(dirs.lastOf(a, &out) and out[0] == 6 and out[dirs.LAST - 1] == 6);
     try expect(dirs.lastOf(again, &out) and out[0] == 6);
     try expect(!dirs.lastOf(other, &out));
     // One that could not be asked has none.
-    dirs.noteLast("/dir/b", false, Fill.none);
+    dirs.noteLast("/dir/b", false, null, Fill.none);
     dirs.removed("/dir/b");
     try expect(!dirs.lastOf(other, &out));
     try expectAt(other, "/dir/b", true);
     // In a filesystem that finds names in either case, by any spelling;
     // only there.
-    dirs.noteLast("/dir/name", false, Fill.fill);
+    dirs.noteLast("/dir/name", false, null, Fill.fill);
     try expect(!dirs.lastOf(folded, &out));
-    dirs.noteLast("/dir/name", true, Fill.fill);
+    dirs.noteLast("/dir/name", true, null, Fill.fill);
     dirs.removedAs("/dir/name", true);
     try expect(dirs.lastOf(folded, &out));
     try expectAt(folded, "/DIR/Name", true);
@@ -778,4 +778,145 @@ test "held directories: a mount with one held is not unmounted" {
     try expectEqual(@as(usize, 0), vfs.heldIn("/mnt"));
     _ = try vfs.unmount("/mnt");
     try expect(vfs.isDirectory("/mnt") and !vfs.isDirectory("/mnt/sub"));
+}
+
+// The tree: directories of filesystems whose handles of directories last,
+// told of a move by the object, whichever mount the move was made
+// through.
+
+/// The way to a directory through a mount at `base`, whose own directory
+/// has the handle `handles[0]`.
+fn way(base: []const u8, names: []const u8, handles: []const u64) dirs.Chain {
+    return .{ .ident = 1, .base = base, .root = handles[0], .names = names, .handles = handles };
+}
+
+/// The path of `d` as the tree makes it when asked (`pathOf`), which is
+/// the text a walk from it reads (`copy`) too.
+fn expectTree(d: *const dirs.Dir, path: []const u8, gone: bool) !void {
+    var buf: [256]u8 = undefined;
+    const made = dirs.pathOf(d, &buf).?;
+    try expectEqualStrings(path, made.text);
+    try expectEqual(gone, made.gone);
+    try expectAt(d, path, gone);
+}
+
+test "held directories: one seen through two mounts is told of a rename through either" {
+    start();
+    defer done();
+    // A volume at /vol (its own directory 1), and its directory /u (2) at
+    // /tree as a filesystem of its own: /u/a (3), /u/a/b (4).
+    const by_vol = way("/vol", "/u/a/b", &.{ 1, 2, 3, 4 });
+    const vol_b = try dirs.holdNode(.{}, &by_vol, null, null);
+    defer dirs.release(vol_b);
+    const by_tree = way("/tree", "/a/b", &.{ 2, 3, 4 });
+    const tree_b = try dirs.holdNode(.{}, &by_tree, null, null);
+    defer dirs.release(tree_b);
+    try expectTree(vol_b, "/vol/u/a/b", false);
+    try expectTree(tree_b, "/tree/a/b", false);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 3, 4 }, dirs.handlesOf(tree_b));
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, dirs.handlesOf(vol_b));
+
+    // `a` renamed through the volume: both follow, the one held through
+    // the tree too, though the path the rename was given is not its.
+    const before = dirs.seen();
+    dirs.movedNode(3, &way("/vol", "/u", &.{ 1, 2 }), "z", 0);
+    try expect(!dirs.still(before));
+    try expectTree(vol_b, "/vol/u/z/b", false);
+    try expectTree(tree_b, "/tree/z/b", false);
+    // And through the tree, to a longer name, by a mount it was not
+    // held through first.
+    dirs.movedNode(3, &way("/tree", "/", &.{2}), "a-name-longer-than-the-block-it-began-in-had-room-for", 0);
+    try expectTree(vol_b, "/vol/u/a-name-longer-than-the-block-it-began-in-had-room-for/b", false);
+    try expectTree(tree_b, "/tree/a-name-longer-than-the-block-it-began-in-had-room-for/b", false);
+
+    // Out of the tree's reach, through the volume: what is held through
+    // the tree says so (and is no path a walk goes by), and comes back.
+    dirs.movedNode(3, &way("/vol", "/", &.{1}), "out", 0);
+    try expectTree(vol_b, "/vol/out/b", false);
+    var buf: [256]u8 = undefined;
+    try expect(dirs.pathOf(tree_b, &buf).?.outside);
+    try expect(dirs.copy(tree_b, &buf).?.gone);
+    try expect(dirs.isOutside(tree_b));
+    dirs.movedNode(3, &way("/vol", "/u", &.{ 1, 2 }), "back", 0);
+    try expect(!dirs.isOutside(tree_b));
+    try expectTree(tree_b, "/tree/back/b", false);
+
+    // Removed: every object of it, through either mount.
+    dirs.removedNode(.{ .ident = 1, .handle = 4 });
+    try expectTree(vol_b, "/vol/u/back/b", true);
+    try expectTree(tree_b, "/tree/back/b", true);
+    try expectEqual(dirs.GONE, dirs.handlesOf(tree_b)[2]);
+}
+
+test "held directories: in the tree, what a rename puts a directory over is gone, and `..` is the parent" {
+    start();
+    defer done();
+    const by_vol = way("/", "/p/d", &.{ 1, 2, 3 });
+    const d = try dirs.holdNode(.{}, &by_vol, null, null);
+    defer dirs.release(d);
+    const t = try dirs.holdNode(.{}, &way("/", "/t", &.{ 1, 9 }), null, null);
+    defer dirs.release(t);
+    try expectTree(d, "/p/d", false);
+    try expectTree(t, "/t", false);
+    // `p` renamed onto the empty `t`: `t` is gone, `d` follows its
+    // parent.
+    dirs.movedNode(2, &way("/", "/", &.{1}), "t", 9);
+    try expectTree(t, "/t", true);
+    try expectTree(d, "/t/d", false);
+    // `d` removed, then its parent: the handles say which of the two
+    // is no more, whatever is made at their paths since.
+    dirs.removedNode(.{ .ident = 1, .handle = 3 });
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, dirs.GONE }, dirs.handlesOf(d));
+    dirs.removedNode(.{ .ident = 1, .handle = 2 });
+    try std.testing.expectEqualSlices(u64, &.{ 1, dirs.GONE, dirs.GONE }, dirs.handlesOf(d));
+    try expectTree(d, "/t/d", true);
+}
+
+test "held directories: put in the tree only by a walk with no move since, and where the tree has it" {
+    start();
+    defer done();
+    // A move of a directory since the walk began: a directory the tree
+    // does not have is not put in it (the walk may be of another's).
+    const s = dirs.noteMoves();
+    dirs.moved("/elsewhere", "/else");
+    try std.testing.expectError(error.Stale, dirs.holdNode(.{}, &way("/", "/a", &.{ 1, 2 }), null, s));
+    try expectEqual(@as(usize, 0), dirs.count());
+    try expect(!dirs.anyNodes());
+    const a = try dirs.holdNode(.{}, &way("/", "/a", &.{ 1, 2 }), null, dirs.noteMoves());
+    defer dirs.release(a);
+    // What the tree has needs no such look; a walk that found it
+    // elsewhere than the tree has it is walked again.
+    dirs.moved("/x", "/y");
+    const again = try dirs.holdNode(.{}, &way("/", "/a", &.{ 1, 2 }), null, s);
+    dirs.release(again);
+    try std.testing.expectError(error.Stale, dirs.holdNode(.{}, &way("/", "/b", &.{ 1, 2 }), null, null));
+    // From the directory the walk found it in: only if the tree has that
+    // one, as far up as the mount's own.
+    var near = way("/", "/c", &.{ 2, 5 });
+    near.root = 1;
+    near.from_parent = true;
+    const c = try dirs.holdNode(.{}, &near, null, null);
+    defer dirs.release(c);
+    try expectTree(c, "/a/c", false);
+    near.handles = &.{ 7, 8 };
+    try std.testing.expectError(error.Partial, dirs.holdNode(.{}, &near, null, null));
+}
+
+test "held directories: the tree keeps what is held and nothing more" {
+    start();
+    defer done();
+    const deep = try dirs.holdNode(.{}, &way("/", "/a/b/c", &.{ 1, 2, 3, 4 }), null, null);
+    const mid = try dirs.holdNode(.{}, &way("/", "/a/b", &.{ 1, 2, 3 }), null, null);
+    try expect(dirs.anyNodes());
+    dirs.release(deep);
+    try expect(dirs.hasNode(.{ .ident = 1, .handle = 3 }));
+    try expect(!dirs.hasNode(.{ .ident = 1, .handle = 4 }));
+    // Moved under a directory the tree did not have: the way there is
+    // put in, and goes with the last object below it.
+    dirs.movedNode(3, &way("/", "/n/m", &.{ 1, 6, 7 }), "b", 0);
+    try expectTree(mid, "/n/m/b", false);
+    try expect(dirs.hasNode(.{ .ident = 1, .handle = 7 }));
+    try expect(!dirs.hasNode(.{ .ident = 1, .handle = 2 }));
+    dirs.release(mid);
+    try expect(!dirs.anyNodes());
 }

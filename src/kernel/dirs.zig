@@ -76,6 +76,31 @@
 //! it alike, as Linux's `fchmod`, `fchown` and `futimens` change the
 //! inode of a directory that is no more.
 //!
+//! **The tree** (`Node`). A directory of a filesystem whose handles of
+//! directories last, held through a mount whose own directory has one
+//! (`holdNode`), is a node in a tree of the directories held and those
+//! above them, each known by its filesystem and handle (`Key`: the
+//! filesystem's identity, `vfs.Fs.ident`, which a mount of one of its
+//! directories shares), and knowing its parent and its name: Linux's
+//! `dentry` tree, kept only as far as something is held. One directory
+//! seen through two mounts (a volume and a tree of it mounted elsewhere)
+//! is one node, held by an object for each mount. A `rename` and an
+//! `rmdir` tell the tree of the directory itself, by its key
+//! (`movedNode`, `removedNode`): the node gets its new parent and name,
+//! and every object below it its path again (`rebuild`), whichever mount
+//! the call was made through and whatever path it was given. Such an
+//! object's path is made from the tree, as far up as its mount's own
+//! directory (`Dir.root`), after the mount's path (`Dir.base`), together
+//! with the handles of the directories on the way (`handlesOf`), which
+//! `..` from it starts at (`vfs.Above`): its parent, wherever that went,
+//! and nothing if that was removed. Moved where its mount does not reach
+//! (out from under a mounted directory, through the volume), it says so
+//! (`isOutside`) and is no path a walk goes by. `getcwd` and `/proc` ask
+//! for the path built anew from the tree, under the lock (`pathOf`).
+//! Where the filesystem has no lasting handles (FAT32, the
+//! pseudo-filesystems) the object keeps the text it was held by and is
+//! told by its path, as above (`moved`, `removed`).
+//!
 //! No kernel dependencies: tested on the host.
 
 const std = @import("std");
@@ -112,30 +137,203 @@ pub fn use(e: ?Env) void {
     env = e;
 }
 
-/// A block of a path's bytes; the bytes follow it.
+/// A block of a path's bytes, and of the handles of the directories on
+/// it (`handlesOf`): the handles follow it, the bytes them.
 const Text = struct {
     /// The block this one replaced, kept until the object goes.
     older: ?*Text,
     cap: u32,
+    hcap: u32,
 
-    fn bytes(t: *Text) [*]u8 {
-        return @as([*]u8, @ptrCast(t)) + @sizeOf(Text);
+    fn handles(t: *Text) [*]u64 {
+        return @ptrCast(@alignCast(@as([*]u8, @ptrCast(t)) + @sizeOf(Text)));
     }
 
-    fn make(gpa: std.mem.Allocator, len: usize) ?*Text {
-        // A block of a power of two, so that one that outgrows it doubles.
-        const whole = std.math.ceilPowerOfTwo(usize, @max(len + @sizeOf(Text), 64)) catch return null;
-        const block = gpa.alignedAlloc(u8, .of(Text), whole) catch return null;
+    fn bytes(t: *Text) [*]u8 {
+        return @as([*]u8, @ptrCast(t)) + @sizeOf(Text) + @as(usize, t.hcap) * 8;
+    }
+
+    /// A block for `len` bytes and `hlen` handles, and at least as many
+    /// of each as `at_least` has room for: a block is never smaller than
+    /// one before it in either (`textOf`, `handlesOf`).
+    fn make(gpa: std.mem.Allocator, len: usize, hlen: usize, at_least: ?*const Text) ?*Text {
+        // Each of a power of two, so that one that outgrows it doubles.
+        const old_cap: usize = if (at_least) |t| t.cap else 0;
+        const old_hcap: usize = if (at_least) |t| t.hcap else 0;
+        const cap = std.math.ceilPowerOfTwo(usize, @max(len, old_cap, 48)) catch return null;
+        const hcap: usize = if (hlen == 0 and old_hcap == 0) 0 else std.math.ceilPowerOfTwo(usize, @max(hlen, old_hcap, 4)) catch return null;
+        if (cap > std.math.maxInt(u32) or hcap > std.math.maxInt(u32) / 8) return null;
+        const block = gpa.alignedAlloc(u8, .of(Text), @sizeOf(Text) + hcap * 8 + cap) catch return null;
         const t: *Text = @ptrCast(block.ptr);
-        t.* = .{ .older = null, .cap = @intCast(whole - @sizeOf(Text)) };
+        t.* = .{ .older = null, .cap = @intCast(cap), .hcap = @intCast(hcap) };
         return t;
     }
 
     fn free(t: *Text, gpa: std.mem.Allocator) void {
         const block: [*]align(@alignOf(Text)) u8 = @ptrCast(t);
-        gpa.free(block[0 .. @sizeOf(Text) + t.cap]);
+        gpa.free(block[0 .. @sizeOf(Text) + @as(usize, t.hcap) * 8 + t.cap]);
     }
 };
+
+/// What a directory of the tree is known by (`Node`): its filesystem
+/// (`vfs.Fs.ident`: a filesystem and a subtree of it are one) and that
+/// filesystem's handle of it, which lasts (`vfs.Fs.dirs_last`).
+pub const Key = struct {
+    ident: usize,
+    handle: u64,
+
+    fn eql(a: Key, b: Key) bool {
+        return a.ident == b.ident and a.handle == b.handle;
+    }
+};
+
+/// A handle in a held directory's list (`handlesOf`) for a directory on
+/// its path that was removed: a walk starts at none such.
+pub const GONE: u64 = std.math.maxInt(u64);
+
+/// A directory of the tree (the top: "The tree"): one for each
+/// directory a held one is, or is below, in a filesystem whose handles of
+/// directories last. Under the lock, all of it.
+const Node = struct {
+    key: Key,
+    /// One for each object of it, and one for each node in it.
+    refs: u32 = 1,
+    /// The directory it is in; null for the directory of a mount it was
+    /// first held through, until it is held through a mount it is below
+    /// the directory of.
+    parent: ?*Node = null,
+    /// Its name in `parent`: in `short` if it fits (most do), so a node is
+    /// one block of memory.
+    name: []u8 = &.{},
+    short: [SHORT]u8 = undefined,
+    /// It was removed, or another put in its place.
+    gone: bool = false,
+    /// The next in its bucket (`buckets`).
+    next: ?*Node = null,
+};
+
+/// The longest name a node keeps in itself (`Node.short`).
+const SHORT = 32;
+
+/// `name` given to `n` (copied), in place of the one it had; false
+/// without memory, with the old name kept.
+fn nameNode(gpa: std.mem.Allocator, n: *Node, name: []const u8) bool {
+    const own: []u8 = if (name.len <= SHORT) n.short[0..name.len] else gpa.dupe(u8, name) catch return false;
+    freeName(gpa, n);
+    std.mem.copyForwards(u8, own, name);
+    n.name = own;
+    return true;
+}
+
+fn freeName(gpa: std.mem.Allocator, n: *Node) void {
+    if (n.name.len > SHORT) gpa.free(n.name);
+    n.name = &.{};
+}
+
+/// The nodes, by their keys, under the lock.
+const BUCKETS = 64;
+var buckets: [BUCKETS]?*Node = @splat(null);
+/// How many there are: read with no lock by a `rename` that looks
+/// whether any held directory may be its to tell (`anyNodes`).
+var node_count: std.atomic.Value(usize) = .init(0);
+
+fn bucketOf(k: Key) *?*Node {
+    const h = (k.handle ^ (k.ident >> 4)) *% 0x9E37_79B9_7F4A_7C15;
+    return &buckets[@intCast(h >> 58)];
+}
+
+fn find(k: Key) ?*Node {
+    var it = bucketOf(k).*;
+    while (it) |n| : (it = n.next) if (n.key.eql(k)) return n;
+    return null;
+}
+
+/// A new node of `k` in `parent` (which it holds once more) with the name
+/// `name` (copied), in its bucket, held by nobody yet: by what is put in
+/// it, or by an object (else `prune` takes it away); null without memory.
+fn makeNode(gpa: std.mem.Allocator, k: Key, parent: ?*Node, name: []const u8) ?*Node {
+    const n = gpa.create(Node) catch return null;
+    n.* = .{ .key = k, .refs = 0, .parent = parent };
+    if (!nameNode(gpa, n, name)) {
+        gpa.destroy(n);
+        return null;
+    }
+    if (parent) |p| p.refs += 1;
+    const b = bucketOf(k);
+    n.next = b.*;
+    b.* = n;
+    _ = node_count.fetchAdd(1, .monotonic);
+    return n;
+}
+
+/// One holder of `n` lets go (`prune`).
+fn dropNode(gpa: std.mem.Allocator, n: *Node) void {
+    n.refs -= 1;
+    prune(gpa, n);
+}
+
+/// `n` taken away if nothing holds it, and then the one it is in if
+/// nothing holds that any more, and so up.
+fn prune(gpa: std.mem.Allocator, node: *Node) void {
+    var at: ?*Node = node;
+    while (at) |n| {
+        if (n.refs != 0) return;
+        const b = bucketOf(n.key);
+        if (b.* == n) b.* = n.next else {
+            var it = b.*;
+            while (it) |o| : (it = o.next) if (o.next == n) {
+                o.next = n.next;
+                break;
+            };
+        }
+        _ = node_count.fetchSub(1, .monotonic);
+        at = n.parent;
+        if (n.parent) |p| p.refs -= 1;
+        freeName(gpa, n);
+        gpa.destroy(n);
+    }
+}
+
+/// The way `chain` gives, from its first directory, put in the tree
+/// where the tree does not have it: the node it ends at, held by nobody
+/// more than before (the caller holds it, or `prune`s it). The directory
+/// of a mount that was first held through it (no parent known), found
+/// here below another, is put in the one it is in. Null without memory,
+/// with what was made taken away again.
+fn wayIn(gpa: std.mem.Allocator, chain: *const Chain) ?*Node {
+    const k0: Key = .{ .ident = chain.ident, .handle = chain.handles[0] };
+    var prev = find(k0) orelse (makeNode(gpa, k0, null, "") orelse return null);
+    var start: usize = 1;
+    for (chain.handles[1..]) |h| {
+        const at = nameAt(chain.names, start);
+        start = at.next;
+        const k: Key = .{ .ident = chain.ident, .handle = h };
+        if (find(k)) |n| {
+            if (n.parent == null and n != prev) {
+                if (!nameNode(gpa, n, at.name)) {
+                    prune(gpa, prev);
+                    return null;
+                }
+                n.parent = prev;
+                prev.refs += 1;
+            }
+            prev = n;
+            continue;
+        }
+        prev = makeNode(gpa, k, prev, at.name) orelse {
+            prune(gpa, prev);
+            return null;
+        };
+    }
+    return prev;
+}
+
+/// Whether `n` is the directory `root` of its filesystem, or below it.
+fn reaches(node: *const Node, root: u64) bool {
+    var at: ?*const Node = node;
+    while (at) |n| : (at = n.parent) if (n.key.handle == root) return true;
+    return false;
+}
 
 /// The bytes of `Dir.last`: Linux's `struct stat` on x86-64.
 pub const LAST = 144;
@@ -181,6 +379,24 @@ pub const Dir = struct {
     prev: ?*Dir = null,
     /// Where it is in its filesystem: never changed.
     place: Place = .{},
+    /// Its directory in the tree (`Node`), for one of a filesystem whose
+    /// handles of directories last; null: it goes by its text, which the
+    /// path of a `rename` rewrites (`movedAs`). Never changed.
+    node: ?*Node = null,
+    /// With a node: the path of the mount it is held through, which its
+    /// text begins with (the mount's memory, which stays while it is
+    /// held), and the handle of the mount's own directory, up to which
+    /// its text is made from the tree.
+    base: []const u8 = "",
+    root: u64 = 0,
+    /// How many handles its text block has (`handlesOf`): one for each
+    /// directory from the mount's own to it. Changed only while `seq` is
+    /// odd.
+    hlen: std.atomic.Value(u32) = .init(0),
+    /// With a node: it was moved, through another mount of its
+    /// filesystem, to where the mount it is held through does not reach.
+    /// Its text is the last it had there, which nothing goes by.
+    outside: std.atomic.Value(bool) = .init(false),
     /// Its filesystem finds names without regard to the case of ASCII
     /// letters (`vfs.Fs.fold_case`): a rename or a removal through a name
     /// spelled otherwise is of it all the same.
@@ -240,7 +456,7 @@ pub fn hold(path: []const u8) ?*Dir {
 pub fn holdAt(path: []const u8, place: Place, fold: bool, check: ?*const Check) HoldError!*Dir {
     const e = env orelse return error.OutOfMemory;
     if (path.len > std.math.maxInt(u32) / 2) return error.OutOfMemory;
-    const t = Text.make(e.gpa, path.len) orelse return error.OutOfMemory;
+    const t = Text.make(e.gpa, path.len, 0, null) orelse return error.OutOfMemory;
     const d = e.gpa.create(Dir) catch {
         t.free(e.gpa);
         return error.OutOfMemory;
@@ -263,6 +479,330 @@ pub fn holdAt(path: []const u8, place: Place, fold: bool, check: ?*const Check) 
     return error.Stale;
 }
 
+/// Where a directory of a filesystem whose handles of directories last
+/// is, as a walk through one of its mounts found it (`holdNode`,
+/// `movedNode`).
+pub const Chain = struct {
+    /// Its filesystem (`Key.ident`).
+    ident: usize,
+    /// The path of the mount (what the text of a directory held through
+    /// it begins with): stays for as long as such a directory is held.
+    base: []const u8,
+    /// The handle of the mount's own directory.
+    root: u64,
+    /// The names from the directory of `handles[0]` to the one held, a
+    /// path below it ("/a/b"; "/" for none).
+    names: []const u8,
+    /// The handle of each directory on the way: the first (the mount's
+    /// own, or with `from_parent` the one the last name is in), then one
+    /// for each name.
+    handles: []const u64,
+    /// `handles[0]` is the directory the last name is in, which the tree
+    /// is to have, as far up as the mount's own directory, already
+    /// (`error.Partial` else: the caller finds the whole way).
+    from_parent: bool = false,
+};
+
+pub const NodeError = HoldError || error{Partial};
+
+/// The `i`th name of `names` (a path, "/" for none), and where the next
+/// begins.
+fn nameAt(names: []const u8, start: usize) struct { name: []const u8, next: usize } {
+    const end = std.mem.indexOfScalarPos(u8, names, start, '/') orelse names.len;
+    return .{ .name = names[start..end], .next = end + 1 };
+}
+
+/// A new object for the directory `chain` leads to, held once, which is
+/// at `place` in its filesystem, and in the tree with every directory
+/// above it as far as the mount's own: its text is made from the tree,
+/// and a `rename` or `rmdir` of it or of one above it, through whichever
+/// mount of the filesystem, is told by the object (`movedNode`,
+/// `removedNode`). With `check`, as `holdAt`'s. A directory on the way
+/// that the tree does not have yet is put in it only if no directory was
+/// renamed or removed since the count `since` was noted, before the walk
+/// that found the way (`steady`): the tree has every move of a directory
+/// it has, and a walk's answer from before another may be another's by
+/// now. `error.Stale` if not, or if the tree has a directory on the way
+/// elsewhere than the walk found it: the caller walks again.
+pub fn holdNode(place: Place, chain: *const Chain, check: ?*const Check, since: ?u64) NodeError!*Dir {
+    const e = env orelse return error.OutOfMemory;
+    if (chain.handles.len == 0) return error.OutOfMemory;
+    const d = e.gpa.create(Dir) catch return error.OutOfMemory;
+    d.* = .{ .len = .init(0), .text = .init(undefined), .place = place, .base = chain.base, .root = chain.root };
+    lock();
+    defer unlock();
+    const fresh = if (check) |c| c.changing.load(.seq_cst) == 0 and c.gen.load(.seq_cst) == c.seen else true;
+    if (!fresh) {
+        e.gpa.destroy(d);
+        return error.Stale;
+    }
+    const top = chain.handles[0];
+    const first_node = find(.{ .ident = chain.ident, .handle = top });
+    if (chain.from_parent) {
+        const p = first_node orelse {
+            e.gpa.destroy(d);
+            return error.Partial;
+        };
+        if (p.gone or !reaches(p, chain.root)) {
+            e.gpa.destroy(d);
+            return error.Partial;
+        }
+    }
+    // What the tree has looked at first, and nothing changed if it is
+    // not where the walk found it.
+    {
+        var prev: ?*Node = first_node;
+        var known = first_node != null;
+        var start: usize = 1;
+        for (chain.handles[1..]) |h| {
+            const at = nameAt(chain.names, start);
+            start = at.next;
+            const n = find(.{ .ident = chain.ident, .handle = h }) orelse {
+                if (since) |s| if (!steady(s)) {
+                    e.gpa.destroy(d);
+                    return error.Stale;
+                };
+                known = false;
+                prev = null;
+                continue;
+            };
+            const where = n.parent == null or (known and n.parent == prev and std.mem.eql(u8, n.name, at.name));
+            if (n.gone or !where or (!known and n.parent != null)) {
+                e.gpa.destroy(d);
+                return error.Stale;
+            }
+            prev = n;
+            known = true;
+        }
+    }
+    // Then what it does not have put in, from the top; the last held by
+    // the object.
+    const n = wayIn(e.gpa, chain) orelse {
+        e.gpa.destroy(d);
+        return error.OutOfMemory;
+    };
+    n.refs += 1;
+    d.node = n;
+    if (rebuild(e, d, true)) {
+        d.next = first;
+        if (first) |f| f.prev = d;
+        first = d;
+        return d;
+    }
+    dropNode(e.gpa, n);
+    e.gpa.destroy(d);
+    return error.OutOfMemory;
+}
+
+/// The text of `d` (with a node) as the tree has it: its length and its
+/// count of handles, or null if the tree does not reach the directory of
+/// the mount it is held through (`Dir.outside`).
+fn measure(d: *const Dir) ?struct { len: usize, hlen: usize } {
+    var len: usize = 0;
+    var hlen: usize = 1;
+    var at: *const Node = d.node.?;
+    while (at.key.handle != d.root) {
+        len += 1 + at.name.len;
+        hlen += 1;
+        at = at.parent orelse return null;
+    }
+    const base = if (d.base.len == 1) 0 else d.base.len;
+    return .{ .len = if (base + len == 0) 1 else base + len, .hlen = hlen };
+}
+
+/// The text and the handles of `d` (with a node) as the tree has them,
+/// written into `t`, which has room (`measure`).
+fn fillFrom(d: *const Dir, t: *Text, len: usize, hlen: usize) void {
+    const bytes = t.bytes();
+    const handles = t.handles();
+    var end = len;
+    var h = hlen;
+    var at: *const Node = d.node.?;
+    while (true) {
+        h -= 1;
+        handles[h] = if (at.gone) GONE else at.key.handle;
+        if (at.key.handle == d.root) break;
+        end -= at.name.len;
+        @memcpy(bytes[end..][0..at.name.len], at.name);
+        end -= 1;
+        bytes[end] = '/';
+        at = at.parent.?;
+    }
+    if (d.base.len != 1) {
+        @memcpy(bytes[0..d.base.len], d.base);
+    } else if (len == 1) bytes[0] = '/';
+}
+
+/// `d`'s text and handles made again from the tree, under the lock: a
+/// larger block made if they outgrow theirs (false without memory). With
+/// `new`, for an object not on the list yet, whose block is made here;
+/// else for one that is, with the count odd (`retell`), its larger block
+/// made ready before (`ready`).
+fn rebuild(e: Env, d: *Dir, new: bool) bool {
+    const m = measure(d) orelse {
+        if (new) return false;
+        d.outside.store(true, .seq_cst);
+        return true;
+    };
+    if (new) {
+        const t = Text.make(e.gpa, m.len, m.hlen, null) orelse return false;
+        fillFrom(d, t, m.len, m.hlen);
+        d.text.store(t, .seq_cst);
+        d.len.store(@intCast(m.len), .seq_cst);
+        d.hlen.store(@intCast(m.hlen), .seq_cst);
+        d.gone.store(d.node.?.gone, .seq_cst);
+        return true;
+    }
+    var t = d.text.load(.monotonic);
+    if (m.len > t.cap or m.hlen > t.hcap) {
+        const larger = d.larger orelse {
+            d.gone.store(true, .seq_cst); // (no memory: lost)
+            return false;
+        };
+        d.larger = null;
+        larger.older = t;
+        fillFrom(d, larger, m.len, m.hlen);
+        t = larger;
+        d.text.store(t, .seq_cst);
+    } else fillFrom(d, t, m.len, m.hlen);
+    d.len.store(@intCast(m.len), .seq_cst);
+    d.hlen.store(@intCast(m.hlen), .seq_cst);
+    d.outside.store(false, .seq_cst);
+    if (d.node.?.gone) d.gone.store(true, .seq_cst);
+    return true;
+}
+
+/// For `retell`, before the count is made odd: a larger block for `d`
+/// where its text or handles outgrow its own (no memory is taken while
+/// the count is odd).
+fn ready(e: Env, d: *Dir) void {
+    const m = measure(d) orelse return;
+    const t = d.text.load(.monotonic);
+    if (m.len > t.cap or m.hlen > t.hcap) {
+        if (d.larger == null) d.larger = Text.make(e.gpa, m.len, m.hlen, t);
+    }
+}
+
+/// Whether the tree has `n` on the way from `d`'s directory up.
+fn below(d: *const Dir, n: *const Node) bool {
+    var at: ?*const Node = d.node;
+    while (at) |x| : (at = x.parent) if (x == n) return true;
+    return false;
+}
+
+/// The objects whose way up goes through `a` or `b` made again from the
+/// tree (their texts and handles), with the count odd meanwhile; and the
+/// count moved on by two either way. Under the lock.
+fn retell(e: Env, a: ?*const Node, b: ?*const Node) void {
+    var it = first;
+    while (it) |d| : (it = d.next) {
+        if (d.node == null) continue;
+        if ((a != null and below(d, a.?)) or (b != null and below(d, b.?))) ready(e, d);
+    }
+    const token = if (e.quiet) |f| f() else 0;
+    _ = seq.fetchAdd(1, .seq_cst);
+    it = first;
+    while (it) |d| : (it = d.next) {
+        if (d.node == null) continue;
+        if ((a != null and below(d, a.?)) or (b != null and below(d, b.?))) _ = rebuild(e, d, false);
+    }
+    _ = seq.fetchAdd(1, .seq_cst);
+    if (e.wake) |f| f(token);
+}
+
+/// Whether the tree has any directory: a `rename` or `rmdir` with none
+/// asks nothing more (`movedNode`). Read with no lock.
+pub fn anyNodes() bool {
+    return node_count.load(.monotonic) != 0;
+}
+
+/// Whether the tree has the directory `k`: whether a `rename` of it
+/// has anything to tell (`movedNode`).
+pub fn hasNode(k: Key) bool {
+    if (env == null or k.handle == 0) return false;
+    lock();
+    defer unlock();
+    return find(k) != null;
+}
+
+/// The directory `moved_handle` of the filesystem `chain.ident` was given the
+/// name `name` in the directory `chain` leads to (through the mount the
+/// `rename` was made in), and what had that name (`over`, its handle; 0:
+/// nothing, or not a directory) is no more. Each object of it, and of a
+/// directory below it, held through whichever mount, is at its new path
+/// from now on, made from the tree (`retell`), and each of `over` is
+/// gone. Called by the VFS once the filesystem made the change, with the
+/// move announced (`moveBegin`); `chain` only matters if the tree has
+/// `moved_handle`. A directory the tree cannot follow there (no memory) is lost:
+/// its objects say they are gone.
+pub fn movedNode(moved_handle: u64, chain: *const Chain, name: []const u8, over: u64) void {
+    const e = env orelse return;
+    lock();
+    defer unlock();
+    const gone_node: ?*Node = if (over != 0 and over != moved_handle) find(.{ .ident = chain.ident, .handle = over }) else null;
+    if (gone_node) |g| g.gone = true;
+    const x = find(.{ .ident = chain.ident, .handle = moved_handle });
+    if (x) |n| {
+        if (chain.handles.len == 0 or !placeNode(e, n, chain, name)) n.gone = true;
+    }
+    if (x == null and gone_node == null) {
+        _ = seq.fetchAdd(2, .seq_cst);
+        return;
+    }
+    // The objects of what was there, and of the one moved if it is lost.
+    var it = first;
+    while (it) |d| : (it = d.next) {
+        if (d.node) |dn| if (dn.gone) d.gone.store(true, .seq_cst);
+    }
+    retell(e, x, gone_node);
+}
+
+/// `n` put in the directory `chain` leads to, under the name `name`: the
+/// way there put in the tree where it is not. False without memory.
+fn placeNode(e: Env, n: *Node, chain: *const Chain, name: []const u8) bool {
+    const to = wayIn(e.gpa, chain) orelse return false;
+    // (Into itself, or below: the filesystem refused that.)
+    if (onWay(to, n)) {
+        prune(e.gpa, to);
+        return false;
+    }
+    if (!nameNode(e.gpa, n, name)) {
+        prune(e.gpa, to);
+        return false;
+    }
+    to.refs += 1;
+    const old = n.parent;
+    n.parent = to;
+    if (old) |o| dropNode(e.gpa, o);
+    return true;
+}
+
+/// Whether `n` is on the way up from `from` (or is it).
+fn onWay(from: *const Node, n: *const Node) bool {
+    var at: ?*const Node = from;
+    while (at) |x| : (at = x.parent) if (x == n) return true;
+    return false;
+}
+
+/// The directory `k` was removed (`rmdir`): its objects say so from now
+/// on, and a walk from one below it does not start there (`handlesOf`).
+/// Called by the VFS once the filesystem removed it.
+pub fn removedNode(k: Key) void {
+    const e = env orelse return;
+    lock();
+    defer unlock();
+    const n = find(k) orelse {
+        _ = seq.fetchAdd(2, .seq_cst);
+        return;
+    };
+    n.gone = true;
+    var it = first;
+    while (it) |d| : (it = d.next) {
+        if (d.node == n) d.gone.store(true, .seq_cst);
+    }
+    retell(e, n, null);
+}
+
 /// One more holder of `d`.
 pub fn retain(d: *Dir) *Dir {
     _ = d.refs.fetchAdd(1, .monotonic);
@@ -278,8 +818,10 @@ pub fn release(d: *Dir) void {
         defer unlock();
         if (d.prev) |p| p.next = d.next else first = d.next;
         if (d.next) |n| n.prev = d.prev;
+        if (d.node) |n| dropNode(e.gpa, n);
     }
     if (d.place.instance != 0) if (on_last) |f| f(&d.place);
+    if (d.larger) |t| t.free(e.gpa);
     var t: ?*Text = d.text.load(.monotonic);
     while (t) |block| {
         t = block.older;
@@ -296,6 +838,19 @@ pub fn seen() u64 {
         if (s & 1 == 0) return s;
         std.atomic.spinLoopHint();
     }
+}
+
+/// The count as it is, without waiting while it is odd: for a walk that
+/// notes it before it looks (`Walked.moves`, `holdNode`). An odd count
+/// gives one `steady` never says of again.
+pub fn noteMoves() u64 {
+    const s = seq.load(.seq_cst);
+    return if (s & 1 == 0) s else s -% 1;
+}
+
+/// The memory held directories are made in; null with none.
+pub fn allocator() ?std.mem.Allocator {
+    return if (env) |e| e.gpa else null;
 }
 
 /// Whether no directory was renamed or removed since `s` was noted.
@@ -448,9 +1003,12 @@ var next_kin: u64 = 1;
 /// What `copy` gives.
 pub const Copy = struct {
     text: []const u8,
+    /// It was removed; or it is `outside` the mount it is held through,
+    /// and its text is where it was last seen there.
     gone: bool,
     /// The count it was read at (`still`, `steady`).
     seen: u64,
+    outside: bool = false,
 };
 
 /// The path of `d` now, copied into `buf`, and whether it was removed;
@@ -465,9 +1023,64 @@ pub fn copy(d: *const Dir, buf: []u8) ?Copy {
             continue;
         }
         @memcpy(buf[0..text.len], text);
-        const gone = isGone(d);
-        if (still(s)) return .{ .text = buf[0..text.len], .gone = gone, .seen = s };
+        const outside = d.outside.load(.seq_cst);
+        const gone = isGone(d) or outside;
+        if (still(s)) return .{ .text = buf[0..text.len], .gone = gone, .seen = s, .outside = outside };
     }
+}
+
+/// The handles of the directories on `d`'s path, from the directory of
+/// the mount it is held through (the first) to its own (the last), `GONE`
+/// for one that was removed; none for an object not in the tree. Read as
+/// `textOf` (the count is read before the block, which is never smaller
+/// than one before it), to be used if `still`.
+pub fn handlesOf(d: *const Dir) []const u64 {
+    const n = d.hlen.load(.seq_cst);
+    return d.text.load(.seq_cst).handles()[0..n];
+}
+
+/// Whether `d` was moved to where the mount it is held through does not
+/// reach (`Dir.outside`); as `textOf`, to be used if `still`.
+pub fn isOutside(d: *const Dir) bool {
+    return d.outside.load(.seq_cst);
+}
+
+/// The path of `d` now, made from the tree when it is asked for: the
+/// names of the directories from its own up to that of the mount it is
+/// held through, after the mount's path, into `buf` (an object not in
+/// the tree gives its text); null if `buf` is too short. For `getcwd`
+/// and `/proc`, which ask for it seldom. Under the list's lock.
+pub fn pathOf(d: *const Dir, buf: []u8) ?Copy {
+    lock();
+    defer unlock();
+    const s = seq.load(.seq_cst);
+    if (d.node == null) {
+        const text = textNow(d);
+        if (text.len > buf.len) return null;
+        @memcpy(buf[0..text.len], text);
+        return .{ .text = buf[0..text.len], .gone = d.gone.load(.seq_cst), .seen = s };
+    }
+    const m = measure(d) orelse {
+        // Out of the mount's reach: its text is where it was last seen.
+        const text = textNow(d);
+        if (text.len > buf.len) return null;
+        @memcpy(buf[0..text.len], text);
+        return .{ .text = buf[0..text.len], .gone = true, .seen = s, .outside = true };
+    };
+    if (m.len > buf.len) return null;
+    var end = m.len;
+    var at: *const Node = d.node.?;
+    while (at.key.handle != d.root) {
+        end -= at.name.len;
+        @memcpy(buf[end..][0..at.name.len], at.name);
+        end -= 1;
+        buf[end] = '/';
+        at = at.parent.?;
+    }
+    if (d.base.len != 1) {
+        @memcpy(buf[0..d.base.len], d.base);
+    } else if (m.len == 1) buf[0] = '/';
+    return .{ .text = buf[0..m.len], .gone = d.gone.load(.seq_cst), .seen = s };
 }
 
 /// Whether `a` and `b` are the same bytes; with `fold`, ASCII letters in
@@ -492,7 +1105,7 @@ fn textNow(d: *const Dir) []const u8 {
 /// then another, made since), and only while the directories above it
 /// are still the ones it was in (not `adrift`).
 fn moves(d: *const Dir, old: []const u8, fold: bool) bool {
-    if (d.adrift) return false;
+    if (d.adrift or d.node != null) return false;
     const text = textNow(d);
     if (!within(text, old, fold and d.fold)) return false;
     return !d.gone.load(.monotonic) or text.len > old.len;
@@ -503,7 +1116,7 @@ fn moves(d: *const Dir, old: []const u8, fold: bool) bool {
 fn setAdrift(path: []const u8, fold: bool) void {
     var it = first;
     while (it) |d| : (it = d.next) {
-        if (!d.gone.load(.monotonic)) continue;
+        if (!d.gone.load(.monotonic) or d.node != null) continue;
         const text = textNow(d);
         if (text.len > path.len and within(text, path, fold and d.fold)) d.adrift = true;
     }
@@ -537,11 +1150,11 @@ pub fn movedAs(old: []const u8, new: []const u8, fold: bool) void {
     var it = first;
     while (it) |d| : (it = d.next) {
         const text = textNow(d);
-        if (!d.gone.load(.monotonic) and same(text, new, fold and d.fold)) any = true;
+        if (d.node == null and !d.gone.load(.monotonic) and same(text, new, fold and d.fold)) any = true;
         if (!moves(d, old, fold)) continue;
         any = true;
         const new_len = new.len + (text.len - old.len);
-        if (new_len > d.text.load(.monotonic).cap) d.larger = Text.make(e.gpa, new_len);
+        if (new_len > d.text.load(.monotonic).cap) d.larger = Text.make(e.gpa, new_len, 0, d.text.load(.monotonic));
     }
     if (!any) {
         _ = seq.fetchAdd(2, .seq_cst);
@@ -554,7 +1167,7 @@ pub fn movedAs(old: []const u8, new: []const u8, fold: bool) void {
     // moved.)
     it = first;
     while (it) |d| : (it = d.next) {
-        if (same(textNow(d), new, fold and d.fold) and !moves(d, old, fold)) d.gone.store(true, .seq_cst);
+        if (d.node == null and same(textNow(d), new, fold and d.fold) and !moves(d, old, fold)) d.gone.store(true, .seq_cst);
     }
     it = first;
     while (it) |d| : (it = d.next) {
@@ -600,7 +1213,7 @@ pub fn removedAs(path: []const u8, fold: bool) void {
     setAdrift(path, fold);
     var it = first;
     while (it) |d| : (it = d.next) {
-        if (d.gone.load(.monotonic)) continue;
+        if (d.gone.load(.monotonic) or d.node != null) continue;
         if (same(textNow(d), path, fold and d.fold)) d.gone.store(true, .seq_cst);
     }
     _ = seq.fetchAdd(2, .seq_cst);
@@ -612,8 +1225,9 @@ pub fn removedAs(path: []const u8, fold: bool) void {
 /// object (not under the list's lock: `fill` asks a filesystem). Called by
 /// whoever removes it, with the move announced (`moveBegin`) and the
 /// change counted in its mount, so that nobody comes to hold it between
-/// this and `removed`.
-pub fn noteLast(path: []const u8, fold: bool, fill: *const fn (path: []const u8, out: *[LAST]u8) bool) void {
+/// this and `removed`. An object in the tree (`Dir.node`) is found by the
+/// directory's key, `key` (held through whichever mount), not by `path`.
+pub fn noteLast(path: []const u8, fold: bool, key: ?Key, fill: *const fn (path: []const u8, out: *[LAST]u8) bool) void {
     if (env == null) return;
     // The first object of it, held meanwhile, is filled in with the
     // list's lock let go: `fill` asks a filesystem, which is not done
@@ -625,7 +1239,7 @@ pub fn noteLast(path: []const u8, fold: bool, fill: *const fn (path: []const u8,
         var it = first;
         while (it) |d| : (it = d.next) {
             if (d.gone.load(.monotonic)) continue;
-            if (same(textNow(d), path, fold and d.fold)) break :found retain(d);
+            if (isOf(d, path, fold, key)) break :found retain(d);
         }
         return;
     };
@@ -638,11 +1252,19 @@ pub fn noteLast(path: []const u8, fold: bool, fill: *const fn (path: []const u8,
     var it = first;
     while (it) |d| : (it = d.next) {
         if (d.gone.load(.monotonic)) continue;
-        if (!same(textNow(d), path, fold and d.fold)) continue;
+        if (!isOf(d, path, fold, key)) continue;
         if (d != got) d.last = got.last;
         d.has_last = true;
         d.kin = kin;
     }
+}
+
+/// Whether `d` is of the directory at `path` (`fold` as `movedAs`'s),
+/// whose key is `key`: by the key for one in the tree, else by its text.
+/// Under the lock.
+fn isOf(d: *const Dir, path: []const u8, fold: bool, key: ?Key) bool {
+    if (d.node) |n| return if (key) |k| n.key.eql(k) else false;
+    return same(textNow(d), path, fold and d.fold);
 }
 
 /// How many directories are held: for tests.

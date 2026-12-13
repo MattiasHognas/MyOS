@@ -43,7 +43,7 @@ const forwarded = [_][]const u8{
     "rename_whiteout", "rmdir_whiteout", "mkdir_opaque", "create_unnamed", "link_unnamed",
     "mkdir_as",        "symlink_as",     "copy_up",      "set_times",      "root",
     "link_of",         "dev",            "uncached",     "generated",      "dirs_last",
-    "list",            "what_in",        "ino_handles",  "create_as",
+    "list",            "what_in",        "ino_handles",  "create_as",      "ident",
 };
 
 // Every field of `vfs.Fs` is in `forwarded`: one added to it fails the
@@ -87,6 +87,9 @@ pub fn make(gpa: std.mem.Allocator, inner: *const vfs.Fs, dir: []const u8, out: 
     out.* = .{
         .ctx = s,
         .root = root,
+        // Its handles are the inner one's: a directory held through it is
+        // the one held through the inner one's mount.
+        .ident = i.ident orelse i.ctx,
         .lookup = lookup,
         .fold_case = i.fold_case,
         .dirs_last = i.dirs_last,
