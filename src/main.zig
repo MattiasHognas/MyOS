@@ -55,6 +55,8 @@ pub const drivers = struct {
     pub const serial = @import("drivers/serial.zig");
     pub const xhci = @import("drivers/xhci.zig");
     pub const hid = @import("drivers/hid.zig");
+    pub const virtio_input = @import("drivers/virtio_input.zig");
+    pub const ps2_mouse = @import("drivers/ps2_mouse.zig");
 };
 
 /// Firmware tables provided by the platform.
@@ -175,6 +177,11 @@ pub const kernel = struct {
         /// myfs volumes mounted in the VFS (`myfsfs.zig`; myfs itself is
         /// the module `myfs`).
         pub const myfsfs = @import("kernel/fs/myfsfs.zig");
+    };
+
+    /// Input devices as Linux's evdev makes them (`/dev/input/event<n>`).
+    pub const input = struct {
+        pub const evdev = @import("kernel/input/evdev.zig");
     };
 };
 
@@ -645,6 +652,7 @@ noinline fn initRest() void {
     // drivers the machine has.
     pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
     pci.register(.{ .match = drivers.virtio_net.MATCH, .probe = drivers.virtio_net.probe });
+    pci.register(.{ .match = drivers.virtio_input.MATCH, .probe = drivers.virtio_input.probe });
     // The e1000e is a binary of its own: the loader reads it from the
     // initrd, maps and relocates it into the driver window, and the PCI core
     // binds it through the trampoline above. A machine without that card
@@ -753,6 +761,7 @@ pub fn initArgs(line: []const u8, out: *[INIT_ARGS_MAX][]const u8) []const []con
 /// The end of boot in a kernel that is not the test kernel: the first
 /// program, then nothing more for the boot thread.
 fn startUserSpace() noreturn {
+    drivers.ps2_mouse.init();
     keyboard.init();
     // The system's image and state, if the command line names them.
     kernel.fs.sysdisk.useAtBoot(commandLine());

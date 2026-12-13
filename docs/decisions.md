@@ -418,11 +418,48 @@ A decision that is changed is changed here too, with the date and why.
   reports, not by parsing their report descriptors as Linux's `usbhid` does
   to drive arbitrary devices: the keyboard's 8-byte report, the mouse's, and
   a generic one for the tablet. The keyboard's keys go to the terminal
-  (`tty.input`) as the PS/2 keyboard's do; evdev, the Desktop's groundwork,
-  is a task of its own. The controller's interrupts come on its MSI-X
+  (`tty.input`) as the PS/2 keyboard's do (and since 2026-12-13 are
+  evdev's too: see below). The controller's interrupts come on its MSI-X
   vector. Tested on a machine QEMU starts with `qemu-xhci` and `usb-kbd`,
   `usb-mouse` and `usb-tablet` (`usb`), the host injecting keys and pointer
   events.
+- **Input devices as evdev** (2026-12-13, `kernel/input/`,
+  `drivers/virtio_input.zig`, `drivers/ps2_mouse.zig`): every keyboard
+  and pointer is an event device as Linux's evdev makes it, so Debian's
+  libevdev, libinput and evtest can run on them unchanged:
+  `/dev/input/event<n>` (13:64 and on, 32 of them), read as
+  `struct input_event` with the time of the open file's clock, the
+  `EVIOC*` requests libevdev makes (with Linux's errors and their
+  order), `poll` and `epoll`, a write injecting events, a grab, a
+  revoke, masks. The rules of what a device passes on and when are
+  Linux's own, ported into a file with no kernel dependencies
+  (`evdev_core.zig`, tested on the host): a value that changes nothing is
+  dropped, a packet goes out whole at its `SYN_REPORT` (and is ended for
+  the driver when it outgrows Linux's estimate), an empty one is dropped,
+  each open file has a ring of eight packets (64 events at least), and a
+  full ring is emptied but for `SYN_DROPPED` and the newest event.
+  `EVIOCGKEY` and its kind flush what waits of their type. The devices'
+  directories in `/sys` (`/sys/devices/virtual/input/input<n>` with
+  `name`, `phys`, `uniq`, `properties`, `modalias`, `uevent`,
+  `capabilities/`, `id/` and `event<n>/dev`, and the links of
+  `/sys/class/input` and `/sys/dev/char`) are printed as Linux prints
+  them. The drivers: the PS/2 keyboard reports what it gave the terminal
+  and every other key as Linux's `atkbd` does (scancode as `MSC_SCAN`,
+  then the key), and the terminal still gets its characters; a PS/2
+  mouse on the controller's second port (with the IntelliMouse wheel);
+  virtio-input, whose configuration already speaks evdev (QEMU's
+  keyboard, mouse and tablet); the USB keyboard and mouse of `hid.zig`
+  (`MSC_SCAN` with the usage, as `hid-input`). What is left out, as
+  compared to Linux: the nodes are root's with mode 0600, as Linux's
+  devtmpfs makes them (the group `input` and 0660 come from udev's rules,
+  and the kernel cannot know that group), every device is under
+  `/sys/devices/virtual` rather than under its bus, no keyboard repeats
+  keys by itself, the keymap cannot be changed (`EVIOCGKEYCODE` is
+  `EINVAL`), lights are kept but not sent to the keyboards, there is no
+  multi-touch, a device never goes away, and the USB tablet is not yet
+  one (it needs its report descriptor read). Each is a task. libinput
+  takes only devices udev has tagged (`ID_INPUT` and the like), which is
+  for the seat (DESK-4); evtest needs nothing more.
 - **PCI drivers bound by a registry** (2026-12-06, `pci.zig`,
   `main.zig`): a driver registers what it matches -- vendor and device
   IDs, or a class -- and a probe function, and the PCI core calls each

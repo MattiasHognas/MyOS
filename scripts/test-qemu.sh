@@ -22,6 +22,11 @@
 #   e1000e  the network cases through the e1000e card (`-device e1000e`,
 #          QEMU's 82574L) instead of virtio-net: the driver of a real
 #          machine's card, under the same interface
+#   input  the input devices with events the host injects through QMP: the
+#          PS/2 keyboard and mouse, and a virtio keyboard and tablet bound
+#          to the display (`display=video0`), so that what is addressed to
+#          it reaches them and the rest the PS/2 devices; /test/evdev reads
+#          each from its /dev/input/event<n>
 #   panic  fail a subsystem assertion; must print a symbolized backtrace
 #   panic_smp  panic on a machine with four CPUs that are all printing;
 #          the report must come out whole, with nothing after it
@@ -300,7 +305,7 @@ nic_device=("-device" "virtio-net-pci,netdev=net0")
 # `boot_scenario`): the usb scenario's controller and devices, and the
 # QMP socket the host injects keys through.
 scenario_args=()
-# The port the usb scenario's QMP socket listens on (set by
+# The port the usb and input scenarios' QMP socket listens on (set by
 # `boot_scenario`; the host injects through it while the kernel runs).
 usb_qmp_port=""
 # Only the test cases whose name has PART in it, each N times in a row:
@@ -422,6 +427,11 @@ boot() {
     local watcher_pid=""
     if [[ "$told" == usb && -n "$usb_qmp_port" ]]; then
         usb_watch "$raw" "$usb_qmp_port" &
+        watcher_pid=$!
+    fi
+    # The input scenario's: when /test/evdev has the devices open.
+    if [[ "$told" == input && -n "$usb_qmp_port" ]]; then
+        input_watch "$raw" "$usb_qmp_port" &
         watcher_pid=$!
     fi
 
@@ -864,14 +874,18 @@ usb_find_port() {
 # Send one batch of QMP input events through the socket QEMU listens on,
 # once: the greeting and the capabilities answer are read, the event is
 # sent, and its answer read back, so a batch that QEMU has not taken is
-# not counted as sent.
+# not counted as sent. With a third argument, the batch is addressed to
+# that display device (`input-send-event`'s `device`): it goes to the
+# input devices bound to it.
 qmp_once() {
-    local port="$1" events="$2" resp=""
+    local port="$1" events="$2" device="${3:-}" resp=""
+    local args="{\"events\":$events}"
+    [[ -n "$device" ]] && args="{\"device\":\"$device\",\"events\":$events}"
     exec 3<>/dev/tcp/127.0.0.1/"$port" || return 1
     IFS= read -r -t 5 _greeting <&3 || { exec 3>&-; return 1; }
     printf '{"execute":"qmp_capabilities"}\r\n' >&3 || { exec 3>&-; return 1; }
     IFS= read -r -t 5 _capabilities <&3 || { exec 3>&-; return 1; }
-    printf '{"execute":"input-send-event","arguments":{"events":%s}}\r\n' "$events" >&3 || { exec 3>&-; return 1; }
+    printf '{"execute":"input-send-event","arguments":%s}\r\n' "$args" >&3 || { exec 3>&-; return 1; }
     IFS= read -r -t 5 resp <&3 || { exec 3>&-; return 1; }
     exec 3>&-
     [[ "$resp" == *'"return"'* ]]
@@ -879,9 +893,9 @@ qmp_once() {
 
 # Send one batch of QMP input events, trying until QEMU takes it.
 qmp_event() {
-    local port="$1" events="$2" tries=0
+    local port="$1" events="$2" device="${3:-}" tries=0
     while ((tries < 8)); do
-        qmp_once "$port" "$events" && return 0
+        qmp_once "$port" "$events" "$device" && return 0
         tries=$((tries + 1))
         sleep 0.25
     done
@@ -913,6 +927,33 @@ usb_watch() {
     qmp_event "$port" '[{"type":"rel","data":{"axis":"x","value":5}},{"type":"rel","data":{"axis":"y","value":3}}]'
     sleep 0.2
     qmp_event "$port" '[{"type":"abs","data":{"axis":"x","value":100}},{"type":"abs","data":{"axis":"y","value":50}}]'
+}
+
+# The input scenario's host side: wait for /test/evdev to have the
+# devices open (its marker), then type a and click and move the mouse,
+# unaddressed (the PS/2 keyboard and mouse, the only devices not bound to
+# a display, take them), and type b, move the tablet and click with it,
+# addressed to the display the virtio keyboard and tablet are bound to.
+# Each press and release is a batch of its own: a batch is one report.
+input_watch() {
+    local raw="$1" port="$2" tries=0
+    while ((tries < 1200)) && ! grep -q MYOS_INPUT_INJECT "$raw" 2>/dev/null; do
+        sleep 0.25
+        tries=$((tries + 1))
+    done
+    grep -q MYOS_INPUT_INJECT "$raw" 2>/dev/null || return 0
+    local key='{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}'
+    local btn='{"type":"btn","data":{"down":%s,"button":"left"}}'
+    qmp_event "$port" "[$(printf "$key" true a)]"
+    qmp_event "$port" "[$(printf "$key" false a)]"
+    qmp_event "$port" "[$(printf "$btn" true)]"
+    qmp_event "$port" "[$(printf "$btn" false)]"
+    qmp_event "$port" '[{"type":"rel","data":{"axis":"x","value":5}},{"type":"rel","data":{"axis":"y","value":3}}]'
+    qmp_event "$port" "[$(printf "$key" true b)]" video0
+    qmp_event "$port" "[$(printf "$key" false b)]" video0
+    qmp_event "$port" '[{"type":"abs","data":{"axis":"x","value":100}},{"type":"abs","data":{"axis":"y","value":50}}]' video0
+    qmp_event "$port" "[$(printf "$btn" true)]" video0
+    qmp_event "$port" "[$(printf "$btn" false)]" video0
 }
 
 # Boot scenario $1 on the machine it is for (`boot`).
@@ -1013,6 +1054,18 @@ boot_scenario() {
                 -qmp "tcp:127.0.0.1:$usb_qmp_port,server=on,wait=off"
                 -fw_cfg "name=opt/myos/cases,string=usb")
             boot usb
+            ;;
+        # The input devices: the PS/2 keyboard and mouse every machine
+        # has, a virtio keyboard and tablet bound to the display (`-vga
+        # none` and the same VGA with an ID, which QMP can address), and
+        # the host injecting into each when /test/evdev has them open.
+        input)
+            usb_qmp_port=$(usb_find_port) || usb_qmp_port=49778
+            scenario_args+=(-vga none -device VGA,id=video0
+                -device virtio-keyboard-pci,display=video0 -device virtio-tablet-pci,display=video0
+                -qmp "tcp:127.0.0.1:$usb_qmp_port,server=on,wait=off"
+                -fw_cfg "name=opt/myos/cases,string=input devices")
+            boot input
             ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         # Twice, the second time with the disk the first left: what the
@@ -1348,6 +1401,20 @@ run_scenario() {
             expect_line 'info\(driver\): ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=[0-9]+ failed=0$'
+            if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
+            ;;
+        input)
+            # The input cases: the devices found, their events read.
+            expect_status 1
+            expect_line '^info\(input\): event[0-9]+: QEMU Virtio Keyboard$'
+            expect_line '^info\(input\): event[0-9]+: QEMU Virtio Tablet$'
+            expect_line '^info\(input\): event[0-9]+: ImPS/2 Generic Wheel Mouse$'
+            expect_line '^info\(input\): event[0-9]+: AT Translated Set 2 keyboard$'
+            expect_line '^MYOS_INPUT_INJECT$'
+            expect_line '^evdev: QEMU Virtio Tablet: type 3 code 0 value 100$'
+            expect_line '^MYOS_INPUT_SEEN$'
+            expect_line '^MYOS_TEST_PASS$'
+            expect_line '^MYOS_TEST_SUMMARY passed=2 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             ;;
         usb)
@@ -2421,7 +2488,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

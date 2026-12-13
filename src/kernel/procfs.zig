@@ -71,6 +71,7 @@ const vfs = @import("vfs.zig");
 const devices = @import("devices.zig");
 const block_registry = @import("block/registry.zig");
 const Partition = @import("block/partition.zig").Partition;
+const evdev = @import("input/evdev.zig");
 
 /// The files of `/proc` (and the few of `/sys` and `/etc`) the kernel makes.
 pub const File = enum {
@@ -147,7 +148,23 @@ pub const File = enum {
     /// place in the block registry (`blockText`).
     block_size,
     block_model,
+    /// A file of an input device's directory (`input/evdev.zig`): three
+    /// kinds of eight attributes each, the argument the device and the
+    /// attribute (`evdev.argOf`).
+    input_a,
+    input_b,
+    input_c,
 };
+
+/// The file kind of an input device's attributes of `group`
+/// (`evdev.argOf`).
+pub fn inputFile(group: u2) File {
+    return switch (group) {
+        0 => .input_a,
+        1 => .input_b,
+        else => .input_c,
+    };
+}
 
 /// The generated file `name` names below `/proc/self` (or `/proc/<pid>`),
 /// if `per_process`, or below `/proc`.
@@ -217,6 +234,14 @@ pub const sys_tree = [_]SysEntry{
     .{ .path = "/sys/devices/system/node/node0/cpumap", .file = .node_cpumap },
 } ++ cacheEntries() ++ [_]SysEntry{
     .{ .path = "/sys/block" },
+    // The input devices' (`input/evdev.zig`): their directories and the
+    // links to them are below these.
+    .{ .path = "/sys/class" },
+    .{ .path = "/sys/class/input" },
+    .{ .path = "/sys/dev" },
+    .{ .path = "/sys/dev/char" },
+    .{ .path = "/sys/devices/virtual" },
+    .{ .path = "/sys/devices/virtual/input" },
     .{ .path = "/sys/fs" },
     .{ .path = "/sys/fs/cgroup" },
     .{ .path = "/sys/fs/cgroup/cgroup.controllers", .file = .cg_controllers },
@@ -310,6 +335,17 @@ fn blockText(file: File, index: u8) error{OutOfMemory}![]u8 {
         return std.fmt.allocPrint(heap.allocator, "{d}\n", .{(d.bytes() orelse 0) / 512});
     }
     return heap.allocator.dupe(u8, "");
+}
+
+/// A file of an input device's directory, by its kind and argument.
+fn inputText(file: File, arg: u8) error{OutOfMemory}![]u8 {
+    const group: u2 = switch (file) {
+        .input_a => 0,
+        .input_b => 1,
+        else => 2,
+    };
+    const which = evdev.attrOf(group, arg) orelse return heap.allocator.dupe(u8, "");
+    return evdev.sysText(which.attr, which.index);
 }
 
 /// The files of `/proc/sys` and `/proc/net` below their directories: what
@@ -577,6 +613,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
     return switch (file) {
         .cpu_cache => cacheText(arg),
         .block_size, .block_model => blockText(file, arg),
+        .input_a, .input_b, .input_c => inputText(file, arg),
         .maps => user_memory.describe(p),
         .status => (try statusText(p, null)).?,
         .cpuinfo => cpuinfoText(),
@@ -603,7 +640,7 @@ fn tpgid(group: u64) i64 {
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache, .block_size, .block_model, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
+        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice

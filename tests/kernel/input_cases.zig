@@ -1,0 +1,107 @@
+//! Kernel test cases of the input devices (`src/kernel/input/evdev.zig`):
+//! the PS/2 keyboard and mouse found and reported as event devices, and
+//! `/test/evdev` run on them; on the `input` scenario's machine the
+//! events the host injects (PS/2 and virtio-input) read by it; and on the
+//! `usb` scenario's, the USB keyboard's and mouse's events seen as the
+//! others are. Each returns 0, or the number of the first failing check.
+
+const std = @import("std");
+const helpers = @import("helpers.zig");
+const kernel_root = @import("root");
+const evdev = kernel_root.kernel.input.evdev;
+const core = evdev.core;
+const drivers = kernel_root.drivers;
+
+const KEYBOARD = "AT Translated Set 2 keyboard";
+
+/// The PS/2 keyboard and mouse, as the kernel that is not the test kernel
+/// finds them when it starts its first program.
+fn ps2() void {
+    drivers.ps2_mouse.init();
+    drivers.ps2_keyboard.init();
+}
+
+/// `/test/evdev` on the PS/2 keyboard (events written into it) and the
+/// mouse: what a program sees of an event device, its node and its
+/// directory in `/sys`.
+pub fn program() u32 {
+    ps2();
+    const kbd = evdev.byName(KEYBOARD) orelse return 1;
+    // A second time finds nothing new.
+    const n = evdev.deviceCount();
+    ps2();
+    if (evdev.deviceCount() != n) return 2;
+    if (kbd.id.bustype != core.BUS.I8042 or !kbd.dev.caps.key.has(30)) return 3;
+    const code = helpers.runProgram("/test/evdev") orelse return 4;
+    return if (code == 0) 0 else @intCast(100 + code);
+}
+
+/// The `input` scenario: the host injects keys and pointer events into
+/// the PS/2 keyboard and mouse and the virtio keyboard and tablet once
+/// `/test/evdev injected` has them open and says so; it reads them.
+/// Skipped on a machine without the virtio devices.
+pub fn injected() u32 {
+    if (evdev.byName("QEMU Virtio Keyboard") == null or evdev.byName("QEMU Virtio Tablet") == null) {
+        kernel_root.print("  skipped: no virtio keyboard and tablet\n", .{});
+        return 0;
+    }
+    ps2();
+    const tablet = evdev.byName("QEMU Virtio Tablet").?;
+    // A tablet: absolute axes with their ranges, a button, directly on
+    // the screen it is bound to.
+    if (!tablet.dev.caps.ev.has(core.EV.ABS) or tablet.dev.caps.absinfo[core.ABS_X].maximum <= 0) return 1;
+    if (!tablet.dev.caps.key.has(core.BTN_LEFT)) return 2;
+    if (evdev.byName("QEMU Virtio Keyboard").?.id.bustype != core.BUS.VIRTUAL) return 3;
+    const code = helpers.runProgramArgs("/test/evdev", &.{ "evdev", "injected" }, &.{}) orelse return 4;
+    return if (code == 0) 0 else @intCast(100 + code);
+}
+
+/// The USB keyboard and mouse as event devices, open before the host
+/// injects (`watchUsb`) and read after (`usbSeen`).
+pub const UsbWatch = struct {
+    keyboard: ?*evdev.Client = null,
+    mouse: ?*evdev.Client = null,
+};
+
+/// Open the USB keyboard's and mouse's event devices.
+pub fn watchUsb() UsbWatch {
+    var w: UsbWatch = .{};
+    for (0..evdev.deviceCount()) |i| {
+        const d = evdev.byIndex(@intCast(i)).?;
+        if (d.id.bustype != core.BUS.USB) continue;
+        if (w.keyboard == null and d.dev.caps.key.has(30)) w.keyboard = evdev.open(@intCast(i)) catch null;
+        if (w.mouse == null and d.dev.caps.rel.has(core.REL_X)) w.mouse = evdev.open(@intCast(i)) catch null;
+    }
+    return w;
+}
+
+/// Whether an event of `typ`, `code` and `value` is in what `c` has.
+fn saw(c: *evdev.Client, typ: u16, code: u16, value: i32) bool {
+    const d = c.device;
+    const held = d.lock.acquire();
+    defer d.lock.release(held);
+    var i = c.core.tail;
+    while (i != c.core.packet_head) : (i = (i + 1) & @as(u32, @intCast(c.core.buffer.len - 1))) {
+        const ev = c.core.buffer[i];
+        if (ev.type == typ and ev.code == code and ev.value == value) return true;
+    }
+    return false;
+}
+
+/// The keys and the move the host injected, read from the event devices
+/// `watchUsb` opened, as from the PS/2 devices: the key's usage before
+/// it, the motion.
+pub fn usbSeen(w: *const UsbWatch) u32 {
+    const kbd = w.keyboard orelse return 1;
+    defer evdev.close(kbd);
+    const mouse = w.mouse orelse return 2;
+    defer evdev.close(mouse);
+    if (!saw(kbd, core.EV.MSC, core.MSC_SCAN, 0x70004)) return 3;
+    if (!saw(kbd, core.EV.KEY, 30, 1) or !saw(kbd, core.EV.KEY, 30, 0)) return 4;
+    if (!saw(kbd, core.EV.KEY, 48, 1) or !saw(kbd, core.EV.KEY, 46, 1)) return 5;
+    // (The click goes to whichever of the mouse and the tablet QEMU
+    // made its first pointer, and the tablet is no input device yet: only
+    // the motion, which the mouse alone takes, is certain to come here.)
+    if (!saw(mouse, core.EV.REL, core.REL_X, 5) or !saw(mouse, core.EV.REL, core.REL_Y, 3)) return 6;
+    return 0;
+}

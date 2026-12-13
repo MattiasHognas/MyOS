@@ -6,20 +6,24 @@
 //! `procfs.sys_tree` below its place (`/sys`, `/sys/fs/cgroup`) and, in
 //! `/sys/block`, the disks of the block registry, looked up
 //! by the path as `/sys` has it (`procfs.findSys`), so what is added to
-//! the tree is in both. Sysfs leaves out what is below `/sys/fs/cgroup`:
-//! the control groups' own filesystem is mounted there, and is its own to
+//! the tree is in both. In `/sys` also the input devices' directories
+//! and the links to them (`/sys/class/input`, `/sys/dev/char`), which
+//! `input/evdev.zig` names; a link reads as its target (`readlink`).
+//! Sysfs leaves out what is below `/sys/fs/cgroup`: the control groups'
+//! own filesystem is mounted there, and is its own to
 //! `statfs` (a runtime finds control groups (v2) by its magic and by
 //! `/proc/self/mountinfo`'s type). Their files are texts made when one is
 //! opened (`Fs.generated`), from the handles `what` gives
 //! (`procfs_core.fixedHandle`, which are their inode numbers too).
 //! Nothing of them is kept in the cache of names (`Fs.uncached`): the
-//! files of the disks come and go. Read-only.
+//! files of the disks come and go, and input devices are added. Read-only.
 
 const std = @import("std");
 
 const vfs = @import("../vfs.zig");
 const core = @import("../procfs_core.zig");
 const procfs = @import("../procfs.zig");
+const evdev = @import("../input/evdev.zig");
 
 /// The device numbers `stat` gives everything of them, wherever they are
 /// mounted: the ones they always had here.
@@ -61,6 +65,7 @@ fn fsOf(i: *Instance, kind: []const u8, dev: u32) vfs.Fs {
         .is_dir = isDir,
         .next = next,
         .what = what,
+        .readlink = readlink,
         .meta_of = metaOf,
         .statfs = statfs,
     };
@@ -89,11 +94,16 @@ fn fullPath(i: *const Instance, path: []const u8, buf: []u8) ?[]const u8 {
     return full;
 }
 
-fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     out.* = .{ .kind = .none };
     const i = instanceOf(ctx);
     var buf: [160]u8 = undefined;
     const full = fullPath(i, path, &buf) orelse return;
+    if (i == &sys) {
+        var link: [96]u8 = undefined;
+        const input = evdev.sysFind(full, &link) catch return;
+        if (input) |node| return inputWhat(i, node, full, out, target);
+    }
     const found = procfs.findSys(full) orelse return;
     switch (found) {
         .none => {},
@@ -102,22 +112,52 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
     }
 }
 
+/// `what` of a path of the input devices' (`input/evdev.zig`): a link's
+/// target copied into `target` as far as it fits.
+fn inputWhat(i: *const Instance, node: evdev.SysNode, full: []const u8, out: *vfs.What, target: []u8) void {
+    switch (node) {
+        .directory => out.* = .{ .kind = .directory, .handle = core.fixedHandle(i.dir_kind, 0, 0, full) },
+        .file => |f| {
+            const a = evdev.argOf(f.attr, f.index);
+            out.* = .{ .kind = .file, .handle = core.fixedHandle(i.file_kind, @intCast(@backingInt(procfs.inputFile(a.group))), a.arg, full) };
+        },
+        .link => |t| {
+            const n = @min(t.len, target.len);
+            @memcpy(target[0..n], t[0..n]);
+            out.* = .{ .kind = .symlink, .handle = core.fixedHandle(i.dir_kind, 0, 0, full), .target_len = t.len };
+        },
+    }
+}
+
+fn readlink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
+    var w: vfs.What = .{};
+    var target: [96]u8 = undefined;
+    what(ctx, path, &w, &target);
+    if (w.kind != .symlink) return null;
+    const n = @min(w.target_len, buf.len);
+    @memcpy(buf[0..n], target[0..n]);
+    return w.target_len;
+}
+
 fn isDir(ctx: *anyopaque, path: []const u8) bool {
     var w: vfs.What = .{};
     what(ctx, path, &w, &.{});
     return w.kind == .directory;
 }
 
-/// Directories 0555 and files 0444, root's, numbered by their handles.
+/// Directories 0555, files 0444 and links 0777, root's, numbered by
+/// their handles.
 fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     var w: vfs.What = .{};
-    what(ctx, path, &w, &.{});
+    var target: [96]u8 = undefined;
+    what(ctx, path, &w, &target);
     out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 1, .mode = 0o444, .ino = w.handle };
     switch (w.kind) {
         .directory => {
             out.mode = 0o555;
             out.nlink = 2;
         },
+        .symlink => out.mode = 0o777,
         .file => {},
         else => return false,
     }
@@ -146,6 +186,19 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     }
     if (i != &sys) return null;
     var at = cookie.* - procfs.sys_tree.len;
+    if (evdev.sysNext(full, &at, name_buf)) |e| {
+        cookie.* = procfs.sys_tree.len + at;
+        var path_buf: [160]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ full, e.name }) catch return null;
+        var w: vfs.What = .{};
+        var target: [96]u8 = undefined;
+        what(ctx, path[i.prefix.len..], &w, &target);
+        return .{ .name = e.name, .kind = switch (e.kind) {
+            .directory => .directory,
+            .file => .file,
+            .link => .symlink,
+        }, .ino = w.handle };
+    }
     const e = procfs.nextSysBlock(full, &at) orelse return null;
     cookie.* = procfs.sys_tree.len + at;
     // Its number is its handle's, as `what` makes it: from its whole path.
