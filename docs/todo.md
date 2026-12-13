@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-54, FS-56, FS-57)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-127, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-12, VIEW-28, VIEW-29, VIEW-31, VIEW-32, VIEW-13)
 - The desktop's groundwork (DESK-30, DESK-32, DESK-29)
@@ -226,7 +226,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-126
+Next free id: FS-129
 
 *Planned*
 
@@ -380,6 +380,15 @@ Next free id: FS-126
   the handle of the directory the caller found (`vfs.Name.dir`, which
   is the top's own where the top alone has the directory) and a name in
   it, and hand that on to the top's change.
+  - 2026-12-13: done for a directory of the top alone (`overlay.aloneDir`:
+    a file made, renamed, linked, taken away or given metadata there asks
+    the top by the handle, and no layer by the path), measured in the
+    benchmark ([development](development.md): `overlay_rename`,
+    `overlay_link` and `overlay_unlink` 0.8 times what they were). Left:
+    a directory merged with a lower layer's is asked by the path as
+    before (the top's handle of it could be taken from the one look at
+    its path the change makes, `sameDir`), and the install has not been
+    measured since.
   - Found 2026-12-10 (FS-104). *Needs* nothing. *Done when*: `rename`,
     `link` and `unlink` in the install take at most twice what
     `overlay_create`'s and `overlay_unlink`'s loops do, measured before
@@ -399,23 +408,25 @@ Next free id: FS-126
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-54 A large directory listed through the overlay, measured on
-  Debian's tree**: `overlay_tree_walk` is 588 ns an entry against
-  1743 ns (2026-12-09: a listing in batches, which layers apply under a
-  directory kept, EROFS's `file_meta`; [development](development.md#storage-against-linux)),
-  2.0 times Linux's 291. What is left is the measurement this task
-  was opened for: `ls -l` of `/usr/bin` and `/usr/lib/x86_64-linux-gnu`
-  of Debian's tree as a userland over the image, against the same tree
-  on overlayfs over EROFS and ext4 in the Linux guest (taken out of the
-  overlay's measurement, 2026-12-08), which the benchmark cannot do yet
-  (its overlay is the image's tree of 16 by 16 by 16 under an empty
-  top). There every directory is the top's, merged with the image's
-  where the image has one: an entry of the image's is asked of the top
-  by name (`hiddenAbove`), and a subdirectory's number found over the
-  layers (`numberEntry`).
-  - *Done when*: `ls -l` of both, cached and from the
-    disk, is within twice Linux's, with the numbers in
-    [development](development.md).
+- [ ] **FS-127 A link's target kept in myfs's tree**: a symbolic link's
+  target is its data, in a block of its own ([filesystem](filesystem.md#file-data)),
+  so a link read from the disk is one read of the disk for its target
+  besides its inode's. `ls -l` from the disk of a directory with many
+  links waits for one a link where their blocks are not side by side:
+  `overlay_ls_lib_cold` (Debian's `/usr/lib/x86_64-linux-gnu`, 38 links
+  of 105 names) 32.8 µs an entry against Linux's 5.6, and of that some
+  75 µs each `readlink` (timed one by one, 2026-12-13: 11.6 of the 14.6
+  million cycles of a listing); 9.8 µs an entry where its tree was the
+  first thing made on the volume (most likely its targets' blocks one
+  after the other, read ahead together: not looked at). ext4 keeps a
+  target shorter than 60 bytes in its inode. myfs's format leaves room
+  for it (inline data: an item kind of its own under an incompatible flag, [filesystem](filesystem.md#versions-and-features)).
+  Where: `fs/myfs` (`symlink`, `readlink`, the format and `fsck-myfs`).
+  - Found 2026-12-13 (FS-54). *Done when*: a short link's target is read
+    with its inode, an older volume still opens, and
+    `overlay_ls_lib_cold` is within twice Linux's (what was left of FS-54:
+    cached, and `/usr/bin` from the disk, were within it on 2026-12-13),
+    with it and `native_*` measured before and after.
 - [ ] **FS-56 A path copied once**: a path a program gives is copied
   into the first of three buffers of `PATH_MAX` (`syscall.zig`,
   `Path.fromFollowing`), made absolute and plain into the second
@@ -542,6 +553,20 @@ Next free id: FS-126
   Linux would hold. *Done when*: two volumes mounted keep no more
   nodes together than one alone, in a test, and `native_lookup` and
   `native_tree_walk` are measured before and after.
+- [ ] **FS-128 A change in a directory of the top alone without the
+  overlay's lock**: every change through the overlay takes its change
+  lock (`Overlay.lock`), the ones that go by a directory of the top alone
+  too (`overlay.aloneDir`), though they look at nothing a lower layer
+  has, and the top's own change says `error.Stale` if the name is not
+  what the caller found. With 4 copies `overlay_create` is 32 µs
+  against `native_create`'s 21 and `overlay_rename` 17 µs against
+  `native_rename`'s 13 (2026-12-13). To be done if the overlay's part is
+  what is left between those once myfs's own (FS-2) is done, with what a
+  change by the path checks that another change by the handle could
+  change meanwhile gone through (none makes a whiteout, an opaque
+  directory or a directory). *Done when*: the benchmark's `overlay_*`
+  changes with 4 copies are within 1.2 times the `native_*` ones, and a
+  host test runs changes by the handle and by the path at once.
 - [ ] **FS-120 `execve` runs what its walk found**: `execve` walks its
   path, and then `proc.execve` walks it again by the text it came to
   (`process.zig`, `vfs.lookupWalked` of its own walk), so a directory

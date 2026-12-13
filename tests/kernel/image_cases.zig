@@ -513,6 +513,20 @@ pub fn benchOverlay() bool {
 
 const BENCH_LOWER = "/tmp/lower";
 
+/// `benchOverlay`'s overlay and its two volumes unmounted, and all laid
+/// again: nothing of them cached (the benchmark's listings from the disk
+/// through the overlay, `overlay_ls_*_cold`, which a program cannot
+/// mount itself). False if something would not go.
+pub fn benchRelay() bool {
+    overlay.loosen(case_fs);
+    _ = vfs.unmount("/mnt") catch return false;
+    overlay.destroy(case_fs);
+    vfs.subtree.destroy(tree_fs);
+    myfs_cases.myfsfs.unmount("/media") catch return false;
+    helpers.erofsfs.unmount(BENCH_LOWER) catch return false;
+    return benchOverlay();
+}
+
 noinline fn benchLaid() bool {
     top_fs = vfs.fsMountedAt("/media") orelse return false;
     lower_fs = vfs.fsMountedAt(BENCH_LOWER) orelse return false;

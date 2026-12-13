@@ -4978,6 +4978,21 @@ fn scenarioBench(only: []const u8) noreturn {
         const again = process.spawnPath("/usr/bin/bench", .{ .argv = &.{ "bench", only, "", "overlay" } }) catch |e|
             panicFmt("bench scenario: cannot start /usr/bin/bench again: {s}", .{@errorName(e)});
         code = process.wait(again);
+        // The listings from the disk through it: the program makes one
+        // run and asks, with its status 3, to be started again over an
+        // overlay laid afresh (a bound on the rounds, whatever it says).
+        var rounds: usize = 0;
+        while (code == 0 or code == 3) : (rounds += 1) {
+            if (rounds == 64 or !image_cases.benchRelay()) {
+                serial.puts("bench,error,the overlay was not laid again for its runs from the disk\n");
+                code = 1;
+                break;
+            }
+            const cold = process.spawnPath("/usr/bin/bench", .{ .argv = &.{ "bench", only, "", "overlay-cold" } }) catch |e|
+                panicFmt("bench scenario: cannot start /usr/bin/bench for the cold runs: {s}", .{@errorName(e)});
+            code = process.wait(cold);
+            if (code == 0) break;
+        }
     }
     const card = root.drivers.virtio_net.stats;
     var line: [200]u8 = undefined;

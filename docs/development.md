@@ -895,7 +895,18 @@ lays it (`image_cases.benchOverlay`, the top a directory of the myfs
 volume as a userland's tree is) and runs the program a second time for
 those benchmarks alone: `create`, `stat` and `unlink` on the upper
 layer through it, `lookup` and `tree_walk` in what the EROFS volume
-holds.
+holds, and `ls_bin` and `ls_lib` (since 2026-12-13): what `ls -l` asks
+of the kernel (`getdents64` in a buffer of 32 KiB, `lstat` of each name,
+`readlink` of each link; ns per entry, 40 listings a run) for two
+directories of the upper layer merged with the EROFS volume's, the shape
+of a Debian userland's `/usr/bin` (227 files, a second name, 20 links)
+and `/usr/lib/x86_64-linux-gnu` (62 files, 38 links, 5 directories) over
+the image's (9 and 8 names the image alone has, 20 and 10 both have),
+as the seed has them. Their `_cold` runs list once after the overlay and
+its volumes are unmounted and mounted again: Linux's by the program, and
+MyOS's by the test kernel, which lays the overlay afresh and starts the
+program again for each run (`overlay-cold`; it keeps its runs in
+`/tmp`).
 
 **The benchmarks**, each a fixed amount of work per run (a warm-up and five
 runs, each after an untimed preparation; reads stop after 2 s of a run):
@@ -1422,6 +1433,102 @@ spread (7392–7449 → 7330–7417, 17093–17813 → 17234–17956);
 times, `unlink` 3.3 times an unlink's (14 k): the task's aim of twice
 is not reached, and what is left is in FS-105 (the top layer asked by
 path, and myfs's own changes in large directories).
+
+**A change in a directory of the state alone, by its handle** (2026-12-13,
+FS-105; `--only overlay --myos-only`, main at bca383b and the change in
+turn, two runs each, a ReleaseSafe `-Dbench` kernel, the host otherwise
+idle: load average 0.6 to 2.1, no other QEMU running; ns a call, the
+runs' medians, 1/2/4 copies). The benchmark has `rename` and `link` now
+(`opRename`: each of the 2000 files of `create` renamed to a new name in
+its directory, as `dpkg` puts what it unpacked in place; `opLink`: each
+given a second name there), on the native filesystems and the overlay.
+Its files are in a directory of the state alone (`bench/c0`, below the
+image's `bench`), where a change asked the top by the path some five
+times (each a join of the userland tree's path and myfs's walk of it from
+its root, and `vfs.nameIn` the same again) and the image by the path
+too; now it asks the top by the directory's handle, once a name
+(`Fs.what_in`), and nothing of the image:
+- `overlay_unlink` 3335/6870/15509, 3336/6621/15523 → 2624/5389/13838,
+  2651/5432/13009 (0.79 with one copy);
+- `overlay_rename` 5838/11368/22232, 5822/11345/21908 → 4745/9001/16825,
+  4829/8632/17082 (0.82; 0.77 with 4);
+- `overlay_link` 4958/9230/18086, 4949/9367/17803 → 4064/7388/14739,
+  4055/7375/14144 (0.82; 0.80 with 4);
+- `overlay_create` 5910/13926/33353, 5916/13878/33826 → 5479/12390/32021,
+  5444/12268/31492 (0.92: its node and the write after are most of it);
+- `overlay_stat`, `overlay_lookup` and `overlay_tree_walk` within their
+  spread.
+
+Against Linux in one run after (`--only native_rename`, `native_link`,
+`overlay_`): `native_rename` 3079/6137/13401 against ext4's
+4765/4809/4920; `native_link` 2423/4792/10347 against 1825/1825/1876;
+through the overlay `overlay_rename` 4809/9246/17102 against overlayfs's
+5809/5248/5456 (0.83/1.76/3.13 times), `overlay_link` 4076/7307/14348
+against 3422/3411/3502 (1.19/2.14/4.10), `overlay_unlink` 0.87/1.63/3.75,
+`overlay_create` 1.07/2.40/5.95. With one copy the overlay's own part is
+now some 1.7 µs of a `rename` and of a `link` over myfs's (it still takes
+its change lock, and the userland tree joins the path once for each name
+the change gives myfs); with more copies what is left is myfs's own
+(`native_*` with 2 and 4 copies, FS-2's) and the overlay's change lock,
+held through each change. Not measured: the install of Debian, which the
+task is to be judged by (no seed on this machine); and a directory merged
+with the image's (one of the image's that the state has a copy of) is
+asked by the path as before.
+
+**`ls -l` of a userland's `/usr/bin` and `/usr/lib/x86_64-linux-gnu`
+through the overlay** (2026-12-13, FS-54; `overlay_ls_bin`,
+`overlay_ls_lib`, new: above, "Storage"). `tools/bench/run.sh --only
+overlay_ls`, MyOS and Linux in one run, two runs of each build in turn
+(main at bca383b with FS-105's change, then this one), the vCPUs on
+cores of their own; the host had other work on it (load average 1.6 to
+2.6 of 32 threads; no other QEMU running when the runs began). ns an
+entry, MyOS's medians, before → after, Linux's beside:
+
+| | 1 copy | 2 copies | 4 copies | Linux, 1/2/4 |
+| --- | --- | --- | --- | --- |
+| `ls_bin` | 455.7, 454.1 → 386.4, 387.0 | 505.8, 506.1 → 408.4, 409.9 | 565.0, 566.6 → 439.4, 439.2 | 341 – 345 / 225 – 227 / 229 – 231 |
+| `ls_lib` | 767.9, 768.8 → 523.2, 525.3 | 874.3, 886.6 → 557.4, 558.5 | 1019.2, 1015.5 → 634.3, 636.0 | 383 – 387 / 270 – 276 / 283 – 289 |
+| `ls_bin_cold` | 3506, 3241 → 3256, 4806 | | | 3897 – 3998 |
+| `ls_lib_cold` | 32257, 32808 → 32747, 32830 | | | 5332 – 5598 |
+
+So against Linux, with one copy: `ls_bin` 1.33 → 1.13, `ls_lib` 2.0 →
+1.36; with 2 and 4 copies 2.2 and 2.5 → 1.8 and 1.9 (`bin`), 3.2 and 3.6
+→ 2.1 and 2.2 (`lib`). (Linux's own is faster with 2 and 4 copies than
+with one, in every run.) What it was: a link's and a directory's `lstat`
+asked the overlay by the path (`meta_of`: the userland's tree joins the
+path and myfs walks it from its root, twice, and for a directory the
+image is asked too), where a file's goes by the handle the walk found;
+`readlink` went by the handle already. Now the overlay says what `stat`
+says of a link, a FIFO or a directory by the state's own handle
+(`overlay.metaAt`, `Fs.meta_at`); a directory merged with the image's
+and what the image has go by the path as before. And a `getdents64`
+batch of a directory merged over the layers took 4 KiB from the heap
+for a path (above its small blocks: the locked path), whether an entry
+needed one or not; it takes it only for a batch that comes to one of
+the image's names or a subdirectory (`overlay.Batch.room`). The second
+is the smaller part (one batch of five of `/usr/bin` needs it); the two
+were not measured apart. With more copies, what is left was not
+profiled; `native_stat` with 4 copies is 3.0 times Linux's too
+(above), and every `lstat` here goes into myfs.
+
+From the disk, `ls_bin` is at or ahead of Linux's (0.8 and 1.2: the
+cold runs move by a third from run to run here), and `ls_lib` 5.9 times,
+not moved. Timed call by call in a build of the benchmark for it (one
+run, MyOS only), of a listing's 14.6 million TSC cycles 11.6 million
+were its 38 `readlink`s, some 75 µs each: one read of the disk each, for
+the link's target, which myfs keeps in a block of its own (FS-127). In
+a run of `overlay_ls_lib_cold` alone (its tree the first thing made on
+the volume) it was 9.8 µs an entry, `readlink` 13 000 cycles each.
+
+The rest of the overlay's benchmarks, before → after, one run each
+(`--only overlay --myos-only`), ns, one copy: `overlay_stat` 356 → 345,
+`overlay_lookup` 945 → 933, `overlay_tree_walk` 499 → 489,
+`overlay_create` 5583 → 5417, `overlay_unlink` 2675 → 2640,
+`overlay_rename` 4814 → 4767, `overlay_link` 4086 → 4203 (its runs
+4073 – 4131 and 4081 – 4240); with 4 copies none slower, the most
+moved `overlay_unlink`, 14302 → 13226. (In that run the listings were made after the other
+benchmarks' files, on a fuller volume: `ls_bin` 488 → 401, `ls_lib` 825
+→ 560; from the disk `ls_bin` 7817 → 8575, `ls_lib` 29077 → 30672.)
 
 **Many small files made at once: a commit that lets changes in, a file
 made with its mode, and locks that spin** (2026-12-10, FS-2; `native_create`
