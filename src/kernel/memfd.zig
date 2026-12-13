@@ -124,6 +124,15 @@ pub fn release(o: *Object) void {
     heap.allocator.destroy(o);
 }
 
+/// How many pages it has (made, by a touch or a write).
+pub fn residentPages(o: *Object) u64 {
+    const held = o.lock.acquire();
+    defer o.lock.release(held);
+    var n: u64 = 0;
+    for (o.pages.items) |page| n += @intFromBool(page != 0);
+    return n;
+}
+
 /// "memfd:" and the name it was made with (what `/proc/self/maps` shows).
 pub fn name(o: *const Object) []const u8 {
     return o.name[0..o.name_len];

@@ -2333,6 +2333,37 @@ fn selectProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `timerfd` from ring 3: once and repeating, relative and absolute, on
+/// each clock, through `poll`, `select` and `epoll`, across `fork` and
+/// `dup`. Two copies at once; no timer left, nor a kernel timer of one.
+fn timerfdProgram() TestError!void {
+    _ = helpers.runProgram("/test/timerfd"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const processes = helpers.processCount();
+    const code = helpers.runProgram("/test/timerfd") orelse return error.Failed;
+    if (code != 0) report("/test/timerfd failed check", code);
+    try checkAt(@src(), code == 0);
+    try checkAt(@src(), helpers.runPair("/test/timerfd"));
+    try checkAt(@src(), root.kernel.timerfd.pendingTimers() == 0);
+    try checkAt(@src(), helpers.processCount() == processes);
+    try expectFootprint(memory);
+}
+
+/// System V shared memory from ring 3: two processes share a segment,
+/// which goes when it was removed and the last one let go. Two copies
+/// at once; every segment gone after, and its memory.
+fn sysvShmProgram() TestError!void {
+    const segments = root.kernel.shm.count();
+    _ = helpers.runProgram("/test/shm"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/shm") orelse return error.Failed;
+    if (code != 0) report("/test/shm failed check", code);
+    try checkAt(@src(), code == 0);
+    try checkAt(@src(), helpers.runPair("/test/shm"));
+    try checkAt(@src(), root.kernel.shm.count() == segments);
+    try expectFootprint(memory);
+}
+
 /// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
 /// errors of pipes and sockets, edges, one-shot watches, taking fewer than
 /// are ready, instances watching instances; two copies at once; nothing
@@ -5686,6 +5717,8 @@ fn runCases() noreturn {
         .{ .name = "framebuffer mapped write-combining, the PAT the same on every CPU", .func = framebufferWriteCombining },
         .{ .name = "console: a scroll draws the text from the cells, not from the screen", .func = consoleScrollRedraws },
         .{ .name = "framebuffer: time to fill and to scroll the screen", .func = framebufferDrawTimes },
+        .{ .name = "timerfd: once, repeating, absolute, each clock, poll, select, epoll, fork, dup (ring 3)", .func = timerfdProgram },
+        .{ .name = "System V shared memory: keys, IDs, attach, detach, removal, permissions (ring 3)", .func = sysvShmProgram },
     };
 
     // A test runs with every CPU taking threads, so its threads and the

@@ -172,3 +172,33 @@ test "struct layouts are Linux's x86-64 ones" {
         .{ "rdev_minor", 132 }, .{ "dev_major", 136 }, .{ "dev_minor", 140 },
     });
 }
+
+test "the timerfd and System V shared memory structures are Linux's x86-64 ones" {
+    try expectLayout(abi.ITimerSpec, 32, .{ .{ "interval", 0 }, .{ "value", 16 } });
+    // `struct ipc64_perm` and `struct shmid64_ds` of `asm-generic`, as
+    // x86-64 has them (its `__kernel_mode_t` is 32 bits).
+    try expectLayout(abi.Ipc64Perm, 48, .{
+        .{ "key", 0 },      .{ "uid", 4 },   .{ "gid", 8 },  .{ "cuid", 12 },
+        .{ "cgid", 16 },    .{ "mode", 20 }, .{ "seq", 24 }, .{ "unused1", 32 },
+        .{ "unused2", 40 },
+    });
+    try expectLayout(abi.ShmidDs, 112, .{
+        .{ "perm", 0 },   .{ "segsz", 48 }, .{ "atime", 56 }, .{ "dtime", 64 },
+        .{ "ctime", 72 }, .{ "cpid", 80 },  .{ "lpid", 84 },  .{ "nattch", 88 },
+    });
+    try expectLayout(abi.ShmInfo64, 72, .{ .{ "shmmax", 0 }, .{ "shmmin", 8 }, .{ "shmmni", 16 }, .{ "shmseg", 24 }, .{ "shmall", 32 } });
+    try expectLayout(abi.ShmUsage, 48, .{ .{ "used_ids", 0 }, .{ "shm_tot", 8 }, .{ "shm_rss", 16 }, .{ "shm_swp", 24 } });
+    // The constants, against the host's where it is x86-64 Linux.
+    const builtin = @import("builtin");
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .x86_64) {
+        const L = std.os.linux;
+        try std.testing.expectEqual(@as(u32, @bitCast(L.TFD{ .NONBLOCK = true })), abi.TFD.NONBLOCK);
+        try std.testing.expectEqual(@as(u32, @bitCast(L.TFD{ .CLOEXEC = true })), abi.TFD.CLOEXEC);
+    }
+    try std.testing.expectEqual(0o1000, abi.IPC.CREAT);
+    try std.testing.expectEqual(0o2000, abi.IPC.EXCL);
+    try std.testing.expectEqual(0o10000, abi.SHM.RDONLY);
+    try std.testing.expectEqual(0o20000, abi.SHM.RND);
+    try std.testing.expectEqual(0o40000, abi.SHM.REMAP);
+    try std.testing.expectEqual(0o100000, abi.SHM.EXEC);
+}

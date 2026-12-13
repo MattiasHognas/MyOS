@@ -737,3 +737,36 @@ pub fn mayLock(c: *const Cred, limit: u64, locked: u64, adding: u64) LockError!v
     const page = 4096;
     if ((locked + adding) / page > limit / page) return error.OverLimit;
 }
+
+/// Who owns a System V IPC object and may use it (`struct
+/// kern_ipc_perm`): its owner and group, its creator's, and its
+/// permission bits.
+pub const IpcPerm = struct { uid: u32, gid: u32, cuid: u32, cgid: u32, mode: u32 };
+
+/// Whether a thread with `c` and the sorted supplementary `groups` may
+/// use an object of `perm` for `access`, a mode's bits (`S_IRUGO`,
+/// `S_IWUGO`, ...: any of the three classes counts), as Linux's
+/// `ipcperms`: by its effective user, the owner's bits for the owner or
+/// the creator, the group's for one in the owner's or the creator's
+/// group (by the filesystem group and the supplementary ones,
+/// `in_group_p`), else the others'; `CAP_IPC_OWNER` passes anything.
+pub fn ipcMay(c: *const Cred, groups: []const u32, perm: IpcPerm, access: u32) bool {
+    const requested = (access >> 6) | (access >> 3) | access;
+    var granted = perm.mode;
+    const me = c.uid[EFFECTIVE];
+    if (me == perm.cuid or me == perm.uid) {
+        granted >>= 6;
+    } else if (inGroup(c, groups, perm.cgid) or inGroup(c, groups, perm.gid)) {
+        granted >>= 3;
+    }
+    return requested & ~granted & 0o7 == 0 or capable(c, .ipc_owner);
+}
+
+/// Whether a thread with `c` may remove or change an object of `perm`
+/// (`IPC_RMID`, `IPC_SET`), as Linux's `ipcctl_obtain_check`: its
+/// effective user is the owner or the creator, or it has
+/// `CAP_SYS_ADMIN`.
+pub fn ipcOwns(c: *const Cred, perm: IpcPerm) bool {
+    const me = c.uid[EFFECTIVE];
+    return me == perm.cuid or me == perm.uid or capable(c, .sys_admin);
+}

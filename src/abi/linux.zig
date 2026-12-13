@@ -73,6 +73,13 @@ pub const Sys = struct {
     pub const sched_yield = 24;
     /// `madvise(addr, length, advice) -> 0`.
     pub const madvise = 28;
+    /// `shmget(key, size, flags) -> id`, `shmat(id, addr, flags) ->
+    /// address`, `shmctl(id, cmd, buf)`, `shmdt(addr)`: System V shared
+    /// memory.
+    pub const shmget = 29;
+    pub const shmat = 30;
+    pub const shmctl = 31;
+    pub const shmdt = 67;
     /// `dup(fd) -> new fd`, and `dup2(old, new)`.
     pub const dup = 32;
     pub const dup2 = 33;
@@ -378,6 +385,12 @@ pub const Sys = struct {
     /// `eventfd(initval)`, `eventfd2(initval, flags)`: a counter to wait on.
     pub const eventfd = 284;
     pub const eventfd2 = 290;
+    /// `timerfd_create(clockid, flags) -> fd`, `timerfd_settime(fd, flags,
+    /// new, old)`, `timerfd_gettime(fd, curr)`: a timer read as a
+    /// descriptor.
+    pub const timerfd_create = 283;
+    pub const timerfd_settime = 286;
+    pub const timerfd_gettime = 287;
     /// `epoll_create(size)`, `epoll_create1(flags)`, `epoll_ctl(epfd, op,
     /// fd, event)`, `epoll_wait(epfd, events, max, timeout_ms)`,
     /// `epoll_pwait(..., sigmask, sigsetsize)`, `epoll_pwait2(..., timeout
@@ -1320,6 +1333,99 @@ pub const TimeVal = extern struct { sec: i64 = 0, usec: i64 = 0 };
 
 /// `struct itimerval` (`setitimer`): the interval after the first expiry, and the time to it.
 pub const ITimerVal = extern struct { interval: TimeVal = .{}, value: TimeVal = .{} };
+
+/// `struct itimerspec` (`timerfd_settime`): the interval after the first
+/// expiry, and the time of it.
+pub const ITimerSpec = extern struct { interval: TimeSpec = .{ .sec = 0, .nsec = 0 }, value: TimeSpec = .{ .sec = 0, .nsec = 0 } };
+
+/// `timerfd_create`'s flags and clocks besides `CLOCK`'s, and
+/// `timerfd_settime`'s flags.
+pub const TFD = struct {
+    pub const NONBLOCK = 0o4000;
+    pub const CLOEXEC = 0o2000000;
+    pub const TIMER_ABSTIME = 1;
+    pub const TIMER_CANCEL_ON_SET = 2;
+    pub const CLOCK_REALTIME_ALARM = 8;
+    pub const CLOCK_BOOTTIME_ALARM = 9;
+};
+
+/// System V IPC: `shmget`'s and `shmat`'s flags, `shmctl`'s commands and
+/// what `IPC_STAT` says of a segment's mode.
+pub const IPC = struct {
+    pub const PRIVATE = 0;
+    pub const CREAT = 0o1000;
+    pub const EXCL = 0o2000;
+    pub const NOWAIT = 0o4000;
+    pub const RMID = 0;
+    pub const SET = 1;
+    pub const STAT = 2;
+    pub const INFO = 3;
+};
+pub const SHM = struct {
+    pub const RDONLY = 0o10000;
+    pub const RND = 0o20000;
+    pub const REMAP = 0o40000;
+    pub const EXEC = 0o100000;
+    pub const HUGETLB = 0o4000;
+    pub const NORESERVE = 0o10000;
+    pub const LOCK = 11;
+    pub const UNLOCK = 12;
+    pub const STAT = 13;
+    pub const INFO = 14;
+    pub const STAT_ANY = 15;
+    /// In `IPC_STAT`'s mode: removed, and there while attached.
+    pub const DEST = 0o1000;
+    /// In `IPC_STAT`'s mode: `SHM_LOCK`ed.
+    pub const LOCKED = 0o2000;
+};
+
+/// `struct ipc64_perm` (x86-64): who owns a System V object and may use it.
+pub const Ipc64Perm = extern struct {
+    key: i32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    cuid: u32 = 0,
+    cgid: u32 = 0,
+    mode: u32 = 0,
+    seq: u16 = 0,
+    pad2: u16 = 0,
+    unused1: u64 = 0,
+    unused2: u64 = 0,
+};
+
+/// `struct shmid64_ds` (x86-64): `shmctl`'s `IPC_STAT` and `IPC_SET`.
+pub const ShmidDs = extern struct {
+    perm: Ipc64Perm = .{},
+    segsz: u64 = 0,
+    atime: i64 = 0,
+    dtime: i64 = 0,
+    ctime: i64 = 0,
+    cpid: i32 = 0,
+    lpid: i32 = 0,
+    nattch: u64 = 0,
+    unused4: u64 = 0,
+    unused5: u64 = 0,
+};
+
+/// `struct shminfo64`: `shmctl`'s `IPC_INFO`, the limits.
+pub const ShmInfo64 = extern struct {
+    shmmax: u64 = 0,
+    shmmin: u64 = 0,
+    shmmni: u64 = 0,
+    shmseg: u64 = 0,
+    shmall: u64 = 0,
+    unused: [4]u64 = @splat(0),
+};
+
+/// `struct shm_info`: `shmctl`'s `SHM_INFO`, what is in use.
+pub const ShmUsage = extern struct {
+    used_ids: i32 = 0,
+    shm_tot: u64 = 0,
+    shm_rss: u64 = 0,
+    shm_swp: u64 = 0,
+    swap_attempts: u64 = 0,
+    swap_successes: u64 = 0,
+};
 
 /// `setitimer`'s timers.
 pub const ITIMER = struct {

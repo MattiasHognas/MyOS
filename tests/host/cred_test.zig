@@ -1209,3 +1209,50 @@ test "mlock within RLIMIT_MEMLOCK or with CAP_IPC_LOCK (mlock(2), exhaustive)" {
     try std.testing.expectError(error.OverLimit, c.mayLock(&u, 8 << 20, 4096, 8 << 20));
     try c.mayLock(&.{}, 0, 1 << 40, 1 << 40);
 }
+
+test "System V IPC permissions are svipc(7)'s (exhaustive over modes and who asks)" {
+    // The model, from svipc(7) and ipc_perm: the owner's or the creator's
+    // effective user takes the owner's bits; one in the owner's or the
+    // creator's group (by its filesystem group or a supplementary one)
+    // the group's; anyone else the others'. Every bit asked for must be
+    // there, unless it has CAP_IPC_OWNER.
+    const perm_base: c.IpcPerm = .{ .uid = 1000, .gid = 100, .cuid = 1001, .cgid = 101, .mode = 0 };
+    const askers = [_]struct { cred: c.Cred, groups: []const u32, class: u2 }{
+        .{ .cred = user(1000, 5), .groups = &.{}, .class = 0 }, // the owner
+        .{ .cred = user(1001, 5), .groups = &.{}, .class = 0 }, // the creator
+        .{ .cred = user(2000, 100), .groups = &.{}, .class = 1 }, // the owner's group
+        .{ .cred = user(2000, 5), .groups = &.{101}, .class = 1 }, // the creator's, as a supplementary one
+        .{ .cred = user(2000, 5), .groups = &.{ 7, 8 }, .class = 2 }, // anyone else
+        // The effective user decides, not the real one; the filesystem
+        // group, not the effective one.
+        .{ .cred = who(.{ 1000, 2000, 2000, 2000 }, .{ 5, 5, 5, 5 }), .groups = &.{}, .class = 2 },
+        .{ .cred = who(.{ 2000, 2000, 2000, 2000 }, .{ 5, 100, 5, 5 }), .groups = &.{}, .class = 2 },
+        .{ .cred = who(.{ 2000, 2000, 2000, 2000 }, .{ 5, 5, 5, 100 }), .groups = &.{}, .class = 1 },
+    };
+    for (askers) |a| {
+        var cred = a.cred;
+        cred.effective = 0;
+        for (0..0o1000) |mode| {
+            var perm = perm_base;
+            perm.mode = @intCast(mode);
+            const bits: u32 = @intCast((mode >> (6 - @as(u5, a.class) * 3)) & 7);
+            for ([_]u32{ 0, 0o444, 0o222, 0o666, 0o111, 0o777, 0o400, 0o004 }) |access| {
+                const asked = ((access >> 6) | (access >> 3) | access) & 7;
+                const want = asked & ~bits == 0;
+                try expectEqual(want, c.ipcMay(&cred, a.groups, perm, access));
+                var owner = cred;
+                owner.effective = c.bit(.ipc_owner);
+                try expect(c.ipcMay(&owner, a.groups, perm, access));
+            }
+        }
+    }
+    // Removing and changing: the owner, the creator or CAP_SYS_ADMIN.
+    var stranger = user(2000, 100);
+    stranger.effective = c.bit(.ipc_owner);
+    try expect(!c.ipcOwns(&stranger, perm_base));
+    stranger.effective = c.bit(.sys_admin);
+    try expect(c.ipcOwns(&stranger, perm_base));
+    try expect(c.ipcOwns(&user(1000, 5), perm_base));
+    try expect(c.ipcOwns(&user(1001, 5), perm_base));
+    try expect(!c.ipcOwns(&who(.{ 1000, 2000, 1000, 1000 }, .{ 5, 5, 5, 5 }), perm_base));
+}
