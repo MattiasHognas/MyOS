@@ -723,10 +723,12 @@ case's watchdog, and one that ends by the wrong timer is a failed check.
   erofs-utils, until 2026-12-09) made every first run after a change look
   failed, with no test named, and every rerun pass, being cached. In CI,
   which installs erofs-utils (`scripts/ci-debs.sh`), a missing
-  `mkfs.erofs` or `fsck.erofs` is a failure instead (`CI` set), and
-  `fsck.erofs` refusing an image is a failure everywhere; only its
-  crash on an image with blocks smaller than a page (erofs-utils 1.7.1,
-  Ubuntu 24.04's) leaves that one image unread.
+  `mkfs.erofs` or `fsck.erofs` is a failure instead (`CI` set). An
+  image of Linux's `mkfs.erofs` that the host's own `fsck.erofs` does
+  not take is left unread (erofs-utils 1.7.1, Ubuntu 24.04's, refuses
+  or crashes on some of what its `mkfs.erofs` writes); `fsck.erofs`
+  refusing an image `mkerofs` made is a failure everywhere, but for its
+  crash on blocks smaller than a page.
 - **A passing run is cached.** If nothing changed, `zig build test-host`
   does not run the tests again and prints no stderr. A rerun after a
   real failure does run them again. A rerun after a pass does not, so it

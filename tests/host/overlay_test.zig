@@ -2264,6 +2264,26 @@ test "the VFS copies a file of the image up before it is changed, by the mark th
     var m: vfs.Meta = undefined;
     try expect(vfs.metaAt("/usr/lib", &m));
     try expectEqual(@as(i64, 5), m.mtime);
+    // A `chmod` decided by what the object has now, of a file and of a
+    // directory the image alone has: read of the image, then copied up
+    // and changed, by the path and by a walk's answer.
+    const Decided = struct {
+        fn all(_: *const anyopaque, now: vfs.Attrs) vfs.Error!u16 {
+            return (now.mode & 0o7000) | 0o711;
+        }
+        const by_what_it_has: vfs.ModeDecision = .{ .ctx = undefined, .f = all };
+    };
+    try vfs.setModeChecked("/usr/lib/libc.so", null, Decided.by_what_it_has);
+    try expectEqual(@as(?u16, 0o711), vfs.modeOf("/usr/lib/libc.so"));
+    _ = try vfs.walk(&out, &scratch, "/usr/share/doc/deep/file", true, null, &walked, false, null);
+    try expect(walked.kind == .file and walked.lower);
+    try vfs.setModeChecked("/usr/share/doc/deep/file", &walked, Decided.by_what_it_has);
+    try expectEqual(@as(?u16, 0o711), vfs.modeOf("/usr/share/doc/deep/file"));
+    _ = try vfs.walk(&out, &scratch, "/usr/share/doc", true, null, &walked, false, null);
+    try expect(walked.kind == .directory);
+    try vfs.setModeChecked("/usr/share/doc", &walked, Decided.by_what_it_has);
+    try expect(vfs.metaAt("/usr/share/doc", &m));
+    try expectEqual(@as(u16, 0o711), m.mode & 0o777);
     vfs.unmountAll();
     try expect(k.untouched());
 }

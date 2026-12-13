@@ -1408,10 +1408,20 @@ noinline fn attrsSeen(at: *const At, w: ?*const Walked, out: *AttrsSeen) ChangeE
     if (fs.root != 0 and at.rest.len != 1) {
         handle = try handleNow(at, w, handle);
     }
-    const mode_of = fs.mode_of orelse return error.ReadOnly;
-    const mode = mode_of(fs.ctx, at.rest) orelse return if (w != null) stale() else error.NotFound;
-    const owner: [2]u32 = if (fs.owner_of) |f| f(fs.ctx, at.rest) orelse .{ 0, 0 } else .{ 0, 0 };
-    out.* = .{ .attrs = .{ .mode = mode, .uid = owner[0], .gid = owner[1] }, .was = handle, .gen = gen };
+    // What `stat` says of it, where the filesystem keeps that (one laid
+    // over others says it of a lower layer's too, which the change then
+    // copies); else its mode and owner by themselves.
+    const attrs: Attrs = read: {
+        if (fs.meta_of) |f| {
+            var m: Meta = undefined;
+            if (f(fs.ctx, at.rest, &m)) break :read .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
+        }
+        const mode_of = fs.mode_of orelse return error.ReadOnly;
+        const mode = mode_of(fs.ctx, at.rest) orelse return if (w != null) stale() else error.NotFound;
+        const owner: [2]u32 = if (fs.owner_of) |f| f(fs.ctx, at.rest) orelse .{ 0, 0 } else .{ 0, 0 };
+        break :read .{ .mode = mode, .uid = owner[0], .gid = owner[1] };
+    };
+    out.* = .{ .attrs = attrs, .was = handle, .gen = gen };
     if (quiet_before and at.slot.changing.load(.seq_cst) == 0 and at.slot.gen.load(.seq_cst) == gen) return;
     if (w != null) return stale();
     out.gen = null;
