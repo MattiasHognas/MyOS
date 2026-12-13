@@ -253,7 +253,7 @@ pub fn build(b: *std.Build) void {
         "compat_abi", "itimer",      "moves",        "inodes",         "devnodes",
         "procmount",  "dirobj",      "creds",        "peercreds",      "caps",
         "select",     "setid",       "subreaper",    "pidfd",          "timerfd",
-        "shm",        "evdev",       "perms",
+        "shm",        "evdev",       "perms",        "drm",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -269,6 +269,12 @@ pub fn build(b: *std.Build) void {
         // A program for the test disk's EROFS volume to hold, which
         // `/test/erofs` runs from it.
         if (comptime std.mem.eql(u8, name, "hello")) hello_program = exe;
+        // The DRM uAPI the kernel has, its structures and numbers.
+        if (comptime std.mem.eql(u8, name, "drm")) exe.root_module.addImport("drm_uapi", b.createModule(.{
+            .root_source_file = b.path("src/kernel/drm/uapi.zig"),
+            .target = user_target,
+            .optimize = optimize,
+        }));
     }
 
     // Generate API documentation. Autodoc uses `<artifact name>.zig` (or the
@@ -716,6 +722,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "pat_core", "src/arch/x86_64/pat_core.zig" },
         .{ "evdev_core", "src/kernel/input/evdev_core.zig" },
         .{ "keymap", "src/kernel/input/keymap.zig" },
+        .{ "drm_kms", "src/kernel/drm/kms.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -737,6 +744,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
+    imports.get("drm_kms").?.addImport("abi", imports.get("abi").?);
     // The cache of names (in `vfs`) and the tar index hash names alike.
     imports.get("vfs").?.addImport("name_hash", imports.get("name_hash").?);
     imports.get("tar").?.addImport("name_hash", imports.get("name_hash").?);

@@ -28,6 +28,7 @@ const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
 const fb_cases = @import("fb_cases.zig");
 const input_cases = @import("input_cases.zig");
+const drm_cases = @import("drm_cases.zig");
 
 const log = std.log.scoped(.tests);
 
@@ -1008,6 +1009,22 @@ fn framebufferWriteCombining() TestError!void {
 /// A scroll draws the screen from the console's cells (`fb_cases.scrollShowsText`).
 fn consoleScrollRedraws() TestError!void {
     try expectChecks("console scroll", fb_cases.scrollShowsText());
+}
+
+/// The display through DRM from ring 3 (`/test/drm`): the modetest
+/// sequence with the pixels checked on the screen, DRM master, a
+/// panic drawn over the picture, a master killed; nothing left behind
+/// and the console on the screen again (`drm_cases`).
+fn drmDisplay() TestError!void {
+    drm_cases.setScreenCall(true);
+    defer drm_cases.setScreenCall(false);
+    _ = helpers.runProgram("/test/drm"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/drm") orelse return error.Failed;
+    if (code != 0) report("/test/drm failed check", code);
+    try check(code == 0);
+    try expectChecks("DRM left behind", drm_cases.leftBehind());
+    try expectFootprint(memory);
 }
 
 // ELF loading
@@ -5775,6 +5792,7 @@ fn runCases() noreturn {
         .{ .name = "framebuffer: time to fill and to scroll the screen", .func = framebufferDrawTimes },
         .{ .name = "timerfd: once, repeating, absolute, each clock, poll, select, epoll, fork, dup (ring 3)", .func = timerfdProgram },
         .{ .name = "System V shared memory: keys, IDs, attach, detach, removal, permissions (ring 3)", .func = sysvShmProgram },
+        .{ .name = "DRM: modes, dumb buffers, page flips and their events, master, a panic over the picture, nothing left after a kill (ring 3)", .func = drmDisplay },
     };
 
     // A test runs with every CPU taking threads, so its threads and the

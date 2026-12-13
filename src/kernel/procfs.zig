@@ -154,6 +154,8 @@ pub const File = enum {
     input_a,
     input_b,
     input_c,
+    /// A file of `/sys/class/drm`: the argument says which (`drm.sysText`).
+    drm_sys,
 };
 
 /// The file kind of an input device's attributes of `group`
@@ -250,6 +252,17 @@ pub const sys_tree = [_]SysEntry{
     .{ .path = "/sys/fs/cgroup/memory.current", .file = .cg_memory_current },
     .{ .path = "/sys/fs/cgroup/memory.max", .file = .cg_memory_max },
     .{ .path = "/sys/fs/cgroup/memory.stat", .file = .cg_memory_stat },
+    // The display (`drm/drm.zig`): what libdrm and udev read of it.
+    .{ .path = "/sys/class/drm" },
+    .{ .path = "/sys/class/drm/version", .file = .drm_sys, .arg = 0 },
+    .{ .path = "/sys/class/drm/card0" },
+    .{ .path = "/sys/class/drm/card0/dev", .file = .drm_sys, .arg = 1 },
+    .{ .path = "/sys/class/drm/card0/uevent", .file = .drm_sys, .arg = 2 },
+    .{ .path = "/sys/class/drm/card0-Unknown-1" },
+    .{ .path = "/sys/class/drm/card0-Unknown-1/status", .file = .drm_sys, .arg = 3 },
+    .{ .path = "/sys/class/drm/card0-Unknown-1/enabled", .file = .drm_sys, .arg = 4 },
+    .{ .path = "/sys/class/drm/card0-Unknown-1/dpms", .file = .drm_sys, .arg = 5 },
+    .{ .path = "/sys/class/drm/card0-Unknown-1/modes", .file = .drm_sys, .arg = 6 },
 };
 
 /// What the absolute `path` names below `/sys`: a directory, one of the
@@ -614,6 +627,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .cpu_cache => cacheText(arg),
         .block_size, .block_model => blockText(file, arg),
         .input_a, .input_b, .input_c => inputText(file, arg),
+        .drm_sys => @import("drm/drm.zig").sysText(arg),
         .maps => user_memory.describe(p),
         .status => (try statusText(p, null)).?,
         .cpuinfo => cpuinfoText(),
@@ -640,7 +654,7 @@ fn tpgid(group: u64) i64 {
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
+        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice

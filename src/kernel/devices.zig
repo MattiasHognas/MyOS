@@ -114,6 +114,9 @@ pub const Driver = enum {
     /// An input device's event device (`input/evdev.zig`), by its number
     /// (`Char.index`).
     input,
+    /// A DRM device's primary node, by its card's number (`Char.index`):
+    /// `/dev/dri/card<n>` (`drm/drm.zig`).
+    drm,
 };
 
 /// The major of the pseudo-terminals' slave ends (`UNIX98_PTY_SLAVE_MAJOR`):
@@ -131,6 +134,9 @@ pub const EVENT_MINORS = 32;
 /// it 0600, root's (a system's `udev` gives the group `input` 0660 on top,
 /// by its rules; the kernel knows no group by name).
 pub const EVENT_MODE: u16 = 0o600;
+/// The major of DRM's nodes (`DRM_MAJOR`): the minor of a card's primary node
+/// is its number.
+pub const DRM_MAJOR = 226;
 
 /// A character device the kernel has, with its node in `/dev` as Linux's
 /// devtmpfs makes it: name, number, permission bits, owned by root.
@@ -185,6 +191,7 @@ pub fn charOf(rdev: u32) ?Char {
         if (m >= EVENT_MINOR_BASE and m < EVENT_MINOR_BASE + EVENT_MINORS) return .{ .driver = .input, .index = m - EVENT_MINOR_BASE };
         return null;
     }
+    if (major(rdev) == DRM_MAJOR) return .{ .driver = .drm, .index = minor(rdev) };
     for (standard) |s| {
         if (s.rdev() == rdev) return .{ .driver = s.driver };
     }
@@ -201,7 +208,9 @@ pub fn standardOf(driver: Driver) *const Standard {
 
 /// `/dev` as the kernel makes it, in `fs`: a filesystem in memory
 /// (`ramfs.RamFs`'s calls) that is empty. The standard character devices,
-/// the directory `pts`, the links, and a node for each block device of
+/// the directory `pts`, the links, the display's `dri/card0` (`ENXIO` to
+/// open where the firmware's framebuffer is not one DRM drives), and a
+/// node for each block device of
 /// `blocks` (name and number). All root's.
 pub fn fill(fs: anytype, blocks: []const struct { []const u8, u32 }) !void {
     var buf: [64]u8 = undefined;
@@ -211,6 +220,10 @@ pub fn fill(fs: anytype, blocks: []const struct { []const u8, u32 }) !void {
     }
     try fs.mkdir("/pts");
     for (links) |l| try fs.symlink(pathOf(&buf, l.name), l.target);
+    // The display's node, root's alone as Linux's devtmpfs makes it (udev
+    // gives it to a group later there).
+    try fs.mkdir("/dri");
+    try fs.mkfifoWith("/dri/card0", Special.node(.{ .type = .char, .rdev = makedev(DRM_MAJOR, 0) }).word, 0o600, 0, 0);
     for (blocks) |b| try addBlock(fs, b[0], b[1]);
 }
 

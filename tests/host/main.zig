@@ -76,4 +76,5 @@ test {
     std.testing.refAllDecls(@import("persist_plan_test.zig"));
     std.testing.refAllDecls(@import("pat_test.zig"));
     std.testing.refAllDecls(@import("evdev_test.zig"));
+    std.testing.refAllDecls(@import("drm_test.zig"));
 }

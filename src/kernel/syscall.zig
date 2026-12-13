@@ -53,6 +53,7 @@ const kclock = @import("clock.zig");
 const readiness = @import("readiness.zig");
 const kepoll = @import("epoll.zig");
 const kpidfd = @import("pidfd.zig");
+const kdrm = @import("drm/drm.zig");
 const open_file = @import("open_file.zig");
 const procfs = @import("procfs.zig");
 const kstats = @import("stats.zig");
@@ -2266,6 +2267,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .pipe_read, .directory, .epoll => return err(.BADF),
             .inotify => return err(.INVAL),
             .signalfd, .pidfd, .timerfd => return err(.INVAL),
+            .drm => return err(.INVAL), // it has no `write`, as Linux's
         }
     }
     return consoleWrite(ptr, count);
@@ -2380,6 +2382,10 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     if (kind == .input) {
         defer putFile(of);
         return kevdev.ioctl(of.input, request, arg);
+    }
+    if (kind == .drm) {
+        defer putFile(of);
+        return kdrm.ioctl(of.drm, request, arg);
     }
     putFile(of);
     if (disk) |d| switch (request) {
@@ -3093,7 +3099,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
         },
         .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
         // (A directory is the caller's to open: `openObject`.)
-        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input => return err(.NXIO),
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input, .drm => return err(.NXIO),
     }
     return null;
 }
@@ -3378,7 +3384,23 @@ fn openChar(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
         .ptmx => return openPtmx(opened),
         .pts => return openPts(c.index, flags, opened),
         .input => return openInput(c.index, flags, opened),
+        .drm => return openDrm(c.index, flags, opened),
     };
+    return null;
+}
+
+/// `openNode` of a DRM device's primary node (`/dev/dri/card<n>`): a new
+/// open file of it, master if nobody is (`drm/drm.zig`). `ENXIO` for a
+/// card there is not.
+noinline fn openDrm(minor: u32, flags: u64, opened: *OpenFile) ?u64 {
+    opened.drm = kdrm.open(minor) catch |e| return switch (e) {
+        error.NoDevice => err(.NXIO),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    opened.kind = .drm;
+    const access = flags & abi.O.ACCMODE;
+    opened.readable = access != abi.O.WRONLY;
+    opened.writable = access != abi.O.RDONLY;
     return null;
 }
 
@@ -3786,6 +3808,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .timerfd => return timerfdRead(of, ptr, count),
         .socket => return socketRecv(of, ptr, count, 0),
         .epoll, .pidfd => return err(.INVAL),
+        .drm => return kdrm.read(of.drm, ptr, count, nonblocking(of)),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .pty_master, .pty_slave => return ptyRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .input => return if (of.readable) kevdev.read(of.input, ptr, count, nonblocking(of)) else err(.BADF),
@@ -5432,6 +5455,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .directory => return statHeldDir(of.dir.?, st),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify, .pidfd, .timerfd => st.mode = 0o600,
+        .drm => st.mode = abi.S.IFCHR | 0o600, // (opened by its node always: above)
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
         .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
@@ -5594,6 +5618,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
             const access: u64 = switch (of.kind) {
                 .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave, .pidfd, .timerfd => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
+                .drm => if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
                 .pipe_read => abi.O.RDONLY,
@@ -6115,6 +6140,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
         // A signalfd reports its reader's signals: the caller's process.
         .signalfd => if (thread.current().process) |p| &p.signal_source else null,
         .pidfd => kpidfd.sourceOf(of.pidfd),
+        .drm => kdrm.sourceOf(of.drm),
         else => null,
     };
 }
@@ -6246,6 +6272,8 @@ fn pollState(of: *OpenFile, events: i16) i16 {
         },
         // Readable once its process has ended, as Linux 6.1's.
         .pidfd => return if (kpidfd.hasExited(of.pidfd)) events & in_bits else 0,
+        // Readable while an event waits to be read.
+        .drm => return if (kdrm.readable(of.drm)) events & in_bits else 0,
     }
 }
 
@@ -8619,6 +8647,7 @@ fn objectVersion(of: *OpenFile, events: u32) u64 {
         .epoll => kepoll.versionOf(of.epoll),
         .pidfd => @intFromBool(kpidfd.hasExited(of.pidfd)), // its one edge
         .input => kevdev.versionOf(of.input),
+        .drm => kdrm.versionOf(of.drm),
         else => 0,
     };
 }
@@ -9954,6 +9983,8 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             const of = getFile(f.r8) orelse break :blk err(.BADF);
             defer putFile(of); // the mapping keeps the file, not the descriptor
             if (lacks(f.r8, "map")) break :blk err(.ACCES); // as for a mode that does not allow it
+            // The DRM device: a dumb buffer, by the offset `MAP_DUMB` gave.
+            if (of.kind == .drm) break :blk kdrm.mmap(p, of.drm, f.rdi, f.rsi, f.rdx, f.r10, f.r9, of.writable);
             // A file that can change or go away cannot be mapped: a page
             // fault is handled where its filesystem's lock cannot be taken.
             // A memory object can (`memfd.zig`): it has a lock of its own.

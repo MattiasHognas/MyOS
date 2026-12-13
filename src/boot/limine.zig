@@ -27,6 +27,14 @@ pub const Framebuffer = extern struct {
     pitch: u64,
     /// Bits per pixel.
     bpp: u16,
+    /// 1: RGB. Then where each colour is in a pixel, and its width.
+    memory_model: u8,
+    red_mask_size: u8,
+    red_mask_shift: u8,
+    green_mask_size: u8,
+    green_mask_shift: u8,
+    blue_mask_size: u8,
+    blue_mask_shift: u8,
     // remaining fields not needed yet
 };
 
