@@ -29,7 +29,8 @@
 //!    package's `data.tar` (`app/deb.zig`, `app/untar.zig`), with names
 //!    below those links written below `usr/` (the unpacker never goes
 //!    through a link); then `dpkg`'s empty database (`var/lib/dpkg/status`,
-//!    `available`, `arch`, `info/`).
+//!    `available`, `arch`, `info/`) and `debootstrap`'s `etc/fstab`, a
+//!    comment that says it is not configured.
 //!    Done once: a tree that has `var/lib/dpkg/status` was unpacked whole
 //!    before, and is `dpkg`'s from then on (unpacking over what `dpkg`
 //!    configured would undo it).
@@ -67,9 +68,14 @@
 //! end before everything it started in the tree has: `dpkg` and what
 //! that started run in a process group of their own, which is ended
 //! (SIGTERM, SIGKILL after a while) and waited for until no process is
-//! in it; then the mounts are taken away and the guards against
-//! services removed, as after any other end of the step (`inTree`). In
-//! steps 1 and 2 nothing else runs, and the signal ends the program.
+//! in it. A process that left the group (`setsid`) is found too: this
+//! program is a subreaper for the step (`PR_SET_CHILD_SUBREAPER`), so
+//! once its parent has ended it is this program's child, and it is ended
+//! and collected the same way (`endAdopted`). Then the mounts are taken
+//! away and the guards against services removed, as after any other end
+//! of the step (`inTree`). In steps 1 and 2 nothing else runs, and the
+//! signal ends the program. Ctrl+Z in step 3 stops the group with this
+//! program, and `fg` or `bg` lets both go on (`onStop`).
 //! One `userland install` works in a tree at a time (`lockTree`).
 //!
 //! `--archive URL` fetches from another copy of the archive (the tests'
@@ -771,11 +777,15 @@ fn mergedMember(m: untar.Member) ?untar.Member {
 }
 
 /// `dpkg`'s database, empty, as `debootstrap`'s first stage leaves it:
-/// what `dpkg` needs to install the first package. What is there is kept.
+/// what `dpkg` needs to install the first package; and the `etc/fstab`
+/// that stage writes where the tree has none, which says it is not
+/// configured (no package has one: it is the machine's). What is there
+/// is kept.
 fn dpkgDatabase(root: i32) bool {
-    if (!makePath(root, "var/lib/dpkg/info")) return false;
+    if (!makePath(root, "var/lib/dpkg/info") or !makePath(root, "etc")) return false;
     // `status` last: it is what says the tree was unpacked whole.
     const files = [_]struct { [*:0]const u8, []const u8 }{
+        .{ "etc/fstab", "# UNCONFIGURED FSTAB FOR BASE SYSTEM\n" },
         .{ "var/lib/dpkg/available", "" },
         .{ "var/lib/dpkg/arch", "amd64\n" },
         .{ DPKG_STATUS, "" },
@@ -865,26 +875,134 @@ fn onSignals(handler: ?linux.Sigaction.handler_fn) void {
     for (CUT_SIGNALS) |sig| _ = linux.sigaction(sig, &act, null);
 }
 
+/// Ctrl+Z (SIGTSTP) while the tree's programs run: they are stopped
+/// with this program, which the terminal's signal reaches alone (their
+/// group is not the foreground one), and go on with it at `fg` or `bg`
+/// (SIGCONT, which ends the stop here).
+fn onStop(_: linux.SIG) callconv(.c) void {
+    const group = tree_group.load(.seq_cst);
+    if (group != 0) _ = signalGroup(group, @backingInt(linux.SIG.STOP));
+    _ = linux.kill(linux.getpid(), .STOP);
+    if (group != 0) _ = signalGroup(group, @backingInt(linux.SIG.CONT));
+}
+
+fn onStopSignal(handler: ?linux.Sigaction.handler_fn) void {
+    const act = linux.Sigaction{ .handler = .{ .handler = handler }, .mask = std.mem.zeroes(linux.sigset_t), .flags = 0 };
+    _ = linux.sigaction(.TSTP, &act, null);
+}
+
 /// Whether no process is in the group any more: `kill` finds none. A
-/// process whose parent ended is still in its group (init's child
-/// now), so this covers those as well as dpkg's own children.
+/// process whose parent ended is still in its group (this program's
+/// child now), so this covers those as well as dpkg's own children.
 fn groupGone(group: i32) bool {
     return linux.errno(signalGroup(group, 0)) == .SRCH;
 }
 
 fn waitGone(group: i32, ns: u64) bool {
     const from = u.nowNs();
-    while (!groupGone(group)) {
+    while (true) {
+        // Those of the group adopted here (`installWithDpkg`) that have
+        // ended: collected, as a zombie is still in its group on Linux.
+        _ = collectEnded();
+        if (groupGone(group)) return true;
         if (u.nowNs() - from > ns) return false;
         u.sleepNs(20 * std.time.ns_per_ms);
     }
-    return true;
+}
+
+/// Collect every child of this program that has ended; whether it has
+/// children left at all.
+fn collectEnded() bool {
+    while (true) {
+        var status: i32 = 0;
+        const rc = linux.wait4(-1, &status, linux.W.NOHANG, null);
+        if (linux.errno(rc) == .INTR) continue;
+        if (linux.errno(rc) != .SUCCESS) return false; // ECHILD: none
+        if (rc == 0) return true;
+    }
+}
+
+/// `sig` to each child of this program; how many there were.
+fn signalChildren(sig: linux.SIG) usize {
+    const me = linux.getpid();
+    const fd_rc = linux.open("/proc", .{ .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return 0;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var n: usize = 0;
+    var buf: [4096]u8 align(8) = undefined;
+    while (true) {
+        const len = linux.getdents64(fd, &buf, buf.len);
+        if (linux.errno(len) != .SUCCESS or len == 0) break;
+        var at: usize = 0;
+        while (at < len) {
+            const reclen = std.mem.readInt(u16, buf[at + 16 ..][0..2], .little);
+            const name = std.mem.sliceTo(buf[at + 19 .. at + reclen], 0);
+            at += reclen;
+            const pid = std.fmt.parseInt(i32, name, 10) catch continue;
+            if (parentOf(pid) != me) continue;
+            _ = linux.kill(pid, sig);
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// The parent of process `pid`, from `/proc/<pid>/stat` ("pid (comm) S
+/// ppid ..."); 0 if it cannot be read.
+fn parentOf(pid: i32) i32 {
+    var name: [32]u8 = undefined;
+    const path = u.bufZ(&name, "/proc/{d}/stat", .{pid}) catch return 0;
+    const rc = linux.open(path, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    defer _ = linux.close(@intCast(rc));
+    var stat: [512]u8 = undefined;
+    const len = linux.read(@intCast(rc), &stat, stat.len);
+    if (linux.errno(len) != .SUCCESS) return 0;
+    const close = std.mem.lastIndexOfScalar(u8, stat[0..len], ')') orelse return 0;
+    var fields = std.mem.tokenizeScalar(u8, stat[close + 1 .. len], ' ');
+    _ = fields.next() orelse return 0; // the state
+    return std.fmt.parseInt(i32, fields.next() orelse return 0, 10) catch 0;
+}
+
+/// What the tree's programs left outside their group: a process that
+/// left it (`setsid`, a session of its own) is not ended with the group,
+/// and once its parent has ended it is this program's child (a subreaper
+/// for the step, `installWithDpkg`). Each is told to end, killed if it
+/// has not after `GRACE_NS`, and collected; what it leaves in turn comes
+/// here and is ended the same way, until this program has no child.
+fn endAdopted(name: []const u8) void {
+    const from = u.nowNs();
+    var said = false;
+    while (collectEnded()) {
+        const waited = u.nowNs() - from;
+        if (waited > GRACE_NS + KILLED_NS) {
+            u.print(2, "userland: something {s} started in the tree outside its process group still runs {d} s after it was killed\n", .{ name, KILLED_NS / std.time.ns_per_s });
+            return;
+        }
+        if (!said and cut.load(.seq_cst) == 0) {
+            u.print(2, "userland: {s} in the tree left something running there outside its process group: it is ended too\n", .{name});
+            said = true;
+        }
+        if (waited > GRACE_NS) {
+            _ = signalChildren(.KILL);
+        } else {
+            _ = signalChildren(.TERM);
+            _ = signalChildren(.CONT);
+        }
+        u.sleepNs(20 * std.time.ns_per_ms);
+    }
 }
 
 /// Nothing of the group runs when this returns: what its first program
 /// left behind is told to end, killed if it has not after `GRACE_NS`,
-/// and waited for.
+/// and waited for; then what it left outside the group (`endAdopted`).
 fn endGroup(group: i32, name: []const u8) void {
+    endGroupItself(group, name);
+    endAdopted(name);
+}
+
+fn endGroupItself(group: i32, name: []const u8) void {
     // Ended, and its parent with it: a moment until it is collected.
     if (waitGone(group, 500 * std.time.ns_per_ms)) return;
     if (cut.load(.seq_cst) == 0) u.print(2, "userland: {s} in the tree ended and left something running there: it is ended too\n", .{name});
@@ -963,8 +1081,13 @@ const Argv = struct {
 /// step's own way out takes the mounts away and puts the guards back,
 /// before anything is said and the program ends.
 fn installWithDpkg(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: usize) Installed {
+    // What the tree's programs leave when they end is this program's to
+    // collect and to end (`endAdopted`), not `init`'s.
+    _ = linux.prctl(@backingInt(linux.PR.SET_CHILD_SUBREAPER), 1, 0, 0, 0);
     onSignals(onCut);
+    onStopSignal(onStop);
     const result = dpkgStep(root, root_path, list_text, count);
+    onStopSignal(linux.SIG.DFL);
     onSignals(linux.SIG.DFL);
     const sig = cut.load(.seq_cst);
     return if (sig != 0) .{ .cut = sig } else result;
@@ -1080,6 +1203,7 @@ fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
     if (forked == 0) {
         _ = linux.setpgid(0, 0);
         onSignals(linux.SIG.DFL);
+        onStopSignal(linux.SIG.DFL);
         const ign = linux.Sigaction{ .handler = .{ .handler = linux.SIG.IGN }, .mask = std.mem.zeroes(linux.sigset_t), .flags = 0 };
         for ([_]linux.SIG{ .TTIN, .TTOU }) |sig| _ = linux.sigaction(sig, &ign, null);
         var rc = linux.chroot(root_path);

@@ -11,10 +11,12 @@
 # any speed: a hook of dpkg's in the tree (`pre-invoke`, put there
 # before the first run and taken away after the second) says so on the
 # console the first time dpkg begins to unpack, and to configure
-# (`DPKG_HOOK_ACTION`), and waits (two minutes at most, ended by the
-# cut), and the cut comes once it has said so. After each, at
-# the next prompt: the status (130), `ps` (no dpkg, nothing dpkg
-# started, no userland: all of it ended before the prompt came back),
+# (`DPKG_HOOK_ACTION`), starts a process that leaves dpkg's process
+# group for a session of its own (`setsid sleep 601`), and waits (two
+# minutes at most, ended by the cut), and the cut comes once it has
+# said so. After each, at the next prompt: the status (130), `ps` (no
+# dpkg, nothing dpkg started, not the one in a session of its own, no
+# userland: all of it ended before the prompt came back),
 # /proc/mounts (nothing mounted in the tree) and no link; after the
 # second also no policy-rc.d.
 #
@@ -27,7 +29,10 @@
 # which `userland` does only once it holds the lock, and then waits
 # (two minutes at most) until the session has made the file it waits
 # for, after both were refused; Enter brings the prompt back after the
-# hook's line. The first, brought to the foreground, goes on from what
+# hook's line. The first, brought to the foreground, is stopped with
+# Ctrl+Z, and dpkg with it: the file is made while they are stopped,
+# and `ps` shows dpkg and userland stopped still. Brought to the
+# foreground again, it goes on from what
 # is there (the cache checked, the tree not unpacked
 # again, dpkg passing over what it has installed): installed and
 # configured by Debian's own dpkg in the tree, apt's sources written,
@@ -36,7 +41,7 @@
 echo not-the-trees > /root/kept-file
 echo myos-own > /etc/myos-own-file
 mkdir -p /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d /var/lib/myos/userlands/debian/tmp
-echo 'pre-invoke=a="$DPKG_HOOK_ACTION"; if { [ "$a" = unpack ] || [ "$a" = configure ]; } && [ ! -e /tmp/session-cut-$a ]; then : > /tmp/session-cut-$a; echo dpkg-held-in-$a > /dev/console; n=0; while [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done; fi' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-cut
+echo 'pre-invoke=a="$DPKG_HOOK_ACTION"; if { [ "$a" = unpack ] || [ "$a" = configure ]; } && [ ! -e /tmp/session-cut-$a ]; then : > /tmp/session-cut-$a; setsid sleep 601 </dev/null >/dev/null 2>&1 & echo dpkg-held-in-$a > /dev/console; n=0; while [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done; fi' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-cut
 userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list --sha256 @SEED_SHA@
 #until dpkg-held-in-unpack
 \x03
@@ -61,7 +66,15 @@ userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2
 echo beside-status $?
 userland remove debian --yes
 echo remove-beside-status $?
+fg
+#until userland install debian
+#wait 1
+\x1a
 echo go > /var/lib/myos/userlands/debian/tmp/session-go
+#wait 2
+echo stopped-begin
+ps
+echo stopped-end
 fg
 echo dpkg-status $?
 rm /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-hold /var/lib/myos/userlands/debian/tmp/session-go /var/lib/myos/userlands/debian/tmp/session-held

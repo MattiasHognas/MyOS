@@ -2106,8 +2106,12 @@ $ reboot
   owners, modes, links and times and never writes through a link: names
   below those six are given below `usr/` instead, as `dpkg` would reach
   them through the links), then `dpkg`'s empty database
-  (`var/lib/dpkg/status`, `available`, `arch`, `info/`), what
-  `debootstrap`'s first stage leaves for its second. Once: a tree that
+  (`var/lib/dpkg/status`, `available`, `arch`, `info/`) and the
+  `etc/fstab` that says it is not configured (`# UNCONFIGURED FSTAB FOR
+  BASE SYSTEM`; one that is there is kept), what `debootstrap`'s first
+  stage leaves for its second. Neither it nor this writes a time zone
+  (`/etc/localtime` is `tzdata`'s, which is not among the packages: the
+  C library takes UTC without it). Once: a tree that
   has `var/lib/dpkg/status` was unpacked whole and is `dpkg`'s from then
   on, and is not unpacked again (that would undo what its scripts did).
 - **Installed**, by Debian's own `dpkg` in the tree, so that its
@@ -2172,14 +2176,20 @@ $ reboot
   handler (there for the `dpkg` step only) sends the group SIGTERM,
   SIGKILL follows after 5 s, and `userland` waits until `kill` finds
   no process in the group any more. That covers a process whose
-  parent has ended, which is still in its group; it does not cover
-  one that left the group (`setsid`), which `policy-rc.d` and the
-  `start-stop-daemon` that does nothing keep the scripts from
-  starting. Only then are the mounts taken away and the two files put
-  back. The tree's programs write to the terminal as before; their
-  input is empty, and SIGTTIN and SIGTTOU are ignored in them, so a
-  read from the terminal fails and a change of its settings is done
-  where either would stop a background group.
+  parent has ended, which is still in its group. One that left the
+  group (`setsid`, which `policy-rc.d` and the `start-stop-daemon`
+  that does nothing keep the scripts from doing for a service) is
+  found too: `userland` is a subreaper for the step
+  (`PR_SET_CHILD_SUBREAPER`), so once its parent has ended it is
+  `userland`'s child, and it is ended (SIGTERM, then SIGKILL) and
+  collected, and so is what it leaves, until `userland` has no child;
+  also when the step ends without a cut, saying so. Only then are the
+  mounts taken away and the two files put back. The tree's programs
+  write to the terminal as before; their input is empty, and SIGTTIN
+  and SIGTTOU are ignored in them, so a read from the terminal fails
+  and a change of its settings is done where either would stop a
+  background group. Ctrl+Z stops them with `userland` (SIGSTOP to their
+  group, then to itself), and `fg` or `bg` lets both go on.
 
   **Two at once.** `userland install` holds apt's own lock on the
   tree's cache (`var/cache/apt/archives/lock`, a record lock) from its

@@ -1502,6 +1502,19 @@ fn sharedFutexes() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `PR_SET_CHILD_SUBREAPER` from ring 3: what a process leaves when it
+/// ends is adopted by the nearest ancestor that asked, the one passed
+/// over stops counting it; two copies at once; nothing left behind.
+fn childSubreaper() TestError!void {
+    _ = helpers.runProgram("/test/subreaper"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/subreaper") orelse return error.Failed;
+    if (code != 0) report("/test/subreaper failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/subreaper"));
+    try expectFootprint(memory);
+}
+
 /// FIFOs from ring 3 (made in `/tmp`, opened end by end with and without
 /// waiting, a wait ended by a signal), two copies at once; no FIFO's
 /// pipe and nothing else left behind.
@@ -4255,6 +4268,19 @@ fn myfsLockProgram() TestError!void {
     try check(root.kernel.reclock.count() == 0);
 }
 
+/// `/test/flock` in a directory of an overlay whose top is a directory
+/// of a myfs volume, as a userland tree laid over the root is
+/// (`image_cases.overlayLocks`): two opens of one file through the
+/// overlay, and one from inside a chroot to its directory, are one file
+/// to `flock` and to record locks; none left behind.
+fn overlayLockProgram() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("flock and record locks through the overlay", myfs_cases.onThread(image_cases.overlayLocks));
+    try check(root.kernel.flock.count() == 0);
+    try check(root.kernel.reclock.count() == 0);
+}
+
 /// `/test/tmp`, the body every writable filesystem runs, on the myfs
 /// partition mounted at /mnt: what `/tmp` does, a myfs volume does the
 /// same; the kernel's memory as it was after.
@@ -5366,6 +5392,7 @@ fn runCases() noreturn {
         .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
         .{ .name = "myfs: flock and record locks know a file by two opens of it, from a chroot too (ring 3)", .func = myfsLockProgram },
+        .{ .name = "overlay: flock and record locks know a file by two opens of it through the overlay, from a chroot too (ring 3)", .func = overlayLockProgram },
         .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
         .{ .name = "file mappings: a private mapping larger than the page cache may be, the cache's pages taken back out of it, the copies kept (ring 3)", .func = mappedReclaimPrivate },
         .{ .name = "I/O stress: eight processes on every CPU writing, reading, renaming, mapping and removing files on /tmp, myfs and FAT32 (ring 3)", .func = ioStress },
@@ -5448,6 +5475,7 @@ fn runCases() noreturn {
         .{ .name = "FIFOs: mknod in /tmp, each end waiting for the other, ENXIO, EINTR (ring 3)", .func = namedPipes },
         .{ .name = "inotify: a directory's and a file's watches, renames with a cookie, a read that waits (ring 3)", .func = fileWatches },
         .{ .name = "futexes shared between processes, robust mutexes whose owner dies (ring 3)", .func = sharedFutexes },
+        .{ .name = "PR_SET_CHILD_SUBREAPER: an orphan adopted by the nearest ancestor that asked, not counted by the one passed over (ring 3)", .func = childSubreaper },
         .{ .name = "2 MiB pages: given, split, copied, moved (ring 3)", .func = hugePages },
         .{ .name = "execve: arguments, descriptors, signal actions, scripts, threads (ring 3)", .func = execProgram, .fxsave = true },
         .{ .name = "clocks: TSC, kvmclock or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks, .fxsave = true },

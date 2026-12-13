@@ -26,6 +26,14 @@ A decision that is changed is changed here too, with the date and why.
 - **A program a distribution has is taken from the distribution, not
   written again** (2026-11-30): the real `curl` with its libraries rather
   than extending MyOS's own (`app/bin/curl.zig`, removed 2026-12-10).
+  Debian's `curl` is installed by `apt` and tested against the host's
+  servers in CI, over TLS too (the scenario `userland`). `ping` and
+  `nc` stay MyOS's own (decided 2026-12-10, PROG-3), where `curl` did
+  not go: they are asked for in the base image, before any userland is
+  installed (the `shell` session's checks and the kernel suite's
+  ping), they are small where `curl` was not, and Debian's ones
+  (`iputils-ping`, `netcat-openbsd`) come with the userland when it is
+  there.
   Release images carry no C library (2026-11-26). Changed 2026-12-09:
   the C library comes with Debian, installed from the prompt
   (`userland install debian`, below), and the tool that added Debian's
@@ -218,7 +226,10 @@ A decision that is changed is changed here too, with the date and why.
   What that costs is `apt` reading 70,000 packages under the emulator.
   The seed's own 69 packages are not in it (29 MiB more):
   `tools/seed-debs` stays, and the install from the prompt is tested
-  with packages made again from the seed's tree. Recommended packages
+  with packages made again from the seed's tree (Debian's own `.deb`
+  files of the image's list are installed only in the scenario
+  `debian`, by hand); looked at again when a difference between a
+  package made again and Debian's own is seen to matter. Recommended packages
   are not installed there (`--no-install-recommends`): what a name
   needs is the list a tool can make from the index and `apt` can be
   held to, package for package.
