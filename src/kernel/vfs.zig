@@ -1417,7 +1417,15 @@ noinline fn attrsSeen(at: *const At, w: ?*const Walked, out: *AttrsSeen) ChangeE
             if (f(fs.ctx, at.rest, &m)) break :read .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
         }
         const mode_of = fs.mode_of orelse return error.ReadOnly;
-        const mode = mode_of(fs.ctx, at.rest) orelse return if (w != null) stale() else error.NotFound;
+        const mode = mode_of(fs.ctx, at.rest) orelse {
+            // There, with no mode kept (a directory of an image in
+            // memory, under a filesystem laid over it): root's, as
+            // `stat` says it and as its copy is made.
+            var now: What = .{};
+            whatIn(fs, at.rest, &now, &.{});
+            if (now.kind == .directory) break :read .{ .mode = 0o755, .uid = 0, .gid = 0 };
+            return if (w != null) stale() else error.NotFound;
+        };
         const owner: [2]u32 = if (fs.owner_of) |f| f(fs.ctx, at.rest) orelse .{ 0, 0 } else .{ 0, 0 };
         break :read .{ .mode = mode, .uid = owner[0], .gid = owner[1] };
     };

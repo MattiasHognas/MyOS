@@ -266,6 +266,16 @@ noinline fn overlayDirs() ?u32 {
     vfs.setMode("/mnt/usr/bin", 0o700) catch return 46;
     if (vfs.modeOf("/mnt/usr/bin") != 0o700 or vfs.modeOf("/usr/bin") == 0o700) return 47;
     if (helpers.fileSize("/mnt/usr/bin/false") == null) return 48;
+    // And one given a mode decided by what it has now (`chmod`), which
+    // the image in memory keeps for no directory: root's 0755, as its
+    // copy is made.
+    const Decided = struct {
+        fn f(_: *const anyopaque, now: vfs.Attrs) vfs.Error!u16 {
+            return if (now.mode & 0o777 == 0o755 and now.uid == 0) 0o750 else 0o777;
+        }
+    };
+    vfs.setModeChecked("/mnt/opt", null, .{ .ctx = undefined, .f = Decided.f }) catch return 148;
+    if (vfs.modeOf("/mnt/opt") != 0o750) return 149;
     return null;
 }
 
