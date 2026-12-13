@@ -25,7 +25,7 @@ needed*.
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
-- The desktop's groundwork (DESK-2, DESK-3, PROG-17)
+- The desktop's groundwork (DESK-2, DESK-3)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
@@ -1075,7 +1075,7 @@ Next free id: NET-27
 
 ## Memory and scheduling
 
-Next free id: MEM-13
+Next free id: MEM-14
 
 *When needed*
 
@@ -1089,6 +1089,16 @@ Next free id: MEM-13
   (`copy_strings`). Worth it when a benchmark of `execve` with large
   arguments (`xargs`, a package's script over a directory) shows the
   copies, or the heap is short of the room.
+- [ ] **MEM-13 Kernel timers finer than the tick**: a kernel timer is
+  due at a tick (10 ms, `timer.zig`), so a timerfd, `setitimer` and a
+  wait with a timeout expire up to a tick late; a sleep of under 2 ms
+  gives the CPU away until its time instead. Linux's high-resolution
+  timers are due at their nanosecond, the CPU's one-shot timer set for
+  them. When a compositor's frame timer (16.7 ms at 60 Hz) or an input
+  library's key repeat is seen to stutter for it: deadlines in
+  nanoseconds in the timer queue, the one-shot timer set for the first.
+  - *Done when*: a timerfd of 1 ms read 1000 times in a row takes
+    about 1 s, not 10 s, and no tick is added while nothing is due.
 
 - [ ] **MEM-1 TSC-deadline mode's errata and a way to refuse it**: Linux turns
   the mode off on some Intel server CPUs with old microcode (Haswell-X,
@@ -1188,7 +1198,7 @@ Next free id: MEM-13
 
 ## Views, rights and profiles
 
-Next free id: VIEW-27
+Next free id: VIEW-28
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1525,6 +1535,17 @@ Linux) or the view's (said in one place).
   the walk there (`Walk.begin`).
   - *Done when*: `stat` in a `chroot` five names deep costs what it
     costs outside, within the run's noise.
+- [ ] **VIEW-27 System V shared memory within a view**: the segments
+  are one table for the machine (`shm.zig`), found by key and by ID
+  from any view, with only their owner's mode and Linux's capabilities
+  to refuse; Linux keeps them per IPC namespace. A program confined by
+  a profile can reach a segment of a program outside it whose mode lets
+  its user. When the first profile of a program that uses them is
+  written (an X11 program's `MIT-SHM`, DESK-7): the segments a view sees
+  are those made in it, as abstract names are (`myos_names`).
+  - *Done when*: from ring 3, a process in a view neither finds by key
+    nor attaches by ID a segment made outside it, and two processes of
+    one view share one as before.
 
 ## Hardening
 
@@ -1588,19 +1609,6 @@ Next free id: PROG-45
 
 *Planned*
 
-- [ ] **PROG-17 `timerfd` and System V shared memory**: `timerfd_create`,
-  `timerfd_settime` and `timerfd_gettime` (a timer read and waited for
-  as a descriptor, which event loops of the desktop's libraries are
-  built on: libwayland's, libinput's, sd-event's), and `shmget`, `shmat`,
-  `shmdt` and `shmctl` (X11's `MIT-SHM`, which DESK-7 asked for).
-  Neither is there today.
-  - Decided 2026-12-08: planned, with the desktop's groundwork, so the
-    first compositor does not stop at them.
-  - *Done when*: a timer's descriptor becomes readable when it is due,
-    says how often it was (once and repeating, relative and absolute,
-    on each clock) and is woken through `epoll`; two processes share
-    a segment, which goes when it was removed and the last one let go;
-    and LTP's cases for both that fit pass.
 
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS, what is left**:
   Debian's own `dpkg` and `apt` run as they are on the seed's tree, as
@@ -2335,8 +2343,8 @@ them, and a graphical terminal runs.
   - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
     (GTK3 on X11) show and take keys under the compositor, in a screen
     dump; what X11 asks that Wayland's programs did not (System V
-    shared memory for `MIT-SHM`: PROG-17; abstract sockets) is built
-    or is a task.
+    shared memory for `MIT-SHM`, there since 2026-12-13; abstract
+    sockets) is built or is a task.
 - [ ] **DESK-8 D-Bus**, unmodified: the system bus and a session's bus
   (`dbus-daemon` or `dbus-broker`, whichever Debian's packages bring).
   DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the

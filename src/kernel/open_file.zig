@@ -73,6 +73,8 @@ pub const OpenFile = struct {
     pty: *@import("pty.zig").Pty = undefined,
     /// The process, for a pidfd (`pidfd.zig`): its handle, held.
     pidfd: *@import("pidfd.zig").Handle = undefined,
+    /// The timer, for a timerfd.
+    timerfd: *@import("timerfd.zig").TimerFd = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -199,6 +201,8 @@ pub const Kind = enum {
     /// A process (`pidfd_open`, `CLONE_PIDFD`): signalled and waited for
     /// through it, readable once it has ended (`pidfd.zig`).
     pidfd,
+    /// A timer, read as the count of its expirations (`timerfd.zig`).
+    timerfd,
 };
 
 /// A node for a file that is `text` in memory, numbered `ino` (not where
@@ -245,6 +249,7 @@ pub fn destroy(of: *OpenFile) void {
         .pty_slave => @import("pty.zig").closeSlave(of.pty),
         .epoll => epoll.destroyEpoll(of.epoll),
         .pidfd => @import("pidfd.zig").put(of.pidfd),
+        .timerfd => @import("timerfd.zig").destroy(of.timerfd),
         .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd => {},
     }
     freeContents(of);

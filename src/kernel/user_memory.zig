@@ -88,6 +88,7 @@ const vm_regions = @import("vm_regions.zig");
 const vfs = @import("vfs.zig");
 const vdso = @import("vdso.zig");
 const memfd = @import("memfd.zig");
+const shm = @import("shm.zig");
 const filemap = @import("filemap.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
@@ -928,6 +929,61 @@ pub fn mmap(p: *Process, hint: u64, length: u64, prot_bits: u64, flags: u64, fil
     return mmapPlace(p, hint, len, prot, flags, &share_node, may_write, file, if (shared) null else object);
 }
 
+/// Where `mapShared` maps.
+pub const Place = enum { anywhere, fixed, fixed_noreplace };
+
+/// A shared mapping of the memory behind `node` from its start, `length`
+/// bytes, made by the kernel for a program (`shmat`): at `addr`, if
+/// `place` says so (replacing what is there, or only where nothing is),
+/// else where there is room. `may_write`: it may be made writable. The
+/// address, or an error value as `mmap`'s.
+pub fn mapShared(p: *Process, addr: u64, length: u64, prot_bits: u64, place: Place, node: vfs.Node, may_write: bool) u64 {
+    const prot = protFromAbi(prot_bits) orelse return abi.err(.INVAL);
+    if (length == 0) return abi.err(.INVAL);
+    if (length > MAP_MAX) return abi.err(.NOMEM);
+    const flags: u64 = abi.MAP.SHARED | switch (place) {
+        .anywhere => @as(u64, 0),
+        .fixed => abi.MAP.FIXED,
+        .fixed_noreplace => abi.MAP.FIXED_NOREPLACE,
+    };
+    const share_node: ?vfs.Node = node;
+    return mmapPlace(p, addr, std.mem.alignForward(u64, length, PAGE), prot, flags, &share_node, may_write, null, null);
+}
+
+/// For `shmdt`: unmap the mapping of a memory object whose node has the
+/// operations `ops` and which starts at `addr`: the first region at or
+/// after `addr` of such an object whose offset in it is its distance
+/// from `addr`, and then every region of the same object up to
+/// `size_of(object)` bytes from `addr` that is where it would be in a
+/// mapping of the whole from there (Linux's `shmdt`). False if there is
+/// no such region.
+pub fn unmapSharedAt(p: *Process, addr: u64, ops: *const vfs.Ops, size_of: *const fn (ctx: u64) u64) bool {
+    var object: u64 = 0;
+    var end: u64 = 0;
+    var next_from = addr;
+    while (true) {
+        // The next region to go, found under the lock; unmapped after it.
+        const range: ?[2]u64 = blk: {
+            const held = p.mem.lock.acquire();
+            defer p.mem.lock.release(held);
+            for (p.mem.regions.items()) |r| {
+                if (r.end <= next_from or r.kind != .shared or r.start < addr) continue;
+                if (nodeOf(r.backing).ops != ops or r.backing.offset != r.start - addr) continue;
+                if (object == 0) {
+                    object = r.backing.file[1];
+                    end = addr +| std.mem.alignForward(u64, size_of(object), PAGE);
+                } else if (r.backing.file[1] != object) continue;
+                if (r.end > end) break;
+                break :blk .{ r.start, r.end };
+            }
+            break :blk null;
+        };
+        const r = range orelse return object != 0;
+        _ = munmap(p, r[0], r[1] - r[0]);
+        next_from = r[1];
+    }
+}
+
 /// `mmap`'s checks of the file `file` (null: no descriptor) for a mapping
 /// of `len` bytes; for a shared mapping, the node whose pages it maps
 /// (`share_node`), whether it may write them; for either, the file's
@@ -1234,7 +1290,10 @@ pub fn describe(p: *Process) error{OutOfMemory}![]u8 {
             defer p.mem.lock.release(held);
             for (p.mem.regions.items()) |r| {
                 if (buf.len - len < LINE) break :blk false;
-                const object_name = if (r.kind == .shared and nodeOf(r.backing).ops == &memfd.ops) memfd.name(@ptrFromInt(r.backing.file[1])) else "";
+                // (Only a shared region names an object: the others have none.)
+                const ops: ?*const vfs.Ops = if (r.kind == .shared) nodeOf(r.backing).ops else null;
+                const in_memory = ops == &memfd.ops or ops == &shm.ops;
+                const object_name = if (ops == &memfd.ops) memfd.name(@ptrFromInt(r.backing.file[1])) else if (ops == &shm.ops) shm.name(r.backing.file[1]) else "";
                 const line = std.fmt.bufPrint(buf[len..], "{x:0>8}-{x:0>8} {c}{c}{c}{c} {x:0>8} 00:00 0 {s}{s}{s}\n", .{
                     r.start,
                     r.end,
@@ -1248,11 +1307,11 @@ pub fn describe(p: *Process) error{OutOfMemory}![]u8 {
                         .heap => "                         [heap]",
                         .vvar => "                         [vvar]",
                         .vdso => "                         [vdso]",
-                        .shared => if (object_name.len != 0) "                         /" else if (nodeOf(r.backing).ops == &memfd.ops) "                         /dev/zero" else "",
+                        .shared => if (object_name.len != 0) "                         /" else if (in_memory) "                         /dev/zero" else "",
                         .image, .anon, .file => "",
                     },
                     object_name,
-                    if (r.kind == .shared and nodeOf(r.backing).ops == &memfd.ops) " (deleted)" else "",
+                    if (in_memory) " (deleted)" else "",
                 }) catch break :blk false;
                 len += line.len;
             }

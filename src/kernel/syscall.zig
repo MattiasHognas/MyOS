@@ -8,6 +8,8 @@
 
 const std = @import("std");
 const kinotify = @import("inotify.zig");
+const ktimerfd = @import("timerfd.zig");
+const kshm = @import("shm.zig");
 const ksocket = @import("socket.zig");
 const kunix = @import("unix.zig");
 const scm_creds = @import("scm_creds.zig");
@@ -2229,7 +2231,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .socket => return socketSend(of, ptr, count, 0),
             .pipe_read, .directory, .epoll => return err(.BADF),
             .inotify => return err(.INVAL),
-            .signalfd, .pidfd => return err(.INVAL),
+            .signalfd, .pidfd, .timerfd => return err(.INVAL),
         }
     }
     return consoleWrite(ptr, count);
@@ -3053,7 +3055,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
         },
         .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
         // (A directory is the caller's to open: `openObject`.)
-        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd => return err(.NXIO),
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd => return err(.NXIO),
     }
     return null;
 }
@@ -3601,6 +3603,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .eventfd => return eventFdRead(of, ptr, count),
         .signalfd => return signalfdRead(of, ptr, count),
         .inotify => return inotifyRead(of, ptr, count),
+        .timerfd => return timerfdRead(of, ptr, count),
         .socket => return socketRecv(of, ptr, count, 0),
         .epoll, .pidfd => return err(.INVAL),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
@@ -5184,7 +5187,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .null_device, .zero_device, .random_device, .full_device => st.mode = abi.S.IFCHR | 0o666,
         .directory => return statHeldDir(of.dir.?, st),
         // No file of any kind: what Linux says of its anonymous files.
-        .eventfd, .epoll, .signalfd, .inotify, .pidfd => st.mode = 0o600,
+        .eventfd, .epoll, .signalfd, .inotify, .pidfd, .timerfd => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
         .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
@@ -5344,7 +5347,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         3 => { // F_GETFL
             const access: u64 = switch (of.kind) {
-                .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave, .pidfd => abi.O.RDWR,
+                .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave, .pidfd, .timerfd => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -5859,6 +5862,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
         .pty_master, .pty_slave => &of.pty.source,
         .eventfd => &of.eventfd.source,
         .inotify => kinotify.sourceOf(of.inotify),
+        .timerfd => &of.timerfd.source,
         .socket => ksocket.sourceOf(of.socket),
         .epoll => &of.epoll.source,
         // A signalfd reports its reader's signals: the caller's process.
@@ -5963,6 +5967,7 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             return r;
         },
         .inotify => return if (kinotify.state(of.inotify).readable) events & abi.POLL.IN else 0,
+        .timerfd => return if (ktimerfd.readable(of.timerfd)) events & abi.POLL.IN else 0,
         .socket => {
             const st = ksocket.ready(of.socket);
             var r: i16 = 0;
@@ -8078,6 +8083,82 @@ fn eventFdWrite(of: *OpenFile, ptr: u64, len: u64) u64 {
     };
 }
 
+/// `timerfd_create(clockid, flags)`: a timer that is not set
+/// (`timerfd.zig`). `EINVAL` for another clock or flag, `EPERM` for an
+/// alarm clock without `CAP_WAKE_ALARM`.
+fn sysTimerfdCreate(clock_id: u64, flags: u64) u64 {
+    if (flags & ~@as(u64, abi.TFD.NONBLOCK | abi.TFD.CLOEXEC) != 0) return err(.INVAL);
+    const c = ktimerfd.Clock.of(clock_id) orelse return err(.INVAL);
+    if (c.isAlarm() and !kcred.capable(&thread.current().cred, .wake_alarm)) return err(.PERM);
+    const p = thread.current().process orelse return err(.BADF);
+    const t = ktimerfd.create(c) catch return err(.NOMEM);
+    const of = heap.allocator.create(OpenFile) catch {
+        ktimerfd.destroy(t);
+        return err(.NOMEM);
+    };
+    of.* = .{ .kind = .timerfd, .timerfd = t, .readable = true, .writable = true, .nonblock = flags & abi.TFD.NONBLOCK != 0 };
+    return installFileFlags(p, of, 0, flags & abi.TFD.CLOEXEC != 0) orelse {
+        open_file.destroy(of);
+        return err(.MFILE);
+    };
+}
+
+/// The timer of the timerfd `fd`: `EBADF`, or `EINVAL` for another kind
+/// of descriptor. Held: `putFile` it.
+fn timerfdOf(fd: u64) union(enum) { of: *OpenFile, fail: u64 } {
+    const of = getFile(fd) orelse return .{ .fail = err(.BADF) };
+    if (of.kind != .timerfd) {
+        putFile(of);
+        return .{ .fail = err(.INVAL) };
+    }
+    return .{ .of = of };
+}
+
+fn itimerSpecOf(s: ktimerfd.Setting) abi.ITimerSpec {
+    return .{ .interval = timeSpec(s.interval), .value = timeSpec(s.value) };
+}
+
+/// `timerfd_settime(fd, flags, new, old)`: the timer set to `new`, and
+/// what it was before at `old` (if not null; `EFAULT` there leaves the
+/// new setting made). `EINVAL` for another flag or a time that is not
+/// valid, before the descriptor is looked at, as on Linux.
+fn sysTimerfdSettime(fd: u64, flags: u64, new_ptr: u64, old_ptr: u64) u64 {
+    const nv = fromUser(abi.ITimerSpec, new_ptr) orelse return err(.FAULT);
+    if (flags & ~@as(u64, abi.TFD.TIMER_ABSTIME | abi.TFD.TIMER_CANCEL_ON_SET) != 0) return err(.INVAL);
+    const value = ktimerfd.nanosOf(nv.value.sec, nv.value.nsec) orelse return err(.INVAL);
+    const interval = ktimerfd.nanosOf(nv.interval.sec, nv.interval.nsec) orelse return err(.INVAL);
+    const of = switch (timerfdOf(fd)) {
+        .of => |o| o,
+        .fail => |e| return e,
+    };
+    defer putFile(of);
+    const before = ktimerfd.set(of.timerfd, value, interval, flags & abi.TFD.TIMER_ABSTIME != 0);
+    if (old_ptr != 0 and !toUser(old_ptr, itimerSpecOf(before))) return err(.FAULT);
+    return 0;
+}
+
+/// `timerfd_gettime(fd, curr)`: the time to the next expiration and the
+/// interval.
+fn sysTimerfdGettime(fd: u64, ptr: u64) u64 {
+    const of = switch (timerfdOf(fd)) {
+        .of => |o| o,
+        .fail => |e| return e,
+    };
+    defer putFile(of);
+    return if (toUser(ptr, itimerSpecOf(ktimerfd.get(of.timerfd)))) 0 else err(.FAULT);
+}
+
+/// `read` of a timerfd: its expirations since the last read, 8 bytes.
+/// `EINVAL` for a buffer shorter than that.
+fn timerfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
+    if (len < 8) return err(.INVAL);
+    return switch (ktimerfd.read(of.timerfd, nonblocking(of))) {
+        .value => |v| if (toUser(ptr, v)) 8 else err(.FAULT),
+        .again => err(.AGAIN),
+        .interrupted => err(.INTR),
+    };
+}
+
 /// `epoll_create` and `epoll_create1`: a new, empty instance.
 fn sysEpollCreate(flags: u64) u64 {
     if (flags & ~@as(u64, abi.EPOLL.CLOEXEC) != 0) return err(.INVAL);
@@ -8277,6 +8358,7 @@ fn objectVersion(of: *OpenFile, events: u32) u64 {
         },
         .eventfd => pickVersion(kepoll.eventVersion(of.eventfd), in, out),
         .inotify => kinotify.state(of.inotify).version,
+        .timerfd => ktimerfd.versionOf(of.timerfd),
         .socket => pickVersion(ksocket.versionOf(of.socket), in, out),
         .signalfd => if (thread.current().process) |p| p.signal_version.load(.monotonic) else 0,
         .epoll => kepoll.versionOf(of.epoll),
@@ -9811,6 +9893,13 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.signalfd => sysSignalfd(f.rdi, f.rsi, f.rdx, 0),
         Sys.signalfd4 => sysSignalfd(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.eventfd2 => sysEventFd(f.rdi, f.rsi),
+        Sys.timerfd_create => sysTimerfdCreate(f.rdi, f.rsi),
+        Sys.timerfd_settime => sysTimerfdSettime(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.timerfd_gettime => sysTimerfdGettime(f.rdi, f.rsi),
+        Sys.shmget => kshm.sysGet(f.rdi, f.rsi, f.rdx),
+        Sys.shmat => kshm.sysAttach(f.rdi, f.rsi, f.rdx),
+        Sys.shmdt => kshm.sysDetach(f.rdi),
+        Sys.shmctl => kshm.sysCtl(f.rdi, f.rsi, f.rdx),
         Sys.epoll_create => sysEpollCreateSized(f.rdi),
         Sys.epoll_create1 => sysEpollCreate(f.rdi),
         Sys.epoll_ctl => sysEpollCtl(f.rdi, f.rsi, f.rdx, f.r10),

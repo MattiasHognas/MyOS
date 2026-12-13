@@ -252,7 +252,8 @@ pub fn build(b: *std.Build) void {
         "netlink",    "iostress",    "mapreclaim",   "noecho",         "pty",
         "compat_abi", "itimer",      "moves",        "inodes",         "devnodes",
         "procmount",  "dirobj",      "creds",        "peercreds",      "caps",
-        "select",     "setid",       "subreaper",    "pidfd",
+        "select",     "setid",       "subreaper",    "pidfd",          "timerfd",
+        "shm",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);

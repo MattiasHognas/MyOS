@@ -18,6 +18,10 @@ pub const Rank = enum(u8) {
     address_space,
     /// One process's open files.
     descriptor_table,
+    /// The System V shared memory segments (`shm.zig`): taken under the
+    /// address-space lock as a mapping of one comes and goes, before a
+    /// segment's memory object's lock.
+    sysv_shm,
     /// A memory object's (`memfd.zig`): taken in a page fault, under the
     /// address-space lock.
     memory_object,
@@ -108,7 +112,7 @@ pub const Stack = extern struct {
     len: u32 = 0,
 
     /// More than the deepest nesting the lock order allows for.
-    pub const capacity = 28;
+    pub const capacity = 32;
 
     pub const PushError = error{
         /// The lock's rank is not higher than that of the innermost lock held.
