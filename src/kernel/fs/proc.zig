@@ -284,6 +284,7 @@ noinline fn otherTarget(of: *const open_file.OpenFile, buf: []u8) usize {
         .pipe_read, .pipe_write, .pipe_both => "pipe:[0]",
         .socket => "socket:[0]",
         .console, .pty_slave, .pty_master => "/dev/console",
+        .input => std.fmt.bufPrint(&text_buf, "/dev/input/event{d}", .{of.input.device.index}) catch "/dev/input",
         else => std.fmt.bufPrint(&text_buf, "anon_inode:[{s}]", .{@tagName(of.kind)}) catch "anon_inode:[file]",
     };
     return copyTarget(text, buf);

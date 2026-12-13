@@ -111,11 +111,26 @@ pub const Driver = enum {
     ptmx,
     /// A pseudo-terminal's slave end, by its number (`Char.index`).
     pts,
+    /// An input device's event device (`input/evdev.zig`), by its number
+    /// (`Char.index`).
+    input,
 };
 
 /// The major of the pseudo-terminals' slave ends (`UNIX98_PTY_SLAVE_MAJOR`):
 /// the minor is the terminal's number.
 pub const PTS_MAJOR = 136;
+
+/// The input devices' major (`INPUT_MAJOR`): an event device's minor is
+/// 64 and its number, for 32 of them (Linux's `EVDEV_MINOR_BASE`,
+/// `EVDEV_MINORS`).
+pub const INPUT_MAJOR = 13;
+pub const EVENT_MINOR_BASE = 64;
+pub const EVENT_MINORS = 32;
+
+/// The permission bits of an event device's node: Linux's devtmpfs gives
+/// it 0600, root's (a system's `udev` gives the group `input` 0660 on top,
+/// by its rules; the kernel knows no group by name).
+pub const EVENT_MODE: u16 = 0o600;
 
 /// A character device the kernel has, with its node in `/dev` as Linux's
 /// devtmpfs makes it: name, number, permission bits, owned by root.
@@ -157,20 +172,26 @@ pub const links = [_]struct { name: []const u8, target: []const u8 }{
 /// A character device found by its number.
 pub const Char = struct {
     driver: Driver,
-    /// For `.pts`: the pseudo-terminal's number.
+    /// For `.pts`: the pseudo-terminal's number; for `.input`, the event
+    /// device's.
     index: u32 = 0,
 };
 
 /// The character device of number `rdev`, if the kernel has one by it.
 pub fn charOf(rdev: u32) ?Char {
     if (major(rdev) == PTS_MAJOR) return .{ .driver = .pts, .index = minor(rdev) };
+    if (major(rdev) == INPUT_MAJOR) {
+        const m = minor(rdev);
+        if (m >= EVENT_MINOR_BASE and m < EVENT_MINOR_BASE + EVENT_MINORS) return .{ .driver = .input, .index = m - EVENT_MINOR_BASE };
+        return null;
+    }
     for (standard) |s| {
         if (s.rdev() == rdev) return .{ .driver = s.driver };
     }
     return null;
 }
 
-/// The standard device of `driver` (not `.pts`).
+/// The standard device of `driver` (not `.pts` nor `.input`).
 pub fn standardOf(driver: Driver) *const Standard {
     for (&standard) |*s| {
         if (s.driver == driver) return s;
@@ -200,6 +221,16 @@ pub fn addBlock(fs: anytype, name: []const u8, rdev: u32) !void {
     if (name.len + 1 > buf.len) return error.Invalid;
     const path = pathOf(&buf, name);
     try fs.mkfifoWith(path, Special.node(.{ .type = .block, .rdev = rdev }).word, BLOCK_MODE, 0, 0);
+}
+
+/// The node of the event device `index` (`/input/event<index>`), in `fs`
+/// as `fill` makes it, with the directory `input` the first time.
+pub fn addInput(fs: anytype, index: u32) !void {
+    fs.mkdir("/input") catch |e| if (e != error.Exists) return e;
+    var buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/input/event{d}", .{index}) catch return error.Invalid;
+    const rdev = makedev(INPUT_MAJOR, EVENT_MINOR_BASE + index);
+    try fs.mkfifoWith(path, Special.node(.{ .type = .char, .rdev = rdev }).word, EVENT_MODE, 0, 0);
 }
 
 fn pathOf(buf: *[64]u8, name: []const u8) []const u8 {

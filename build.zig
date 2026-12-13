@@ -253,7 +253,7 @@ pub fn build(b: *std.Build) void {
         "compat_abi", "itimer",      "moves",        "inodes",         "devnodes",
         "procmount",  "dirobj",      "creds",        "peercreds",      "caps",
         "select",     "setid",       "subreaper",    "pidfd",          "timerfd",
-        "shm",
+        "shm",        "evdev",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -714,6 +714,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "mkerofs", "tools/mkerofs/image.zig" },
         .{ "lz4_fixtures", "tests/fixtures/lz4/fixtures.zig" },
         .{ "pat_core", "src/arch/x86_64/pat_core.zig" },
+        .{ "evdev_core", "src/kernel/input/evdev_core.zig" },
+        .{ "keymap", "src/kernel/input/keymap.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

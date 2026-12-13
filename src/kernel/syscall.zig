@@ -40,6 +40,7 @@ const nospec = @import("../arch/x86_64/nospec.zig");
 const arch = @import("../arch/x86_64/syscall.zig");
 const tty = @import("tty.zig");
 const kpty = @import("pty.zig");
+const kevdev = @import("input/evdev.zig");
 const signal = @import("signal.zig");
 const heap = @import("heap.zig");
 const proc = @import("process.zig");
@@ -2215,6 +2216,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
         switch (of.kind) {
             .console => {},
             .pty_master, .pty_slave => return ptyWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
+            .input => return if (of.writable) kevdev.write(of.input, ptr, count) else err(.BADF),
             .pipe_write, .pipe_both => return pipeWrite(of, ptr, @min(count, abi.MAX_RW_COUNT)),
             .full_device => return err(.NOSPC), // `/dev/full`: no room, ever
             .null_device, .zero_device, .random_device => {
@@ -2342,6 +2344,10 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     if (kind == .pty_master or kind == .pty_slave) {
         defer putFile(of);
         return ptyIoctl(of, request, arg);
+    }
+    if (kind == .input) {
+        defer putFile(of);
+        return kevdev.ioctl(of.input, request, arg);
     }
     putFile(of);
     if (disk) |d| switch (request) {
@@ -3055,7 +3061,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
         },
         .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
         // (A directory is the caller's to open: `openObject`.)
-        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd => return err(.NXIO),
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input => return err(.NXIO),
     }
     return null;
 }
@@ -3213,6 +3219,7 @@ fn openChar(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
         .tty => return openControlling(opened),
         .ptmx => return openPtmx(opened),
         .pts => return openPts(c.index, flags, opened),
+        .input => return openInput(c.index, flags, opened),
     };
     return null;
 }
@@ -3244,6 +3251,20 @@ noinline fn openPts(n: u32, flags: u64, opened: *OpenFile) ?u64 {
     opened.pty = t;
     opened.writable = true;
     if (flags & abi.O.NOCTTY == 0) proc.acquirePty(t, false, flags & abi.O.ACCMODE != abi.O.WRONLY) catch {};
+    return null;
+}
+
+/// `openNode` of an input device's event device (`/dev/input/event<n>`):
+/// an open file of its own on it.
+noinline fn openInput(index: u32, flags: u64, opened: *OpenFile) ?u64 {
+    opened.input = kevdev.open(index) catch |e| return switch (e) {
+        error.NoDevice => err(.NXIO),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    const access = flags & abi.O.ACCMODE;
+    opened.kind = .input;
+    opened.readable = access != abi.O.WRONLY;
+    opened.writable = access != abi.O.RDONLY;
     return null;
 }
 
@@ -3425,6 +3446,7 @@ fn installOpened(p: *proc.Process, path: []const u8, flags: u64, opened: *OpenFi
         if (opened.kind == .file and opened.generated == null) vfs.release(&opened.node);
         if (opened.kind == .pty_master) kpty.closeMaster(opened.pty);
         if (opened.kind == .pty_slave) kpty.closeSlave(opened.pty);
+        if (opened.kind == .input) kevdev.close(opened.input);
         open_file.freeContents(opened);
         return err(.NOMEM);
     };
@@ -3608,6 +3630,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .epoll, .pidfd => return err(.INVAL),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .pty_master, .pty_slave => return ptyRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
+        .input => return if (of.readable) kevdev.read(of.input, ptr, count, nonblocking(of)) else err(.BADF),
         .pipe_write => return err(.BADF),
     }
     const start = open_file.getOffset(of);
@@ -5191,6 +5214,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
         .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
+        .input => st.mode = abi.S.IFCHR | 0o600, // (opened by a node always: above)
         .file => if (devnode.of(&of.node)) |d| {
             st.* = blockStat(d);
         } else {
@@ -5355,6 +5379,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
                 .directory => abi.O.RDONLY | abi.O.DIRECTORY,
                 .pipe_write => abi.O.WRONLY,
                 .pipe_both => abi.O.RDWR,
+                .input => if (!of.readable) abi.O.WRONLY else if (of.writable) abi.O.RDWR else abi.O.RDONLY,
             };
             return access | if (nonblocking(of)) @as(u64, abi.O.NONBLOCK) else 0;
         },
@@ -5860,6 +5885,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
         .pipe_read, .pipe_write, .pipe_both => kpipe.sourceOf(of.pipe),
         .console => &tty.source,
         .pty_master, .pty_slave => &of.pty.source,
+        .input => &of.input.source,
         .eventfd => &of.eventfd.source,
         .inotify => kinotify.sourceOf(of.inotify),
         .timerfd => &of.timerfd.source,
@@ -5929,6 +5955,14 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             if (st.readable) r |= events & in_bits;
             if (st.writable) r |= events & out_bits;
             if (st.hung_up) r |= abi.POLL.HUP;
+            return r;
+        },
+        // An input device: writable until revoked, then hung up and in
+        // error; readable with a whole packet waiting.
+        .input => {
+            const st = kevdev.pollState(of.input);
+            var r: i16 = if (st.revoked) abi.POLL.HUP | abi.POLL.ERR else events & out_bits;
+            if (st.readable) r |= events & in_bits;
             return r;
         },
         .null_device, .zero_device, .random_device, .full_device => return events & (abi.POLL.IN | abi.POLL.OUT),
@@ -8363,6 +8397,7 @@ fn objectVersion(of: *OpenFile, events: u32) u64 {
         .signalfd => if (thread.current().process) |p| p.signal_version.load(.monotonic) else 0,
         .epoll => kepoll.versionOf(of.epoll),
         .pidfd => @intFromBool(kpidfd.hasExited(of.pidfd)), // its one edge
+        .input => kevdev.versionOf(of.input),
         else => 0,
     };
 }

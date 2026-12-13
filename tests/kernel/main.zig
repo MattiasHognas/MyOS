@@ -27,6 +27,7 @@ const image_cases = @import("image_cases.zig");
 const fat_cases = @import("fat_cases.zig");
 const crash_record = @import("crash_record.zig");
 const fb_cases = @import("fb_cases.zig");
+const input_cases = @import("input_cases.zig");
 
 const log = std.log.scoped(.tests);
 
@@ -5201,6 +5202,7 @@ noinline fn pickScenario() void {
     expect_cpus = if (smp_run) 4 else 1; // as `scripts/test-qemu.sh` starts QEMU
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run and
         !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb") and
+        !std.mem.eql(u8, scenario, "input") and
         !std.mem.eql(u8, scenario, "e1000e"))
         panicFmt("unknown test scenario '{s}'", .{scenario});
 }
@@ -5350,6 +5352,9 @@ fn usbInput() TestError!void {
     attrs.lflag &= ~@as(u32, root.abi.TERMIOS.ICANON | root.abi.TERMIOS.ECHO);
     tty.setAttributes(attrs, true);
 
+    // The keyboard and the mouse as event devices too, open before the
+    // host injects.
+    const watch = input_cases.watchUsb();
     // The host injects a, b and c when it sees the marker, then clicks
     // and moves the mouse and moves the tablet.
     serial.puts("MYOS_USB_KEYS\n");
@@ -5374,6 +5379,22 @@ fn usbInput() TestError!void {
     try check(got == buf.len);
     try check(hid.mouse_reports != 0);
     try check(hid.generic_reports != 0);
+    try expectChecks("usb as input devices", input_cases.usbSeen(&watch));
+}
+
+/// The PS/2 keyboard and mouse as event devices (`input_cases.program`).
+fn inputDevices() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("input devices", input_cases.program());
+}
+
+/// The host's injected events read from the event devices
+/// (`input_cases.injected`): the `input` scenario only.
+fn inputInjected() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("injected input", input_cases.injected());
 }
 
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
@@ -5707,6 +5728,8 @@ fn runCases() noreturn {
             .name = "backtrace through frame chain",
             .func = backtraceThroughFrames,
         },
+        .{ .name = "input devices: the PS/2 keyboard and mouse as event devices, their nodes and /sys (ring 3)", .func = inputDevices },
+        .{ .name = "input devices: keys and pointer events the host injects, PS/2 and virtio-input (ring 3)", .func = inputInjected },
         // The last case that uses the NVMe disk: it is failed for good after it.
         .{ .name = "NVMe: a command times out and the reset fails; the controller is given up on", .func = nvmeTimeout },
         .{

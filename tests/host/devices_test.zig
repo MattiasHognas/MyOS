@@ -62,6 +62,18 @@ test "a character device's number finds its driver, Linux's numbers" {
     for (devices.standard) |s| try expectEqual(s.driver, devices.charOf(s.rdev()).?.driver);
 }
 
+test "an event device's number finds the input device, Linux's numbers" {
+    const first = devices.charOf(devices.makedev(13, 64)).?;
+    try expectEqual(devices.Driver.input, first.driver);
+    try expectEqual(@as(u32, 0), first.index);
+    try expectEqual(@as(u32, 31), devices.charOf(devices.makedev(13, 95)).?.index);
+    // Linux's other numbers of major 13 (the joysticks and mice, the
+    // old event devices past 32) are no devices here.
+    try expectEqual(@as(?devices.Char, null), devices.charOf(devices.makedev(13, 0)));
+    try expectEqual(@as(?devices.Char, null), devices.charOf(devices.makedev(13, 63)));
+    try expectEqual(@as(?devices.Char, null), devices.charOf(devices.makedev(13, 96)));
+}
+
 /// Blocks from the testing allocator.
 const TestBlocks = struct {
     pub fn alloc() ?*[ramfs.BLOCK]u8 {
@@ -113,4 +125,14 @@ test "/dev as the kernel fills it, and changed as programs change it" {
     // A FIFO beside them is no node.
     try fs.mkfifo("/initctl", Special.fifo(7).word);
     try expectEqual(@as(?devices.Node, null), nodeAt(&fs, "/initctl"));
+    // Event devices, in a directory of their own made with the first:
+    // root's alone until a program gives them to a group, as Linux's
+    // devtmpfs makes them.
+    try devices.addInput(&fs, 0);
+    try devices.addInput(&fs, 1);
+    try expectEqual(ramfs.Kind.directory, fs.info("/input").?.kind);
+    try expectEqual(devices.Node{ .type = .char, .rdev = devices.makedev(13, 65) }, nodeAt(&fs, "/input/event1").?);
+    try expectEqual(@as(?u16, 0o600), fs.modeOf("/input/event0"));
+    try expectEqual(@as(?[2]u32, .{ 0, 0 }), fs.ownerOf("/input/event0"));
+    try testing.expectError(error.Exists, devices.addInput(&fs, 1));
 }

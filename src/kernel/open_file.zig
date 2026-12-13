@@ -75,6 +75,8 @@ pub const OpenFile = struct {
     pidfd: *@import("pidfd.zig").Handle = undefined,
     /// The timer, for a timerfd.
     timerfd: *@import("timerfd.zig").TimerFd = undefined,
+    /// The open file of an input device, for `input`.
+    input: *@import("input/evdev.zig").Client = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -203,6 +205,9 @@ pub const Kind = enum {
     pidfd,
     /// A timer, read as the count of its expirations (`timerfd.zig`).
     timerfd,
+    /// An input device's event device (`input/evdev.zig`):
+    /// `/dev/input/event<n>`.
+    input,
 };
 
 /// A node for a file that is `text` in memory, numbered `ino` (not where
@@ -247,6 +252,7 @@ pub fn destroy(of: *OpenFile) void {
         .socket => @import("socket.zig").destroy(of.socket),
         .pty_master => @import("pty.zig").closeMaster(of.pty),
         .pty_slave => @import("pty.zig").closeSlave(of.pty),
+        .input => @import("input/evdev.zig").close(of.input),
         .epoll => epoll.destroyEpoll(of.epoll),
         .pidfd => @import("pidfd.zig").put(of.pidfd),
         .timerfd => @import("timerfd.zig").destroy(of.timerfd),

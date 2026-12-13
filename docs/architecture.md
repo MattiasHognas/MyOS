@@ -577,8 +577,8 @@ image on the disk as its root and a myfs volume as its writable state
 (`src/kernel/fs/sysdisk.zig`). Read: [persistence](persistence.md),
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
-**Devices.** Serial port, framebuffer console, PS/2 keyboard, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI-X, virtio-net, and NVMe (a queue pair per CPU,
+**Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI-X, virtio-net, virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
 completions by interrupt that end the requests through their callbacks,
 commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,
@@ -592,15 +592,15 @@ a socket's name's or a node's, which the cache of names keeps too), and
 an `open` goes by the word, never by the name: the table from number to
 driver is `devices.charOf` (`null` 1:3, `zero` 1:5, `full` 1:7, `random`
 1:8, `urandom` 1:9, `tty` 5:0, `console` 5:1, `ptmx` 5:2, a
-pseudo-terminal's slave 136:n) and, for the disks, their partitions and
+pseudo-terminal's slave 136:n, an input device's event device 13:64+n) and, for the disks, their partitions and
 the seed, `block/devnode.zig` (259:n, n their place in the registry); a
 number nothing has is `ENXIO`. So a node made with `mknod` anywhere opens
 the same device, one renamed still does, and `stat` gives its type,
 `st_rdev`, mode and owner. `/dev` is a filesystem in memory of its own
 (`fs/devtmpfs.zig`, Linux's devtmpfs), filled at boot with a node for each
 of these devices (Linux's modes; all root's), `pts`, the links `fd`,
-`stdin`, `stdout` and `stderr`, and a node for every block device the
-registry has or adds; programs change it as any filesystem in memory.
+`stdin`, `stdout` and `stderr`, a node for every block device the
+registry has or adds, and one in `input` for every input device; programs change it as any filesystem in memory.
 `/dev/pts` is devpts (`fs/devpts.zig`): a node for each pseudo-terminal
 whose master is open, which the cache of names is told of when one comes
 or goes. Both can be mounted elsewhere too (`mount -t devtmpfs`, `-t
@@ -617,7 +617,8 @@ proc at `/proc` (`fs/proc.zig`), sysfs at `/sys` and cgroup2 at
 `/sys/fs/cgroup` (`fs/sysfs.zig`, one implementation over the tree
 `procfs.sys_tree` describes, with the disks of the block registry in
 `/sys/block`: each a directory with its `size` and `device/model`, no
-partitions), each with the device and `statfs` magic
+partitions; and the input devices' directories, `/sys/class/input` and
+`/sys/dev/char`, by `input/evdev.zig`), each with the device and `statfs` magic
 Linux's has (0:20 and 0x9fa0, 0:21 and 0x62656572, 0:22 and 0x63677270)
 wherever it is mounted, so `mount -t proc` puts `/proc` into a tree a
 process enters with `chroot`. Nothing of them is kept in the cache of
@@ -635,6 +636,18 @@ handle (`procfs.zig`); no path of `/proc` or `/sys` is compared as text.
 it opens, runs and `stat`s as the program the process runs, view or
 not, and `readlink` gives the program's path as the view shows it, as
 Linux's link leads to the file itself.
+
+**Input devices.** Every keyboard and pointer is an event device as
+Linux's evdev makes it (`src/kernel/input/`): `/dev/input/event<n>`,
+read as `struct input_event`, asked with the `EVIOC*` requests, waited
+on with `poll` and `epoll`. A driver registers what its device can
+report and reports values from its interrupt handler; the rules of
+what goes on to the open files and when are Linux's, in a file tested
+on the host (`evdev_core.zig`), and each open file has its own ring.
+The drivers: the PS/2 keyboard (which gives the terminal its characters
+besides) and mouse, virtio-input, and the USB keyboard and mouse
+(`hid.zig`). Read: `src/kernel/input/evdev.zig`,
+[decisions](decisions.md#kernel).
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
 where the CPU has them; the kernel is never writable and executable at

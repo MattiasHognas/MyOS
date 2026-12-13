@@ -25,9 +25,9 @@ needed*.
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
-- The desktop's groundwork (DESK-2, DESK-3)
+- The desktop's groundwork (DESK-2)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
-- A first desktop, without a GPU, as user 0 (DESK-4, DESK-5, DESK-6, DESK-7, DESK-8)
+- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
@@ -1260,7 +1260,7 @@ Linux) or the view's (said in one place).
     then revoked fails with a clean error in the process it was given
     to, in its children and where it was passed on, and a mapping made
     through it is gone or refused as decided; `EVIOCREVOKE` and the
-    drop of DRM master (DESK-2, DESK-3) are built on it.
+    drop of DRM master (DESK-2) are built on it.
 - [ ] **VIEW-5 A mount table for each view**: mounts are global today,
   eight of them for the machine (`vfs.zig`), so `mount` is only for
   processes without a view, and what a view shows elsewhere is pairs of
@@ -2262,7 +2262,7 @@ Next free id: TEST-20
 
 ## Desktop
 
-Next free id: DESK-23
+Next free id: DESK-29
 
 As decided on 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
 Wayland is the only display protocol, MyOS's own programs included;
@@ -2291,13 +2291,6 @@ them, and a graphical terminal runs.
   - *Done when*: that program, and libdrm's own
     `modetest`, set a mode and show a pattern that matches the
     reference, and a panic is still drawn over it.
-- [ ] **DESK-3 Input devices as evdev**: `/dev/input/event*` with the `EVIOC*`
-  calls libinput uses, `/sys/class/input`; virtio-input first (a
-  keyboard and a tablet), a PS/2 mouse beside the keyboard. Tested with
-  events injected through QEMU's monitor.
-  - *Done when*: `libinput debug-events` and `evtest`, unmodified, show
-    the injected keys and movements, and the USB keyboard and mouse
-    (xHCI) are seen the same way.
 
 *A first desktop, without a GPU*
 
@@ -2317,10 +2310,22 @@ them, and a graphical terminal runs.
     comes after the first desktop): the compositor is started as user 0
     with no profile, and is given its devices through one when there
     are profiles.
-  - *Needs* DESK-2, DESK-3. *Done when*: `seatd` runs, a
+  - *Needs* DESK-2. *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.
+- [ ] **DESK-23 evtest and libinput on the event devices**, unmodified: the
+  kernel side is done (`kernel/input/`, in [decisions](decisions.md)):
+  Linux's `EVIOC*` requests, reads, `poll`, the `/sys` directories. What
+  is left is running Debian's own programs on it: `evtest` from the
+  tree `apt` installs, on the `input` scenario's devices (PS/2, virtio,
+  and the `usb` scenario's), and `libinput debug-events`, which takes
+  only devices udev has tagged (`ID_INPUT`, `ID_INPUT_KEYBOARD` and the
+  like), so it waits for the seat's choice between `udevd` and
+  `libudev-zero`.
+  - *Needs* PROG-1, DESK-4. *Done when*: `evtest` and
+    `libinput debug-events`, unmodified, show the keys and movements
+    QEMU's monitor injects, the USB keyboard's and mouse's too.
 - [ ] **DESK-5 Debian's graphical packages**: the list the desktop needs
   (wlroots, sway or labwc, River, foot, fontconfig and fonts, and what
   they depend on), installed with `apt` (PROG-1) on a running MyOS and
@@ -2478,6 +2483,39 @@ them, and a graphical terminal runs.
     `apt` installed (their `.desktop` files) and starts each with its
     profile, and the editor opens and saves a file through the
     chooser.
+
+*When needed*
+
+- [ ] **DESK-24 The USB tablet, and HID devices by their report
+  descriptors**: `hid.zig` reads only the boot protocol's fixed reports,
+  so the tablet (`usb-tablet`) is no input device yet, and a device with
+  more than a boot keyboard's or mouse's report is not read right. To
+  do: the report descriptor parsed as Linux's `hid-core` does, its
+  usages mapped as `hid-input` maps them (absolute axes with their
+  ranges, `INPUT_PROP_DIRECT` for a tablet), and the boot protocol asked
+  for (`SET_PROTOCOL`) where only it is read.
+- [ ] **DESK-25 What a keyboard does besides its keys**: no keyboard here
+  repeats a held key by itself (Linux's `input_start_autorepeat`, at
+  `EVIOCSREP`'s delay and period: value 2 events); the key map cannot be
+  read or changed (`EVIOCGKEYCODE` and `EVIOCSKEYCODE`, and their `_V2`,
+  are `EINVAL`); `EV_LED` writes are kept but not sent to the keyboard
+  (PS/2's 0xED, a USB keyboard's output report, virtio-input's status
+  queue).
+- [ ] **DESK-26 Input devices in their bus's place in `/sys`**: every
+  device is under `/sys/devices/virtual/input`; Linux has each under the
+  device it is on (the PCI function, `serio0`, the USB interface), with
+  the driver core's `uevent` lines (`DEVPATH`, `SUBSYSTEM`) and links
+  that udev's `path_id` and `input_id` read to name a device by where it
+  is (`ID_PATH`, `/dev/input/by-path`).
+- [ ] **DESK-27 Input devices that go away**: a device stays for as long as
+  the kernel runs. A USB keyboard pulled out (or a virtio device
+  removed) is to end as Linux ends one: its open files get `ENODEV`
+  and `POLLHUP`, its node and its directory in `/sys` go, and its
+  `uevent` is sent (DESK-4); its number is given again.
+- [ ] **DESK-28 Multi-touch**: no device has multi-touch slots
+  (`ABS_MT_SLOT` and the axes kept per slot, Linux's `input_mt`), so
+  `EVIOCGMTSLOTS` is `EINVAL`. QEMU's `virtio-multitouch-pci` is one to
+  test it with; touchpads and touchscreens need it.
 ---
 
 ## Development rules

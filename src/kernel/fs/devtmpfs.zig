@@ -6,7 +6,8 @@
 //! the directory `pts` (where `devpts.zig` is mounted), the links `fd`,
 //! `stdin`, `stdout` and `stderr`, and a node for each block device and
 //! partition of the block layer's registry, and for one it adds later
-//! (`added`). Everything in it is root's, with the modes Linux's
+//! (`added`), and the input devices' event devices in `input`
+//! (`inputAdded`). Everything in it is root's, with the modes Linux's
 //! devtmpfs gives. Programs change it as any filesystem in memory:
 //! `mknod`, `unlink`, `rename`, `mkdir`, `symlink`, `chmod`, `chown`;
 //! regular files can be made too (not mapped shared: `/dev/shm` is no
@@ -33,6 +34,7 @@ const blk = @import("../block/device.zig");
 const table = @import("../block/table.zig");
 const registry = @import("../block/registry.zig");
 const devnode = @import("../block/devnode.zig");
+const evdev = @import("../input/evdev.zig");
 
 /// The device number `stat` gives everything in it: the one `/dev` has
 /// had since before it was a filesystem of its own.
@@ -104,8 +106,10 @@ fn fill() void {
     devices.fill(&fs, &.{}) catch {};
     var it = registry.iterator();
     while (it.next()) |d| devices.addBlock(&fs, d.name, @intCast(devnode.number(d))) catch {};
+    for (0..evdev.deviceCount()) |i| devices.addInput(&fs, @intCast(i)) catch {};
     filled = true;
     registry.on_added = added;
+    evdev.on_added = inputAdded;
 }
 
 /// A node for the block device `d`, which the registry has just added:
@@ -120,6 +124,21 @@ fn added(d: *const blk.Device) void {
     const held = lock.acquire();
     defer lock.release(held);
     devices.addBlock(&fs, d.name, @intCast(devnode.number(d))) catch {};
+}
+
+/// The node of the event device `index`, which the input layer has just
+/// added: told to every mount's cache of names, and so is the directory,
+/// which the first one makes.
+fn inputAdded(index: u32) void {
+    var buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/input/event{d}", .{index}) catch return;
+    const dir = others("/input");
+    defer dir.end();
+    const c = others(path);
+    defer c.end();
+    const held = lock.acquire();
+    defer lock.release(held);
+    devices.addInput(&fs, index) catch {};
 }
 
 /// The places `mount` (the system call) put this filesystem or devpts
