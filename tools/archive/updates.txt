@@ -1,0 +1,13 @@
+# Packages of the seed's at a newer version, which CI's `apt` upgrades
+# to (the QEMU scenario `userland`, its boot into the installed Debian):
+# Debian's C library under the programs that run on it. Not in the
+# seed's snapshot of trixie (one version of each package there), so from
+# trixie at a later snapshot, the first after trixie's point release
+# 13.8 (2026-11-21), with its own signed InRelease and index
+# (tools/archive/make.sh): a snapshot of trixie itself, whose Release
+# has no Valid-Until for `apt` to hold it to, as the seed's has none.
+# tools/archive/updates.list is made from these by tools/userland-list
+# from that index; what they need is the seed's already. Since
+# 2026-12-13.
+libc6 2.41-12+deb13u5
+libc-bin 2.41-12+deb13u5

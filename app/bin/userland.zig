@@ -45,7 +45,10 @@
 //!    `policy-rc.d` that starts no service. So the database and every
 //!    maintainer script are `dpkg`'s own work, and nothing is taken on
 //!    trust from step 2. It needs user 0; without, it is left out and
-//!    said.
+//!    said. What the tree's programs say goes to the tree's
+//!    `var/log/bootstrap.log` (`LOG`), with a line on the terminal for
+//!    each package unpacked and set up; one that fails shows the file's
+//!    last lines.
 //! 4. The tree's `etc/apt/sources.list` (the list's archive, the snapshot
 //!    the packages were checked against), unless the tree has one.
 //! 5. The volume's link `/var/lib/myos/userland` -> `userlands/debian`,
@@ -54,6 +57,9 @@
 //!    Nothing changes for what runs now: this prompt stays MyOS's own
 //!    until the machine is started again. Only for the tree at its own
 //!    place (not with `--root`).
+//! 6. The packages out of the cache, by Debian's own `apt-get clean` in
+//!    the tree (`aptClean`): last, so a run that stops before it finds
+//!    what it fetched. One that fails leaves them, and is only said.
 //!
 //! A step that fails stops it there, and what the steps before left
 //! stays: the packages in the cache; the unpacked tree; what `dpkg`
@@ -356,13 +362,48 @@ fn install(args: Args) u8 {
     if (!aptSources(root, l.archive orelse archive)) return 1;
     linux.sync();
     if (!own_place) {
+        if (aptClean(root, args.root)) |status| return status;
         u.print(1, "userland: Debian is installed in {s}. It is not at {s}, so it is not made the userland.\n", .{ u.span(args.root), DEFAULT_ROOT });
         return 0;
     }
     if (!makeLink()) return 1;
     linux.sync();
+    if (aptClean(root, args.root)) |status| return status;
     u.print(1, "userland: Debian is installed: {d} packages, by its own dpkg, in {s}. It is the userland from the next boot on ({s} -> {s}): what runs now, this prompt too, stays MyOS's own until then. `reboot` starts it.\n", .{ count, DEFAULT_ROOT, LINK, LINK_TARGET });
     return 0;
+}
+
+/// Step 6: the packages out of the cache, now that `dpkg` has installed
+/// them (29 MiB of the seed's), by Debian's own `apt-get clean` in the
+/// tree. Last, after the link: until then a second run takes up what a
+/// first left with the packages it fetched, and does not fetch them
+/// again. One that fails leaves them there, said, for `apt clean` to
+/// remove later; nothing else changes. apt is told not to take its
+/// locks (`Debug::NoLocking`): this program holds the cache's for it
+/// (`lockTree`). Null when it is done or left; the exit status when it
+/// was cut off (the rest is done).
+fn aptClean(root: i32, root_path: [*:0]const u8) ?u8 {
+    if (linux.errno(linux.faccessat(root, "usr/bin/apt-get", linux.X_OK, 0)) != .SUCCESS) {
+        u.print(1, "userland: the tree has no usr/bin/apt-get: the packages stay in {s}\n", .{ARCHIVES});
+        return null;
+    }
+    openLog(root);
+    defer closeLog();
+    step("userland: apt-get clean: the installed packages taken out of {s}\n", .{ARCHIVES});
+    var a: Argv = .{};
+    a.words(&.{ "/usr/bin/apt-get", "-o", "Debug::NoLocking=true", "clean" });
+    onSignals(onCut);
+    onStopSignal(onStop);
+    const cleaned = inTree(root_path, a.end().?);
+    onStopSignal(linux.SIG.DFL);
+    onSignals(linux.SIG.DFL);
+    const sig = cut.load(.seq_cst);
+    if (sig != 0) {
+        u.print(2, "\nuserland: cut off (signal {d}) in apt-get clean. Debian is installed; the packages it was installed from may be left in {s}, for `apt clean` to remove.\n", .{ sig, ARCHIVES });
+        return 128 + @as(u8, @intCast(sig & 0x7f));
+    }
+    if (!cleaned) u.print(2, "userland: the packages stay in {s}, for `apt clean` to remove; Debian is installed all the same\n", .{ARCHIVES});
+    return null;
 }
 
 /// Whether `--list`'s value is an address, not a file.
@@ -1128,7 +1169,9 @@ fn dpkgStep(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: u
         mounted[i] = true;
     }
 
-    u.print(1, "userland: Debian's own dpkg installs the {d} packages in the tree\n", .{count});
+    openLog(root);
+    defer closeLog();
+    step("userland: Debian's own dpkg installs the {d} packages in the tree\n", .{count});
     {
         var a: Argv = .{};
         a.words(&.{"/usr/sbin/ldconfig"});
@@ -1151,7 +1194,7 @@ fn dpkgStep(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: u
         var a: Argv = .{};
         a.words(&.{ "/usr/bin/dpkg", "--force-depends", "--install" });
         a.add("/{s}/{s}", .{ ARCHIVES, p.fileName() });
-        u.print(1, "userland: dpkg --force-depends --install {s}\n", .{name});
+        step("userland: dpkg --force-depends --install {s}\n", .{name});
         if (!inTree(root_path, a.end() orelse return .failed)) return .failed;
     }
 
@@ -1160,7 +1203,7 @@ fn dpkgStep(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: u
         a.words(&.{ "/usr/bin/dpkg", "--force-depends", "--skip-same-version", "--unpack" });
         var l = deb.List.init(list_text);
         while (l.next() catch unreachable) |p| a.add("/{s}/{s}", .{ ARCHIVES, p.fileName() });
-        u.print(1, "userland: dpkg --force-depends --skip-same-version --unpack, every package\n", .{});
+        step("userland: dpkg --force-depends --skip-same-version --unpack, every package\n", .{});
         if (!inTree(root_path, a.end() orelse return .failed)) return .failed;
     }
 
@@ -1172,11 +1215,12 @@ fn dpkgStep(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: u
     {
         var a: Argv = .{};
         a.words(&.{ "/usr/bin/dpkg", "--configure", "--pending", "--force-configure-any", "--force-depends" });
-        u.print(1, "userland: dpkg --configure --pending --force-configure-any --force-depends\n", .{});
+        step("userland: dpkg --configure --pending --force-configure-any --force-depends\n", .{});
         if (!inTree(root_path, a.end() orelse return .failed)) return .failed;
     }
     const ms = (u.nowNs() - started) / std.time.ns_per_ms;
-    u.print(1, "userland: dpkg installed and configured {d} packages in {d}.{d:0>3} s\n", .{ count, ms / 1000, ms % 1000 });
+    step("userland: dpkg installed and configured {d} packages in {d}.{d:0>3} s\n", .{ count, ms / 1000, ms % 1000 });
+    if (output.log >= 0) u.print(1, "userland: what dpkg said, {d} lines ({d} of them warnings, {d} packages set up), is in {s}/{s}\n", .{ output.lines, output.warnings, output.set_up, std.mem.trimEnd(u8, u.span(root_path), "/"), LOG });
     return .done;
 }
 
@@ -1195,9 +1239,20 @@ fn dpkgStep(root: i32, root_path: [*:0]const u8, list_text: []const u8, count: u
 fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
     const name = u.span(argv[0].?);
     if (cut.load(.seq_cst) != 0) return false;
+    // What it says, read here (`take`): into the log, and a line for
+    // each package onto the terminal.
+    var out: [2]i32 = .{ -1, -1 };
+    const piped = linux.pipe2(&out, .{ .CLOEXEC = true });
+    if (linux.errno(piped) != .SUCCESS) {
+        u.complain("userland: pipe", name, piped);
+        return false;
+    }
+    output.tail_len = 0;
     const forked = linux.fork();
     if (linux.errno(forked) != .SUCCESS) {
         u.complain("userland: fork", name, forked);
+        _ = linux.close(out[0]);
+        _ = linux.close(out[1]);
         return false;
     }
     if (forked == 0) {
@@ -1206,6 +1261,8 @@ fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
         onStopSignal(linux.SIG.DFL);
         const ign = linux.Sigaction{ .handler = .{ .handler = linux.SIG.IGN }, .mask = std.mem.zeroes(linux.sigset_t), .flags = 0 };
         for ([_]linux.SIG{ .TTIN, .TTOU }) |sig| _ = linux.sigaction(sig, &ign, null);
+        _ = linux.dup2(out[1], 1);
+        _ = linux.dup2(out[1], 2);
         var rc = linux.chroot(root_path);
         if (linux.errno(rc) == .SUCCESS) rc = linux.chdir("/");
         if (linux.errno(rc) != .SUCCESS) {
@@ -1221,6 +1278,12 @@ fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
         u.complain("userland: in the tree", name, rc);
         linux.exit(127);
     }
+    _ = linux.close(out[1]);
+    const from = out[0];
+    defer _ = linux.close(from);
+    // Read without waiting: what a process the program left behind
+    // still holds open never ends this read.
+    _ = linux.fcntl(from, linux.F.SETFL, @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
     const pid: i32 = @intCast(forked);
     // Here as well as in the child: whichever runs first, the group is
     // there before anything is sent to it.
@@ -1230,10 +1293,11 @@ fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
     var status: i32 = 0;
     var cut_at: u64 = 0;
     var killed = false;
+    var open = true;
     while (true) {
         // A cut before the group was known sent it nothing; one after
-        // did (`onCut`), and the wait below returns for either. Once
-        // cut, the wait only looks, so the grace period can run out.
+        // did (`onCut`), and the wait below sees either. Once cut, the
+        // grace period runs out by the clock.
         const is_cut = cut.load(.seq_cst) != 0;
         if (is_cut and cut_at == 0) {
             cut_at = u.nowNs();
@@ -1244,26 +1308,171 @@ fn inTree(root_path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) bool {
             killed = true;
             _ = signalGroup(pid, @backingInt(linux.SIG.KILL));
         }
-        const rc = linux.wait4(pid, &status, if (is_cut) linux.W.NOHANG else 0, null);
+        if (open) open = drain(from);
+        const rc = linux.wait4(pid, &status, linux.W.NOHANG, null);
         if (linux.errno(rc) == .INTR) continue;
         if (linux.errno(rc) != .SUCCESS) {
             u.complain("userland: wait", name, rc);
             endGroup(pid, name);
+            _ = drain(from);
+            takeEnd();
             return false;
         }
         if (rc != 0) break;
-        u.sleepNs(20 * std.time.ns_per_ms);
+        // Until it says more or the clock is up (a signal ends it too).
+        if (open) {
+            var fds = [_]linux.pollfd{.{ .fd = from, .events = linux.POLL.IN, .revents = 0 }};
+            _ = linux.poll(&fds, 1, 20);
+        } else u.sleepNs(20 * std.time.ns_per_ms);
     }
     endGroup(pid, name);
+    _ = drain(from);
+    takeEnd();
     if (cut.load(.seq_cst) != 0) return false;
     const bits: u32 = @bitCast(status);
     if (bits & 0x7f != 0) {
         u.print(2, "userland: {s} in the tree was ended by signal {d}\n", .{ name, bits & 0x7f });
+        showTail(root_path);
         return false;
     }
     const code = (bits >> 8) & 0xff;
-    if (code != 0) u.print(2, "userland: {s} in the tree ended with status {d}\n", .{ name, code });
+    if (code != 0) {
+        u.print(2, "userland: {s} in the tree ended with status {d}\n", .{ name, code });
+        showTail(root_path);
+    }
     return code == 0;
+}
+
+// What the tree's programs say.
+
+/// Where it goes: a file of the tree, the one `debootstrap` leaves its
+/// own log as when it is done (`var/log/bootstrap.log`). For the seed's
+/// packages `dpkg` says some 700 lines, the warnings of the forced
+/// order among them; the terminal gets a line for each package unpacked
+/// and set up, this program's own lines (which go into the file too),
+/// and at the end how much was said and where. A program that fails
+/// shows the last lines it said, and names the file.
+const LOG = "var/log/bootstrap.log";
+/// The longest line looked at for a package's name, and how much of
+/// the end of a program's output is kept to show when it fails.
+const LINE_MAX = 512;
+const TAIL_MAX = 4096;
+const TAIL_LINES = 12;
+
+var output: struct {
+    /// The file (-1: none, and all of it goes to the terminal).
+    log: i32 = -1,
+    lines: u64 = 0,
+    warnings: u64 = 0,
+    set_up: u64 = 0,
+    /// The line being read, as far as `LINE_MAX`.
+    line: [LINE_MAX]u8 = undefined,
+    line_len: usize = 0,
+    /// The last bytes the program that runs now said.
+    tail: [TAIL_MAX]u8 = undefined,
+    tail_len: usize = 0,
+} = .{};
+
+/// The tree's log, opened to be added to (made if it is not there).
+/// Without it, what the programs say goes to the terminal as it is.
+fn openLog(root: i32) void {
+    output.lines = 0;
+    output.warnings = 0;
+    output.set_up = 0;
+    if (!makePath(root, "var/log")) return;
+    const rc = linux.openat(root, LOG, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .NOFOLLOW = true, .CLOEXEC = true }, 0o644);
+    if (linux.errno(rc) != .SUCCESS) {
+        u.complain("userland", LOG, rc);
+        u.print(2, "userland: what the tree's programs say goes to the terminal instead\n", .{});
+        return;
+    }
+    output.log = @intCast(rc);
+}
+
+fn closeLog() void {
+    if (output.log < 0) return;
+    _ = linux.close(output.log);
+    output.log = -1;
+}
+
+/// A line of this program's own: on the terminal, and in the log, so
+/// that the log says which run each of its parts is of.
+fn step(comptime fmt: []const u8, args: anytype) void {
+    u.print(1, fmt, args);
+    if (output.log >= 0) u.print(@intCast(output.log), fmt, args);
+}
+
+/// Everything there is to read from `fd` now; false once it is at its
+/// end (every writer gone).
+fn drain(fd: i32) bool {
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const rc = linux.read(fd, &buf, buf.len);
+        switch (linux.errno(rc)) {
+            .SUCCESS => if (rc == 0) return false else take(buf[0..rc]),
+            .INTR => {},
+            else => return true, // EAGAIN: nothing more now
+        }
+    }
+}
+
+/// What a program in the tree said: into the log whole, kept for a
+/// failure to show, and read line by line (`takeLine`).
+fn take(bytes: []const u8) void {
+    if (output.log >= 0) {
+        _ = u.writeAll(@intCast(output.log), bytes);
+    } else _ = u.writeAll(1, bytes);
+    if (bytes.len >= TAIL_MAX) {
+        @memcpy(&output.tail, bytes[bytes.len - TAIL_MAX ..]);
+        output.tail_len = TAIL_MAX;
+    } else {
+        const keep = @min(output.tail_len, TAIL_MAX - bytes.len);
+        std.mem.copyForwards(u8, output.tail[0..keep], output.tail[output.tail_len - keep .. output.tail_len]);
+        @memcpy(output.tail[keep..][0..bytes.len], bytes);
+        output.tail_len = keep + bytes.len;
+    }
+    for (bytes) |c| {
+        if (c == '\n') {
+            takeLine(output.line[0..output.line_len]);
+            output.line_len = 0;
+        } else if (output.line_len < LINE_MAX) {
+            output.line[output.line_len] = c;
+            output.line_len += 1;
+        }
+    }
+}
+
+/// A last line without its newline, when the program is done.
+fn takeEnd() void {
+    if (output.line_len == 0) return;
+    takeLine(output.line[0..output.line_len]);
+    output.line_len = 0;
+}
+
+/// One line a program said: counted, and where it is dpkg's word that a
+/// package is unpacked or set up, a line on the terminal with the
+/// package's name and version.
+fn takeLine(line: []const u8) void {
+    output.lines += 1;
+    if (std.mem.indexOf(u8, line, "warning:") != null) output.warnings += 1;
+    if (output.log < 0) return; // the line is on the terminal already
+    const p = deb.progress(line) orelse return;
+    if (p.kind == .setting_up) output.set_up += 1;
+    u.print(1, "userland: {s} {s}\n", .{ if (p.kind == .setting_up) "setting up" else "unpacking", p.what });
+}
+
+/// The last lines the program that failed said, and where the rest is.
+fn showTail(root_path: [*:0]const u8) void {
+    if (output.log < 0) return; // all of it is on the terminal already
+    const text = deb.lastLines(output.tail[0..output.tail_len], TAIL_LINES, output.tail_len == TAIL_MAX);
+    const tree = std.mem.trimEnd(u8, u.span(root_path), "/");
+    if (text.len == 0) {
+        u.print(2, "userland: it said nothing (what the others said is in {s}/{s})\n", .{ tree, LOG });
+        return;
+    }
+    u.print(2, "userland: what it said is in {s}/{s}; its last lines:\n", .{ tree, LOG });
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| u.print(2, "  {s}\n", .{line});
 }
 
 /// `dpkg`'s entry in its database while that is empty, and its (empty)

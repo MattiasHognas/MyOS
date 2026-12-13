@@ -731,6 +731,9 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // was made for.
     tests.root_module.addAnonymousImport("archive_list", .{ .root_source_file = b.path("tools/archive/packages.list") });
     tests.root_module.addAnonymousImport("archive_names", .{ .root_source_file = b.path("tools/archive/names.txt") });
+    // And the newer versions of the seed's packages it has.
+    tests.root_module.addAnonymousImport("archive_updates", .{ .root_source_file = b.path("tools/archive/updates.list") });
+    tests.root_module.addAnonymousImport("archive_updates_names", .{ .root_source_file = b.path("tools/archive/updates.txt") });
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);

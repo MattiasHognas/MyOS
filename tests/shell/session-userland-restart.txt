@@ -1,0 +1,27 @@
+# Typed in the "userland" scenario's boot after the one into the
+# installed Debian, where there is an archive of Debian's own packages
+# (scripts/test-qemu.sh): the same disk, the machine started again.
+# What apt installed there is there after the restart: dpkg finds every
+# package installed and nothing half done, libc6 at the version it was
+# upgraded to, and the programs run: curl, python3, sshd with its
+# configuration, git with the repository made before the restart. Then
+# a removal: git, with apt, which takes its files away and keeps its
+# configuration files, as `remove` does; dpkg's database whole after
+# it. Then what session-userland-mark.txt does (Debian marked to be
+# removed), put in at the line #mark.
+readlink /bin/sh
+dpkg --audit; echo restart-audit=$?
+echo restart-packages $(dpkg -l | grep -c '^ii')
+echo restart-libc6 $(dpkg-query -W -f '${Version}' libc6)
+curl --version | head -1 | cut -d' ' -f1
+python3 -c 'print("python after the restart", 6 * 7)'
+mkdir -p /run/sshd; /usr/sbin/sshd -t; echo restart-sshd=$?
+echo restart-git $(git -C /var/tmp/repo log --format=%s) $(cat /var/tmp/repo/file)
+apt-get remove -y -qq git >/tmp/remove-git.log 2>&1; s=$?; [ $s = 0 ] || grep -m10 '^[EW]:' /tmp/remove-git.log; echo git-removed=$s
+ls /usr/bin/git
+echo git-status $(dpkg-query -W -f '${Status}' git)
+echo after-removal $(dpkg -l | grep -c '^ii')
+dpkg --audit; echo removal-audit=$?
+#mark
+sync
+exit

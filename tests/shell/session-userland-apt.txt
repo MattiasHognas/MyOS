@@ -27,8 +27,25 @@
 # `test-uid-permissions` (what the bus lets each user do), every case
 # passing or skipped by the test itself. Then GLib's watch of a child
 # (`/fixtures/glib-child-watch`, with the GLib the install brought): a
-# pidfd, and no SIGCHLD handler. If the install fails, what its http method said of the first
-# fetches that failed is printed (`Debug::pkgAcquire::Worker`): apt
+# pidfd, and no SIGCHLD handler. Then a package with a service,
+# openssh-server, with systemd and dbus it brought: its user made and
+# its configuration read (`sshd -G`); then, no systemd running, what
+# its units do: the host keys made (sshd-keygen.service's `ssh-keygen
+# -A`: the package's own script makes none under MyOS, not yet known
+# why, see docs/todo.md; the line before it prints how many there
+# are, and again after `dpkg-reconfigure`), the configuration accepted,
+# and
+# the daemon started on a port of its own, where `ssh-keyscan` gets
+# the host's key from it (what both said shown if it does not); and
+# one with many files, git: a repository made, committed to, cloned,
+# committed to in the clone and pulled back. Then the C library itself:
+# trixie at a later snapshot (the archive's debian-later/, after the
+# point release 13.8) added to the sources, its signature and validity
+# checked as the first's, libc6 and libc-bin upgraded to its newer
+# version under the programs that run (a `sleep` started before lives
+# on after it), then installed again the same way, and dpkg finds
+# nothing half done. If the install fails, what its http method said
+# of the first fetches that failed is printed (`Debug::pkgAcquire::Worker`): apt
 # tries an address that failed once never again in that run, so its
 # own errors after the first say only "Unable to connect".
 echo 'deb http://10.0.2.2:@PORT@/file/debian-changed trixie main' >/tmp/changed.list
@@ -83,4 +100,25 @@ grep -E '^ok [0-9]+ /(creds|processid)$' /tmp/dbus-daemon.tap; echo dbus-daemon 
 D=/usr/lib/dbus-1.0/installed-tests/dbus; DBUS_TEST_EXEC=$D DBUS_TEST_DATA=$D/data $D/test-uid-permissions --tap >/tmp/dbus-uid.tap 2>&1; echo dbus-uid-test=$?
 echo dbus-uid ok $(grep -c '^ok ' /tmp/dbus-uid.tap) not-ok $(grep -c '^not ok' /tmp/dbus-uid.tap); grep -E '^(not ok|Bail out)' /tmp/dbus-uid.tap
 /fixtures/glib-child-watch; echo glib-child-watch=$?
+echo service-packages $(dpkg -l openssh-server systemd dbus | grep -c '^ii'); id -u sshd >/dev/null; echo sshd-user=$?
+/usr/sbin/sshd -G >/tmp/sshd-G.txt 2>&1; echo sshd-G=$? hostkeys $(grep -ci '^hostkey /etc/ssh/' /tmp/sshd-G.txt); head -3 /tmp/sshd-G.txt
+echo postinst-keys $(ls /etc/ssh | grep -c "^ssh_host_.*_key$"); DEBIAN_FRONTEND=noninteractive dpkg-reconfigure openssh-server >/tmp/reconfigure.log 2>&1; echo reconfigure=$? keys $(ls /etc/ssh | grep -c "^ssh_host_.*_key$"); grep -m8 -i -e creat -e error -e warn -e sshd /tmp/reconfigure.log
+ssh-keygen -A; echo sshd-keygen=$?; mkdir -p /run/sshd; /usr/sbin/sshd -t; echo sshd-config=$?
+/usr/sbin/sshd -p 2222 -o ListenAddress=127.0.0.1 -o LogLevel=DEBUG1 -E /tmp/sshd.log; echo sshd-started=$?
+ssh-keyscan -p 2222 -t ed25519 127.0.0.1 >/tmp/keyscan.out 2>/tmp/keyscan.log; k=$?; grep -v "^#" /tmp/keyscan.out | cut -d" " -f2,3 >/tmp/scanned; cut -d" " -f1,2 /etc/ssh/ssh_host_ed25519_key.pub >/tmp/own-key; cmp -s /tmp/scanned /tmp/own-key; r=$?; [ $r = 0 ] || { echo keyscan=$k; cat /tmp/keyscan.out /tmp/keyscan.log /tmp/own-key; tail -25 /tmp/sshd.log; }; echo sshd-answers=$r
+kill $(cat /run/sshd.pid); echo sshd-ended=$?
+echo git-files $(dpkg -L git | wc -l)
+git init -q -b main /var/tmp/repo && echo one >/var/tmp/repo/file && git -C /var/tmp/repo add file && git -C /var/tmp/repo -c user.name=tester -c user.email=tester@myos commit -qm first; echo git-commit=$?
+git clone -q /var/tmp/repo /var/tmp/clone; echo git-clone=$?
+echo two >>/var/tmp/clone/file && git -C /var/tmp/clone -c user.name=tester -c user.email=tester@myos commit -qam second; echo git-second=$?
+git -C /var/tmp/repo pull -q --ff-only /var/tmp/clone main; echo git-pull=$?
+echo git-log $(git -C /var/tmp/repo log --format=%s) $(cat /var/tmp/repo/file); git -C /var/tmp/repo fsck --no-progress; echo git-fsck=$?
+echo 'deb http://10.0.2.2:@PORT@/file/debian-later trixie main' >>/tmp/debian.list
+apt-get update >/tmp/updates-update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/updates-update.log; echo updates-update=$s
+sleep 900 & sleeper=$!; echo libc6-before $(dpkg-query -W -f '${Version}' libc6)
+apt-get install -y -qq --only-upgrade libc6 libc-bin >/tmp/libc6.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 '^[EW]:' /tmp/libc6.log; echo libc6-upgrade=$s
+echo libc6-after $(dpkg-query -W -f '${Version}' libc6) $(dpkg-query -W -f '${Version}' libc-bin)
+kill -0 $sleeper && echo sleeper-lives; python3 -c 'print("python on the new libc6", 6 * 7)'
+apt-get install -y -qq --reinstall libc6 >/tmp/libc6-again.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 '^[EW]:' /tmp/libc6-again.log; echo libc6-reinstall=$s
+kill -0 $sleeper && echo sleeper-lives-again; kill $sleeper; dpkg --audit; echo libc6-audit=$?
 unset APT_CONFIG

@@ -17,7 +17,8 @@ name: Seed
 # It makes a second thing the same way, kept and pinned the same way and
 # not published either: the archive, a part of Debian's own archive at
 # the seed's snapshot (its signed InRelease, its index, and the packages
-# of tools/archive/packages.list), which the QEMU scenario `userland`
+# of tools/archive/packages.list, and from a later snapshot those of
+# tools/archive/updates.list), which the QEMU scenario `userland`
 # serves to the `apt` of the Debian it installed (tools/archive/make.sh;
 # docs/development.md, "The archive"). It is the artifact archive-<the
 # first 12 digits of its SHA-256>, with archive.tar and SHA256SUMS, taken
@@ -36,7 +37,7 @@ name: Seed
 # be done, and if it differs it is pinned by a commit.
 on:
   pull_request:
-    paths: [tools/seed/make.sh, tools/archive/make.sh, tools/archive/packages.list]
+    paths: [tools/seed/make.sh, tools/archive/make.sh, tools/archive/packages.list, tools/archive/updates.list]
   workflow_dispatch:
 
 permissions:

@@ -2,7 +2,9 @@
 # the host serves it (the QEMU scenario `userland`, its boot into the
 # installed Debian; tests/shell/session-userland-apt.txt names the same).
 # tools/archive/packages.list is made from these: what they need beyond
-# the seed's packages, themselves included.
+# the seed's packages, themselves included. openssh-server (a package
+# with a service, which brings systemd) and git (one with many files)
+# since 2026-12-13.
 curl
 ca-certificates
 man-db
@@ -13,3 +15,5 @@ sudo
 dbus-daemon
 dbus-tests
 libglib2.0-0t64
+openssh-server
+git

@@ -1,0 +1,7 @@
+# The packages of the archive CI's apt is served that are newer versions of the
+# seed's (tools/archive/make.sh): tools/archive/updates.txt, from the Packages
+# index of trixie at a later snapshot, the first with trixie's point release
+# 13.8. Made by tools/userland-list; not edited by hand.
+archive http://snapshot.debian.org/archive/debian/20261121T093758Z/
+libc6 2.41-12+deb13u5 2850108 b59b0625cd1a791375d40dab23a4d5d3d0641e3d0a773501becdc3725b7f99cf pool/main/g/glibc/libc6_2.41-12+deb13u5_amd64.deb
+libc-bin 2.41-12+deb13u5 638876 f30ee7381a9c6a3936165259bcd58e65f4b288e351606d200c8435724c5876dd pool/main/g/glibc/libc-bin_2.41-12+deb13u5_amd64.deb

@@ -21,8 +21,7 @@ needed*.
 
 - A file is an object, not its path (FS-52, FS-111, FS-112, FS-122, FS-113)
 - `dpkg` and `apt` on that tree (PROG-1)
-- Debian installed from MyOS's prompt (PROG-19)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-106, FS-54, FS-56, FS-57)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
 - The desktop's groundwork (DESK-2)
@@ -370,30 +369,6 @@ Next free id: FS-124
   call), once the lock is not what it costs.
   - *Done when*: `native_seq_write` is within twice Linux's with one
     copy and with four, measured before and after.
-- [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
-  parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
-  Linux's (3.5/9.8/20.6 µs against 2.9/3.2/3.6) and `native_unlink`
-  0.78/1.71/3.58 (2.0/4.7/12.2 µs against 2.5/2.8/3.4), on 2026-12-10
-  after FS-2. FS-2 brought them down from 1.23/4.14/9.70 and
-  0.67/1.49/3.98: a commit lets changes in while it waits for the
-  device, a file is made with its mode in one change, and the kernel's
-  mutex and reader-writer lock spin as Linux's do. What is left is that
-  every change takes the whole tree and its readers take turns with it:
-  with 4 copies the tree's readers slept 91 000 times a run waiting for
-  its writers, and changes waited 27 000 times for readers to leave; the
-  profile is a fifth idle and a fifth spinning. The plan, in
-  [filesystem](filesystem.md#locking-in-the-kernel) ("What changes
-  taking turns costs"): first readers of the tree under a grace period
-  with no lock, as Linux's RCU-walk (nodes never written in place once
-  a reader can reach them, a new root published by a change, the nodes
-  it replaced freed after a grace period, a reader that needs the disk
-  walking again with `tree` shared); then room and counts without the
-  transaction's lock, the path and buffers per change, a lock per node
-  of the tree as btrfs's, a lock per directory, and `change` shared.
-  Each step measured.
-  - *Done when*: `native_create` and `native_unlink` are within twice
-    Linux's with 1, 2 and 4 copies, and the install of Debian measured
-    in `docs/development.md` (FS-102) is too.
 - [ ] **FS-105 A change through the overlay asks its top layer by
   handle, not by path**: after FS-104, `rename` in the install of
   Debian takes some 53 k TSC cycles a call, `link` 68-95 k, `unlink`
@@ -479,6 +454,43 @@ Next free id: FS-124
 
 *When needed*
 
+- [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
+  parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
+  Linux's (3.5/9.8/20.6 µs against 2.9/3.2/3.6) and `native_unlink`
+  0.78/1.71/3.58 (2.0/4.7/12.2 µs against 2.5/2.8/3.4), on 2026-12-10
+  after FS-2. FS-2 brought them down from 1.23/4.14/9.70 and
+  0.67/1.49/3.98: a commit lets changes in while it waits for the
+  device, a file is made with its mode in one change, and the kernel's
+  mutex and reader-writer lock spin as Linux's do. What is left is that
+  every change takes the whole tree and its readers take turns with it:
+  with 4 copies the tree's readers slept 91 000 times a run waiting for
+  its writers, and changes waited 27 000 times for readers to leave; the
+  profile is a fifth idle and a fifth spinning. The plan, in
+  [filesystem](filesystem.md#locking-in-the-kernel) ("What changes
+  taking turns costs"): first readers of the tree under a grace period
+  with no lock, as Linux's RCU-walk (nodes never written in place once
+  a reader can reach them, a new root published by a change, the nodes
+  it replaced freed after a grace period, a reader that needs the disk
+  walking again with `tree` shared); then room and counts without the
+  transaction's lock, the path and buffers per change, a lock per node
+  of the tree as btrfs's, a lock per directory, and `change` shared.
+  Each step measured.
+  Tried on 2026-12-13 and set aside: the first step, built whole
+  (a change copies each node it changes, readers walk the published
+  root in a read section), is right and tested and slower. With 1/2/4
+  copies `native_create` went from 3.8/9.3/20.4 to 4.6/12.9/25.9 µs
+  and `native_unlink` from 1.8/4.3/12.2 to 2.3/6.1/15.5: a file made
+  and written copies 8 nodes (26 KB), an unlink 5 (14 KB), and changes
+  still take turns. `native_lookup` and `native_stat` did not move:
+  the caches of names and of inodes answer before the tree is reached.
+  A variant that lets readers in with no lock only between changes
+  (a change shuts them out, waits a grace period and changes in
+  place) measured 3.9/10.4/22.7 and 1.8/4.4/11.7, no gain either. So
+  the readers alone are not worth their copies: this is taken up again
+  with the steps that let changes run in parallel, measured together.
+  - *Done when*: `native_create` and `native_unlink` are within twice
+    Linux's with 1, 2 and 4 copies, and the install of Debian measured
+    in `docs/development.md` (FS-102) is too.
 - [ ] **FS-123 A held directory moved where its mount does not reach**:
   a directory held through a mount of a directory (a tree mounted from
   a volume) and moved, through the volume, out from under that
@@ -1620,7 +1632,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-45
+Next free id: PROG-46
 
 *Planned*
 
@@ -1657,42 +1669,30 @@ Next free id: PROG-45
   `userland` has `apt` itself fetch from the host: an archive of three
   tiny packages with its `Release` and `Packages`, from which `apt-get`
   updates, installs by name with a dependency and a script, upgrades,
-  removes and purges; and, since 2026-12-09, from a part of Debian's
-  own archive at the seed's snapshot that the host serves (the archive,
+  removes and purges; and from a part of Debian's own archive at the
+  seed's snapshot that the host serves (the archive,
   [development](development.md#the-archive-debians-own-packages-for-cis-apt)):
   `apt-get update` with Debian's signature checked (and refused where
-  the signed file was changed), `curl`, `ca-certificates`, `man-db`,
-  `python3-minimal`, `openssh-client` and `vim-tiny` installed by name
-  with the 42 packages they need, each run, `curl` over TLS with the
-  certificates the package brought and the host's own added to them,
-  and `dpkg --audit` ([testing](testing.md)). Left:
-  - The scenario `apt`'s own packages in CI: a package with a service
-    and what it brings (`openssh-server`: `systemd` and `dbus`), one
-    with many files (`git`), `libc6` installed again under the running
-    programs, a removal, and all of it there after a restart. They are
-    not in the archive (the scenario `apt` fetches them from Debian's
-    snapshot, by hand), and `userland`'s boot after the one that
-    installs removes Debian. What it would be: `openssh-server` and
-    `git` in `tools/archive/names.txt` and `tools/archive/packages.list`
-    made again (`tools/userland-list --needed-by`), the "Seed" workflow
-    run on `main` and the new `archive.sha256` pinned; `libc6` is one
-    of the seed's 69, which the archive leaves out, so its `.deb` has
-    to be put in the archive's `pool/` beside them (the tool names only
-    what the seed has not), or the one `tools/seed-debs` makes again
-    taken instead, which is not Debian's file; then the session's lines
-    (`apt-get install`, `apt-get install --reinstall libc6`, an
-    `apt-get remove`) and a boot into Debian a second time, between
-    the fourth and the one that removes it, with the removal asked for
-    there. It changes what CI's runs cost. Decided 2026-12-10: yes; the
-    cost is accepted in the one job that runs `userland` with the
-    archive (ReleaseSafe's `others`, which is the one that fetches it),
-    and nowhere else. The archive's list changes only with my yes,
-    package by package.
-  - `apt upgrade` of `libc6` to a newer version: the snapshot has one
-    version (the session installs the same one again). It needs a
-    second, newer `libc6` (and `libc-bin`) in the archive with an index
-    that has it, signed: a later snapshot's, or trixie's updates
-    suite's, beside the seed's, which changes what the archive is.
+  the signed file was changed), the packages of
+  `tools/archive/names.txt` installed by name with what they need, each
+  run; since 2026-12-13 among them a package with a service
+  (`openssh-server`, with `systemd` and `dbus`: `sshd` started and
+  answering) and one with many files (`git`: a repository committed
+  to, cloned and pulled), `libc6` and `libc-bin` upgraded under the
+  running programs from trixie at a later snapshot (the first after
+  the point release 13.8) and installed again, and a boot after it
+  where all of it is there and `git` is removed with `apt` ([testing](testing.md)). Left:
+  - The archive with those packages pinned, so that CI runs them.
+    `tools/archive/archive.sha256` says `none` until then. After the
+    merge: start the "Seed" workflow by hand on `main` (Actions, "Seed",
+    "Run workflow", or `gh workflow run seed.yml --ref main`); when it
+    is green, take the archive's SHA-256 from its summary (or from its
+    artifact `archive-<first 12 digits>`), check it is
+    `387c7217a8c6e828c5a2be64a433d39f636357d70e165a6d6b4ddc9d04f91e56`,
+    the bytes `tools/archive/make.sh` makes every time (made here twice,
+    2026-12-13), and put it as the last line of
+    `tools/archive/archive.sha256` in place of `none`, by a commit; the
+    CI run of that commit then runs the scenario `userland` against it.
   - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
     `tests/fixtures/sysroot/`; what is left of `tools/add-glibc`,
     retired 2026-12-09) goes when the cases that use it (the kernel
@@ -1709,43 +1709,29 @@ Next free id: PROG-45
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - *Done when*: in QEMU, against a
-    pinned snapshot of the archive served by the host, `apt update`,
-    `apt install` of a list of packages (curl first; then ones with
-    install scripts, with many files and with a service), `apt remove`
-    and `apt upgrade` of `libc6` itself all end well, each installed
-    program is run and does its work, `dpkg --audit` finds nothing,
-    all of it is there after a restart, and CI runs it.
-- [ ] **PROG-19 Debian installed from MyOS's prompt, what is left**:
-  `userland install debian` (`app/bin/userland.zig`) brings Debian's
-  smallest tree (the seed's packages, `tools/seed/packages.txt`) from
-  Debian's own archive and makes it the userland of the next boot: the
-  packages fetched and checked, unpacked, installed and configured by
-  Debian's own `dpkg` in the tree, apt's sources written, the volume's
-  link made ([development](development.md#debian-from-the-prompt);
-  decided 2026-12-08 and 2026-12-09, [decisions](decisions.md)). The
-  QEMU scenario `userland` runs all of it in CI against the seed's
-  packages made into `.deb` files again, with a run cut off (what a
-  script started in a session of its own ended too) and gone on with,
-  and one stopped with Ctrl+Z, and `debian`, run by hand, against
-  Debian's archive itself ([testing](testing.md)). Left:
-  - The packages stay in the tree's `var/cache/apt/archives` (29 MiB)
-    once they are installed, for `apt clean` to remove: decide whether
-    the command removes them when the link is made.
-  - What it says: `dpkg`'s own lines, some 700 of them, with the
-    warnings of the forced order (as `debootstrap` hides in a log).
-    A line for each package and the rest in a file of the tree, when
-    the prompt is used by more than me.
-  - *Done when*: each point above is done or decided against. (CI's
-    case has `apt install` bring packages in from a served copy of
-    Debian's own after the restart, 2026-12-09.)
+  - *Done when*: the scenario `userland` runs all of the above in CI
+    against the pinned archive, and the tests' own C library is
+    decided on.
+- [ ] **PROG-45 openssh-server's own script makes no host keys**: on
+  Debian, configuring `openssh-server` makes its three host keys
+  (`create_keys` in its postinst, from the `HostKey` lines
+  `sshd -G` gives). Under MyOS it makes none, said nothing, and ended
+  with status 0, and `dpkg-reconfigure openssh-server` makes none either
+  (2026-12-13), while `sshd -G` from the shell gives the three lines and
+  `ssh-keygen -A` makes them; the scenario `userland` makes them with
+  `ssh-keygen -A` (as the package's `sshd-keygen.service` does) and
+  prints both counts. Find which step of the script comes out otherwise
+  under MyOS (debconf's frontend around it, the `sed` of `sshd -G`, the
+  pipe) and fix that.
+  - *Done when*: the scenario's `postinst-keys` line says 3 and its own
+    `ssh-keygen -A` is gone.
 - [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
   a second seed with the compositor, a terminal, fonts, Mesa and the
   session's parts, booting into a window; it is also what CI's desktop
   cases run on. (To look at again before it is begun, 2026-12-08: with
   the release's ISO MyOS alone (0.2), this is either the one ISO that does
   carry a userland, for a session without a network, or it goes and
-  the desktop is `apt install` after PROG-19.) In a live session the seed is mounted read-only as an
+  the desktop is `apt install` after `userland install debian`.) In a live session the seed is mounted read-only as an
   EROFS image compressed with LZ4 under the changes, which are kept in
   memory (one more of the overlay's layers), and is copied to the state volume only when
   MyOS is installed (`myos-install`).
