@@ -111,13 +111,15 @@ make_seed_archive() {
 # archive`): Debian's own InRelease and index of the seed's snapshot and
 # the packages of tools/archive/packages.list, byte for byte, unpacked
 # beside them in $1 as debian/, for the `apt` of the installed Debian
-# (`deb http://host/file/debian trixie main`). And debian-changed/ with
+# (`deb http://host/file/debian trixie main`); and debian-later/, the
+# same of a later snapshot with the newer versions of the seed's
+# packages (tools/archive/updates.list). And debian-changed/ with
 # that InRelease alone, one letter of it another: what `apt` must refuse.
 # Nothing of it leaves this machine. False without the archive.
 make_debian_archive() {
     local tar="${MYOS_ARCHIVE:-zig-out/archive/archive.tar}"
     [[ -f "$tar" ]] || return 1
-    tar -xf "$tar" -C "$1" debian || return 1
+    tar -xf "$tar" -C "$1" debian debian-later || return 1
     mkdir -p "$1/debian-changed/dists/trixie"
     sed '0,/^Suite: stable$/s//Suite: stabel/' "$1/debian/dists/trixie/InRelease" >"$1/debian-changed/dists/trixie/InRelease"
     ! cmp -s "$1/debian/dists/trixie/InRelease" "$1/debian-changed/dists/trixie/InRelease"

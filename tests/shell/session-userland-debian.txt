@@ -25,9 +25,14 @@
 # gone with its configuration file as no longer needed; where there is an
 # archive of Debian's own packages, what session-userland-apt.txt does
 # with it, put in at the line #debian-archive; and `userland`
-# says there is nothing to install here.
+# says there is nothing to install here. Then, where there is no such
+# archive, what session-userland-mark.txt does (Debian marked to be
+# removed), put in at the line #mark; with the archive that is done in
+# the boot after this one (session-userland-restart.txt).
 readlink /bin/sh
 dpkg --audit; echo audit=$?
+echo apt-cache: $(ls -A /var/cache/apt) / archives: $(ls -A /var/cache/apt/archives) / partial: $(ls -A /var/cache/apt/archives/partial | wc -l)
+echo bootstrap-log $(grep -c "^Setting up " /var/log/bootstrap.log) $(grep -cx the-session-hook-fails /var/log/bootstrap.log) $(grep -c "subprocess was interrupted" /var/log/bootstrap.log)
 echo installed-packages $(dpkg -l | grep -c '^ii') of $(dpkg -l | grep -c '^[a-z][a-zA-Z] ')
 grep '^deb' /etc/apt/sources.list
 ls /usr/sbin/policy-rc.d /usr/sbin/start-stop-daemon.REAL
@@ -63,17 +68,6 @@ echo known=$(dpkg-query -W delta epsilon 2>/dev/null | grep -c .)
 unset APT_CONFIG
 #debian-archive
 userland install debian; echo userland=$?
-echo written-under-debian > /root/from-debian
-echo the-trees > /etc/debian-own-file
-userland remove debian
-#until Delete it? [y/N]
-\x6e
-\x0d
-echo declined=$?
-ls /var/lib/myos/userland.remove
-userland remove debian --yes; echo marked=$?
-ls /var/lib/myos/userland.remove
-userland remove debian --yes; echo marked-again=$?
-dpkg --audit; echo audit-after=$?
+#mark
 sync
 exit

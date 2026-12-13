@@ -402,3 +402,49 @@ pub fn sourcesList(buf: []u8, archive: []const u8) error{NoSpaceLeft}![]const u8
         \\
     , .{ a, SUITE, SUITE, SUITE, SUITE });
 }
+
+// What `dpkg` says in the tree: kept in a file of the tree, with a line
+// on the terminal for each package (`userland`'s `takeLine`).
+
+/// A line of `dpkg`'s that says a package is unpacked or set up.
+pub const Progress = struct {
+    kind: enum { unpacking, setting_up },
+    /// The package and its version, as `dpkg` names them:
+    /// `libc6:amd64 (2.41-12)`.
+    what: []const u8,
+};
+
+/// Which of the two a line of `dpkg`'s is, if either: "Unpacking
+/// libc6:amd64 (2.41-12) ...", "Unpacking libc6:amd64 (2.41-12) over
+/// (2.41-11) ...", "Setting up libc6:amd64 (2.41-12) ...".
+pub fn progress(line: []const u8) ?Progress {
+    const kinds = [_]struct { word: []const u8, kind: @FieldType(Progress, "kind") }{
+        .{ .word = "Unpacking ", .kind = .unpacking },
+        .{ .word = "Setting up ", .kind = .setting_up },
+    };
+    for (kinds) |k| {
+        if (!std.mem.startsWith(u8, line, k.word)) continue;
+        const rest = line[k.word.len..];
+        const end = if (std.mem.indexOfScalar(u8, rest, ')')) |at| at + 1 else std.mem.indexOf(u8, rest, " ...") orelse rest.len;
+        if (end == 0) return null;
+        return .{ .kind = k.kind, .what = rest[0..end] };
+    }
+    return null;
+}
+
+/// The last `n` lines of `text` (without the newline after the last),
+/// what a failure shows of what a program said. `cut` says that `text`
+/// is the end of something longer: its first line, which may be the end
+/// of one, is then left out unless it is all there is.
+pub fn lastLines(text: []const u8, n: usize, cut: bool) []const u8 {
+    const t = std.mem.trimEnd(u8, text, "\n");
+    var start = t.len;
+    var lines: usize = 0;
+    while (start > 0 and lines < n) : (lines += 1) {
+        start = if (std.mem.lastIndexOfScalar(u8, t[0 .. start - 1], '\n')) |at| at + 1 else 0;
+    }
+    if (start == 0 and cut) {
+        if (std.mem.indexOfScalar(u8, t, '\n')) |at| start = at + 1;
+    }
+    return t[start..];
+}

@@ -135,7 +135,36 @@ A decision that is changed is changed here too, with the date and why.
     pull in newer versions of what was just checked and installed,
     and what the tests install would change under them) and over both
     in force (`apt` takes the newer of the two, which is the same
-    thing).
+    thing). Looked at again 2026-12-13 and kept: the frozen snapshot
+    alone stays in force, and nothing follows Debian's current archive
+    by itself. An install is the same every time it is made, which is
+    what its tests and anyone repeating one rely on; and Debian is a
+    stepping stone to the desktop, removable whole, so the
+    upkeep of following a moving archive is not worth building into
+    it. The commented lines stay for whoever wants to follow it.
+  - What `userland install debian` takes on trust (decided 2026-12-09,
+    kept 2026-12-13): a list fetched from an address (`--list URL`)
+    is taken only with its own SHA-256 given (`--sha256 HEX`), which
+    the command refuses to go without. The list holds the checksum
+    every package is checked against and comes over plain HTTP, so
+    without that one checksum, fixed by whoever names the list, a
+    changed list would change what is installed with nothing to see.
+    The image's own list needs none: it is in the image.
+  - The packages are taken out of the tree's cache when the install
+    is done (decided 2026-12-13): `userland install debian` ends with
+    Debian's own `apt-get clean` in the tree, after the link is made,
+    which gives back the 29 MiB of `.deb` files `dpkg` installed from.
+    Not before the link: until then a second run goes on from what
+    the first fetched instead of fetching it again. One that fails
+    only says so.
+  - What `dpkg` says while it installs, some 700 lines of it with the
+    warnings of the forced order, goes to the tree's
+    `/var/log/bootstrap.log` (decided 2026-12-13), where `debootstrap`
+    leaves its own log; the terminal gets a line for each package
+    unpacked and set up, and how much was said and where. A program
+    of the tree that fails names the file and shows its last lines.
+    So the prompt is readable for anyone who uses it, and nothing of
+    what was said is lost.
   - The tree is the userland from the next boot, not at once (decided
     2026-12-09, with PROG-19): `userland install debian` ends by
     making the volume's link, says that Debian starts with the next
@@ -233,6 +262,22 @@ A decision that is changed is changed here too, with the date and why.
   are not installed there (`--no-install-recommends`): what a name
   needs is the list a tool can make from the index and `apt` can be
   held to, package for package.
+  - The archive's list changes only with my yes, package by package
+    (2026-12-10). Yes on 2026-12-13 to `openssh-server` (a package
+    with a service, which brings `systemd`), `git` (one with many
+    files) and a newer `libc6` (with `libc-bin`), with what they
+    need: 91 packages, 70.6 MiB packed. The seed's snapshot of trixie
+    has one version of each package, so the newer `libc6` comes from
+    trixie itself at a later snapshot: the first after the point
+    release 13.8 (2026-11-21), `20261121T093758Z`, the earliest where
+    trixie, trixie-updates or trixie-security has a `libc6` newer than
+    the seed's, and it is trixie's. Its own signed `InRelease` and
+    whole index (9.7 MiB) and the two packages are served beside the
+    first as a second tree (`debian-later/`). trixie's `Release` has
+    no Valid-Until, so `apt` checks it as it checks the first, with
+    nothing told to it; trixie-proposed-updates, where the version was
+    before, was not taken, as its Valid-Until is long past in every
+    snapshot and `apt` would have to be told to overlook that.
 
 ## Kernel
 

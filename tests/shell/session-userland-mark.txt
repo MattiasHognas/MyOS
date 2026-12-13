@@ -1,0 +1,20 @@
+# Typed in the "userland" scenario's last boot into the installed
+# Debian before it is removed (scripts/test-qemu.sh puts these lines in
+# at the line #mark: of session-userland-debian.txt, or of
+# session-userland-restart.txt where that boot is there): a file written
+# into /root and one into the tree's /etc; `userland remove debian`
+# under Debian, asked and answered n (nothing marked), then with --yes
+# (the mark written in the tree, nothing else changed) and once more
+# (marked already); dpkg's database whole after it.
+echo written-under-debian > /root/from-debian
+echo the-trees > /etc/debian-own-file
+userland remove debian
+#until Delete it? [y/N]
+\x6e
+\x0d
+echo declined=$?
+ls /var/lib/myos/userland.remove
+userland remove debian --yes; echo marked=$?
+ls /var/lib/myos/userland.remove
+userland remove debian --yes; echo marked-again=$?
+dpkg --audit; echo audit-after=$?

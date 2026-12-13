@@ -492,6 +492,47 @@ test "the archive apt is served in CI: its list holds what its names need beyond
     try expect(bytes < 64 << 20);
 }
 
+test "the archive's newer versions: each a package of the seed's, at another version, of a later snapshot" {
+    // tools/archive/updates.list, made from the index of a later
+    // snapshot of trixie by `userland-list` with the names and versions
+    // of tools/archive/updates.txt: the same packages in the same
+    // order, each one the seed has at another version, from a snapshot
+    // of the same archive later than the seed's, and none of them
+    // also in the packages the archive has for apt to install.
+    var l = deb.List.init(@embedFile("archive_updates"));
+    var names = std.mem.splitScalar(u8, @embedFile("archive_updates_names"), '\n');
+    const image = @embedFile("debian_list");
+    const archive = @embedFile("archive_list");
+    var n: usize = 0;
+    while (names.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const name = words.next().?;
+        const version = words.next().?;
+        const p = (try l.next()) orelse return error.TestExpectedEqual;
+        try expectEqualStrings(name, p.name);
+        try expectEqualStrings(version, p.version);
+        try expect(std.mem.startsWith(u8, p.path, "pool/main/"));
+        try expect(std.mem.endsWith(u8, p.fileName(), "_amd64.deb") or std.mem.endsWith(u8, p.fileName(), "_all.deb"));
+        const seed_one = deb.find(image, name) orelse return error.TestExpectedEqual;
+        try expect(!std.mem.eql(u8, seed_one.version, p.version));
+        try expectEqual(@as(?deb.Package, null), deb.find(archive, name));
+        n += 1;
+    }
+    try expectEqual(@as(?deb.Package, null), try l.next());
+    try expect(n != 0);
+    var seed_list = deb.List.init(image);
+    _ = try seed_list.next();
+    const seed_at = seed_list.archive.?;
+    const later_at = l.archive.?;
+    const snapshots = "http://snapshot.debian.org/archive/debian/";
+    try expect(std.mem.startsWith(u8, seed_at, snapshots));
+    try expect(std.mem.startsWith(u8, later_at, snapshots));
+    try expectEqual(seed_at.len, later_at.len);
+    try expect(std.mem.order(u8, later_at, seed_at) == .gt);
+}
+
 test "the list in the image: the pinned seed's packages, each at its version, in its order" {
     var names = std.mem.splitScalar(u8, @embedFile("seed_packages"), '\n');
     var l = deb.List.init(@embedFile("debian_list"));
@@ -562,6 +603,46 @@ test "what dpkg is given in the tree: the first packages, its own entry, apt's s
         try expect(text[text.len - 1] == '\n');
     }
     try expectError(error.NoSpaceLeft, deb.sourcesList(buf[0..64], "http://a/"));
+}
+
+test "what dpkg says: a line for each package unpacked and set up, the rest not" {
+    const unpacked = deb.progress("Unpacking libc6:amd64 (2.41-12+deb13u4) ...").?;
+    try expect(unpacked.kind == .unpacking);
+    try expectEqualStrings("libc6:amd64 (2.41-12+deb13u4)", unpacked.what);
+    // Over an older one: the new version is the one named.
+    const over = deb.progress("Unpacking libc6:amd64 (2.41-12+deb13u5) over (2.41-12+deb13u4) ...").?;
+    try expect(over.kind == .unpacking);
+    try expectEqualStrings("libc6:amd64 (2.41-12+deb13u5)", over.what);
+    const set_up = deb.progress("Setting up base-files (13.8+deb13u7) ...").?;
+    try expect(set_up.kind == .setting_up);
+    try expectEqualStrings("base-files (13.8+deb13u7)", set_up.what);
+    // No version: up to dpkg's dots.
+    try expectEqualStrings("odd", deb.progress("Setting up odd ...").?.what);
+    // dpkg's other lines, its warnings and a script's own are not.
+    for ([_][]const u8{
+        "Preparing to unpack .../libc6_2.41-12+deb13u4_amd64.deb ...",
+        "Selecting previously unselected package base-files.",
+        "dpkg: warning: 'ldconfig' not found in PATH or not executable",
+        "(Reading database ... 1234 files and directories currently installed.)",
+        "Processing triggers for libc-bin (2.41-12+deb13u4) ...",
+        "  Setting up an indented line of a script's",
+        "Setting up ",
+        "",
+    }) |line| try expect(deb.progress(line) == null);
+}
+
+test "what a failure shows of what a program said: its last lines" {
+    try expectEqualStrings("c\nd", deb.lastLines("a\nb\nc\nd\n", 2, false));
+    try expectEqualStrings("a\nb\nc\nd", deb.lastLines("a\nb\nc\nd", 10, false));
+    try expectEqualStrings("d", deb.lastLines("a\nb\nc\nd\n\n", 1, false));
+    try expectEqualStrings("", deb.lastLines("", 5, false));
+    try expectEqualStrings("", deb.lastLines("\n\n", 5, false));
+    // The end of something longer: its first line may be the end of a
+    // line, and is left out when it would be shown...
+    try expectEqualStrings("b\nc", deb.lastLines("of-a-line\nb\nc\n", 5, true));
+    // ...but not when the rest has fewer lines than asked for.
+    try expectEqualStrings("b\nc", deb.lastLines("a\nb\nc\n", 2, true));
+    try expectEqualStrings("only", deb.lastLines("only\n", 3, true));
 }
 
 /// The names of a tar archive's members (`bytes`, decompressed into a

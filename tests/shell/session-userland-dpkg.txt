@@ -20,6 +20,13 @@
 # /proc/mounts (nothing mounted in the tree) and no link; after the
 # second also no policy-rc.d.
 #
+# Then a run where dpkg fails: a hook of dpkg's (`pre-invoke`, put there
+# for this run and taken away after) says a word and ends with status 1
+# the first time dpkg runs. What dpkg says goes to the tree's
+# /var/log/bootstrap.log, not the terminal; the failure names that file
+# and shows its last lines, the hook's word among them, and the run ends
+# with status 1, the tree as it was.
+#
 # Then the run that does all of it, started in the background with what
 # it says in a file, and a second one beside it, which is refused (the
 # lock on the tree's cache), and a removal beside it, refused too. Both
@@ -35,8 +42,10 @@
 # foreground again, it goes on from what
 # is there (the cache checked, the tree not unpacked
 # again, dpkg passing over what it has installed): installed and
-# configured by Debian's own dpkg in the tree, apt's sources written,
-# and the volume's link made; MyOS's own root still (no dpkg there,
+# configured by Debian's own dpkg in the tree (a line for each package
+# on the terminal, and where the rest of what dpkg said is), apt's
+# sources written, the volume's link made, and the packages taken out of
+# the cache by Debian's `apt-get clean`; MyOS's own root still (no dpkg there,
 # nothing mounted in the tree); then once more, which has nothing to do.
 echo not-the-trees > /root/kept-file
 echo myos-own > /etc/myos-own-file
@@ -58,6 +67,10 @@ cat /proc/mounts
 ls /var/lib/myos/userlands/debian/usr/sbin/policy-rc.d
 ls /var/lib/myos/userlands/debian/usr/sbin/start-stop-daemon.REAL
 rm /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-cut /var/lib/myos/userlands/debian/tmp/session-cut-unpack /var/lib/myos/userlands/debian/tmp/session-cut-configure
+echo 'pre-invoke=if [ ! -e /tmp/session-failed ]; then : > /tmp/session-failed; echo the-session-hook-fails; exit 1; fi' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-fail
+userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list --sha256 @SEED_SHA@
+echo failed-status $?
+rm /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-fail /var/lib/myos/userlands/debian/tmp/session-failed
 echo 'pre-invoke=if [ ! -e /tmp/session-held ]; then : > /tmp/session-held; echo dpkg-holds-the-tree > /dev/console; fi; n=0; while [ ! -e /tmp/session-go ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done' > /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d/zz-session-hold
 userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/seed.list --sha256 @SEED_SHA@ > /tmp/third.log 2>&1 &
 #until dpkg-holds-the-tree

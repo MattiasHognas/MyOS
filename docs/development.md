@@ -2074,10 +2074,13 @@ holds it.
   `dists/trixie/main/binary-amd64/Packages.xz`, Debian's own index, all
   of it (9.7 MiB, some 70,000 packages), also under the name `apt` asks
   for (`by-hash/SHA256/<its checksum>`, a hard link); and in `pool/` the
-  `.deb` files of `tools/archive/packages.list`, byte for byte: 64
-  packages, 23.1 MiB. The seed's own 69 packages are not in it: the
-  scenario installs those from `.deb` files `tools/seed-debs` makes
-  again ([below](#debian-from-the-prompt)).
+  `.deb` files of `tools/archive/packages.list`, byte for byte. Below
+  `debian-later/` (since 2026-12-13) the same of trixie at a later
+  snapshot, `20261121T093758Z`, with the `.deb` files of
+  `tools/archive/updates.list`: the newer `libc6` and `libc-bin` the
+  scenario upgrades to. 91 packages, 51.8 MiB, and two indexes. The
+  seed's own 69 packages are not in it: the scenario installs those
+  from `.deb` files `tools/seed-debs` makes again ([below](#debian-from-the-prompt)).
 - **The whole index, not a part of it.** `InRelease` is signed and names
   the index by its checksum, and that is the chain `apt` checks with
   the keys the seed's `debian-archive-keyring` brought: the scenario's
@@ -2089,7 +2092,9 @@ holds it.
   asked for (`curl`, `ca-certificates`, `man-db`, `python3-minimal`,
   `openssh-client`, `vim-tiny`, and since 2026-12-10 `sudo`,
   `dbus-daemon`, `dbus-tests` and `libglib2.0-0t64`, which the
-  `userland` scenario runs `sudo` and D-Bus's own tests with), and `tools/archive/packages.list` is
+  `userland` scenario runs `sudo` and D-Bus's own tests with, and since
+  2026-12-13 `openssh-server`, a package with a service, which brings
+  `systemd`, and `git`, one with many files), and `tools/archive/packages.list` is
   what those need beyond the seed's packages, themselves included: made,
   never edited, by `tools/userland-list --needed-by`, which follows
   `Depends` and `Pre-Depends` through the index (not `Recommends`: the
@@ -2107,11 +2112,35 @@ holds it.
   which is a guess at what `apt` does. The scenario settles it: `apt`
   there must fetch every package of the archive once and ask for no
   other, so a list that is not `apt`'s own choice fails the case.
-- **Made** by `tools/archive/make.sh`: `InRelease` fetched and held to
-  the checksum the script has for it, the index to the checksum
-  `InRelease` has for it, each package to its size and checksum in the
-  list; then packed in name order with one time and no owner, so the
-  same bytes come every time (4 s here; it needs `curl`, `sha256sum`
+- **The newer versions** (since 2026-12-13): `tools/archive/updates.txt`
+  names, with their versions, the packages of the seed's that the
+  scenario upgrades (`libc6` and `libc-bin`, the C library under what
+  runs), and `tools/archive/updates.list` is made from it, never
+  edited, by `tools/userland-list` from the index of trixie at the
+  first snapshot after the point release 13.8 (its `InRelease` checked
+  against the checksum `tools/archive/make.sh` has for it, and its
+  signature with `gpgv` as for the image's list):
+
+  ```bash
+  later=http://snapshot.debian.org/archive/debian/20261121T093758Z
+  curl -fsSLO "$later/dists/trixie/main/binary-amd64/Packages.xz"
+  zig-out/bin/userland-list --comment "..." "$later" Packages.xz tools/archive/updates.txt \
+      >tools/archive/updates.list
+  ```
+
+  It is trixie's own, not trixie-proposed-updates' (where the version
+  was earlier, and trixie-updates and trixie-security had none newer):
+  trixie's `Release` has no Valid-Until, so `apt` checks it as it
+  checks the seed's, with nothing told to it ([decisions](decisions.md)).
+  What they need is the seed's already. The scenario adds that
+  snapshot to `apt`'s sources only after it has installed the rest, and
+  upgrades the two by name (`--only-upgrade`): the snapshot has newer
+  versions of other packages too, which are not in the archive.
+- **Made** by `tools/archive/make.sh`: each snapshot's `InRelease` fetched
+  and held to the checksum the script has for it, its index to the
+  checksum `InRelease` has for it, each package to its size and
+  checksum in its list; then packed in name order with one time and no owner, so the
+  same bytes come every time (8 s here, 2026-12-13; it needs `curl`, `sha256sum`
   and GNU `tar`, and asks the snapshot archive for nothing but those
   files, as plain `curl`). The "Seed" workflow runs it after the seed
   and keeps `archive.tar` as its run's artifact `archive-<the first 12
@@ -2132,9 +2161,10 @@ holds it.
   asks for: start "Seed" by hand on `main`. `MYOS_ARCHIVE=<tar>` names
   another, and `tools/archive/make.sh zig-out/archive` makes the real
   one on any host.
-- **Its size** (2026-12-10): `archive.tar` is 32.5 MiB (34,109,440
-  bytes), 64 packages, its SHA-256 `6b82d7f45f51...` each time it was
-  made here (25.9 MiB and 48 packages before).
+- **Its size** (2026-12-13): `archive.tar` is 70.6 MiB (74,076,160
+  bytes), 91 packages and two indexes, its SHA-256 `387c7217a8c6...`
+  each time it was made here (32.5 MiB and 64 packages before, 25.9 MiB and 48 before
+  that).
 
 ### Debian from the prompt
 
@@ -2148,16 +2178,25 @@ checks each against the SHA-256 the list has; it unpacks them into the
 userland tree `/var/lib/myos/userlands/debian` as `debootstrap`'s first
 stage does; Debian's own `dpkg` then installs and configures every one
 of them inside the tree, as `debootstrap`'s second stage; it writes the
-tree's `apt` sources, and makes the volume's link that names the tree
-the userland. The next boot is Debian's
+tree's `apt` sources, makes the volume's link that names the tree
+the userland, and takes the packages out of the cache with Debian's own
+`apt-get clean`. The next boot is Debian's
 ([decisions](decisions.md) has why not at once, and why those sources).
 
 ```
 $ userland install debian
 ...
+userland: setting up libc6:amd64 (2.41-12+deb13u4)
+...
+userland: dpkg installed and configured 69 packages in 4.709 s
+userland: what dpkg said, 604 lines (72 of them warnings, 69 packages set up), is in /var/lib/myos/userlands/debian/var/log/bootstrap.log
+userland: apt-get clean: the installed packages taken out of var/cache/apt/archives
 userland: Debian is installed: 69 packages, by its own dpkg, in /var/lib/myos/userlands/debian. It is the userland from the next boot on (/var/lib/myos/userland -> userlands/debian): what runs now, this prompt too, stays MyOS's own until then. `reboot` starts it.
 $ reboot
 ```
+
+(The numbers are those of the scenario `userland` with KVM, the
+seed's packages made again, 2026-12-13.)
 
 - **The list**, `app/userlands/debian.list`: comment lines, one
   `archive <URL>` line, then a line for each package, in the order they
@@ -2251,6 +2290,19 @@ $ reboot
      nothing; then `dpkg --configure --pending --force-configure-any
      --force-depends`; then both as they were.
 
+  What the programs of the tree say (`dpkg`'s own lines, some 700 of
+  them for Debian's own packages and 604 for the seed's made again, 72
+  of those warnings of the forced order, 2026-12-13)
+  goes to the tree's `var/log/bootstrap.log`, where `debootstrap` leaves
+  its own log, read by `userland` through a pipe: the terminal gets
+  `userland`'s own lines (which go into the file too, to say which run
+  each part of it is of), a line for each package `dpkg` unpacks and
+  sets up (`userland: setting up libc6:amd64 (2.41-12+deb13u4)`), and at
+  the end how many lines were said, how many of them warnings, and
+  where. A program of the tree that fails is named with its status, and
+  so is the file, with its last twelve lines. The file is added to by
+  each run, so a run cut off and the one that goes on are both in it.
+
   It needs user 0 (`chroot`, `mount`); without, it is left out and said
   (a tree made on the host with `--root`).
 - **`apt`'s sources**: `etc/apt/sources.list` in the tree, naming the
@@ -2262,6 +2314,13 @@ $ reboot
   half-made; the kernel reads it at the next boot
   (`src/kernel/fs/sysdisk.zig`). Only for the tree at its own place, not
   with `--root`.
+- **The cache emptied**, after the link: Debian's own `apt-get clean` in
+  the tree (told not to take its locks, `Debug::NoLocking`: `userland`
+  holds the cache's for it), which takes the `.deb` files `dpkg`
+  installed from (29 MiB of the seed's) out of `var/cache/apt/archives`.
+  Not before the link, so that a run that stops before it goes on from
+  what was fetched. One that fails says so and leaves them there, for
+  `apt clean` to remove; nothing else changes.
 - **What a failure leaves, and a second run.** Each step leaves
   something the next run takes up, and the link is made only when all
   of them are done, so until then MyOS boots as it did:
@@ -2270,10 +2329,11 @@ $ reboot
   |---|---|---|
   | the fetch (the network, a wrong package) | the packages fetched and checked, in the cache; nothing unpacked | checks those, fetches the rest |
   | the unpacking | a tree without `var/lib/dpkg/status` | unpacks all of it again, over what is there |
-  | a run of `dpkg`: a script that fails | the tree, with what `dpkg` installed in its database; nothing mounted in it, `policy-rc.d` gone and the real `start-stop-daemon` back | installs the first seven again, lets `dpkg` pass over what is installed and configure what is not |
+  | a run of `dpkg`: a script that fails (said, with the last lines of `var/log/bootstrap.log`) | the tree, with what `dpkg` installed in its database; nothing mounted in it, `policy-rc.d` gone and the real `start-stop-daemon` back | installs the first seven again, lets `dpkg` pass over what is installed and configure what is not |
   | a run of `dpkg`: Ctrl+C, `kill`, the terminal gone (SIGINT, SIGTERM, SIGHUP) | the same, and no process of it: `dpkg` and what it started are ended and waited for before the prompt is back (status 130, 143, 129); the package `dpkg` was at is half done in its database | the same; `dpkg` does that package again |
   | a run of `dpkg`: the power, SIGKILL to `userland` | the tree as above, perhaps with the four mounts, `policy-rc.d` and the `start-stop-daemon` that does nothing; after SIGKILL, `dpkg` still running until it is done | takes the mounts as they are, and puts the two files back at its end |
   | the sources, the link | Debian installed, not yet the userland | does those two |
+  | `apt-get clean` | Debian installed and the userland; the packages in the cache | says there is nothing to do (`apt clean` removes them) |
   | nothing | the link | says there is nothing to do |
 
   **Cut off.** `dpkg` ignores SIGINT while it waits for a package's
@@ -2311,8 +2371,7 @@ $ reboot
 
   Under Debian itself (its `dpkg` at `/usr/bin/dpkg`) it says that
   Debian is the userland already, and does nothing: the volume's own
-  root, with the tree and the link, is not seen from there. The
-  packages stay in the cache (29 MiB) for `apt clean` to remove.
+  root, with the tree and the link, is not seen from there.
 - **Trying it** on the host (the program is a static Linux program):
 
   ```bash

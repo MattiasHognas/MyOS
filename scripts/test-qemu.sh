@@ -113,12 +113,17 @@
 #          archive, zig-out/archive/archive.tar or MYOS_ARCHIVE, which
 #          `scripts/fetch-seed.sh archive` fetches once one is pinned,
 #          apt also updates from Debian's own signed index there and
-#          installs curl, python3 and others by name, which run:
+#          installs curl, python3, openssh-server, git and others by
+#          name, which run, and upgrades libc6 under what runs:
 #          session-userland-apt.txt, and over TLS where the host has
 #          openssl: session-userland-tls.txt; MYOS_USERLAND_APT=0
 #          leaves that out, saying so; MYOS_USERLAND_PCAP_MAXLEN cuts
 #          each frame of that boot's pcap to its first bytes), and a
-#          .NET program runs under Debian's own C library; then the
+#          .NET program runs under Debian's own C library; with the
+#          archive, one more boot into it, where all of that is there
+#          after the restart, git is removed with apt, and Debian is
+#          marked to be removed instead (session-userland-restart.txt);
+#          then the
 #          boot that removes it, MyOS's own again with the volume's room
 #          back, and installs anew (session-userland-removed.txt): the
 #          three tiny packages, or with KVM all of Debian and a sixth
@@ -672,10 +677,12 @@ frame_re='^  #[0-9]+ 0x[0-9a-f]{16} [^?].*\+0x[0-9a-f]+$'
 skipped=()
 
 # `userland install debian`'s step with Debian's own dpkg, in $log: the
-# runs in debootstrap's order, each of the $1 packages set up, and the
-# step's own end. With "cut" as $2 the log is of a run that was cut off
-# and one that went on: some packages are set up twice, and a program
-# the cut ended may be said.
+# runs in debootstrap's order, each of the $1 packages set up (a line of
+# userland's for each, dpkg's own lines in the tree's log and not on the
+# terminal), and the step's own end, which says where that log is. With
+# "cut" as $2 the log is of a run that was cut off and one that went
+# on: some packages are set up twice, and a program the cut ended may
+# be said.
 expect_userland_dpkg() {
     local name
     expect_line "^userland: Debian's own dpkg installs the $1 packages in the tree$"
@@ -685,8 +692,11 @@ expect_userland_dpkg() {
     expect_line '^userland: dpkg --force-depends --skip-same-version --unpack, every package$'
     expect_line '^userland: dpkg --configure --pending --force-configure-any --force-depends$'
     expect_line "^userland: dpkg installed and configured $1 packages in [0-9.]+ s$"
+    expect_line '^userland: what dpkg said, [1-9][0-9]* lines \([0-9]+ of them warnings, [0-9]+ packages set up\), is in /var/lib/myos/userlands/debian/var/log/bootstrap\.log$'
+    expect_line '^userland: unpacking base-files \([^)]+\)$'
+    if grep -q '^\(Setting up\|Unpacking\|Selecting previously\|Preparing to unpack\) ' "$log"; then fail "dpkg's own lines reached the terminal: $(grep -a -m1 '^\(Setting up\|Unpacking\|Selecting previously\|Preparing to unpack\) ' "$log")"; fi
     local set_up
-    set_up=$(grep -c "^Setting up " "$log")
+    set_up=$(grep -c "^userland: setting up " "$log")
     if [[ "${2:-}" == cut ]]; then
         ((set_up >= $1)) || fail "dpkg set up $set_up packages, fewer than $1"
         return 0
@@ -1103,7 +1113,7 @@ boot_scenario() {
             # (`make_seed_archive`), on an empty state volume of 1 GiB as
             # the seed scenario's, the image without a seed: installed by
             # Debian's own dpkg in the tree; then a boot into it.
-            rm -rf "$out/userland/dpkg-status" "$out/userland/alone-status" "$out/userland_alone" "$out/userland/debian-status" "$out/userland/removed-status" "$out/userland/again" "$out/userland_dpkg" "$out/userland_debian" "$out/userland_removed" "$out/userland_again"
+            rm -rf "$out/userland/dpkg-status" "$out/userland/alone-status" "$out/userland_alone" "$out/userland/debian-status" "$out/userland/restart-status" "$out/userland_restart" "$out/userland/removed-status" "$out/userland/again" "$out/userland_dpkg" "$out/userland_debian" "$out/userland_removed" "$out/userland_again"
             if [[ -f "$served/seed.list" ]]; then
                 mem=1G
                 # (The limits are well under the 30 minutes CI gives a job: a
@@ -1135,14 +1145,22 @@ boot_scenario() {
                 # (`make_debian_archive` unpacked it), the lines that have
                 # `apt` install from it, and in them, where the host
                 # answers with TLS (`serve_tls`), the ones that fetch
-                # so. It has `apt` configure some fifty packages more,
-                # so its limit is twice the other boots'.
-                local apt_lines=/dev/null tls_lines=/dev/null debian_timeout="$timeout_s"
-                rm -f "$out/userland/debian-archive" "$out/userland/tls"
+                # so. It has `apt` configure some ninety packages more,
+                # so its limits are twice the other boots'. Debian is
+                # marked to be removed at its end (the lines of
+                # session-userland-mark.txt at #mark), or with the
+                # archive in a boot after it, which shows that what apt
+                # installed is there after a restart.
+                local apt_lines=/dev/null tls_lines=/dev/null debian_timeout="$timeout_s" debian_prompt="$MYOS_PROMPT_TIMEOUT"
+                local debian_mark=tests/shell/session-userland-mark.txt
+                rm -f "$out/userland/debian-archive" "$out/userland/debian-updates" "$out/userland/tls"
                 if [[ -d "$served/debian" ]]; then
                     apt_lines=tests/shell/session-userland-apt.txt
                     debian_timeout=$((timeout_s * 2))
+                    debian_prompt=$((MYOS_PROMPT_TIMEOUT * 2))
+                    debian_mark=/dev/null
                     grep -c '\.deb$' tools/archive/packages.list >"$out/userland/debian-archive"
+                    grep -c '\.deb$' tools/archive/updates.list >"$out/userland/debian-updates"
                     if serve_tls "$served"; then
                         tls_lines=tests/shell/session-userland-tls.txt
                         echo "$tls_port" >"$out/userland/tls"
@@ -1152,6 +1170,7 @@ boot_scenario() {
                 fi
                 sed -e '/^#debian-archive$/{' -e "r $apt_lines" -e 'd' -e '}' tests/shell/session-userland-debian.txt |
                     sed -e '/^#tls$/{' -e "r $tls_lines" -e 'd' -e '}' |
+                    sed -e '/^#mark$/{' -e "r $debian_mark" -e 'd' -e '}' |
                     sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@TLSPORT@/$tls_port/g" \
                         -e "s/@NAMES@/$(grep -v '^#' tools/archive/names.txt | tr '\n' ' ' | sed 's/ *$//')/" >"$out/userland/session-debian.txt"
                 # The network of this boot as QEMU's card saw it (a pcap of
@@ -1166,13 +1185,21 @@ boot_scenario() {
                 [[ -n "${MYOS_USERLAND_PCAP_MAXLEN:-}" ]] && pcap_maxlen=",maxlen=$MYOS_USERLAND_PCAP_MAXLEN"
                 mkdir -p "$out/userland_debian"
                 scenario_args+=(-object "filter-dump,id=userland-net,netdev=net0,file=$out/userland_debian/net.pcap$pcap_maxlen")
-                timeout_s="$debian_timeout" boot_served userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
+                MYOS_PROMPT_TIMEOUT="$debian_prompt" timeout_s="$debian_timeout" boot_served userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
                 scenario_args=("${args_before[@]}")
                 if [[ -n "$tls_pid" ]]; then
                     kill "$tls_pid" 2>/dev/null || true
                     wait "$tls_pid" 2>/dev/null || true
                 fi
                 echo "$status" >"$out/userland/debian-status"
+                # With the archive, the boot after it: the same disk,
+                # what apt installed there after the restart, a removal
+                # with apt, and Debian marked to be removed.
+                if [[ -d "$served/debian" ]]; then
+                    sed -e '/^#mark$/{' -e 'r tests/shell/session-userland-mark.txt' -e 'd' -e '}' tests/shell/session-userland-restart.txt >"$out/userland/session-restart.txt"
+                    boot_served userland_restart "$dpkg_cpu" 2 userland_installed "$out/userland/session-restart.txt" "$out/userland/state.img"
+                    echo "$status" >"$out/userland/restart-status"
+                fi
                 # The fifth: on the disk the fourth left, where Debian
                 # was marked to be removed: MyOS's own root, the tree
                 # deleted before the prompt, and an install anew. With
@@ -1952,6 +1979,17 @@ run_scenario() {
             expect_line "^userland: 0 packages fetched \(0 KiB\) in [0-9.]+ s, $seed_packages in the cache already$"
             expect_line '^userland: the tree was unpacked before '
             expect_userland_dpkg "$seed_packages" cut
+            # The run where dpkg failed (its hook): said, with the log
+            # named and its last lines, the hook's word among them.
+            expect_line '^userland: /usr/bin/dpkg in the tree ended with status [1-9][0-9]*$'
+            expect_line '^userland: what it said is in /var/lib/myos/userlands/debian/var/log/bootstrap\.log; its last lines:$'
+            expect_line '^  the-session-hook-fails$'
+            expect_line '^failed-status 1$'
+            # The packages taken out of the cache once it is all done,
+            # by Debian's own apt-get (the cache seen empty in the boot
+            # into Debian).
+            expect_line '^userland: apt-get clean: the installed packages taken out of var/cache/apt/archives$'
+            if grep -q '^userland: the packages stay in ' "$log"; then fail "apt-get clean failed in the tree: $(grep -a -m1 '^userland: the packages stay in ' "$log")"; fi
             expect_line '^userland: apt fetches from http://archive\.invalid \(etc/apt/sources\.list\)$'
             expect_line "^userland: Debian is installed: $seed_packages packages, by its own dpkg, in /var/lib/myos/userlands/debian\. It is the userland from the next boot on "
             expect_line '^dpkg-status 0$'
@@ -1988,6 +2026,15 @@ run_scenario() {
             expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
             expect_line '^dash$'
             expect_line '^audit=0$'
+            # The install's `apt-get clean`: nothing in apt's cache but
+            # its lock and the empty partial/. And what dpkg said there,
+            # in the tree's log: every package set up (some twice: the
+            # runs that were cut off), the failing hook's word once,
+            # and no script of dpkg's interrupted by a cut.
+            expect_line '^apt-cache: archives / archives: lock partial / partial: 0$'
+            local log_set_up
+            log_set_up=$(sed -n 's/^bootstrap-log \([0-9]*\) 1 0$/\1/p' "$log" | head -1)
+            if [[ -z "$log_set_up" ]] || ((log_set_up < seed_packages)); then fail "the tree's /var/log/bootstrap.log does not have what dpkg said: $(grep -a -m1 '^bootstrap-log' "$log")"; fi
             expect_line "^installed-packages $seed_packages of $seed_packages$"
             expect_line '^deb http://archive\.invalid trixie main$'
             expect_line "^ls: cannot access '/usr/sbin/policy-rc.d': No such file or directory$"
@@ -2135,11 +2182,60 @@ run_scenario() {
                 # SIGCHLD handler, which GLib installs only without one.
                 expect_line '^glib-child-watch pidfd=1 sigchld=default status=7$'
                 expect_line '^glib-child-watch=0$'
+                # A package with a service: openssh-server, with systemd
+                # and dbus, installed; its user made by its scripts and
+                # its configuration read (`sshd -G`); then what its units
+                # do, systemd not running: the host keys made
+                # (sshd-keygen.service), the configuration accepted, the
+                # daemon started on a port of its own and answering
+                # ssh-keyscan with the host's own key, and ended.
+                expect_line '^service-packages 3$'
+                expect_line '^sshd-user=0$'
+                expect_line '^sshd-G=0 hostkeys [1-9]$'
+                expect_line '^sshd-keygen=0$'
+                expect_line '^sshd-config=0$'
+                expect_line '^sshd-started=0$'
+                expect_line '^sshd-answers=0$'
+                expect_line '^sshd-ended=0$'
+                # One with many files: git, a repository made, cloned,
+                # committed to in both and pulled back, and whole.
+                local git_files
+                git_files=$(sed -n 's/^git-files \([0-9]*\)$/\1/p' "$log" | head -1)
+                ((${git_files:-0} >= 500)) || fail "git's package has ${git_files:-no} files, not the many it is installed for"
+                expect_line '^git-commit=0$'
+                expect_line '^git-clone=0$'
+                expect_line '^git-second=0$'
+                expect_line '^git-pull=0$'
+                expect_line '^git-log second first one two$'
+                expect_line '^git-fsck=0$'
+                # The C library upgraded under what runs, from trixie at
+                # a later snapshot (its InRelease and index fetched, each
+                # package of it once), and installed
+                # again; a program started before lives on through both;
+                # dpkg has nothing half done.
+                local seed_libc6 newer_libc6
+                seed_libc6=$(awk '$1 == "libc6" {print $2}' tools/seed/packages.txt)
+                newer_libc6=$(awk '$1 == "libc6" {print $2}' tools/archive/updates.list)
+                expect_line '^updates-update=0$'
+                grep -q '^serve: 200 /file/debian-later/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the later snapshot's InRelease from the host ($serve_log)"
+                grep -Eq '^serve: 200 /file/debian-later/dists/trixie/main/binary-amd64/by-hash/SHA256/[0-9a-f]{64} ' "$serve_log" 2>/dev/null || fail "apt did not fetch the later snapshot's index by its checksum from the host ($serve_log)"
+                expect_line "^libc6-before ${seed_libc6//+/\\+}\$"
+                expect_line '^libc6-upgrade=0$'
+                expect_line "^libc6-after ${newer_libc6//+/\\+} ${newer_libc6//+/\\+}\$"
+                expect_line '^sleeper-lives$'
+                expect_line '^python on the new libc6 42$'
+                expect_line '^libc6-reinstall=0$'
+                expect_line '^sleeper-lives-again$'
+                expect_line '^libc6-audit=0$'
                 grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"
                 grep -q '^serve: 200 /file/debian/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's InRelease from the host ($serve_log)"
                 grep -Eq '^serve: 200 /file/debian/dists/trixie/main/binary-amd64/by-hash/SHA256/[0-9a-f]{64} ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's index by its checksum from the host ($serve_log)"
                 if grep -q '^serve: [0-9]* /file/debian-changed/dists/trixie/main/' "$serve_log" 2>/dev/null; then fail "apt went on to the index of the archive whose InRelease was changed ($serve_log)"; fi
                 (($(grep -c '^serve: 200 /file/debian/pool/.*\.deb ' "$serve_log" 2>/dev/null) == debian_debs)) || fail "apt did not fetch each of the archive's $debian_debs packages once, and no other: $(grep -c '^serve: 200 /file/debian/pool/' "$serve_log" 2>/dev/null) fetched, not there: $(grep '^serve: 404 /file/debian/pool/' "$serve_log" 2>/dev/null | cut -d' ' -f3 | tr '\n' ' ') ($serve_log, /tmp/debian-install.log in the machine)"
+                # And the newer versions from the later snapshot, each once.
+                local later_debs
+                later_debs=$(<"$out/userland/debian-updates")
+                (($(grep -c '^serve: 200 /file/debian-later/pool/.*\.deb ' "$serve_log" 2>/dev/null) == later_debs)) || fail "apt did not fetch each of the later snapshot's $later_debs packages once, and no other: $(grep -c '^serve: 200 /file/debian-later/pool/' "$serve_log" 2>/dev/null) fetched, not there: $(grep '^serve: 404 /file/debian-later/pool/' "$serve_log" 2>/dev/null | cut -d' ' -f3 | tr '\n' ' ') ($serve_log)"
                 # Over TLS, where the host answers so: refused while the
                 # host's certificate is unknown (curl's status 60), and
                 # verified once update-ca-certificates has added it.
@@ -2153,20 +2249,6 @@ run_scenario() {
             fi
             expect_line '^userland: Debian is the userland here already '
             expect_line '^userland=1$'
-            # `userland remove debian` under Debian: asked, and with "n"
-            # nothing marked; with --yes the mark written in the tree,
-            # nothing else changed (dpkg's audit after it); once more,
-            # marked already.
-            expect_line '^userland: Debian is the userland that runs now, so it is removed at the next boot: '
-            expect_line '^Delete it\? \[y/N\] n$'
-            expect_line '^declined=1$'
-            (($(grep -c "^ls: cannot access '/var/lib/myos/userland.remove': No such file or directory$" "$log") == 1)) || fail "the tree was marked to be removed after the answer n"
-            expect_line '^userland: Debian is marked to be removed \(/var/lib/myos/userland\.remove\)\. Nothing has changed yet: '
-            expect_line '^marked=0$'
-            expect_line '^/var/lib/myos/userland\.remove$'
-            expect_line '^userland: Debian is marked to be removed already '
-            expect_line '^marked-again=0$'
-            expect_line '^audit-after=0$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the boot into the installed Debian"
             local userland_debian again
@@ -2179,6 +2261,49 @@ run_scenario() {
             elif [[ -f "$out/userland_debian/net.pcap" ]]; then
                 echo "note: the network of the boot into Debian is kept: $out/userland_debian/net.pcap, and what the server logged in it: $out/userland_debian/served.log" >&2
             fi
+            # With the archive, the boot after it: everything apt
+            # installed there after the restart (every package, libc6
+            # at its newer version, the programs, git's repository);
+            # then git removed with apt, its files gone and its
+            # configuration kept, and dpkg's database whole.
+            if [[ -f "$out/userland/debian-archive" ]]; then
+                log="$out/userland_restart/serial-clean.log"
+                local userland_restart archive_debs restart_libc6
+                userland_restart=$(cat "$out/userland/restart-status" 2>/dev/null || echo none)
+                [[ "$userland_restart" == 1 ]] || fail "the boot into Debian after the restart ended with QEMU exit status $userland_restart, expected 1"
+                archive_debs=$(<"$out/userland/debian-archive")
+                restart_libc6=$(awk '$1 == "libc6" {print $2}' tools/archive/updates.list)
+                expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
+                expect_line '^dash$'
+                expect_line '^restart-audit=0$'
+                expect_line "^restart-packages $((seed_packages + 1 + archive_debs))\$" # (and alpha)
+                expect_line "^restart-libc6 ${restart_libc6//+/\\+}\$"
+                expect_line '^curl$'
+                expect_line '^python after the restart 42$'
+                expect_line '^restart-sshd=0$'
+                expect_line '^restart-git second first one two$'
+                expect_line '^git-removed=0$'
+                expect_line "^ls: cannot access '/usr/bin/git': No such file or directory$"
+                expect_line '^git-status deinstall ok config-files$'
+                expect_line "^after-removal $((seed_packages + archive_debs))\$"
+                expect_line '^removal-audit=0$'
+                expect_line '^MYOS_SEED_DONE status=0 held=0$'
+                expect_stack_held "in the boot into Debian after the restart"
+            fi
+            # `userland remove debian` under Debian (in the last boot
+            # into it, $log): asked, and with "n" nothing marked; with
+            # --yes the mark written in the tree, nothing else changed
+            # (dpkg's audit after it); once more, marked already.
+            expect_line '^userland: Debian is the userland that runs now, so it is removed at the next boot: '
+            expect_line '^Delete it\? \[y/N\] n$'
+            expect_line '^declined=1$'
+            (($(grep -c "^ls: cannot access '/var/lib/myos/userland.remove': No such file or directory$" "$log") == 1)) || fail "the tree was marked to be removed after the answer n"
+            expect_line '^userland: Debian is marked to be removed \(/var/lib/myos/userland\.remove\)\. Nothing has changed yet: '
+            expect_line '^marked=0$'
+            expect_line '^/var/lib/myos/userland\.remove$'
+            expect_line '^userland: Debian is marked to be removed already '
+            expect_line '^marked-again=0$'
+            expect_line '^audit-after=0$'
             again=$(cat "$out/userland/again" 2>/dev/null || echo none)
             # The fifth: the marked tree not laid over the root, and
             # removed before the prompt, which is MyOS's own; the link
@@ -2237,6 +2362,7 @@ run_scenario() {
                 expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
                 expect_line '^dash$'
                 expect_line '^audit=0$'
+                expect_line '^apt-cache: archives / archives: lock partial / partial: 0$'
                 expect_line "^installed-packages $seed_packages of $seed_packages$"
                 expect_line "^ls: cannot access '/var/lib/myos/userland.remove': No such file or directory$"
                 expect_line '^not-the-trees$'
