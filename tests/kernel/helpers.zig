@@ -8846,6 +8846,8 @@ const CacheDisk = struct {
     bytes: []u8 = &.{},
     fail_writes: Atomic(bool) = .init(false),
     fail_flush: Atomic(bool) = .init(false),
+    /// A flush waits here while this is set (after it is counted).
+    hold_flush: Atomic(bool) = .init(false),
     calls: Atomic(u64) = .init(0),
     writes: Atomic(u64) = .init(0),
     flushes: Atomic(u64) = .init(0),
@@ -8874,6 +8876,7 @@ const CacheDisk = struct {
         const d: *CacheDisk = @ptrCast(@alignCast(ctx));
         const n = d.calls.fetchAdd(1, .monotonic) + 1;
         _ = d.flushes.fetchAdd(1, .monotonic);
+        while (d.hold_flush.load(.acquire)) thread.yield();
         if (d.fail_flush.load(.monotonic)) return error.Io;
         _ = d.last_flush.fetchMax(n, .monotonic);
     }
@@ -8914,6 +8917,98 @@ fn cacheDiskHas(p: usize, seed: u64) bool {
 var cache_page: [CACHE_PAGE]u8 = undefined;
 var cache_page2: [CACHE_PAGE]u8 = undefined;
 
+/// A second test disk, for a case that needs two objects.
+var cache_disk2: CacheDisk = .{};
+var cache_dev2: BlockDevice = undefined;
+
+var away_thread: ?*thread.Thread = null;
+var away_result: Atomic(u32) = .init(0);
+var away_ended: Atomic(bool) = .init(false);
+var away_object: *pagecache.Object = undefined;
+
+fn awayAsker() void {
+    away_result.store(if (pagecache.syncAway(away_object)) |_| 1 else |_| 2, .release);
+    away_ended.store(true, .release);
+}
+
+fn awayFlushHeld() bool {
+    return cache_disk.flushes.load(.monotonic) != 0;
+}
+
+fn awayAskerAsleep() bool {
+    const t = away_thread orelse return false;
+    return @as(*volatile thread.State, &t.state).* == .blocked;
+}
+
+fn awayAskerEnded() bool {
+    return away_ended.load(.acquire);
+}
+
+/// A sync asked of a syncer (`pagecache.syncAway`) wakes the thread that
+/// asked for it and no other: a thread whose own sync is held at its
+/// disk's flush sleeps on while another's sync is asked and done (each
+/// done sync woke every asker, which ran only to sleep again: half the
+/// waits at the cache's lock while many small files were made). 0, or
+/// the first failing check.
+pub fn pageCacheSyncAway() u32 {
+    const before = footprint();
+    const saved = pagecache.limits();
+    defer pagecache.setLimits(saved);
+    pagecache.setLimits(quietLimits(saved));
+    const o = openCacheDisk(8) orelse return 1;
+    const bytes2 = heap.allocator.alloc(u8, 8 * CACHE_PAGE) catch {
+        closeCacheDisk(o);
+        return 2;
+    };
+    @memset(bytes2, 0);
+    cache_disk2 = .{ .bytes = bytes2 };
+    cache_dev2 = .{ .name = "cachetest2", .block_size = 512, .blocks = 8 * CACHE_PAGE / 512, .ctx = &cache_disk2, .ops = &CacheDisk.ops };
+    const o2 = pagecache.openDevice(&cache_dev2) orelse {
+        closeCacheDisk(o);
+        heap.allocator.free(bytes2);
+        return 3;
+    };
+    {
+        defer {
+            closeCacheDisk(o);
+            pagecache.closeDevice(o2);
+            heap.allocator.free(cache_disk2.bytes);
+        }
+        diskPattern(&cache_page, 0, 9);
+        _ = pagecache.write(o, 0, &cache_page) catch return 4;
+        _ = pagecache.write(o2, 0, &cache_page) catch return 5;
+        cache_disk.hold_flush.store(true, .release);
+        away_object = o;
+        away_result.store(0, .release);
+        away_ended.store(false, .release);
+        away_thread = thread.spawn(awayAsker, null) catch {
+            cache_disk.hold_flush.store(false, .release);
+            return 6;
+        };
+        const ok_so_far: u32 = blk: {
+            if (!waitFor(500, awayFlushHeld)) break :blk 7;
+            if (!waitFor(500, awayAskerAsleep)) break :blk 8;
+            const t = away_thread.?;
+            const slices = @as(*volatile u64, &t.slices).*;
+            // Another sync, asked and done while the first is held.
+            pagecache.syncAway(o2) catch break :blk 9;
+            if (!isDiskPattern(cache_disk2.bytes[0..CACHE_PAGE], 0, 9)) break :blk 10;
+            timer.sleepTicks(2);
+            if (away_ended.load(.acquire)) break :blk 11;
+            // Not woken for it: no slice since.
+            if (@as(*volatile u64, &t.slices).* != slices) break :blk 12;
+            break :blk 0;
+        };
+        cache_disk.hold_flush.store(false, .release);
+        const ended = waitFor(500, awayAskerEnded);
+        away_thread = null;
+        if (ok_so_far != 0) return ok_so_far;
+        if (!ended) return 13;
+        if (away_result.load(.acquire) != 1) return 14;
+        if (!cacheDiskHas(0, 9)) return 15;
+    }
+    return if (untilFootprint(before)) 0 else 16;
+}
 /// Wait up to `ticks` for `cond()`.
 fn waitFor(ticks: u64, comptime cond: fn () bool) bool {
     for (0..ticks) |_| {

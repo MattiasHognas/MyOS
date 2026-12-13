@@ -3489,6 +3489,13 @@ fn pageCacheWriteback() TestError!void {
     try expectChecks("page cache write-back", helpers.pageCacheWriteback());
 }
 
+/// A sync asked of a syncer wakes the thread that asked and no other.
+fn pageCacheSyncAway() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("page cache sync by a syncer", helpers.pageCacheSyncAway());
+}
+
 /// A bounded cache and a machine short of memory: clean pages go, dirty
 /// ones are written back first, nothing is lost.
 fn pageCachePressure() TestError!void {
@@ -5409,6 +5416,7 @@ fn runCases() noreturn {
         .{ .name = "NVMe: a command that never starts fails after the retries, with one error; the controller stays", .func = nvmeNeverCompletes },
         .{ .name = "page cache: reads and writes through it, sync on the medium, errors that stick", .func = pageCacheBasics },
         .{ .name = "page cache: write-back by the timer, the background threshold and the writer at the hard one", .func = pageCacheWriteback },
+        .{ .name = "page cache: a sync done by a syncer wakes the thread that asked for it, no other", .func = pageCacheSyncAway },
         .{ .name = "page cache: bounded, short of memory, nothing written is lost", .func = pageCachePressure },
         .{ .name = "page cache: eight threads at once on several CPUs", .func = pageCacheParallel },
         .{ .name = "page cache: on the NVMe disk, sync ends with a flush", .func = pageCacheNvme },

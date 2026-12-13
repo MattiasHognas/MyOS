@@ -278,8 +278,8 @@ pub fn init() void {
     if (cache.env.io_threads == 0) log.warn("no I/O threads: the disks are read and written on the stack of whoever asks", .{});
     for (0..SYNCERS) |_| {
         _ = thread.spawn(syncer, null) catch break;
-        const held = cache.env.lock();
-        defer cache.env.unlock(held);
+        const held = away_lock.acquire();
+        defer away_lock.release(held);
         syncers += 1;
     }
 }
@@ -290,16 +290,25 @@ pub fn init() void {
 const SYNCERS = 2;
 var syncers: usize = 0;
 
-/// A sync asked of the syncers: the object, and how it went once `done`.
-const Away = struct { o: *Object, result: Error!void = {}, done: bool = false, next: ?*Away = null };
+/// A sync asked of the syncers: the object, how it went once `done`, and
+/// the thread that asked, which alone is woken for it.
+const Away = struct {
+    o: *Object,
+    result: Error!void = {},
+    done: bool = false,
+    next: ?*Away = null,
+    asker: WaitQueue = .{},
+};
 
-/// The syncs waiting for a syncer, first in first out, and the threads
-/// waiting: syncers for work, askers for theirs to be done (under the
-/// cache's lock).
+/// The syncs waiting for a syncer, first in first out, and the syncers
+/// waiting for one, under a lock of their own (`away_lock`), not the
+/// cache's: an asker and a syncer meet there only, and a writer of
+/// pages does not wait for them (they were a third of the waits at the
+/// cache's lock while many small files were made, 2026-12-13).
+var away_lock: SpinLock = .{ .rank = .condition };
 var away_head: ?*Away = null;
 var away_tail: ?*Away = null;
 var away_work: WaitQueue = .{};
-var away_done: WaitQueue = .{};
 
 /// `sync` of `o` by a thread of its own, this one waiting for it: for a
 /// caller already deep in a system call (`fsync`, `ftruncate`, a commit
@@ -309,13 +318,13 @@ var away_done: WaitQueue = .{};
 pub fn syncAway(o: *Object) Error!void {
     var req: Away = .{ .o = o };
     {
-        const held = cache.env.lock();
-        defer cache.env.unlock(held);
+        const held = away_lock.acquire();
+        defer away_lock.release(held);
         if (syncers != 0) {
             if (away_tail) |t| t.next = &req else away_head = &req;
             away_tail = &req;
             _ = away_work.wakeOne();
-            while (!req.done) away_done.wait(&cache.env.spin);
+            while (!req.done) req.asker.wait(&away_lock);
             return req.result;
         }
     }
@@ -325,20 +334,22 @@ pub fn syncAway(o: *Object) Error!void {
 fn syncer() void {
     while (true) {
         const req = blk: {
-            const held = cache.env.lock();
-            defer cache.env.unlock(held);
-            while (away_head == null) away_work.wait(&cache.env.spin);
+            const held = away_lock.acquire();
+            defer away_lock.release(held);
+            while (away_head == null) away_work.wait(&away_lock);
             const r = away_head.?;
             away_head = r.next;
             if (away_head == null) away_tail = null;
             break :blk r;
         };
         const result = cache.sync(req.o);
-        const held = cache.env.lock();
-        defer cache.env.unlock(held);
+        // The request is on the asker's stack: it is left alone once the
+        // lock is let go of, when the asker may have returned.
+        const held = away_lock.acquire();
+        defer away_lock.release(held);
         req.result = result;
         req.done = true;
-        _ = away_done.wakeAll();
+        _ = req.asker.wakeOne();
     }
 }
 
@@ -599,10 +610,9 @@ pub fn pagesOf(o: *const Object) usize {
 
 /// How many write-backs of `o` have failed, ever: a sequence a holder
 /// samples, to tell an error that came after it looked (`Object.errors`).
+/// Without the cache's lock: every `close` of a file asks (`myfsfs.flush`).
 pub fn errorCount(o: *const Object) u64 {
-    const held = cache.env.lock();
-    defer cache.env.unlock(held);
-    return o.errors;
+    return @atomicLoad(u64, &o.errors, .acquire);
 }
 
 /// `sync(2)`: every object written back and flushed. False if any of
