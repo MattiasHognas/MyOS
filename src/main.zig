@@ -89,6 +89,8 @@ pub const kernel = struct {
     /// The VFS's cache of names, and its core.
     pub const names = @import("kernel/names.zig");
     pub const names_core = @import("kernel/names_core.zig");
+    /// The system calls' permission checks.
+    pub const permission = @import("kernel/permission.zig");
     pub const tty = @import("kernel/tty.zig");
     pub const clock = @import("kernel/clock.zig");
     pub const calendar = @import("kernel/calendar.zig");
@@ -699,6 +701,7 @@ noinline fn initRest() void {
     if (findModule("system.erofs")) |s| kernel.block.bootfiles.register("boot-image", s);
 
     kernel.names.init(); // paths walked through the cache of names, from the first mount on
+    kernel.permission.init(); // and each directory on the way searched by permission
     vfs.mountRoot(tarfs.init(initrd_image));
     // The image cannot be written to; /tmp can, and forgets at power-off.
     vfs.mount("/tmp", tmpfs.init()) catch unreachable; // the second mount

@@ -71,6 +71,7 @@ const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const kviewids = @import("viewids.zig");
 const kcred = @import("cred.zig");
+const perm = @import("permission.zig");
 const uts = @import("uts.zig");
 const fatfs = @import("fs/fatfs.zig");
 const power = @import("../firmware/power.zig");
@@ -820,6 +821,7 @@ fn sysChroot(path_ptr: u64) u64 {
         .none => return missing(given.text, &given.walked),
         else => return err(.NOTDIR),
     }
+    if (!perm.mayDir(given.text, &given.walked, perm.MAY_EXEC)) return err(.ACCES);
     if (mayNotMove(p, .sys_chroot)) |e| return e;
     return changeMoves(p, .{ .root = given.text }, false, false);
 }
@@ -1160,6 +1162,7 @@ fn vfsError(e: vfs.Error) u64 {
         error.NotPermitted => err(.PERM),
         error.Io => err(.IO),
         error.TooManyLinks => err(.MLINK),
+        error.AccessDenied => err(.ACCES),
     };
 }
 
@@ -1753,6 +1756,7 @@ fn truncateTry(path_ptr: u64, length: u64, by_path: bool) u64 {
         .file => {},
         else => return err(.INVAL),
     }
+    if (truncateRefused(given.text)) |e| return e;
     var writer: ?*@import("filemap.zig").FileObject = null;
     if (truncateWriter(given.text, &writer)) |e| return e;
     defer if (writer) |fo| @import("filemap.zig").putWriter(fo);
@@ -1779,6 +1783,7 @@ fn mkdirTry(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     };
     defer given.deinit();
     if (namedWalked(&given) != .none) return err(.EXIST);
+    if (makeRefused(given.text, &given.walked)) |e| return e;
     // The directory is made with its mode and owner in the same change,
     // as Linux does; no separate `setMode` and owner call follows.
     const made = madeBy(given.text, mode, true, 0o755);
@@ -1804,7 +1809,13 @@ fn unlinkTry(dirfd: u64, path_ptr: u64, flags: u64, by_path: bool) u64 {
     };
     defer given.deinit();
     const directory = flags & abi.AT_REMOVEDIR != 0;
-    switch (namedTry(&given, by_path)) {
+    const what = namedTry(&given, by_path);
+    // The directory's permission first, then what the name is, as Linux's
+    // `may_delete`.
+    if (what == .file or what == .directory or what == .symlink or what == .fifo or what == .socket or what == .node) {
+        if (removeRefused(given.text, answerOf(&given, by_path), what == .directory)) |e| return e;
+    }
+    switch (what) {
         .none => return missing(given.text, answerOf(&given, by_path)),
         .file => if (directory or given.directory_wanted) return err(.NOTDIR),
         .directory => if (!directory) return err(.ISDIR),
@@ -1851,6 +1862,7 @@ fn renameTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
     var is_dir = false;
     const refused = renamedKind(&old, by_path, &is_dir);
     if (refused != 0) return refused;
+    if (renameRefused(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path), is_dir, namedTry(&new, by_path))) |e| return e;
     vfs.renameWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return changeError(e);
     renamed(old.text, new.text, is_dir);
     return 0;
@@ -3086,6 +3098,131 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
     return null;
 }
 
+/// `open`'s permission, of what the walk of `given` came to (`what`) as
+/// `flags` asks it (Linux's `may_open` and `may_o_create`): a file, a
+/// device's node or a FIFO is read and written by its bits (`O_TRUNC`
+/// writes too, but a FIFO's), a directory read; a name to be made needs
+/// the directory it is in written and searched (`EROFS` first where
+/// nothing can be made there). A file `O_CREAT` makes is opened however
+/// its bits are, as on Linux. `EACCES`, or null to go on. (The kernel's
+/// texts in `/proc` and `/sys` keep their own rules, `openGenerated`.)
+noinline fn openRefused(given: *const Path, what: *const Named, flags: u64) ?u64 {
+    const path = given.text;
+    const walked = &given.walked;
+    const access = flags & abi.O.ACCMODE;
+    var mask: u32 = 0;
+    if (access != abi.O.WRONLY) mask |= perm.MAY_READ;
+    if (access != abi.O.RDONLY) mask |= perm.MAY_WRITE;
+    const allowed = switch (what.*) {
+        .none => flags & abi.O.CREAT == 0 or given.directory_wanted or
+            perm.mayMakeIn(path, walked) or !vfs.isWritableWalked(path, walked),
+        .directory => access != abi.O.RDONLY or perm.mayDir(path, walked, mask),
+        .file => fileMay(path, walked, if (flags & abi.O.TRUNC != 0) mask | perm.MAY_WRITE else mask),
+        .node, .fifo => perm.mayAnyway(mask, false) or
+            perm.may(vfs.attrsWalked(path, walked, false) orelse return null, mask, false),
+        else => true,
+    };
+    return if (allowed) null else err(.ACCES);
+}
+
+/// Whether the calling thread may do `mask` to the file at `path`, which
+/// `walked` found: by its metadata, with no node made where its
+/// filesystem can say it so (`vfs.statFile`). True for a file gone since
+/// the walk (the call finds that out itself).
+fn fileMay(path: []const u8, walked: *const vfs.Walked, mask: u32) bool {
+    if (perm.mayAnyway(mask, false)) return true;
+    var fm: vfs.FileMeta = undefined;
+    switch (vfs.statFile(path, walked, &fm)) {
+        .none, .stale => return true,
+        .meta => return perm.may(.{ .mode = fm.meta.mode, .uid = fm.meta.uid, .gid = fm.meta.gid }, mask, false),
+        .node => |node| {
+            defer vfs.release(&node);
+            return perm.mayFile(&node, mask);
+        },
+    }
+}
+
+/// For the calls that make a name at `path` (a walk's answer, `walked`
+/// its walk's; null: by the path): `EACCES` unless the directory it is
+/// in may be written and searched (`perm.mayMakeIn`), where something can
+/// be made there at all (the call says `EROFS` otherwise, as Linux's,
+/// which asks that first). Null to go on.
+fn makeRefused(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
+    if (perm.mayMakeIn(path, walked) or !vfs.isWritableWalked(path, walked)) return null;
+    return err(.ACCES);
+}
+
+/// For the calls that remove a name at `path` or rename it away (a
+/// walk's answer, `walked` its walk's; null: by the path), which names a
+/// directory if `dir`: `EACCES` unless the directory it is in may be
+/// written and searched, `EPERM` if that directory is sticky and the
+/// caller owns neither it nor what the name names (`perm.mayRemoveFrom`),
+/// where the filesystem can be changed at all (`EROFS` otherwise). Null
+/// to go on.
+fn removeRefused(path: []const u8, walked: ?*const vfs.Walked, dir: bool) ?u64 {
+    const r = perm.mayRemoveFrom(path, walked, if (dir) .directory else .other);
+    if (r == .yes or !vfs.isWritableWalked(path, walked)) return null;
+    return if (r == .sticky) err(.PERM) else err(.ACCES);
+}
+
+/// For `rename` of `old` to `new` (walks' answers, `old_w` and `new_w`
+/// theirs; null: by the paths), `old` a directory if `dir` and `new`
+/// naming `target` now: `old` removed from its directory and `new` made
+/// in its own, or removed first if something has the name
+/// (`removeRefused`, `makeRefused`); and a directory moved to another
+/// directory written itself (its `..` changes: Linux's `vfs_rename`).
+/// Null to go on.
+fn renameRefused(old: []const u8, old_w: ?*const vfs.Walked, new: []const u8, new_w: ?*const vfs.Walked, dir: bool, target: Named) ?u64 {
+    if (removeRefused(old, old_w, dir)) |e| return e;
+    if (target == .none) {
+        if (makeRefused(new, new_w)) |e| return e;
+    } else if (removeRefused(new, new_w, target == .directory)) |e| return e;
+    if (!dir or sameDir(old, new)) return null;
+    if (perm.mayDir(old, old_w, perm.MAY_WRITE)) return null;
+    return err(.ACCES);
+}
+
+/// `truncate`'s permission (Linux's `vfs_truncate`): the file at `path`
+/// written (`EACCES`), where its filesystem can be (`EROFS` otherwise,
+/// from the call). Null to go on.
+fn truncateRefused(path: []const u8) ?u64 {
+    if (perm.mayAnyway(perm.MAY_WRITE, false) or !vfs.isWritablePath(path)) return null;
+    const node = vfs.lookup(path) orelse return null;
+    defer vfs.release(&node);
+    return if (perm.mayFile(&node, perm.MAY_WRITE)) null else err(.ACCES);
+}
+
+/// `utimensat`'s permission on what has `a`, a directory if `dir`
+/// (Linux's `setattr_prepare` and `may_setattr`): times named only by
+/// its owner or with `CAP_FOWNER` (`EPERM`); the time now by them, or by
+/// whoever may write it (`EACCES`). Null to go on.
+fn timesRefused(a: vfs.Attrs, dir: bool, times_named: bool) ?u64 {
+    if (kcred.ownerOrCapable(perm.credNow(), a.uid)) return null;
+    if (times_named) return err(.PERM);
+    return if (perm.may(a, perm.MAY_WRITE, dir)) null else err(.ACCES);
+}
+
+/// `timesRefused` of what `path` names (`what`, a file, a directory or a
+/// link), which the walk `walked` found (null: by the path). Nothing is
+/// read of it for a caller with `CAP_FOWNER`.
+fn timesRefusedAt(path: []const u8, walked: ?*const vfs.Walked, what: Named, times_named: bool) ?u64 {
+    if (kcred.capable(perm.credNow(), .fowner)) return null;
+    if (what == .file) {
+        const node = (if (walked) |w| vfs.lookupWalked(path, w) else vfs.lookup(path)) orelse return null;
+        defer vfs.release(&node);
+        return timesRefused(vfs.attrsOfNode(&node), false, times_named);
+    }
+    const a = vfs.attrsWalked(path, walked, what == .directory) orelse return null;
+    return timesRefused(a, what == .directory, times_named);
+}
+
+/// Whether the last names of `a` and `b` are in the same directory.
+fn sameDir(a: []const u8, b: []const u8) bool {
+    const ca = std.mem.lastIndexOfScalar(u8, a, '/') orelse 0;
+    const cb = std.mem.lastIndexOfScalar(u8, b, '/') orelse 0;
+    return std.mem.eql(u8, a[0..ca], b[0..cb]);
+}
+
 /// The rest of `open` once the path is resolved. Not inlined: its
 /// temporaries stay out of the frame that is on the stack while the path
 /// is looked up. Each kind of thing is opened by a function of its own,
@@ -3119,6 +3256,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
     const access = flags & abi.O.ACCMODE;
     if (access == abi.O.ACCMODE) return err(.INVAL);
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
+    if (openRefused(given, &what, flags)) |e| return e;
     const failed: ?u64 = switch (what) {
         .symlink => err(.LOOP),
         .none => openCreated(path, &given.walked, flags, mode, directory_wanted, sure, &opened),
@@ -4332,6 +4470,7 @@ fn symlinkTry(target: []const u8, dirfd: u64, path_ptr: u64) u64 {
     };
     defer given.deinit();
     if (nameTaken(namedWalked(&given))) return err(.EXIST);
+    if (makeRefused(given.text, &given.walked)) |e| return e;
     vfs.symlinkWalked(given.text, &given.walked, target) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
@@ -4369,6 +4508,7 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
         else => return err(.XDEV), // what the kernel itself provides
     }
     if (nameTaken(namedTry(&new, by_path))) return err(.EXIST);
+    if (makeRefused(new.text, answerOf(&new, by_path))) |e| return e;
     vfs.linkWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return switch (e) {
         error.Invalid => err(.PERM),
         else => changeError(e),
@@ -4391,9 +4531,12 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
     const now: i64 = @intCast(kclock.wallNanos());
     var atime: ?i64 = now;
     var mtime: ?i64 = now;
+    // Times named (not both now): only by the owner (`timesRefused`).
+    var times_named = false;
     if (times_ptr != 0) {
         var ts: [2]abi.TimeSpec = undefined;
         uaccess.copyFromUser(std.mem.sliceAsBytes(&ts), times_ptr) catch return err(.FAULT);
+        times_named = !(ts[0].nsec == abi.UTIME_NOW and ts[1].nsec == abi.UTIME_NOW);
         const pick = struct {
             fn one(t: abi.TimeSpec, current: i64) error{Invalid}!?i64 {
                 if (t.nsec == abi.UTIME_OMIT) return null;
@@ -4407,25 +4550,28 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
     }
     // A null path, or an empty one with `AT_EMPTY_PATH`: the descriptor
     // itself (`futimens`).
-    if (path_ptr == 0) return futimens(dirfd, atime, mtime);
+    if (path_ptr == 0) return futimens(dirfd, atime, mtime, times_named);
     if (flags & abi.AT_EMPTY_PATH != 0) {
         var first: [1]u8 = undefined;
         uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
-        if (first[0] == 0) return futimens(dirfd, atime, mtime);
+        if (first[0] == 0) return futimens(dirfd, atime, mtime, times_named);
     }
-    return walkedTries(utimensTry, .{ dirfd, path_ptr, atime, mtime, flags });
+    return walkedTries(utimensTry, .{ dirfd, path_ptr, atime, mtime, flags, times_named });
 }
 
 /// `utimensat` of the descriptor `fd` itself: an open file's node; an
 /// open directory where it is now, with no rename of a directory beside
 /// (`vfs.dirs.movesLock`), or where it is kept once it was removed
 /// (`changeGoneDir`), as Linux sets the times of the inode.
-fn futimens(fd: u64, atime: ?i64, mtime: ?i64) u64 {
+fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     switch (of.kind) {
         .file => {
             if (of.generated != null) return err(.ROFS);
+            if (!perm.mayAnyway(perm.MAY_WRITE, false) or times_named) {
+                if (timesRefused(vfs.attrsOfNode(&of.node), false, times_named)) |e| return e;
+            }
             vfs.setTimes(&of.node, atime, mtime) catch |e| return vfsError(e);
             if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
             return 0;
@@ -4436,6 +4582,7 @@ fn futimens(fd: u64, atime: ?i64, mtime: ?i64) u64 {
             const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
             defer dir.deinit();
             if (dir.gone) return changeGoneDir(of.dir.?, dir.text, .{ .times = .{ atime, mtime } });
+            if (timesRefused(vfs.attrsWalked(dir.text, null, true) orelse return err(.NOENT), true, times_named)) |e| return e;
             vfs.setTimesAt(dir.text, atime, mtime) catch |e| return vfsError(e);
             kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
             return 0;
@@ -4444,7 +4591,7 @@ fn futimens(fd: u64, atime: ?i64, mtime: ?i64) u64 {
     }
 }
 
-fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, by_path: bool) u64 {
+fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, times_named: bool, by_path: bool) u64 {
     var given = switch (Path.fromFollowing(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
@@ -4453,7 +4600,10 @@ fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, b
     const what = namedTry(&given, by_path);
     switch (what) {
         .none => return missing(given.text, answerOf(&given, by_path)),
-        .file, .directory, .symlink => vfs.setTimesWalked(given.text, answerOf(&given, by_path), atime, mtime) catch |e| return changeError(e),
+        .file, .directory, .symlink => {
+            if (timesRefusedAt(given.text, answerOf(&given, by_path), what, times_named)) |e| return e;
+            vfs.setTimesWalked(given.text, answerOf(&given, by_path), atime, mtime) catch |e| return changeError(e);
+        },
         .exe_link => {
             const node = fileAt(given.text) orelse return err(.NOENT);
             defer vfs.release(&node);
@@ -4687,6 +4837,7 @@ fn mknodTry(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
     defer given.deinit();
     if (namedWalked(&given) != .none) return err(.EXIST);
     if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
+    if (makeRefused(given.text, &given.walked)) |e| return e;
     const S_IFMT = 0o170000;
     const special: Special = switch (mode & S_IFMT) {
         // A regular file, as `open` with `O_CREAT | O_EXCL` makes one.
@@ -4715,49 +4866,99 @@ fn mknodTry(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
     return 0;
 }
 
-/// `access`, `faccessat` and `faccessat2`: files can be read; written
-/// where their filesystem can be (`EROFS` elsewhere); run if their mode
-/// has an execute bit (`EACCES` otherwise, as on Linux even for root).
-/// The read and write bits are not yet looked at for another user (the
-/// walk and `open` do not check them), so only that bit is. `ENOENT`, `EINVAL`
-/// for an unknown mode.
-fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64) u64 {
+/// `access`, `faccessat` and `faccessat2` (`flags`: `AT_EACCESS`,
+/// `AT_SYMLINK_NOFOLLOW`): whether the caller may read, write or run
+/// (`mode`'s `R_OK`, `W_OK`, `X_OK`; none: whether it is there) what the
+/// path names, by its real user and group unless `AT_EACCESS`, the walk
+/// of the path included (`kcred.forAccess`, Linux's
+/// `access_override_creds`: the capabilities of user 0 only for a real
+/// user 0). Linux's rules (`permission.zig`): a file is run only with
+/// one of its execute bits, by root too; `EROFS` for writing where the
+/// filesystem cannot be; `EACCES`, `ENOENT`, `EINVAL` for an unknown
+/// mode or flag.
+fn sysAccess(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) u64 {
     if (mode & ~@as(u64, abi.ACCESS.R_OK | abi.ACCESS.W_OK | abi.ACCESS.X_OK) != 0) return err(.INVAL);
-    var given = switch (Path.fromObjects(dirfd, path_ptr, true)) {
+    return accessChecked(dirfd, path_ptr, @intCast(mode), flags & abi.AT_SYMLINK_NOFOLLOW == 0, flags & AT_EACCESS == 0);
+}
+
+/// The credentials `access` asks by made the ones `me`'s checks go by
+/// (`Thread.checks_by`), in memory of their own (as Linux's
+/// `access_override_creds` makes a new set), which the caller frees:
+/// none if they are `me`'s own, as they are for a thread whose real and
+/// effective IDs are one and whose capabilities are what its real user
+/// gives. Off the stack: the walk of the path, which a page fault can make
+/// deep, is made with them in place.
+noinline fn accessCred(me: *thread.Thread) error{OutOfMemory}!?*kcred.Cred {
+    const want = kcred.forAccess(&me.cred);
+    if (std.meta.eql(want, me.cred)) return null;
+    const by = try heap.allocator.create(kcred.Cred);
+    by.* = want;
+    me.checks_by = by;
+    return by;
+}
+
+/// `faccessat2`'s flag: the effective IDs, not the real ones.
+const AT_EACCESS = 0x200;
+
+/// `sysAccess`, by the real IDs if `real` (the checks of the rest of the
+/// call go by them: `Thread.checks_by`), else by the effective ones.
+noinline fn accessChecked(dirfd: u64, path_ptr: u64, mode: u32, follow: bool, real: bool) u64 {
+    const me = thread.current();
+    const by = if (real) accessCred(me) catch return err(.NOMEM) else null;
+    defer if (by) |b| {
+        me.checks_by = null;
+        heap.allocator.destroy(b);
+    };
+    var given = switch (Path.fromObjects(dirfd, path_ptr, follow)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    const path = given.text;
     if (given.walked.object) return accessObject(&given, mode);
-    const what = namedWalked(&given);
+    return accessWalked(&given, mode);
+}
+
+/// `sysAccess` of what the walk of `given` came to. Apart from the walk:
+/// its stack is not on top of the walk's.
+noinline fn accessWalked(given: *Path, mode: u32) u64 {
+    const path = given.text;
+    const what = namedWalked(given);
     if (what == .none) return missing(path, &given.walked);
-    if (mode & abi.ACCESS.X_OK != 0 and what == .file) {
-        if (vfs.lookupWalked(path, &given.walked)) |node| {
+    if (mode & abi.ACCESS.W_OK != 0 and !vfs.isWritableWalked(path, &given.walked)) return err(.ROFS);
+    if (mode == 0) return 0;
+    const allowed = switch (what) {
+        .file, .exe_link => blk: {
+            const node = (if (what == .file) vfs.lookupWalked(path, &given.walked) else fileAt(path)) orelse return err(.NOENT);
             defer vfs.release(&node);
-            if (vfs.modeOfNode(&node)) |m| if (m & 0o111 == 0) return err(.ACCES);
-        }
-    }
-    if (mode & abi.ACCESS.X_OK != 0 and what == .directory) {
-        if (vfs.modeOf(path)) |m| if (m & 0o111 == 0) return err(.ACCES);
-    }
-    return if (mode & abi.ACCESS.W_OK != 0 and !vfs.isWritableWalked(path, &given.walked)) err(.ROFS) else 0;
+            break :blk perm.mayFile(&node, mode);
+        },
+        .directory => perm.mayDir(path, &given.walked, mode),
+        .node, .fifo, .socket, .symlink => perm.mayAnyway(mode, false) or
+            perm.may(vfs.attrsWalked(path, &given.walked, false) orelse return err(.NOENT), mode, false),
+        // The kernel's texts (`/proc`, `/sys`) as before: read by
+        // anyone, written where they can be.
+        .generated => mode & abi.ACCESS.X_OK == 0,
+        .none => unreachable,
+    };
+    return if (allowed) 0 else err(.ACCES);
 }
 
 /// `sysAccess` of a path that ends at a link to an object: the object is
-/// there (an open file, a held directory); run only with an execute bit,
-/// as any (`fstat`'s).
-noinline fn accessObject(given: *const Path, mode: u64) u64 {
+/// there (an open file, a held directory), and asked by what `fstat` says
+/// of it.
+noinline fn accessObject(given: *const Path, mode: u32) u64 {
     const obj = objectOf(given) orelse return err(.NOENT);
     defer obj.deinit();
-    if (mode & abi.ACCESS.X_OK == 0) return 0;
+    if (mode == 0) return 0;
     var st: abi.Stat = undefined;
     const failed = switch (obj) {
         .dir => |d| statHeldDir(d, &st),
         .file => |f| statOpen(f.of, &st),
     };
     if (failed) |e| return e;
-    return if (st.mode & 0o111 == 0) err(.ACCES) else 0;
+    const dir = st.mode & abi.S.IFMT == abi.S.IFDIR;
+    if (perm.mayAnyway(mode, dir)) return 0;
+    return if (perm.may(.{ .mode = @intCast(st.mode & 0o7777), .uid = st.uid, .gid = st.gid }, mode, dir)) 0 else err(.ACCES);
 }
 
 /// `readlink` and `readlinkat`: what a symbolic link points to, without
@@ -4854,7 +5055,7 @@ fn chdirOnce(path_ptr: u64, sure: bool) u64 {
     defer given.deinit();
     const r = switch (namedWalked(&given)) {
         .none => missing(given.text, &given.walked),
-        .directory => setCwd(given.text, &given.walked, sure),
+        .directory => if (perm.mayDir(given.text, &given.walked, perm.MAY_EXEC)) setCwd(given.text, &given.walked, sure) else err(.ACCES),
         else => err(.NOTDIR),
     };
     if (!sure and (r == err(.NOENT) or r == err(.NOTDIR)) and given.movedSince()) return AGAIN;
@@ -9925,10 +10126,9 @@ fn dispatchOne(f: *arch.Frame) void {
         // compiled code twice (writable here, executable there) maps it
         // once instead.
         Sys.memfd_create => sysMemfdCreate(f.rdi, f.rsi),
-        Sys.access => sysAccess(CWD, f.rdi, f.rsi),
-        Sys.faccessat => sysAccess(f.rdi, f.rsi, f.rdx),
-        // Its flags: AT_EACCESS (no users: the same), AT_SYMLINK_NOFOLLOW,
-        // AT_EMPTY_PATH.
+        Sys.access => sysAccess(CWD, f.rdi, f.rsi, 0),
+        Sys.faccessat => sysAccess(f.rdi, f.rsi, f.rdx, 0),
+        // Its flags: AT_EACCESS, AT_SYMLINK_NOFOLLOW, AT_EMPTY_PATH.
         Sys.faccessat2 => sysFaccessat2(f),
         Sys.readlink => sysReadlink(CWD, f.rdi, f.rsi, f.rdx),
         Sys.readlinkat => sysReadlink(f.rdi, f.rsi, f.rdx, f.r10),
@@ -10118,8 +10318,8 @@ fn sysSyncfs(fd: u64) u64 {
 }
 
 fn sysFaccessat2(f: *const arch.Frame) u64 {
-    if (f.r10 & ~@as(u64, 0x200 | abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
-    return sysAccess(f.rdi, f.rsi, f.rdx);
+    if (f.r10 & ~@as(u64, AT_EACCESS | abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
+    return sysAccess(f.rdi, f.rsi, f.rdx, f.r10);
 }
 
 /// `epoll_create`: its size must be positive, and means nothing else.

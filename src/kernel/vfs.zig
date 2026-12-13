@@ -25,6 +25,16 @@
 //! caller's for the rest of the call: `kindOfWalked`, `statFile` and
 //! `lookupWalked` take it and walk nothing.
 //!
+//! **Each directory the walk goes through is searched by permission**
+//! (Linux's `may_lookup`), after the view allowed the name in it: the
+//! hook `useChecks` gives says whether the caller is checked at all,
+//! once a walk (user 0 with its capabilities is not, nor the kernel's
+//! own work), and whether it may search a directory of these bits and
+//! owner (`permission.zig`). A refusal is `error.AccessDenied`. The
+//! cache of names keeps no modes, so a checked walk asks the filesystem
+//! for each directory's (`attrsIn`: by its handle if it has one,
+//! `Fs.meta_at`, else by its path).
+//!
 //! **A change acts on what the walk found** (Linux's `LOOKUP_PARENT`).
 //! The walk also hands out the directory the last name is in, as the
 //! cache of names knows it (`Walked.parent`), and the calls that change
@@ -152,6 +162,10 @@ pub const Error = error{
     Io,
     /// A file has as many names as its filesystem allows.
     TooManyLinks,
+    /// The caller's permissions do not allow it: a directory on the way
+    /// it may not search (`Checks`), or what the system call asks of a
+    /// file or directory (Linux's `EACCES`).
+    AccessDenied,
 };
 
 /// Longest name of one file or directory, as on Linux.
@@ -275,6 +289,77 @@ var names: ?names_core.Interface = null;
 /// every time). Set once at boot, and by tests.
 pub fn useNames(cache: ?names_core.Interface) void {
     names = cache;
+}
+
+/// What a walk asks about the caller's permissions (`useChecks`).
+pub const Checks = struct {
+    /// Whether the directories a walk goes through are to be checked
+    /// for the calling thread: false for one whose capabilities let it
+    /// search everywhere, which is asked nothing more. Asked once a walk.
+    needed: *const fn () bool,
+    /// Whether the calling thread may search a directory of `a`.
+    may_search: *const fn (a: Attrs) bool,
+};
+
+/// The permission checks of the walks, once there are any (`useChecks`).
+var checks: ?Checks = null;
+
+/// Check the search permission of every directory a walk goes through,
+/// by `c` (null: nothing is checked). Set once at boot (by the calling
+/// thread's credentials, `cred.permission`), and by tests.
+pub fn useChecks(c: ?Checks) void {
+    checks = c;
+}
+
+/// The permission bits, owner and group of a directory or file of `fs`,
+/// asked by its handle `handle` where the filesystem's directories'
+/// handles last (`Fs.meta_at`), else by `rest`, its path in the mount;
+/// what `stat` says of one whose filesystem keeps none (a directory
+/// `0o555`, a file `0o644`, or `0o555` where it cannot be written, user
+/// 0's).
+fn attrsIn(fs: *const Fs, handle: u64, rest: []const u8, dir: bool) Attrs {
+    var m: Meta = undefined;
+    if (handle != 0 and fs.dirs_last) if (fs.meta_at) |f| if (f(fs.ctx, handle, &m)) return .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
+    if (fs.meta_of) |f| if (f(fs.ctx, rest, &m)) return .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
+    const fallback: u16 = if (dir or fs.create == null) 0o555 else 0o644;
+    const mode: u16 = if (fs.mode_of) |f| f(fs.ctx, rest) orelse fallback else fallback;
+    const owner: [2]u32 = if (fs.owner_of) |f| f(fs.ctx, rest) orelse .{ 0, 0 } else .{ 0, 0 };
+    return .{ .mode = mode & 0o7777, .uid = owner[0], .gid = owner[1] };
+}
+
+/// The permission bits, owner and group of what `path` names (a walk's
+/// answer: no link left in it), a directory if `dir`, as `attrsIn` asks
+/// them; with `walked` (the path's, from `walk`) a directory by the
+/// handle it found where that lasts. (A file's are its node's,
+/// `attrsOfNode`: a file's handle may be another's after a change,
+/// `nodeByHandle`.) Null if its mount is gone.
+pub fn attrsWalked(path: []const u8, walked: ?*const Walked, dir: bool) ?Attrs {
+    var w = walked;
+    const at = atFor(path, &w) orelse return null;
+    defer at.done();
+    const handle: u64 = if (w) |found| (if (found.kind == .directory) found.handle else 0) else 0;
+    return attrsIn(at.fs(), handle, at.rest, dir);
+}
+
+/// The permission bits, owner and group of the directory the last name
+/// of `path` is in: by the handle the walk of `path` found it by
+/// (`Walked.dir`, with `walked`), else by its path. Null if its mount is
+/// gone.
+pub fn parentAttrs(path: []const u8, walked: ?*const Walked) ?Attrs {
+    const cut = std.mem.lastIndexOfScalar(u8, path, '/') orelse return null;
+    const dir = if (cut == 0) "/" else path[0..cut];
+    var w = walked;
+    const at = atFor(dir, &w) orelse return null;
+    defer at.done();
+    return attrsIn(at.fs(), if (w) |found| found.dir else 0, at.rest, true);
+}
+
+/// The permission bits, owner and group of the file `node` (`attrsIn`'s
+/// for one whose filesystem keeps none).
+pub fn attrsOfNode(node: *const Node) Attrs {
+    if (metaOf(node)) |m| return .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
+    const mode: u16 = modeOfNode(node) orelse if (isWritable(node)) 0o644 else 0o555;
+    return .{ .mode = mode & 0o7777, .uid = 0, .gid = 0 };
 }
 
 /// The slot holds no mount.
@@ -1338,8 +1423,8 @@ fn setModeOnce(path: []const u8, walked: ?*const Walked, mode: u16) ChangeError!
     return f(c.at.fs().ctx, &c.name, mode) catch |e| refused(e);
 }
 
-/// A file's permission bits, owner and group, which a `chmod` or `chown`
-/// is decided by.
+/// A file's permission bits (the type's left out), owner and group, which
+/// a permission check, a `chmod` or a `chown` is decided by.
 pub const Attrs = struct { mode: u16, uid: u32, gid: u32 };
 
 /// What a `chmod` sets, decided by what the object has now: the bits, or
@@ -2552,6 +2637,23 @@ noinline fn nameEnd(path: []const u8, start: usize) usize {
     var end = start;
     while (end < path.len and path[end] != '/') end += 1;
     return end;
+}
+
+/// For `walk`: whether the caller may search the directory the walk `st`
+/// stands in, whose path is `dir` (`Checks.may_search`), its permission
+/// bits asked by its handle where they can be (`attrsIn`). A function of
+/// its own: its frame is not in the walk's while a filesystem is asked
+/// about a name.
+noinline fn searchable(st: *const Walk, dir: []const u8) bool {
+    const s = st.slot orelse return true;
+    const rest = dir[@min(st.skipped, dir.len)..];
+    const a = attrsIn(&s.mount.fs, st.w.handle, if (rest.len == 0) "/" else rest, true);
+    return checks.?.may_search(a);
+}
+
+/// For `walk`: whether the caller's walks are checked (`Checks.needed`).
+noinline fn walkChecked() bool {
+    return if (checks) |c| c.needed() else false;
 }
 
 /// What `at.rest` names: from the cache of names as far as it has the
@@ -4047,6 +4149,10 @@ const Walker = struct {
     /// `Walked.moves`, noted as the walk begins.
     dir_moves: u64 = 0,
 
+    /// Each directory the walk goes through is checked for the caller's
+    /// search permission (`Checks`).
+    checked: bool = false,
+
     /// The first pass of the walk of `path` begun at the held directory
     /// `f` (`walk`'s `from`): the walk `st` stands in it, past its path;
     /// where the next name starts then. 0 if it cannot be (the pass
@@ -4072,6 +4178,7 @@ const Walker = struct {
         if (out.len < path.len) return error.NameTooLong;
         @memcpy(out[0..path.len], path);
         wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved, .objects = objects, .dir_moves = if (walked != null) dirs.noteMoves() else 0 };
+        wk.checked = walkChecked();
     }
 
     fn moves(wk: *const Walker) []const viewmoves.Move {
@@ -4121,6 +4228,9 @@ const Walker = struct {
             wk.end = nameEnd(wk.out[0..wk.len], start);
             const last = wk.end == wk.len;
             if (wk.allowed) |a| if (!a.allows(a.ctx, wk.out[0..wk.end])) return error.NotFound;
+            // The directory the name is looked for in, searched (each
+            // one, the mounts' roots too: Linux's `may_lookup`).
+            if (wk.checked and wk.st.w.kind == .directory and !searchable(wk.st, wk.out[0 .. start - 1])) return error.AccessDenied;
             // The last part, if a link is not followed there: looked at
             // only for a caller that wants to know what it is.
             wk.follow = !last or wk.follow_last;

@@ -2980,11 +2980,12 @@ pub const Rights = packed struct(u16) {
 
 pub const ExecError = error{ FileNotFound, ReadFailed, OutOfMemory, TooLarge, ArgumentsTooLong, NotExecutable, Interrupted, AccessDenied, TextBusy };
 
-/// `error.AccessDenied` for a file whose mode has no execute bit (Linux's
-/// `EACCES`, which root gets too); files whose filesystem keeps no modes
-/// may be run.
+/// `error.AccessDenied` for a file the calling thread may not run
+/// (`permission.mayRun`: an execute bit for it, and with
+/// `CAP_DAC_OVERRIDE` any of the three, so root too needs one, as on
+/// Linux); files whose filesystem keeps no modes may be run.
 fn checkExecutable(node: *const vfs.Node) error{AccessDenied}!void {
-    if (vfs.modeOfNode(node)) |m| if (m & 0o111 == 0) return error.AccessDenied;
+    if (!@import("permission.zig").mayRun(node)) return error.AccessDenied;
 }
 
 /// What `execve` is asked to run.

@@ -20,7 +20,6 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-111, FS-112, FS-122, FS-113)
-- `dpkg` and `apt` on that tree (PROG-1)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-5, VIEW-12, VIEW-13)
@@ -451,6 +450,23 @@ Next free id: FS-126
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
+  - The walk needs the same of directories since permissions are
+    enforced (VIEW-9, 2026-12-13): a user who is not user 0 has each
+    directory's bits and owner asked of the filesystem, to search it
+    by permission (`vfs.attrsIn`: by its handle, `Fs.meta_at`, else by
+    its path; the filesystem in memory takes its lock for it). Linux
+    reads them from the inode the dentry holds. Kept in the entry, the
+    check is a read of what the walk already has; every `chmod`,
+    `fchmod`, `chown` and clearing of the set-ID bits changes the entry
+    too, on every mount of the filesystem. Measured
+    ([development](development.md#permissions)): `native_lookup` 368 ns
+    as user 0 and 568 as user 1000; `overlay_lookup` with 4 copies 1826
+    and some 10,500, the filesystems' locks shared between the CPUs.
+    *Done when*, besides: `native_lookup`, `native_tree_walk`,
+    `overlay_lookup` and `overlay_tree_walk` as user 1000, with 1 and 4
+    copies, are within a few ns of user 0's, and a ring-3 case changes
+    a directory's mode while others walk through it and each walk is
+    decided by the mode before or after.
 
 *When needed*
 
@@ -1400,60 +1416,55 @@ Linux) or the view's (said in one place).
   group and mode decide who may open, change, list and run it, and who
   may signal whom, as on Linux, on top of the identities, never in
   place of views and rights.
-  - Until this is done MyOS is not safe for more than one user, although
-    set-user-ID programs run as on Linux (`su`, `sudo`): the walk checks
-    no search permission, `open` no read or write permission, and
-    `execve` no execute permission for others, so any user can read and
-    change any file (`/etc/shadow`, `/etc/sudoers`, what `su` runs) and
-    become user 0 by it. What is enforced: `chmod` and `chown` (Linux's
-    owner rules), who may signal whom, the set-ID bits.
   - Decided 2026-12-07: planned (it waited for a reason). Debian's
     tools take it for granted (`apt` downloads as `_apt`, services have
     users of their own), and without it a person who is not user 0 can
     write under `/usr`. Views stay the boundary; permissions are
     enforced as well.
-  - To work out first: every place a check goes (the walk's search
-    permission on each directory, `open`, `execve`, `chmod` and
-    `chown`, `kill`, `ptrace`-like reads of `/proc/<pid>`), what user 0
-    may do (what its capabilities say, `cred.capable`), the sticky bit of
-    `/tmp`, set-group-ID directories, and what FAT32, which keeps no
-    owners, says.
   - Decided 2026-12-08: this is ABI, built and tested as Linux's, on
     objects: a check is of the directory or file the walk came to, in
     the same step as what is done to it (FS-52), never of a path looked
     up again. The view is asked besides, and can only refuse more.
-  - The walk checks each directory. *Needs* FS-52. *Done when*: the
-    permission cases of a known suite for Linux (LTP's or xfstests'
-    `generic` ones that fit) pass on myfs and the filesystem in memory,
-    and every case of today still passes as user 0.
-  - Built 2026-12-09, the part the checks rest on: Linux's credentials
-    whole (`cred.zig`; [decisions](decisions.md#after-010),
-    "Credentials are each thread's"), and who may signal whom. What is
-    left, in this order, each a change with its tests:
-    1. The check itself, pure and tested on the host against a table
-       from the man pages: Linux's `generic_permission` (owner, group,
-       other; `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` by
-       `cred.capable`; the filesystem user and groups).
-    2. The walk's search permission on each directory, `open`'s read
-       and write, making and removing in a directory (write and search;
-       the sticky bit of `/tmp`, whose others' names only the owner or
-       `CAP_FOWNER` removes), `rename`, `truncate`, `utimensat` (times
-       of one's own only, or `CAP_FOWNER`; now with write permission).
-    3. `execve`'s execute bit; `O_NOATIME` (the owner or `CAP_FOWNER`, `EPERM`);
-       Debian's `fs.protected_hardlinks` and `protected_symlinks` (a
-       hard link to another's file only with read and write permission
-       or `CAP_FOWNER`; a link in a sticky directory followed only by
-       its owner or the directory's).
-    4. `/proc/<pid>`: its generated files owned by the process's
-       effective user (today user 0's: only its directories follow
-       it), and what Linux reads only with `ptrace`'s permission
-       (`mem`, `environ`, `maps`, `fd`) by it and `dumpable`.
-    5. FAT32's owner and modes from the mount's `uid=`, `gid=` and
-       `umask=`, as Linux's `vfat`.
-    6. Block devices' nodes by their modes: today any user reads a
-       disk or partition whole (`/dev/nvme0n1`, its state volume's
-       blocks too), and only writing is kept to user 0; Linux's `disk`
-       group and the node's mode (0660, root:disk) decide both.
+  - Built: Linux's credentials whole and who may signal whom
+    (2026-12-09), and the checks themselves (2026-12-13): the walk's
+    search on each directory, `open`, making, removing and renaming in a
+    directory with the sticky bit, `truncate`, `utimensat`, `chdir`,
+    `chroot`, `execve`'s execute bit, `access` by the real IDs, device
+    nodes by their modes (a disk is user 0's alone, 0600 as Linux's
+    devtmpfs makes it) ([decisions](decisions.md#after-010),
+    "Permissions are checked where each kind of call goes through";
+    `/test/perms` on `/tmp` and on myfs). What is left, each a change
+    with its tests:
+    1. Calls that do not go through the walk's checks yet: `fchdir`
+       (Linux searches the directory: `EACCES`); `open` of
+       `/proc/<pid>/fd/<n>` and `/dev/fd/<n>` (Linux checks the file
+       the link names as for any `open`; `openObject` asks nothing);
+       a Unix-domain socket's path (`bind` writes and searches its
+       directory, `connect` writes the socket: `bindPathTry`,
+       `connect`'s lookup); `open` with `O_CREAT` that loses the race to
+       another maker (`openCreated` gives `error.Exists` and the file is
+       opened with no check).
+    2. `O_NOATIME` (the owner or `CAP_FOWNER`, `EPERM`); Debian's
+       `fs.protected_hardlinks` and `protected_symlinks` (a hard link
+       to another's file only with read and write permission or
+       `CAP_FOWNER`; a link in a sticky directory followed only by its
+       owner or the directory's).
+    3. `/proc/<pid>`: its generated files owned by the process's
+       effective user (today user 0's: only its directories follow it),
+       and what Linux reads only with `ptrace`'s permission (`mem`,
+       `environ`, `maps`, `fd`) by it and `dumpable`; the generated
+       files' own bits asked of who opens them (they keep their own
+       rules today).
+    4. FAT32's owner and modes from the mount's `uid=`, `gid=` and
+       `umask=`, as Linux's `vfat` (today everything on it is user 0's,
+       0755 and 0644 by what the filesystem says).
+    5. The interpreter of a script and the program interpreter of an
+       ELF file are looked up with the checks, but a refusal there
+       shows as `ENOENT` or `ENOEXEC`, not Linux's `EACCES`.
+  - *Done when*: the permission cases of a known suite for Linux (LTP's
+    or xfstests' `generic` ones that fit) pass on myfs and the
+    filesystem in memory, and every case of today still passes as user
+    0.
 - [ ] **VIEW-23 LTP's cases for the set-user-ID and set-group-ID bits**:
   VIEW-16 built them as Linux's (`execve`, `MS_NOSUID`, the bits cleared
   by a write, a truncation and `chown`) and tests them against a model
@@ -1661,6 +1672,37 @@ Next free id: PROG-46
 *Planned*
 
 
+- [ ] **PROG-45 openssh-server's own script makes no host keys**: on
+  Debian, configuring `openssh-server` makes its three host keys
+  (`create_keys` in its postinst, from the `HostKey` lines
+  `sshd -G` gives). Under MyOS it makes none, said nothing, and ended
+  with status 0, and `dpkg-reconfigure openssh-server` makes none either
+  (2026-12-13), while `sshd -G` from the shell gives the three lines and
+  `ssh-keygen -A` makes them; the scenario `userland` makes them with
+  `ssh-keygen -A` (as the package's `sshd-keygen.service` does) and
+  prints both counts. Find which step of the script comes out otherwise
+  under MyOS (debconf's frontend around it, the `sed` of `sshd -G`, the
+  pipe) and fix that.
+  - *Done when*: the scenario's `postinst-keys` line says 3 and its own
+    `ssh-keygen -A` is gone.
+- [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
+  a second seed with the compositor, a terminal, fonts, Mesa and the
+  session's parts, booting into a window; it is also what CI's desktop
+  cases run on. (To look at again before it is begun, 2026-12-08: with
+  the release's ISO MyOS alone (0.2), this is either the one ISO that does
+  carry a userland, for a session without a network, or it goes and
+  the desktop is `apt install` after `userland install debian`.) In a live session the seed is mounted read-only as an
+  EROFS image compressed with LZ4 under the changes, which are kept in
+  memory (one more of the overlay's layers), and is copied to the state volume only when
+  MyOS is installed (`myos-install`).
+  - *Needs* DESK-6, DESK-9. *Done when*: the ISO
+    boots in QEMU to the compositor with a terminal in it with no disk
+    at all, a program is installed with `apt` in that session, and
+    installed to a disk it comes up the same after a restart; its size
+    and the memory a live session takes are written down.
+
+*When needed*
+
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS, what is left**:
   Debian's own `dpkg` and `apt` run as they are on the seed's tree, as
   user 0, installing onto the state volume through the state laid over
@@ -1706,17 +1748,6 @@ Next free id: PROG-46
   running programs from trixie at a later snapshot (the first after
   the point release 13.8) and installed again, and a boot after it
   where all of it is there and `git` is removed with `apt` ([testing](testing.md)). Left:
-  - The archive with those packages pinned, so that CI runs them.
-    `tools/archive/archive.sha256` says `none` until then. After the
-    merge: start the "Seed" workflow by hand on `main` (Actions, "Seed",
-    "Run workflow", or `gh workflow run seed.yml --ref main`); when it
-    is green, take the archive's SHA-256 from its summary (or from its
-    artifact `archive-<first 12 digits>`), check it is
-    `387c7217a8c6e828c5a2be64a433d39f636357d70e165a6d6b4ddc9d04f91e56`,
-    the bytes `tools/archive/make.sh` makes every time (made here twice,
-    2026-12-13), and put it as the last line of
-    `tools/archive/archive.sha256` in place of `none`, by a commit; the
-    CI run of that commit then runs the scenario `userland` against it.
   - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
     `tests/fixtures/sysroot/`; what is left of `tools/add-glibc`,
     retired 2026-12-09) goes when the cases that use it (the kernel
@@ -1733,40 +1764,10 @@ Next free id: PROG-46
     toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
     against a tree for each of several sources). The base is the tree
     on the state volume, so another can take its place later.
-  - *Done when*: the scenario `userland` runs all of the above in CI
-    against the pinned archive, and the tests' own C library is
-    decided on.
-- [ ] **PROG-45 openssh-server's own script makes no host keys**: on
-  Debian, configuring `openssh-server` makes its three host keys
-  (`create_keys` in its postinst, from the `HostKey` lines
-  `sshd -G` gives). Under MyOS it makes none, said nothing, and ended
-  with status 0, and `dpkg-reconfigure openssh-server` makes none either
-  (2026-12-13), while `sshd -G` from the shell gives the three lines and
-  `ssh-keygen -A` makes them; the scenario `userland` makes them with
-  `ssh-keygen -A` (as the package's `sshd-keygen.service` does) and
-  prints both counts. Find which step of the script comes out otherwise
-  under MyOS (debconf's frontend around it, the `sed` of `sshd -G`, the
-  pipe) and fix that.
-  - *Done when*: the scenario's `postinst-keys` line says 3 and its own
-    `ssh-keygen -A` is gone.
-- [ ] **PROG-11 The desktop ISO, and a session from it without installing**:
-  a second seed with the compositor, a terminal, fonts, Mesa and the
-  session's parts, booting into a window; it is also what CI's desktop
-  cases run on. (To look at again before it is begun, 2026-12-08: with
-  the release's ISO MyOS alone (0.2), this is either the one ISO that does
-  carry a userland, for a session without a network, or it goes and
-  the desktop is `apt install` after `userland install debian`.) In a live session the seed is mounted read-only as an
-  EROFS image compressed with LZ4 under the changes, which are kept in
-  memory (one more of the overlay's layers), and is copied to the state volume only when
-  MyOS is installed (`myos-install`).
-  - *Needs* DESK-6, DESK-9. *Done when*: the ISO
-    boots in QEMU to the compositor with a terminal in it with no disk
-    at all, a program is installed with `apt` in that session, and
-    installed to a disk it comes up the same after a restart; its size
-    and the memory a live session takes are written down.
-
-*When needed*
-
+  - *Done when*: the tests' own C library is decided on (the scenario
+    `userland` runs all of the above in CI against the pinned archive
+    since 2026-12-13; the C library was left as it is then, to be
+    looked at again after 0.3).
 - [ ] **PROG-30 What systemd's tools ask for and go without**: seen
   when `systemd`'s and `dbus`'s packages were configured (PROG-1,
   2026-12-08), none of it fatal. `/proc/sys/kernel/random/boot_id`
