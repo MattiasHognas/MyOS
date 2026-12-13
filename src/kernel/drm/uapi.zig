@@ -254,6 +254,38 @@ pub const GetBlob = extern struct {
     data: u64 = 0,
 };
 
+pub const CreateBlob = extern struct {
+    data: u64 = 0,
+    length: u32 = 0,
+    blob_id: u32 = 0,
+};
+
+pub const DestroyBlob = extern struct {
+    blob_id: u32 = 0,
+};
+
+/// An atomic commit: `count_objs` objects, for each how many properties
+/// of it are set (`count_props_ptr`), and the properties and their
+/// values, all objects' one after the other.
+pub const Atomic = extern struct {
+    flags: u32 = 0,
+    count_objs: u32 = 0,
+    objs_ptr: u64 = 0,
+    count_props_ptr: u64 = 0,
+    props_ptr: u64 = 0,
+    prop_values_ptr: u64 = 0,
+    reserved: u64 = 0,
+    user_data: u64 = 0,
+};
+
+/// A rectangle of a framebuffer: what a `FB_DAMAGE_CLIPS` blob is made of.
+pub const ModeRect = extern struct {
+    x1: i32 = 0,
+    y1: i32 = 0,
+    x2: i32 = 0,
+    y2: i32 = 0,
+};
+
 pub const FbCmd = extern struct {
     fb_id: u32 = 0,
     width: u32 = 0,
@@ -427,18 +459,18 @@ pub const IOCTL = struct {
     pub const MODE_OBJ_GETPROPERTIES = iowr(0xB9, ObjGetProperties);
     pub const MODE_OBJ_SETPROPERTY = iowr(0xBA, ObjSetProperty);
     pub const MODE_CURSOR2 = iowr(0xBB, Cursor2);
+    pub const MODE_ATOMIC = iowr(0xBC, Atomic);
+    pub const MODE_CREATEPROPBLOB = iowr(0xBD, CreateBlob);
+    pub const MODE_DESTROYPROPBLOB = iowr(0xBE, DestroyBlob);
+    pub const MODE_GETFB2 = iowr(0xCE, FbCmd2);
 };
 
 /// The numbers (`_IOC_NR`) of the ioctls Linux 6.1 has on a primary node
-/// and MyOS does not (yet): legacy ones and ones a later change brings.
-/// Each is `EINVAL` here, as an unknown number is on Linux.
+/// and MyOS does not: GEM's names, which Linux's newer drivers leave out
+/// too. Each is `EINVAL` here, as an unknown number is on Linux.
 pub const NR = struct {
     pub const GEM_FLINK = 0x0a;
     pub const GEM_OPEN = 0x0b;
-    pub const MODE_ATOMIC = 0xBC;
-    pub const MODE_CREATEPROPBLOB = 0xBD;
-    pub const MODE_DESTROYPROPBLOB = 0xBE;
-    pub const MODE_GETFB2 = 0xCE;
 };
 
 // Capabilities (`DRM_CAP_*`) and client capabilities (`DRM_CLIENT_CAP_*`).
@@ -566,6 +598,21 @@ pub const PAGE_FLIP = struct {
     pub const TARGET_RELATIVE: u32 = 0x8;
     pub const TARGET: u32 = TARGET_ABSOLUTE | TARGET_RELATIVE;
     pub const FLAGS: u32 = EVENT | ASYNC | TARGET;
+};
+
+/// The flags of an atomic commit: the page flip's event and its
+/// asynchronous flip, and three of its own.
+pub const ATOMIC = struct {
+    pub const TEST_ONLY: u32 = 0x0100;
+    pub const NONBLOCK: u32 = 0x0200;
+    pub const ALLOW_MODESET: u32 = 0x0400;
+    pub const FLAGS: u32 = PAGE_FLIP.EVENT | PAGE_FLIP.ASYNC | TEST_ONLY | NONBLOCK | ALLOW_MODESET;
+};
+
+/// The values of a connector's `link-status`.
+pub const LINK_STATUS = struct {
+    pub const GOOD = 0;
+    pub const BAD = 1;
 };
 
 pub const EVENT_VBLANK: u32 = 0x01;

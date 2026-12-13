@@ -1,5 +1,6 @@
 //! Kernel test cases of the display through DRM (`src/kernel/drm`):
-//! `/test/drm` drives it from ring 3, and asks the kernel what reached
+//! `/test/drm` and `/test/drm_atomic` drive it from ring 3, and ask the
+//! kernel what reached
 //! the screen through a call of its own (`screenHook`).
 
 const std = @import("std");
@@ -17,13 +18,14 @@ var before: ?arch_syscall.Handler = null;
 /// only ran.
 var asked: u64 = 0;
 
-/// The call `/test/drm` asks the screen by. The first argument says
+/// The call the programs ask the screen by. The first argument says
 /// what: 0 the pixel at (second, third); 1 whether DRM has the screen;
-/// 2 how many DRM files, buffers and framebuffers there are (16 bits
+/// 2 how many DRM files, buffers, framebuffers and blobs there are (16 bits
 /// each, from the lowest); 3 a panic's text drawn over the picture, 1 if
 /// it is there and the rest of the picture too (and the picture shown
 /// again after); 4 the screen's size, width in the low half; 5 an
-/// FNV-1a hash of the screen's row (second).
+/// FNV-1a hash of the screen's row (second); 6 a hash of the whole screen
+/// (every fourth row of it).
 fn screenHook(f: *arch_syscall.Frame) void {
     if (f.rax != SYS_SCREEN) return before.?(f);
     _ = @atomicRmw(u64, &asked, .Add, 1, .monotonic);
@@ -32,7 +34,7 @@ fn screenHook(f: *arch_syscall.Frame) void {
         1 => @intFromBool(drm.isShowing()),
         2 => blk: {
             const c = drm.counts();
-            break :blk c.files | c.gems << 16 | c.fbs << 32;
+            break :blk c.files | c.gems << 16 | c.fbs << 32 | c.blobs << 48;
         },
         3 => @intFromBool(panicOver()),
         4 => blk: {
@@ -40,6 +42,7 @@ fn screenHook(f: *arch_syscall.Frame) void {
             break :blk s.width | @as(u64, s.height) << 32;
         },
         5 => rowHash(@truncate(f.rsi)),
+        6 => screenHash(),
         else => abi.err(.INVAL),
     };
 }
@@ -52,6 +55,18 @@ fn rowHash(y: u32) u64 {
             h ^= @as(u8, @truncate(p >> @intCast(i * 8)));
             h *%= 0x100000001b3;
         }
+    }
+    return h;
+}
+
+/// One number for what is on the screen, from every fourth row: a
+/// commit that was refused, or only tested, left it as it was.
+fn screenHash() u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    var y: u32 = 0;
+    while (y < drm.screenSize().height) : (y += 4) {
+        h ^= rowHash(y);
+        h *%= 0x100000001b3;
     }
     return h;
 }
@@ -105,6 +120,7 @@ pub fn leftBehind() u32 {
     if (c.files != 0) return 1;
     if (c.gems != 0) return 2;
     if (c.fbs != 0) return 3;
+    if (c.blobs != 0) return 7;
     if (drm.isShowing()) return 4;
     if (!console.isOnScreen()) return 5;
     if (@atomicLoad(u64, &asked, .monotonic) < 100) return 6;

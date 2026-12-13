@@ -23,7 +23,7 @@ needed*.
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-127, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-12, VIEW-28, VIEW-29, VIEW-31, VIEW-32, VIEW-13)
-- The desktop's groundwork (DESK-30, DESK-32, DESK-29)
+- The desktop's groundwork (DESK-32, DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
@@ -2360,7 +2360,7 @@ Next free id: TEST-20
 
 ## Desktop
 
-Next free id: DESK-33
+Next free id: DESK-34
 
 As decided on 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
 Wayland is the only display protocol, MyOS's own programs included;
@@ -2525,21 +2525,21 @@ them, and a graphical terminal runs.
 
 *The GPU*
 
-- [ ] **DESK-30 Atomic mode setting**: the KMS core is a driver without
-  atomic commits today, as Linux presents one (`DRM_CLIENT_CAP_ATOMIC`
-  is `EOPNOTSUPP`, `DRM_IOCTL_MODE_ATOMIC` and
-  `CREATEPROPBLOB`/`DESTROYPROPBLOB` `EINVAL`), so compositors use the
-  legacy calls (`SETCRTC`, `PAGE_FLIP`). To do: the atomic properties
-  of each object (the plane's `FB_ID`, `CRTC_ID`, `SRC_*`, `CRTC_*`;
-  the CRTC's `ACTIVE` and `MODE_ID`; the connector's `CRTC_ID`), mode
-  blobs, `DRM_IOCTL_MODE_ATOMIC` with `TEST_ONLY`, `NONBLOCK`,
-  `ALLOW_MODESET` and its page-flip event, `GETFB2`, checked against
-  Linux's `drm_atomic_uapi.c` and the legacy calls built on the same
-  state, as Linux's helpers do. virtio-gpu's several outputs are its
-  first user.
-  - *Needs* nothing. *Done when*: `modetest -a` sets the mode and flips
-    atomically, wlroots's DRM backend runs with atomic commits (not its
-    legacy fallback), and a ring-3 test covers each property and error.
+- [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
+  takes no fence today. The plane's `IN_FENCE_FD` is there and takes
+  only -1 (`EINVAL` for a descriptor, as Linux answers one that is no
+  sync file), and the CRTC's `OUT_FENCE_PTR` is not attached, so a
+  compositor that looks for it does without. To do: `sync_file`
+  descriptors (`poll`, `SYNC_IOC_MERGE`, `SYNC_IOC_FILE_INFO`), a
+  commit that waits for the plane's fence before it shows the
+  framebuffer, `OUT_FENCE_PTR` giving one that is signalled when the
+  commit is on the screen, and with them a `NONBLOCK` commit that
+  returns before it is done, which is when Linux's `EBUSY` for a
+  second commit before the first is done begins to exist here.
+  - *Needs* nothing. *Done when*: a ring-3 test commits with a fence
+    that is signalled later and sees the framebuffer shown only then,
+    reads a commit's out-fence, and gets `EBUSY` for a commit made
+    while one waits.
 - [ ] **DESK-31 `dma-buf` export, PRIME**: a dumb buffer given out as a
   `dma-buf` descriptor (`PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE`,
   `DRM_CAP_PRIME`, `mmap` of the descriptor, `DMA_BUF_IOCTL_SYNC`), the
@@ -2552,7 +2552,7 @@ them, and a graphical terminal runs.
     descriptor frees it.
 - [ ] **DESK-14 virtio-gpu, the display**: its 2D side under the KMS core, with
   several outputs, a size that follows QEMU's window, EDID and hotplug.
-  - *Needs* DESK-30. *Done when*: the compositor runs on it with two
+  - *Needs* nothing. *Done when*: the compositor runs on it with two
     outputs, and follows a window of QEMU's that is resized.
 - [ ] **DESK-15 Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
   programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a

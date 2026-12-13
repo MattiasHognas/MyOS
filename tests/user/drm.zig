@@ -131,11 +131,11 @@ fn notShowing() bool {
     return !checking_screen or screen(.showing, 0, 0) == 0;
 }
 
-const Counts = struct { files: u64, gems: u64, fbs: u64 };
+const Counts = struct { files: u64, gems: u64, fbs: u64, blobs: u64 = 0 };
 
 fn counts() Counts {
     const c = screen(.counts, 0, 0);
-    return .{ .files = c & 0xFFFF, .gems = c >> 16 & 0xFFFF, .fbs = c >> 32 & 0xFFFF };
+    return .{ .files = c & 0xFFFF, .gems = c >> 16 & 0xFFFF, .fbs = c >> 32 & 0xFFFF, .blobs = c >> 48 };
 }
 
 fn setCrtc(fd: u64, fb: u32, mode: *const uapi.ModeInfo, x: u32, connector: *const u32, count: u32) u64 {
@@ -187,8 +187,10 @@ pub fn main() noreturn {
     expect(ioctl(fd, R.GET_CAP, &cap) == 0 and cap.value == 1, 8);
     cap = .{ .capability = 0x99 };
     expect(ioctl(fd, R.GET_CAP, &cap) == lib.err(.INVAL), 9);
-    var cc: uapi.SetClientCap = .{ .capability = uapi.CLIENT_CAP.ATOMIC, .value = 1 };
-    expect(ioctl(fd, R.SET_CLIENT_CAP, &cc) == lib.err(.OPNOTSUPP), 10); // a driver without atomic commits
+    // Atomic commits are there to ask for (`/test/drm_atomic` does); this
+    // program stays a client that has not, and sees the device as one.
+    var cc: uapi.SetClientCap = .{ .capability = uapi.CLIENT_CAP.ATOMIC, .value = 3 };
+    expect(ioctl(fd, R.SET_CLIENT_CAP, &cc) == lib.err(.INVAL), 10); // 0, 1 or 2
     // Without universal planes, the primary plane is not listed.
     var pr: uapi.GetPlaneRes = .{};
     expect(ioctl(fd, R.MODE_GETPLANERESOURCES, &pr) == 0 and pr.count_planes == 0, 11);
@@ -196,7 +198,7 @@ pub fn main() noreturn {
     expect(ioctl(fd, R.SET_CLIENT_CAP, &cc) == 0, 12);
     // An unknown number, and one Linux has that this device does not.
     expect(lib.syscall(Sys.ioctl, fd, uapi.ioc(3, 0x40, 8), @intFromPtr(&cap)) == lib.err(.INVAL), 13);
-    expect(lib.syscall(Sys.ioctl, fd, uapi.ioc(3, uapi.NR.MODE_ATOMIC, 56), @intFromPtr(&cap)) == lib.err(.INVAL), 14);
+    expect(lib.syscall(Sys.ioctl, fd, uapi.ioc(3, uapi.NR.GEM_FLINK, 12), @intFromPtr(&cap)) == lib.err(.INVAL), 14);
     expect(lib.syscall(Sys.ioctl, fd, R.VERSION, 16) == lib.err(.FAULT), 15);
     // `write` it has not.
     expect(lib.syscall(Sys.write, fd, @intFromPtr(&name), 1) == lib.err(.INVAL), 16);
@@ -326,7 +328,7 @@ pub fn main() noreturn {
     expect(ioctl(fd, R.MODE_MAP_DUMB, &md) == lib.err(.NOENT), 77);
     if (checking_screen) {
         const c = counts();
-        expect(c.gems == base.gems + 2 and c.fbs == base.fbs + 2, 78);
+        expect(c.gems == base.gems + 2 and c.fbs == base.fbs + 2 and c.blobs == 0, 78);
         expect(notShowing(), 79);
     }
 
@@ -416,7 +418,9 @@ pub fn main() noreturn {
     expect(ioctl(fd, R.MODE_SETPROPERTY, &sp) == 0, 136);
     if (checking_screen) expect(screen(.pixel, w / 2, h / 2) == 0 and screen(.showing, 0, 0) == 1, 137);
     sp.value = 7;
-    expect(ioctl(fd, R.MODE_SETPROPERTY, &sp) == lib.err(.INVAL), 138);
+    // Any other value is taken, and is off (Linux does not check it on
+    // a driver with atomic commits).
+    expect(ioctl(fd, R.MODE_SETPROPERTY, &sp) == 0, 138);
     sp.value = uapi.DPMS.ON;
     expect(ioctl(fd, R.MODE_SETPROPERTY, &sp) == 0, 139);
     expect(shows(w, h, 0, a), 140);
@@ -515,14 +519,15 @@ pub fn main() noreturn {
     expect(lib.read(@intCast(pipe_fds[0]), &byte) == 1, 220);
     if (checking_screen) {
         const c = counts();
-        expect(c.files == before.files + 1 and c.gems == before.gems + 1 and c.fbs == before.fbs + 1, 221);
+        // The mode is the one that was set: its blob is the one there was.
+        expect(c.files == before.files + 1 and c.gems == before.gems + 1 and c.fbs == before.fbs + 1 and c.blobs == 1 and before.blobs == 1, 221);
         expect(screen(.showing, 0, 0) == 1 and screen(.pixel, 5, 5) == pattern(5, 5, 2), 222);
     }
     expect(lib.syscall(Sys.kill, killed, 9, 0) == 0, 223);
     expect(lib.syscall6(Sys.wait4, killed, @intFromPtr(&status), 0, 0, 0, 0) == killed, 224);
     if (checking_screen) {
         const c = counts();
-        expect(c.files == before.files and c.gems == before.gems and c.fbs == before.fbs, 225);
+        expect(c.files == before.files and c.gems == before.gems and c.fbs == before.fbs and c.blobs == 0, 225);
     }
     expect(notShowing(), 226);
     // Its framebuffer was shown: the CRTC is off now.

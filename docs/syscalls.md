@@ -382,22 +382,24 @@ Every other number returns `ENOSYS`.
   (`pty.zig`). `/dev/full` reads zeros and refuses writes (`ENOSPC`).
 - **The display, through DRM** (`/dev/dri/card0`, 226:0, mode 0600;
   `drm/drm.zig`). The firmware's framebuffer as Linux's `simpledrm`
-  presents it, a driver without atomic commits: one CRTC, one encoder,
+  presents it, a driver with atomic commits: one CRTC, one encoder,
   one connector (always connected, with one mode, the screen's) and
   one primary plane (XRGB8888, linear). The calls libdrm's `modetest`
   and a compositor's DRM backend make, with Linux 6.1's structures,
   numbers and errors: `VERSION`, `GET_UNIQUE`, `GET_CAP`,
   `SET_CLIENT_CAP` (`UNIVERSAL_PLANES`, `STEREO_3D`, `ASPECT_RATIO`;
-  `ATOMIC` is `EOPNOTSUPP`), `SET_VERSION`, `GET_MAGIC` and
+  `ATOMIC`, which brings the first and the last with it, and
+  `WRITEBACK_CONNECTORS` after it), `SET_VERSION`, `GET_MAGIC` and
   `AUTH_MAGIC`, `SET_MASTER` and `DROP_MASTER`, `GETRESOURCES`,
   `GETCONNECTOR`, `GETENCODER`, `GETCRTC` and `SETCRTC`,
   `GETPLANERESOURCES`, `GETPLANE` and `SETPLANE`, `GETPROPERTY`,
-  `GETPROPBLOB`, `OBJ_GETPROPERTIES`, `SETPROPERTY` and
-  `OBJ_SETPROPERTY` (DPMS alone may be set), `GETGAMMA` and `SETGAMMA`
+  `GETPROPBLOB`, `CREATEPROPBLOB` and `DESTROYPROPBLOB`,
+  `OBJ_GETPROPERTIES`, `SETPROPERTY` and
+  `OBJ_SETPROPERTY` (a commit of the one property), `GETGAMMA` and `SETGAMMA`
   (no gamma table: `gamma_size` 0, `SETGAMMA` `ENOSYS`), `CURSOR` and
   `CURSOR2` (no cursor plane:
   `ENXIO`), dumb buffers (`CREATE_DUMB`, `MAP_DUMB`, `DESTROY_DUMB`,
-  `GEM_CLOSE`), framebuffers (`ADDFB`, `ADDFB2`, `GETFB`, `RMFB`,
+  `GEM_CLOSE`), framebuffers (`ADDFB`, `ADDFB2`, `GETFB`, `GETFB2`, `RMFB`,
   `DIRTYFB`) and `PAGE_FLIP`, whose event is read from the
   descriptor (`read`, `poll`, `epoll`: Linux's `struct
   drm_event_vblank`, whole events only, at once, as simpledrm sends it
@@ -414,11 +416,41 @@ Every other number returns `ENOSYS`.
   While a master shows a framebuffer the console draws nothing on the
   screen (it keeps its text, and draws it all again when no master
   shows anything: master dropped or closed, the framebuffer removed);
-  a panic is drawn over the picture. Atomic commits, PRIME and
-  `WAIT_VBLANK` are not there (`EINVAL`, `ENOSYS`, `EOPNOTSUPP`, as a
+  a panic is drawn over the picture. PRIME and
+  `WAIT_VBLANK` are not there (`ENOSYS`, `EOPNOTSUPP`, as a
   Linux driver without them). `/sys/class/drm` has `version`, `card0`
   (`dev`, `uevent`) and `card0-Unknown-1` (`status`, `enabled`,
   `dpms`, `modes`).
+  Mode setting is atomic underneath: the plane, the CRTC and the
+  connector have one state, `DRM_IOCTL_MODE_ATOMIC` changes it by a
+  commit that is checked whole and applied whole or not at all, and
+  the legacy calls above are commits too, so both see the same. A
+  file that asked for `DRM_CLIENT_CAP_ATOMIC` is listed the atomic
+  properties, under Linux 6.1's numbers: the plane's `FB_ID`,
+  `CRTC_ID`, `SRC_X/Y/W/H` (16.16), `CRTC_X/Y/W/H`, `IN_FENCE_FD`
+  (-1 alone) and `FB_DAMAGE_CLIPS` beside its `type` and
+  `IN_FORMATS`; the CRTC's `ACTIVE`, `MODE_ID` (a blob of one
+  `struct drm_mode_modeinfo`) and `VRR_ENABLED`; the connector's
+  `CRTC_ID` beside `EDID`, `DPMS` (not an atomic commit's to set),
+  `link-status`, `non-desktop` and `TILE`. The flags are
+  `TEST_ONLY` (checked, nothing changed), `ALLOW_MODESET` (without
+  it a commit that enables, disables, activates or sets another mode
+  is `EINVAL`), `NONBLOCK` and `PAGE_FLIP_EVENT` (the event is there
+  to read when the call returns, so no commit is ever pending and
+  none gets `EBUSY`). The errors are Linux's in Linux's order:
+  `EACCES` for a file that is not master; `EINVAL` for one that has
+  not asked, an unknown flag, an event of a test or of no CRTC;
+  `ENOENT` for an object or a property that is not there; `EINVAL`
+  for a value the property cannot have, a blob that is no mode, a
+  plane with a framebuffer and no CRTC or the other way, a mode that
+  is not the screen's, a CRTC enabled without the connector or
+  without its plane, a plane that covers a part of the screen;
+  `ERANGE` for a plane that is scaled or whose place overflows;
+  `ENOSPC` for a source not within the framebuffer; `ENOMEM` for an
+  event there is no room for. The plane may show any screen-sized
+  part of a larger framebuffer. A blob is its maker's to destroy
+  (`EPERM`), lives while a mode that came from it is set, and goes
+  with its file.
 - **Route netlink** (`socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM,
   NETLINK_ROUTE)`, `netlink.zig`, `net/rtnetlink.zig`) tells what
   `getifaddrs`, `if_nameindex`, Go's `net.Interfaces`, .NET's

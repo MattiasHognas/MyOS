@@ -254,6 +254,7 @@ pub fn build(b: *std.Build) void {
         "procmount",  "dirobj",      "creds",        "peercreds",      "caps",
         "select",     "setid",       "subreaper",    "pidfd",          "timerfd",
         "shm",        "evdev",       "perms",        "drm",            "viewmounts",
+        "drm_atomic",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -270,7 +271,7 @@ pub fn build(b: *std.Build) void {
         // `/test/erofs` runs from it.
         if (comptime std.mem.eql(u8, name, "hello")) hello_program = exe;
         // The DRM uAPI the kernel has, its structures and numbers.
-        if (comptime std.mem.eql(u8, name, "drm")) exe.root_module.addImport("drm_uapi", b.createModule(.{
+        if (comptime std.mem.startsWith(u8, name, "drm")) exe.root_module.addImport("drm_uapi", b.createModule(.{
             .root_source_file = b.path("src/kernel/drm/uapi.zig"),
             .target = user_target,
             .optimize = optimize,

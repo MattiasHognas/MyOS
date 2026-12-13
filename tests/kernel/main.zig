@@ -1027,6 +1027,23 @@ fn drmDisplay() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Atomic mode setting from ring 3 (`/test/drm_atomic`): a compositor's
+/// and modetest's commits with the pixels checked on the screen after
+/// each, refused and only tested commits changing nothing, the legacy
+/// calls on the same state, a master killed; nothing left behind, blobs
+/// neither.
+fn drmAtomic() TestError!void {
+    drm_cases.setScreenCall(true);
+    defer drm_cases.setScreenCall(false);
+    _ = helpers.runProgram("/test/drm_atomic"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/drm_atomic") orelse return error.Failed;
+    if (code != 0) report("/test/drm_atomic failed check", code);
+    try check(code == 0);
+    try expectChecks("DRM left behind", drm_cases.leftBehind());
+    try expectFootprint(memory);
+}
+
 // ELF loading
 
 /// Scratch buffer for ELF images built by the tests (kept off the stack).
@@ -5833,6 +5850,7 @@ fn runCases() noreturn {
         .{ .name = "timerfd: once, repeating, absolute, each clock, poll, select, epoll, fork, dup (ring 3)", .func = timerfdProgram },
         .{ .name = "System V shared memory: keys, IDs, attach, detach, removal, permissions (ring 3)", .func = sysvShmProgram },
         .{ .name = "DRM: modes, dumb buffers, page flips and their events, master, a panic over the picture, nothing left after a kill (ring 3)", .func = drmDisplay },
+        .{ .name = "DRM: atomic commits as a compositor makes them, tested and refused ones changing nothing, blobs, the legacy calls on the same state (ring 3)", .func = drmAtomic },
     };
 
     // A test runs with every CPU taking threads, so its threads and the
