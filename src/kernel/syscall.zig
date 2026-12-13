@@ -49,6 +49,7 @@ const kpipe = @import("pipe.zig");
 const kclock = @import("clock.zig");
 const readiness = @import("readiness.zig");
 const kepoll = @import("epoll.zig");
+const kpidfd = @import("pidfd.zig");
 const open_file = @import("open_file.zig");
 const procfs = @import("procfs.zig");
 const kstats = @import("stats.zig");
@@ -2228,7 +2229,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .socket => return socketSend(of, ptr, count, 0),
             .pipe_read, .directory, .epoll => return err(.BADF),
             .inotify => return err(.INVAL),
-            .signalfd => return err(.INVAL),
+            .signalfd, .pidfd => return err(.INVAL),
         }
     }
     return consoleWrite(ptr, count);
@@ -3052,7 +3053,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
         },
         .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
         // (A directory is the caller's to open: `openObject`.)
-        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master => return err(.NXIO),
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd => return err(.NXIO),
     }
     return null;
 }
@@ -3601,7 +3602,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .signalfd => return signalfdRead(of, ptr, count),
         .inotify => return inotifyRead(of, ptr, count),
         .socket => return socketRecv(of, ptr, count, 0),
-        .epoll => return err(.INVAL),
+        .epoll, .pidfd => return err(.INVAL),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .pty_master, .pty_slave => return ptyRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .pipe_write => return err(.BADF),
@@ -5183,7 +5184,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .null_device, .zero_device, .random_device, .full_device => st.mode = abi.S.IFCHR | 0o666,
         .directory => return statHeldDir(of.dir.?, st),
         // No file of any kind: what Linux says of its anonymous files.
-        .eventfd, .epoll, .signalfd, .inotify => st.mode = 0o600,
+        .eventfd, .epoll, .signalfd, .inotify, .pidfd => st.mode = 0o600,
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
         .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
@@ -5343,7 +5344,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         3 => { // F_GETFL
             const access: u64 = switch (of.kind) {
-                .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave => abi.O.RDWR,
+                .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave, .pidfd => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -5862,6 +5863,7 @@ fn sourceOf(of: *OpenFile) ?*readiness.Source {
         .epoll => &of.epoll.source,
         // A signalfd reports its reader's signals: the caller's process.
         .signalfd => if (thread.current().process) |p| &p.signal_source else null,
+        .pidfd => kpidfd.sourceOf(of.pidfd),
         else => null,
     };
 }
@@ -5982,6 +5984,8 @@ fn pollState(of: *OpenFile, events: i16) i16 {
             const pending = signal.pendingSet(t) & @atomicLoad(u64, &of.signal_mask, .acquire);
             return if (pending != 0) events & abi.POLL.IN else 0;
         },
+        // Readable once its process has ended, as Linux 6.1's.
+        .pidfd => return if (kpidfd.hasExited(of.pidfd)) events & in_bits else 0,
     }
 }
 
@@ -8276,6 +8280,7 @@ fn objectVersion(of: *OpenFile, events: u32) u64 {
         .socket => pickVersion(ksocket.versionOf(of.socket), in, out),
         .signalfd => if (thread.current().process) |p| p.signal_version.load(.monotonic) else 0,
         .epoll => kepoll.versionOf(of.epoll),
+        .pidfd => @intFromBool(kpidfd.hasExited(of.pidfd)), // its one edge
         else => 0,
     };
 }
@@ -8542,14 +8547,18 @@ fn futexError(e: kfutex.WaitError) u64 {
 /// `clone`: a new thread of the calling process, or without `CLONE_THREAD`
 /// a new process (`newProcess`). A thread must share the address space
 /// and the signal handlers (`EINVAL` otherwise). Returns the new thread's
-/// or process's ID in the caller, 0 in the new one.
+/// or process's ID in the caller, 0 in the new one. `CLONE_PIDFD` puts
+/// the pidfd's number where `CLONE_PARENT_SETTID` would put the ID, so
+/// the two together are `EINVAL`, as is a pidfd for a thread (Linux 6.1).
 fn sysClone(f: *const arch.Frame) u64 {
     const flags = f.rdi;
     if (thread.current().process == null) return err(.NOSYS);
+    if (flags & proc.CLONE.PIDFD != 0 and flags & proc.CLONE.PARENT_SETTID != 0) return err(.INVAL);
     // The order of the last arguments is x86-64's: child_tid, then tls.
     const args: proc.CloneArgs = .{ .flags = flags & ~@as(u64, 0xFF), .stack = f.rsi, .parent_tid = f.rdx, .child_tid = f.r10, .tls = f.r8 };
-    if (flags & proc.CLONE.THREAD == 0) return newProcess(f, args, @intCast(flags & 0xFF));
+    if (flags & proc.CLONE.THREAD == 0) return newProcess(f, args, @intCast(flags & 0xFF), f.rdx);
     if (flags & proc.CLONE.THREAD_FLAGS != proc.CLONE.THREAD_FLAGS) return err(.INVAL);
+    if (flags & proc.CLONE.PIDFD != 0) return err(.INVAL);
     const tid = proc.cloneThread(f, args) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
         error.Fault => err(.FAULT),
@@ -8566,6 +8575,8 @@ fn sysClone(f: *const arch.Frame) u64 {
 /// the structure or above a page, for nonzero fields this kernel does
 /// not know (as Linux does for fields it does not know), for a signal on
 /// exit, and for a stack with a size and no address or the reverse.
+/// `CLONE_PIDFD`'s number goes to `pidfd`; `EINVAL` with
+/// `CLONE_PARENT_SETTID` at the same address, and for a thread.
 fn sysClone3(f: *const arch.Frame) u64 {
     const size = f.rsi;
     if (size < @sizeOf(abi.CloneArgs) or size > pmm.PAGE_SIZE) return err(.INVAL);
@@ -8578,12 +8589,14 @@ fn sysClone3(f: *const arch.Frame) u64 {
     if ((args.stack == 0) != (args.stack_size == 0)) return err(.INVAL);
     const top = std.math.add(u64, args.stack, args.stack_size) catch return err(.INVAL);
     if (thread.current().process == null) return err(.NOSYS);
+    const both = proc.CLONE.PIDFD | proc.CLONE.PARENT_SETTID;
+    if (args.flags & both == both and args.pidfd == args.parent_tid) return err(.INVAL);
     if (args.flags & proc.CLONE.THREAD == 0) {
         if (args.exit_signal > abi.NSIG) return err(.INVAL);
-        return newProcess(f, .{ .flags = args.flags, .stack = top, .parent_tid = args.parent_tid, .child_tid = args.child_tid, .tls = args.tls }, @intCast(args.exit_signal));
+        return newProcess(f, .{ .flags = args.flags, .stack = top, .parent_tid = args.parent_tid, .child_tid = args.child_tid, .tls = args.tls }, @intCast(args.exit_signal), args.pidfd);
     }
     if (args.flags & proc.CLONE.THREAD_FLAGS != proc.CLONE.THREAD_FLAGS) return err(.INVAL);
-    if (args.exit_signal != 0) return err(.INVAL);
+    if (args.exit_signal != 0 or args.flags & proc.CLONE.PIDFD != 0) return err(.INVAL);
     const tid = proc.cloneThread(f, .{ .flags = args.flags, .stack = top, .parent_tid = args.parent_tid, .child_tid = args.child_tid, .tls = args.tls }) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
         error.Fault => err(.FAULT),
@@ -8597,20 +8610,123 @@ fn sysClone3(f: *const arch.Frame) u64 {
 /// process, a copy of this one (`proc.forkProcess`). `EINVAL` for what
 /// only threads may ask (`CLONE_SIGHAND` without `CLONE_VM`, sharing the
 /// descriptor table or the signal actions with another process),
-/// `EAGAIN` past the descendant limit, `ENOMEM`.
-fn newProcess(f: *const arch.Frame, args: proc.CloneArgs, exit_signal: u32) u64 {
+/// `EAGAIN` past the descendant limit, `ENOMEM`. With `CLONE_PIDFD`, a
+/// pidfd for the child in the caller (close-on-exec), its number written
+/// at `pidfd_at` before the child runs: `EFAULT` and no child if it
+/// cannot be, `EMFILE` with no descriptor free, `EINVAL` with
+/// `CLONE_DETACHED`. The child's copy of the table does not have it.
+fn newProcess(f: *const arch.Frame, args: proc.CloneArgs, exit_signal: u32, pidfd_at: u64) u64 {
     const C = proc.CLONE;
-    const known = C.VM | C.FS | C.VFORK | C.SETTLS | C.PARENT_SETTID | C.CHILD_SETTID | C.CHILD_CLEARTID | C.SYSVSEM | C.DETACHED;
+    const known = C.VM | C.FS | C.VFORK | C.SETTLS | C.PARENT_SETTID | C.CHILD_SETTID | C.CHILD_CLEARTID | C.SYSVSEM | C.DETACHED | C.PIDFD;
     if (args.flags & ~@as(u64, known) != 0) return err(.INVAL);
     if (exit_signal > abi.NSIG) return err(.INVAL);
-    const pid = proc.forkProcess(f, args, exit_signal) catch |e| return switch (e) {
-        error.OutOfMemory => err(.NOMEM),
-        error.Fault => err(.FAULT),
-        error.BadAddress => err(.PERM),
-        error.TooManyProcesses => err(.AGAIN),
-        error.Interrupted => err(.INTR),
+    if (args.flags & C.PIDFD != 0 and args.flags & C.DETACHED != 0) return err(.INVAL);
+    var with = args;
+    var fd: usize = 0;
+    if (args.flags & C.PIDFD != 0) {
+        const p = thread.current().process.?;
+        const h = kpidfd.create() catch return err(.NOMEM);
+        const of = heap.allocator.create(OpenFile) catch {
+            kpidfd.put(h);
+            return err(.NOMEM);
+        };
+        of.* = .{ .kind = .pidfd, .pidfd = h, .readable = true, .writable = true };
+        fd = installFileFlags(p, of, 0, true) orelse {
+            open_file.destroy(of);
+            return err(.MFILE);
+        };
+        if (!toUser(pidfd_at, @as(i32, @intCast(fd)))) {
+            dropInstalled(p, fd, of);
+            return err(.FAULT);
+        }
+        with.pidfd = h;
+        with.pidfd_file = of;
+    }
+    const pid = proc.forkProcess(f, with, exit_signal) catch |e| {
+        if (with.pidfd_file) |of| dropInstalled(thread.current().process.?, fd, of);
+        return switch (e) {
+            error.OutOfMemory => err(.NOMEM),
+            error.Fault => err(.FAULT),
+            error.BadAddress => err(.PERM),
+            error.TooManyProcesses => err(.AGAIN),
+            error.Interrupted => err(.INTR),
+        };
     };
     return pid;
+}
+
+/// Take `of` out of descriptor `fd` again, where a call that put it there
+/// failed after all, unless another thread closed it meanwhile.
+fn dropInstalled(p: *proc.Process, fd: usize, of: *OpenFile) void {
+    const mine = blk: {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        if (fd >= p.files.len or p.files[fd] != of) break :blk false;
+        p.files[fd] = null;
+        break :blk true;
+    };
+    if (mine) putFile(of);
+}
+
+/// `pidfd_open(pid, flags)`: a descriptor that refers to the process
+/// `pid` (`pidfd.zig`), close-on-exec always, open for reading and
+/// writing, nonblocking with `PIDFD_NONBLOCK`. As Linux 6.1: `EINVAL`
+/// for other flags, a `pid` of 0 or below, or a thread that is not a
+/// process's first; `ESRCH` for no such process, or one collected
+/// already (a zombie is still there); `EMFILE`, `ENOMEM`.
+fn sysPidfdOpen(pid_arg: u64, flags_arg: u64) u64 {
+    const flags: u32 = @truncate(flags_arg);
+    if (flags & ~@as(u32, abi.PIDFD_NONBLOCK) != 0) return err(.INVAL);
+    const pid: i32 = @bitCast(@as(u32, @truncate(pid_arg)));
+    if (pid <= 0) return err(.INVAL);
+    const p = thread.current().process orelse return err(.NOSYS);
+    const h = kpidfd.open(@intCast(pid)) catch |e| return switch (e) {
+        error.NoSuchProcess => err(.SRCH),
+        error.NotWholeProcess => err(.INVAL),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    const of = heap.allocator.create(OpenFile) catch {
+        kpidfd.put(h);
+        return err(.NOMEM);
+    };
+    of.* = .{ .kind = .pidfd, .pidfd = h, .readable = true, .writable = true, .nonblock = flags & abi.PIDFD_NONBLOCK != 0 };
+    return installFileFlags(p, of, 0, true) orelse {
+        open_file.destroy(of);
+        return err(.MFILE);
+    };
+}
+
+/// `pidfd_send_signal(pidfd, sig, info, flags)`: `kill` of the process
+/// the pidfd refers to, and of no other (`pidfd.send`). Without `info`,
+/// `kill`'s `siginfo` (`SI_USER`, the caller); with it, that one, as
+/// `rt_sigqueueinfo` takes it: `EINVAL` if its `si_signo` is not `sig`,
+/// `EPERM` for an `si_code` that claims the kernel or `tgkill` sent it
+/// unless the calling thread is the process's first itself. In Linux
+/// 6.1's order: `EINVAL` for any flag, `EBADF` for a descriptor that is
+/// not open or no pidfd, `EFAULT`, then `ESRCH` once the process was
+/// collected, `EINVAL` for a signal out of range, `EPERM` by `kill`'s
+/// rule, `EAGAIN` with the real-time queue full.
+fn sysPidfdSendSignal(fd: u64, sig_arg: u64, info_ptr: u64, flags: u64) u64 {
+    if (@as(u32, @truncate(flags)) != 0) return err(.INVAL);
+    const of = getFile(fd) orelse return err(.BADF);
+    defer putFile(of);
+    if (of.kind != .pidfd) return err(.BADF);
+    const sig: i32 = @bitCast(@as(u32, @truncate(sig_arg)));
+    var info: ?signal.SigInfo = null;
+    if (info_ptr != 0) {
+        const given = fromUser(signal.SigInfo, info_ptr) orelse return err(.FAULT);
+        if (given.signo != sig) return err(.INVAL);
+        const own = thread.current().id == kpidfd.pidOf(of.pidfd);
+        if (!own and (given.code >= 0 or given.code == signal.SI.TKILL)) return err(.PERM);
+        info = given;
+    }
+    return switch (kpidfd.send(of.pidfd, sig, info)) {
+        .sent => 0,
+        .no_such => err(.SRCH),
+        .invalid => err(.INVAL),
+        .not_permitted => err(.PERM),
+        .full => err(.AGAIN),
+    };
 }
 
 /// `wait4`: collect a child that has ended (`proc.waitChild`), writing its
@@ -8654,24 +8770,40 @@ fn rusageOf(cycles: u64, slices: u64, pages: u64) abi.RUsage {
 
 /// `waitid`: `wait4`, with what happened told in a `siginfo` (`SIGCHLD`,
 /// `si_code` `CLD_EXITED`, `KILLED`, `STOPPED` or `CONTINUED`, the child's
-/// ID and status). `P_ALL`, `P_PID`, `P_PGID` (0: the caller's group);
+/// ID and status). `P_ALL`, `P_PID`, `P_PGID` (0: the caller's group),
+/// `P_PIDFD` (the child a pidfd refers to: `EBADF` for a descriptor that
+/// is none, `ECHILD` once it was collected or if it is no child of the
+/// caller; with `PIDFD_NONBLOCK` as if `WNOHANG` were given, and
+/// `EAGAIN` where that would find nothing ready, as on Linux);
 /// `WEXITED`, `WSTOPPED`, `WCONTINUED` (at least one), `WNOHANG` (then
 /// `si_pid` 0 if nothing is ready), `WNOWAIT` (the child can be waited
-/// for again). `EINVAL` for other flags or `P_PIDFD` (MyOS has no pidfds:
-/// a task in `docs/todo.md`).
+/// for again). `EINVAL` for other flags.
 fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64) u64 {
     const known = abi.WNOHANG | abi.WSTOPPED | abi.WEXITED | abi.WCONTINUED | abi.WNOWAIT | abi.WALL;
     if (options & ~@as(u64, known) != 0) return err(.INVAL);
     if (options & (abi.WEXITED | abi.WSTOPPED | abi.WCONTINUED) == 0) return err(.INVAL);
     if (thread.current().process == null) return err(.CHILD);
+    var nohang = options & abi.WNOHANG != 0;
     const pid: i64 = switch (idtype) {
         abi.P.ALL => -1,
         abi.P.PID => if (id == 0 or id > std.math.maxInt(i32)) return err(.INVAL) else @intCast(id),
         abi.P.PGID => if (id == 0) 0 else if (id > std.math.maxInt(i32)) return err(.INVAL) else -@as(i64, @intCast(id)),
+        abi.P.PIDFD => blk: {
+            const fd: i32 = @bitCast(@as(u32, @truncate(id)));
+            if (fd < 0) return err(.INVAL);
+            const of = getFile(@intCast(fd)) orelse return err(.BADF);
+            defer putFile(of);
+            if (of.kind != .pidfd) return err(.BADF);
+            if (nonblocking(of)) nohang = true;
+            // (0: one `clone` has not given its process yet, no child.)
+            const target = kpidfd.pidOf(of.pidfd);
+            if (target == 0) return err(.CHILD);
+            break :blk @intCast(target);
+        },
         else => return err(.INVAL),
     };
     const result = proc.waitChild(pid, .{
-        .nohang = options & abi.WNOHANG != 0,
+        .nohang = nohang,
         .exited = options & abi.WEXITED != 0,
         .stopped = options & abi.WSTOPPED != 0,
         .continued = options & abi.WCONTINUED != 0,
@@ -8692,7 +8824,9 @@ fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64)
             std.mem.writeInt(i32, info[24..28], status, .little);
             if (rusage_ptr != 0 and !toUser(rusage_ptr, rusageOf(x.run_cycles, 0, x.max_pages))) return err(.FAULT);
         },
-        .none_yet => {}, // all zero: si_pid 0 says nothing was ready
+        // All zero: si_pid 0 says nothing was ready. A nonblocking pidfd
+        // asked without `WNOHANG`: `EAGAIN`.
+        .none_yet => if (options & abi.WNOHANG == 0) return err(.AGAIN),
         .no_child => return err(.CHILD),
         .interrupted => return err(.INTR),
     }
@@ -9734,6 +9868,8 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.pivot_root => sysPivotRoot(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
         Sys.close_range => sysCloseRange(f.rdi, f.rsi, f.rdx),
+        Sys.pidfd_open => sysPidfdOpen(f.rdi, f.rsi),
+        Sys.pidfd_send_signal => sysPidfdSendSignal(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.sched_setaffinity => sysSchedSetAffinity(f.rdi, f.rsi, f.rdx),
         Sys.sched_getscheduler => sysSchedPolicy(.get_policy, f),
         Sys.sched_getparam => sysSchedPolicy(.get_param, f),
@@ -9886,7 +10022,7 @@ fn sysGetppid() u64 {
 /// caller waiting until the child execs or exits, for `vfork`).
 fn sysFork(f: *arch.Frame, shared: bool) u64 {
     const flags: u64 = if (shared) proc.CLONE.VM | proc.CLONE.VFORK else 0;
-    return newProcess(f, .{ .flags = flags, .stack = 0, .parent_tid = 0, .child_tid = 0, .tls = 0 }, abi.SIGCHLD);
+    return newProcess(f, .{ .flags = flags, .stack = 0, .parent_tid = 0, .child_tid = 0, .tls = 0 }, abi.SIGCHLD, 0);
 }
 
 fn sysExecveat(f: *arch.Frame) u64 {

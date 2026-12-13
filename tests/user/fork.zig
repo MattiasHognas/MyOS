@@ -294,7 +294,7 @@ pub fn main() noreturn {
             }
         }.at;
         expect(lib.syscall6(Sys.waitid, 0, 0, @intFromPtr(&info), 0, 0, 0) == lib.err(.INVAL), 84); // nothing asked for
-        expect(lib.syscall6(Sys.waitid, 3, 0, @intFromPtr(&info), W_EXITED, 0, 0) == lib.err(.INVAL), 85); // P_PIDFD
+        expect(lib.syscall6(Sys.waitid, 3, 0, @intFromPtr(&info), W_EXITED, 0, 0) == lib.err(.BADF), 85); // P_PIDFD of what is no pidfd
         const c = lib.syscall(Sys.fork, 0, 0, 0);
         if (c == 0) lib.exit(5);
         expect(lib.syscall6(Sys.waitid, 1, c, @intFromPtr(&info), W_EXITED | W_NOWAIT, 0, 0) == 0, 86);

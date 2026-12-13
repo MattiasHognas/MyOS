@@ -25,7 +25,9 @@
 # `test-dbus-daemon` (a bus of its own, asked who its connections are:
 # `/creds` and `/processid`, by SO_PEERCRED and SO_PEERGROUPS) and
 # `test-uid-permissions` (what the bus lets each user do), every case
-# passing or skipped by the test itself. If the install fails, what its http method said of the first
+# passing or skipped by the test itself. Then GLib's watch of a child
+# (`/fixtures/glib-child-watch`, with the GLib the install brought): a
+# pidfd, and no SIGCHLD handler. If the install fails, what its http method said of the first
 # fetches that failed is printed (`Debug::pkgAcquire::Worker`): apt
 # tries an address that failed once never again in that run, so its
 # own errors after the first say only "Unable to connect".
@@ -80,4 +82,5 @@ D=/usr/lib/dbus-1.0/installed-tests/dbus; DBUS_TEST_EXEC=$D DBUS_TEST_DATA=$D/da
 grep -E '^ok [0-9]+ /(creds|processid)$' /tmp/dbus-daemon.tap; echo dbus-daemon ok $(grep -c '^ok ' /tmp/dbus-daemon.tap) not-ok $(grep -c '^not ok' /tmp/dbus-daemon.tap); grep -E '^(not ok|Bail out)' /tmp/dbus-daemon.tap
 D=/usr/lib/dbus-1.0/installed-tests/dbus; DBUS_TEST_EXEC=$D DBUS_TEST_DATA=$D/data $D/test-uid-permissions --tap >/tmp/dbus-uid.tap 2>&1; echo dbus-uid-test=$?
 echo dbus-uid ok $(grep -c '^ok ' /tmp/dbus-uid.tap) not-ok $(grep -c '^not ok' /tmp/dbus-uid.tap); grep -E '^(not ok|Bail out)' /tmp/dbus-uid.tap
+/fixtures/glib-child-watch; echo glib-child-watch=$?
 unset APT_CONFIG

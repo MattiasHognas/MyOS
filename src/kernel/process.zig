@@ -112,6 +112,7 @@ const vm_regions = @import("vm_regions.zig");
 const timer = @import("timer.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
 const signal = @import("signal.zig");
+const kpidfd = @import("pidfd.zig");
 const vdso = @import("vdso.zig");
 const abi = @import("abi");
 
@@ -363,6 +364,9 @@ pub const Process = struct {
     /// own threads only (a signalfd reports its reader's signals), so the
     /// process outlives them.
     signal_source: @import("readiness.zig").Source = .{},
+    /// What its pidfds share (`pidfd.zig`), held; null until the first is
+    /// asked for. Under the tree lock.
+    pidfd: ?*kpidfd.Handle = null,
     /// What of the filesystem it can name (`view.zig`); null: everything.
     /// A child has its parent's; it only narrows (`setView`).
     view: ?*kview.View = null,
@@ -686,6 +690,15 @@ pub fn findRetained(pid: u64) ?*Process {
     return null;
 }
 
+/// The process with ID `pid`, or null. Tree lock held.
+pub fn byPidLocked(pid: u64) ?*Process {
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p.pid == pid) return p;
+    }
+    return null;
+}
+
 /// The lowest process ID above `prev`, or null: for listing `/proc`.
 pub fn pidAfter(prev: u64) ?u64 {
     const held = tree_lock.acquire();
@@ -751,7 +764,7 @@ pub const SignalResult = enum { sent, no_such, zombie, full, not_permitted };
 /// (`cred.maySignal`), with `SIGCONT` allowed within the caller's
 /// session besides. Signal 0 is asked as any other. A kernel thread may
 /// send any. The tree lock must be held.
-fn maySignalLocked(p: *const Process, target: *const Cred, sig: u32) bool {
+pub fn maySignalLocked(p: *const Process, target: *const Cred, sig: u32) bool {
     const me = thread.current();
     const sender = me.process orelse return true;
     if (cred_mod.maySignal(&me.cred, target)) return true;
@@ -868,7 +881,7 @@ pub fn setInit(p: ?*Process) void {
 }
 
 /// The process-tree lock: see "Locking" at the top of this file.
-var tree_lock: SpinLock = .{ .rank = .process_tree };
+pub var tree_lock: SpinLock = .{ .rank = .process_tree };
 
 /// How a process is started.
 pub const SpawnOptions = struct {
@@ -1076,7 +1089,9 @@ pub fn exit(code: u64) noreturn {
         if (p.exit_signal != 0) signal.sendLocked(parent, null, p.exit_signal, childInfo(p, p.exit_signal, code)) catch {};
     }
     if (p == init_process) init_process = null;
+    const pidfd = p.pidfd; // one attached after this sees the exit status
     tree_lock.drop();
+    if (pidfd) |h| kpidfd.ended(h); // its descriptors are readable now
     // The references this process's list held to children it had to let go.
     while (gone) |c| {
         gone = c.next_sibling;
@@ -1804,6 +1819,8 @@ pub const CLONE = struct {
     pub const CHILD_CLEARTID = 0x200000;
     pub const DETACHED = 0x400000;
     pub const CHILD_SETTID = 0x1000000;
+    /// A pidfd for the new process, in the caller (`pidfd.zig`).
+    pub const PIDFD = 0x1000;
     /// What makes a `clone` a new thread of the calling process.
     pub const THREAD_FLAGS = VM | SIGHAND | THREAD;
 };
@@ -1816,6 +1833,11 @@ pub const CloneArgs = struct {
     parent_tid: u64,
     child_tid: u64,
     tls: u64,
+    /// `CLONE_PIDFD`: the handle the new process is to have (`pidfd.zig`),
+    /// and the open file on it, already in the caller's table, which the
+    /// child's copy of the table leaves out.
+    pidfd: ?*kpidfd.Handle = null,
+    pidfd_file: ?*open_file.OpenFile = null,
 };
 
 /// Make a new thread in the calling thread's process (`clone` with
@@ -2052,7 +2074,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     errdefer heap.allocator.free(name);
 
     // Descriptors: the same open files, each with a reference more.
-    const fds = try copyDescriptors(parent);
+    const fds = try copyDescriptors(parent, args.pidfd_file);
     const files = fds.files;
     const cloexec = fds.cloexec;
     const cwd = fds.cwd;
@@ -2115,6 +2137,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
         registerLocked(child);
         live += 1;
         child.pid = tid;
+        if (args.pidfd) |h| kpidfd.attachLocked(h, child);
         child.pgid = parent.pgid;
         child.sid = parent.sid;
         child.ctty = parent.ctty;
@@ -2257,8 +2280,10 @@ noinline fn copyMemory(parent: *Process, root: u64, mem: *user_memory.UserMemory
 /// `forkProcess`'s copy of the descriptor table and working directory of
 /// `parent`: the same open files, each with a reference more, and the
 /// same working directory (the object, held once more: nothing of it is
-/// copied). Not inlined, as `copyMemory`.
-noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: *vfs.Dir } {
+/// copied). `skip` (the pidfd `clone` is making for the child) is left
+/// out, as Linux puts that descriptor in only after the copy. Not
+/// inlined, as `copyMemory`.
+noinline fn copyDescriptors(parent: *Process, skip: ?*open_file.OpenFile) error{OutOfMemory}!struct { files: []?*open_file.OpenFile, cloexec: []Fd, cwd: *vfs.Dir } {
     var files: []?*open_file.OpenFile = &.{};
     var cloexec: []Fd = &.{};
     while (true) {
@@ -2268,7 +2293,9 @@ noinline fn copyDescriptors(parent: *Process) error{OutOfMemory}!struct { files:
             if (files.len == parent.files.len) {
                 @memcpy(files, parent.files);
                 @memcpy(cloexec, parent.fd_info);
-                for (files) |slot| if (slot) |of| open_file.retain(of);
+                for (files) |*slot| if (slot.*) |of| {
+                    if (of == skip) slot.* = null else open_file.retain(of);
+                };
                 return .{ .files = files, .cloexec = cloexec, .cwd = vfs.dirs.retain(parent.cwd.?) };
             }
             break :blk parent.files.len;
@@ -2312,7 +2339,7 @@ pub fn retain(p: *Process) void {
 /// Give up a reference to `p` without waiting for it. The process runs on
 /// regardless; its structure is freed when the last reference is gone.
 pub fn release(p: *Process) void {
-    {
+    const pidfd = blk: {
         const held = tree_lock.acquire();
         defer tree_lock.release(held);
         assert.check(.process, p.refs > 0, "releasing process '{s}', which has no references", .{p.name});
@@ -2322,7 +2349,9 @@ pub fn release(p: *Process) void {
         assert.check(.process, p.exited.waiting() == 0 and p.first_child == null, "freeing process '{s}' that others still point at", .{p.name});
         unregisterLocked(p);
         live -= 1;
-    }
+        break :blk kpidfd.forgetLocked(p); // its pidfds refer to nothing now
+    };
+    if (pidfd) |h| kpidfd.put(h);
     // Nobody else has a reference, so nobody else can reach it.
     signal.dropProcessQueue(p);
     if (p.view) |v| kview.release(v);
