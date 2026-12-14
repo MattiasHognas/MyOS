@@ -430,8 +430,8 @@ not `EPERM`).
 *For MyOS:* **adopt** for 1 to 4
 ([decisions](decisions.md#security-by-design-views-rights-and-the-network-grant)).
 Views, rights on descriptors and the network grant are there. Profiles
-are the target and not built: they come after a first desktop has run
-([decisions](decisions.md#profiles-come-after-a-first-desktop-has-run),
+are the target and not built: they come before the first desktop
+([decisions](decisions.md#profiles-come-before-the-first-desktop),
 [roadmap](todo.md#views-rights-and-profiles)). Not taken: point 5 as
 written, and "no users in the kernel". Linux's users, permissions,
 set-user-ID programs and capabilities are there as Linux has them, with
@@ -924,8 +924,8 @@ The eight answers I gave to the session's questions (the protocol, the
 compositors, how GPU drivers are split, the first real GPU, KDE and
 GNOME, X11, pseudo-terminals, the order) are
 [the desktop, as decided 2026-12-01](decisions.md#the-desktop-as-decided-2026-12-01);
-that profiles come after a first desktop is
-[a later decision](decisions.md#profiles-come-after-a-first-desktop-has-run).
+that profiles come before it is
+[a later decision](decisions.md#profiles-come-before-the-first-desktop).
 
 ## Not looked at
 

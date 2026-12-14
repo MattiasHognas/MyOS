@@ -386,12 +386,22 @@ under any view's root with no nodes.
   makes them (2026-12-13). The group `input` and 0660 come from udev's
   rules on Linux, and the kernel cannot know that group.
 
-### Profiles come after a first desktop has run
+### Profiles come before the first desktop
 
-Decided 2026-12-08; it was "profiles before graphics" (2026-11-27).
-What a profile has to say (what a compositor, its programs, D-Bus and a
-portal open and whom they start, who makes a session's view) is asked
-of a session that runs as user 0 in QEMU, not worked out ahead of one.
+Decided 2026-12-14; it was "after a first desktop has run"
+(2026-12-08), and before that "profiles before graphics" (2026-11-27).
+Views, rights and the network grant are why MyOS is not Linux, and
+until a program is started with a profile it did not write itself
+nothing runs confined. A compositor and its clients are the first
+programs worth confining, and a desktop built first would have every
+program of it fitted afterwards, which is the retrofit the model was
+made to avoid.
+
+What a session needs (what a compositor, its programs, D-Bus and a
+portal open and whom they start) cannot all be known ahead of one. So
+the mechanism and the profiles for programs that run today come first,
+and the "graphical app" and "compositor" profiles are written from
+what is known and corrected against the first session that runs.
 
 None of this is built; it is what a profile is to be. Decided so far:
 
@@ -1514,6 +1524,33 @@ matches and a probe function, and the PCI core calls each probe with
 every device it matches (`pci.bind`), so the boot code does not know
 which drivers the machine has.
 
+### Every driver is to be a process
+
+Decided 2026-12-14; a target, and not built. Today every driver runs
+in ring 0: most are compiled into the kernel, and the e1000e is a
+binary of its own that is loaded into it
+([below](#a-driver-can-be-a-binary-of-its-own)). Before, only drivers
+for real GPUs were to be processes.
+
+A driver is the code of a kernel most likely to be wrong and the
+largest part of Linux, where a fault in any of them is a fault of the
+kernel. As a process a driver has the device it was given and nothing
+else: its registers, its interrupts as events, and memory for DMA that
+the IOMMU holds the device to. A driver that fails is started again.
+The versioned interface was made so that system calls could stand
+behind it.
+
+What it costs is a switch between the kernel and the driver on a path
+that has none today, most of all for the disk. So each driver is moved
+alone and measured before it replaces the one in the kernel, and the
+cost that is accepted is written down in numbers. What stays in the
+kernel (the timers, the interrupt controllers, the bus's enumeration,
+the port the kernel's own messages go to) is named with its reason.
+
+Chosen over new drivers only as processes with the existing ones left
+in the kernel (the smaller change, which keeps today's speed on the
+disk and the network), and over deciding driver by driver.
+
 ### One versioned interface is the only way a driver reaches the kernel
 
 Decided 2026-12-06 (`drivers/driver.zig`, `kernel/driver_impl.zig`):
@@ -1573,8 +1610,10 @@ After a research session held before any graphics work
    compositor of MyOS's own in Zig, speaking
    `river-window-management-v1`, as the default. The window manager is
    then a process confined like any other.
-3. **GPU drivers split by kind**: virtio-gpu in the kernel; drivers
-   for real GPUs as processes, their DMA confined by the IOMMU.
+3. **GPU drivers are processes**, as every driver is to be
+   ([Devices and drivers](#every-driver-is-to-be-a-process)), their
+   DMA confined by the IOMMU; virtio-gpu is in the kernel until it is
+   moved.
    Linux's drivers through a compatibility layer are not for MyOS.
 4. **The first real GPU is NVIDIA's**, from Turing on: a thin driver
    over the GSP firmware, Mesa's NVK on top.
@@ -1777,9 +1816,8 @@ and a newer `libc6` from a later snapshot of trixie (2026-12-13);
   check. It said what it did not have: everything ran as user 0 with
   permissions not enforced.
 - **0.3**: the install's speed, credentials enforced, a mount table
-  for each view and the desktop's groundwork; it ends at the stop
-  before the first desktop.
-- **0.4**: the first desktop and the profiles.
+  for each view and the desktop's groundwork.
+- **0.4**: profiles, the first desktop, and programs confined in it.
 
 ## Testing and CI
 

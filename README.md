@@ -85,13 +85,16 @@ measured and where it is not a fair comparison is in
 
 The target, none of it built yet:
 
-1. A Wayland desktop: Debian's compositors first (sway, labwc), then a
-   compositor of MyOS's own.
-2. Programs confined by profiles: a view and its grants made from what
+1. Programs confined by profiles: a view and its grants made from what
    a program needs.
-3. What a Debian userland makes dear: installs, names and listings as
+2. Changes in myfs side by side, and reads and writes of large files
+   as fast as on ext4.
+3. A Wayland desktop: Debian's compositors first (sway, labwc), then a
+   compositor of MyOS's own.
+4. Every driver a process, with only the device it was given.
+5. What a Debian userland makes dear: installs, names and listings as
    fast as on ext4.
-4. Real hardware: more disks and network cards, Wi-Fi, a GPU.
+6. Real hardware: more disks and network cards, Wi-Fi, a GPU.
 
 The order, and every open task, is in the [roadmap](docs/todo.md); why
 things are as they are is in [decisions](docs/decisions.md).

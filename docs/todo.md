@@ -20,14 +20,18 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- **Version 0.3, and a stop: I decide before the first desktop is begun.**
-- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
-- A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
-- Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
+- **Version 0.3: everything before it is on main; the version is mine to set.**
+- Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once, whether `futex_pingpong` compares like with like, and a first read in sequence from the disk (TEST-28, NET-27, TEST-29, IO-23)
+- Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
+- Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
+- Changes in myfs side by side (FS-106)
+- What the measurements decided: a file as an object, and connection tables for each core, each only if its measurement asks for it (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113, NET-1)
+- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
+- Drivers as processes: the way of it, the first one, then the rest (HW-16, HW-17, HW-18)
 - The disks people have (HW-8)
 - The desktop ISO (PROG-11)
 - Wi-Fi (HW-3)
@@ -35,8 +39,6 @@ needed*.
 - MyOS's own compositor (DESK-20, DESK-21, DESK-22)
 - A and B partitions for the system image (FS-3)
 - Hardening (HARD-6, HARD-1, HARD-2, HARD-3)
-- Writing a large file as fast as ext4 (FS-1)
-- Per-core connection tables (NET-1)
 
 Beside these, whenever I am at the test machine: the test
 machine's network card, then the first boot on it, then MyOS
@@ -92,10 +94,23 @@ installed beside another system (HW-1, HW-2, HW-14).
 
 ## I/O core and the page cache
 
-Next free id: IO-23
+Next free id: IO-24
 
-*When needed*
+*Planned*
 
+- [ ] **IO-23 A first read in sequence from the disk as fast as
+  Linux's**: `native_seq_read_cold` with one reader is 2.4 times ext4's
+  (38.9 µs a 64 KiB call against 16.0) and `erofs_seq_read_cold` 2.8
+  times ([development](development.md#where-things-stand)); what
+  several readers cost is another task (IO-2). Nothing is gained for
+  it. Measured first: how many pages a miss asks the disk for and in
+  how many commands, how far ahead of the reader the window is, how
+  long the reader waits for a command that was already sent, and what
+  Linux does in the same read (its read-ahead window, `blktrace` of the
+  guest's disk). Then what the measurement shows is changed.
+  - *Done when*: the measurement is written down, and
+    `native_seq_read_cold` and `erofs_seq_read_cold` with one reader
+    are within 1.3 times Linux's, with the warm reads no slower.
 - [ ] **IO-21 A file's `write` takes the cache's lock once, not three
   times**: a `write` into a file's pages takes `cached_pages` to find
   and pin them (`pagecache_core.Cache.copyInDirty`), to make them
@@ -114,6 +129,9 @@ Next free id: IO-23
   (`/proc/lockstat`, 2026-12-13). Linux writes back the
   dirty inodes on its flusher's lists, many at a time, and lets an
   inode go once it is clean.
+
+*When needed*
+
 - [ ] **IO-18 Private mappings of EROFS and FAT32 files, and of the image
   in memory, share the cache's pages too**: only myfs (and the overlay
   over it) gives a file's object to a mapping (`vfs.Ops.map_object`), so
@@ -227,7 +245,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-167
+Next free id: FS-168
 
 *Planned*
 
@@ -449,6 +467,88 @@ Next free id: FS-167
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
 
+- [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
+  parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
+  Linux's (3.5/9.8/20.6 µs against 2.9/3.2/3.6) and `native_unlink`
+  0.78/1.71/3.58 (2.0/4.7/12.2 µs against 2.5/2.8/3.4, 2026-12-10;
+  [development](development.md#where-things-stand) has the latest
+  run). Every change
+  takes the whole tree and its readers take turns with it
+  ([locking](locking.md#the-locks-of-a-myfs-volume)): with 4 copies the
+  tree's readers slept 91 000 times a run waiting for its writers, and
+  changes waited 27 000 times for readers to leave; the profile is a
+  fifth idle and a fifth spinning. The plan, each step measured:
+  1. **Readers that take no lock**, as Linux's lookups walk the
+     dentries under RCU. A copy-on-write tree is where that fits: a
+     reader takes the root once and walks down from it; a change never
+     writes a node a reader can reach, but makes the nodes it changes
+     anew and publishes the new root with one store; the nodes it
+     replaced are freed only after a grace period. It needs nodes never
+     written in place once published (today a dirty node is changed in
+     place by the next change of it), the grace period the cache of
+     names has already (`names_core.zig`, "Reading without locks"),
+     with a reader that needs a node from the disk walking again with
+     `tree` shared, and the same wait for a node trimmed or a page
+     dropped.
+  2. **Room and counts without the transaction's lock**: the free-space
+     map behind a lock of its own, the counters (`next_ino`, `inodes`,
+     `written`, the tree's `dirty`) atomic, the bits of the changed
+     inodes set atomically, the room an operation may need taken from a
+     counter (`reserve`) and given back at its end.
+  3. **The tree's state kept per change, not per tree**: the path down
+     (`Tree.path`) and the scratch buffers (`Volume.buf`, `buf2`) in
+     the change's own memory.
+  4. **A lock per node of the tree for changes**, taken from the root
+     down as btrfs's are (`btrfs_search_slot`): let go of a level above
+     once the node below is held, exclusive on the leaf; a change that
+     splits or merges walks again with each node on the way exclusive.
+  5. **A lock per inode for what POSIX makes one step**: a directory's
+     for the names in it. `rename` takes two in the order of their
+     inode numbers, and a volume-wide one first if the directories
+     differ (Linux's `s_vfs_rename_mutex`, which keeps a directory from
+     being moved below itself meanwhile).
+  6. **`change` becomes a reader-writer lock**: changes take it shared,
+     the commit exclusive while it writes the tree and the map, then
+     lets them in.
+  - Steps 2 to 6 go together before changes run in parallel, and the
+    host's model check of the volume's operations is to run them from
+    several threads.
+  - Step 1 was built alone and is right, tested and slower, so it is
+    taken up together with the others, measured together. A change that
+    copies each node it changes took `native_create` from 3.8/9.3/20.4
+    to 4.6/12.9/25.9 µs and `native_unlink` from 1.8/4.3/12.2 to
+    2.3/6.1/15.5: a file made and written copies 8 nodes (26 KB), an
+    unlink 5 (14 KB), and changes still take turns. `native_lookup` and
+    `native_stat` did not move: the caches of names and of inodes
+    answer before the tree is reached. A variant that lets readers in
+    with no lock only between changes (a change shuts them out, waits a
+    grace period and changes in place) measured 3.9/10.4/22.7 and
+    1.8/4.4/11.7, no gain either.
+  - *Done when*: `native_create` and `native_unlink` are within twice
+    Linux's with 1, 2 and 4 copies, and `dpkg`'s part of the install of
+    Debian ([development](development.md#where-things-stand)) is too.
+- [ ] **FS-96 The counts of holds, no larger for a larger table**: each
+  of the 256 counts' lines (`vfs.Pins`, one for each CPU the kernel may
+  have) has a 4-byte count for every slot, so the table's 32 slots
+  (`vfs.MAX_MOUNTS`) take two cache lines a CPU (32 KiB together). Half
+  as wide counts would fit one line again, if a count can be shown never to pass 65535 holds of
+  one mount taken on one CPU at once (a hold lasts a call, and a call
+  may sleep in a filesystem); or lines only for the CPUs there are.
+  *Done when*: the counts take 16 KiB or less with 32 slots, and the
+  model (`tests/models/mount_pin.zig`) holds.
+- [ ] **FS-167 More than 32 mounts**: every mount table is a set of the
+  one table's 32 slots (`vfs.MAX_MOUNTS`), for the whole machine: the
+  boot takes 9 and a Debian tree 4 more, and a mount beyond the last
+  slot is `ENOSPC`. Linux's limit is 100,000 a namespace. A few
+  programs that each `unshare` and mount (containers, `bwrap` around
+  every program of a desktop) use them up. What a slot costs today is
+  a count for every CPU (FS-96) and a bit in every table; the walk
+  reads the slots without a lock, which must stay so.
+  - *Needs* FS-96 (so that more slots do not cost a cache line each for
+    every CPU). *Done when*: 256 mounts can be made, a ring-3 case
+    makes and removes them from several processes at once, the table's
+    memory with 256 slots is written down and is no more than today's
+    for 32, and `native_stat` and `native_lookup` are no slower.
 *When needed*
 
 - [ ] **FS-157 The directory a `..` leads to, when its entry has left
@@ -582,66 +682,6 @@ Next free id: FS-167
   tests of the directories' kept bits hold), and `native_lookup` as user
   1000 beside a loop of `chmod` on another volume is measured before
   and after.
-- [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
-  parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
-  Linux's (3.5/9.8/20.6 µs against 2.9/3.2/3.6) and `native_unlink`
-  0.78/1.71/3.58 (2.0/4.7/12.2 µs against 2.5/2.8/3.4, 2026-12-10;
-  [development](development.md#where-things-stand) has the latest
-  run). Every change
-  takes the whole tree and its readers take turns with it
-  ([locking](locking.md#the-locks-of-a-myfs-volume)): with 4 copies the
-  tree's readers slept 91 000 times a run waiting for its writers, and
-  changes waited 27 000 times for readers to leave; the profile is a
-  fifth idle and a fifth spinning. The plan, each step measured:
-  1. **Readers that take no lock**, as Linux's lookups walk the
-     dentries under RCU. A copy-on-write tree is where that fits: a
-     reader takes the root once and walks down from it; a change never
-     writes a node a reader can reach, but makes the nodes it changes
-     anew and publishes the new root with one store; the nodes it
-     replaced are freed only after a grace period. It needs nodes never
-     written in place once published (today a dirty node is changed in
-     place by the next change of it), the grace period the cache of
-     names has already (`names_core.zig`, "Reading without locks"),
-     with a reader that needs a node from the disk walking again with
-     `tree` shared, and the same wait for a node trimmed or a page
-     dropped.
-  2. **Room and counts without the transaction's lock**: the free-space
-     map behind a lock of its own, the counters (`next_ino`, `inodes`,
-     `written`, the tree's `dirty`) atomic, the bits of the changed
-     inodes set atomically, the room an operation may need taken from a
-     counter (`reserve`) and given back at its end.
-  3. **The tree's state kept per change, not per tree**: the path down
-     (`Tree.path`) and the scratch buffers (`Volume.buf`, `buf2`) in
-     the change's own memory.
-  4. **A lock per node of the tree for changes**, taken from the root
-     down as btrfs's are (`btrfs_search_slot`): let go of a level above
-     once the node below is held, exclusive on the leaf; a change that
-     splits or merges walks again with each node on the way exclusive.
-  5. **A lock per inode for what POSIX makes one step**: a directory's
-     for the names in it. `rename` takes two in the order of their
-     inode numbers, and a volume-wide one first if the directories
-     differ (Linux's `s_vfs_rename_mutex`, which keeps a directory from
-     being moved below itself meanwhile).
-  6. **`change` becomes a reader-writer lock**: changes take it shared,
-     the commit exclusive while it writes the tree and the map, then
-     lets them in.
-  - Steps 2 to 6 go together before changes run in parallel, and the
-    host's model check of the volume's operations is to run them from
-    several threads.
-  - Step 1 was built alone and is right, tested and slower, so it is
-    taken up together with the others, measured together. A change that
-    copies each node it changes took `native_create` from 3.8/9.3/20.4
-    to 4.6/12.9/25.9 µs and `native_unlink` from 1.8/4.3/12.2 to
-    2.3/6.1/15.5: a file made and written copies 8 nodes (26 KB), an
-    unlink 5 (14 KB), and changes still take turns. `native_lookup` and
-    `native_stat` did not move: the caches of names and of inodes
-    answer before the tree is reached. A variant that lets readers in
-    with no lock only between changes (a change shuts them out, waits a
-    grace period and changes in place) measured 3.9/10.4/22.7 and
-    1.8/4.4/11.7, no gain either.
-  - *Done when*: `native_create` and `native_unlink` are within twice
-    Linux's with 1, 2 and 4 copies, and `dpkg`'s part of the install of
-    Debian ([development](development.md#where-things-stand)) is too.
 - [ ] **FS-123 A held directory moved where its mount does not reach**:
   a directory held through a mount of a directory (a tree mounted from
   a volume) and moved, through the volume, out from under that
@@ -773,15 +813,6 @@ Next free id: FS-167
   IDs below `pid_max` (`/proc/sys/kernel/pid_max`). *Done when*: IDs
   wrap below `pid_max`, never giving one that is in use, and a host test
   shows it.
-- [ ] **FS-96 The counts of holds, no larger for a larger table**: each
-  of the 256 counts' lines (`vfs.Pins`, one for each CPU the kernel may
-  have) has a 4-byte count for every slot, so the table's 32 slots
-  (`vfs.MAX_MOUNTS`) take two cache lines a CPU (32 KiB together). Half
-  as wide counts would fit one line again, if a count can be shown never to pass 65535 holds of
-  one mount taken on one CPU at once (a hold lasts a call, and a call
-  may sleep in a filesystem); or lines only for the CPUs there are.
-  *Done when*: the counts take 16 KiB or less with 32 slots, and the
-  model (`tests/models/mount_pin.zig`) holds.
 - [ ] **FS-114 A name in a directory of the filesystem in memory found
   without a look at every entry**: `ramfs.foundIn` (`tmpfs`'s
   `Fs.what_in`) finds the directory by its handle, then the name by
@@ -1264,10 +1295,26 @@ Next free id: FS-167
 
 ## Networking
 
-Next free id: NET-27
+Next free id: NET-28
 
 *Planned*
 
+- [ ] **NET-27 Where a connection's time goes with several programs at
+  once**: `tcp_connect` over loopback with four copies is 1.56 times
+  Linux's (34.3 µs against 22.0), and `http_go` with one connection
+  3.08 times (34.4 µs against 11.2) though with four it is 0.53
+  ([development](development.md#where-things-stand)). The stack has one
+  connection table under one lock, and a table for each core is the
+  target (NET-1); whether that lock is where the time goes is not
+  known. Measured, nothing changed: `/proc/lockstat` and the profile
+  around `tcp_connect` and the two HTTP benchmarks with 1, 4 and 8
+  copies, and for `http_go` with one connection where its 23 µs more
+  than Linux's are (a wake-up, a timer, a delayed acknowledgement).
+  - *Done when*: the measurement is in
+    [development](development.md#where-things-stand) with what it
+    shows, and NET-1 is either the next network task with its reason in
+    numbers or stays for when it is needed; what `http_go` with one
+    connection waits for is a task of its own if it is not the lock.
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
   ([decisions](decisions.md#a-tcp-stack-of-myoss-own-in-the-kernel)). Needs a virtio-net
@@ -1585,7 +1632,7 @@ more.
   until then) and the abstract names it may bind (`myos_names`), which the
   launcher applies at `execve` (pledge's vocabulary), with ready ones for
   ".NET app", "Go server", "command", "graphical app" and "compositor"
-  ([decisions](decisions.md#profiles-come-after-a-first-desktop-has-run)).
+  ([decisions](decisions.md#profiles-come-before-the-first-desktop)).
   A graphical program is started through one, and a program with no
   profile of its own runs with its session's view.
   - To decide here, into [decisions](decisions.md#security): how a
@@ -1593,11 +1640,12 @@ more.
     bring, a directory of them); how it finds its program when anyone
     may start it (by the program's path at `execve`, the kernel or a
     small loader applying it, or a command put in front); who makes the
-    session's view, and when (DESK-9's login step). It is asked of a
-    session that runs (what a compositor, its programs, D-Bus and a
-    portal open and whom they start), which is why this comes after
-    DESK-6.
-  - *Needs* DESK-6. *Done when*: a program started
+    session's view, and when (DESK-9's login step). The "graphical
+    app" and "compositor" profiles are written from what is known and
+    corrected against the first session that runs (DESK-6): what a
+    compositor, its programs, D-Bus and a portal open and whom they
+    start.
+  - *Done when*: a program started
     from a shell with no profile cannot write under `/usr` or read
     another person's home; the same program with a profile that takes
     the network away cannot connect, started by anyone; the ready
@@ -2403,7 +2451,7 @@ Next free id: PROG-50
 
 ## Hardware and platform
 
-Next free id: HW-16
+Next free id: HW-19
 
 *Planned* (the first boot on a real machine)
 
@@ -2479,6 +2527,54 @@ Next free id: HW-16
     both systems start from the boot loader's menu, and every byte of
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
+
+- [ ] **HW-16 Drivers as processes: the way of it**: every driver is to
+  run as a process in ring 3
+  ([decisions](decisions.md#every-driver-is-to-be-a-process)); today
+  all are in the kernel, the e1000e as a binary of its own that still
+  runs in ring 0. Nothing in the kernel yet lets a process drive a
+  device. Read first what others do (seL4's and Fuchsia's driver
+  frameworks, MINIX 3, Linux's VFIO and `uio`, Redox) and write the
+  findings into [research](research.md); then decide and build the
+  least that one driver needs: a device handed to one process (its
+  MMIO mapped, its interrupts as events on the completion core, its
+  I/O ports if it has them), memory for DMA the process can map with
+  the bus addresses the device is told, the device's DMA confined by
+  the IOMMU (VT-d first, which QEMU has; AMD-Vi for the test machine)
+  so a driver cannot reach memory it was not given, the driver
+  interface (`drivers/driver.zig`) with system calls behind it, what
+  happens when a driver process dies (the device reset and taken back,
+  the driver started again), and how the driver of the disk the system
+  starts from is there before any disk is (from the initrd).
+  - *Done when*: the decision is written with what was read and what
+    was not taken; a ring-3 test driver for a device QEMU has (virtio's
+    `rng` or an `edu` device) handles an interrupt and a DMA transfer
+    from a process; a write by the device outside its memory is stopped
+    by the IOMMU in a QEMU case; and killing the driver leaves the
+    kernel and the device as before it started.
+- [ ] **HW-17 The first driver moved out: the e1000e**: it is already a
+  binary of its own behind the versioned interface, so it is the one
+  that shows what moving costs. The same source as a process, the
+  kernel's network stack on the other side of the interface.
+  - *Needs* HW-16. *Done when*: the `e1000e` scenario passes with the
+    driver in ring 3 and nothing of it in ring 0; a driver killed under
+    a running transfer is started again and the connection goes on; and
+    the cost is measured (a packet's time and the HTTP benchmarks over
+    the card, in ring 0 against ring 3) and written down.
+- [ ] **HW-18 The other drivers moved out, one at a time**: virtio-net,
+  NVMe, xHCI with the keyboards and mice, virtio's input devices, the
+  PS/2 keyboard and mouse, and the display. Each is one change with its
+  own measurement, the disk's last: NVMe is under every read and write
+  that misses the cache, so its cost in ring 3 (requests in batches, a
+  queue the process and the kernel share, polling while busy) is
+  measured against today's before it replaces the driver in the
+  kernel. What must stay in the kernel is named with its reason (the
+  serial port for the kernel's own messages, the timers and the
+  interrupt controllers, PCI's enumeration).
+  - *Needs* HW-17. *Done when*: no device driver but those named is in
+    ring 0; the suite and every scenario pass; and the storage and
+    network benchmarks are within what was decided, in numbers, when
+    each driver's cost was measured.
 
 *When needed*
 
@@ -2556,10 +2652,42 @@ Next free id: HW-16
 
 ## Testing, CI and observability
 
-Next free id: TEST-28
+Next free id: TEST-30
 
 *Planned*
 
+- [ ] **TEST-28 Where a `stat` spends its time against Linux's**: a
+  `stat` of a cached name is 360 ns against ext4's 212, a lookup 393
+  against 226 ([development](development.md#where-things-stand)). The
+  VFS keeps names and no inodes
+  ([decisions](decisions.md#the-vfs-keeps-names-not-inodes)), so what
+  `stat` says is asked of the filesystem each time; Linux reads it from
+  the inode its cache holds. Whether that is where the 150 ns go
+  decides whether the cache is to hold a file's object (FS-52 and the
+  tasks with it). Measured, nothing changed: the profile of
+  `native_stat` and `native_lookup` by function, with the time in the
+  system call's entry and exit, the copy of the path, the walk, the
+  filesystem's answer (myfs's tree and its cache of inodes) and the
+  copy out, each set against Linux's `perf` of the same benchmark; the
+  same for the overlay and for EROFS.
+  - *Done when*: the table is in
+    [development](development.md#where-things-stand), and it says in
+    numbers how much of the gap an object held by the cache would
+    close and how much is elsewhere; the decision on names and inodes
+    is then mine to take.
+- [ ] **TEST-29 `futex_pingpong` compared like with like**: 77 ns
+  against Linux's 1.04 µs
+  ([development](development.md#where-things-stand)), a factor of 13,
+  where a pipe between two processes is 0.41. Two threads waking each
+  other should cost two switches on both systems. Find what each
+  system does in the benchmark: whether the waiter sleeps or the wake
+  finds it still spinning or polling, how many `futex` calls return
+  `EAGAIN`, on which CPUs the two threads run, and what Linux's side
+  spends its microsecond on (an idle CPU's wake-up from halt, which
+  MyOS's polling idle skips).
+  - *Done when*: the row either stands with a sentence under the table
+    saying why it is so, or is measured again so that both systems do
+    the same work (and the benchmark changed if it was at fault).
 - [ ] **TEST-17 "I/O stress" stopped by the watchdog, once**: in CI
   (2026-12-13, the four-CPU suite under UEFI, Debug) the case's second
   run on the FAT32 volume, which takes under a second, was not done
@@ -2922,9 +3050,9 @@ them, and a graphical terminal runs.
 - [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
   and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
   emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
-  so programs still see Linux's uAPI. For real GPUs first, and any driver
-  after.
-  - *Needs* VIEW-1, VIEW-2. *Done when*: a driver for one of QEMU's
+  so programs still see Linux's uAPI. The way a process drives a device
+  is HW-16's; this is the device node on top of it, for real GPUs.
+  - *Needs* HW-16, VIEW-1, VIEW-2. *Done when*: a driver for one of QEMU's
     devices runs as a process under QEMU's VT-d, programs use its
     device node as before, a write of its DMA outside what it was
     given is stopped, and killing it leaves the kernel whole.
