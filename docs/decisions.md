@@ -2005,13 +2005,12 @@ A decision that is changed is changed here too, with the date and why.
   copying** (2026-12-13). `/dev/dri/card0` is the firmware's
   framebuffer as Linux's `simpledrm` presents it, with Linux's uAPI
   (`src/kernel/drm/`). Three choices:
-  - It presents itself as a Linux driver without atomic commits
-    (`DRIVER_ATOMIC` unset): wlroots, weston and `modetest` all fall
-    back to `SETCRTC` and `PAGE_FLIP` for such a driver, and one CRTC
-    with one plane gains nothing from atomic state yet. Atomic commits
-    (DESK-30) and `dma-buf` export (DESK-31) are tasks of their own;
-    a program asking for them gets the answer a Linux driver without
-    them gives.
+  - It presented itself at first as a Linux driver without atomic
+    commits (`DRIVER_ATOMIC` unset), which wlroots, weston and
+    `modetest` fall back from to `SETCRTC` and `PAGE_FLIP`; it is one
+    with them now (the next decision). `dma-buf` export (DESK-31) is a
+    task of its own; a program asking for it gets the answer a Linux
+    driver without it gives.
   - The screen is never mapped into a program. A dumb buffer is
     ordinary memory (write-back, as Linux's shmem-backed dumb buffers
     are), and what a framebuffer shows is copied into the screen
@@ -2033,3 +2032,47 @@ A decision that is changed is changed here too, with the date and why.
     drawn over the picture.
   The node is mode 0600, owner 0, as Linux's devtmpfs makes it, and
   another user's `open` of it is `EACCES` (a check of `/test/drm`).
+
+- **Atomic mode setting: one state, changed only by commits**
+  (2026-12-14). The device is a Linux driver with atomic commits
+  (`DRIVER_ATOMIC`): `DRM_CLIENT_CAP_ATOMIC`, `DRM_IOCTL_MODE_ATOMIC`,
+  property blobs, `GETFB2`, and Linux 6.1's properties under Linux's
+  numbers. What I chose:
+  - There is one state of the plane, the CRTC and the connector
+    (`kms.State`), and one way to change it: a commit (`kms.Commit`)
+    that is put together on a copy, checked whole, and then put in
+    place whole or not at all. The legacy calls build commits, as
+    Linux's helpers for an atomic driver do (`SETCRTC`, `PAGE_FLIP`,
+    `SETPLANE`, `DIRTYFB`, `SETPROPERTY`, a shown framebuffer removed),
+    so a client mixing them with atomic commits sees one truth. The
+    rules and their order are Linux's (`drm_atomic_uapi.c`,
+    `drm_atomic.c`, `drm_atomic_helper.c`, `simpledrm`'s own checks),
+    each under the name of the function it is from in `kms.zig`, and
+    pure, so the host tests go through every way of having the three
+    objects on or off.
+  - Being such a driver changes answers the legacy calls gave before,
+    and I took Linux's: the connector's `DPMS` takes any value (all but
+    on is off, `drm_atomic_connector_commit_dpms` checks none), a page
+    flip on a CRTC that is not active is `EINVAL`, a mode that is a
+    mode but not the screen's is refused by the commit's check and not
+    before it, the CRTC has a `VRR_ENABLED` property (Linux's core
+    gives every CRTC one), and the objects and properties have the
+    numbers Linux 6.1 gives them (properties 1 to 30, the plane 31,
+    its `IN_FORMATS` blob 32, the CRTC 33, the encoder 34, the
+    connector 35, framebuffers and blobs from 36, the lowest free).
+  - A commit is done when the call returns, `NONBLOCK` or not: there
+    is no vertical blank to wait for, and showing is a copy. So the
+    event of a flip is there to read at once (as `simpledrm`'s, which
+    fakes its vertical blank), and Linux's `EBUSY` for a commit made
+    while an earlier one is not yet done never arises, which is what a
+    client that waits for its event sees on Linux too.
+  - Fences are left out: `IN_FENCE_FD` takes -1 alone and
+    `OUT_FENCE_PTR` is not attached, since there are no sync files
+    (DESK-33). Writeback connectors can be asked for and there are
+    none, as on Linux's `simpledrm`.
+  - Where the picture differs from Linux's `simpledrm`, on purpose: a
+    CRTC that is not active, or a plane with none of itself on the
+    screen, shows black (Linux 6.1's `simpledrm` leaves the last
+    picture standing), and a plane that shows another part of a larger
+    framebuffer shows that part. The connector's `DPMS` is off until
+    a mode is first set.

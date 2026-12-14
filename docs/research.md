@@ -426,8 +426,9 @@ drawing panics over the compositor (Linux has a DRM panic handler,
 Done (2026-12-13): the core with the legacy calls, dumb buffers and the
 firmware framebuffer as `simpledrm` (`src/kernel/drm/`), what a
 framebuffer shows copied into the screen as `simpledrm`'s shadow plane
-does, and panics drawn over it; atomic commits and `dma-buf` export are
-still to come (DESK-30, DESK-31).
+does, and panics drawn over it; atomic commits on one state, with the
+legacy calls as commits too (2026-12-14); `dma-buf` export is
+still to come (DESK-31).
 
 ### Input: evdev, virtio-input
 

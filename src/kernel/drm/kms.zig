@@ -2,14 +2,39 @@
 //! device MyOS has looks like through Linux's uAPI (its objects and
 //! their numbers, its one mode, its properties), what each ioctl checks
 //! before it changes anything, who may call it, the rules of DRM master,
-//! and the queue of events a descriptor reads. Linux 6.1's
-//! `drivers/gpu/drm` (`drm_ioctl.c`, `drm_auth.c`, `drm_crtc.c`,
-//! `drm_plane.c`, `drm_framebuffer.c`, `drm_dumb_buffers.c`,
-//! `drm_property.c`, `drm_mode_config.c`, `drm_modes.c`) as it behaves
-//! for `simpledrm`, the driver of a firmware framebuffer, with one
-//! difference: MyOS's device is not an atomic one (yet), so atomic
-//! commits and the atomic properties are not there, as on a Linux driver
-//! without `DRIVER_ATOMIC`. The kernel's side is `drm.zig`.
+//! the state a commit changes and what a commit is checked for, and the
+//! queue of events a descriptor reads. Linux 6.1's `drivers/gpu/drm`
+//! (`drm_ioctl.c`, `drm_auth.c`, `drm_crtc.c`, `drm_plane.c`,
+//! `drm_framebuffer.c`, `drm_dumb_buffers.c`, `drm_property.c`,
+//! `drm_mode_config.c`, `drm_modes.c`, `drm_atomic.c`,
+//! `drm_atomic_uapi.c`, `drm_atomic_helper.c`) as it behaves for
+//! `simpledrm` (`tiny/simpledrm.c`), the driver of a firmware
+//! framebuffer: a driver with atomic commits (`DRIVER_ATOMIC`). The
+//! kernel's side is `drm.zig`.
+//!
+//! ## The state, and a commit
+//!
+//! What the device shows is one `State`: the plane's (its framebuffer,
+//! its CRTC, where on the framebuffer it reads and where on the screen
+//! it draws), the CRTC's (enabled with a mode, active) and the
+//! connector's (its CRTC). Nothing changes it but a `Commit`: a copy of
+//! the state with properties set on it (`Commit.set`), checked whole
+//! (`Commit.check`) and then put in the state's place whole, or thrown
+//! away. An atomic commit (`DRM_IOCTL_MODE_ATOMIC`) is one; every legacy
+//! call that changes what is shown (`SETCRTC`, `PAGE_FLIP`, `SETPLANE`,
+//! a property set, `DIRTYFB`, a framebuffer removed) is one too, built
+//! as Linux's helpers for atomic drivers build it, so both see one
+//! truth and are refused by the same rules.
+//!
+//! The checks, in Linux's order (`Commit.check` names the function of
+//! Linux each comes from): the plane's by the core
+//! (`drm_atomic_plane_check`), the CRTC's by the core
+//! (`drm_atomic_crtc_check`), then the driver's
+//! (`drm_atomic_helper_check`: the outputs, the mode against the
+//! screen's one size, the plane by `simpledrm`'s rule of no scaling and
+//! the whole screen covered, the CRTC by its rule of never enabled
+//! without the primary plane), and last whether the commit may set a
+//! mode at all (`DRM_MODE_ATOMIC_ALLOW_MODESET`).
 //!
 //! No kernel dependencies: tested on the host (`tests/host/drm_test.zig`).
 
@@ -23,25 +48,50 @@ pub const Screen = struct {
     height: u32,
 };
 
-/// The objects' numbers. Linux gives them from one space, in the order
-/// the driver makes them (properties first, then the plane, the CRTC,
-/// the encoder, the connector), and framebuffers the lowest free number
-/// after those; so here.
+/// The objects' numbers. Linux gives them from one space, the lowest
+/// free, in the order they are made: the standard properties
+/// (`drm_mode_create_standard_properties`, all thirty of them whether
+/// this device attaches them or not), then what `simpledrm` makes (the
+/// plane, with the blob of its formats, the CRTC, the encoder, the
+/// connector); framebuffers and blobs after those. So here.
 pub const ID = struct {
     pub const PROP_EDID = 1;
     pub const PROP_DPMS = 2;
-    pub const PROP_LINK_STATUS = 3;
-    pub const PROP_NON_DESKTOP = 4;
-    pub const PROP_TILE = 5;
-    pub const PROP_TYPE = 6;
-    pub const PROP_IN_FORMATS = 7;
-    pub const BLOB_IN_FORMATS = 8;
+    pub const PROP_PATH = 3;
+    pub const PROP_TILE = 4;
+    pub const PROP_LINK_STATUS = 5;
+    pub const PROP_NON_DESKTOP = 6;
+    pub const PROP_HDR_OUTPUT_METADATA = 7;
+    pub const PROP_TYPE = 8;
+    pub const PROP_SRC_X = 9;
+    pub const PROP_SRC_Y = 10;
+    pub const PROP_SRC_W = 11;
+    pub const PROP_SRC_H = 12;
+    pub const PROP_CRTC_X = 13;
+    pub const PROP_CRTC_Y = 14;
+    pub const PROP_CRTC_W = 15;
+    pub const PROP_CRTC_H = 16;
+    pub const PROP_FB_ID = 17;
+    pub const PROP_IN_FENCE_FD = 18;
+    pub const PROP_OUT_FENCE_PTR = 19;
+    pub const PROP_CRTC_ID = 20;
+    pub const PROP_FB_DAMAGE_CLIPS = 21;
+    pub const PROP_ACTIVE = 22;
+    pub const PROP_MODE_ID = 23;
+    pub const PROP_VRR_ENABLED = 24;
+    pub const PROP_DEGAMMA_LUT = 25;
+    pub const PROP_DEGAMMA_LUT_SIZE = 26;
+    pub const PROP_CTM = 27;
+    pub const PROP_GAMMA_LUT = 28;
+    pub const PROP_GAMMA_LUT_SIZE = 29;
+    pub const PROP_IN_FORMATS = 30;
     pub const PLANE = 31;
-    pub const CRTC = 32;
-    pub const ENCODER = 33;
-    pub const CONNECTOR = 34;
-    /// The first a framebuffer may have.
-    pub const FIRST_FB = 35;
+    pub const BLOB_IN_FORMATS = 32;
+    pub const CRTC = 33;
+    pub const ENCODER = 34;
+    pub const CONNECTOR = 35;
+    /// The first a framebuffer or a blob may have.
+    pub const FIRST_FREE = 36;
 };
 
 /// What `simpledrm` calls itself (`DRM_IOCTL_VERSION`), and the name of
@@ -147,41 +197,88 @@ const dpms_values = enumValues(&dpms_enums);
 const link_values = enumValues(&link_enums);
 const type_values = enumValues(&type_enums);
 
-/// Every property the device has, as `drm_mode_config_init` and the
-/// connector's and plane's setup make them for a driver without atomic
-/// commits.
+const INT_MAX: u64 = std.math.maxInt(i32);
+const UINT_MAX: u64 = std.math.maxInt(u32);
+const INT_MIN: u64 = @bitCast(@as(i64, std.math.minInt(i32)));
+const MINUS_ONE: u64 = std.math.maxInt(u64);
+
+const P = uapi.PROP;
+
+/// Every property the device has, as `drm_mode_config_init` makes them
+/// for any device (`drm_connector_create_standard_properties`,
+/// `drm_mode_create_standard_properties`): all can be asked about
+/// (`DRM_IOCTL_MODE_GETPROPERTY`), an object has those `propsOf` names.
 pub const props = [_]Prop{
-    .{ .id = ID.PROP_EDID, .name = "EDID", .flags = uapi.PROP.BLOB | uapi.PROP.IMMUTABLE },
-    .{ .id = ID.PROP_DPMS, .name = "DPMS", .flags = uapi.PROP.ENUM, .values = &dpms_values, .enums = &dpms_enums },
-    .{ .id = ID.PROP_LINK_STATUS, .name = "link-status", .flags = uapi.PROP.ENUM, .values = &link_values, .enums = &link_enums },
-    .{ .id = ID.PROP_NON_DESKTOP, .name = "non-desktop", .flags = uapi.PROP.RANGE | uapi.PROP.IMMUTABLE, .values = &.{ 0, 1 } },
-    .{ .id = ID.PROP_TILE, .name = "TILE", .flags = uapi.PROP.BLOB | uapi.PROP.IMMUTABLE },
-    .{ .id = ID.PROP_TYPE, .name = "type", .flags = uapi.PROP.ENUM | uapi.PROP.IMMUTABLE, .values = &type_values, .enums = &type_enums },
-    .{ .id = ID.PROP_IN_FORMATS, .name = "IN_FORMATS", .flags = uapi.PROP.BLOB | uapi.PROP.IMMUTABLE },
+    .{ .id = ID.PROP_EDID, .name = "EDID", .flags = P.BLOB | P.IMMUTABLE },
+    .{ .id = ID.PROP_DPMS, .name = "DPMS", .flags = P.ENUM, .values = &dpms_values, .enums = &dpms_enums },
+    .{ .id = ID.PROP_PATH, .name = "PATH", .flags = P.BLOB | P.IMMUTABLE },
+    .{ .id = ID.PROP_TILE, .name = "TILE", .flags = P.BLOB | P.IMMUTABLE },
+    .{ .id = ID.PROP_LINK_STATUS, .name = "link-status", .flags = P.ENUM, .values = &link_values, .enums = &link_enums },
+    .{ .id = ID.PROP_NON_DESKTOP, .name = "non-desktop", .flags = P.RANGE | P.IMMUTABLE, .values = &.{ 0, 1 } },
+    .{ .id = ID.PROP_HDR_OUTPUT_METADATA, .name = "HDR_OUTPUT_METADATA", .flags = P.BLOB },
+    .{ .id = ID.PROP_TYPE, .name = "type", .flags = P.ENUM | P.IMMUTABLE, .values = &type_values, .enums = &type_enums },
+    .{ .id = ID.PROP_SRC_X, .name = "SRC_X", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, UINT_MAX } },
+    .{ .id = ID.PROP_SRC_Y, .name = "SRC_Y", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, UINT_MAX } },
+    .{ .id = ID.PROP_SRC_W, .name = "SRC_W", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, UINT_MAX } },
+    .{ .id = ID.PROP_SRC_H, .name = "SRC_H", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, UINT_MAX } },
+    .{ .id = ID.PROP_CRTC_X, .name = "CRTC_X", .flags = P.SIGNED_RANGE | P.ATOMIC, .values = &.{ INT_MIN, INT_MAX } },
+    .{ .id = ID.PROP_CRTC_Y, .name = "CRTC_Y", .flags = P.SIGNED_RANGE | P.ATOMIC, .values = &.{ INT_MIN, INT_MAX } },
+    .{ .id = ID.PROP_CRTC_W, .name = "CRTC_W", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, INT_MAX } },
+    .{ .id = ID.PROP_CRTC_H, .name = "CRTC_H", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, INT_MAX } },
+    .{ .id = ID.PROP_FB_ID, .name = "FB_ID", .flags = P.OBJECT | P.ATOMIC, .values = &.{uapi.OBJECT.FB} },
+    .{ .id = ID.PROP_IN_FENCE_FD, .name = "IN_FENCE_FD", .flags = P.SIGNED_RANGE | P.ATOMIC, .values = &.{ MINUS_ONE, INT_MAX } },
+    .{ .id = ID.PROP_OUT_FENCE_PTR, .name = "OUT_FENCE_PTR", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, std.math.maxInt(u64) } },
+    .{ .id = ID.PROP_CRTC_ID, .name = "CRTC_ID", .flags = P.OBJECT | P.ATOMIC, .values = &.{uapi.OBJECT.CRTC} },
+    .{ .id = ID.PROP_FB_DAMAGE_CLIPS, .name = "FB_DAMAGE_CLIPS", .flags = P.BLOB | P.ATOMIC },
+    .{ .id = ID.PROP_ACTIVE, .name = "ACTIVE", .flags = P.RANGE | P.ATOMIC, .values = &.{ 0, 1 } },
+    .{ .id = ID.PROP_MODE_ID, .name = "MODE_ID", .flags = P.BLOB | P.ATOMIC },
+    .{ .id = ID.PROP_VRR_ENABLED, .name = "VRR_ENABLED", .flags = P.RANGE, .values = &.{ 0, 1 } },
+    .{ .id = ID.PROP_DEGAMMA_LUT, .name = "DEGAMMA_LUT", .flags = P.BLOB },
+    .{ .id = ID.PROP_DEGAMMA_LUT_SIZE, .name = "DEGAMMA_LUT_SIZE", .flags = P.RANGE | P.IMMUTABLE, .values = &.{ 0, UINT_MAX } },
+    .{ .id = ID.PROP_CTM, .name = "CTM", .flags = P.BLOB },
+    .{ .id = ID.PROP_GAMMA_LUT, .name = "GAMMA_LUT", .flags = P.BLOB },
+    .{ .id = ID.PROP_GAMMA_LUT_SIZE, .name = "GAMMA_LUT_SIZE", .flags = P.RANGE | P.IMMUTABLE, .values = &.{ 0, UINT_MAX } },
+    .{ .id = ID.PROP_IN_FORMATS, .name = "IN_FORMATS", .flags = P.BLOB | P.IMMUTABLE },
 };
 
 pub fn propById(id: u32) ?*const Prop {
-    for (&props) |*p| {
-        if (p.id == id) return p;
-    }
-    return null;
+    if (id == 0 or id > props.len) return null;
+    return &props[id - 1];
 }
 
-/// The properties an object has, in the order Linux attaches them, and
-/// null for an object that has none at all (an encoder, a framebuffer:
-/// `OBJ_GETPROPERTIES` on one is `EINVAL`). A CRTC has a list, empty
-/// without atomic commits.
+/// The properties an object has, in the order Linux attaches them
+/// (`drm_connector_init`, `drm_universal_plane_init` and `simpledrm`'s
+/// `drm_plane_enable_fb_damage_clips`, `drm_crtc_init_with_planes`), and
+/// null for an object that has none at all (an encoder, a framebuffer, a
+/// blob: `OBJ_GETPROPERTIES` on one is `EINVAL`). One of Linux's is left
+/// out: the CRTC's `OUT_FENCE_PTR`, which gives a sync file, and those
+/// MyOS has not. The plane's `IN_FENCE_FD` is there and takes "none".
 pub fn propsOf(obj_type: u32) ?[]const u32 {
     return switch (obj_type) {
-        uapi.OBJECT.CONNECTOR => &.{ ID.PROP_EDID, ID.PROP_DPMS, ID.PROP_LINK_STATUS, ID.PROP_NON_DESKTOP, ID.PROP_TILE },
-        uapi.OBJECT.PLANE => &.{ ID.PROP_TYPE, ID.PROP_IN_FORMATS },
-        uapi.OBJECT.CRTC => &.{},
+        uapi.OBJECT.CONNECTOR => &.{ ID.PROP_EDID, ID.PROP_DPMS, ID.PROP_LINK_STATUS, ID.PROP_NON_DESKTOP, ID.PROP_TILE, ID.PROP_CRTC_ID },
+        uapi.OBJECT.PLANE => &.{ ID.PROP_TYPE, ID.PROP_FB_ID, ID.PROP_IN_FENCE_FD, ID.PROP_CRTC_ID, ID.PROP_CRTC_X, ID.PROP_CRTC_Y, ID.PROP_CRTC_W, ID.PROP_CRTC_H, ID.PROP_SRC_X, ID.PROP_SRC_Y, ID.PROP_SRC_W, ID.PROP_SRC_H, ID.PROP_IN_FORMATS, ID.PROP_FB_DAMAGE_CLIPS },
+        uapi.OBJECT.CRTC => &.{ ID.PROP_ACTIVE, ID.PROP_MODE_ID, ID.PROP_VRR_ENABLED },
         else => null,
     };
 }
 
+/// Whether an object of type `obj_type` has the property `prop`
+/// (`drm_mode_obj_find_prop_id`).
+pub fn hasProp(obj_type: u32, prop: u32) bool {
+    const list = propsOf(obj_type) orelse return false;
+    return std.mem.indexOfScalar(u32, list, prop) != null;
+}
+
+/// Whether a file sees the property `prop` in an object's list
+/// (`drm_mode_object_get_properties`): the atomic ones only once it has
+/// asked for `DRM_CLIENT_CAP_ATOMIC`. Asked about by its number, or set,
+/// it is there for every file.
+pub fn listed(prop: u32, atomic: bool) bool {
+    return atomic or propById(prop).?.flags & P.ATOMIC == 0;
+}
+
 /// The type of the object numbered `id` among the fixed ones; null for
-/// another number (a framebuffer's, or none).
+/// another number (a framebuffer's, a blob's, or none).
 pub fn fixedType(id: u32) ?u32 {
     return switch (id) {
         ID.PLANE => uapi.OBJECT.PLANE,
@@ -233,9 +330,9 @@ pub fn need(nr: u8) ?Need {
     const n = uapi.nrOf;
     return switch (nr) {
         n(R.VERSION), n(R.GET_UNIQUE), n(R.GET_MAGIC), n(R.GET_CAP), n(R.SET_CLIENT_CAP), n(R.SET_MASTER), n(R.DROP_MASTER), n(R.GEM_CLOSE), n(R.WAIT_VBLANK) => .anyone,
-        n(R.MODE_GETRESOURCES), n(R.MODE_GETCRTC), n(R.MODE_GETGAMMA), n(R.MODE_GETENCODER), n(R.MODE_GETCONNECTOR), n(R.MODE_GETPROPERTY), n(R.MODE_GETPROPBLOB), n(R.MODE_GETFB), n(R.MODE_ADDFB), n(R.MODE_ADDFB2), n(R.MODE_RMFB), n(R.MODE_CREATE_DUMB), n(R.MODE_MAP_DUMB), n(R.MODE_DESTROY_DUMB), n(R.MODE_GETPLANERESOURCES), n(R.MODE_GETPLANE), n(R.MODE_OBJ_GETPROPERTIES) => .anyone,
+        n(R.MODE_GETRESOURCES), n(R.MODE_GETCRTC), n(R.MODE_GETGAMMA), n(R.MODE_GETENCODER), n(R.MODE_GETCONNECTOR), n(R.MODE_GETPROPERTY), n(R.MODE_GETPROPBLOB), n(R.MODE_GETFB), n(R.MODE_ADDFB), n(R.MODE_ADDFB2), n(R.MODE_RMFB), n(R.MODE_CREATE_DUMB), n(R.MODE_MAP_DUMB), n(R.MODE_DESTROY_DUMB), n(R.MODE_GETPLANERESOURCES), n(R.MODE_GETPLANE), n(R.MODE_OBJ_GETPROPERTIES), n(R.MODE_CREATEPROPBLOB), n(R.MODE_DESTROYPROPBLOB), n(R.MODE_GETFB2) => .anyone,
         n(R.PRIME_HANDLE_TO_FD), n(R.PRIME_FD_TO_HANDLE) => .authenticated,
-        n(R.SET_VERSION), n(R.AUTH_MAGIC), n(R.MODE_SETCRTC), n(R.MODE_CURSOR), n(R.MODE_SETGAMMA), n(R.MODE_SETPROPERTY), n(R.MODE_PAGE_FLIP), n(R.MODE_DIRTYFB), n(R.MODE_SETPLANE), n(R.MODE_OBJ_SETPROPERTY), n(R.MODE_CURSOR2) => .master,
+        n(R.SET_VERSION), n(R.AUTH_MAGIC), n(R.MODE_SETCRTC), n(R.MODE_CURSOR), n(R.MODE_SETGAMMA), n(R.MODE_SETPROPERTY), n(R.MODE_PAGE_FLIP), n(R.MODE_DIRTYFB), n(R.MODE_SETPLANE), n(R.MODE_OBJ_SETPROPERTY), n(R.MODE_CURSOR2), n(R.MODE_ATOMIC) => .master,
         else => null,
     };
 }
@@ -450,13 +547,12 @@ pub fn bufferHolds(cmd: *const uapi.FbCmd2, size: u64) bool {
     return size >= least;
 }
 
-/// A mode a program asks `DRM_IOCTL_MODE_SETCRTC` for, checked as
-/// `drm_mode_convert_umode` and the driver check it (`ERANGE` for a
-/// clock past `INT_MAX`, `EINVAL` for flags or timings that are no mode,
-/// or a size other than the screen's: `simpledrm` has one mode only).
-/// `aspect_ratio`: the caller asked for `DRM_CLIENT_CAP_ASPECT_RATIO`.
-pub fn checkMode(m: *const uapi.ModeInfo, s: Screen, aspect_ratio: bool) ?E {
-    if (!aspect_ratio and m.flags & uapi.MODE_FLAG.PIC_AR_MASK != 0) return .INVAL;
+/// A mode a program gives (`SETCRTC`'s, or a blob for `MODE_ID`),
+/// checked as `drm_mode_convert_umode` checks it: `ERANGE` for a clock
+/// past `INT_MAX`, `EINVAL` for flags or timings that are no mode.
+/// Whether it is the screen's is another question (`modeFits`), asked
+/// later.
+pub fn convertMode(m: *const uapi.ModeInfo) ?E {
     if (m.clock > std.math.maxInt(i32) or m.vrefresh > std.math.maxInt(i32)) return .RANGE;
     if (m.flags & uapi.MODE_FLAG.PIC_AR_MASK > uapi.MODE_FLAG.PIC_AR_MAX) return .INVAL;
     const flags = m.flags & ~uapi.MODE_FLAG.PIC_AR_MASK;
@@ -465,19 +561,51 @@ pub fn checkMode(m: *const uapi.ModeInfo, s: Screen, aspect_ratio: bool) ?E {
     if (m.clock == 0) return .INVAL;
     if (m.hdisplay == 0 or m.hsync_start < m.hdisplay or m.hsync_end < m.hsync_start or m.htotal < m.hsync_end) return .INVAL;
     if (m.vdisplay == 0 or m.vsync_start < m.vdisplay or m.vsync_end < m.vsync_start or m.vtotal < m.vsync_end) return .INVAL;
-    if (m.hdisplay != s.width or m.vdisplay != s.height) return .INVAL;
     return null;
 }
 
+/// `DRM_IOCTL_MODE_SETCRTC`'s checks of its mode before anything else of
+/// the call (`drm_mode_setcrtc`): `EINVAL` for an aspect ratio from a
+/// file that has not asked for `DRM_CLIENT_CAP_ASPECT_RATIO`, then
+/// `convertMode`'s.
+pub fn checkLegacyMode(m: *const uapi.ModeInfo, aspect_ratio: bool) ?E {
+    if (!aspect_ratio and m.flags & uapi.MODE_FLAG.PIC_AR_MASK != 0) return .INVAL;
+    return convertMode(m);
+}
+
+/// Whether the CRTC takes the mode (`simpledrm_crtc_helper_mode_valid`,
+/// `drm_crtc_helper_mode_valid_fixed`): only the screen's size, whatever
+/// its timings.
+pub fn modeFits(m: *const uapi.ModeInfo, s: Screen) bool {
+    return m.hdisplay == s.width and m.vdisplay == s.height;
+}
+
 /// The mode as the CRTC keeps it and `DRM_IOCTL_MODE_GETCRTC` gives it
-/// back (`drm_mode_convert_to_umode`): the type cut to what a mode may
-/// say, the name ended, the refresh rate worked out anew.
+/// back (`drm_mode_convert_umode`, then `drm_mode_convert_to_umode`):
+/// the type cut to what a mode may say, the name ended and nothing after
+/// its end, the refresh rate worked out anew.
 pub fn keptMode(m: *const uapi.ModeInfo) uapi.ModeInfo {
     var k = m.*;
     k.type &= uapi.MODE_TYPE.ALL;
     k.name[uapi.DISPLAY_MODE_LEN - 1] = 0;
+    const end = std.mem.indexOfScalar(u8, &k.name, 0).?;
+    @memset(k.name[end..], 0);
     k.vrefresh = vrefresh(&k);
     return k;
+}
+
+/// `drm_mode_equal`: whether two modes are the same to the hardware
+/// (timings, clock, flags, aspect ratio; not the name, the type or the
+/// refresh rate said). A commit that gives the CRTC such a mode again
+/// sets no mode. Clocks are compared as Linux does, by their period in
+/// whole picoseconds.
+pub fn modesEqual(a: *const uapi.ModeInfo, b: *const uapi.ModeInfo) bool {
+    if (a.hdisplay != b.hdisplay or a.hsync_start != b.hsync_start or a.hsync_end != b.hsync_end or a.htotal != b.htotal or a.hskew != b.hskew) return false;
+    if (a.vdisplay != b.vdisplay or a.vsync_start != b.vsync_start or a.vsync_end != b.vsync_end or a.vtotal != b.vtotal or a.vscan != b.vscan) return false;
+    if (a.clock != 0 and b.clock != 0) {
+        if (1_000_000_000 / a.clock != 1_000_000_000 / b.clock) return false;
+    } else if (a.clock != b.clock) return false;
+    return a.flags == b.flags;
 }
 
 /// `drm_crtc_check_viewport`: whether a framebuffer of `fb_w` by `fb_h`
@@ -520,28 +648,53 @@ pub fn capability(cap: u64) ?u64 {
     };
 }
 
-/// A client's capabilities (`DRM_IOCTL_SET_CLIENT_CAP`).
+/// A client's capabilities (`DRM_IOCTL_SET_CLIENT_CAP`,
+/// `drm_setclientcap`).
 pub const ClientCaps = struct {
     stereo: bool = false,
     universal_planes: bool = false,
     aspect_ratio: bool = false,
+    /// `DRM_CLIENT_CAP_ATOMIC`: 0, 1, or 2 (which says the file knows
+    /// what to do with an aspect ratio too; nothing more here).
+    atomic: u8 = 0,
+    /// It has asked for writeback connectors. The device has none.
+    writeback: bool = false,
 
-    /// `EOPNOTSUPP` for atomic commits, which this device has not (a
-    /// driver without `DRIVER_ATOMIC`), `EINVAL` for a value past 1, for
-    /// writeback connectors (atomic first) and for a capability unknown.
-    pub fn set(c: *ClientCaps, cap: u64, value: u64) ?E {
+    /// `EINVAL` for a value past what the capability takes (1; 2 for
+    /// atomic commits), for writeback connectors from a file that has
+    /// not asked for atomic commits, and for a capability unknown.
+    /// Atomic commits bring universal planes and aspect ratios with
+    /// them, and go with them. `named_x`: the caller's name begins with
+    /// an X; such a program asking for atomic commits with 1 is told
+    /// `EOPNOTSUPP`, as Linux tells the X server's modesetting driver,
+    /// which gets them wrong.
+    pub fn set(c: *ClientCaps, cap: u64, value: u64, named_x: bool) ?E {
         switch (cap) {
-            uapi.CLIENT_CAP.ATOMIC => return .OPNOTSUPP,
-            uapi.CLIENT_CAP.WRITEBACK_CONNECTORS => return .INVAL,
-            uapi.CLIENT_CAP.STEREO_3D, uapi.CLIENT_CAP.UNIVERSAL_PLANES, uapi.CLIENT_CAP.ASPECT_RATIO => {},
+            uapi.CLIENT_CAP.STEREO_3D => {
+                if (value > 1) return .INVAL;
+                c.stereo = value == 1;
+            },
+            uapi.CLIENT_CAP.UNIVERSAL_PLANES => {
+                if (value > 1) return .INVAL;
+                c.universal_planes = value == 1;
+            },
+            uapi.CLIENT_CAP.ATOMIC => {
+                if (named_x and value == 1) return .OPNOTSUPP;
+                if (value > 2) return .INVAL;
+                c.atomic = @intCast(value);
+                c.universal_planes = value != 0;
+                c.aspect_ratio = value != 0;
+            },
+            uapi.CLIENT_CAP.ASPECT_RATIO => {
+                if (value > 1) return .INVAL;
+                c.aspect_ratio = value == 1;
+            },
+            uapi.CLIENT_CAP.WRITEBACK_CONNECTORS => {
+                if (c.atomic == 0) return .INVAL;
+                if (value > 1) return .INVAL;
+                c.writeback = value == 1;
+            },
             else => return .INVAL,
-        }
-        if (value > 1) return .INVAL;
-        const on = value == 1;
-        switch (cap) {
-            uapi.CLIENT_CAP.STEREO_3D => c.stereo = on,
-            uapi.CLIENT_CAP.UNIVERSAL_PLANES => c.universal_planes = on,
-            else => c.aspect_ratio = on,
         }
         return null;
     }
@@ -561,6 +714,555 @@ pub fn setVersion(v: *uapi.SetVersion) ?E {
     v.* = .{ .drm_di_major = IF_MAJOR, .drm_di_minor = IF_MINOR, .drm_dd_major = DRIVER_MAJOR, .drm_dd_minor = DRIVER_MINOR };
     return e;
 }
+
+// The state, and commits.
+
+/// What the rules need to know of a framebuffer.
+pub const FbInfo = struct {
+    width: u32,
+    height: u32,
+    format: u32,
+    modifier: u64 = uapi.FORMAT_MOD_LINEAR,
+};
+
+/// A rectangle (`drm_rect`): on the screen in pixels, or on a
+/// framebuffer in 16.16 fixed point.
+pub const Rect = struct {
+    x1: i64 = 0,
+    y1: i64 = 0,
+    x2: i64 = 0,
+    y2: i64 = 0,
+
+    pub fn eql(a: Rect, b: Rect) bool {
+        return a.x1 == b.x1 and a.y1 == b.y1 and a.x2 == b.x2 and a.y2 == b.y2;
+    }
+
+    fn visible(r: Rect) bool {
+        return r.x1 < r.x2 and r.y1 < r.y2;
+    }
+};
+
+/// What the device shows: the state of its plane, its CRTC and its
+/// connector, as Linux keeps one for each (`drm_plane_state`,
+/// `drm_crtc_state`, `drm_connector_state`). A state that was committed
+/// is either all off (no framebuffer, the CRTC not enabled, the
+/// connector on no CRTC) or all on: the checks let nothing between
+/// through.
+pub const State = struct {
+    /// The plane's framebuffer by its number, 0 for none, and whether
+    /// the plane is on the CRTC.
+    fb: u32 = 0,
+    plane_crtc: bool = false,
+    /// Where it draws on the screen, and what of the framebuffer (16.16).
+    crtc_x: i32 = 0,
+    crtc_y: i32 = 0,
+    crtc_w: u32 = 0,
+    crtc_h: u32 = 0,
+    src_x: u32 = 0,
+    src_y: u32 = 0,
+    src_w: u32 = 0,
+    src_h: u32 = 0,
+    /// Worked out by the check: whether any of the plane is on the
+    /// screen, and then the part of the framebuffer that is (16.16).
+    visible: bool = false,
+    src: Rect = .{},
+
+    /// The CRTC: enabled is having a mode (`mode_blob`, the blob it came
+    /// from or was made into), active is showing it.
+    enable: bool = false,
+    active: bool = false,
+    mode: uapi.ModeInfo = .{},
+    mode_blob: u32 = 0,
+    vrr_enabled: bool = false,
+
+    /// Whether the connector is on the CRTC.
+    conn_crtc: bool = false,
+    /// The connector's `DPMS`, which is no part of Linux's atomic state
+    /// but follows it: on or off as the CRTC is active when a mode is
+    /// set, and what `DRM_IOCTL_MODE_SETPROPERTY` made it.
+    dpms: u64 = uapi.DPMS.OFF,
+
+    /// The first pixel of the framebuffer that is on the screen.
+    pub fn srcX(s: *const State) u32 {
+        return @intCast(s.src.x1 >> 16);
+    }
+    pub fn srcY(s: *const State) u32 {
+        return @intCast(s.src.y1 >> 16);
+    }
+};
+
+/// The value of the property `prop` of the object of type `obj_type`
+/// (`drm_atomic_get_property`, and the properties that are not state).
+pub fn propValue(s: *const State, obj_type: u32, prop: u32) u64 {
+    return switch (obj_type) {
+        uapi.OBJECT.CONNECTOR => switch (prop) {
+            ID.PROP_DPMS => s.dpms,
+            ID.PROP_LINK_STATUS => uapi.LINK_STATUS.GOOD,
+            ID.PROP_CRTC_ID => if (s.conn_crtc) ID.CRTC else 0,
+            else => 0,
+        },
+        uapi.OBJECT.CRTC => switch (prop) {
+            ID.PROP_ACTIVE => @intFromBool(s.active),
+            ID.PROP_MODE_ID => s.mode_blob,
+            ID.PROP_VRR_ENABLED => @intFromBool(s.vrr_enabled),
+            else => 0,
+        },
+        uapi.OBJECT.PLANE => switch (prop) {
+            ID.PROP_TYPE => uapi.PLANE_TYPE.PRIMARY,
+            ID.PROP_FB_ID => s.fb,
+            ID.PROP_IN_FENCE_FD => MINUS_ONE,
+            ID.PROP_CRTC_ID => if (s.plane_crtc) ID.CRTC else 0,
+            ID.PROP_CRTC_X => @bitCast(@as(i64, s.crtc_x)),
+            ID.PROP_CRTC_Y => @bitCast(@as(i64, s.crtc_y)),
+            ID.PROP_CRTC_W => s.crtc_w,
+            ID.PROP_CRTC_H => s.crtc_h,
+            ID.PROP_SRC_X => s.src_x,
+            ID.PROP_SRC_Y => s.src_y,
+            ID.PROP_SRC_W => s.src_w,
+            ID.PROP_SRC_H => s.src_h,
+            ID.PROP_IN_FORMATS => ID.BLOB_IN_FORMATS,
+            // Damage is said for one commit and not kept.
+            else => 0,
+        },
+        else => 0,
+    };
+}
+
+fn typeIs(p: *const Prop, t: u32) bool {
+    if (p.flags & P.EXTENDED_TYPE != 0) return p.flags & P.EXTENDED_TYPE == t;
+    return p.flags & t != 0;
+}
+
+/// Whether the property `p` may be given `value`
+/// (`drm_property_change_valid_get`): never one that is immutable; a
+/// range within its bounds; a blob or an object that is there, or 0.
+/// `objects` answers `fb(id) ?FbInfo` and `blob(id) ?[]const u8`. As on
+/// Linux, an object's or a blob's number is the value's low 32 bits.
+pub fn valueValid(p: *const Prop, value: u64, objects: anytype) bool {
+    if (p.flags & P.IMMUTABLE != 0) return false;
+    if (typeIs(p, P.RANGE)) return value >= p.values[0] and value <= p.values[1];
+    if (typeIs(p, P.SIGNED_RANGE)) {
+        const v: i64 = @bitCast(value);
+        return v >= @as(i64, @bitCast(p.values[0])) and v <= @as(i64, @bitCast(p.values[1]));
+    }
+    if (typeIs(p, P.BLOB)) return value == 0 or objects.blob(@truncate(value)) != null;
+    if (typeIs(p, P.OBJECT)) {
+        if (value == 0) return true;
+        const id: u32 = @truncate(value);
+        return switch (p.values[0]) {
+            uapi.OBJECT.FB => objects.fb(id) != null,
+            uapi.OBJECT.CRTC => id == ID.CRTC,
+            else => false,
+        };
+    }
+    return std.mem.indexOfScalar(u64, p.values, value) != null;
+}
+
+/// Where a plane may be asked to draw (`drm_atomic_plane_check`,
+/// `__setplane_check`): `ERANGE` for a rectangle that does not fit in a
+/// signed 32-bit coordinate.
+pub fn checkCrtcCoords(x: i32, y: i32, w: u32, h: u32) ?E {
+    const int_max: i64 = std.math.maxInt(i32);
+    if (w > int_max or x > int_max - @as(i64, w) or h > int_max or y > int_max - @as(i64, h)) return .RANGE;
+    return null;
+}
+
+/// `drm_framebuffer_check_src_coords`: `ENOSPC` for a source rectangle
+/// (16.16) that is not within a framebuffer of `fb_w` by `fb_h`.
+pub fn checkSrc(x: u32, y: u32, w: u32, h: u32, fb_w: u32, fb_h: u32) ?E {
+    const fw = @as(u64, fb_w) << 16;
+    const fh = @as(u64, fb_h) << 16;
+    if (w > fw or x > fw - w or h > fh or y > fh - h) return .NOSPC;
+    return null;
+}
+
+/// Whether the rectangles of a `FB_DAMAGE_CLIPS` blob are ones
+/// (`drm_atomic_plane_check`): none empty, none before the
+/// framebuffer's origin. Linux holds their far edges against the
+/// framebuffer's size in 16.16 fixed point, though they are in pixels,
+/// so one that reaches past the framebuffer is let through, and so here
+/// (what is drawn is cut to the framebuffer all the same).
+fn damageValid(data: []const u8, fb: FbInfo) bool {
+    var i: usize = 0;
+    while (i + @sizeOf(uapi.ModeRect) <= data.len) : (i += @sizeOf(uapi.ModeRect)) {
+        const r = std.mem.bytesToValue(uapi.ModeRect, data[i..][0..@sizeOf(uapi.ModeRect)]);
+        if (r.x1 >= r.x2 or r.y1 >= r.y2 or r.x1 < 0 or r.y1 < 0) return false;
+        if (@as(u64, @intCast(r.x2)) > @as(u64, fb.width) << 16 or @as(u64, @intCast(r.y2)) > @as(u64, fb.height) << 16) return false;
+    }
+    return true;
+}
+
+/// A part of the screen, in pixels: `[x0, x1) x [y0, y1)`.
+pub const Area = struct { x0: u32, y0: u32, x1: u32, y1: u32 };
+
+/// Where on the screen the damaged rectangle `r` of the framebuffer is
+/// shown by a plane in state `s` (`drm_atomic_helper_damage_iter_next`:
+/// cut to what of the framebuffer the plane shows), or null if none of
+/// it is. A visible plane covers the screen from its origin.
+pub fn damageArea(s: *const State, r: uapi.ModeRect) ?Area {
+    if (!s.visible) return null;
+    const sx1 = s.src.x1 >> 16;
+    const sy1 = s.src.y1 >> 16;
+    const sx2 = (s.src.x2 >> 16) + @intFromBool(s.src.x2 & 0xFFFF != 0);
+    const sy2 = (s.src.y2 >> 16) + @intFromBool(s.src.y2 & 0xFFFF != 0);
+    const x1 = @max(@as(i64, r.x1), sx1);
+    const y1 = @max(@as(i64, r.y1), sy1);
+    const x2 = @min(@as(i64, r.x2), sx2);
+    const y2 = @min(@as(i64, r.y2), sy2);
+    if (x1 >= x2 or y1 >= y2) return null;
+    return .{ .x0 = @intCast(x1 - sx1), .y0 = @intCast(y1 - sy1), .x1 = @intCast(x2 - sx1), .y1 = @intCast(y2 - sy1) };
+}
+
+/// A change of the state being put together (Linux's
+/// `drm_atomic_state`): the state it would make (`new`), which of the
+/// three objects it names or draws in, and what was asked with it.
+pub const Commit = struct {
+    old: *const State,
+    new: State,
+    /// Whether it may set a mode (`DRM_MODE_ATOMIC_ALLOW_MODESET`; every
+    /// legacy call but a page flip may).
+    allow_modeset: bool = true,
+    /// An event is to be sent when it is done.
+    event: bool = false,
+    /// The objects whose state is in it. A plane or a connector brings
+    /// the CRTC it is on, or is put on, with it.
+    plane: bool = false,
+    crtc: bool = false,
+    connector: bool = false,
+    /// The rectangles of the framebuffer that changed
+    /// (`FB_DAMAGE_CLIPS`: a blob's bytes, `uapi.ModeRect` each), for
+    /// this commit only; null for all of it.
+    damage: ?[]const u8 = null,
+    /// Worked out by `check`: it sets a mode
+    /// (`drm_atomic_crtc_needs_modeset`).
+    modeset: bool = false,
+
+    pub fn init(old: *const State) Commit {
+        return .{ .old = old, .new = old.* };
+    }
+
+    fn takePlane(c: *Commit) void {
+        c.plane = true;
+        if (c.old.plane_crtc) c.crtc = true;
+    }
+
+    fn takeConnector(c: *Commit) void {
+        c.connector = true;
+        if (c.old.conn_crtc) c.crtc = true;
+    }
+
+    /// Set the property `prop_id`, which the object has (`hasProp`), to
+    /// `value` (`drm_atomic_set_property`): `EINVAL` for a value it
+    /// cannot have (`valueValid`), for the connector's `DPMS`, which an
+    /// atomic commit may not set, for a blob that is no mode
+    /// (`MODE_ID`) or no list of rectangles (`FB_DAMAGE_CLIPS`), and for
+    /// a fence (`IN_FENCE_FD` other than -1: no descriptor here is a
+    /// sync file).
+    pub fn set(c: *Commit, obj_type: u32, prop_id: u32, value: u64, objects: anytype) ?E {
+        const p = propById(prop_id) orelse return .INVAL;
+        if (!valueValid(p, value, objects)) return .INVAL;
+        const n = &c.new;
+        const id: u32 = @truncate(value);
+        switch (obj_type) {
+            uapi.OBJECT.CONNECTOR => {
+                c.takeConnector();
+                switch (prop_id) {
+                    ID.PROP_CRTC_ID => {
+                        n.conn_crtc = id != 0;
+                        if (id != 0) c.crtc = true;
+                    },
+                    // Good it is, and only the hardware could make it bad.
+                    ID.PROP_LINK_STATUS => {},
+                    else => return .INVAL,
+                }
+            },
+            uapi.OBJECT.CRTC => {
+                c.crtc = true;
+                switch (prop_id) {
+                    ID.PROP_ACTIVE => n.active = value != 0,
+                    ID.PROP_VRR_ENABLED => n.vrr_enabled = value != 0,
+                    ID.PROP_MODE_ID => {
+                        // `drm_atomic_set_mode_prop_for_crtc`.
+                        if (id == n.mode_blob) return null;
+                        n.mode_blob = 0;
+                        n.mode = .{};
+                        if (id == 0) {
+                            n.enable = false;
+                            return null;
+                        }
+                        const data: []const u8 = objects.blob(id).?;
+                        if (data.len != @sizeOf(uapi.ModeInfo)) return .INVAL;
+                        const m = std.mem.bytesToValue(uapi.ModeInfo, data[0..@sizeOf(uapi.ModeInfo)]);
+                        if (convertMode(&m) != null) return .INVAL;
+                        n.mode = keptMode(&m);
+                        n.mode_blob = id;
+                        n.enable = true;
+                    },
+                    else => return .INVAL,
+                }
+            },
+            uapi.OBJECT.PLANE => {
+                c.takePlane();
+                switch (prop_id) {
+                    ID.PROP_FB_ID => n.fb = id,
+                    ID.PROP_IN_FENCE_FD => if (@as(i64, @bitCast(value)) != -1) return .INVAL,
+                    ID.PROP_CRTC_ID => {
+                        n.plane_crtc = id != 0;
+                        if (id != 0) c.crtc = true;
+                    },
+                    ID.PROP_CRTC_X => n.crtc_x = @truncate(@as(i64, @bitCast(value))),
+                    ID.PROP_CRTC_Y => n.crtc_y = @truncate(@as(i64, @bitCast(value))),
+                    ID.PROP_CRTC_W => n.crtc_w = @truncate(value),
+                    ID.PROP_CRTC_H => n.crtc_h = @truncate(value),
+                    ID.PROP_SRC_X => n.src_x = @truncate(value),
+                    ID.PROP_SRC_Y => n.src_y = @truncate(value),
+                    ID.PROP_SRC_W => n.src_w = @truncate(value),
+                    ID.PROP_SRC_H => n.src_h = @truncate(value),
+                    ID.PROP_FB_DAMAGE_CLIPS => {
+                        if (id == 0) {
+                            c.damage = null;
+                            return null;
+                        }
+                        const data: []const u8 = objects.blob(id).?;
+                        if (data.len % @sizeOf(uapi.ModeRect) != 0) return .INVAL;
+                        c.damage = data;
+                    },
+                    else => return .INVAL,
+                }
+            },
+            else => return .INVAL,
+        }
+        return null;
+    }
+
+    /// `SETCRTC` on an atomic driver (`__drm_atomic_helper_set_config`):
+    /// the CRTC enabled and active in the mode `m` (as it is kept, with the
+    /// blob `blob` of it), the plane showing all of the mode from
+    /// (`x`, `y`) of the framebuffer `fb`, the connector on the CRTC.
+    pub fn setConfig(c: *Commit, m: *const uapi.ModeInfo, blob: u32, fb: u32, x: u32, y: u32) void {
+        const n = &c.new;
+        c.crtc = true;
+        c.takePlane();
+        c.connector = true;
+        n.mode = m.*;
+        n.mode_blob = blob;
+        n.enable = true;
+        n.active = true;
+        n.plane_crtc = true;
+        n.fb = fb;
+        n.crtc_x = 0;
+        n.crtc_y = 0;
+        n.crtc_w = m.hdisplay;
+        n.crtc_h = m.vdisplay;
+        n.src_x = x << 16;
+        n.src_y = y << 16;
+        n.src_w = @as(u32, m.hdisplay) << 16;
+        n.src_h = @as(u32, m.vdisplay) << 16;
+        n.conn_crtc = true;
+    }
+
+    /// `SETCRTC` with no mode, and a framebuffer that is shown taken
+    /// away (`atomic_remove_fb`, when the plane alone cannot go): the
+    /// plane off the CRTC, the CRTC without a mode, the connector off
+    /// it. The plane's rectangles stay as they were.
+    pub fn allOff(c: *Commit) void {
+        const n = &c.new;
+        c.crtc = true;
+        c.takePlane();
+        c.connector = true;
+        n.mode = .{};
+        n.mode_blob = 0;
+        n.enable = false;
+        n.active = false;
+        n.plane_crtc = false;
+        n.fb = 0;
+        n.conn_crtc = false;
+    }
+
+    /// `PAGE_FLIP` on an atomic driver (`page_flip_common`): another
+    /// framebuffer on the plane, and no mode set with it; `EINVAL` for a
+    /// CRTC that is not active.
+    pub fn pageFlip(c: *Commit, fb: u32, event: bool) ?E {
+        c.crtc = true;
+        c.event = event;
+        c.takePlane();
+        c.new.plane_crtc = true;
+        c.new.fb = fb;
+        c.allow_modeset = false;
+        if (!c.new.active) return .INVAL;
+        return null;
+    }
+
+    /// `SETPLANE` with a framebuffer (`drm_atomic_helper_update_plane`).
+    pub fn updatePlane(c: *Commit, fb: u32, v: *const uapi.SetPlane) void {
+        const n = &c.new;
+        c.takePlane();
+        c.crtc = true;
+        n.plane_crtc = true;
+        n.fb = fb;
+        n.crtc_x = v.crtc_x;
+        n.crtc_y = v.crtc_y;
+        n.crtc_w = v.crtc_w;
+        n.crtc_h = v.crtc_h;
+        n.src_x = v.src_x;
+        n.src_y = v.src_y;
+        n.src_w = v.src_w;
+        n.src_h = v.src_h;
+    }
+
+    /// `SETPLANE` without one (`drm_atomic_helper_disable_plane`), and
+    /// the first try at taking a shown framebuffer away: the plane off
+    /// the CRTC, showing nothing.
+    pub fn disablePlane(c: *Commit, zero: bool) void {
+        const n = &c.new;
+        c.takePlane();
+        n.plane_crtc = false;
+        n.fb = 0;
+        if (!zero) return;
+        n.crtc_x = 0;
+        n.crtc_y = 0;
+        n.crtc_w = 0;
+        n.crtc_h = 0;
+        n.src_x = 0;
+        n.src_y = 0;
+        n.src_w = 0;
+        n.src_h = 0;
+    }
+
+    /// The connector's `DPMS` set by a legacy call, on a connector that
+    /// is on the CRTC (`drm_atomic_connector_commit_dpms`): the CRTC
+    /// active or not.
+    pub fn setActive(c: *Commit, on: bool) void {
+        c.takeConnector();
+        c.crtc = true;
+        c.new.active = on;
+    }
+
+    /// `DIRTYFB` of the framebuffer the plane shows
+    /// (`drm_atomic_helper_dirtyfb`): the plane, with what changed.
+    pub fn dirty(c: *Commit, damage: ?[]const u8) void {
+        c.takePlane();
+        c.damage = damage;
+    }
+
+    /// Check the whole of it, changing nothing but the commit itself:
+    /// null if the state it makes may be shown. In Linux's order, each
+    /// rule under the name of the function it is from. Every rule is
+    /// held against the whole state: Linux checks only the objects in
+    /// the commit, but one left out is as it was committed, and that
+    /// passed. `objects` as for `valueValid`; `screen` is the one size
+    /// a mode may have.
+    pub fn check(c: *Commit, screen: Screen, objects: anytype) ?E {
+        const old = c.old;
+        const n = &c.new;
+
+        // `drm_atomic_plane_check`.
+        if (n.plane_crtc and n.fb == 0) return .INVAL;
+        if (n.fb != 0 and !n.plane_crtc) return .INVAL;
+        if (n.plane_crtc) {
+            const fb: FbInfo = objects.fb(n.fb) orelse return .INVAL;
+            if (!planeTakes(fb.format, fb.modifier)) return .INVAL;
+            if (checkCrtcCoords(n.crtc_x, n.crtc_y, n.crtc_w, n.crtc_h)) |e| return e;
+            if (checkSrc(n.src_x, n.src_y, n.src_w, n.src_h, fb.width, fb.height)) |e| return e;
+            if (c.damage) |d| if (!damageValid(d, fb)) return .INVAL;
+        }
+
+        // `drm_atomic_crtc_check`.
+        if (n.active and !n.enable) return .INVAL;
+        if (c.event and !n.active and !old.active) return .INVAL;
+
+        // `drm_atomic_helper_check_modeset`, with `mode_valid` in it.
+        const mode_changed = old.enable != n.enable or !modesEqual(&old.mode, &n.mode);
+        const connectors_changed = old.enable != n.enable or old.conn_crtc != n.conn_crtc;
+        const active_changed = old.active != n.active;
+        if (n.enable != n.conn_crtc) return .INVAL;
+        if (n.conn_crtc and (mode_changed or connectors_changed) and !modeFits(&n.mode, screen)) return .INVAL;
+        c.modeset = mode_changed or active_changed or connectors_changed;
+
+        // `drm_atomic_helper_check_planes`: damage counts for nothing in
+        // a commit that sets a mode; then the plane as `simpledrm` has
+        // it (`drm_plane_helper_atomic_check`: no scaling, and what is
+        // on the screen must cover it), and its CRTC
+        // (`simpledrm_crtc_helper_atomic_check`: none enabled without
+        // the primary plane).
+        if (c.modeset) c.damage = null;
+        n.visible = false;
+        n.src = .{};
+        if (n.fb != 0) {
+            if (!n.enable) return .INVAL;
+            // A plane as wide, or as high, as nothing is not scaled.
+            if (n.crtc_w != 0 and n.src_w != @as(u64, n.crtc_w) << 16) return .RANGE;
+            if (n.crtc_h != 0 and n.src_h != @as(u64, n.crtc_h) << 16) return .RANGE;
+            var src: Rect = .{ .x1 = n.src_x, .y1 = n.src_y, .x2 = @as(i64, n.src_x) + n.src_w, .y2 = @as(i64, n.src_y) + n.src_h };
+            var dst: Rect = .{ .x1 = n.crtc_x, .y1 = n.crtc_y, .x2 = @as(i64, n.crtc_x) + n.crtc_w, .y2 = @as(i64, n.crtc_y) + n.crtc_h };
+            const clip: Rect = .{ .x2 = n.mode.hdisplay, .y2 = n.mode.vdisplay };
+            // `drm_rect_clip_scaled`, at a scale of one.
+            if (clip.x1 > dst.x1) {
+                src.x1 += (clip.x1 - dst.x1) << 16;
+                dst.x1 = clip.x1;
+            }
+            if (clip.y1 > dst.y1) {
+                src.y1 += (clip.y1 - dst.y1) << 16;
+                dst.y1 = clip.y1;
+            }
+            if (dst.x2 > clip.x2) {
+                src.x2 -= (dst.x2 - clip.x2) << 16;
+                dst.x2 = clip.x2;
+            }
+            if (dst.y2 > clip.y2) {
+                src.y2 -= (dst.y2 - clip.y2) << 16;
+                dst.y2 = clip.y2;
+            }
+            if (dst.visible()) {
+                if (!dst.eql(clip)) return .INVAL;
+                n.visible = true;
+                n.src = src;
+            }
+        }
+        if (n.enable and !(n.fb != 0 and n.plane_crtc)) return .INVAL;
+
+        // `drm_atomic_check_only`, its end.
+        if (!c.allow_modeset and c.modeset) return .INVAL;
+        return null;
+    }
+
+    /// The state a checked commit leaves: `new`, with the connector's
+    /// `DPMS` following it (`drm_atomic_helper_update_legacy_modeset_state`:
+    /// off when the connector leaves the CRTC; on or off as the CRTC is
+    /// active when a mode is set on it).
+    pub fn applied(c: *const Commit) State {
+        var n = c.new;
+        if (!n.conn_crtc and c.old.conn_crtc) {
+            n.dpms = uapi.DPMS.OFF;
+        } else if (n.conn_crtc and c.modeset) {
+            n.dpms = if (n.active) uapi.DPMS.ON else uapi.DPMS.OFF;
+        }
+        return n;
+    }
+
+    /// What of the screen a commit that was applied draws anew.
+    pub const Draw = union(enum) {
+        nothing,
+        all,
+        /// Where these rectangles of the framebuffer are shown
+        /// (`damageArea` of each).
+        damage: []const u8,
+    };
+
+    /// `simpledrm`'s plane is drawn when its state is in the commit: it
+    /// was named, or the CRTC it was on was (the driver's check of a
+    /// CRTC brings its planes in). All of it, unless damage was said and
+    /// it shows the same part of the framebuffer as before
+    /// (`drm_atomic_helper_damage_iter_init`).
+    pub fn draw(c: *const Commit) Draw {
+        if (!(c.plane or (c.crtc and c.old.plane_crtc))) return .nothing;
+        if (!c.new.plane_crtc) return .nothing;
+        if (c.damage) |d| {
+            if (c.new.src.eql(c.old.src)) return .{ .damage = d };
+        }
+        return .all;
+    }
+};
 
 // Events.
 
