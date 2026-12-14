@@ -309,9 +309,10 @@ pub const Sys = struct {
     /// `unshare(flags) -> 0`: with `CLONE_NEWNS`, the caller's mount
     /// table is its own from now on, a copy (`view.unshared`).
     pub const unshare = 272;
-    /// `chroot(path) -> 0` and `pivot_root(new_root, put_old) -> 0`: the
-    /// caller's view shows a directory as `/` (`viewmoves.zig`), as a
-    /// mount namespace of its own.
+    /// `chroot(path) -> 0`: the directory is the caller's `/` (its view's
+    /// root, `view.rooted`). `pivot_root(new_root, put_old) -> 0`: the
+    /// mount at `new_root` is, and the old root's mounts are at `put_old`
+    /// (`vfs.pivot`), in a mount table of the caller's own.
     pub const chroot = 161;
     pub const pivot_root = 155;
     /// `reboot(magic1, magic2, cmd, arg)`: restart, halt or power off the
@@ -441,9 +442,10 @@ pub const Sys = struct {
     /// `rules`; the socket carries that to whoever holds it
     /// (`netgrant.zig`).
     pub const myos_socket_net = 1029;
-    /// `myos_view_move(moves, count)`: the caller's view shows its paths
+    /// `myos_view_move(moves, count)`: the caller's view shows directories
     /// at other places: `count` pairs (`ViewMove`) of a path shown and
-    /// the directory it is, one of them shown at `/` (`viewmoves.zig`).
+    /// the directory it is, one of them shown at `/` (the view's root,
+    /// `view.rooted`), the others mounted below it (`vfs.bind`).
     pub const myos_view_move = 1030;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;

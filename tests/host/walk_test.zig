@@ -881,7 +881,7 @@ fn walkCame(path: []const u8, follow_last: bool, allowed: ?vfs.Allowed) Came {
     return c;
 }
 
-test "path walk in a view that moves: as the same tree mounted at the root" {
+test "path walk in a view with a root of its own: as the same tree mounted at the root" {
     // The model: the tree is the root.
     var model: [moves_paths.len]Came = undefined;
     {
@@ -912,11 +912,14 @@ test "path walk in a view that moves: as the same tree mounted at the root" {
     try movesTree("/j", &other);
     const View = struct {
         fn allows(_: *const anyopaque, path: []const u8) bool {
-            return vfs.viewmoves.within(path, "/j") or vfs.viewmoves.within("/j", path);
+            return under(path, "/j") or under("/j", path);
+        }
+
+        fn under(path: []const u8, dir: []const u8) bool {
+            return std.mem.startsWith(u8, path, dir) and (path.len == dir.len or path[dir.len] == '/');
         }
     };
-    const moves = [_]vfs.viewmoves.Move{.{ .shown = "/", .real = "/j" }};
-    const view: vfs.Allowed = .{ .ctx = &u, .allows = View.allows, .moves = &moves };
+    const view: vfs.Allowed = .{ .ctx = &u, .allows = View.allows, .root = "/j" };
     // Cold and warm alike.
     for (0..2) |_| {
         for (moves_paths, model) |p, want| {
@@ -935,20 +938,14 @@ test "path walk in a view that moves: as the same tree mounted at the root" {
     }
     // The model saw the file the links lead to, and nothing outside.
     try expect(model[2].kind == .file and model[11].kind == .none);
-    // A link in the path a move shows (made after the view was): not
+    // A link in the root's own path (made after the view was): not
     // followed.
-    const through = [_]vfs.viewmoves.Move{.{ .shown = "/", .real = "/j/d/dotdot" }};
-    const linked: vfs.Allowed = .{ .ctx = &u, .allows = View.allows, .moves = &through };
+    const linked: vfs.Allowed = .{ .ctx = &u, .allows = View.allows, .root = "/j/d/dotdot" };
     try expectError(error.NotFound, vfs.walk(&out_buf, &scratch_buf, "/etc", true, linked, null, false, null));
-    // A move elsewhere, over the root: a path goes by the longest.
-    const over = [_]vfs.viewmoves.Move{ .{ .shown = "/", .real = "/j" }, .{ .shown = "/host", .real = "/" } };
-    const both: vfs.Allowed = .{ .ctx = &u, .allows = struct {
-        fn f(_: *const anyopaque, _: []const u8) bool {
-            return true;
-        }
-    }.f, .moves = &over };
-    try expectEqualStrings("/outside", try vfs.walk(&out_buf, &scratch_buf, "/host/outside", true, both, null, false, null));
-    try expectEqualStrings("/j/etc/motd", try vfs.walk(&out_buf, &scratch_buf, "/host/j/abs", true, both, null, false, null));
+    // The root itself, and a path too long once the root is before it.
+    try expectEqualStrings("/j", try vfs.walk(&out_buf, &scratch_buf, "/", true, view, null, false, null));
+    var small: [8]u8 = undefined;
+    try expectError(error.NameTooLong, vfs.walk(&small, &scratch_buf, "/etc/xy", true, view, null, false, null));
 }
 
 fn exists(path: []const u8) bool {
@@ -3521,4 +3518,119 @@ test "binds: a mount moved takes the directories held in it and the mounts below
     try expectEqual(before + 1, vfs.slotsInUse());
     _ = try vfs.unmountFrom("/a");
     try expectEqual(before, vfs.slotsInUse());
+}
+
+test "pivot_root: Linux's rules; the old root and its mounts at put_old until detached, then the new root alone; on itself, only the new root from the start" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    const gpa = std.testing.allocator;
+    vfs.dirs.use(.{ .gpa = gpa });
+    defer vfs.dirs.use(null);
+    binds_table = vfs.machineTable();
+    vfs.useTables(bindsTable);
+    defer vfs.useTables(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    for ([_][]const u8{ "/new", "/new/old", "/new/sub", "/plain", "/plain/old", "/other", "/vol", "/tmpvol" }) |p| try vfs.mkdir(p);
+    _ = try vfs.create("/new/in");
+    _ = try vfs.create("/outside");
+    var vol: DirFs = undefined;
+    vol.init();
+    defer vol.deinit();
+    vol.count.lasting = true;
+    try vfs.mountOwned("/vol", vol.fs(), .{}, &binds_release);
+    _ = try vfs.create("/vol/f");
+    const before = vfs.slotsInUse();
+
+    var a: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &a));
+    binds_table = &a;
+
+    // A new root in the mount the root is in: busy, mount point or not.
+    try expectError(error.Busy, vfs.pivot(gpa, "/", "/plain", "/plain/old"));
+    try vfs.bind(gpa, "/new", "/new", false);
+    // `put_old` in the root's mount; a new root that is no mount point; a
+    // root now that is none; a `put_old` that is not below the new root.
+    try expectError(error.Busy, vfs.pivot(gpa, "/", "/new", "/other"));
+    try expectError(error.Invalid, vfs.pivot(gpa, "/", "/new/sub", "/new/sub"));
+    try expectError(error.Invalid, vfs.pivot(gpa, "/plain", "/new", "/new/old"));
+    try expectError(error.Invalid, vfs.pivot(gpa, "/", "/new", "/vol"));
+    // (None of them changed anything.)
+    {
+        const roots = try rootsOf(&a);
+        defer gpa.free(roots);
+        try expectEqualStrings("/=/;/vol=/;/new=/new;", roots);
+    }
+
+    // The old root, with the volume mounted in it, is at `put_old`; the
+    // root's own mount and the volume's are out of the table.
+    try vfs.pivot(gpa, "/", "/new", "/new/old");
+    try expect(kindAt("/new/in") == .file and kindAt("/new/old/outside") == .file and kindAt("/new/old/vol/f") == .file);
+    try expect(kindAt("/new/old/new/in") == .file); // what is under the new root's mount, through the old root
+    try expect(kindAt("/outside") != .file and kindAt("/vol/f") != .file and vfs.lookup("/outside") == null);
+    {
+        const roots = try rootsOf(&a);
+        defer gpa.free(roots);
+        try expectEqualStrings("/new=/new;/new/old=/;/new/old/vol=/;", roots);
+    }
+    // A change through the old root is the same file's.
+    _ = try vfs.create("/new/old/made");
+    binds_table = vfs.machineTable();
+    try expect(kindAt("/made") == .file and kindAt("/new/old/outside") == .none and kindAt("/outside") == .file);
+    binds_table = &a;
+
+    // Taken away: busy while a mount is below it, gone with them when
+    // detached; the new root is alone in the table.
+    try expectError(error.Busy, vfs.unbind("/new/old", false));
+    try vfs.unbind("/new/old", true);
+    try expect(kindAt("/new/old/outside") == .none and kindAt("/new/old") == .directory and kindAt("/new/in") == .file);
+    {
+        const roots = try rootsOf(&a);
+        defer gpa.free(roots);
+        try expectEqualStrings("/new=/new;", roots);
+    }
+    while (vfs.reapGone() != 0) {}
+    try expectEqual(before + 1, vfs.slotsInUse());
+
+    // A mount with a way to be taken apart is detached as a bind is.
+    var tmp: DirFs = undefined;
+    tmp.init();
+    defer tmp.deinit();
+    tmp.count.lasting = true;
+    try vfs.mkdir("/new/sub/t");
+    try vfs.mountOwned("/new/sub", tmp.fs(), .{}, &binds_release);
+    try expectError(error.NotMounted, vfs.unbind("/new/sub", false));
+    binds_freed = 0;
+    try vfs.unbind("/new/sub", true);
+    while (vfs.reapGone() != 0) {}
+    try expectEqual(@as(usize, 1), binds_freed);
+    try expect(kindAt("/new/sub/t") == .directory);
+
+    // On itself (`pivot_root(".", ".")`): nothing is made, and the table
+    // holds the new root alone at once.
+    var b: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &b));
+    binds_table = &b;
+    try vfs.bind(gpa, "/new", "/new", false);
+    try vfs.pivot(gpa, "/", "/new", "/new");
+    {
+        const roots = try rootsOf(&b);
+        defer gpa.free(roots);
+        try expectEqualStrings("/new=/new;", roots);
+    }
+    try expectEqual(before + 2, vfs.slotsInUse());
+
+    // The tables gone: nothing of theirs is left, and the machine's is
+    // as it was.
+    binds_table = vfs.machineTable();
+    vfs.dropTable(&a);
+    vfs.dropTable(&b);
+    while (vfs.reapGone() != 0) {}
+    try expectEqual(before, vfs.slotsInUse());
+    try expect(kindAt("/vol/f") == .file and kindAt("/new/in") == .file);
+    try expectEqual(@as(usize, 0), vfs.heldIn("/new"));
 }

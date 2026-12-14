@@ -1740,15 +1740,20 @@ fn views() TestError!void {
     try expectFootprint(memory);
 }
 
-/// Views that move from ring 3 (`chroot`, `pivot_root`, `myos_view_move`),
-/// two copies at once; nothing left behind.
+/// A root of its own from ring 3 (`chroot`, `pivot_root`,
+/// `myos_view_move`), two copies at once; nothing left behind, the
+/// mounts they made (the new root's, the old root's at `put_old`) taken
+/// apart once their processes ended.
 fn viewMoves() TestError!void {
+    const slots = root.kernel.vfs.slotsInUse();
     _ = helpers.runProgram("/test/moves"); // warm up: the heap may grow
+    try mountsGone(slots);
     const memory = helpers.footprint();
     const code = helpers.runProgram("/test/moves") orelse return error.Failed;
     if (code != 0) report("/test/moves failed check", code);
     try check(code == 0);
     try check(helpers.runPair("/test/moves"));
+    try mountsGone(slots);
     try expectFootprint(memory);
 }
 
@@ -2428,28 +2433,51 @@ fn viewMounts() TestError!void {
     try check(!vfs.goneWaiting());
 }
 
-/// Binds, remounts, moves and `unshare(CLONE_NEWNS)` (`/test/binds`): the
-/// calls `unshare -m` and `mount` of util-linux make, and those `bwrap`
-/// makes before its `pivot_root`, each in a process with a mount table
-/// of its own, seen by no other. The processes end with their binds
-/// mounted, one of them detached under a working directory: with no
-/// call made (the kernel's thread takes them apart, waited for a second
-/// at most), no slot of the table is left taken, none waits, and no
-/// directory is left held by a bind.
+/// Binds, remounts, moves, `unshare(CLONE_NEWNS)`, `pivot_root`,
+/// `chroot` and `mount -t tmpfs` (`/test/binds`): the calls `unshare -m`
+/// and `mount` of util-linux make, and `bwrap`'s whole sequence, each in
+/// a process with a mount table of its own, seen by no other. The
+/// processes end with their mounts mounted (binds, one of them detached
+/// under a working directory; filesystems in memory with files in them;
+/// a base a second `pivot_root` left behind): with no call made (the
+/// kernel's thread takes them apart, waited for a second at most), no
+/// slot of the table is left taken, none waits, no directory is left
+/// held, no filesystem in memory is left, and the memory is what it was.
 fn bindMounts() TestError!void {
     const vfs = root.kernel.vfs;
-    const timer = root.kernel.timer;
+    const tmpfs = root.kernel.fs.tmpfs;
     const before = vfs.slotsInUse();
     const held_before = vfs.dirs.count();
+    try check(tmpfs.mountedCount() == 0);
+    // Warm up: the heap may grow, and the thread that takes mounts apart
+    // is made with the first of them.
+    const first = helpers.runProgram("/test/binds") orelse return error.Failed;
+    if (first != 0) report("/test/binds failed check", first);
+    try check(first == 0);
+    try mountsGone(before);
+    const memory = helpers.footprint();
     const code = helpers.runProgram("/test/binds") orelse return error.Failed;
     if (code != 0) report("/test/binds failed check", code);
     try check(code == 0);
+    try mountsGone(before);
+    try check(vfs.dirs.count() == held_before);
+    try expectFootprint(memory);
+}
+
+/// The mounts of views that ended are taken apart (waited for, a second
+/// at most): `before` slots of the table are taken as before them, none
+/// waits, and no filesystem in memory of a `mount -t tmpfs` is left.
+fn mountsGone(before: usize) TestError!void {
+    const vfs = root.kernel.vfs;
+    const tmpfs = root.kernel.fs.tmpfs;
+    const timer = root.kernel.timer;
     var waited: usize = 0;
-    while ((vfs.slotsInUse() != before or vfs.goneWaiting()) and waited < 1000) : (waited += 10) timer.sleepMs(10);
-    if (vfs.slotsInUse() != before) report("mount slots left by binds", vfs.slotsInUse() - before);
+    while ((vfs.slotsInUse() != before or vfs.goneWaiting() or tmpfs.mountedCount() != 0) and waited < 1000) : (waited += 10) timer.sleepMs(10);
+    if (vfs.slotsInUse() != before) report("mount slots left by views", vfs.slotsInUse() -% before);
+    if (tmpfs.mountedCount() != 0) report("filesystems in memory left by views", tmpfs.mountedCount());
     try check(vfs.slotsInUse() == before);
     try check(!vfs.goneWaiting());
-    try check(vfs.dirs.count() == held_before);
+    try check(tmpfs.mountedCount() == 0);
 }
 
 /// `select`, `pselect6` and `ppoll` from ring 3: the sets and what is
@@ -5779,7 +5807,7 @@ fn runCases() noreturn {
         .{ .name = "open with O_CREAT that finds the file made by another opens it with what any open of it asks (ring 3)", .func = lostCreateChecked },
         .{ .name = "mounts: the table full beside the boot's, one more refused, each walked into, unmounted in another order, memory as before", .func = mountTableFull },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
-        .{ .name = "views that move: chroot, pivot_root and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },
+        .{ .name = "a root of its own: chroot, pivot_root with Linux's rules and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },
         .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, bound only if the view lists them, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
@@ -5873,7 +5901,7 @@ fn runCases() noreturn {
         .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again, a disk written only when not in use (ring 3)", .func = deviceNodes },
         .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, the disks of /sys/block, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
         .{ .name = "a mount table for each view: two views mounting at one place see their own, EBUSY under a held directory, twenty in one view, the machine's unmounted in a view alone, a volume closed when its view ends, read-only, nodev, noexec and nosuid per mount, nothing left once the views end (ring 3)", .func = viewMounts },
-        .{ .name = "binds, remounts and moves in a mount table of the caller's own: unshare -m and mount's calls, bwrap's before its pivot_root, clone with CLONE_NEWNS, seen by no other process, nothing left once the processes end (ring 3)", .func = bindMounts },
+        .{ .name = "mounts in a table of the caller's own: unshare -m and mount's calls, bwrap's whole sequence with a tmpfs as its base and both its pivot_roots, unshare -m and chroot, mount -t tmpfs with its options, clone with CLONE_NEWNS, seen by no other process; no mount, no memory and no held directory left once the processes end (ring 3)", .func = bindMounts },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },

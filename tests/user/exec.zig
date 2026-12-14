@@ -334,6 +334,42 @@ pub fn main() noreturn {
     }
     expect(wait4(tpid, &status) == tpid and exitCode(status) == 45, 12);
 
+    // execve while the other thread is ending by itself: `execve` waits
+    // for it whichever way it goes, at every distance between the two.
+    var round: u64 = 0;
+    while (round < 400) : (round += 1) {
+        const rpid = lib.syscall(Sys.fork, 0, 0, 0);
+        if (rpid == 0) {
+            const flags = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000; // a thread
+            const top = @intFromPtr(&spin_stack) + spin_stack.len;
+            const t = asm volatile (
+                \\ mov $56, %%eax
+                \\ syscall
+                \\ test %%rax, %%rax
+                \\ jnz 1f
+                \\2:
+                \\ pause
+                \\ dec %%r9
+                \\ jns 2b
+                \\ mov $60, %%eax
+                \\ xor %%edi, %%edi
+                \\ syscall
+                \\1:
+                : [ret] "={rax}" (-> u64),
+                : [flags] "{rdi}" (@as(u64, flags)),
+                  [stack] "{rsi}" (top),
+                  [ptid] "{rdx}" (@as(u64, 0)),
+                  [ctid] "{r10}" (@as(u64, 0)),
+                  [tls] "{r8}" (@as(u64, 0)),
+                  [spins] "{r9}" (round * 16),
+                : .{ .rcx = true, .r11 = true, .memory = true });
+            if (lib.isError(t)) lib.exit(103);
+            _ = execve("/test/exec", &.{ "exec", "threads", null }, &.{null});
+            lib.exit(104);
+        }
+        expect(wait4(rpid, &status) == rpid and exitCode(status) == 45, 13);
+    }
+
     // A memory limit raised to "unlimited" (as `sudo` raises it before
     // it runs a command): the next program is loaded all the same.
     const upid = lib.syscall(Sys.fork, 0, 0, 0);

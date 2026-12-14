@@ -68,6 +68,7 @@ const clock = @import("clock.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 const vfs = @import("vfs.zig");
+const kview = @import("view.zig");
 const devices = @import("devices.zig");
 const block_registry = @import("block/registry.zig");
 const Partition = @import("block/partition.zig").Partition;
@@ -407,8 +408,13 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
     const Out = struct {
         list: std.ArrayList(u8) = .empty,
         info: bool,
+        view: ?*const kview.View,
 
         fn mount(o: *@This(), m: *const vfs.MountLine) error{OutOfMemory}!void {
+            // As the process's root shows it (`chroot`, `pivot_root`): a
+            // mount that is not at or below the root is not told, as on
+            // Linux.
+            const path = kview.shownOf(o.view, m.path, &.{}) orelse return;
             const mode = if (m.read_only) "ro" else "rw";
             // The mount's own flags, in Linux's order (`show_mnt_opts`).
             var opts_buf: [32]u8 = undefined;
@@ -425,13 +431,13 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
                 // The root is the mount's own directory in its filesystem:
                 // a bind's is the directory it shows (`vfs.bind`).
                 const fs_mode = if (m.fs_read_only) "ro" else "rw";
-                try o.list.print(heap.allocator, "{d} {d} {d}:{d} {s} {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.root, m.path, mode, opts, m.kind, source, fs_mode });
+                try o.list.print(heap.allocator, "{d} {d} {d}:{d} {s} {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.root, path, mode, opts, m.kind, source, fs_mode });
             } else {
-                try o.list.print(heap.allocator, "{s} {s} {s} {s}{s},relatime 0 0\n", .{ source, m.path, m.kind, mode, opts });
+                try o.list.print(heap.allocator, "{s} {s} {s} {s}{s},relatime 0 0\n", .{ source, path, m.kind, mode, opts });
             }
         }
     };
-    var out: Out = .{ .info = info };
+    var out: Out = .{ .info = info, .view = @atomicLoad(?*kview.View, &p.view, .acquire) };
     errdefer out.list.deinit(heap.allocator);
     try vfs.eachMountIn(proc.mountTableOf(p), &out, Out.mount);
     return out.list.toOwnedSlice(heap.allocator);

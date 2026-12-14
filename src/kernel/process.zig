@@ -1820,6 +1820,9 @@ pub fn exitThread(code: u64) noreturn {
         const last = p.thread_count == 1;
         if (!last and !p.killed.load(.acquire)) {
             unlinkThread(p, me);
+            // An `execve` or an `exit` of another thread may wait for this
+            // one to be gone, and it goes by itself here.
+            _ = p.threads_gone.wakeAll();
             tree_lock.drop();
             thread.exit();
         }
@@ -2598,7 +2601,7 @@ fn callerView() ?*kview.View {
 /// shows its paths.
 pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
     const view = v orelse return null;
-    return .{ .ctx = view, .moves = view.moves, .allows = struct {
+    return .{ .ctx = view, .root = view.root, .allows = struct {
         fn f(ctx: *const anyopaque, path: []const u8) bool {
             return kview.sees(@ptrCast(@alignCast(ctx)), path);
         }
@@ -2789,7 +2792,7 @@ pub fn setView(p: *Process, paths: []const []const u8, nosuid: bool) kview.Error
     if (old) |o| kview.release(o);
 }
 
-/// Give `p` the view `new`, made from `old` (`view.move`: one that moves),
+/// Give `p` the view `new`, made from `old` (`view.rooted`, `view.unshared`),
 /// if `old` is still its view; false, and `new` let go of, if another
 /// thread changed it meanwhile (the caller makes it again from the one
 /// there now).

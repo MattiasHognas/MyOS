@@ -55,9 +55,9 @@ test {
     std.testing.refAllDecls(@import("netgrant_test.zig"));
     std.testing.refAllDecls(@import("rtnetlink_test.zig"));
     std.testing.refAllDecls(@import("viewids_test.zig"));
+    std.testing.refAllDecls(@import("tmpfs_options_test.zig"));
     std.testing.refAllDecls(@import("cred_test.zig"));
     std.testing.refAllDecls(@import("scm_creds_test.zig"));
-    std.testing.refAllDecls(@import("viewmoves_test.zig"));
     std.testing.refAllDecls(@import("block_test.zig"));
     std.testing.refAllDecls(@import("gpt_test.zig"));
     std.testing.refAllDecls(@import("disk_layout_test.zig"));

@@ -1940,6 +1940,33 @@ read both as where the code and the data came to lie (the change adds
 2 KiB of counts to the kernel's data), not as work added or taken
 away.
 
+A root of its own and `pivot_root` on the caller's table (2026-12-14):
+the pairs of a view that moved are gone, a view has one root
+(`view.View.root`), and a walk in a view with none reads what it read
+before (the walk looks at the root's length where it looked at the
+pairs' count). `mount -t tmpfs` adds nothing to a walk: an instance's
+lock where `/tmp`'s one lock was. Measured against the tree before it,
+`tools/bench/run.sh --myos-only --only native_` and `--only overlay_`,
+three runs each, the trees taken in turn, median ns of each run,
+before → after: `native_stat` one copy 367, 369, 365 → 362, 362, 369;
+two copies 381, 378, 377 → 381, 381, 379; four copies 407, 403, 404 →
+408, 409, 403; `native_lookup` one copy 405, 404, 399 → 396, 396, 396;
+two copies 394, 392, 392 → 389, 387, 384; four copies 406, 404, 402 →
+399, 399, 396; `native_tree_walk` 422, 420, 418 → 416, 443, 413;
+`overlay_lookup` one copy 942, 943, 934 → 938, 938, 948; two copies
+660, 663, 653 → 650, 663, 647; four copies 1858, 1841, 1847 → 1850,
+1868, 1900; `overlay_tree_walk` 505, 498, 498 → 502, 500, 499.
+`native_lookup` is 6 to 8 ns (2%) faster in every run. The one
+`native_tree_walk` of 443 was the machine (other work ran on it): two
+more runs gave 413 and 409. `overlay_lookup` with four copies is not:
+four more runs of the change gave 1871, 1879, 1847, 1856 and two more
+of the tree before it 1827, 1827, so it is some 25 ns (1.5%) slower,
+on the one line where four copies meet at a lock (two copies take 650
+ns, four 1850). No line of that path changed and no view is in it, so
+I read it as where the kernel's data came to lie, as the 2% the other
+way; I have not found which data. The rest is within what the runs of
+one tree differ by.
+
 ## The framebuffer, write-combining
 
 Since 2026-12-13 the kernel maps the framebuffer write-combining through

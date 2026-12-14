@@ -8,18 +8,19 @@
 //! process can only narrow its own (`narrow`): never see more than it did
 //! (`docs/design-beyond-linux.md`, decision 1; Plan 9's namespaces).
 //!
-//! A view can also move: show a directory as `/`, and others at other
-//! places over it (`moves`, `viewmoves.zig`: pairs of a path shown and
-//! the path it is), as `chroot`, `pivot_root` and a container's root do,
-//! and a launcher's `myos_view_move`. A process in it names shown paths;
-//! the kernel keeps the paths they are (a working directory, an open
-//! directory's path, a view's paths) and shows them back as the view
-//! shows them (`shownOf`). The moves only say what a name means: what a
-//! process reaches is still the view's paths, made from the old view's
-//! (`viewmoves.kept`), so a view that moves never reaches more than the
-//! one it was made from. A view narrowed from one that moves has its
-//! moves, and its paths are given as shown ones (`syscall.zig` makes
-//! them the paths they are).
+//! A view can also have a root: a directory it shows as `/` (`root`, the
+//! path it is in the one tree of mounts), as `chroot` and `pivot_root`
+//! make one, and a launcher's `myos_view_move`. A process in it names
+//! paths from that directory; the kernel keeps the paths they are (a
+//! working directory, an open directory's path, a view's paths) and
+//! shows them back from the root (`shownOf`). The root only says what a
+//! name means: what a process reaches is still the view's paths, made
+//! from the old view's (`keptUnder`), so a view with a root never
+//! reaches more than the one it was made from. A view narrowed from one
+//! with a root has that root, and its paths are given from it
+//! (`syscall.zig` makes them the paths they are). What is shown at other
+//! places below the root is mounted there (`vfs.bind`), in the view's
+//! own mount table.
 //!
 //! Every path a process gives is looked at after `..` is resolved, at
 //! every symbolic link on the way and at its end (`syscall.Path`,
@@ -41,7 +42,8 @@
 //! walk asks them of every name whatever is mounted there.
 //!
 //! A view is never changed once made, but for that: which table it sees,
-//! and the table's members. A narrower one keeps the one it narrowed
+//! and the table's members (and `stacked`, which one `umount2` after
+//! `pivot_root(".", ".")` takes). A narrower one keeps the one it narrowed
 //! (`parent`), so that a thread still looking at the old one in the
 //! middle of a system call is safe without a lock (and so is a table an
 //! ancestor owns): views go when the process does.
@@ -52,23 +54,33 @@ const heap = @import("heap.zig");
 const vfs = @import("vfs.zig");
 const mounttable = vfs.mounttable;
 const viewids = @import("viewids.zig");
-pub const viewmoves = @import("viewmoves.zig");
+/// A pair of `myos_view_move`: a path shown, and the path it is.
+pub const Move = struct {
+    shown: []const u8,
+    real: []const u8,
+};
 
-pub const Move = viewmoves.Move;
+/// The most pairs `myos_view_move` takes.
+pub const MOVES_MAX = 16;
 
 /// What a process may name: the paths it sees and the abstract socket
 /// names, narrowed from its parent's view.
 pub const View = struct {
     refs: std.atomic.Value(u32) = .init(1),
     /// Normalized absolute paths, none ending in `/` (but `/` itself),
-    /// as the paths they are (not as a view that moves shows them).
+    /// as the paths they are (not from the view's root).
     prefixes: []const []const u8,
-    /// Where it shows its paths (`viewmoves.zig`); none: each where it
-    /// is. A view narrowed from this one has these too, kept by `parent`
-    /// or its own (`moves_storage`, `moves_list`).
-    moves: []const Move = &.{},
-    moves_storage: []u8 = &.{},
-    moves_list: []Move = &.{},
+    /// The directory it shows as `/`, as the path it is; empty: the
+    /// tree's own. A view narrowed from this one has it too, kept by
+    /// `parent` or its own (`root_storage`).
+    root: []const u8 = "",
+    root_storage: []u8 = &.{},
+    /// The root a `pivot_root` took the place of is still mounted on
+    /// top of this one, at the same place (`pivot_root(".", ".")`),
+    /// until an `umount2` takes it away (`takeStacked`). Nothing is
+    /// seen of it: a walk from the root does not go into what is
+    /// mounted on the root itself, as on Linux.
+    stacked: std.atomic.Value(bool) = .init(false),
     /// The view it narrowed, kept while this one is (see the top).
     parent: ?*View = null,
     /// What `prefixes` is kept in; empty for a view that has its
@@ -183,7 +195,7 @@ pub fn narrow(old: ?*View, paths: []const []const u8) Error!*View {
         at += p.len;
     }
     if (old) |o| retain(o);
-    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old) };
+    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old) };
     v.owner = .init(ownerOf(old));
     return v;
 }
@@ -241,7 +253,7 @@ pub fn narrowNames(old: ?*View, prefixes: []const []const u8) Error!*View {
         .storage = &.{},
         .list = &.{},
         .ids = if (old) |o| o.ids else .{},
-        .moves = if (old) |o| o.moves else &.{},
+        .root = if (old) |o| o.root else "",
         .names = list,
         .nosuid = noSuid(old),
         .names_storage = storage,
@@ -262,56 +274,43 @@ pub fn narrowIds(old: ?*View, users: []const u32, groups: []const u32, now: view
     const v = try heap.allocator.create(View);
     if (old) |o| retain(o);
     // The paths are `old`'s, kept by it while this view keeps it.
-    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old) };
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old) };
     v.owner = .init(ownerOf(old));
     return v;
 }
 
-/// A view made from `old` (null: everything) that shows its paths by
-/// `moves` (`viewmoves.zig`; each with a path it is, links followed, and
-/// one of them at `/`), with the users, groups and abstract names of
-/// `old`. What it reaches is what `old` reached of what the moves show
-/// (`viewmoves.kept`); with `strict`, `error.Wider` if a move shows
-/// anything `old` does not reach all of (`myos_view_move`; `chroot` and
-/// `pivot_root` keep what they can). A view of its own, narrowed from
-/// `old` (for `reaches`), and keeps `old`.
-pub fn move(old: ?*View, moves: []const Move, strict: bool) Error!*View {
-    if (moves.len > viewmoves.MAX) return error.Wider;
-    const old_paths: ?[]const []const u8 = if (old) |o| o.prefixes else null;
-    var moves_bytes: usize = 0;
-    for (moves) |m| {
-        if (strict and !covers(old, m.real)) return error.Wider;
-        moves_bytes += m.shown.len + m.real.len;
-    }
-    // What it reaches, as slices of `old`'s paths and the moves' first.
-    const kept_buf = try heap.allocator.alloc([]const u8, (if (old_paths) |p| p.len else 0) + moves.len);
+/// A view made from `old` (null: everything) whose root is the directory
+/// `root` (the path it is, links followed; `/`: the tree's own), with
+/// the users, groups and abstract names of `old`. What it reaches is
+/// what `old` reached of what is at or below the root (`keptUnder`);
+/// with `strict`, `error.Wider` if `old` does not reach all of the root
+/// (`myos_view_move`; `chroot` and `pivot_root` keep what they can). A
+/// view of its own, narrowed from `old` (for `reaches`), and keeps
+/// `old`. With `own_table`, its mount table is its own from the start, a
+/// copy of the one `old` saw (`pivot_root`, which changed that one for
+/// it); with `stacked`, the root it took the place of is still on top
+/// of it (`View.stacked`).
+pub fn rooted(old: ?*View, root: []const u8, strict: bool, own_table: bool, stacked: bool) Error!*View {
+    if (strict and !covers(old, root)) return error.Wider;
+    const old_paths: []const []const u8 = if (old) |o| o.prefixes else &everything;
+    // What it reaches, as slices of `old`'s paths and the root first.
+    const kept_buf = try heap.allocator.alloc([]const u8, old_paths.len + 1);
     defer heap.allocator.free(kept_buf);
-    const kept = kept_buf[0..viewmoves.kept(old_paths, moves, kept_buf)];
+    const kept = kept_buf[0..keptUnder(old_paths, root, kept_buf)];
     var bytes: usize = 0;
     for (kept) |p| bytes += p.len;
     const storage = try heap.allocator.alloc(u8, bytes);
     errdefer heap.allocator.free(storage);
     const list = try heap.allocator.alloc([]const u8, kept.len);
     errdefer heap.allocator.free(list);
-    const moves_storage = try heap.allocator.alloc(u8, moves_bytes);
-    errdefer heap.allocator.free(moves_storage);
-    const moves_list = try heap.allocator.alloc(Move, moves.len);
-    errdefer heap.allocator.free(moves_list);
+    const root_storage = try heap.allocator.dupe(u8, if (root.len == 1) "" else root);
+    errdefer heap.allocator.free(root_storage);
     const v = try heap.allocator.create(View);
     var at: usize = 0;
     for (kept, 0..) |p, i| {
         @memcpy(storage[at..][0..p.len], p);
         list[i] = storage[at..][0..p.len];
         at += p.len;
-    }
-    at = 0;
-    for (moves, 0..) |m, i| {
-        @memcpy(moves_storage[at..][0..m.shown.len], m.shown);
-        moves_list[i].shown = moves_storage[at..][0..m.shown.len];
-        at += m.shown.len;
-        @memcpy(moves_storage[at..][0..m.real.len], m.real);
-        moves_list[i].real = moves_storage[at..][0..m.real.len];
-        at += m.real.len;
     }
     if (old) |o| retain(o);
     v.* = .{
@@ -321,28 +320,106 @@ pub fn move(old: ?*View, moves: []const Move, strict: bool) Error!*View {
         .list = list,
         .ids = if (old) |o| o.ids else .{},
         .names = if (old) |o| o.names else null,
-        .moves = moves_list,
-        .moves_storage = moves_storage,
-        .moves_list = moves_list,
+        .root = root_storage,
+        .root_storage = root_storage,
         .nosuid = noSuid(old),
     };
+    v.stacked = .init(stacked);
     v.owner = .init(ownerOf(old));
+    if (own_table) ownTable(v);
     return v;
 }
 
-/// Whether `v` shows its paths at other places (`move`).
-pub fn isMoving(v: ?*const View) bool {
-    const view = v orelse return false;
-    return view.moves.len != 0;
+/// The paths a process in a view with the root `root` may reach, made
+/// from a view that let it reach `old`: what is under both, so that a
+/// view with a root never reaches more than the one it was made from.
+/// Into `out`, which has room for one more than `old`; slices of `old`
+/// and `root`. Its length.
+pub fn keptUnder(old: []const []const u8, root: []const u8, out: [][]const u8) usize {
+    var n: usize = 0;
+    for (old) |p| {
+        if (within(p, root)) {
+            out[n] = p;
+            n += 1;
+        }
+    }
+    for (old) |p| {
+        if (!within(root, p)) continue;
+        for (out[0..n]) |q| {
+            if (std.mem.eql(u8, q, root)) break;
+        } else {
+            out[n] = root;
+            n += 1;
+        }
+        break;
+    }
+    return n;
 }
 
-/// The path `real` (a path it is) as a process with view `v` names it,
-/// in `out`: itself in a view that does not move; null if the view shows
-/// nothing at or above it, or it does not fit.
+/// Whether `v` has a root of its own (`rooted`): the paths its processes
+/// give and are given are from it.
+pub fn isMoving(v: ?*const View) bool {
+    const view = v orelse return false;
+    return view.root.len != 0;
+}
+
+/// The root of `v`, as the path it is: `/` for a view with none.
+pub fn rootOf(v: ?*const View) []const u8 {
+    const view = v orelse return "/";
+    return if (view.root.len == 0) "/" else view.root;
+}
+
+/// The path `real` (a path it is) as a process with view `v` names it:
+/// itself in a view with no root, else what follows the root (a part of
+/// `real`, or `/`); null if it is not at or below the root. (`out` is
+/// not written: what comes back is never longer than `real`.)
 pub fn shownOf(v: ?*const View, real: []const u8, out: []u8) ?[]const u8 {
+    _ = out;
     const view = v orelse return real;
-    if (view.moves.len == 0) return real;
-    return viewmoves.toShown(view.moves, real, out);
+    if (view.root.len == 0) return real;
+    if (!within(real, view.root)) return null;
+    return if (real.len == view.root.len) "/" else real[view.root.len..];
+}
+
+/// The path a process with view `v` names `shown` (absolute, plain) as
+/// the path it is, in `out`: itself in a view with no root (not copied);
+/// null if it does not fit.
+pub fn realOf(v: ?*const View, shown: []const u8, out: []u8) ?[]const u8 {
+    const view = v orelse return shown;
+    const root = view.root;
+    if (root.len == 0) return shown;
+    const rest = if (shown.len == 1) "" else shown;
+    if (root.len + rest.len > out.len) return null;
+    // (`shown` may be in `out`: moved before the root is written.)
+    std.mem.copyBackwards(u8, out[root.len..][0..rest.len], rest);
+    @memcpy(out[0..root.len], root);
+    return out[0 .. root.len + rest.len];
+}
+
+/// Whether the root `v` took the place of is still mounted on top of it
+/// (`View.stacked`).
+pub fn isStacked(v: ?*const View) bool {
+    const view = v orelse return false;
+    return view.stacked.load(.acquire);
+}
+
+/// That root taken away (`umount2`): false if another took it first, or
+/// there is none.
+pub fn takeStacked(v: ?*View) bool {
+    const view = v orelse return false;
+    return view.stacked.swap(false, .acq_rel);
+}
+
+/// `v` was left by a process for a view made from it with a table of its
+/// own (`pivot_root`): if no process and no other view has `v` any more
+/// (only the new view keeps it, as the one it was made from), its own
+/// table is given up now, so that a mount only it still held goes when
+/// the new view lets go of it, not when the new view ends.
+pub fn leftFor(v: ?*View, new: *const View) void {
+    const view = v orelse return;
+    if (new.parent != view or view.owner.load(.acquire) != view) return;
+    if (view.refs.load(.acquire) != 1) return;
+    if (view.table.counted) vfs.dropTable(&view.table);
 }
 
 /// Whether set-user-ID and set-group-ID bits count for nothing in a
@@ -417,7 +494,7 @@ pub fn limitOf(v: ?*const View) ?*const View {
 pub fn unshared(old: ?*View) error{OutOfMemory}!*View {
     const v = try heap.allocator.create(View);
     if (old) |o| retain(o);
-    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old), .plain = true };
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old), .plain = true };
     v.owner = .init(ownerOf(old));
     ownTable(v);
     return v;
@@ -451,8 +528,7 @@ pub fn release(v: *View) void {
         heap.allocator.free(one.list);
         heap.allocator.free(one.names_storage);
         heap.allocator.free(one.names_list);
-        heap.allocator.free(one.moves_storage);
-        heap.allocator.free(one.moves_list);
+        heap.allocator.free(one.root_storage);
         heap.allocator.destroy(one);
     }
 }

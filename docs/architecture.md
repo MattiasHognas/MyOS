@@ -468,8 +468,9 @@ bits and owner, for the walks that are checked by them (`dirattrs.zig`).
 Lookups in it take no lock; every change of a
 name goes through the VFS, which removes the entries it changes. A
 process's view is asked of each path the walk reaches, before the cache
-is; in a view that moves, the path is made the path it is before each
-pass of the walk, and a link's target is read where the view shows it.
+is; in a view with a root of its own (`chroot`, `pivot_root`), the path
+is put below that root before each pass of the walk, and a link's
+target is read from it.
 A directory a process holds (a descriptor of it, its working directory)
 is an object of the VFS's, not the text it was opened by (`dirs.zig`,
 `vfs.Dir`; Linux's pinned dentry): the VFS, which every change of a name
@@ -539,7 +540,8 @@ it, which is what bash's `<(...)` hands a program as `/dev/fd/63`.
 Read: `src/kernel/vfs.zig`, `dirs.zig`, and for each part:
 
 - the initrd: `src/kernel/fs/tarfs.zig`, its archive format `fs/tar.zig`;
-- `/tmp`: `fs/ramfs.zig`, `fs/tmpfs.zig`;
+- `/tmp`, and each `mount -t tmpfs` (a filesystem of its own, with
+  Linux's options: `fs/tmpfs_options.zig`): `fs/ramfs.zig`, `fs/tmpfs.zig`;
 - FAT32: the volume code in `fs/fat32.zig` (read, and written in an order
   that keeps a crash to the file changed; no kernel dependencies, tested on
   the host with `tools/mkfat`'s images, `fsck.fat` and every crash state of
@@ -685,15 +687,17 @@ protocol, tested on the host and with packetdrill scripts),
 **Views and rights.** What a process may name and do is narrowed, never
 widened: a view lists the paths and the abstract socket names it sees,
 each descriptor carries what may be done with it, and a socket carries
-its network grant. Denials are errors, never a signal. A view can also
-move: show a directory as `/` and others at other places (pairs of a
-path shown and the path it is, as a mount namespace's mounts), made by
-`chroot`, `pivot_root` and `myos_view_move` on the caller's view only.
-Paths are made plain and links read where the view shows them, the walk
-goes by the paths they are, and what is shown back (`getcwd`,
-`/proc/self/exe`) is said in the view's terms; what a process reaches
-is still the view's paths, so a move never widens. Read:
-`src/kernel/view.zig`, `viewmoves.zig`, `process.zig` (`Rights`),
+its network grant. Denials are errors, never a signal. A view also has
+a root and a mount table: `chroot` makes a directory the root, as
+Linux's (the process's root, no mount), `pivot_root` makes a mount the
+root and puts the old root's mounts below it, with Linux's rules, and
+what is seen elsewhere than where it is is a mount in the view's table
+(`mount` with `MS_BIND`, a `tmpfs` of its own). Paths are made plain and
+links read from the root, the kernel keeps the paths they are, and what
+is shown back (`getcwd`, `/proc/self/exe`, `/proc/self/mountinfo`) is
+said from the root; what a process reaches is still the view's paths,
+so a root never widens. Read:
+`src/kernel/view.zig`, `mounttable.zig`, `process.zig` (`Rights`),
 [beyond Linux](design-beyond-linux.md) (decision 1).
 
 **Diagnostics.** Log levels, assertions per subsystem, symbolized

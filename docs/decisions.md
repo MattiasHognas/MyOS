@@ -1211,7 +1211,7 @@ A decision that is changed is changed here too, with the date and why.
   sees the table of the view it was made from (or the machine's) until
   a process in it mounts or unmounts, and then a copy of its own
   (`view.ownTable`), as an `unshare(CLONE_NEWNS)` made on demand. So a
-  view no one mounts in costs nothing, a `chroot` (a view that moves)
+  view no one mounts in costs nothing, a `chroot` (a view with a root)
   sees what the machine mounts after it as on Linux, where it shares
   the namespace, and what a view mounts is seen there (and in views
   made from it after) and nowhere else. A walk goes into a mount only
@@ -1295,26 +1295,55 @@ A decision that is changed is changed here too, with the date and why.
     holds while it stays mounted, and a remount that only said yes
     would let `fsck` run on a volume being written. `EBUSY`, which is
     what Linux says when it cannot make one read-only now.
-- **A view that moves is pairs of a path shown and the path it is, and
-  the paths stay the ones they are inside the kernel** (2026-12-07): a
-  shown path goes by the pair whose shown path is the longest at or above
-  it (of pairs at one place, the last: what is mounted on top), as a mount
-  namespace's mounts (`viewmoves.zig`). It is made plain where it is
-  shown, so `..` stays at the view's root, and the walk makes it the path
-  it is before each pass, reading a link's target where the view shows
-  it (`vfs.walk`, `Allowed.moves`). A working directory, an open
-  directory's path and a view's paths are kept as the paths they are, and
-  shown back by the pair whose path is the longest above them, whatever
-  is shown over them since (as Linux's `d_path`). So what a process
-  reaches is decided as before, by the view's paths, which a move only
-  narrows (`viewmoves.kept`): a move says what a name means, never what
-  may be reached. Chosen over a walk that starts at the view's root's
-  entry (`Walk.begin`) because the calls after the walk take paths, and
-  would all have had to learn the view's root; the cost is the names of
-  the moved place, walked on each pass. `chroot` and `pivot_root` keep
-  Linux's `EPERM` without its capability (`CAP_SYS_CHROOT`,
-  `CAP_SYS_ADMIN`) and act on the caller's view only (an unshared mount
-  namespace); `myos_view_move` narrows for anyone.
+- **A root of its own is a directory the view keeps, and the paths stay
+  the ones they are inside the kernel** (2026-12-14; before it, from
+  2026-12-07, a view that moved was pairs of a path shown and the path
+  it is, in a file of their own): a view has a root (`view.View.root`,
+  the path it is), a path a process gives is a path below it, `..`
+  stays at it, a link's target is read from it (`vfs.walk`,
+  `Allowed.root`), and a path shown back (`getcwd`, `/proc/self/exe`,
+  `/proc/self/mountinfo`, `AT_EXECFN`) is the path with the root taken
+  off. A working directory, an open directory's path, a mount's path
+  and a view's paths are kept as the paths they are. What is seen
+  elsewhere than where it is is a mount (`vfs.bind`), in the view's
+  mount table, and nothing else: the pairs are gone.
+  - **`chroot` is the process's root and no mount**, as Linux's: the
+    view's root changes, the mount table is the one it was (no copy, no
+    slot of the 32: `dpkg` calls it for every script), mounts below the
+    directory are seen from it and listed from it, the others are out
+    of reach and not listed.
+  - **`pivot_root` changes the table and the root together**: Linux's
+    rules and errors in its order (`vfs.pivotChecked`), then the old
+    root's mount and every mount of it that is not below the new root
+    are mounted again at `put_old` (binds, `vfs.bindOldRoot`), every
+    mount that is not at or below the new root leaves the caller's
+    table, and the caller's view gets the new root. Chosen over a
+    table whose root is a slot at `/` with the old root moved below it,
+    which the task first asked for: every path the kernel keeps (a
+    working directory, an open directory, a view's paths, a program's
+    name) is the path it is, and all of them would have had to change
+    meaning at a pivot, in every process of the table; and a moved
+    mount is a slot more for each of the old root's mounts either way.
+    The cost: the root is the view's, so a pivot acts on the caller
+    alone, as `unshare(CLONE_NEWNS)` before it would make it (VIEW-49).
+  - **`pivot_root(".", ".")` makes no mount**: Linux lays the old root
+    over the new one, where no path from the root goes into it, until
+    `umount2(".", MNT_DETACH)`. A table holds one mount at a path
+    (VIEW-43), so the old root leaves the table at the pivot and the
+    view only keeps that one `umount2` of the root, or of a directory
+    of the old root held open, is to say yes (`view.View.stacked`;
+    VIEW-52).
+  - **A path outside the root is "(unreachable)" and the path**, as
+    Linux says it (`getcwd`, where C libraries make `ENOENT` of it);
+    `/proc/self/exe` of a program outside the root is `ENOENT` still.
+  - **`myos_view_move` is a root and mounts**: the pair at `/` is the
+    view's root (for anyone, only narrowing, marked as below when made
+    without `CAP_SYS_ADMIN`), every other pair is a bind below that
+    root in a table of the caller's own, which needs `CAP_SYS_ADMIN` as
+    `mount` does and a directory to mount on. Before, any user could
+    show any directory it saw anywhere; with the pairs gone that would
+    be a mount by a user, which Linux allows in a user namespace only
+    (there is none here yet).
   - Changed 2026-12-13: a view never grants what Linux denies. A user
     who could move `/etc` (or the loader's directory, `ld.so.preload`,
     `pam.d`) and then run `su` would be user 0, as a `chroot` by anyone
@@ -1331,9 +1360,20 @@ A decision that is changed is changed here too, with the date and why.
     the capability keeps them, as on Linux. Tested from ring 3
     (`/test/setid`). Chosen over refusing the calls to users (a
     launcher of a user's own needs them) and over a check of what was
-    moved (`/etc` is not the only place a set-user-ID program trusts). Where Linux tells a path outside the root (`getcwd`'s
-  "(unreachable)", `/proc/self/exe`), MyOS says `ENOENT`; `pivot_root`'s
-  new root need not be a mount point.
+    moved (`/etc` is not the only place a set-user-ID program trusts).
+- **`mount -t tmpfs` is a filesystem of its own each time, with Linux's
+  limits** (2026-12-14): an instance of `ramfs.zig` with its own lock
+  for each mount (`fs/tmpfs.zig`), in the caller's table, beside the
+  one the kernel mounts at `/tmp`. Its options are read as Linux's
+  `shmem_parse_one` reads them (`fs/tmpfs_options.zig`), an unknown
+  one refused. Without `size=` it may hold half of the machine's
+  memory, and as many files as half its pages, which is what Linux
+  gives and never more; each mount has that limit for itself, as on
+  Linux, so several can together ask for more than there is, and a
+  write then fails with `ENOSPC` when the page allocator has none. Its
+  pages are the machine's, charged to no process yet (VIEW-11). It is taken apart with its mount: by
+  `umount2`, or by the kernel's thread once the view that mounted it
+  has ended and no file of it is open or mapped.
 - **A research session comes before any graphics work** (2026-11-27):
   whose programs run there, what a terminal is, what drives the screen.
 - **Two layers: Linux's access control as ABI, views around it**
