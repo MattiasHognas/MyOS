@@ -19,6 +19,7 @@ const devnode = @import("block/devnode.zig");
 const devices = @import("devices.zig");
 const Special = devices.Special;
 const devtmpfs = @import("fs/devtmpfs.zig");
+const tmpfs = @import("fs/tmpfs.zig");
 const devpts = @import("fs/devpts.zig");
 const proc_fs = @import("fs/proc.zig");
 const sysfs = @import("fs/sysfs.zig");
@@ -242,10 +243,7 @@ const Path = struct {
             if (result) |plain| {
                 inside = kview.within(plain, base);
                 itself = inside and plain.len == base.len;
-                // (In a view that moves, the walk makes the shown path
-                // the path it is: it starts at the directory only if
-                // that is done by the move the directory is shown by.)
-                starts = inside and (!is_shown or kview.viewmoves.sameMove(v.?.moves, text, plain));
+                starts = inside;
             } else |_| {}
             // (Most paths have no `..`: nothing more is read of them.)
             if (!is_shown and handles.len > 1 and std.mem.indexOf(u8, raw, "..") != null) up = vfs.Above.of(d, text, handles, raw, s);
@@ -674,10 +672,7 @@ fn sysView(paths_ptr: u64, count: u64) u64 {
         // `raw` is copied from first.)
         list[i] = if (kview.isMoving(v)) blk: {
             @memcpy(raw[0..plain.len], plain);
-            break :blk vfs.viewmoves.toReal(v.?.moves, raw[0..plain.len], own) catch |e| return switch (e) {
-                error.NameTooLong => err(.NAMETOOLONG),
-                else => err(.PERM),
-            };
+            break :blk kview.realOf(v, raw[0..plain.len], own) orelse return err(.NAMETOOLONG);
         } else plain;
     }
     proc.setView(p, list[0..count], unprivilegedView()) catch |e| return switch (e) {
@@ -748,64 +743,17 @@ fn sysViewNames(names_ptr: u64, count: u64) u64 {
     return 0;
 }
 
-/// How the moves of the caller's view are to change (`changeMoves`).
-const MoveChange = union(enum) {
-    /// `myos_view_move`: these, each with the path it is.
-    given: []const kview.Move,
-    /// `chroot`: the directory that is the root from now on.
-    root: []const u8,
-    /// `pivot_root`: the new root, and where the old one is put (the
-    /// paths they are).
-    pivot: struct { new: []const u8, old: []const u8 },
-    /// `umount2` of a place the view shows by a move (a shown path).
-    without: struct { at: []const u8, detach: bool },
-};
-
-/// Change the moves of the calling process's view (`viewmoves.zig`) as
-/// `change` says: a view of its own made from the one it has, which its
-/// threads and the children it makes from then on have. With `strict`
-/// (`myos_view_move`), `EPERM` for a move that shows anything the view
+/// Give the calling process a view whose root is the directory `root`
+/// (the path it is; `view.rooted`): a view of its own made from the one
+/// it has, which its threads and the children it makes from then on
+/// have. With `strict` (`myos_view_move`), `EPERM` for a root the view
 /// does not reach all of now; else what it reaches stays what it was, of
-/// what the moves show. With `nosuid`, set-ID bits count for nothing in the
-/// new view (`view.markNosuid`). `EINVAL`, `EBUSY` as `viewmoves` says; `ENOMEM`
-/// (more than `viewmoves.MAX` moves too), `ENAMETOOLONG`.
-fn changeMoves(p: *proc.Process, change: MoveChange, strict: bool, nosuid: bool) u64 {
-    const M = kview.viewmoves;
-    // The shown paths made from two (`pivot_root`), and those `toShown`
-    // gives here.
-    const bytes = heap.allocator.alloc(u8, 4 * abi.PATH_MAX) catch return err(.NOMEM);
-    defer heap.allocator.free(bytes);
-    const join = bytes[0 .. 2 * abi.PATH_MAX];
-    const new_shown_buf = bytes[2 * abi.PATH_MAX ..][0..abi.PATH_MAX];
-    const old_shown_buf = bytes[3 * abi.PATH_MAX ..][0..abi.PATH_MAX];
-    var list: [M.MAX]kview.Move = undefined;
+/// what is below the root. With `nosuid`, set-ID bits count for nothing
+/// in the new view (`view.markNosuid`). `ENOMEM`.
+fn changeRoot(p: *proc.Process, top: []const u8, strict: bool, nosuid: bool) u64 {
     while (true) {
         const v = viewNow();
-        const moves: []const kview.Move = if (v) |view| view.moves else &.{};
-        var b: M.Builder = .{ .list = &list, .bytes = join };
-        const made: M.Error!void = switch (change) {
-            .given => |g| blk: {
-                @memcpy(list[0..g.len], g);
-                b.n = g.len;
-                break :blk {};
-            },
-            .root => |r| M.rooted(moves, kview.shownOf(v, r, new_shown_buf), r, &b),
-            .pivot => |pv| blk: {
-                const new_shown = kview.shownOf(v, pv.new, new_shown_buf) orelse break :blk error.Invalid;
-                const old_shown = kview.shownOf(v, pv.old, old_shown_buf) orelse break :blk error.Invalid;
-                // The root itself is no new root (Linux: `EBUSY`).
-                if (new_shown.len == 1) break :blk error.Busy;
-                break :blk M.pivoted(moves, new_shown, pv.new, old_shown, &b);
-            },
-            .without => |w| M.without(moves, w.at, w.detach, &b),
-        };
-        made catch |e| return switch (e) {
-            error.NameTooLong => err(.NAMETOOLONG),
-            error.TooMany => err(.NOMEM),
-            error.Busy => err(.BUSY),
-            error.NotFound, error.Invalid => err(.INVAL),
-        };
-        const new = kview.move(v, b.moves(), strict) catch |e| return switch (e) {
+        const new = kview.rooted(v, top, strict, false, false) catch |e| return switch (e) {
             error.Wider => err(.PERM),
             error.OutOfMemory => err(.NOMEM),
         };
@@ -837,13 +785,15 @@ fn mayNotMove(p: *proc.Process, cap: kcred.Cap) ?u64 {
 }
 
 /// `chroot(path)`: the directory at `path` is the calling process's `/`
-/// from now on (its view moves: `viewmoves.rooted`), and its threads' and
-/// the children's it makes; what was shown below it stays, the rest is
-/// gone. As Linux's: `..` at the new root stays there, links are read
-/// from it, the working directory is left where it is (a path relative
-/// to it, if it is outside, reaches only what the view does);
-/// `EPERM` without `CAP_SYS_CHROOT`; `ENOTDIR`, and the path errors.
-/// It acts on the caller's view only, as in a mount namespace of its own.
+/// from now on (its view's root: `view.rooted`), and its threads' and
+/// the children's it makes. As Linux's, it is the process's root and no
+/// mount: the mount table is the one it was, so what is mounted below
+/// the directory, before or after, is seen from it, and what is mounted
+/// elsewhere is out of reach. `..` at the new root stays there, links
+/// are read from it, the working directory is left where it is (a path
+/// relative to it, if it is outside, reaches only what the view does,
+/// and `getcwd` says it after "(unreachable)"); `EPERM` without
+/// `CAP_SYS_CHROOT`; `ENOTDIR`, and the path errors.
 fn sysChroot(path_ptr: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     var given = switch (Path.from(CWD, path_ptr)) {
@@ -858,21 +808,37 @@ fn sysChroot(path_ptr: u64) u64 {
     }
     if (!perm.mayDir(given.text, &given.walked, perm.MAY_EXEC)) return err(.ACCES);
     if (mayNotMove(p, .sys_chroot)) |e| return e;
-    return changeMoves(p, .{ .root = given.text }, false, false);
+    return changeRoot(p, given.text, false, false);
 }
 
-/// `pivot_root(new_root, put_old)`: the directory `new_root` is the
-/// calling process's `/` from now on, and the old root is shown at
-/// `put_old` (at or below `new_root`), over what is there, until an
-/// `umount2` of it takes it away (`viewmoves.pivoted`); the working
-/// directory, if it was the old root, is the new one. On the caller's view
-/// only, as in a mount namespace of its own. Unlike Linux's, `new_root`
-/// need not be a mount point (a view can show any directory as `/`).
-/// `EPERM` without `CAP_SYS_ADMIN`; `EINVAL` for a `put_old` not at
-/// or below `new_root`, or either not shown by the view; `EBUSY` for
-/// `new_root` the root already; `ENOTDIR`, and the path errors.
+/// `pivot_root(new_root, put_old)`: the mount at `new_root` is the
+/// calling process's root from now on, and the root it had, with what
+/// is mounted in it, is at `put_old` (at or below `new_root`) until an
+/// `umount2` takes it away (`vfs.pivot`: nothing else is left in the
+/// table, so `umount2(put_old, MNT_DETACH)` leaves the new root and what
+/// is mounted in it). The working directory, if it was the old root, is
+/// the new one; one elsewhere in the old root is where that is now,
+/// below `put_old`. With `put_old` the new root itself
+/// (`pivot_root(".", ".")`), the old root is on top of the new one,
+/// where nothing sees it, and `umount2(".", MNT_DETACH)` takes it away
+/// (`unmountStacked`).
+///
+/// Linux's rules and errors, in its order: `EPERM` without
+/// `CAP_SYS_ADMIN`, before a path is read; `ENOTDIR` and the path errors
+/// for either; `EBUSY` for a `new_root` or `put_old` in the mount the
+/// root is in now; `EINVAL` for a `new_root` that is no mount point, a
+/// root now that is none (a `chroot` into a directory), a `put_old` not
+/// at or below `new_root`. `EBUSY` also for a `put_old` below `new_root`
+/// that is a mount point already (mounts are not laid over each other
+/// here). `ENOMEM`; `ENOSPC` when the mount table is full.
+///
+/// The caller's mount table is one of its own from then on (a view made
+/// for it, as `unshare(CLONE_NEWNS)` makes one): a process that shared
+/// the table it had keeps that one as it was, where Linux changes the
+/// root of every process in the namespace.
 fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
+    if (mayNotMove(p, .sys_admin)) |e| return e;
     var new = switch (Path.from(CWD, new_ptr)) {
         .path => |g| g,
         .fail => |e| return e,
@@ -888,59 +854,182 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
         .none => return missing(t.text, &t.walked),
         else => return err(.NOTDIR),
     };
-    if (mayNotMove(p, .sys_admin)) |e| return e;
-    // The old root, as the path it is: the working directory there moves.
-    // (In the buffer the walk of `put_old` worked in, free now.)
-    const v = viewNow();
-    const root_was = if (kview.isMoving(v)) kview.viewmoves.toReal(v.?.moves, "/", old.storage[0..abi.PATH_MAX]) catch "" else "/";
-    const was_there = blk: {
+    return pivotTo(p, new.text, old.text);
+}
+
+/// What `vfs.pivot` said, as `pivot_root`'s error.
+fn pivotErrno(e: vfs.PivotError) u64 {
+    return switch (e) {
+        error.Busy => err(.BUSY),
+        error.Invalid => err(.INVAL),
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+    };
+}
+
+/// The rest of `pivot_root`, with its two paths walked (the paths they
+/// are). In three steps, each of which leaves the process whole if the
+/// next fails: a view with a mount table of its own (`view.unshared`);
+/// the mounts of that table moved (`vfs.pivot`); a view with the new
+/// root, to which the table goes over (`view.rooted`, `view.leftFor`).
+noinline fn pivotTo(p: *proc.Process, new: []const u8, put_old: []const u8) u64 {
+    const top = heap.allocator.dupe(u8, kview.rootOf(viewNow())) catch return err(.NOMEM);
+    defer heap.allocator.free(top);
+    // Asked of the table as it is, before anything is made.
+    vfs.pivotChecked(top, new, put_old) catch |e| return pivotErrno(e);
+    // Where the working directory is: at the old root it moves to the
+    // new one, held before anything changes (`ENOMEM` with nothing done).
+    const was = blk: {
         const cwd = cwdHeld(p);
         defer vfs.dirs.release(cwd);
-        const now = DirText.of(cwd) orelse return err(.NOMEM);
-        defer now.deinit();
-        break :blk !now.gone and std.mem.eql(u8, now.text, root_was);
+        break :blk DirText.of(cwd) orelse return err(.NOMEM);
     };
-    // The new working directory held before the view changes: with no
-    // memory for it, nothing has changed (`ENOMEM`).
-    const new_cwd: ?*vfs.Dir = if (was_there) vfs.holdDirAt(new.text) orelse return err(.NOMEM) else null;
-    const r = changeMoves(p, .{ .pivot = .{ .new = new.text, .old = old.text } }, false, false);
-    if (new_cwd) |d| if (r == 0) setCwdTo(d) else vfs.dirs.release(d);
-    return r;
+    defer was.deinit();
+    const at_root = !was.gone and std.mem.eql(u8, was.text, top);
+    var new_cwd: ?*vfs.Dir = if (at_root) vfs.holdDirAt(new) orelse return err(.NOMEM) else null;
+    defer if (new_cwd) |d| vfs.dirs.release(d);
+    blockfs.startReleaser();
+    // A table of its own, which what follows changes.
+    const mine = while (true) {
+        const v = viewNow();
+        const a = kview.unshared(v) catch return err(.NOMEM);
+        if (proc.swapView(p, v, a)) {
+            kview.leftFor(v, a);
+            break a;
+        }
+    };
+    const stacked = put_old.len == new.len;
+    const rooted = kview.rooted(mine, new, false, false, stacked) catch return err(.NOMEM);
+    vfs.pivot(heap.allocator, top, new, put_old) catch |e| {
+        kview.release(rooted);
+        return pivotErrno(e);
+    };
+    // The table, as it is now, is the new view's own.
+    kview.ownTable(rooted);
+    if (!proc.swapView(p, mine, rooted)) return err(.BUSY);
+    kview.leftFor(mine, rooted);
+    if (new_cwd) |d| {
+        setCwdTo(d);
+        new_cwd = null;
+    } else if (!stacked and !was.gone and kview.within(was.text, top) and !kview.within(was.text, new)) {
+        // In the old root, which is at `put_old` now: held there.
+        const tail = was.text[if (top.len == 1) 0 else top.len..];
+        const moved = std.mem.concat(heap.allocator, u8, &.{ put_old, tail }) catch return 0;
+        defer heap.allocator.free(moved);
+        if (vfs.holdDirAt(moved)) |d| setCwdTo(d);
+    }
+    return 0;
 }
 
 /// `myos_view_move(moves, count)` (MyOS's own): the caller's view shows
-/// its paths at other places from now on: the `count` pairs at `moves`
+/// directories at other places from now on: the `count` pairs at `moves`
 /// (`abi.ViewMove`: a path shown, absolute, and the directory it is,
 /// named as the caller names it now, links followed), one of them shown
-/// at `/`; a path goes by the pair whose shown path is the longest at or
-/// above it, of those the last (`viewmoves.zig`). Its threads and the
-/// children it makes from then on see that, and only what it reached of
-/// it before. For a launcher, and anyone: `EPERM` for a directory it does
-/// not see all of now (nothing is widened); `EINVAL` for none, more than
-/// 16, a shown path that is not absolute, or none at `/`; `ENOTDIR`, and
-/// the path errors for a directory; `EFAULT`, `ENOMEM`. Moved without
-/// `CAP_SYS_ADMIN`, set-ID programs run in it as their caller
-/// (`unprivilegedView`): a caller cannot show `/etc` or the loader's
-/// directory from elsewhere to `su`.
+/// at `/` (of several, the last). That one is the view's root from then
+/// on (`view.rooted`, as `chroot`'s); each other is mounted at its shown
+/// place below that root, which must be a directory there (`vfs.bind`,
+/// in a mount table of the caller's own). Its threads and the children
+/// it makes from then on see that, and only what it reached of it
+/// before. The root alone is for anyone, a launcher too: `EPERM` for a
+/// directory it does not see all of now (nothing is widened); the other
+/// pairs are mounts, and need `CAP_SYS_ADMIN` as `mount` does (`EPERM`).
+/// `EINVAL` for none, more than 16, a shown path that is not absolute,
+/// or none at `/`; `ENOENT` and `ENOTDIR` for a shown place that is no
+/// directory below the root, `EBUSY` for one that is a mount point;
+/// `ENOTDIR`, and the path errors for a directory; `EFAULT`, `ENOMEM`,
+/// `ENOSPC` when the mount table is full. Made without `CAP_SYS_ADMIN`,
+/// set-ID programs run in it as their caller (`unprivilegedView`): a
+/// caller cannot show `/etc` or the loader's directory from elsewhere to
+/// `su`.
 fn sysViewMove(moves_ptr: u64, count: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
-    if (count == 0 or count > kview.viewmoves.MAX / 2) return err(.INVAL);
-    var list: [kview.viewmoves.MAX / 2]kview.Move = undefined;
+    if (count == 0 or count > kview.MOVES_MAX) return err(.INVAL);
+    var list: [kview.MOVES_MAX]kview.Move = undefined;
     var n: usize = 0;
     defer for (list[0..n]) |m| {
         heap.allocator.free(m.shown);
         heap.allocator.free(m.real);
     };
-    var has_root = false;
+    var root_at: ?usize = null;
     const text = heap.allocator.alloc(u8, 2 * abi.PATH_MAX) catch return err(.NOMEM);
     defer heap.allocator.free(text);
     for (0..count) |i| {
         if (movePair(moves_ptr + i * @sizeOf(abi.ViewMove), text, &list[n])) |e| return e;
-        if (list[n].shown.len == 1) has_root = true;
+        if (list[n].shown.len == 1) root_at = n;
         n += 1;
     }
-    if (!has_root) return err(.INVAL);
-    return changeMoves(p, .{ .given = list[0..n] }, true, unprivilegedView());
+    return viewMoved(p, list[0..n], root_at orelse return err(.INVAL), text);
+}
+
+/// The rest of `myos_view_move`, with its pairs read: the pairs that are
+/// not at `/` mounted below the root to be (`moves[root_at]`), then the
+/// root. `text` is room for a path.
+noinline fn viewMoved(p: *proc.Process, moves: []const kview.Move, root_at: usize, text: []u8) u64 {
+    const top = moves[root_at].real;
+    const before = viewNow();
+    for (moves) |m| {
+        if (!kview.covers(before, m.real)) return err(.PERM);
+    }
+    var binds: usize = 0;
+    for (moves) |m| {
+        if (m.shown.len != 1) binds += 1;
+    }
+    if (binds != 0) {
+        if (mayMount()) |e| return e;
+        blockfs.startReleaser();
+        while (true) {
+            const v = viewNow();
+            const own = kview.unshared(v) catch return err(.NOMEM);
+            if (proc.swapView(p, v, own)) break;
+        }
+        var made: usize = 0;
+        const failed: u64 = for (moves) |m| {
+            if (m.shown.len == 1) continue;
+            const target = shownBelow(top, m.shown, text) orelse break err(.NAMETOOLONG);
+            const e = bindShown(m.real, target);
+            if (e != 0) break e;
+            made += 1;
+        } else 0;
+        if (failed != 0) {
+            // Those made are taken away again.
+            for (moves) |m| {
+                if (m.shown.len == 1) continue;
+                if (made == 0) break;
+                made -= 1;
+                const target = shownBelow(top, m.shown, text) orelse continue;
+                vfs.unbind(target, true) catch {};
+            }
+            return failed;
+        }
+    }
+    return changeRoot(p, top, true, unprivilegedView());
+}
+
+/// The path of `shown` below the root `top`, in `out`; null if it does
+/// not fit.
+fn shownBelow(top: []const u8, shown: []const u8, out: []u8) ?[]const u8 {
+    const head = if (top.len == 1) "" else top;
+    if (head.len + shown.len > out.len) return null;
+    @memcpy(out[0..head.len], head);
+    @memcpy(out[head.len..][0..shown.len], shown);
+    return out[0 .. head.len + shown.len];
+}
+
+/// For `myos_view_move`: the directory `real` mounted at `target` (the
+/// path it is), which must be a directory; 0, or the error.
+noinline fn bindShown(real: []const u8, target: []const u8) u64 {
+    switch (named(target)) {
+        .directory => {},
+        .none => return err(.NOENT),
+        else => return err(.NOTDIR),
+    }
+    vfs.bind(heap.allocator, real, target, false) catch |e| return switch (e) {
+        error.NotFound => err(.NOENT),
+        error.Busy => err(.BUSY),
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+    };
+    return 0;
 }
 
 /// One pair of `myos_view_move`, at the user address `at`, read into
@@ -976,16 +1065,21 @@ noinline fn movePair(at: u64, text: []u8, out: *kview.Move) ?u64 {
     return null;
 }
 
-/// `umount2` of a place the calling process's view shows by a move
-/// (`viewmoves.without`): the move taken away, and with `MNT_DETACH` the
-/// moves over it below it too. Null if `target` is no such place (the
-/// call goes on as for a mount).
-fn unmountMoved(p: *proc.Process, target_ptr: u64, flags: u64) ?u64 {
+/// `umount2` of the root of the calling process's view (`chroot`,
+/// `pivot_root`), or, after `pivot_root(".", ".")`, of the old root that
+/// is on top of it (`view.View.stacked`): named as the root itself (the
+/// working directory there, `.`: what container runtimes do), or as a
+/// directory of the old root, out of the view's reach by now (one held
+/// open across the pivot, the working directory by `fchdir`: `bwrap`).
+/// With `MNT_DETACH` the old root is gone, once (`EBUSY` without it: it
+/// is in use); the root itself is never taken away (`EBUSY`). Null if
+/// `target` is neither (the call goes on as for a mount).
+fn unmountStacked(p: *proc.Process, target_ptr: u64, flags: u64) ?u64 {
     const v = viewNow();
     if (!kview.isMoving(v)) return null;
     const storage = getPathBuffer() orelse return err(.NOMEM);
     defer putPathBuffer(storage);
-    // (The path as it is shown, with no walk: what the working directory
+    // (The path as it is given, with no walk: what the working directory
     // is called now is enough, also beside a rename.)
     var plain: Path.Walking = .{ .storage = storage, .dirfd = CWD, .follow = false };
     defer if (plain.object) |d| vfs.dirs.release(d);
@@ -995,13 +1089,15 @@ fn unmountMoved(p: *proc.Process, target_ptr: u64, flags: u64) ?u64 {
         failed = Path.plainFromUser(p, v, &plain, target_ptr, storage[0..abi.PATH_MAX], storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1], storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1]);
     }
     if (failed != 0) return failed;
-    if (!plain.shown) return null;
-    for (v.?.moves) |m| {
-        if (std.mem.eql(u8, m.shown, plain.plain)) break;
-    } else return null;
+    const at_root = plain.shown and plain.plain.len == 1;
+    const outside = !plain.shown and !kview.within(plain.plain, kview.rootOf(v));
+    if (!at_root and !outside) return null;
+    if (!kview.isStacked(v)) return if (at_root) err(.BUSY) else null;
     if (mayNotMove(p, .sys_admin)) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW | abi.UMOUNT.DETACH) != 0) return err(.INVAL);
-    return changeMoves(p, .{ .without = .{ .at = plain.plain, .detach = flags & abi.UMOUNT.DETACH != 0 } }, false, false);
+    if (flags & abi.UMOUNT.DETACH == 0) return err(.BUSY);
+    _ = kview.takeStacked(v);
+    return 0;
 }
 
 /// `myos_net(rules, count)` (MyOS's own): narrow what of the network the
@@ -1125,7 +1221,7 @@ const Reach = struct {
     /// For the walk: also the directories on the way to `beneath`.
     fn check(self: *const Reach) ?vfs.Allowed {
         const view = self.view orelse return null;
-        return .{ .ctx = self, .moves = if (self.shown) view.moves else &.{}, .allows = struct {
+        return .{ .ctx = self, .root = if (self.shown) view.root else "", .allows = struct {
             fn f(ctx: *const anyopaque, path: []const u8) bool {
                 const r: *const Reach = @ptrCast(@alignCast(ctx));
                 if (r.allows(path)) return true;
@@ -5318,10 +5414,10 @@ noinline fn readlinkGiven(given: *Path, buf: u64, size: u64) u64 {
 /// of a directory above it, its new one), as the process's view shows it.
 /// Returns the length with the NUL, as the system call does; `ERANGE` if
 /// the buffer is shorter, `EFAULT`. `ENOENT` for one that was removed,
-/// as Linux's; and for one the view does not show (it was the working
-/// directory before a `chroot`): Linux gives the path outside, after
-/// "(unreachable)", which C libraries turn into `ENOENT`; it is not told
-/// here. `ENAMETOOLONG` for a path of `PATH_MAX` bytes or more.
+/// as Linux's. One that is not below the view's root (it was the working
+/// directory before a `chroot`, or is a directory of the old root after
+/// a `pivot_root`) is told as Linux tells it: the path it is, after
+/// "(unreachable)", which C libraries turn into `ENOENT`. `ENAMETOOLONG` for a path of `PATH_MAX` bytes or more.
 fn sysGetcwd(buf: u64, size: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     const cwd = cwdHeld(p);
@@ -5332,10 +5428,13 @@ fn sysGetcwd(buf: u64, size: u64) u64 {
     defer heap.allocator.free(copy);
     const now = vfs.dirs.pathOf(cwd, copy[2 * abi.PATH_MAX ..]) orelse return err(.NAMETOOLONG);
     if (now.gone) return err(.NOENT);
-    const shown = kview.shownOf(viewNow(), now.text, copy[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1]) orelse return err(.NOENT);
-    const len = shown.len;
+    const shown = kview.shownOf(viewNow(), now.text, copy[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1]);
+    const mark: []const u8 = if (shown == null) "(unreachable)" else "";
+    const tail = shown orelse now.text;
+    const len = mark.len + tail.len;
     if (len >= abi.PATH_MAX) return err(.NAMETOOLONG);
-    @memcpy(copy[0..len], shown);
+    @memcpy(copy[0..mark.len], mark);
+    @memcpy(copy[mark.len..len], tail);
     copy[len] = 0;
     if (size < len + 1) return err(.RANGE);
     uaccess.copyToUser(buf, copy[0 .. len + 1]) catch return err(.FAULT);
@@ -10108,8 +10207,10 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// nor are its files mapped to be run, `EPERM`; `/proc/mounts` and
 /// `statfs` say them), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is looked
-/// at for "vfat" alone, whose owner, group and masks it gives
-/// (`vfatOwners`), and not for the others. Only with `CAP_SYS_ADMIN` (as Linux; `EPERM`). The mount is
+/// at for "vfat", whose owner, group and masks it gives (`vfatOwners`),
+/// and for "tmpfs", and not for the others. "tmpfs" mounts a filesystem
+/// in memory of its own there, empty, its source not looked at
+/// (`mountTmpfs`). Only with `CAP_SYS_ADMIN` (as Linux; `EPERM`). The mount is
 /// in the caller's table (`vfs.mountOwned`): a process in a view mounts
 /// into a table of the view's own, made a copy of the one it saw at its
 /// first mount or unmount (`view.ownTable`), so what it mounts is seen in
@@ -10145,7 +10246,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     // own filesystems have none: their source is not looked at).
     var device: ?*const blk_device.Device = null;
     switch (kind) {
-        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2 => {},
+        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2, .tmpfs => {},
         .vfat, .erofs, .myfs => if (mountSource(source_ptr, &device)) |e| return e,
     }
     var target = switch (Path.from(CWD, target_ptr)) {
@@ -10163,6 +10264,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     const mount_flags: vfs.MountFlags = .{ .read_only = read_only, .nosuid = bits & abi.MS.NOSUID != 0, .nodev = bits & abi.MS.NODEV != 0, .noexec = bits & abi.MS.NOEXEC != 0 };
     ownCallerTable();
     if (device) |d| return mountAs(kind, d.name, target.text, read_only, mount_flags, owners);
+    if (kind == .tmpfs) return mountTmpfs(target.text, data, mount_flags);
     devtmpfs.mountAt(target.text, kernelFs(kind), mount_flags) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
         error.TooManyMounts => err(.NOSPC),
@@ -10171,7 +10273,39 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     return 0;
 }
 
-const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts, proc, sysfs, cgroup2 };
+const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts, proc, sysfs, cgroup2, tmpfs };
+
+/// `mount -t tmpfs` at `target`: a filesystem in memory of its own
+/// (`tmpfs.mountAt`), with the options at `data` (a string, at most a
+/// page as Linux copies; 0: none) read as Linux's tmpfs reads them
+/// (`tmpfs.options`: `size=`, `nr_blocks=`, `nr_inodes=`, `mode=`,
+/// `uid=`, `gid=`), its own directory the caller's (its filesystem user
+/// and group) unless they say otherwise. `EINVAL` for an option tmpfs
+/// does not know or a value it does not take, and in a view for an owner
+/// the view does not let the caller give (`EPERM`); `EBUSY` for a
+/// `target` that is a mount point; `EFAULT`, `ENOMEM`, `ENOSPC` when the
+/// mount table is full. In a frame of its own: the options' text is not
+/// in `sysMount`'s beside the target's path.
+noinline fn mountTmpfs(target: []const u8, data: u64, flags: vfs.MountFlags) u64 {
+    var opts: tmpfs.options.Options = .{};
+    if (data != 0) {
+        const text = heap.allocator.alloc(u8, 4096) catch return err(.NOMEM);
+        defer heap.allocator.free(text);
+        const len = uaccess.copyStringFromUser(text, data) catch |e| return switch (e) {
+            error.Fault => err(.FAULT),
+            error.TooLong => err(.INVAL),
+        };
+        opts = tmpfs.options.parse(text[0..len], pmm.totalPages()) catch return err(.INVAL);
+    }
+    if (!kview.allowsOwner(viewNow(), opts.uid, opts.gid)) return err(.PERM);
+    const c = &thread.current().cred;
+    tmpfs.mountAt(target, opts, c.uid[kcred.FS], c.gid[kcred.FS], flags) catch |e| return switch (e) {
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+        error.Busy => err(.BUSY),
+    };
+    return 0;
+}
 
 /// A FAT volume's owner, group and masks, from `mount`'s options at
 /// `data` (a string, at most a page as Linux copies; 0: none), over what
@@ -10438,7 +10572,7 @@ noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, rea
         .vfat => fatfs.mountWith(device, target, read_only, flags, owners),
         .erofs => erofsfs.mountWith(device, target, flags),
         .myfs => myfsfs.mountWith(device, target, read_only, flags),
-        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2 => unreachable, // (`devtmpfs.mountAt`)
+        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2, .tmpfs => unreachable, // (`devtmpfs.mountAt`, `mountTmpfs`)
     };
     mounted catch |e| return switch (e) {
         error.NoDevice => err(.NOENT),
@@ -10466,9 +10600,9 @@ noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, rea
 /// holds it is not known), or with another mounted below it in the
 /// caller's table.
 fn sysUmount2(target_ptr: u64, flags: u64) u64 {
-    // A place the caller's view shows by a move (`chroot`, `pivot_root`):
-    // the view's, not the machine's.
-    if (thread.current().process) |p| if (unmountMoved(p, target_ptr, flags)) |r| return r;
+    // The root of the caller's view (`chroot`, `pivot_root`), and the old
+    // root a `pivot_root` left on top of it.
+    if (thread.current().process) |p| if (unmountStacked(p, target_ptr, flags)) |r| return r;
     if (mayMount()) |e| return e;
     if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW | abi.UMOUNT.DETACH) != 0) return err(.INVAL);
     var target = switch (Path.fromFollowing(CWD, target_ptr, flags & abi.UMOUNT.NOFOLLOW == 0)) {
@@ -10483,6 +10617,11 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
     if (vfs.unbind(target.text, detach)) |_| return 0 else |e| switch (e) {
         error.Busy => return err(.BUSY),
         error.NotMounted => if (detach) return err(.INVAL),
+    }
+    // A filesystem in memory of its own (`mount -t tmpfs`).
+    if (tmpfs.unmountAt(target.text)) |_| return 0 else |e| switch (e) {
+        error.Busy => return err(.BUSY),
+        error.NotMounted => {},
     }
     fatfs.unmount(target.text) catch |e| switch (e) {
         error.Busy => return err(.BUSY),

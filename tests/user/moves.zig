@@ -1,15 +1,18 @@
-//! `/test/moves`: views that move (`viewmoves.zig`). Under a directory of
-//! `/tmp` a small tree is made; then children of this program see it as
-//! `/`: by `chroot`, by `pivot_root` (`put_old` below the new root, and
-//! the new root as its own `put_old`, each taken away with `umount2`), and
-//! by `myos_view_move`, which shows `/test` as `/bin` and `/proc` beside
-//! it, and runs this program again from there. In each, every call that
+//! `/test/moves`: a root of its own (`view.zig`, `vfs.pivot`). Under a
+//! directory of `/tmp` a small tree is made; then children of this
+//! program see it as `/`: by `chroot`, by `pivot_root` with Linux's rules
+//! (the new root a mount point, made one by a bind onto itself;
+//! `put_old` below the new root, and the new root as its own `put_old`,
+//! each taken away with `umount2`), and by `myos_view_move`, which mounts
+//! `/test` at `/bin` and `/proc` beside it, and runs this program again
+//! from there. In each, every call that
 //! takes or gives back a path keeps to the new root: `..` at it stays,
 //! links are read from it, what is outside is not there, `getcwd` and
 //! `/proc/self/exe` say paths as the view shows them, a file made shows
-//! in the tree outside. `chroot` and `pivot_root` need an effective user
-//! 0 (`EPERM`), `myos_view_move` anyone, and it never shows more than was
-//! seen. The parent is not touched. Exits with 0, or with the number of
+//! in the tree outside; a working directory outside the root is
+//! "(unreachable)". `chroot` and `pivot_root` need an effective user 0
+//! (`EPERM`), `myos_view_move` of a root alone anyone, and it never shows
+//! more than was seen. The parent is not touched. Exits with 0, or with the number of
 //! the first failing check.
 
 const std = @import("std");
@@ -140,31 +143,70 @@ fn byChroot() noreturn {
     lib.exit(0);
 }
 
+const CLONE_NEWNS = 0x20000;
+
+/// `mount --bind` of a directory onto itself: it is a mount point then,
+/// in the caller's own table (`unshare(CLONE_NEWNS)` before it).
+fn ownMount(dir: [*:0]const u8) bool {
+    if (lib.syscall(Sys.unshare, CLONE_NEWNS, 0, 0) != 0) return false;
+    return lib.syscall6(Sys.mount, @intFromPtr(dir), @intFromPtr(dir), 0, abi.MS.BIND, 0, 0) == 0;
+}
+
+fn pivot(new: [*:0]const u8, put_old: [*:0]const u8) u64 {
+    return lib.syscall(Sys.pivot_root, @intFromPtr(new), @intFromPtr(put_old), 0);
+}
+
 fn byPivot() noreturn {
     var buf: [64]u8 = undefined;
-    expect(lib.syscall(Sys.pivot_root, @intFromPtr(root), @intFromPtr(z(&path_buf, "{s}/old", .{std.mem.span(root)})), 0) == 0, 50);
-    // The old root at `put_old`, until taken away.
-    expect(stat("/old/test/moves") == 0, 51);
+    var old_buf: [96]u8 = undefined;
+    const old = z(&old_buf, "{s}/old", .{std.mem.span(root)});
+    // Linux's rules: the new root is a mount point, not in the mount the
+    // root is in; `put_old` is at or below it; both are directories.
+    expect(pivot(root, old) == lib.err(.INVAL), 44); // a directory, no mount
+    expect(pivot("/", "/") == lib.err(.BUSY) and pivot("/test", "/test") == lib.err(.BUSY), 45);
+    expect(ownMount(root), 46);
+    expect(pivot(root, "/tmp") == lib.err(.INVAL), 47); // not below the new root
+    expect(pivot(root, "/test") == lib.err(.BUSY), 48); // in the root's mount
+    expect(pivot(z(&path_buf, "{s}/etc/motd", .{std.mem.span(root)}), old) == lib.err(.NOTDIR) and pivot(root, z(&path_buf, "{s}/none", .{std.mem.span(root)})) == lib.err(.NOENT), 49);
+    // The working directory in the old root: it is below `put_old` then.
+    expect(lib.syscall(Sys.chdir, @intFromPtr("/test"), 0, 0) == 0, 49);
+    expect(pivot(root, old) == 0, 50);
+    expect(std.mem.eql(u8, getcwd(&buf) orelse "", "/old/test") and stat("moves") == 0, 50);
+    // The old root at `put_old`, with what was mounted in it, until taken
+    // away.
+    expect(stat("/old/test/moves") == 0 and stat("/old/dev/null") == 0, 51);
     expect(std.mem.eql(u8, contents("/etc/motd", &buf) orelse "", "inside\n"), 52);
+    expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 52);
     expect(lib.syscall(Sys.umount2, @intFromPtr("/old"), abi.UMOUNT.DETACH, 0) == 0, 53);
-    expect(stat("/old/test/moves") == lib.err(.NOENT) and stat("/old") == 0, 54);
-    expect(lib.syscall(Sys.umount2, @intFromPtr("/old"), 0, 0) == lib.err(.INVAL), 55); // no move there now, and no mount
+    expect(stat("/old/test/moves") == lib.err(.NOENT) and stat("/old/dev/null") == lib.err(.NOENT) and stat("/old") == 0, 54);
+    expect(lib.syscall(Sys.umount2, @intFromPtr("/old"), 0, 0) == lib.err(.INVAL), 55); // no mount there now
     checkRooted(55);
     lib.exit(0);
 }
 
 fn byPivotOnItself() noreturn {
     var buf: [64]u8 = undefined;
-    // As container runtimes do: `pivot_root(".", ".")`, then the old root,
-    // stacked on top, detached.
-    expect(lib.syscall(Sys.chdir, @intFromPtr(root), 0, 0) == 0, 70);
-    expect(lib.syscall(Sys.pivot_root, @intFromPtr("."), @intFromPtr("."), 0) == 0, 71);
-    expect(stat("/test/moves") == 0, 72); // the old root, on top
-    expect(lib.syscall(Sys.umount2, @intFromPtr("."), abi.UMOUNT.DETACH, 0) == 0, 73);
-    expect(stat("/test/moves") == lib.err(.NOENT), 74);
-    expect(std.mem.eql(u8, getcwd(&buf) orelse "", "/"), 75);
-    // The last root is not taken away.
+    // As container runtimes do: the old root held open, `pivot_root(".",
+    // ".")`, then the old root, stacked on top of the new one where no
+    // path reaches it, detached through the directory held.
+    const old_fd = openAt(AT_FDCWD, "/", abi.O.RDONLY | abi.O.DIRECTORY);
+    expect(!lib.isError(old_fd), 70);
+    expect(ownMount(root) and lib.syscall(Sys.chdir, @intFromPtr(root), 0, 0) == 0, 70);
+    expect(pivot(".", ".") == 0, 71);
+    expect(stat("/test/moves") == lib.err(.NOENT) and stat("/etc/motd") == 0 and stat("etc/motd") == 0, 72);
+    expect(std.mem.eql(u8, getcwd(&buf) orelse "", "/"), 72);
+    // The last root is not taken away without `MNT_DETACH`.
+    expect(lib.syscall(Sys.umount2, @intFromPtr("."), 0, 0) == lib.err(.BUSY), 73);
+    // The old root is the working directory through the one held: out of
+    // the root's reach, which `getcwd` says as Linux does.
+    expect(lib.syscall(Sys.fchdir, old_fd, 0, 0) == 0, 73);
+    expect(std.mem.eql(u8, getcwd(&buf) orelse "", "(unreachable)/"), 74);
+    expect(lib.syscall(Sys.umount2, @intFromPtr("."), abi.UMOUNT.DETACH, 0) == 0, 74);
+    expect(lib.syscall(Sys.chdir, @intFromPtr("/"), 0, 0) == 0, 75);
+    expect(stat("/test/moves") == lib.err(.NOENT) and std.mem.eql(u8, getcwd(&buf) orelse "", "/"), 75);
+    // The root itself is never taken away.
     expect(lib.syscall(Sys.umount2, @intFromPtr("/"), abi.UMOUNT.DETACH, 0) == lib.err(.BUSY), 76);
+    _ = lib.close(old_fd);
     checkRooted(76);
     lib.exit(0);
 }
@@ -229,6 +271,7 @@ pub fn main() noreturn {
     const r = std.mem.span(root);
     expect(mkdir(top) and mkdir(root), 1);
     expect(mkdir(z(&buf, "{s}/etc", .{r})) and mkdir(z(&buf, "{s}/sub", .{r})) and mkdir(z(&buf, "{s}/old", .{r})), 2);
+    expect(mkdir(z(&buf, "{s}/bin", .{r})) and mkdir(z(&buf, "{s}/proc", .{r})), 2);
     expect(write(z(&buf, "{s}/etc/motd", .{r}), "inside\n"), 3);
     expect(write(z(&buf, "{s}/outside", .{std.mem.span(top)}), "outside\n"), 4);
     expect(symlink("/etc/motd", z(&buf, "{s}/abs", .{r})), 5);
@@ -248,7 +291,7 @@ pub fn main() noreturn {
     for ([_][]const u8{ "/root/etc/motd", "/root/abs", "/root/sub/up", "/outside" }) |f| {
         expect(lib.syscall(Sys.unlink, @intFromPtr(z(&buf, "{s}{s}", .{ std.mem.span(top), f })), 0, 0) == 0, 12);
     }
-    for ([_][]const u8{ "/root/etc", "/root/sub", "/root/old", "/root", "" }) |d| {
+    for ([_][]const u8{ "/root/etc", "/root/sub", "/root/old", "/root/bin", "/root/proc", "/root", "" }) |d| {
         expect(lib.syscall(Sys.rmdir, @intFromPtr(z(&buf, "{s}{s}", .{ std.mem.span(top), d })), 0, 0) == 0, 13);
     }
     lib.exit(0);

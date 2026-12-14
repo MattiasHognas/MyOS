@@ -717,6 +717,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "netgrant", "src/kernel/netgrant.zig" },
         .{ "rtnetlink", "src/kernel/net/rtnetlink.zig" },
         .{ "viewids", "src/kernel/viewids.zig" },
+        .{ "tmpfs_options", "src/kernel/fs/tmpfs_options.zig" },
         .{ "cred", "src/kernel/cred.zig" },
         .{ "scm_creds", "src/kernel/scm_creds.zig" },
         .{ "block", "src/kernel/block/core.zig" },

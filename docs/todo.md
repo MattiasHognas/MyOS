@@ -21,7 +21,7 @@ needed*.
 
 - A file is an object, not its path (FS-52, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-56, FS-57, FS-130)
-- A mount table for each view (VIEW-28, VIEW-31, VIEW-13)
+- A mount table for each view (VIEW-13)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -1330,7 +1330,7 @@ Next free id: MEM-14
 
 ## Views, rights and profiles
 
-Next free id: VIEW-49
+Next free id: VIEW-53
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1393,45 +1393,9 @@ Linux) or the view's (said in one place).
     to, in its children and where it was passed on, and a mapping made
     through it is gone or refused as decided; `EVIOCREVOKE` and the
     drop of DRM master (`drm/drm.zig`) are built on it.
-- [ ] **VIEW-28 `chroot` and `pivot_root` on the view's mount table, and
-  `viewmoves.zig` gone**: a view has a mount table of its own since
-  2026-12-13 (`mounttable.zig`: a view sees the table of the view it
-  was made from, or the machine's, until a process in it mounts or
-  unmounts; then a copy), but what a view shows elsewhere is still
-  pairs of paths (`viewmoves.zig`), and `chroot`, `pivot_root` and
-  `umount2` of a moved place change those. To do: a table's root (a
-  directory of a mount, not only `/`) and the entries over it, so that
-  `chroot` changes the process's root, `pivot_root` moves the table's
-  root mount below the new one (as Linux's, `put_old` a mount of the
-  table), and `viewmoves.zig` goes with the commit that does this;
-  `myos_view_move` becomes a call onto the table, or goes. The walk's
-  `moveIn` and `Allowed.moves` go with it. A directory mounted at
-  another place is there since 2026-12-14 (`vfs.bind`: a mount of the
-  caller's table whose filesystem is a directory of another mount,
-  with its root said in `/proc/self/mountinfo`), `MS_MOVE`
-  (`vfs.moveMount`) and `umount2` with `MNT_DETACH` of such a mount
-  too: the table's root is to be such a mount, which `pivot_root`
-  puts at `/` and the old root below it. What a container's runtime
-  calls before `pivot_root` runs (`/test/binds`); its
-  `pivot_root(".", ".")` and `umount2(".", MNT_DETACH)` after are this
-  task's.
-  - *Done
-    when*: the `moves`, `procmount` and `view` cases pass with no
-    `viewmoves.zig`, `pivot_root(".", ".")` then `umount2(".",
-    MNT_DETACH)` leaves the new root alone in the table, and
-    `getcwd` under a `chroot` says the path from its root.
-- [ ] **VIEW-31 A filesystem in memory per `mount -t tmpfs`**: `tmpfs.zig`
-  is one filesystem, mounted at `/tmp` at boot; `mount` has no
-  `tmpfs`. A sandbox as `bwrap` makes one mounts a filesystem in
-  memory as its root and binds into it. To do: an instance of
-  `ramfs.zig` for each mount, with its own lock and limit (`size=`),
-  taken apart with its last mount (`vfs.Release`).
-  - *Needs* VIEW-28. *Done when*: two views each mount a `tmpfs` at one
-    place, write a file there and see only their own; it is gone, its
-    pages given back, when the view ends.
 - [ ] **VIEW-13 `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
   package's maintainer scripts in the tree it installs into by `chroot`,
-  which is there (views that move); what is left is to see it work, with
+  which is there (a view's root, with `pivot_root` and a `tmpfs` of its own for a tree made in memory); what is left is to see it work, with
   what the scripts need of `/dev` and `/proc` in such a tree (mountable there since 2026-12-08: `mount -t proc`, `-t devtmpfs`).
   Seen from the other side 2026-12-09: `userland install debian` enters
   the tree with `chroot` itself, `/proc`, `/sys`, `/dev` and `/dev/pts`
@@ -1574,8 +1538,52 @@ Linux) or the view's (said in one place).
   are not told apart). To do: an order among the mounts at one path
   (the last made is walked into), kept by the table, and `umount2`
   taking the top one.
+  `pivot_root` with a `put_old` that is a mount point is `EBUSY` for
+  the same reason. `bwrap` itself mounts its base, a `tmpfs`, over
+  `/tmp`, which is a mount point: its sequence runs here with the base
+  on a directory below it (`/test/binds`), and `bwrap` as it is built
+  needs this task.
   - When a program does it (a container runtime that binds its root
     onto itself where that root is a mount point already).
+- [ ] **VIEW-49 `pivot_root` for every process of the mount table**:
+  `pivot_root` gives the caller a view with the new root and a mount
+  table of its own (`syscall.zig`'s `pivotTo`, `vfs.pivot`); a process
+  that shared its table keeps the table as it was, and its own root.
+  Linux moves the mounts of the namespace and changes the root and the
+  working directory of every process in it that had the old root
+  (`chroot_fs_refs`). To do: the table changed in place where it is
+  the caller's own already, and the root kept with the table for the
+  processes whose root was the old one.
+  - When a runtime pivots for a process that is not its child (a helper
+    that joined the namespace with `setns`).
+- [ ] **VIEW-50 A directory held across `pivot_root` reaches its tree**:
+  a directory of the old root held open across `pivot_root` (or the
+  working directory, by `fchdir`) is said by its path as it was, which
+  `getcwd` gives after "(unreachable)", and `umount2(".", MNT_DETACH)`
+  from it detaches the old root (`unmountStacked`). A path relative to
+  it is walked by that text in the caller's table, where the old
+  root's mounts are no more: it names nothing, where Linux reaches
+  the old tree through the directory for as long as it is held. The
+  same for a directory held across `umount2` with `MNT_DETACH` of a
+  bind. To do: a held directory names its mount, not only its path.
+  - When a runtime reads from the old root after its pivot (runc,
+    bwrap and systemd-nspawn only change to it and unmount).
+- [ ] **VIEW-51 `chmod` and `chown` of a filesystem in memory's own
+  directory**: the directory a `tmpfs` is mounted with has the bits and
+  owner its `mode=`, `uid=` and `gid=` gave (`ramfs.zig`'s `root_mode`),
+  `/tmp`'s 1777 and user 0, and `chmod` or `chown` of it is `EINVAL`
+  (`ramfs.setMode` of the root); Linux changes them. To do: the two
+  for the root, told to the names kept above the mount (a mount
+  point's bits are its filesystem's root's, `FS-57`).
+  - When a program does it (`systemd-tmpfiles`, `install -d -m` onto a
+    mount point).
+- [ ] **VIEW-52 The old root on top of the new one is no mount**: after
+  `pivot_root(".", ".")` the old root is not in the table at all (the
+  view keeps that it is to be detached, `view.View.stacked`), so
+  `/proc/self/mountinfo` has one line for `/` where Linux has two until
+  the `umount2`, and the mounts of the old root are taken out of the
+  caller's table at the pivot, not at the `umount2`.
+  - When a program looks between the two calls.
 - [ ] **VIEW-44 `MS_REMOUNT` of the filesystem: read-only and back, and
   its options**: `mount` with `MS_REMOUNT` and without `MS_BIND` sets
   the mount's own flags (`vfs.remountFlags`), but asking a filesystem
@@ -2041,7 +2049,8 @@ Next free id: PROG-47
   pinned list and its own way of making its database. Nothing in the
   ISO or on the disk stands in its way after PROG-19; what it costs is
   that every one is its own run through what its programs ask of the
-  kernel. Two at once, each the root of its own sessions, is VIEW-28's.
+  kernel. Two at once, each the root of its own sessions, have what they
+  need of the kernel (`pivot_root`, a mount table for each view).
   When there is a program that Debian does not have.
 - [ ] **PROG-16 The shell runs other files in its own variables (`.`)**:
   MyOS's shell runs `/etc/profile` and `~/.profile` as a login shell,

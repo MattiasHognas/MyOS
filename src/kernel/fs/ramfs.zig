@@ -75,6 +75,12 @@ pub fn RamFs(comptime Blocks: type) type {
         blocks_max: usize,
         /// The root directory's times (it has no entry).
         root_times: Times = .{},
+        /// The root directory's permission bits, owner and group (it has
+        /// no entry): what the mounter says, a mount point's as `/tmp`'s
+        /// unless it says otherwise.
+        root_mode: u16 = 0o1777,
+        root_uid: u32 = 0,
+        root_gid: u32 = 0,
 
         const Self = @This();
 
@@ -203,7 +209,7 @@ pub fn RamFs(comptime Blocks: type) type {
         /// the mount point's. The entry's own, under the filesystem's
         /// lock.
         pub fn attrAt(self: *const Self, handle: u64) ?Attr {
-            if (handle == ROOT) return .{ .times = &self.root_times, .mode = 0o1777, .uid = 0, .gid = 0, .nlink = 2 };
+            if (handle == ROOT) return .{ .times = &self.root_times, .mode = self.root_mode, .uid = self.root_uid, .gid = self.root_gid, .nlink = 2 };
             const e = self.byHandle(handle) orelse return null;
             if (e.file != null) return null;
             return .{

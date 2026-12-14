@@ -17,10 +17,10 @@
 //! points (the walk goes into the mount there), then in the cache, in
 //! the directory the walk stands in: one look a name. A symbolic link is
 //! replaced by its target in the path, and the walk starts again from the
-//! root (at most `MAX_LINKS` times). In a view that moves, the path given
-//! is a shown one, made the path it is before each pass, and a link's
-//! target is read where the view shows it (`viewmoves.zig`,
-//! `Allowed.moves`). What the walk came to (the path with
+//! root (at most `MAX_LINKS` times). In a view with a root of its own
+//! (`chroot`, `pivot_root`), the path given is from that root, made the
+//! path it is before each pass, and a link's target is read from that
+//! root (`Allowed.root`). What the walk came to (the path with
 //! no link left in it, and what its last name is: `Walked`) is the
 //! caller's for the rest of the call: `kindOfWalked`, `statFile` and
 //! `lookupWalked` take it and walk nothing.
@@ -150,7 +150,6 @@
 
 const std = @import("std");
 pub const names_core = @import("names_core.zig");
-pub const viewmoves = @import("viewmoves.zig");
 pub const mountpoints = @import("mountpoints.zig");
 pub const mounttable = @import("mounttable.zig");
 /// The directories held (an open one, a working directory): `dirs.zig`.
@@ -3159,12 +3158,13 @@ pub fn isBind(path: []const u8) bool {
 /// there is none such. `error.Busy` while a directory of it is held, a
 /// call is in it, or another is mounted below it in the caller's table.
 /// With `detach` (`MNT_DETACH`), now out of the table whatever holds it,
-/// with the mounts below it (each a bind, or one another table holds
-/// too: `error.Busy` else), and taken apart once nothing holds it
+/// with the mounts below it (each a bind, one its mounter gave a
+/// `Release` for, which is then detached itself as a bind is, or one
+/// another table holds too: `error.Busy` else), and taken apart once nothing holds it
 /// (`reapGone`). A file open through it does not keep it: its
 /// filesystem stays while the mount it was made of does.
 pub fn unbind(path: []const u8, detach: bool) UnmountError!void {
-    if (!isBind(path)) return error.NotMounted;
+    if (!isBind(path) and !(detach and releasedAt(path))) return error.NotMounted;
     if (!detach) {
         _ = try unmountIn(path, .any, null);
         return;
@@ -3175,7 +3175,7 @@ pub fn unbind(path: []const u8, detach: bool) UnmountError!void {
     while (live.next()) |s| {
         if (sees(s, .at_or_below, path) == null) continue;
         const i = slotIndex(s);
-        if (boundOf(i) == null and tables.holdersOf(i) < 2) return error.Busy;
+        if (boundOf(i) == null and s.mount.release == null and tables.holdersOf(i) < 2) return error.Busy;
         all |= slotBit(i);
     }
     var gone: u32 = 0;
@@ -3183,6 +3183,137 @@ pub fn unbind(path: []const u8, detach: bool) UnmountError!void {
         if (tables.remove(t, @ctz(all))) gone |= slotBit(@ctz(all));
     }
     if (gone != 0) noteGone(gone);
+}
+
+/// Whether the mount at `path` in the caller's table can be taken apart
+/// by the VFS once no table holds it (its mounter gave a `Release`): one
+/// `unbind` detaches as it does a bind.
+fn releasedAt(path: []const u8) bool {
+    const p = mountAt(path) orelse return false;
+    defer p.done();
+    return p.mount().release != null;
+}
+
+pub const PivotError = error{
+    /// The new root or `put_old` is in the mount the root is in now, or
+    /// `put_old` is a mount point already (below the new root).
+    Busy,
+    /// The root now or the new one is no mount point, `put_old` is not at
+    /// or below the new root, or the new root not below the root now.
+    Invalid,
+    OutOfMemory,
+    TooManyMounts,
+};
+
+/// `pivot_root`, on the caller's table, whose processes have the
+/// directory `root` as their `/` now (`/`, or a view's root): the mount
+/// at `new` is where their root is from now on (the caller gives its
+/// view that root), and the mount `root` is in, with every mount of the
+/// table at or below it that is not at or below `new`, is at `put_old`
+/// instead (each a mount made of it, `bindAt`), as Linux moves the old
+/// root's tree there. Every mount that is not at or below `new` then
+/// leaves the table: the old root is reached at `put_old` alone, and an
+/// `umount2` of that with `MNT_DETACH` (`unbind`) leaves the table with
+/// the new root and what is mounted in it. With `put_old` the new root
+/// itself (`pivot_root(".", ".")`), the old root would be mounted on top
+/// of the new one, where no walk from the root goes into it: nothing is
+/// made, and the caller keeps that it is to be taken away
+/// (`view.View.stacked`).
+///
+/// Linux's rules, in its order: `error.Busy` for `new` or `put_old` in
+/// the mount `root` is in; `error.Invalid` for a `root` or a `new` that
+/// is not its mount's own directory, and for a `put_old` not at or below
+/// `new`. All paths as walked (absolute, no link left). With an error
+/// nothing has changed.
+pub fn pivot(gpa: std.mem.Allocator, root: []const u8, new: []const u8, put_old: []const u8) PivotError!void {
+    try pivotChecked(root, new, put_old);
+    if (put_old.len != new.len) {
+        // (Mounts are not laid over each other.)
+        if (isMountPoint(put_old)) return error.Busy;
+        try bindOldRoot(gpa, root, new, put_old);
+    }
+    leaveAllBut(new);
+}
+
+/// `pivot`'s rules, asked of the caller's table as it is.
+pub noinline fn pivotChecked(root: []const u8, new: []const u8, put_old: []const u8) PivotError!void {
+    const r = resolve(root) orelse return error.Invalid;
+    defer r.done();
+    const n = resolve(new) orelse return error.Invalid;
+    defer n.done();
+    const o = resolve(put_old) orelse return error.Invalid;
+    defer o.done();
+    if (n.slot == r.slot or o.slot == r.slot) return error.Busy;
+    if (r.rest.len != 1 or n.rest.len != 1) return error.Invalid;
+    if (!within(put_old, new) or !within(new, root)) return error.Invalid;
+}
+
+/// Whether the mount in `s` is at `path` or below it (the root's too,
+/// which `Rel.at_or_below` leaves out).
+fn atOrBelow(s: *Slot, path: []const u8) bool {
+    return sees(s, .at, path) != null or sees(s, .below, path) != null;
+}
+
+/// For `pivot`: the mount `root` is in and every mount of the caller's
+/// table at or below it, but those at or below `new`, mounted at
+/// `put_old` and below it at the same places, the least deep first. With
+/// an error none of them stays.
+noinline fn bindOldRoot(gpa: std.mem.Allocator, root: []const u8, new: []const u8, put_old: []const u8) PivotError!void {
+    var old: u32 = 0;
+    var live = tableSlots();
+    while (live.next()) |s| {
+        if (atOrBelow(s, root) and !atOrBelow(s, new)) old |= slotBit(slotIndex(s));
+    }
+    var made: u32 = 0;
+    errdefer {
+        var left = made;
+        while (left != 0) : (left &= left - 1) dropBind(@ctz(left));
+    }
+    const skip = if (root.len == 1) 0 else root.len;
+    while (old != 0) {
+        const p = shallowest(&old) orelse break;
+        defer p.done();
+        const from = p.mount().path;
+        if (!inTable(slotIndex(p.slot))) continue;
+        const to = std.mem.concat(gpa, u8, &.{ put_old, from[@min(skip, from.len)..] }) catch return error.OutOfMemory;
+        defer gpa.free(to);
+        const plain = if (to.len > 1 and to[to.len - 1] == '/') to[0 .. to.len - 1] else to;
+        if (isMountPoint(plain)) continue;
+        made |= slotBit(bindWhole(gpa, &p, from, plain) catch |e| return switch (e) {
+            error.TooManyMounts => error.TooManyMounts,
+            else => error.OutOfMemory,
+        });
+    }
+}
+
+/// For `pivot`: every mount of the caller's table that is not at or
+/// below `new` leaves it; one that was in no other table is taken apart
+/// once nothing holds it (`reapGone`). A mount nothing could take apart
+/// then (no bind, no `Release`, in no other table) stays.
+noinline fn leaveAllBut(new: []const u8) void {
+    const t = callerTable();
+    var gone: u32 = 0;
+    var live = tableSlots();
+    while (live.next()) |s| {
+        if (atOrBelow(s, new)) continue;
+        const i = slotIndex(s);
+        if (boundOf(i) == null and s.mount.release == null and tables.holdersOf(i) < 2) continue;
+        if (tables.remove(t, i)) gone |= slotBit(i);
+    }
+    if (gone != 0) noteGone(gone);
+}
+
+/// The mounts of the caller's table, a bit each by slot: for tests.
+pub fn tableMembers() u32 {
+    return tables.within(points.live(), callerTable);
+}
+
+/// Tell whoever takes apart the mounts no table holds (`useReaper`) to
+/// look again: for a filesystem whose last open file was let go of while
+/// its mount waited for that (`goneWaiting`).
+pub fn askReap() void {
+    if (gone_slots.load(.seq_cst) == 0) return;
+    if (reaper) |f| f();
 }
 
 /// Whether the filesystem mounted at `path` itself (in the caller's
@@ -3501,10 +3632,9 @@ const Answer = struct {
 /// be here in three places only: `begin` (where a walk starts, and starts
 /// again after a link: the root), `enter` (into the mount at the path
 /// walked so far, `crossed`) and `stepIn` (a name further in the mount). A view
-/// that shows its paths at other places (`viewmoves.zig`) does not
-/// change those: `walk` makes the shown path the path it is before each
-/// pass (`moveIn`), so the walk goes through the names of the place a
-/// move shows as through any. A mount is gone into only if the caller's
+/// with a root of its own (`Allowed.root`) does not change those: `walk`
+/// makes the path given the path it is before each pass (`underRoot`),
+/// so the walk goes through the names of the root's path as through any. A mount is gone into only if the caller's
 /// table holds it (`mountAt`, `inTable`: one word for a mount every
 /// table holds). Whether a path is a mount point does not depend on the
 /// table's size (`points`).
@@ -5067,11 +5197,11 @@ pub fn followLinks(out: []u8, scratch: []u8, path: []const u8, follow_last: bool
 pub const Allowed = struct {
     ctx: *const anyopaque,
     allows: *const fn (ctx: *const anyopaque, path: []const u8) bool,
-    /// Where the view shows its paths (`viewmoves.zig`): the path given
-    /// is a shown one, made the path it is before each pass of the walk,
-    /// and a link's target is read as a shown path. None: every path
-    /// where it is. `allows` is asked of the paths they are.
-    moves: []const viewmoves.Move = &.{},
+    /// The directory the view shows as `/` (the path it is; `chroot`,
+    /// `pivot_root`): the path given is from it, made the path it is
+    /// before each pass of the walk, and a link's target is read from
+    /// it. Empty: the tree's own. `allows` is asked of the paths they are.
+    root: []const u8 = "",
 };
 
 /// `followLinks`, asking `allowed` (if given) about every part of the path
@@ -5435,9 +5565,10 @@ pub fn heldIn(path: []const u8) usize {
 /// as the walk is in it. A link replaced by its target starts the walk
 /// again, from the root.
 ///
-/// In a view that moves (`Allowed.moves`) `path` is a shown one: each
-/// pass makes it the path it is first, and walks that; a link's target
-/// is read in the shown tree, and what comes back is the path it is.
+/// In a view with a root of its own (`Allowed.root`) `path` is from that
+/// root: each pass makes it the path it is first, and walks that; a
+/// link's target is read from the root, and what comes back is the path
+/// it is.
 ///
 /// (Its frame is on the stack under every call into a filesystem a path
 /// walk makes, the deepest the kernel's stack goes: what a walk keeps is
@@ -5454,7 +5585,7 @@ pub fn heldIn(path: []const u8) usize {
 /// link is followed by its text, as any.
 ///
 /// `from`: the path is at or below a held directory, whose own path is
-/// its first `from.len` bytes (of the path it is, in a view that moves):
+/// its first `from.len` bytes (of the path it is, in a view with a root):
 /// the walk starts at that directory, with none of the names above it
 /// looked at, so it costs the same however deep the directory is. A link
 /// followed starts the walk again at the root, as ever. Without a place
@@ -5463,9 +5594,8 @@ pub fn heldIn(path: []const u8) usize {
 pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool, from: ?*const From) (Error || error{Loop})![]const u8 {
     var st: Walk = .{};
     defer st.leave();
-    var moved: viewmoves.Moved = .{};
     var wk: Walker = undefined;
-    try wk.begin(&st, &moved, out, scratch, path, follow_last, allowed, walked, objects);
+    try wk.begin(&st, out, scratch, path, follow_last, allowed, walked, objects);
     wk.from = from;
     while (try wk.next()) wk.found = st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
     return wk.done();
@@ -5482,8 +5612,6 @@ const Walker = struct {
     walked: ?*Walked,
     /// Where the walk stands in its mount.
     st: *Walk,
-    /// Where the pass's path went by, in a view that moves (`moveIn`).
-    moved: *viewmoves.Moved,
     /// A pass begins: at the path's first part.
     fresh: bool = true,
     /// The name looked at ends at `end`, a link there followed or not.
@@ -5535,20 +5663,21 @@ const Walker = struct {
     }
 
     /// A walk of `path` set up (`walk`'s arguments, and where it keeps
-    /// where it stands, `st`, and where its pass went by, `moved`), the
+    /// where it stands, `st`), the
     /// path copied into `out`. (In a Debug build, a function of its own:
     /// the walker is made here, not in `walk`'s frame and copied.)
-    fn begin(wk: *Walker, st: *Walk, moved: *viewmoves.Moved, out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool) Error!void {
+    fn begin(wk: *Walker, st: *Walk, out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool) Error!void {
         if (walked) |w| w.* = .{};
         if (out.len < path.len) return error.NameTooLong;
         @memcpy(out[0..path.len], path);
-        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved, .objects = objects, .dir_moves = if (walked != null) dirs.noteMoves() else 0 };
+        wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .objects = objects, .dir_moves = if (walked != null) dirs.noteMoves() else 0 };
         wk.checked = walkChecked();
         st.checked = wk.checked;
     }
 
-    fn moves(wk: *const Walker) []const viewmoves.Move {
-        return if (wk.allowed) |a| a.moves else &.{};
+    /// The root of the caller's view (`Allowed.root`); empty: none.
+    fn root(wk: *const Walker) []const u8 {
+        return if (wk.allowed) |a| a.root else "";
     }
 
     /// Everything a walk does between two looks into a filesystem: what
@@ -5573,7 +5702,7 @@ const Walker = struct {
                 if (!followable(wk)) return error.AccessDenied;
                 wk.hops += 1;
                 if (wk.hops > MAX_LINKS) return error.Loop;
-                wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, if (wk.moves().len != 0) wk.moved else null);
+                wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, wk.root().len);
                 wk.fresh = true;
             } else wk.end += 1;
         }
@@ -5582,7 +5711,7 @@ const Walker = struct {
         while (true) {
             if (wk.fresh) {
                 wk.fresh = false;
-                if (wk.moves().len != 0) wk.len = try moveIn(wk.moves(), wk.out, wk.len, wk.moved);
+                if (wk.root().len != 0) wk.len = try underRoot(wk.root(), wk.out, wk.len);
                 wk.end = 1;
                 // At the root; the first pass of a path from a held
                 // directory, at that directory.
@@ -5647,23 +5776,17 @@ const Walker = struct {
 /// out of the frame that is on the stack while a link is read, which for
 /// a filesystem on a disk is the deepest the kernel's stack goes.
 ///
-/// In a view that moves (`moved`: where the pass's path went by), the
-/// directory the link is in is taken as it is shown, and so is what
-/// comes out: the next pass makes it the path it is (`moveIn`).
-noinline fn spliceTarget(out: []u8, scratch: []u8, end: usize, len: usize, target_len: usize, moved: ?*const viewmoves.Moved) Error!usize {
+/// In a view with a root of its own (`root_len`: the bytes of the path
+/// that are the root's; 0: none), the directory the link is in is taken
+/// from that root, and so is what comes out: the next pass makes it the
+/// path it is (`underRoot`).
+noinline fn spliceTarget(out: []u8, scratch: []u8, end: usize, len: usize, target_len: usize, root_len: usize) Error!usize {
     const dir_end = std.mem.lastIndexOfScalar(u8, out[0..end], '/').?;
-    // The directory the link is in: its shown place, if it has one, and
-    // what follows that place in the path.
-    var head: []const u8 = "";
-    var from: usize = 0;
-    if (moved) |m| {
-        // A link in the path a move shows (made since the view was):
-        // what it points to has no meaning in the view.
-        if (end <= m.real_skip) return error.NotFound;
-        head = m.shown;
-        from = m.real_skip;
-    }
-    const tail = out[from..dir_end];
+    // The directory the link is in, from the view's root.
+    // (A link in the root's own path, made since the view was: what it
+    // points to has no meaning in the view.)
+    if (root_len != 0 and end <= root_len) return error.NotFound;
+    const tail = out[root_len..dir_end];
     const rest = out[end..len];
     if (target_len + rest.len > scratch.len) return error.NameTooLong;
     const target = scratch[0..target_len];
@@ -5671,23 +5794,24 @@ noinline fn spliceTarget(out: []u8, scratch: []u8, end: usize, len: usize, targe
     const joined = scratch[0 .. target.len + rest.len];
     // `normalize` writes `out` while reading the base from it: the base is
     // copied first, behind the joined path.
-    const base_len = head.len + tail.len;
+    const base_len = tail.len;
     if (joined.len + base_len > scratch.len) return error.NameTooLong;
     const base = scratch[joined.len..][0..base_len];
-    @memcpy(base[0..head.len], head);
-    @memcpy(base[head.len..], tail);
+    @memcpy(base, tail);
     const plain = try normalize(out, if (base_len == 0) "/" else base, if (joined.len == 0) "." else joined);
     return plain.len;
 }
 
-/// For `walk` in a view that moves: the shown path in `out[0..len]` made
-/// the path it is (`viewmoves.inPlace`), its new length. A function of
-/// its own, out of the walk's frame.
-noinline fn moveIn(moves: []const viewmoves.Move, out: []u8, len: usize, moved: *viewmoves.Moved) Error!usize {
-    return viewmoves.inPlace(moves, out, len, moved) catch |e| switch (e) {
-        error.NameTooLong => error.NameTooLong,
-        else => error.NotFound,
-    };
+/// For `walk` in a view with a root of its own: the path in
+/// `out[0..len]`, given from the root `root`, made the path it is (the
+/// root's path before it), its new length. A function of its own, out of
+/// the walk's frame.
+noinline fn underRoot(root: []const u8, out: []u8, len: usize) Error!usize {
+    const rest = if (len == 1) 0 else len;
+    if (root.len + rest > out.len) return error.NameTooLong;
+    std.mem.copyBackwards(u8, out[root.len..][0..rest], out[0..rest]);
+    @memcpy(out[0..root.len], root);
+    return root.len + rest;
 }
 
 /// Make an absolute, normalized path of `path` in `out`: relative to the
