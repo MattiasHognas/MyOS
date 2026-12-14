@@ -1818,12 +1818,16 @@ more.
   - Decided: the kernel applies it by the program's path at `execve`;
     a text file for each program in `/etc/myos/profiles` and
     `/usr/share/myos/profiles`, loaded by a program in user space; a
-    default by who runs the program where it has none. To decide
-    here, into [decisions](decisions.md#security): the words of the
-    file; which profile a script run by an interpreter gets (the
-    interpreter's or the script's); what a change of a profile means
-    for processes already running; who may load the table; who makes
-    the session's view, and when (DESK-9's login step). The "graphical
+    default by who runs the program where it has none; the file is a
+    few plain lines by purpose (files to read, files to write, the
+    network, limits: about ten words, as pledge and unveil), with a
+    word added when a real program needs it; a script gets its own
+    profile if it has one, else its interpreter's; a changed file is
+    for programs started after it, and a running one keeps what it
+    started with; only user 0 loads the table, through one loader at
+    boot and on request. To decide here, into
+    [decisions](decisions.md#security): who makes the session's view,
+    and when (DESK-9's login step). The "graphical
     app" and "compositor" profiles are written from what is known and
     corrected against the first session that runs (DESK-6): what a
     compositor, its programs, D-Bus and a portal open and whom they

@@ -432,6 +432,25 @@ None of this is built; it is what a profile is to be. Decided so far:
   would let them; the tests' .NET program in its ready profile; and a
   program that reads a person's keys and sends them out, which works
   on Linux as that person and is refused twice here.
+- **The file is a few plain lines, by purpose** (2026-12-14): files to
+  read, files to write, the network, limits; about ten words in all,
+  and a word is added when a real program needs it. A profile is to be
+  read and reviewed by a person. Chosen over detailed rules with
+  patterns for paths and system calls as AppArmor's, which grow long
+  and hide mistakes, and over a structured format, which is more to
+  read for the same content.
+- **A script gets its own profile if it has one, else its
+  interpreter's** (2026-12-14): the kernel has the script's path at
+  `execve`. Chosen over the interpreter's always (every Python program
+  would share one, as wide as the widest) and over refusing a script
+  with none.
+- **A changed profile is for programs started after it** (2026-12-14):
+  a running program keeps what it started with, so nothing changes
+  under it in the middle of its work. Rights taken back from a running
+  process are their own mechanism.
+- **Only user 0 loads the table**, through one loader, at boot and on
+  request (2026-12-14). A person can narrow their own programs when
+  starting them and widen nothing.
 - A profile is applied from outside the program, at `execve`, and must
   not hang on who starts the program: under an unmodified compositor
   that is the compositor or a shell, not a launcher of MyOS's.
