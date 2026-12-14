@@ -56,6 +56,10 @@ pub const OpenFile = struct {
     /// gone once it is removed), held once. `offset` is then the place in
     /// its listing.
     dir: ?*vfs.Dir = null,
+    /// For a file of a filesystem: the mount it was opened in (Linux's
+    /// `f_path.mnt`), whose flags its changes and mappings ask
+    /// (`vfs.mountFlagsOf`). None for one of no mount.
+    mount: vfs.MountRef = .{},
     /// For a file open for writing: the path it was opened by, absolute
     /// and normalized, in memory of the open file's own (what watchers
     /// are told changes by: `inotify.zig`).

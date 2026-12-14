@@ -1915,7 +1915,7 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
     defer putFile(of);
     switch (of.kind) {
         .file => {
-            if (of.generated != null or of.node.ops.set_mode == null) return err(.ROFS);
+            if (of.generated != null or of.node.ops.set_mode == null or vfs.mountFlagsOf(of.mount).read_only) return err(.ROFS);
             const bits = modeChange(nodeAttrs(&of.node), mode) catch |e| return vfsError(e);
             vfs.setNodeMode(&of.node, bits) catch |e| return vfsError(e);
             if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
@@ -1927,6 +1927,7 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
             const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
             defer dir.deinit();
             if (dir.gone) return changeGoneDir(of.dir.?, dir.text, .{ .mode = mode });
+            if (vfs.mountFlagsAt(dir.text).read_only) return err(.ROFS);
             vfs.setModeChecked(dir.text, null, chmodDecision(&mode)) catch |e| return byPathError(e);
             kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
             return 0;
@@ -2022,6 +2023,9 @@ fn chmodTry(dirfd: u64, path_ptr: u64, mode: u64, no_follow: bool, by_path: bool
     defer given.deinit();
     const what = namedTry(&given, by_path);
     if (what == .none) return missing(given.text, answerOf(&given, by_path));
+    // Through a read-only mount: nothing (Linux's `chmod_common` asks
+    // `mnt_want_write` first).
+    if (vfs.mountFlagsWalked(given.text, answerOf(&given, by_path)).read_only) return err(.ROFS);
     if (what == .symlink) return err(.OPNOTSUPP);
     vfs.setModeChecked(given.text, answerOf(&given, by_path), chmodDecision(&mode)) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
@@ -2074,7 +2078,7 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
     defer putFile(of);
     switch (of.kind) {
         .file => {
-            if (of.generated != null or of.node.ops.set_owner == null) return err(.ROFS);
+            if (of.generated != null or of.node.ops.set_owner == null or vfs.mountFlagsOf(of.mount).read_only) return err(.ROFS);
             const now = nodeAttrs(&of.node);
             const change = ownerChange(.{ now.uid, now.gid }, uid, gid) orelse return err(.PERM);
             vfs.setNodeOwner(&of.node, change[0], change[1], true) catch |e| return vfsError(e);
@@ -3054,9 +3058,10 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
                 opened.node.dev = of.node.dev;
                 return null;
             }
-            if (writes and !vfs.isWritable(&of.node)) return err(.ROFS);
+            if (writes and (!vfs.isWritable(&of.node) or vfs.mountFlagsOf(of.mount).read_only)) return err(.ROFS);
             vfs.retain(&of.node);
             opened.node = of.node;
+            opened.mount = of.mount;
             opened.readable = reads;
             opened.writable = writes;
             opened.append = flags & abi.O.APPEND != 0;
@@ -3131,6 +3136,24 @@ noinline fn openRefused(given: *const Path, what: *const Named, flags: u64) ?u64
     return if (allowed) null else err(.ACCES);
 }
 
+/// What `open` asks of the mount the walk of `given` came to before the
+/// caller's permission, in Linux's order (`open_last_lookups`, `do_open`,
+/// `may_open`): a name to be made, or a file to be emptied (`O_TRUNC`),
+/// where nothing can be changed (`EROFS`: the filesystem's or the
+/// mount's); a device's node under `MS_NODEV` (`EACCES`). (A file
+/// opened for writing is `EROFS` after its permission: `openFile`.) Only
+/// an open that may change or open a device asks. Null to go on.
+fn openMountRefused(given: *const Path, what: *const Named, flags: u64) ?u64 {
+    switch (what.*) {
+        .none => if (flags & abi.O.CREAT != 0 and !given.directory_wanted and flags & abi.O.DIRECTORY == 0 and
+            !vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS),
+        .file => if (flags & abi.O.TRUNC != 0 and !vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS),
+        .node => if (vfs.mountFlagsWalked(given.text, &given.walked).nodev) return err(.ACCES),
+        else => {},
+    }
+    return null;
+}
+
 /// Whether the calling thread may do `mask` to the file at `path`, which
 /// `walked` found: by its metadata, with no node made where its
 /// filesystem can say it so (`vfs.statFile`). True for a file gone since
@@ -3152,8 +3175,11 @@ fn fileMay(path: []const u8, walked: *const vfs.Walked, mask: u32) bool {
 /// its walk's; null: by the path): `EACCES` unless the directory it is
 /// in may be written and searched (`perm.mayMakeIn`), where something can
 /// be made there at all (the call says `EROFS` otherwise, as Linux's,
-/// which asks that first). Null to go on.
+/// which asks that first). `EROFS` here where the mount is read-only
+/// (Linux's `filename_create` asks `mnt_want_write` before
+/// `may_create`). Null to go on.
 fn makeRefused(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
+    if (vfs.mountFlagsWalked(path, walked).read_only) return err(.ROFS);
     if (perm.mayMakeIn(path, walked) or !vfs.isWritableWalked(path, walked)) return null;
     return err(.ACCES);
 }
@@ -3163,9 +3189,11 @@ fn makeRefused(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
 /// directory if `dir`: `EACCES` unless the directory it is in may be
 /// written and searched, `EPERM` if that directory is sticky and the
 /// caller owns neither it nor what the name names (`perm.mayRemoveFrom`),
-/// where the filesystem can be changed at all (`EROFS` otherwise). Null
-/// to go on.
+/// where the filesystem can be changed at all (`EROFS` otherwise, from
+/// the call). `EROFS` first where the mount the name is in is read-only
+/// (Linux's `mnt_want_write` before `may_delete`). Null to go on.
 fn removeRefused(path: []const u8, walked: ?*const vfs.Walked, dir: bool) ?u64 {
+    if (vfs.nameMountFlagsWalked(path, walked).read_only) return err(.ROFS);
     const r = perm.mayRemoveFrom(path, walked, if (dir) .directory else .other);
     if (r == .yes or !vfs.isWritableWalked(path, walked)) return null;
     return if (r == .sticky) err(.PERM) else err(.ACCES);
@@ -3179,6 +3207,9 @@ fn removeRefused(path: []const u8, walked: ?*const vfs.Walked, dir: bool) ?u64 {
 /// directory written itself (its `..` changes: Linux's `vfs_rename`).
 /// Null to go on.
 fn renameRefused(old: []const u8, old_w: ?*const vfs.Walked, new: []const u8, new_w: ?*const vfs.Walked, dir: bool, target: Named) ?u64 {
+    // One end's mount read-only and the other's not: two mounts (`EXDEV`,
+    // which Linux asks before `EROFS`).
+    if (vfs.nameMountFlagsWalked(old, old_w).read_only != vfs.nameMountFlagsWalked(new, new_w).read_only) return err(.XDEV);
     if (removeRefused(old, old_w, dir)) |e| return e;
     if (target == .none) {
         if (makeRefused(new, new_w)) |e| return e;
@@ -3190,8 +3221,10 @@ fn renameRefused(old: []const u8, old_w: ?*const vfs.Walked, new: []const u8, ne
 
 /// `truncate`'s permission (Linux's `vfs_truncate`): the file at `path`
 /// written (`EACCES`), where its filesystem can be (`EROFS` otherwise,
-/// from the call). Null to go on.
+/// from the call); `EROFS` first where its mount is read-only. Null to
+/// go on.
 fn truncateRefused(path: []const u8) ?u64 {
+    if (vfs.mountFlagsAt(path).read_only) return err(.ROFS);
     if (perm.mayAnyway(perm.MAY_WRITE, false) or !vfs.isWritablePath(path)) return null;
     const node = vfs.lookup(path) orelse return null;
     defer vfs.release(&node);
@@ -3262,6 +3295,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
     const access = flags & abi.O.ACCMODE;
     if (access == abi.O.ACCMODE) return err(.INVAL);
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
+    if (openMountRefused(given, &what, flags)) |e| return e;
     if (openRefused(given, &what, flags)) |e| return e;
     const failed: ?u64 = switch (what) {
         .symlink => err(.LOOP),
@@ -3300,6 +3334,7 @@ noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64,
         error.Stale => return if (sure) err(.NOENT) else AGAIN,
         else => |other| return vfsError(other),
     };
+    opened.mount = vfs.mountRefWalked(path, walked);
     opened.readable = access != abi.O.WRONLY;
     opened.writable = access != abi.O.RDONLY;
     opened.append = flags & abi.O.APPEND != 0;
@@ -3504,6 +3539,7 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
     if (access != abi.O.RDONLY) {
         if (!comm_file) return err(.ROFS);
         if (g.pid != 0 and g.pid != p.pid) return err(.ACCES);
+        if (vfs.mountFlagsAt(path).read_only) return err(.ROFS);
         opened.comm_target = .{ .pid = p.pid, .tid = if (g.file == .task_comm) g.tid else p.pid };
         opened.writable = true;
         opened.readable = access == abi.O.RDWR;
@@ -3543,6 +3579,9 @@ noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, s
     // the walk found is not what the path names.
     var w = walked;
     if (access != abi.O.RDONLY) {
+        // Not through a read-only mount: after the permission, as Linux's
+        // `do_dentry_open` asks `mnt_want_write`.
+        if (vfs.mountFlagsWalked(path, walked).read_only) return err(.ROFS);
         vfs.prepareWrite(path, if (sure) null else walked, flags & abi.O.TRUNC == 0) catch |e| switch (e) {
             error.Stale => return AGAIN,
             else => |other| return vfsError(other),
@@ -3555,6 +3594,7 @@ noinline fn openFile(path: []const u8, walked: ?*const vfs.Walked, flags: u64, s
         // (On the last try, with the moves held off: by the path.)
         if (sure) fileAt(path) else return AGAIN) else fileAt(path);
     opened.node = node orelse return err(.NOENT);
+    opened.mount = vfs.mountRefWalked(path, walked);
     if (access != abi.O.RDONLY and !vfs.isWritable(&opened.node)) {
         vfs.release(&opened.node);
         return err(.ROFS);
@@ -4293,11 +4333,16 @@ fn sysXattr(number: u64, f: *const arch.Frame) u64 {
         Sys.fremovexattr => .{ .remove, .fd },
         else => unreachable,
     };
+    // Whether what is named is under a read-only mount: a change is
+    // `EROFS` there (Linux's `mnt_want_write`, after the lookup and the
+    // name).
+    var read_only = false;
     if (target == .fd) {
         const of = getFile(f.rdi) orelse return err(.BADF);
-        putFile(of);
+        defer putFile(of);
+        if (op == .set or op == .remove) read_only = xattrFdReadOnly(of);
     } else {
-        const e = xattrNamed(f.rdi, target == .path);
+        const e = xattrNamed(f.rdi, target == .path, &read_only);
         if (e != 0) return e;
     }
     if (op == .list) return 0;
@@ -4306,18 +4351,33 @@ fn sysXattr(number: u64, f: *const arch.Frame) u64 {
     const len = uaccess.copyStringFromUser(&name, f.rsi) catch |e| return err(if (e == error.Fault) .FAULT else .RANGE);
     if (len == 0) return err(.RANGE);
     if (op == .set and f.r8 & ~@as(u64, abi.XATTR.CREATE | abi.XATTR.REPLACE) != 0) return err(.INVAL);
+    if (read_only and (op == .set or op == .remove)) return err(.ROFS);
     return err(.OPNOTSUPP);
 }
 
 /// Whether the path at `path_ptr` names something (links followed if
-/// `follow`): 0, or the error.
-noinline fn xattrNamed(path_ptr: u64, follow: bool) u64 {
+/// `follow`): 0, or the error; and whether its mount is read-only, into
+/// `read_only`.
+noinline fn xattrNamed(path_ptr: u64, follow: bool, read_only: *bool) u64 {
     var given = switch (Path.fromFollowing(CWD, path_ptr, follow)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer given.deinit();
-    return if (namedTry(&given, true) == .none) missing(given.text, answerOf(&given, true)) else 0;
+    if (namedTry(&given, true) == .none) return missing(given.text, answerOf(&given, true));
+    read_only.* = vfs.mountFlagsWalked(given.text, &given.walked).read_only;
+    return 0;
+}
+
+/// Whether the open file `of` (a file's, a directory's) is of a
+/// read-only mount, for the `f` forms of the calls that change
+/// extended attributes.
+noinline fn xattrFdReadOnly(of: *OpenFile) bool {
+    if (of.kind == .file) return vfs.mountFlagsOf(of.mount).read_only;
+    const d = of.dir orelse return false;
+    const dir = DirText.of(d) orelse return false;
+    defer dir.deinit();
+    return !dir.gone and vfs.mountFlagsAt(dir.text).read_only;
 }
 
 /// Write `data` from the kernel to `of` (a file at `at`, or its offset; a
@@ -4591,7 +4651,7 @@ fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool) u64 {
     defer putFile(of);
     switch (of.kind) {
         .file => {
-            if (of.generated != null) return err(.ROFS);
+            if (of.generated != null or vfs.mountFlagsOf(of.mount).read_only) return err(.ROFS);
             if (!perm.mayAnyway(perm.MAY_WRITE, false) or times_named) {
                 if (timesRefused(vfs.attrsOfNode(&of.node), false, times_named)) |e| return e;
             }
@@ -4605,6 +4665,7 @@ fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool) u64 {
             const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
             defer dir.deinit();
             if (dir.gone) return changeGoneDir(of.dir.?, dir.text, .{ .times = .{ atime, mtime } });
+            if (vfs.mountFlagsAt(dir.text).read_only) return err(.ROFS);
             if (timesRefused(vfs.attrsWalked(dir.text, null, true) orelse return err(.NOENT), true, times_named)) |e| return e;
             vfs.setTimesAt(dir.text, atime, mtime) catch |e| return vfsError(e);
             kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
@@ -4624,6 +4685,9 @@ fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, t
     switch (what) {
         .none => return missing(given.text, answerOf(&given, by_path)),
         .file, .directory, .symlink => {
+            // Through a read-only mount: nothing (Linux's `vfs_utimes`
+            // asks `mnt_want_write` before the permission).
+            if (vfs.mountFlagsWalked(given.text, answerOf(&given, by_path)).read_only) return err(.ROFS);
             if (timesRefusedAt(given.text, answerOf(&given, by_path), what, times_named)) |e| return e;
             vfs.setTimesWalked(given.text, answerOf(&given, by_path), atime, mtime) catch |e| return changeError(e);
         },
@@ -9744,9 +9808,13 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// (`fs/proc.zig`), `/sys` and `/sys/fs/cgroup` (`fs/sysfs.zig`) there
 /// too, their source not looked at. Another type is `ENODEV`;
 /// `MS_RDONLY` is needed for EROFS (`EROFS` without it: it cannot be
-/// written); `MS_NOSUID` is kept with the mount (the set-user-ID and
-/// set-group-ID bits of its files count for nothing at `execve`, and
-/// `/proc/mounts` says `nosuid`), and a flag beyond those that ask for no more than that is
+/// written); `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` are
+/// kept with the mount, each mount its own (`vfs.MountFlags`: nothing
+/// changed through a read-only one, `EROFS`; the set-user-ID and
+/// set-group-ID bits of its files count for nothing at `execve`; its
+/// device nodes do not open, `EACCES`; its programs do not run, `EACCES`,
+/// nor are its files mapped to be run, `EPERM`; `/proc/mounts` and
+/// `statfs` say them), and a flag beyond those that ask for no more than that is
 /// `EINVAL` (no remount, bind or move); `data` (the options) is not
 /// looked at. Only with `CAP_SYS_ADMIN` (as Linux; `EPERM`). The mount is
 /// in the caller's table (`vfs.mountOwned`): a process in a view mounts
@@ -9795,9 +9863,9 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
         .none => return missing(target.text, &target.walked),
         else => return err(.NOTDIR),
     }
-    // `MS_NOSUID` is kept with the mount (`vfs.nosuidAt`); the other
-    // flags taken change nothing.
-    const mount_flags: vfs.MountFlags = .{ .nosuid = bits & abi.MS.NOSUID != 0 };
+    // `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` are kept with
+    // the mount (`vfs.MountFlags`); the other flags taken change nothing.
+    const mount_flags: vfs.MountFlags = .{ .read_only = read_only, .nosuid = bits & abi.MS.NOSUID != 0, .nodev = bits & abi.MS.NODEV != 0, .noexec = bits & abi.MS.NOEXEC != 0 };
     ownCallerTable();
     if (device) |d| return mountAs(kind, d.name, target.text, read_only, mount_flags);
     devtmpfs.mountAt(target.text, kernelFs(kind), mount_flags) catch |e| return switch (e) {
@@ -9914,15 +9982,11 @@ fn unmountInView(target: []const u8) ?u64 {
 }
 
 /// `EPERM` unless the calling thread may mount and unmount in its
-/// table: with `CAP_SYS_ADMIN`, in a view or not (`sysMount`). The
-/// mounts no table holds any more are taken apart first, where nothing
-/// holds them (`vfs.reapGone`: a view whose last process ended took its
-/// table with it).
+/// table: with `CAP_SYS_ADMIN`, in a view or not (`sysMount`).
 noinline fn mayMount() ?u64 {
     const me = thread.current();
     if (me.process == null) return err(.NOSYS);
     if (!kcred.capable(&me.cred, .sys_admin)) return err(.PERM);
-    _ = vfs.reapGone();
     return null;
 }
 
@@ -9964,7 +10028,15 @@ noinline fn mayNotPrivileged(cap: kcred.Cap) ?u64 {
 /// in memory (`TMPFS_MAGIC`).
 fn statFsOf(path: []const u8, walked: ?*const vfs.Walked) abi.StatFs {
     var sp: vfs.Space = undefined;
-    if (!vfs.spaceWalked(path, walked, &sp)) return .{ .type = 0x01021994 }; // TMPFS_MAGIC
+    // The mount's flags, as Linux's `calculate_f_flags` (every mount
+    // says `relatime`, as `/proc/mounts` does).
+    const mf = vfs.mountFlagsWalked(path, walked);
+    var flags: i64 = abi.ST.VALID | abi.ST.RELATIME;
+    if (mf.read_only) flags |= abi.ST.RDONLY;
+    if (mf.nosuid) flags |= abi.ST.NOSUID;
+    if (mf.nodev) flags |= abi.ST.NODEV;
+    if (mf.noexec) flags |= abi.ST.NOEXEC;
+    if (!vfs.spaceWalked(path, walked, &sp)) return .{ .type = 0x01021994, .flags = flags | abi.ST.RDONLY }; // TMPFS_MAGIC
     return .{
         .type = sp.magic,
         .bsize = sp.block_size,
@@ -9974,7 +10046,7 @@ fn statFsOf(path: []const u8, walked: ?*const vfs.Walked) abi.StatFs {
         .files = sp.files,
         .ffree = sp.free_files,
         .frsize = sp.block_size,
-        .flags = if (sp.read_only) 1 else 0, // ST_RDONLY
+        .flags = if (sp.read_only) flags | abi.ST.RDONLY else flags,
     };
 }
 
@@ -10055,6 +10127,10 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             // fault is handled where its filesystem's lock cannot be taken.
             // A memory object can (`memfd.zig`): it has a lock of its own.
             if (of.kind != .file or of.generated != null) break :blk err(.NODEV);
+            // A file of a `noexec` mount is not mapped to be run: after
+            // the descriptor's own checks, before whether the file can be
+            // mapped at all, as Linux's `do_mmap`.
+            if (f.rdx & abi.PROT.EXEC != 0 and of.readable and vfs.mountFlagsOf(of.mount).noexec) break :blk err(.PERM);
             // (Counted files can be mapped where their filesystem holds
             // them for a mapping: memory files, `/tmp`'s, and files on a
             // disk, whose faults read without the address-space lock,

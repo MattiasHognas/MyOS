@@ -77,7 +77,14 @@ protocols have also been model-checked (see
   (`user_memory.handleFault`, "A page of a file on a disk"); and a
   mapping's hold on such a file is given up by a thread of its own
   (`blockfs.releaseLater`), since a region goes under the address-space
-  lock or with interrupts off.
+  lock or with interrupts off. The same thread takes apart the mounts a
+  view left when it went (`vfs.reapGone`, its `useReaper`): a view goes
+  with its last process, from the scheduler, where a volume's way out
+  (which sleeps) may not run, so the view only marks them and wakes the
+  thread (`blockfs.reapSoon`: its spinlock and a wake, nothing else), as
+  do the last directory held in such a mount and the last file open in
+  its volume. The thread holds nothing of the VFS's when it calls
+  `reapGone`, which takes the mounters' own locks in `Release`.
 - **A sleeping lock spins first while its holder runs** (2026-12-10,
   as Linux's `mutex.c` and `rwsem.c`). A thread that finds a `Mutex`
   or a `RwLock` held by a thread on a CPU waits for it spinning

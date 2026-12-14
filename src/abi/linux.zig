@@ -1092,6 +1092,18 @@ pub const StatFs = extern struct {
     flags: i64 = 1, // read-only
     spare: [4]i64 = .{ 0, 0, 0, 0 },
 };
+/// `statfs`'s `f_flags`: the mount's flags (Linux's `ST_*`), and that
+/// they are given at all (`ST_VALID`, which glibc's `statvfs` takes them
+/// by, instead of reading `/proc/mounts`).
+pub const ST = struct {
+    pub const RDONLY = 0x1;
+    pub const NOSUID = 0x2;
+    pub const NODEV = 0x4;
+    pub const NOEXEC = 0x8;
+    pub const VALID = 0x20;
+    pub const RELATIME = 0x1000;
+};
+
 /// The magic number of a RAM-backed filesystem (`TMPFS_MAGIC`), which is
 /// the nearest thing to the initrd.
 pub const TMPFS_MAGIC = 0x01021994;
