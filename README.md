@@ -8,10 +8,8 @@ starts and runs without being recompiled.
 Version 0.2: the ISO is MyOS alone. It boots to MyOS's prompt and
 installs MyOS onto a disk; from there `userland install debian` brings
 Debian in from Debian's own archive, and Debian's unmodified `dpkg` and
-`apt` install the rest. Version 0.1 was an ASP.NET Core API serving
-requests over a TCP stack of MyOS's own and keeping its data on a
-copy-on-write filesystem of MyOS's own, on every CPU of the machine.
-Next: Linux's permissions enforced, then a Wayland desktop.
+`apt` install the rest. Linux's users, permissions and capabilities are
+enforced as Linux has them.
 
 **[Using MyOS](docs/using.md)** describes how to install and run MyOS:
 in an emulator or on a real machine, and Debian brought in from its
@@ -56,7 +54,7 @@ The full list, and what each asks of the kernel, is in
 - **Hardening**: SMEP, SMAP, UMIP, W^X for the kernel itself, KASLR,
   guard pages, Spectre v1 clamps on every user pointer and index.
 
-About 78 000 lines of kernel and 64 000 lines of tests: unit tests on
+About 97 000 lines of kernel and 100 000 lines of tests: unit tests on
 the host, tests inside the running kernel, whole-system scenarios under
 QEMU (some of them meant to crash), model checks of the lock-free parts,
 and a crash replay of the filesystems.
@@ -85,12 +83,14 @@ measured and where it is not a fair comparison is in
 
 ## Where it is going
 
-1. What a Debian userland makes dear: a library's pages shared between
-   programs, and installs as fast as on ext4.
-2. Linux's users, permissions and capabilities enforced as Linux has
-   them, with MyOS's views as a boundary around them.
-3. A Wayland desktop: Debian's compositors first (sway, labwc), then a
+The target, none of it built yet:
+
+1. A Wayland desktop: Debian's compositors first (sway, labwc), then a
    compositor of MyOS's own.
+2. Programs confined by profiles: a view and its grants made from what
+   a program needs.
+3. What a Debian userland makes dear: installs, names and listings as
+   fast as on ext4.
 4. Real hardware: more disks and network cards, Wi-Fi, a GPU.
 
 The order, and every open task, is in the [roadmap](docs/todo.md); why
@@ -124,12 +124,10 @@ How it works:
 - [Architecture](docs/architecture.md): the map of the kernel, and where each part is explained
 - [Syscall ABI](docs/syscalls.md): Linux's x86-64 ABI as MyOS implements it
 - [Concurrency and locking](docs/locking.md): locks, their order, sleeping and waking, the TLB
-- [myfs](docs/filesystem.md): the on-disk format, its commit and recovery, its tools
-- [Persistence](docs/persistence.md): what a program is promised about its data
+- [Persistence](docs/persistence.md): what a program is promised about its data, the on-disk format of myfs, its commit and recovery, its tools
 
 Why, and what next:
-- [Decisions](docs/decisions.md): what was decided while building it, and why
-- [Beyond Linux](docs/design-beyond-linux.md): where MyOS means to differ from Linux behind the same interface
+- [Decisions](docs/decisions.md): the decisions MyOS stands on, by subject, and why
 - [Research notes](docs/research.md): papers and techniques, and what came of each
 - [Roadmap](docs/todo.md): open work by area, and the order of it
 

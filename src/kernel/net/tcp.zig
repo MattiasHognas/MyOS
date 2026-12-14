@@ -4,8 +4,8 @@
 //! tables and the timers; this is the protocol, tested on the host with
 //! scripted exchanges, a lossy wire between two connections, and a fuzzer
 //! on received segments (`tests/host/tcp_test.zig`). smoltcp's state
-//! machine was the reference for its shape (`docs/design-beyond-linux.md`,
-//! decision 2).
+//! machine was the reference for its shape (`docs/decisions.md`,
+//! "The network").
 //!
 //! How it is driven: the owner gives it what came (`receive`), what the
 //! program wants (`send`, `recv`, `close`, `abort`), and asks it what to

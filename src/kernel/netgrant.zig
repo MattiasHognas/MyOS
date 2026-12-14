@@ -5,7 +5,7 @@
 //! of addresses and ports. A process with no grant (`null`) may use all of
 //! the network. A child gets its parent's grant, `execve` keeps it, and a
 //! process can only narrow its own: never reach more than it could
-//! (`docs/design-beyond-linux.md`, decision 1). What is not allowed fails
+//! (`docs/decisions.md`, "Security by design"). What is not allowed fails
 //! with `EACCES`; nothing is killed.
 //!
 //! A socket is a capability, like any descriptor: one that is connected,

@@ -757,7 +757,7 @@ note_stack_peak() {
     local peak
     peak="$(grep -aoE -m1 '^MYOS_STACK_PEAK bytes=[0-9]+' "$log" | cut -d= -f2 || true)"
     if [[ -n "$peak" ]] && ((peak > stack_note_at)); then
-        echo "note: [$scenario] the deepest kernel stack use is $peak bytes, over $stack_note_at (the limit is 12288): the deepest paths and how they were cut are in docs/development.md, \"Room on the kernel stack\""
+        echo "note: [$scenario] the deepest kernel stack use is $peak bytes, over $stack_note_at (the limit is 12288): the deepest paths are in docs/development.md, \"Room on the kernel stack\""
     fi
 }
 # Leave the current scenario out, saying why.

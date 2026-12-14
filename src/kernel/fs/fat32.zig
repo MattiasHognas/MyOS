@@ -2,8 +2,8 @@
 //! order that keeps a crash to the file being changed.
 //!
 //! For exchanging files with other systems (the EFI system partition, USB
-//! sticks), not as the system's own filesystem (`docs/design-beyond-linux.md`,
-//! decision 3). The reference is Microsoft's "FAT: General Overview of
+//! sticks), not as the system's own filesystem (`docs/decisions.md`,
+//! under Storage). The reference is Microsoft's "FAT: General Overview of
 //! On-Disk Format" (fatgen103), and where it leaves room, what Linux's
 //! `vfat` driver and `mkfs.fat`/`fsck.fat` do.
 //!

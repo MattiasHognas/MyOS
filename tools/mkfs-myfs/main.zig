@@ -1,4 +1,4 @@
-//! Make a myfs volume (`docs/filesystem.md`) on a disk image, or on a
+//! Make a myfs volume (`docs/persistence.md`) on a disk image, or on a
 //! partition of one, with the kernel's own myfs code; optionally filled
 //! from a directory of this machine. `image.zig` says what is made (and
 //! `mkfs-myfs` with no arguments prints how to ask for it); this is the

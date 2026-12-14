@@ -8,7 +8,7 @@
 //! the blocks asked for exist and that the buffer is exactly their size,
 //! and its own failures come back as `error.Io`.
 //!
-//! There is no cache here (`docs/design-beyond-linux.md`, decision 3): the
+//! There is no cache here (`docs/decisions.md`, under Storage): the
 //! page cache is the cache for block devices too, and until it exists
 //! every call goes to the driver.
 //!

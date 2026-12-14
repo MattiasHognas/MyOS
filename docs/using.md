@@ -132,10 +132,9 @@ Limine's EFI program, which starts MyOS:
 5. Run `sudo update-grub`.
 
 Started this way MyOS runs from memory and keeps nothing, and
-`userland install debian` refuses there. Installing it into free space
-beside the other system, with the entry added for you, is task HW-14
-in the [roadmap](todo.md); until then an install that keeps what is
-written needs a whole NVMe disk of its own.
+`userland install debian` refuses there. An install that keeps what is
+written needs a whole NVMe disk of its own: `myos-install` does not
+install into free space beside another system.
 
 ## Debian
 
@@ -195,13 +194,14 @@ $ userland remove debian
 
 The next boot from the first entry is then MyOS's own as well.
 
-## Not yet
+## What is not there
 
 - No desktop: the console and the serial line only.
-- Disks: NVMe only, and a kept install needs a whole disk (HW-14).
+- Disks: NVMe only, and a kept install needs a whole disk.
 - Network: no Realtek or Wi-Fi cards.
 - At most 1024 open files per process.
 
-The full list of what runs is in
+What is planned is in the [roadmap](todo.md). The full list of what
+runs is in
 [what Linux programs ask of the kernel](linux-programs.md); building
 MyOS yourself is in [development](development.md).

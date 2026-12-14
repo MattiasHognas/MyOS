@@ -10,7 +10,7 @@
 //! waits for its CPU. A spinner comes in only when nobody waits, so
 //! those queued keep their turn. With four threads creating files in
 //! myfs, readers of the tree slept 91 000 times waiting for its writers
-//! before (2026-12-10, `docs/development.md`). Its
+//! before (2026-12-10, `docs/decisions.md`). Its
 //! state (the readers inside, the writer, who waits) is under a spinlock
 //! inside it (`guard`), held for a few instructions; looking at the state
 //! and taking the lock, or joining a queue, is one step under it

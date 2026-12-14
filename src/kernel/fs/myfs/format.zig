@@ -1,6 +1,6 @@
 //! The on-disk format of myfs, MyOS's own filesystem: every structure's
 //! layout, how it is encoded and decoded, and the checks a decoder makes.
-//! `docs/filesystem.md` describes the format in words; this file is the
+//! `docs/persistence.md` describes the format in words; this file is the
 //! format, and where the two differ, this file is right and the document
 //! is wrong.
 //!

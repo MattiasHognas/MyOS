@@ -2,10 +2,10 @@
 # read by scripts/check-frames.sh (`zig build check-frames`).
 #
 # The deepest paths of the in-kernel suite and of the boot into Debian
-# were cut to leave room under the tests' 12288-byte limit of a 16 KiB
-# kernel stack (docs/development.md, "Room on the kernel stack"). A frame
-# on such a path that grows back fails the check here, before a run's
-# stack peak creeps up to the limit.
+# have little room under the tests' 12288-byte limit of a 16 KiB kernel
+# stack (docs/development.md, "Room on the kernel stack"). A frame on
+# such a path that grows fails the check here, before a run's stack
+# peak creeps up to the limit.
 #
 # Each line: the build it applies to, the ceiling in bytes, the function.
 # A function's frame may be at its ceiling, not over it; generic

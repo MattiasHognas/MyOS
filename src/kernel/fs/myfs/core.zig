@@ -1,4 +1,4 @@
-//! myfs, MyOS's own filesystem (`docs/filesystem.md`): copy-on-write
+//! myfs, MyOS's own filesystem (`docs/persistence.md`): copy-on-write
 //! throughout, one B+tree of inodes, directory entries and extents, every
 //! block's checksum in its parent, two superblocks taking turns, and a
 //! commit that is whole.

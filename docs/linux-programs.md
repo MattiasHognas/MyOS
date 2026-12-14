@@ -2,14 +2,13 @@
 
 MyOS runs programs built for Linux, unmodified. This page records what such
 programs actually ask for when they start and print one line, measured on
-Linux with `strace -f`. It decided the order in which the system calls
-were built: a call that every runtime makes before `main` came before one
-that only some program might make later.
+Linux with `strace -f`: which calls every runtime makes before `main`,
+and which only some program makes.
 
 The programs are the smallest ones each toolchain produces, statically
 linked. `tests/fixtures/` holds them with the commands that built them.
 
-Measured on 2026-11-25 with Zig's bundled musl, Go 1.27 and Rust 1.95.
+Measured with Zig's bundled musl, Go 1.27 and Rust 1.95.
 Which of them must really work and which may fail is measured below
 (["Which calls must work"](#which-calls-must-work)).
 
@@ -64,7 +63,7 @@ None of these files has to exist: each program goes on without them.
 
 ## Which calls must work
 
-Measured on 2026-11-27 with `tools/syscall-survey/survey.sh`, Loupe's
+Measured with `tools/syscall-survey/survey.sh`, Loupe's
 method ([research](research.md)) with nothing but `strace`: each program
 runs once as it is, then once for every call it makes with every use of
 that call failing with `ENOSYS`, and once with every use faking success
@@ -151,9 +150,8 @@ not listed.
 | `write` |  |  | **needed** | **needed** | output | **needed** | **needed** |
 | `writev` | **needed** | **needed** |  |  |  |  |  |
 
-What follows for the work: every call marked needed is implemented. Of
-those that may fail or may be faked, nothing is left to do for these
-programs; they show which calls a smaller kernel could answer with
+Every call marked needed is implemented. Those that may fail or may
+be faked show which calls a smaller kernel could answer with
 `ENOSYS` (`set_robust_list`, `rseq`, `clone3` where glibc falls back to
 `clone`, `prlimit64`, `getrandom` for glibc, `sched_getaffinity` for
 .NET). The table is from the fixtures' hello-world programs: a program
@@ -167,7 +165,7 @@ the initial stack, laid out as Linux does. From the auxiliary vector they
 use `AT_PHDR`, `AT_PHNUM` and `AT_PHENT` (to find their thread-local data),
 `AT_PAGESZ`, `AT_RANDOM` (stack protector and hash seeds) and `AT_HWCAP`.
 None needs a vDSO: without `AT_SYSINFO_EHDR` they make real system calls
-for the time. MyOS has one now (glibc and Go use it for the clock).
+for the time. MyOS has one (glibc and Go use it for the clock).
 
 ## What runs
 
@@ -186,21 +184,5 @@ for the time. MyOS has one now (glibc and Go use it for the clock).
 | An app on .NET's generic host (`dotnet-realapp`) | Runs: configuration that reloads, file watching, a child process, a named mutex |
 | ASP.NET Core minimal API on Kestrel (`dotnet-webapi`) | Answers the host's requests through QEMU's port forwarding |
 | A .NET program that saves as .NET programs do (`dotnet-persist-static`) | Runs in the `persist` scenario; its promises hold in every crash state of its writes ([persistence](persistence.md)) |
-| Debian's packages, installed with `apt` on the Debian `userland install debian` leaves | Run, tried by hand (2026-12-09; 99 packages, 93 MB, installed in 69 s with KVM): `git` (a clone over HTTPS), `gcc` and `make`, `python3`, `perl`, `sqlite3`, `curl` and `wget` over TLS, `openssh-client`, `tmux`, `vim-tiny`, `nano`, `less`, `rsync`, `htop` and `top`, `jq`, `zip`, `xz`, `gnupg`, `man-db`, `locales`, `tzdata`, `adduser` with `su` and `sudo`. Not: Debian's `ping` and `getcap` as Debian installs them (a capability kept with the file, VIEW-21; `capget` and `capset`, which stopped them before, are there since VIEW-17), `strace` (`ptrace`, PROG-18), `pstree` (prints `?`, PROG-35) |
-| Debian's `sudo` (1.9.16) and D-Bus's own tests (`dbus-tests` 1.16.2) | Run in the `userland` scenario (2026-12-10): a user a sudoers line lets gets user 0 with the password typed on a pseudo-terminal and on `sudo -S`'s input, a wrong one and a user no line names are refused. `test-dbus-daemon` (36 cases, among them `/creds` and `/processid`: the bus asks `SO_PEERCRED` and `SO_PEERGROUPS` who a connection is) and `test-uid-permissions` (4) pass. What they needed: a path in a `sockaddr_un` with no NUL, its length ending with it (D-Bus binds so; `EINVAL` before), and `/proc/<pid>/stat`'s `tty_nr`, by which `sudo` finds its terminal. Skipped by the test: `/fd-limit/session` and `/fd-limit/system` (the descriptor limit cannot be raised past 1024, PROG-39) and `/limits/pending-fd-timeout` (user 0 is not held to it). GLib's `pidfd_open` was `ENOSYS`, which it went on without; since 2026-12-13 it gets a pidfd, which its watch of a child polls and collects through (`glib-child-watch` in the same scenario) |
-
-## What this meant for the order of work
-
-(As it was worked out on 2026-11-25; every step below was done by
-version 0.1.)
-
-1. **The static musl program needs five new calls and the startup stack**,
-   and nothing else: the first step.
-2. **Rust adds memory calls and signals as no-ops**: `brk`, `mmap`,
-   `munmap`, `mprotect`, signal setup that only has to be accepted, and a
-   handful of calls that may fail. No threads. It is the natural second
-   program, ahead of where the roadmap has it.
-3. **Go cannot start without threads, futexes and large lazy reservations**
-   (1.1 GiB of address space, almost none of it touched). With those it
-   runs. The only call it made that the kernel did not know
-   was `prctl`, which it does not need.
+| Debian's packages, installed with `apt` on the Debian `userland install debian` leaves | Run, tried by hand: `git` (a clone over HTTPS), `gcc` and `make`, `python3`, `perl`, `sqlite3`, `curl` and `wget` over TLS, `openssh-client`, `tmux`, `vim-tiny`, `nano`, `less`, `rsync`, `htop` and `top`, `jq`, `zip`, `xz`, `gnupg`, `man-db`, `locales`, `tzdata`, `adduser` with `su` and `sudo`. Not: a capability kept with a file (no filesystem here keeps extended attributes, so `setcap` gets `EOPNOTSUPP`, `getcap` finds none, and `execve` gives Debian's `ping` no `CAP_NET_RAW` from its file), `strace` and `gdb` (no `ptrace`), `pstree` (prints `?`) |
+| Debian's `sudo` (1.9.16) and D-Bus's own tests (`dbus-tests` 1.16.2) | Run in the `userland` scenario: a user a sudoers line lets gets user 0 with the password typed on a pseudo-terminal and on `sudo -S`'s input, a wrong one and a user no line names are refused. `test-dbus-daemon` (36 cases, among them `/creds` and `/processid`: the bus asks `SO_PEERCRED` and `SO_PEERGROUPS` who a connection is) and `test-uid-permissions` (4) pass. They rely on a path in a `sockaddr_un` with no NUL, its length ending with it (D-Bus binds so), and on `/proc/<pid>/stat`'s `tty_nr`, by which `sudo` finds its terminal. Skipped by the test: `/fd-limit/session` and `/fd-limit/system` (the descriptor limit cannot be raised past 1024) and `/limits/pending-fd-timeout` (user 0 is not held to it). GLib's watch of a child polls and collects it through a pidfd (`glib-child-watch` in the same scenario) |

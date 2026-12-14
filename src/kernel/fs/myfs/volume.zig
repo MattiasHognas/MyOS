@@ -44,7 +44,7 @@
 //! Nothing here locks: the caller lets one thread in at a time, or, once
 //! it said so (`shareReaders`), any number of calls that only read at
 //! once, and a commit beside them, but never a change beside anything
-//! but `commitFlush` (`docs/filesystem.md`, "Locking in the kernel").
+//! but `commitFlush` (`docs/locking.md`, "The locks of a myfs volume").
 //! Times are `now`, which the caller sets.
 
 const std = @import("std");
@@ -292,8 +292,8 @@ pub const Volume = struct {
     /// The extent `readFileBlock` found last, for a caller that gives
     /// none of its own (one thread in at a time).
     hint: ExtentHint = .{},
-    /// Readers run in parallel (the kernel's: `docs/filesystem.md`,
-    /// "Locking in the kernel"): a call that only reads changes nothing
+    /// Readers run in parallel (the kernel's: `docs/locking.md`,
+    /// "The locks of a myfs volume"): a call that only reads changes nothing
     /// shared but the tree's nodes it reads in (`Tree.shared`), and old
     /// nodes are let go of only by a change, or by `trim` when the caller
     /// sees `wantsTrim`. Off: any call may let them go, as one thread in
@@ -1486,7 +1486,7 @@ pub const Volume = struct {
     // For a layer laid over others: whiteouts, opaque directories
     // (`mkdirOpaque`), and files made with no name and linked later. Each
     // call is one operation, so whole or not there after a crash
-    // (`docs/filesystem.md`, "Whiteouts, opaque directories and files with no name").
+    // (`docs/persistence.md`, "Whiteouts, opaque directories and files with no name").
 
     /// What is at a name a whiteout is to be put at, and where it goes.
     const Cover = struct {

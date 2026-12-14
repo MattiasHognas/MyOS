@@ -89,10 +89,9 @@
 //! A private mapping of a file with an object (a dynamic loader's of a
 //! library, `execve`'s of a program and its loader) maps the cache's
 //! page, read-only, in every process that maps it: one copy of a
-//! library's code and read-only data however many processes use it,
-//! where each had a copy of every page it touched before (eight `sleep`s
-//! of Debian's took 800 kB each, against 150 kB on Linux: measured
-//! 2026-12-09, `docs/development.md`). Its entries are `vmm.FILE_MAP`
+//! library's code and read-only data however many processes use it (what
+//! a process of Debian's `sleep` takes, beside Linux's, is in
+//! `docs/development.md`, "Where things stand"). Its entries are `vmm.FILE_MAP`
 //! without `SHARED_MAP`, never writable: a write faults, and the process
 //! gets a copy of its own (`vmm.copyFilePage`), which nothing here
 //! touches again but a cut (below); the cache's page is as it was, and

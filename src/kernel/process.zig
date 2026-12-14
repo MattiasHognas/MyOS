@@ -3653,8 +3653,8 @@ pub const Fd = struct {
     rights: Rights = .all,
 };
 
-/// What may be done through a descriptor (`docs/design-beyond-linux.md`,
-/// decision 1; Capsicum, Zircon's handle rights). Every descriptor starts
+/// What may be done through a descriptor (`docs/decisions.md`,
+/// "Security by design"; Capsicum, Zircon's handle rights). Every descriptor starts
 /// with all of them; `dup` and passing it on keep them, and
 /// `myos_rights` narrows them, never widens. The open file's own mode
 /// (read-only, write-only) still holds as well.

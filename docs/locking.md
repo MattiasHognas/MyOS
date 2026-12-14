@@ -1,116 +1,24 @@
 # Concurrency and locking
 
 How kernel code stays correct when it can be interrupted, preempted and run
-on several CPUs at once. This is the model the SMP work was built to.
-
-**Status: implemented.** Every CPU of the machine is started and runs
-threads. Everything below is in the code and tested, on one CPU and on
-several, under QEMU's emulation and on real CPUs with KVM. The blocking
-protocols have also been model-checked (see
-[the end](#what-has-been-checked)).
+on several CPUs at once: the locks, their order, how a thread sleeps and is
+woken, what belongs to a CPU, and the rules for the TLB. Every CPU of the
+machine runs threads. The protocols here that are modelled are listed at
+[the end](#what-has-been-checked).
 
 ## The model in one page
 
 - **Kernel code is preemptible.** A timer interrupt can switch threads in the
   middle of any kernel code that has interrupts on, including a syscall.
+- **Turning interrupts off stops only this CPU.** It protects state that
+  belongs to the CPU and nothing else; whatever CPUs share is under a lock
+  they all take, or is atomic.
 - **A spinlock turns interrupts off while it is held**, so its holder is
   never preempted and never interrupted. There is one kind of spinlock; every
   one may be taken from an interrupt handler.
 - **Nothing blocks while it holds a spinlock.** Code that has to wait while
-  it holds something uses a `Mutex`. The first is the one around the
-  filesystem in memory (`fs/tmpfs.zig`): an operation on it may allocate
-  and copy, so it is never called with a spinlock held. That is why a
-  file's size is asked for before a descriptor table's lock is taken; a
-  page fault in a mapping of such a file takes the page under the file's
-  own lock, never the mutex.
-  A volume on a disk has one too (`fs/blockfs.zig`'s `Mounted.lock`), held
-  for every call that needs the volume's structures, since reading the
-  disk sleeps (a read of a file's pages that the page cache has takes
-  none); a myfs volume has finer ones instead: a mutex for its changes
-  and a reader-writer lock (`sync/rwlock.zig`) that its readers share
-  ([filesystem](filesystem.md#locking-in-the-kernel)). They
-  are taken after the table of mounted volumes' mutex and, for myfs, the
-  list of its volumes' (`fs/myfsfs.zig`), never the other way round.
-  A `pivot_root` holds one mutex from before it looks at the views of
-  its table's processes until each has its new one and the old root's
-  mounts left (`view.zig`, `gate`), and so does whatever gives a
-  process a view made from the one it had or copies a mount table (a
-  narrowing, `chroot`, `unshare(CLONE_NEWNS)`, a first mount): it is
-  taken first, with no lock held, before the process-tree lock, the
-  table of mounted volumes' mutex and `dirs_lock`, never under them. A
-  walk, `fork` and `exit` do not take it: a child takes its parent's
-  view and working directory under the process-tree lock and its
-  parent's descriptor-table lock as it joins the list of processes, and
-  a walk that began with the root a pivot replaced and found nothing is
-  made again.
-  The list of held directories (open ones and working directories,
-  `dirs.zig`) and their paths are changed under a mutex too
-  (`names.zig`, `dirs_lock`): taken by `open` and `close` of a
-  directory, `chdir`, `fstat` and the changes of a removed directory
-  (`dirs.lastOf`, `dirs.changeLast`), and by the VFS after a filesystem
-  made a `rename` of a directory or an `rmdir`, with no other lock held
-  (but `moves_lock`, below) and none taken
-  under it but the heap's; while a path is rewritten, interrupts are
-  off and a count is odd, which readers of a path spin on and take no
-  lock for (a seqlock: `dirs.seq`). A mutex before both (`names.zig`,
-  `moves_lock`) is held by a `rename` of what may be a directory and
-  by an `rmdir` from before the filesystem is asked until the paths are
-  rewritten (`dirs.moveBegin`): it is taken first, before a
-  filesystem's own locks and before `dirs_lock`, never under them; a
-  walk of a relative path that was turned back four times takes it
-  around its walk, the last try of `openat`, `stat`, `chdir` and of the
-  calls that make a name (`syscall.madeTries`) and of those that change
-  one (`syscall.walkedTries`) around its walk and what it asks the
-  filesystem after it (a `rename` of a directory or an `rmdir` made so
-  announces its move under it, not taking it again:
-  `dirs.Env.moves_mine`), `fchmod`, `fchown` and `futimens` of a
-  directory's descriptor around the look at its owner and the change
-  (so the path stays the held directory's), and a reader that finds a
-  move in progress takes and releases it to wait, holding nothing else.
-  (What `stat` said of a directory about to be removed is asked of its
-  filesystem with `dirs_lock` let go: `dirs.noteLast`.) The tree of
-  held directories and the directories above them (`dirs.Node`) is
-  under `dirs_lock` too: put in and pruned by `open`, `chdir` and
-  `close`, moved by a `rename` and marked by an `rmdir`, and read by
-  `getcwd` and `/proc` (`dirs.pathOf`); the handles a walk of `..`
-  starts at are read with no lock, by the same count as the path.
-  A `write` to a file on a disk copies into the file's pages with no
-  volume's mutex held (myfs keeps room for it with no lock), and its
-  pages' write-back takes the volume's lock (myfs: a change, `filemap.Fs.write`): so a writer
-  held at the cache's hard threshold waits for the write-back thread
-  instead of writing a file's page back itself, and a system call that
-  has pages written back (`fsync`, `ftruncate`, a commit's write-back
-  of every file) hands them to the cache's syncer threads
-  (`pagecache.syncAway`), holding no volume's mutex while it waits. A
-  `rename` of a file with pages not yet written back waits, its
-  volume's mutex let go, while a commit writes back (`renameGate`).
-  So a page fault in a mapping of a file on a disk lets the address-space
-  lock go to read the page, and looks again under it after
-  (`user_memory.handleFault`, "A page of a file on a disk"); and a
-  mapping's hold on such a file is given up by a thread of its own
-  (`blockfs.releaseLater`), since a region goes under the address-space
-  lock or with interrupts off. The same thread takes apart the mounts a
-  view left when it went (`vfs.reapGone`, its `useReaper`): a view goes
-  with its last process, from the scheduler, where a volume's way out
-  (which sleeps) may not run, so the view only marks them and wakes the
-  thread (`blockfs.reapSoon`: its spinlock and a wake, nothing else), as
-  do the last directory held in such a mount and the last file open in
-  its volume. The thread holds nothing of the VFS's when it calls
-  `reapGone`, which takes the mounters' own locks in `Release`.
-- **A sleeping lock spins first while its holder runs** (2026-12-10,
-  as Linux's `mutex.c` and `rwsem.c`). A thread that finds a `Mutex`
-  or a `RwLock` held by a thread on a CPU waits for it spinning
-  (`mutex.spinStart`, about 20 µs at most), not asleep: one spinner a
-  lock (the others sleep at once), none with interrupts off, and it
-  stops when the holder is off its CPU or another thread waits for its
-  own (`thread.shouldYield`). `Mutex.unlock` leaves the mutex free and
-  wakes the waiter at the head of the queue; whoever comes first takes
-  it, and a woken waiter that loses it waits at the head again. One
-  that has waited about 1 ms asks for it (`handoff`): the next `unlock`
-  makes it the owner before it runs, and nobody else may take it
-  meanwhile. A `RwLock` keeps handing itself to those queued (every
-  reader waiting when a writer leaves, else the writer that waited
-  longest); a spinner comes in only when nobody is queued.
+  it holds something uses a sleeping lock: a `Mutex` or a `RwLock`
+  ([below](#the-sleeping-locks)).
 - **Interrupt handlers do not block.** They may take spinlocks and wake
   threads.
 - **Each piece of shared state has one lock**, named below. State that
@@ -120,17 +28,101 @@ protocols have also been model-checked (see
 - **Waiting is always "check and sleep under the lock the waker takes".**
   There is no other way to wait.
 
-## What changed for several CPUs
+## The sleeping locks
 
-On one CPU a single rule carried most of the kernel: with interrupts off,
-nothing else runs. So "turn interrupts off, look, act" was atomic, and the
-scheduler, the process tree, the keyboard buffer and the console relied on
-exactly that.
+A `Mutex` (`sync/mutex.zig`) and a `RwLock` (`sync/rwlock.zig`) are for
+code that may sleep while it holds them: it allocates, copies, or reads
+the disk. Neither is taken with a spinlock held.
 
-With several CPUs, turning interrupts off stops only this CPU. Every one of
-those sections now takes a lock that the other CPUs take too. Turning
-interrupts off on its own is left for one purpose: touching state that
-belongs to this CPU.
+**A sleeping lock spins first while its holder runs**, as Linux's
+`mutex.c` and `rwsem.c`
+([decisions](decisions.md#sleeping-locks-spin-while-their-holder-runs-and-are-taken-not-handed-over)).
+A thread that finds a `Mutex` or a `RwLock` held by a thread on a CPU
+waits for it spinning (`mutex.spinStart`, `SPIN_CYCLES`, about 20 µs at
+most), not asleep: one spinner a lock (the others sleep at once), none
+with interrupts off, and it stops when the holder is off its CPU or
+another thread waits for its own (`thread.shouldYield`). `Mutex.unlock`
+leaves the mutex free and wakes the waiter at the head of the queue;
+whoever comes first takes it, and a woken waiter that loses it waits at
+the head again. One that has waited about 1 ms (`HANDOFF_CYCLES`) asks
+for it (`handoff`): the next `unlock` makes it the owner before it runs,
+and nobody else may take it meanwhile. A `RwLock` keeps handing itself to
+those queued (every reader waiting when a writer leaves, else the writer
+that waited longest); a spinner comes in only when nobody is queued.
+
+The sleeping locks and their order, outermost first:
+
+| Lock | Where | Held for | Order |
+| --- | --- | --- | --- |
+| The views' gate | `view.zig`, `gate` | A `pivot_root`, from before it looks at the views of its table's processes until each has its new one and the old root's mounts left; and whatever gives a process a view made from the one it had or copies a mount table (a narrowing, `chroot`, `unshare(CLONE_NEWNS)`, a first mount) | First, with no lock held: before the process-tree lock, the table of mounted volumes' mutex and `dirs_lock`. A walk, `fork` and `exit` do not take it |
+| `moves_lock` | `names.zig` | A `rename` of what may be a directory and an `rmdir`, from before the filesystem is asked until the paths of held directories are rewritten (`dirs.moveBegin`); the tries listed below | Before a filesystem's own locks and before `dirs_lock`, never under them |
+| The file mappers' mutex | `filemap.zig`, `mappers_lock` | The processes that have mapped each file on a disk, and every visit of them | With no spinlock held, before any address-space lock |
+| The table of mounted volumes' mutex (`table_lock`), the list of myfs volumes' (`list_lock`), and the one for mounts of a filesystem in memory (`mounts_lock`) | `fs/blockfs.zig`, `fs/myfsfs.zig`, `fs/tmpfs.zig` | One mount or unmount at a time; the committer's pass over its volumes | Before a volume's own locks |
+| The releaser's (`later_mutex`) | `fs/blockfs.zig` | One batch at a time of the holds on files that are given up later (a mapping's): the releaser thread's, and `drainLater`'s before an unmount | With no lock held: an unmount drains before it takes the table of mounted volumes' mutex. A volume's own locks are taken under it |
+| `releaser_lock` | `fs/blockfs.zig` | The start of the releaser thread, once, asked by every mount | With no lock held, before the table of mounted volumes' mutex; nothing taken under it but the heap's and the scheduler's |
+| myfs's `icache_lock` | `fs/myfsfs.zig` | The cache of inodes all myfs volumes share, made at the first mount and given back at the last unmount, and a volume's number in it | Under the table of mounted volumes' mutex (a mount, an unmount); nothing taken under it but the heap's |
+| A volume's own | `fs/blockfs.zig`'s `Mounted.lock`; myfs's five ([below](#the-locks-of-a-myfs-volume)) | A FAT32 or EROFS volume: every call that needs the volume's structures, since reading the disk sleeps (a read of a file's pages that the page cache has takes none). myfs: a mutex for its changes and a reader-writer lock its readers share | After the table of mounts' |
+| `dirs_lock` | `names.zig` | The list of held directories (open ones and working directories, `dirs.zig`), their paths, and the tree of them and the directories above them (`dirs.Node`) | With no other lock held but `moves_lock`; none taken under it but the heap's |
+
+What follows from them:
+
+- **A filesystem in memory has a spinlock, not a mutex** (`fs/tmpfs.zig`,
+  one for each instance, rank `memory_object`): a page fault of a shared
+  mapping of a file there takes it under the address-space lock, and
+  nothing done under it sleeps (it allocates and copies within the
+  kernel). Only mounting and unmounting one is under a mutex.
+- **A `pivot_root` beside a walk and a `fork`.** A child takes its
+  parent's view and working directory under the process-tree lock and its
+  parent's descriptor-table lock as it joins the list of processes, and a
+  walk that began with the root a pivot replaced and found nothing is made
+  again; neither takes the gate.
+- **Held directories.** `dirs_lock` is taken by `open` and `close` of a
+  directory, `chdir`, `fstat` and the changes of a removed directory
+  (`dirs.lastOf`, `dirs.changeLast`), and by the VFS after a filesystem
+  made a `rename` of a directory or an `rmdir`. The tree of held
+  directories is put in and pruned by `open`, `chdir` and `close`, moved
+  by a `rename` and marked by an `rmdir`, and read by `getcwd` and `/proc`
+  (`dirs.pathOf`) under it. While a path is rewritten, interrupts are off
+  and a count is odd, which readers of a path spin on and take no lock for
+  (a seqlock: `dirs.seq`); the handles a walk of `..` starts at are read
+  with no lock, by the same count. What `stat` said of a directory about
+  to be removed is asked of its filesystem with `dirs_lock` let go
+  (`dirs.noteLast`).
+- **Who else takes `moves_lock`.** A walk of a relative path that was
+  turned back four times takes it around its walk; the last try of
+  `openat`, `stat`, `chdir`, of the calls that make a name
+  (`syscall.madeTries`) and of those that change one
+  (`syscall.walkedTries`) around its walk and what it asks the filesystem
+  after it (a `rename` of a directory or an `rmdir` made so announces its
+  move under it, not taking it again: `dirs.Env.moves_mine`); `fchmod`,
+  `fchown` and `futimens` of a directory's descriptor around the look at
+  its owner and the change, so the path stays the held directory's; and a
+  reader that finds a move in progress takes and releases it to wait,
+  holding nothing else.
+- **A `write` to a file on a disk** copies into the file's pages with no
+  volume's mutex held (myfs keeps room for it with no lock), and its
+  pages' write-back takes the volume's lock (myfs: a change,
+  `filemap.Fs.write`). So a writer held at the cache's hard threshold
+  waits for the write-back thread instead of writing a file's page back
+  itself, and a system call that has pages written back (`fsync`,
+  `ftruncate`, a commit's write-back of every file) hands them to the
+  cache's syncer threads (`pagecache.syncAway`), holding no volume's mutex
+  while it waits. A `rename` of a file with pages not yet written back
+  waits, its volume's mutex let go, while a commit writes back
+  (`renameGate`).
+- **A page fault in a mapping of a file on a disk** lets the
+  address-space lock go to read the page, and looks again under it after
+  (`user_memory.handleFault`, "A page of a file on a disk").
+- **A thread of its own gives up what may not be given up in place**
+  (`blockfs.releaseLater`): a mapping's hold on a file on a disk, since a
+  region goes under the address-space lock or with interrupts off; and the
+  mounts a view left when it went (`vfs.reapGone`, its `useReaper`), since
+  a view goes with its last process, from the scheduler, where a volume's
+  way out (which sleeps) may not run. The view only marks them and wakes
+  the thread (`blockfs.reapSoon`: its spinlock and a wake, nothing else),
+  as do the last directory held in such a mount and the last file open in
+  its volume. The thread holds nothing of the VFS's when it calls
+  `reapGone`, which takes the mounters' own locks in `Release`.
 
 ## Locks and what they protect
 
@@ -138,21 +130,25 @@ belongs to this CPU.
 | --- | --- | --- | --- |
 | Process-tree lock (one, global) | `process_tree` | Parent and child links, descendant counts, reference counts, exit statuses and the threads waiting for them; which process a pidfd's handle refers to (`pidfd.zig`) | `process.zig` |
 | A process's address-space lock | `address_space` | Its regions, its `brk` heap, its user page tables, and the taking of its slots for ranges being unmapped (`retiring`; a slot is let go without it, after the flush, see [below](#address-spaces-and-the-tlb)). Taken once per page fault | `user_memory.zig` |
-| A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts; its working directory and which view it has, and those of a thread that has its own (`process.ThreadFs`: which one a thread has is changed by the thread alone under it, and read by others under the process-tree lock and it); its own users and groups and those of each of its threads (a thread reads its own without it, as only it changes them) | `syscall.zig`, `process.zig` |
+| A process's descriptor-table lock | `descriptor_table` | Its open files and their reference counts; its working directory and which view it has, and those of a thread that has its own (`process.ThreadFs`: which one a thread has is changed by the thread alone under it, and read by others under the process-tree lock and it); its own users and groups and those of each of its threads (a thread reads its own without it, as only it changes them). A second lock of the same rank is the process's signal lock: what each signal does and the signals sent to the process as a whole | `syscall.zig`, `process.zig` |
 | System V shared memory lock (one, global) | `sysv_shm` | The table of segments and each segment's key, owner, mode, times and attachments; taken under a process's address-space lock as a region of a mapping of a segment comes and goes, and around a memory object's lock to count a segment's pages (`SHM_INFO`); nothing allocated or freed under it | `shm.zig` |
+| A memory object's lock | `memory_object` | A memory object's pages (`memfd.zig`), taken in a page fault of a shared mapping, under the address-space lock. Of the same rank: a filesystem in memory's lock, one for each instance (its files, directories and blocks; nothing under it sleeps), the device nodes' (`fs/devtmpfs.zig`) and the list of event devices (`input/evdev.zig`). Never two at once | `memfd.zig`, `fs/tmpfs.zig`, `fs/devtmpfs.zig`, `input/evdev.zig` |
 | Page-cache index lock (one, global) | `cached_pages` | The cached pages of every object: the index, each page's state and pins, the clean and dirty lists, the counts, the objects' sticky errors, the pool of requests of many pages (which are free, which done) and the I/O threads' queue of them, the syncers' queue of objects to write back, and the threads waiting for a busy page, a request, write-back work, a request to do or a sync asked of a syncer; released while a request is read, written or flushed (by an I/O thread, which takes it only to find the pages, or by the callback of a request that ended, which puts them in their new states) and while a thread sleeps. Not taken by a read of pages the cache has, nor to tell an object's read-ahead table of it (below) | `pagecache.zig`, `pagecache_core.zig` |
 | A group of the page cache's hash chains' lock (64) | `cached_index` | The chains of its group (an object's pages hash in aligned runs of 16 whose chains are side by side in one group), and the pins of their pages: taken inside the cache's lock to change a chain, or alone by a read of cached pages to find and pin a run of them (one page for the kernel's own reads) or to see whether one is there (`has`); an entry leaves its chain only while unpinned, looked at under it. One of them, by its address, is also an object's read-ahead table's (`Cache.lockAhead`, taken alone once a read) | `pagecache_core.zig` |
-| A group of the VFS's cache of names' lock (64) | `name_cache` | The chains of its group (putting an entry in, taking one out, the clock hand that evicts), its count and its retired entries; taken with no other lock held, nothing allocated or freed under it. A lookup takes none: it is a read section (interrupts off, its CPU's count of read sections odd), and a removed entry is freed only once every CPU's count has been seen even or changed; the store that takes it out is sequentially consistent, as are a lookup's loads, so `synchronize` never reads a count before that store is seen ([checked](#what-has-been-checked)). The two words a directory's entry keeps of its permission bits and owner are written under it, in place, and read by a lookup without it: the first word made none, the second written, then the first, and a lookup reads the first, the second and the first again | `names_core.zig`, `names.zig`, `dirattrs.zig` |
+| A group of the VFS's cache of names' lock (64) | `name_cache` | The chains of its group (putting an entry in, taking one out, the clock hand that evicts), its count and its retired entries; taken with no other lock held, nothing allocated or freed under it. A lookup takes none: it is a read section (interrupts off, its CPU's count of read sections odd), and a removed entry is freed only once every CPU's count has been seen even or changed; the store that takes it out is sequentially consistent, as are a lookup's loads, so `synchronize` never reads a count before that store is seen ([modelled](#what-has-been-checked)). The two words a directory's entry keeps of its permission bits and owner are written under it, in place, and read by a lookup without it: the first word made none, the second written, then the first, and a lookup reads the first, the second and the first again | `names_core.zig`, `names.zig`, `dirattrs.zig` |
 | The mount points' writer flag (one) | none: a leaf, a flag spun on with nothing taken or called under it | The one cache line that says which paths are mount points and which slots of the mount table are in use (its filter, the slots' tags, the bits of the slots in use), written by `vfs.mount` and `vfs.unmount` only: a few stores each. A walk takes nothing: it reads the line's words, any of which is right with any other from before or after a change (a mount is in the line before its slot shows it, and out of it after) | `mountpoints.zig`, `vfs.zig` |
 | The mount tables' writer flag (one) | none: a leaf, a flag spun on with nothing taken or called under it | Which slots each mount table holds, how many tables hold each, and the word of the slots every table holds (`everywhere`), written by `mount`, `umount2`, a view's first change of its table and a view that goes: a few stores and a pass over 32 counts. A walk takes nothing: it reads `everywhere`, and the caller's table only for a mount outside it, once it holds the slot | `mounttable.zig`, `vfs.zig` |
 | The flag of the mounts of one filesystem (one) | none: a flag spun on; under it only the counts of changes of the mounts concerned are closed and opened, nothing is allocated or called | Which slots hold a mount of the same filesystem (`vfs.kin`: a bind and the mount it was made of), written when a bind is made or goes. While it is written, each mount of the group is closed to changes of names (a bit in the slot's count of changes, set only when the count is 0); a change that begins meanwhile gives its count back and spins until the bit is gone, so a change ends in the mounts it began in. A walk takes nothing and reads none of it | `vfs.zig` |
 | A group of a myfs volume's chains' lock (64 for its open files, 64 for its files' page-cache objects, one for its cache of paths) | `myfs_lists` | The chains of its group: the `File`s nodes hold, listed by inode; the page-cache objects, by inode, and holding one again from nothing; the paths looked up. Taken under the volume's mutexes, never two at once; a page-cache object's hold given up under it may hand the object to the releaser | `fs/myfsfs.zig` |
+| The FIFO table's lock (one) | `fifo_table` | Which named FIFOs are open, by their file; taken before a pipe's lock | `fifo.zig` |
+| The epoll registry's lock (one) | `epoll_registry` | Which watches are on which open file; taken by `epoll_ctl`, the close of an open file and of an epoll instance, before the instance's own lock | `epoll.zig` |
 | A network card's receive-queue lock | `net_rx` | The card's receive ring; held while it gives the stack a frame, for at most one round of NAPI's budget (64 frames), then let go before the card's thread lets others of its CPU run. A change of the link is told to the stack with no lock held | `drivers/virtio_net.zig` |
 | A TCP connection's lock (one per connection) | `net_conn` | Its protocol state and buffers, where its segments go, its socket's callback and the threads waiting for it; taken by the calls on it, by a segment for it and by TCP's thread, with a reference to the connection held; never two at once | `net/stack.zig` |
 | Network stack lock (one, global) | `net_stack` | The address, ARP, ICMP, DHCP, reassembly, UDP's ports and sockets with their waiters, the frame buffer `out`; the connection table (slots, the hash of the ends, the TIME-WAIT list, references), the listeners with their accept queues and waiters, the one TCP timer; held to find, add or remove a connection, and inside a connection's lock for its next hop, its listener and its end | `net/stack.zig` |
 | A CPU's loopback queue lock | `net_loop` | The datagrams that CPU sent to the machine itself, and who is taking them in; held only to put one in or take one out | `net/stack.zig` |
-| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters (and a reader-writer lock's, `sync/rwlock.zig`), every futex and its waiters (one lock for all of them), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up (and its rounds, which a writer short of room waits for, and the renames waiting for a commit's write-back), the page cache's syncers' queue of objects to write back with the syncers waiting for one (and each asker waiting for its own, woken alone), every netlink socket's queue of answers and the list of their ports (one lock for all; never held while the network stack is asked) | `ps2_keyboard.zig`, `sync/mutex.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `fs/myfsfs.zig`, `pagecache.zig`, `netlink.zig` |
+| A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters (and a reader-writer lock's, `sync/rwlock.zig`), a futex bucket and its waiters (256 buckets, a lock each; `requeue` takes a second one as `condition_nested`, the one at the lower address first), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up (and its rounds, which a writer short of room waits for, and the renames waiting for a commit's write-back), the page cache's syncers' queue of objects to write back with the syncers waiting for one (and each asker waiting for its own, woken alone), every netlink socket's queue of answers and the list of their ports (one lock for all; never held while the network stack is asked), a pseudo-terminal's buffers and the table of them, the Unix-domain sockets, a timerfd, an epoll instance's watches, a DRM file's events. The default rank of a `SpinLock` | `ps2_keyboard.zig`, `sync/mutex.zig`, `sync/rwlock.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `pty.zig`, `unix.zig`, `timerfd.zig`, `epoll.zig`, `drm/drm.zig`, `fs/myfsfs.zig`, `pagecache.zig`, `netlink.zig` |
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
+| An epoll instance's ready-list lock | `epoll_ready` | The watches of the instance that have something to report; a watched object's change puts a watch on it holding the object's pollers' lock | `epoll.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
 | An NVMe queue pair's lock (the admin queue's, and each CPU's I/O queue's) | `nvme_queue` | Its submission and completion queues, the command IDs in flight and the threads waiting for each; taken by a thread submitting a command, by the interrupt handler of the CPU the queue's interrupts go to, which wakes the threads whose commands completed and ends the requests of those nobody waits for (their callbacks called once it is let go), by the driver's watchdog, and by a controller reset, which ends the commands still in flight and empties the queue; never two at once; released while a thread sleeps, and while it sends an Abort for its command or resets the controller. The admin queue's is also the condition lock of the threads waiting for a reset to end | `drivers/nvme.zig` |
 | Timer lock | `timer` | The timer queue and the tick count | `timer.zig` |
@@ -184,28 +180,41 @@ condition and joins the queue; a second lock would only add an ordering rule.
 
 ## Lock order
 
-Outermost first. Holding a lock, code may take any lock below it and none
-above it.
+Outermost first, one line for each rank of `sync/lock_order.zig` (`Rank`),
+in its order. Holding a lock, code may take any lock below it and none
+above it or of its own rank.
 
-1. Process-tree lock
-2. A process's address-space lock, then its descriptor-table lock, then a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), then the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`), then a group of its hash chains' lock (`cached_index`, taken alone by a read of cached pages); a group of the VFS's cache of names' lock (`name_cache`), taken alone; a group of a myfs volume's chains' lock (`myfs_lists`), taken under its mutexes and reader-writer lock (`commit_lock`, `change`, `tree`, `objects`, `fifos`, in that order), never two at once
-3. The FIFO table's lock (`fifo.zig`), before a pipe's
-4. The epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
-5. A network card's receive-queue lock (held while it gives the stack a frame), then a TCP connection's lock (never two of them), then the network stack's lock, then a CPU's loopback queue's lock (`net_loop`); a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
-6. A condition's lock (including a mutex's internal lock and an epoll instance's)
-7. A second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first (`condition_nested`)
-8. An object's pollers' lock (`readiness.zig`)
-9. An epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock (`epoll_ready`)
-10. The block-device table's lock (`block/registry.zig`), held only to add or find a device
-11. An NVMe queue pair's lock (`drivers/nvme.zig`; never two of them), also taken by the interrupt handler of the queue's CPU and by a reset, one queue at a time; a thread waiting for a command sets a timer and is woken under it
-12. Timer lock
-13. Scheduler lock
-14. A CPU's heap-cache lock (never two of them)
-15. Heap lock, kernel-stack lock or device-window lock (never two of them)
-16. A CPU's page-cache lock (never two of them)
-17. Page-allocator lock
-18. Random-generator lock
-19. Console lock
+1. `process_tree`: the process-tree lock
+2. `address_space`: a process's address-space lock
+3. `descriptor_table`: a process's descriptor-table lock, or its signal lock
+4. `sysv_shm`: the System V shared memory lock
+5. `memory_object`: a memory object's lock (`memfd.zig`; a page fault of a shared mapping takes it), a filesystem in memory's, the device nodes'
+6. `cached_pages`: the page cache's lock (`pagecache.zig`; never held across I/O, it may allocate pages and heap blocks; a page fault of a shared mapping of a file on a disk takes it to find the page, `filemap.zig`)
+7. `cached_index`: a group of the page cache's hash chains' lock, also taken alone by a read of cached pages
+8. `name_cache`: a group of the VFS's cache of names' lock, taken alone
+9. `myfs_lists`: a group of a myfs volume's chains' lock, taken under its mutexes and reader-writer lock (`commit_lock`, `change`, `tree`, `objects_lock`, `fifo_lock`, in that order), never two at once
+10. `fifo_table`: the FIFO table's lock (`fifo.zig`), before a pipe's
+11. `epoll_registry`: the epoll registry's lock (`epoll.zig`: which watches are on which open file), before an epoll instance's own
+12. `net_rx`: a network card's receive-queue lock (held while it gives the stack a frame)
+13. `net_conn`: a TCP connection's lock (never two of them)
+14. `net_stack`: the network stack's lock
+15. `net_loop`: a CPU's loopback queue's lock; a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
+16. `condition`: a condition's lock (including a mutex's internal lock and an epoll instance's)
+17. `condition_nested`: a second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first
+18. `readiness`: an object's pollers' lock (`readiness.zig`)
+19. `epoll_ready`: an epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock
+20. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
+21. `nvme_queue`: an NVMe queue pair's lock (`drivers/nvme.zig`; never two of them), also taken by the interrupt handler of the queue's CPU and by a reset, one queue at a time; a thread waiting for a command sets a timer and is woken under it
+22. `timer`: the timer lock
+23. `scheduler`: the scheduler lock
+24. `heap_cache`: a CPU's heap-cache lock (never two of them)
+25. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
+26. `page_cache`: a CPU's cache of free pages' lock (never two of them)
+27. `page_allocator`: the page-allocator lock
+28. `random`: the random-generator lock
+29. `console`: the console lock
+
+`tests/host/lock_order_test.zig` holds the ranks to this order.
 
 Two locks of the same rank are never held together either: not two
 conditions' locks, not two regions' locks.
@@ -362,8 +371,7 @@ word is read once without the lock first, to bring the page in.
 
 ## Requests and completions
 
-The I/O core is built on completions ([beyond Linux](design-beyond-linux.md),
-decision 2): an operation on a pipe, an eventfd, a socket, the terminal,
+The I/O core is built on completions ([decisions](decisions.md#io-as-completions)): an operation on a pipe, an eventfd, a socket, the terminal,
 an epoll instance or the disk is a **request** that ends once, in a
 callback (`src/kernel/io_core.zig`, `io.zig`). The wait queues above are
 left for what is not I/O: a mutex, a futex, a child's exit, a lock on a
@@ -408,7 +416,7 @@ first of its objects to change (each object's `readiness.Source` calls
 the hooks of its watchers, and a `poll` hook ends the call's request, by
 compare-and-swap); an `epoll` watch is a hook whose change puts the watch
 on its instance's ready list and ends the requests of the threads in
-`epoll_wait` (the instance's queue). The edges are as before
+`epoll_wait` (the instance's queue). The edges are Linux's
 (`epoll.zig`).
 
 **The disk.** An NVMe command is a request too: the driver keeps the
@@ -418,19 +426,18 @@ page cache's lock, which ranks before the queue's). A status that asks
 for the command to be sent again sends it again from there; a command
 ended by a controller reset is sent again by the reset once the
 controller is back; a command that takes too long is found by the
-driver's watchdog, which aborts it and resets the controller as a
-waiting thread did before. The page cache's requests of many pages
-(`pagecache_core.Run`) are started by the I/O threads and ended by
-those callbacks, so an I/O thread no longer waits for any of them: it
-starts what is queued and takes the next. A request that failed is
+driver's watchdog, which aborts it and resets the controller. The page
+cache's requests of many pages (`pagecache_core.Run`) are started by
+the I/O threads and ended by those callbacks, so an I/O thread waits
+for none of them: it starts what is queued and takes the next. A request that failed is
 handed back to an I/O thread, which tries its pages one at a time on its
 own stack.
 
-**Lock order.** Nothing new between the condition locks: a request's
-queue is under its object's lock. The disk's callbacks run in the
-interrupt handler with no lock held, and take the page cache's lock
-(`cached_pages`). The page cache's index gets locks of its own
-(`cached_index`, one per group of hash chains), taken after
+**Lock order.** A request's queue is under its object's lock, a
+condition lock. The disk's callbacks run in the interrupt handler with
+no lock held, and take the page cache's lock (`cached_pages`). The page
+cache's index has locks of its own (`cached_index`, one per group of
+hash chains), taken after
 `cached_pages`, or alone by a read of cached pages, which also tells its
 object's read-ahead table under one of them alone.
 
@@ -498,13 +505,12 @@ says what it is set for under the timers' lock.
   the new page put in after. Put in over the old entry, another CPU could
   hold both translations for a moment, one in its TLB and one walked
   afresh, and a thread that had written to the new page could read the
-  old one (found by `/test/vmrace` on 2026-11-30, on AMD under KVM).
+  old one (`/test/vmrace` is the test of it).
   Meanwhile a CPU that touches the page faults and waits for the
   address-space lock, which the copying CPU holds.
 - **`munmap` flushes after the lock.** Holding the address-space lock
-  through a flush made every other thread's fault and `mmap` wait for the
-  answers of every CPU (measured at 8 CPUs, 2026-11-30: `munmap` held the
-  lock about 1 µs a call, a fault or `mmap` 60 ns). So `munmap` takes the
+  through a flush would make every other thread's fault and `mmap` wait
+  for the answers of every CPU. So `munmap` takes the
   range out of the regions and the page tables under the lock and flushes
   after letting it go, with interrupts off from one to the other. Three
   rules keep that sound (`user_memory.zig`, "Unmapping after the lock"):
@@ -517,7 +523,7 @@ says what it is set for under the timers' lock.
   returns nothing reaches the old pages. A fault in the range meanwhile
   finds no region, as it would a moment later. This is what Linux's
   `munmap` does under its lock taken for reading. With every slot taken,
-  an `munmap` flushes under the lock, as before.
+  an `munmap` flushes under the lock.
 - **A file's page is writable only while it is dirty.** A shared mapping
   of a file on a disk maps the page cache's pages (`filemap.zig`): read
   only at first (`vmm.FILE_MAP`); a write faults, which marks the page
@@ -600,6 +606,129 @@ as on several:
 A CPU that is reporting a panic or a kernel fault stops checking: it prints
 whatever it holds.
 
+## The locks of a myfs volume
+
+myfs's own code (`src/kernel/fs/myfs/`) takes no lock: its caller
+decides who is in it at once. In the kernel (`fs/myfsfs.zig`) a mounted
+volume has these locks, outermost first:
+
+| Lock | Kind | Protects |
+| --- | --- | --- |
+| `commit_lock` | mutex | One commit at a time: held from the commit's first half to its end, across the time it lets changes in |
+| `change` | mutex | The transaction: one change at a time (an operation that changes names, inodes, extents or the free-space map, a write-back of a file's pages into the volume) and the commit's two halves in memory (writing the tree and the map; ending it). Also the committer's notes (`noted`), the commits' gate and count, `statfs`'s counts |
+| `tree` | reader-writer lock (`sync/rwlock.zig`), sleeping | The tree in memory and the volume's state the operations read. Shared: everything that only reads the volume (a lookup, a listing, a link's target, an inode not in the inode cache, a file's page filled from the disk, read-ahead), and the commit. Exclusive: a change, under `change`; letting old nodes go (`Tree.trim`) |
+| `objects_lock` | mutex | Making a file's page-cache object (one at most an inode), and letting one go when there are too many |
+| `fifo_lock` | mutex | The numbers of FIFOs' and sockets' names |
+| A group of the file chains' (64 groups over 256 chains), of the object chains' (the same), the path cache's (`names_lock`) | spinlocks, rank `myfs_lists` | The `File`s nodes hold, by inode (each listed in its chain); the page-cache objects, by inode; the volume's cache of paths (`blockfs.Names`). Never two at once |
+| An open file's | spinlock | The errors it has been told (`File.seen_errors`) |
+
+A thread takes them in that order: `commit_lock`, `change`, then `tree`,
+then `objects_lock` or `fifo_lock`, then one spinlock. The committer
+takes its list of volumes' mutex (`list_lock`) before a volume's
+`commit_lock`; mounting and unmounting take the table of mounts' mutex
+before that. `blockfs.Mounted.lock` is not used by myfs.
+
+**Why one change at a time, and no lock per inode.** The tree is one
+B+tree, copied on write: every change dirties the path from its leaf to
+the root, and may split or merge nodes on it. Two changes at once would
+need a lock per node of the tree, taken down from the root and let go as
+the change goes (btrfs's way), and a transaction both could join. A lock
+per inode (Linux's `i_rwsem`) would serialize the changes to one
+directory, but they would still take turns at the tree. So a change
+holds `change` and `tree` exclusive from its checks to its last item.
+That also makes every check hold until the change is made, and no order
+of inode locks is needed: `rename` of two directories takes the same two
+locks as any change, and Linux's `lock_rename` rule has nothing to order
+here. What runs in parallel is everything that only reads: those take
+`tree` shared and run together, also while the committer writes and
+flushes.
+
+**Readers of the tree in parallel.** A reader may read a node from the
+disk and put it in the tree in memory: into its own buffer, decoded into
+a node of its own, and hung on its parent's slot with a compare-and-swap
+(two readers that read the same node keep the first; the other frees its
+own). Nothing else a reader does changes the tree. The clock nodes are
+aged by moves only when a node is read from the disk (`Tree.clock`), and
+a node's last use is written only when it changes. Letting nodes go
+(`trim`) is a change's, or, after a reader found too many in memory,
+done under `change` and `tree` exclusive. What a reader finds (an item's
+bytes) holds while it holds `tree`, so it copies it out before it lets
+go. The extent a file's page was last found in is remembered by the
+file's object (`ExtentHint`), not by the volume.
+
+**The commit beside readers and changes.** The commit holds `change` and
+`tree` shared while it writes the tree and the map: readers go on
+meanwhile. Then it lets go of both and waits for the device (its flush
+and its superblock, milliseconds) holding `commit_lock` only, so that
+changes go on too, into the next transaction
+([persistence](persistence.md#changes-while-a-commit-flushes)), and
+takes `change` again to end it. Writing the dirty nodes changes only
+what a reader does not look at (a node's `dirty` and `block`, a child's
+pointer on the disk for a child that is in memory), and the nodes stay
+in memory after the commit, clean, with their new blocks.
+
+**`stat` without a lock of the volume.** Inodes are kept decoded in an
+inode cache (`myfs/icache.zig`): one for every mounted volume, sized by
+memory, its slots found by volume and inode number, each with a sequence
+count, as Linux's seqlock. myfs tells the kernel of every inode it
+writes or removes (`Volume.inode_hook`, called under `tree` exclusive),
+and a reader that found one in the tree puts it in while it still holds
+`tree` shared. A reader of the cache writes nothing: it reads a slot's
+count, copies the slot, and takes the copy if the count is even and has
+not moved; else it asks the tree.
+
+A file's size and modification time, while pages written to it are not
+yet in the volume, are its page-cache object's, looked up in its chain
+under the chain's spinlock before the inode. The VFS asks a file's
+metadata by the handle its cache of names kept (`vfs.Fs.file_meta`),
+with no node made. So a `stat` of a name the cache of names has takes no
+lock of myfs's at all but a spinlock of one object chain.
+
+**Open files.** A node's `File` is listed in its chain under the chain's
+spinlock, with `tree` held shared, and unlisted the same way. A change
+that asks whether an inode is open (myfs's `KeepOpen`, under `tree`
+exclusive) so sees every `File` made before it and none during it. A
+last holder that finds its file an orphan frees it under `change` and
+`tree` exclusive, if the volume still has it on its orphan list and no
+other `File` of it is open.
+
+A file's page-cache object (`filemap.FileObject`) has a `File` of its
+own, the hold it has on its file, and that one is an open of the file
+only for a mapping (`keepsFile`):
+
+- An object that was never mapped keeps nothing. Whoever reads or writes
+  through it has a `File` of their own, and its other holders (the
+  volume, which keeps the pages; a commit writing them back; the
+  releaser, which the last hold goes through) only write, and a write to
+  a freed inode goes nowhere (`FileObject.gone`, set in the change that
+  frees it). So the last close of a file removed while open frees its
+  blocks itself, and `statfs` shows the room when `close` returns.
+- An object that was mapped keeps its file while a region of a mapping
+  or a call holds it (a page fault reads the file by the object's
+  inode). The hold handed to the releaser is not one of those:
+  `filemap.put` marks it in the same word as the count (`LEAVING`), the
+  releaser takes mark and hold away in one step, and `filemap.users`
+  reads both at once. So on several CPUs a region that goes during the
+  question is seen as there or as gone, and the releaser's hold never as
+  a user.
+- A file a mapping outlives its descriptors on is freed when the
+  mapping's hold has gone through the releaser: the object's `File` is
+  then the last, and frees the orphan as any last holder does. An
+  orphan's pages are not kept by the volume (`unkeep`, at the unlink and
+  at every close that finds it still open), so that last hold always
+  comes.
+
+**Room for writes.** The room the volume has for pages written and not
+yet written back is published after every change and commit
+(`room_now`), so a `write` keeps room for its pages without a lock of
+the volume (`keepRoom`).
+
+**Changes take turns.** Every change takes the whole tree, and readers
+take turns with it; what that costs shows in the columns for four
+copies in [development](development.md#where-things-stand), and what would let
+changes run in parallel is a task in the
+[roadmap](todo.md#storage-and-filesystems).
+
 ## System calls and contention
 
 The scalable commutativity rule ([research](research.md)) says: whenever two
@@ -614,7 +743,7 @@ with a definite answer: must they contend? The calls that exist today:
 | `read` on different open files | Yes | Nothing for files whose pages the page cache has but a lock of a group of its hash chains, a moment a run of 16 pages, and one for the file's read-ahead table, a moment a call (the offset is the file's own; the descriptor table's lock, a moment, once a call); the cache's lock for a page to read from the disk, and on FAT32 the volume's mutex (on myfs its tree's lock, shared by such readers) | As it should be, while the chains' groups are many beside the CPUs |
 | `write` to different files of one volume on a disk | Yes | On myfs a count of the volume's room (kept without a lock, `keepRoom`) and the cache's lock a page; the write-back, later, is a change of the volume (one at a time) | The write-backs take turns while myfs makes one change at a time |
 | `stat` of different files of one myfs volume | Yes | Nothing of myfs's for a name the cache of names has (the inode cache and an object chain's lock); nothing of the VFS's: the path is walked once, its mount found by reading the mount table and held on a count of the CPU's own (`vfs.walk`, `vfs.pin`) | As it should be |
-| Changes of names in different directories of one myfs volume | Yes | The volume's `change` mutex and its tree's lock: one change at a time (spinning for it, not asleep, while its holder runs; not across a commit's waits for the device) | Readers of the tree with no lock, then a tree locked by node: FS-106 |
+| Changes of names in different directories of one myfs volume | Yes | The volume's `change` mutex and its tree's lock: one change at a time (spinning for it, not asleep, while its holder runs; not across a commit's waits for the device) | One change at a time ([roadmap](todo.md#storage-and-filesystems)) |
 | `read` twice on one open file | No: each moves the offset | The offset | Cannot be avoided |
 | `write` to the console, twice | No: the order shows on the screen | Console lock | Cannot be avoided |
 | `read` of the terminal, twice | No: who gets which line | Terminal lock, readers served in the order they asked | Cannot be avoided |
@@ -622,55 +751,44 @@ with a definite answer: must they contend? The calls that exist today:
 | `open` or `close` in different processes | Yes | Nothing shared, as a rule: each CPU allocates from its own heap and page caches | As it should be |
 | `close` of different descriptors in one process | Yes | The descriptor-table lock | A lock per table is enough |
 | `sched_yield` on different CPUs | Yes | Nothing when the caller's queue is empty (it returns without the scheduler lock) | As it should be |
-| `exit` of unrelated processes | Yes | Process-tree lock, scheduler lock | The tree lock stays one until `fork` or `wait4` make it hot |
+| `exit` of unrelated processes | Yes | Process-tree lock, scheduler lock | One lock for the tree |
 | `exit` of a child and of its parent | No: who inherits the grandchildren | Process-tree lock | Cannot be avoided |
 | `fork` or `execve` in different processes | Yes | All of the above, and for `fork` the parent's address-space lock while its page tables are copied (the pages are shared copy-on-write) | As `exit` |
-| Page faults, `mmap` and `munmap` of different ranges in one process | Yes | The address-space lock, for the length of a lookup and a page-table change: `munmap` lets it go before it flushes, a fault takes it once | A lock per region or per page table, as Linux and CortenMM have, once a benchmark shows these waits again (a task under [Memory and scheduling](todo.md#memory-and-scheduling)) |
+| Page faults, `mmap` and `munmap` of different ranges in one process | Yes | The address-space lock, for the length of a lookup and a page-table change: `munmap` lets it go before it flushes, a fault takes it once | One lock for each address space ([decisions](decisions.md#user-memory-a-list-of-regions-beside-the-page-tables-under-one-lock)) |
 
 Not system calls, but on every CPU all the time: arming a timer takes the
-timer lock, and a thread switch the scheduler lock. Both are global and are
-the first to split when measurements say so.
-
-## Decisions left to later items
-
-- **The scheduler lock per CPU.** Each CPU has a ready queue of its own,
-  but one lock covers them all: it keeps the switch-out rule simple.
-  Measured on 8 CPUs (2026-11-28): 0.03 % of the CPU time waited for it,
-  so it was not split; a lock per queue, with wake-ups and stealing taking
-  two in a fixed order, is the step when more CPUs show it
-  ([decisions](decisions.md)).
-- **A timer queue per CPU.** CPU 0 runs the one queue, which is enough
-  until timers are armed often from every CPU. The callbacks are safe
-  either way.
-- **One process-tree lock or finer ones.** One lock is enough until `fork`
-  or `wait4` make the tree hot.
+timer lock, and a thread switch the scheduler lock. Both are global: one
+timer queue, kept by CPU 0, and one scheduler lock over a ready queue for
+each CPU
+([decisions](decisions.md#a-ready-queue-for-each-cpu-under-one-scheduler-lock)).
 
 ## What has been checked
 
-The blocking protocols above are checked as models: small descriptions of
-each protocol's steps, tried in every order the steps can happen
+These protocols are checked as models: small descriptions of each
+protocol's steps, tried in every order the steps can happen
 (`tools/modelcheck`, models in `tests/models/`, run by `zig build
-check-models`; see [testing](testing.md#model-checks)). For each rule there
-is also a model with the rule switched off, which must fail:
+check-models`; see [testing](testing.md#model-checks)). For each rule
+`tests/models/main.zig` also runs the model with the rule switched off,
+which must fail:
 
-| Rule | With it | Without it |
-| --- | --- | --- |
-| Check the condition and join the queue under the lock the waker takes | No wake-up is lost | A waiter sleeps for good |
-| Hold the scheduler lock across the context switch | No thread runs on two CPUs | One does; or, woken "in place" while it is leaving its stack, one is never run again |
-| Wake a blocked thread whose CPU idles on its stack in place | It carries on there | Put in the ready queue, it runs on two CPUs |
-| "Fired" before the wake and "finished" last | The waiter returns and is not touched afterwards | Unsynchronized, or one flag before the wake: a thread that has gone is woken. One flag after the wake: the waiter sleeps for good |
-| Wake before releasing the condition's lock | The woken thread is still there | With timeouts, a thread that has gone is woken. Without timeouts it happens to be safe |
-| Look at a mutex's owner and take it under one lock; spinners and arrivals take it free, a woken waiter that loses it waits at the head again and may ask for the hand-over | One owner at a time; every thread gets in every time | Two threads are inside at once; a woken waiter that looks and joins again in two steps sleeps on a free mutex for good |
-| A reader-writer lock: look at its state and take it under one lock, the last reader out hands it to a writer waiting, and a spinner that gives up looks again before it joins a queue | A writer is alone inside; every thread gets in | In two steps a writer is inside with a reader; without the hand-over a writer waits for good; a spinner that joins without looking again sleeps on a free lock for good |
-| A request is marked ended only after its callback, and a submitter that lost the race to cancel waits for that | Ended once or cancelled once, never touched after its submitter returned | Marked ended before the callback: the callback uses a request whose submitter has gone |
-| The cache of names: the store that takes an entry out, the read section's start and `synchronize`'s look at the counts sequentially consistent (an `xchg` and `lock xadd`; modelled with x86's store buffers) | No entry is read after it was freed | A release store taking it out (a plain `mov`) waits in the store buffer while `synchronize` reads an even count, and a lookup begun then reads the entry freed; so does a section begun with a plain store |
-| A directory's permission bits and owner kept for the walk (`dirattrs.zig`): a change counts itself in and puts the machine's count up before its filesystem is asked; a walk that keeps what it asked reads the count before it asks and keeps nothing while a change is in progress; the writers of an entry's two words take turns and make the first none before the second is written; a walk reads the first, the second, the first again, then the count | A lookup takes two words one walk wrote; a walk is decided by bits and an owner the directory had while it walked | A first word left in place while the second is written, or not read again, pairs one walk's bits with another's owner, and so do writers that take no turns; a stamp read after the filesystem was asked, or kept while a change is in progress, or a count put up after the change, lets a walk be decided by what a change replaced before the walk began |
-| A mount held against its unmount: a walk counts itself on its CPU's count and looks at the slot's state again after, the unmount closes the slot and looks at the counts after, each with a locked instruction (`lock xadd`, `lock cmpxchg`; modelled with x86's store buffers) | No filesystem is used after its unmount took it apart; an unmount that finds a hold says `Busy` and the mount stays | A count put up with a plain store waits in the store buffer while the unmount reads 0; so does a slot closed with a plain store while the walk finds it live; a walk that looks only before it counts is unmounted under |
-| `pivot_root` for every process of its table (`process.pivotBegin`, `pivotEnd`): a narrowing waits for the pivot (`view.gate`); a child gets the view its parent has as it joins the list of processes; a walk that found nothing by a view that is its process's no more is made again; the old root's mounts leave the table after every process has its view | Every process of the table that had the old root, and a child made meanwhile, have the new one; no walk of a name both roots have finds nothing | A view put in between the pivot's look and its change keeps the old root, and so does a child given the view read when its fork began; a walk not made again, or the mounts taken out first, finds nothing |
+| Model | Rule | With it | Without it |
+| --- | --- | --- | --- |
+| `sleep_wake.zig` | Check the condition and join the queue under the lock the waker takes | No wake-up is lost | A waiter sleeps for good |
+| `sleep_wake.zig` | Hold the scheduler lock across the context switch | No thread runs on two CPUs | One does; or, woken "in place" while it is leaving its stack, one is never run again |
+| `sleep_wake.zig` | Wake a blocked thread whose CPU idles on its stack in place | It carries on there | Put in the ready queue, it runs on two CPUs |
+| `timeout.zig` | "Fired" before the wake and "finished" last | The waiter returns and is not touched afterwards | Unsynchronized, or one flag before the wake: a thread that has gone is woken. One flag after the wake: the waiter sleeps for good |
+| `sleep_wake.zig`, `timeout.zig` | Wake before releasing the condition's lock | The woken thread is still there | With timeouts, a thread that has gone is woken. Without timeouts it happens to be safe |
+| `mutex.zig` | Look at a mutex's owner and take it under one lock; spinners and arrivals take it free, a woken waiter that loses it waits at the head again and may ask for the hand-over | One owner at a time; every thread gets in every time | Two threads are inside at once; a woken waiter that looks and joins again in two steps sleeps on a free mutex for good |
+| `rwlock.zig` | A reader-writer lock: look at its state and take it under one lock, the last reader out hands it to a writer waiting, and a spinner that gives up looks again before it joins a queue | A writer is alone inside; every thread gets in | In two steps a writer is inside with a reader; without the hand-over a writer waits for good; a spinner that joins without looking again sleeps on a free lock for good |
+| `request.zig` | A request is marked ended only after its callback, and a submitter that lost the race to cancel waits for that | Ended once or cancelled once, never touched after its submitter returned | Marked ended before the callback: the callback uses a request whose submitter has gone |
+| `names_grace.zig` | The cache of names: the store that takes an entry out, the read section's start and `synchronize`'s look at the counts sequentially consistent (an `xchg` and `lock xadd`; modelled with x86's store buffers) | No entry is read after it was freed | A release store taking it out (a plain `mov`) waits in the store buffer while `synchronize` reads an even count, and a lookup begun then reads the entry freed; so does a section begun with a plain store |
+| `attrs_kept.zig` | A directory's permission bits and owner kept for the walk (`dirattrs.zig`): a change counts itself in and puts the machine's count up before its filesystem is asked; a walk that keeps what it asked reads the count before it asks and keeps nothing while a change is in progress; the writers of an entry's two words take turns and make the first none before the second is written; a walk reads the first, the second, the first again, then the count | A lookup takes two words one walk wrote; a walk is decided by bits and an owner the directory had while it walked | A first word left in place while the second is written, or not read again, pairs one walk's bits with another's owner, and so do writers that take no turns; a stamp read after the filesystem was asked, or kept while a change is in progress, or a count put up after the change, lets a walk be decided by what a change replaced before the walk began |
+| `mount_pin.zig` | A mount held against its unmount: a walk counts itself on its CPU's count and looks at the slot's state again after, the unmount closes the slot and looks at the counts after, each with a locked instruction (`lock xadd`, `lock cmpxchg`; modelled with x86's store buffers) | No filesystem is used after its unmount took it apart; an unmount that finds a hold says `Busy` and the mount stays | A count put up with a plain store waits in the store buffer while the unmount reads 0; so does a slot closed with a plain store while the walk finds it live; a walk that looks only before it counts is unmounted under |
+| `pivot.zig` | `pivot_root` for every process of its table (`process.pivotBegin`, `pivotEnd`): a narrowing waits for the pivot (`view.gate`); a child gets the view its parent has as it joins the list of processes; a walk that found nothing by a view that is its process's no more is made again; the old root's mounts leave the table after every process has its view | Every process of the table that had the old root, and a child made meanwhile, have the new one; no walk of a name both roots have finds nothing | A view put in between the pivot's look and its change keeps the old root, and so does a child given the view read when its fork began; a walk not made again, or the mounts taken out first, finds nothing |
 
 A model is not the code: these results say the design holds, and each model
-names the functions it describes so that the two can be kept in step. The
-lock order is not modelled but enforced as the kernel runs (see
+names the functions it describes so that the two can be kept in step, by
+hand. The lock order is not modelled but enforced as the kernel runs (see
 [checks](#checks-in-the-code)). The per-CPU rules and the TLB rules are
 neither; they follow from reading the code.
 
@@ -678,5 +796,5 @@ The code itself is run on several CPUs at once by the whole suite on four
 CPUs, and by tests made for it (programs on every CPU, a kernel stress
 test, a TLB test, `/test/vmrace`'s threads changing one address space,
 `/test/iostress`'s processes on the filesystems; see
-[testing](testing.md)), under emulation and, where the host allows it, on
-real CPUs with KVM.
+[testing](testing.md#tests-and-several-cpus)), under emulation and, where
+the host allows it, on real CPUs with KVM.

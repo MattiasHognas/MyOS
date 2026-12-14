@@ -13,11 +13,10 @@ For what is planned, see the [roadmap](todo.md).
 MyOS is a monolithic kernel for x86-64, written in Zig and booted by Limine.
 It runs user programs in ring 3, each in its own address space, and they ask
 for services with Linux's system-call interface, so a program built for
-Linux needs no changes (stock .NET, Go, Rust and C programs run, an
-ASP.NET Core API answers over the network, and data is kept on a disk:
-version 0.1; MyOS installs onto a disk from its ISO, and Debian's
-userland is installed from its prompt, with `apt` for the rest: version
-0.2).
+Linux needs no changes: stock .NET, Go, Rust and C programs run, an
+ASP.NET Core API answers over the network, and data is kept on a disk.
+MyOS installs onto a disk from its ISO, and Debian's userland is
+installed from its prompt, with `apt` for the rest.
 
 The main objects:
 
@@ -140,7 +139,7 @@ of `dpkg`, and takes the mounts away at the end. It writes the tree's
 -> `userlands/debian` (under another name, then renamed), which the
 kernel reads at the next boot: the tree is laid over the root from then
 on, and what runs now stays as it is
-([decisions](decisions.md)). A tree whose packages `dpkg` has not all
+([decisions](decisions.md#the-tree-is-the-userland-from-the-next-boot-not-at-once)). A tree whose packages `dpkg` has not all
 installed gets no link, and MyOS boots as before.
 
 `userland remove debian` takes it away again
@@ -155,7 +154,7 @@ link names that has the mark is not laid over the root
 image, and `init`, wherever the volume's own root is seen and has
 userland trees, runs `userland remove --pending` before the first shell,
 which removes a marked tree and finishes a removal that was cut off
-([decisions](decisions.md)).
+([decisions](decisions.md#a-userland-is-removed-from-myoss-own-root)).
 The test kernel runs the test scenario QEMU asked for instead
 ([testing](testing.md)).
 
@@ -191,8 +190,8 @@ in `app/disk_layout.zig`) installs MyOS onto a whole NVMe disk:
 | 1 | `bios-boot` | 1 MiB | Limine's second stage for a BIOS (GPT's BIOS boot partition type) |
 | 2 | `esp` | 256 MiB | FAT32, the EFI system partition: `EFI/BOOT/BOOTX64.EFI`, `boot/kernel.elf`, `boot/initrd.tar` (the drivers), `boot/limine/limine-bios.sys` and `boot/limine/limine.conf` |
 | 3 | `root-a` | 1 GiB | The system's image (EROFS), copied byte for byte from `/dev/boot-image` |
-| 4 | `root-b` | 1 GiB | Empty: the next image's place (FS-3) |
-| 5 | `state` | the rest | myfs, laid over the whole tree ([filesystem](filesystem.md#the-state-over-the-whole-tree)) |
+| 4 | `root-b` | 1 GiB | Empty: the place for a second copy of the image; nothing boots from it |
+| 5 | `state` | the rest | myfs, laid over the whole tree ([persistence](persistence.md#part-three-the-state-volume-over-the-image)) |
 
 Each partition starts on a whole MiB. Block 0 holds Limine's first stage
 for a BIOS over the protective MBR. Its bytes, and the second stage's, come from
@@ -349,19 +348,17 @@ how deep such a path goes.
   refill cuts slabs from the free list and grows the end, a step at a
   time under the heap lock.
 - *When that was not enough* (a call that takes more than the stock, no
-  interrupt since): the allocation is served as it was before there was
-  a stock, by searching the free list and mapping pages, and succeeds or
-  fails as it did; but that part runs on the CPU's interrupt stack
+  interrupt since): the allocation is served by searching the free list and
+  mapping pages, and succeeds or fails by what it finds; that part runs on the CPU's interrupt stack
   (`context.callOnStack`). Interrupts are off under the heap's locks, so
   nothing else comes onto that stack meanwhile; an allocation made from
   an interrupt's handler is on it already and stays where it is, as does
   one before the CPU has such a stack. When memory runs out the ready
   slabs go back to the free list with what the CPUs keep.
 
-Measured in a Debug build (2026-12-09): an allocation that needs a new
-slab and grows the heap went 2064 bytes deeper on its caller's stack
-than one served by the magazine, and now goes 480 deeper, whether the
-slab was ready or not ([testing](testing.md#stack-frame-check)).
+In a Debug build an allocation that needs a new slab and grows the heap
+goes 480 bytes deeper on its caller's stack than one served by the
+magazine, whether the slab was ready or not ([testing](testing.md#stack-frame-check)).
 
 **Threads and scheduling.** A ready queue per CPU, round robin with a
 50 ms time slice, under one scheduler lock; kernel code can be preempted.
@@ -402,7 +399,7 @@ paths: the read-only initrd at the root (or, when the command line names
 them, the system's myfs state volume laid over its EROFS image from the
 disk as the root, by `fs/overlay.zig`), the filesystem in memory at
 `/tmp`, and FAT32, EROFS and myfs volumes that `mount(2)` puts at a
-directory. The mount table has 24 slots (a boot from the disk takes 9,
+directory. The mount table has 32 slots (a boot from the disk takes 9,
 a Debian tree with `/proc`, `/sys`, `/dev` and `/dev/pts` mounted in it
 4 more; one more than fit is `ENOSPC`, as Linux's limit gives) and no
 lock. Whether a path is a mount point, which a walk asks of every name
@@ -441,9 +438,8 @@ for each CPU, and walked where it lies: the names walked are put behind
 the path walked so far, which is the absolute, plain path the calls
 after and `getcwd` use, and a path with nothing to take out moves no
 byte. (A view that moves, the files `execve` loads and the kernel's own
-calls by a path still make the path plain first and walk it with
-`vfs.walk`, which begins again from the root after a link:
-[todo](todo.md), FS-138.) A call that changes a name (`unlink`, `rename`, `mkdir`,
+calls by a path make the path plain first and walk it with
+`vfs.walk`, which begins again from the root after a link.) A call that changes a name (`unlink`, `rename`, `mkdir`,
 `link`, `symlink`, `chmod`, `truncate` and the rest) gets from the walk
 the directory the last name is in as well (Linux's `LOOKUP_PARENT`), and
 acts in the walk's mount on what the walk found: once its change has
@@ -466,7 +462,7 @@ of, which never changes, by its handle (it keeps it when it gives the
 handle out), looks at what it is given against its layers under its
 lock and changes its top layer by the top's own directory and name; in
 a directory of the top alone it asks the top by the directory's handle.
-The calls that only read still go by the path inside the mount
+The calls that only read go by the path inside the mount
 (`Fs.what`, `lookup`, `next`, `meta_of`). Each name is one look in the VFS's cache of names
 (Linux's dentry cache: `names_core.zig`, `names.zig`): what each name in
 each directory was when its filesystem was last asked, missing names
@@ -528,7 +524,7 @@ listing is asked of a filesystem a batch at a time (`Fs.list`,
 copies it out once the filesystem has returned; the overlay finds the
 directory over its layers once a batch, and myfs and EROFS once a
 stage of entries they read under their lock and hand over after it
-(`vfs.Gathered`) ([filesystem](filesystem.md), "Listings"). A `rename` of a directory and an `rmdir` are
+(`vfs.Gathered`) ([persistence](persistence.md#directories)). A `rename` of a directory and an `rmdir` are
 announced before the filesystem is asked and until the paths are
 rewritten (`dirs.moveBegin`): whoever reads a held directory's path to
 ask a filesystem by it waits for that, and asks again if one began
@@ -541,7 +537,7 @@ with no link left. A mount with a held directory is not unmounted
 (`EBUSY`). `stat` and an `open` that only reads make no path at all
 where they can (`syscall.heldWalk`, `vfs.walkHeld`): the names a
 program gave from a directory's descriptor (a call that names none
-runs what it ran before, and one compare of the descriptor argument)
+pays one compare of the descriptor argument)
 are looked up from the directory's object in the cache of names, as
 they stand, and what they come to is read by its handle (a file's and
 a directory's metadata, a file's node, a directory held as a node of
@@ -557,8 +553,8 @@ else is left to the walk by the text, which keeps what it asks for
 the next call; a directory is left alone for a while after a
 try that came to nothing, so that a call seldom pays for both walks
 (`syscall.HeldHints`). The
-other calls after the walk still ask the filesystem by the path the
-walk came to ([todo](todo.md), FS-52, FS-122). The links `/proc/self/fd/<n>`
+other calls after the walk ask the filesystem by the path the
+walk came to. The links `/proc/self/fd/<n>`
 and `/proc/self/cwd` lead to an object (Linux's "magic links"): a walk
 that asks for objects stops at one as its last name (`vfs.walk`,
 `Walked.object`), and `open`, `stat` and `access` act on the open
@@ -577,10 +573,11 @@ Read: `src/kernel/vfs.zig`, `dirs.zig`, and for each part:
 - EROFS (the system image): the reader in `fs/erofs.zig` (no kernel
   dependencies, tested on the host with `tools/mkerofs`'s images and
   `mkcomposefs`'s) and the mount in `fs/erofsfs.zig`;
-- myfs, the disk's own format: [myfs](filesystem.md), `fs/myfs/` (no kernel
+- myfs, the disk's own format
+  ([persistence](persistence.md#part-two-myfs-the-format-on-the-disk)): `fs/myfs/` (no kernel
   dependencies, tested on the host), and its mount with the committer and
   the orphan list, `fs/myfsfs.zig` (what a program is promised:
-  [persistence](persistence.md));
+  [persistence](persistence.md#part-one-what-a-program-is-promised));
 - what volumes on disks share (the table of mounted volumes, the page cache
   as a partition's blocks): `fs/blockfs.zig`;
 - the system on the disk: `fs/sysdisk.zig`, and the state laid over the
@@ -595,6 +592,52 @@ Read: `src/kernel/vfs.zig`, `dirs.zig`, and for each part:
   `pty.zig`;
 - signals: `signal.zig`, `signal_frame.zig`;
 - `eventfd` and `epoll`: `epoll.zig`, `readiness.zig`.
+
+**Device and inode numbers.** Every mount of the VFS is an anonymous
+device (major 0, as Linux gives a filesystem with no device of its own),
+minor 32 and up by its place in the mount table (`vfs.devOfSlot`). The
+VFS writes it into the nodes and metadata it hands out (`Node.dev`,
+`Meta.dev`), so that `fstat` of an open file says its mount's too. The
+kernel's own filesystems have fixed ones below, wherever they are
+mounted (`Fs.dev`: `/proc` 0:20, `/sys` 0:21, `/sys/fs/cgroup` 0:22,
+`/dev` 0:23, `/dev/pts` 0:24). A mount point's device is not its
+parent's, which is what `find -xdev` and `mountpoint` go by.
+`/proc/mounts` and `/proc/self/mountinfo` are made from the process's
+mount table (`vfs.eachMountIn`: each mount's type, device and parent):
+a view's own table once a process in it mounted or unmounted, else the
+one it was made in, or the machine's (`mounttable.zig`).
+No inode number is where a file is in the kernel's memory: `stat` and
+`getdents64` show it to every program, and an address of the kernel's
+would undo its randomization (KASLR). Where each comes from:
+
+| What | Its inode number |
+| --- | --- |
+| A file on a disk | The filesystem's own; the overlay's are its layers' ([persistence](persistence.md#listings-and-numbers)) |
+| A file of `/tmp` | Given when it is made, in order from 2 per mount, as Linux's tmpfs (`ramfs.File.ino`): one number for every name of it, kept for its life and not given again |
+| A file of the image in memory (`tarfs.zig`) | The 512-byte block of the archive its data starts at (`tar.inoOf`): it needs no memory, and is the same however the file is found |
+| A directory, link or FIFO in memory that its filesystem does not number | A hash of its path, the same in `stat` and in a listing, kept below 2^56 |
+| A memory file (`memfd_create`, a shared anonymous mapping's) | The next of a counter for files of no mount (`vfs.nextIno`, as Linux's `get_next_ino`) |
+| A file or directory of `/proc` | Its handle (`procfs_core.Handle`) |
+| Pipes, sockets and the anonymous files (`eventfd`, `epoll`, `signalfd`, `inotify`) | 0 |
+
+`vfs.inoOf` is `Node.ino` and nothing else, so a node made without a
+number says 0 instead of an address.
+
+**A directory mounted at another place** (`mount` with `MS_BIND`,
+`vfs.bind`) is a mount of its own in the caller's table. Its filesystem
+is the filesystem of the mount the directory is in, or that directory of
+it (`fs/subtree.zig`), held as an open directory is, so the bind shows
+it wherever it is renamed to and nothing once it is removed. It has the
+device of the mount it was made of, as on Linux (`stat` of a file says
+the same through either), and its own flags (`MS_REMOUNT | MS_BIND`
+changes them); `mountinfo` says the directory it shows. The mount it was
+made of is kept while it is, out of its table too. A name changed
+through one mount of a filesystem is forgotten in the others (each mount
+has its own names in the cache; `vfs.kinEnd`). `MS_MOVE`
+(`vfs.moveMount`) makes such a mount of all of the moved one at the new
+place and takes the old one out of the table; the directories held
+through it follow. Not there: a file mounted on a file, and a mount
+over a mount point (`EBUSY`).
 
 **Storage.** Block devices (disks, their GPT partitions, each with a
 node in `/dev`) behind one interface, and one page cache in front of
@@ -613,7 +656,7 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI-X, virtio-net, virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI-X, virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig` and loaded as a binary of its own, `src/kernel/driver_load.zig`), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
 completions by interrupt that end the requests through their callbacks,
 commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,
@@ -640,11 +683,11 @@ registry has or adds, and one in `input` for every input device; programs change
 whose master is open, which the cache of names is told of when one comes
 or goes. Both can be mounted elsewhere too (`mount -t devtmpfs`, `-t
 devpts`), one filesystem wherever they are, with the device numbers
-`stat` has always given them (0:23, 0:24). Nodes can be made in `/tmp`,
+`stat` gives them (0:23, 0:24). Nodes can be made in `/tmp`,
 `/dev` and on myfs (an inode of the type, its number on the medium);
 FAT32 and devpts answer `EPERM`, as Linux's do, and the image and EROFS
 `EROFS`. Making a device's node needs user 0 with no view
-([decisions](decisions.md#after-010)).
+([decisions](decisions.md#device-nodes)).
 
 **`/proc` and `/sys`.** What the kernel tells of the processes and the
 machine is three filesystems of its own, mounted at boot like `/dev`:
@@ -682,14 +725,14 @@ on the host (`evdev_core.zig`), and each open file has its own ring.
 The drivers: the PS/2 keyboard (which gives the terminal its characters
 besides) and mouse, virtio-input, and the USB keyboard and mouse
 (`hid.zig`). Read: `src/kernel/input/evdev.zig`,
-[decisions](decisions.md#kernel).
+[decisions](decisions.md#input-devices-are-evdev).
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
 where the CPU has them; the kernel is never writable and executable at
 once under any address, its relocated constants are read-only once it
 runs, and its code is read-only in the direct map too; kernel and user
 stacks and the kernel image are at random addresses (the direct map, the
-heap and the kernel stacks' region are not yet); user addresses are
+heap and the kernel stacks' region are not); user addresses are
 clamped without a branch before a copy, and descriptor numbers clamped
 before they index (Spectre v1); freed memory is poisoned in debug builds;
 pages are zeroed before they reach another process; CPUs on which
@@ -697,7 +740,7 @@ programs could read kernel memory (Meltdown) are refused. Read:
 `src/kernel/random.zig`, `src/arch/x86_64/usercopy.zig`, `nospec.zig`,
 `meltdown.zig`.
 
-**Network.** One card (virtio-net, its frames taken on a thread of its
+**Network.** One card (virtio-net or e1000e, its frames taken on a thread of its
 own with its interrupt off while there is work, as Linux's NAPI), ARP,
 IPv4 with fragments, ICMP, UDP, DHCP (the lease kept, renewed, and asked
 for again while nobody answers), and a TCP of MyOS's own: SACK with
@@ -727,7 +770,7 @@ is shown back (`getcwd`, `/proc/self/exe`, `/proc/self/mountinfo`) is
 said from the root; what a process reaches is still the view's paths,
 so a root never widens. Read:
 `src/kernel/view.zig`, `mounttable.zig`, `process.zig` (`Rights`),
-[beyond Linux](design-beyond-linux.md) (decision 1).
+[decisions](decisions.md#security).
 
 **Diagnostics.** Log levels, assertions per subsystem, symbolized
 backtraces, and fault reports. Read: [debugging](debugging.md),
@@ -739,7 +782,7 @@ Linux's, as the Filesystem Hierarchy Standard has it, in the "merged
 `/usr`" form of Debian 13: programs built for Linux have
 paths written into them (`/bin/sh`, the loader in `/lib64`, `/etc/...`),
 so MyOS uses those names rather than names of its own, and Debian's tree
-laid over the image ([filesystem](filesystem.md#the-state-over-the-whole-tree))
+laid over the image ([persistence](persistence.md#part-three-the-state-volume-over-the-image))
 finds the layout it has.
 
 | Path | Holds |
@@ -788,11 +831,10 @@ to crash), and model checks of the blocking protocols. Read:
 - [Concurrency and locking](locking.md): locks, their order, sleeping and
   waking, per-CPU state, TLB rules.
 - [Syscall ABI](syscalls.md): what a program sees.
-- [Decisions](decisions.md): what was decided while building it, and why.
-- [Beyond Linux](design-beyond-linux.md): where MyOS means to differ from
-  Linux, and the three design decisions.
-- [myfs](filesystem.md): the format of MyOS's own filesystem, how it commits and recovers, `mkfs-myfs` and `fsck-myfs`.
+- [Decisions](decisions.md): the decisions MyOS stands on, by subject, and why.
 - [Persistence](persistence.md): what a program is promised about its
-  data: `write`, `fsync`, errors that stick, crashes.
-- [Research notes](research.md): what we have read and what we do with it.
+  data (`write`, `fsync`, errors that stick, crashes), the format of
+  myfs and how it commits and recovers, `mkfs-myfs` and `fsck-myfs`,
+  and the state volume laid over the image.
+- [Research notes](research.md): what I have read and what came of it.
 - [x86-64 cheat sheet](specs-x86_64.md): the hardware facts the code relies on.

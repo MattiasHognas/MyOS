@@ -1826,7 +1826,7 @@ test "myfs: where a file's blocks lie: one piece for a file written in one go, a
 }
 
 // Readers in parallel (`Volume.shared_readers`: the kernel's locking,
-// `docs/filesystem.md`, "Locking in the kernel")
+// `docs/locking.md`, "The locks of a myfs volume")
 
 /// The kernel's two locks, spinning: one change at a time (`change`), and
 /// the tree shared by readers and the commit, a change's alone (`tree`;

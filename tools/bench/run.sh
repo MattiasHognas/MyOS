@@ -360,7 +360,7 @@ commit=$(git rev-parse --short HEAD)
 {
     echo "# $(date -u +%Y-%m-%dT%H:%MZ) commit $commit, $cpus CPUs under KVM ($(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2 | sed 's/^ *//'))"
     # What MyOS ran with: its protections stay on when it is measured
-    # (`docs/design-beyond-linux.md`, measuring fairly), as its boot says.
+    # (`docs/research.md`, "Measuring fairly"), as its boot says.
     echo "# MyOS: ReleaseSafe; $(grep -m1 -o 'UMIP [a-z]*, SMEP [a-z]*, SMAP [a-z]*' "$out/myos.log" || echo 'protections not reported'); guard pages, user-copy checks, KASLR"
     # The 99th percentile of one call (Linux with its mitigations, MyOS),
     # where the benchmark has one: after the medians, so the columns

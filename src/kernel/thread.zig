@@ -1193,7 +1193,7 @@ pub fn yield() void {
     reap(dead);
 }
 
-/// `sched_yield` as `docs/design-beyond-linux.md` defines it: if another
+/// `sched_yield` as `docs/decisions.md` defines it: if another
 /// thread waits in this CPU's queue, run it; otherwise return at once,
 /// without the scheduler lock (spinning runtimes call this millions of
 /// times a second, on every CPU). It never sleeps, and never moves the

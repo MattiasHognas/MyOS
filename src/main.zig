@@ -729,8 +729,8 @@ noinline fn initRest() void {
 
 /// What the kernel tells of the processes and the machine, mounted:
 /// Linux's proc, sysfs and the one control group's cgroup2 (the fifth to
-/// seventh of twelve mounts). Not inlined: each filesystem is a value of
-/// some hundred bytes, which would be in `initRest`'s frame.
+/// seventh of the nine mounts made at boot). Not inlined: each filesystem is a
+/// value of some hundred bytes, which would be in `initRest`'s frame.
 noinline fn mountProcAndSys() void {
     vfs.mount("/proc", kernel.fs.proc.get()) catch unreachable;
     vfs.mount("/sys", kernel.fs.sysfs.get()) catch unreachable;

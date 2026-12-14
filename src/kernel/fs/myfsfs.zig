@@ -1,9 +1,9 @@
-//! myfs volumes (`docs/filesystem.md`) mounted in the VFS, read-write or
+//! myfs volumes (`docs/persistence.md`) mounted in the VFS, read-write or
 //! read-only: the one place in the kernel that knows both the VFS and
 //! myfs. myfs itself (`fs/myfs/`, a module of its own) knows nothing of
 //! the kernel, and nothing else in the kernel reaches into it: what the
-//! rest sees is a `vfs.Fs` and its nodes (decision 3 of
-//! `docs/design-beyond-linux.md`, "kept replaceable"). The table of
+//! rest sees is a `vfs.Fs` and its nodes (`docs/decisions.md`,
+//! "kept replaceable"). The table of
 //! mounted volumes, mounting and unmounting are `blockfs.zig`'s, shared
 //! with FAT32 and EROFS.
 //!
@@ -67,7 +67,7 @@
 //! volume is mounted again, and the failures are counted per mount
 //! (`errorsOf`).
 //!
-//! **Locking** (`docs/filesystem.md`, "Locking in the kernel", says why).
+//! **Locking** (`docs/locking.md`, "The locks of a myfs volume", says why).
 //! A change of the volume (names, inodes, a write-back of a file's pages)
 //! holds `Volume.change` and `Volume.tree` exclusive (`changeBegin`); a
 //! call that only reads the volume holds `tree` shared (`readBegin`), so
@@ -544,8 +544,8 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     icacheJoin(v);
     v.vol.inode_hook = .{ .ctx = v, .changed = inodeChanged };
     v.vol.quiet_dev = v.cached.quietDevice();
-    // Readers in parallel from here on (`docs/filesystem.md`, "Locking in
-    // the kernel").
+    // Readers in parallel from here on (`docs/locking.md`, "The locks
+    // of a myfs volume").
     v.vol.shareReaders();
     // Of the tree, as many nodes in memory as a five-hundredth of the
     // machine's pages (a node read and taken apart is two or three
@@ -1110,7 +1110,7 @@ var gate_wait: WaitQueue = .{};
 /// volume's while it waits for the device. With `let_in`, so do changes:
 /// `change` is let go of from the tree written to the superblock on the
 /// medium (`myfs.Volume.commitBegin`), and a change made then is the
-/// next commit's (`docs/filesystem.md`, "Locking in the kernel").
+/// next commit's (`docs/locking.md`, "The locks of a myfs volume").
 ///
 /// A commit that set an incompatible feature for the first time is
 /// followed by a second before this returns (`myfs.Volume.isBehind`).
@@ -2997,7 +2997,7 @@ fn inLastCommit(v: *Volume, ino: u64) bool {
 }
 
 /// `fsync` and `fdatasync`: a commit of the whole volume (myfs has no
-/// log to put one file's changes in: `docs/filesystem.md`), with what
+/// log to put one file's changes in: `docs/persistence.md`), with what
 /// was written to every file before it, written into the volume first;
 /// none if the last commit has the file as it is (`inLastCommit`: dpkg
 /// syncs each file it unpacked, one after another, and the first

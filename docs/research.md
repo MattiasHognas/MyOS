@@ -1,85 +1,25 @@
 # Research notes
 
-What we have read, what it says, and what it means for MyOS. Two kinds of
-entries: findings from reviews of our own code, and papers or techniques from
-outside. Each entry says where it applies in [the roadmap](todo.md) and what
-we decided to do with it.
+What I have read, what it says, and what MyOS does with it: papers and
+techniques from outside, Linux's practice, and two research sessions (the
+design session of 2026-11-27 and the desktop's of 2026-12-01). The
+decisions that came of them are in [decisions](decisions.md), by
+subject; open work is in [the roadmap](todo.md).
 
-Rules for this file:
+How an entry is written:
 
-- An entry states what the source claims, then what it means for MyOS. Keep
-  the two apart.
-- Numbers are the authors' own unless the entry says we measured them.
-- Mark anything written from memory, without the source open, as *unverified*.
-- When an entry becomes a task, name the task in [the roadmap](todo.md).
-  When a task is done or dropped, say so here, without milestone
-  numbers: the roadmap is by area and keeps open work only.
+- It states what the source claims, then what MyOS does with it ("For
+  MyOS"), and keeps the two apart.
+- Numbers are the authors' own unless the entry says I measured them.
+- Anything written from memory, without the source open, is marked
+  *unverified*.
+- "For MyOS" says what MyOS does today. Where it describes something that
+  is meant and not built, it says so: it is then the target, and the work
+  towards it is in the roadmap.
 
-Status words: **adopt** (there is a task for it), **read first** (read it
-before designing the work it names), **watch** (not usable yet), **not for
-us** (and why).
-
-## Code review, 2026-11-23
-
-A read-through of all of `src/` at commit `a546b13`. Nothing was built or
-measured: every finding comes from reading the code. No exploitable hole was
-found in the code as it stands.
-
-### Fix now
-
-All done, each with a test. The table
-describes the code as it was reviewed.
-
-| Finding | Where | Why it matters |
-| --- | --- | --- |
-| The idle thread is in the round-robin queue. On its turn it halts until the next interrupt, even when other threads are ready. | `idle` in `src/main.zig` | With one CPU-bound program, about 10 ms halted per 60 ms: roughly a sixth of the CPU. |
-| A wake-up that arrives between `yield` returning and `sti; hlt` in `idle` waits for the next tick. | `src/main.zig` | Up to 10 ms of added latency for the woken thread. |
-| Kernel mappings do not set the global bit, and CR4.PGE is not set. | `src/arch/x86_64/vmm.zig` | Every CR3 load throws away the kernel's TLB entries too. |
-| Kernel threads load `kernel_root`. | `switchToNext` in `src/kernel/thread.zig` | Every blocking syscall goes user, idle, user: two CR3 loads and two full TLB flushes. Every address space maps the kernel half, so a kernel thread can keep the previous one loaded. |
-| The page allocator scans its bitmap a bit at a time. | `src/kernel/page_bitmap.zig` | `u64` words and `@ctz` make the scan up to 64 times faster for a few lines. |
-| `user_copy` starts with `lfence`. | `src/arch/x86_64/usercopy.zig` | It serializes every copy. Linux replaced the barrier in 64-bit `copy_from_user` with branch-free masking of the address in late 2024, for speed. We already have the `cmp`/`sbb` idiom in `nospec.index`. |
-| `.got` and `.data.rel.ro` stay writable after the bootloader has applied relocations. | `linker.ld`, `vmm.init` | They hold function pointers (the heap's allocator table, for one). Read-only after boot costs nothing. |
-| The direct map of physical memory maps the kernel's text and read-only data writable. | `vmm.init` | A stray or attacker-controlled kernel write can change kernel code through the alias, although the image itself is mapped read-only. |
-| Machine checks have no emergency stack. | `istFor` in `src/arch/x86_64/idt.zig` | One that arrives in the first instructions of `syscall_entry` runs on the user's stack pointer. It is fatal either way; with SMAP it becomes a double fault. |
-| The syscall handler is called through a writable function pointer in every build. | `src/arch/x86_64/syscall.zig` | Only tests replace it. A direct call in the normal kernel removes an indirect branch per syscall and a target for an overwrite. |
-
-### Fix before the work that makes it a bug
-
-All three were dealt with in time: `isr_paranoid` saves the GS
-base and loads the CPU's own from ring 0, whatever it finds
-(`src/arch/x86_64/idt.zig`); an `lfence` follows the conditional `swapgs`;
-`vmm.unmap` flushes every CPU that has the address space before it frees
-anything. The table describes the code as it was reviewed.
-
-| Finding | Before | Detail |
-| --- | --- | --- |
-| `isr_paranoid` takes a GS base with the top bit set to be the kernel's. | Programs could set their GS base (FSGSBASE) | Once a program can run `wrgsbase` it can load a kernel-looking value, and an NMI or debug exception would then skip `swapgs` and run on the user's GS base. Linux saves the GS base and loads the kernel's own unconditionally on these paths. |
-| The conditional `swapgs` in `isr_common` can be skipped speculatively (CVE-2019-1125). | `current` came from GS | Harmless while interrupt handlers do not read through GS. Once `current` comes from GS it needs an `lfence` on both branches. *Unverified*: written from memory. |
-| `vmm.unmap` frees empty page tables and returns the page before `invlpg`. | A second CPU ran | With several CPUs, another CPU can still walk a freed table or use a stale entry. Tables and pages may only be freed after every CPU has flushed. |
-
-### Design notes for later work
-
-- **Scheduler.** A woken thread goes to the tail of the queue and waits
-  for the running thread's slice to end: up to 50 ms. Futex-heavy programs
-  such as the .NET runtime need wake-up preemption or a shorter path. Done:
-  a woken thread preempts a busy CPU, and queues are per CPU.
-- **Extended state.** Linux saves on every switch out but restores only
-  on the return to user mode, and skips the restore when the CPU still holds
-  that thread's state. That, with XSAVEOPT or XSAVES, is the modern form of
-  the lazy switch. *Unverified*: written from memory. Done in part:
-  a switch saves with XSAVEOPT where the CPU has it; the restore is not
-  deferred to the return to user mode.
-- **Framebuffer.** Write-combining through the PAT is the usual setting
-  for a framebuffer (Linux maps `efifb` and `simpledrm` so). Done:
-  the direct map has it so, with Linux's PAT, and the console redraws
-  cells instead of reading the screen back, as Linux's fbcon does where
-  reads are slow. Under KVM writing gained nothing measurable and reading
-  back cost 220 times as much ([development](development.md#the-framebuffer-write-combining));
-  what it gains on a real machine, where the firmware's MTRRs made the
-  framebuffer uncached before, is HW-15.
-- **Speculation.** KASLR without page-table isolation can be probed from
-  ring 3 by timing (prefetch attacks). *Unverified*. See LASS below, and
-  the roadmap's Hardening tasks.
+Status words: **adopt** (MyOS does it, or means to: the entry says
+which), **read first** (to be read before designing the work it names),
+**watch** (not usable yet), **not for us** (and why).
 
 ## Memory management
 
@@ -91,11 +31,12 @@ behind a transactional interface with scalable locking. Formally verified.
 1.2 to 26 times faster than Linux on real applications. Built in Asterinas, a
 Linux-ABI kernel.
 
-*For MyOS:* **read first**, before the user virtual-memory regions were
-built. It is one of two opposite answers to that question; the next entry is the other. Done: MyOS chose a list of
-regions per process beside the page tables, under one lock per address
-space ([decisions](decisions.md)); a lock per region or per page table,
-as here, is a roadmap task for when a benchmark shows the lock again.
+*For MyOS:* one of two opposite answers to how user memory is kept; the
+next entry is the other. MyOS has neither: a list of regions per process
+beside the page tables, under one lock per address space
+([decisions](decisions.md#user-memory-a-list-of-regions-beside-the-page-tables-under-one-lock)).
+**Read first** before that lock is made finer
+([roadmap](todo.md#memory-and-scheduling)).
 
 ### Scalable Address Spaces using Concurrent Interval Skiplist (SOSP 2025)
 
@@ -105,7 +46,7 @@ of an address space run in parallel.
 
 *For MyOS:* **read first**, with CortenMM. A garbage collector with many
 threads faulting and calling `mprotect` and `madvise` in one address space is
-exactly the load both papers target. (The outcome is in the entry above.)
+exactly the load both papers target. What MyOS has is in the entry above.
 
 ### LLFree (USENIX ATC 2023)
 
@@ -114,10 +55,11 @@ reservations and cheap 2 MiB frames. Up to 88% less time for concurrent 4 KiB
 allocations and 98% for 2 MiB than Linux's allocator. Rust and C
 implementations are public.
 
-*For MyOS:* evaluated for the SMP work, which chose per-CPU caches of free pages in front of the bitmap instead
-(simpler, and what Linux does). LLFree stays the candidate for the bitmap
-behind the caches if finding 2 MiB frames ever shows in a benchmark (2 MiB
-pages came with the bitmap as it is).
+*For MyOS:* not taken. MyOS has per-CPU caches of free pages in front of
+one bitmap, which is simpler and what Linux does
+([decisions](decisions.md#free-pages-caches-for-each-cpu-in-front-of-one-bitmap));
+2 MiB frames are found in that bitmap as it is. LLFree is what to read if
+finding them ever shows in a benchmark.
 
 ### Per-CPU object caches: magazines, sheaves, snmalloc, mimalloc
 
@@ -127,10 +69,10 @@ Linux moved its allocator to the same shape in 2025 ("sheaves"). snmalloc
 returns objects freed on another CPU to their owner in lock-free batches;
 mimalloc keeps separate free lists per page for local and remote frees.
 
-*For MyOS:* **adopt**. The
-first-fit list under one lock is correct but will not scale. Done:
-per-CPU caches of heap blocks and of pages; returning a block to the
-CPU it came from is a roadmap task.
+*For MyOS:* **adopt**. The heap has per-CPU caches of blocks by size
+class in front of its list, and the page allocator per-CPU caches of
+pages (`heap.zig`, `pmm.zig`). A block freed on another CPU stays in that
+CPU's cache: it is not returned to the CPU it came from.
 
 ### Broadcast TLB invalidation: AMD INVLPGB (Linux 6.15)
 
@@ -138,10 +80,11 @@ CPU it came from is a roadmap task.
 CPUs without interrupting them. 28% to 56% better on a flush-heavy benchmark.
 Intel's equivalent (RAR) is not in Linux yet.
 
-*For MyOS:* **watch**. The interrupt-based shootdown is needed
-regardless; this is a fast path to add once benchmarks show shootdowns
-cost. They do for `madvise(MADV_DONTNEED)` with 8 threads (2026-11-30): a
-roadmap task under Memory and scheduling.
+*For MyOS:* **watch**. MyOS flushes by interrupt, sent only to the CPUs
+that have the address space loaded ([locking](locking.md#address-spaces-and-the-tlb)),
+which is needed whatever the CPU has. INVLPGB is not used. Shootdowns
+show in `madvise(MADV_DONTNEED)` with 8 threads
+([roadmap](todo.md#memory-and-scheduling)).
 
 ### Operating-system primitives for garbage collectors
 
@@ -152,24 +95,27 @@ per page. Linux has since added moving pages without copying
 (`userfaultfd` move), and there is work on fault handlers that run in the
 kernel (eBPF), 2.8 to 6.7 times faster than `userfaultfd`.
 
-*For MyOS:* **not for us** for now. .NET's collector uses software write
-barriers and plain `mmap`, `mprotect` and `madvise`. These matter only if we
-add private extensions for a modified runtime.
+*For MyOS:* **not for us**. .NET's collector uses software write
+barriers and plain `mmap`, `mprotect` and `madvise`. These would matter
+only with private extensions for a modified runtime.
 
 ### What the .NET collector does need
 
 - It reserves about 256 GB of address space at start. Reservations
-  (`PROT_NONE`, no commit) with overcommit are a hard requirement (met).
+  (`PROT_NONE`, no commit) with overcommit are a hard requirement.
 - It calls `membarrier` to implement `FlushProcessWriteBuffers`, which thread
-  suspension relies on (done).
+  suspension relies on.
+
+*For MyOS:* both are there.
 
 ### Copier: asynchronous copy as an OS service (SOSP 2025)
 
 *Claims:* data is rarely used the moment it is copied, so the kernel can copy
 in the background and overlap the copy with the program's own work.
 
-*For MyOS:* **watch**. Reads and writes of files in memory still bounce
-through 256-byte buffers (a roadmap task); fix that first.
+*For MyOS:* **watch**. Reads and writes of files in memory bounce
+through 256-byte buffers, which costs more than what this paper removes
+([roadmap](todo.md#memory-and-scheduling)).
 
 ## Concurrency and scaling
 
@@ -180,13 +126,13 @@ specifications, with the specification kept in step with the code. 20 bugs
 (data races, deadlocks, livelocks, panics) in 12 modules of a Linux-ABI
 kernel, for four person-months of work.
 
-*For MyOS:* **adopt**. Done, with our
-own checker in place of PlusCal and TLC (`tools/modelcheck`, a few hundred
-lines of Zig, no outside tool): sleep and wake, timeouts and the mutex are
-modelled in `tests/models/`, each with variants that must fail. It found one
-mistake in the design before any code was written (wake before releasing the
-condition's lock). What we do not have from the paper: checking that the
-model and the code still agree; that is by hand.
+*For MyOS:* **adopt**, with a checker of MyOS's own in place of PlusCal
+and TLC (`tools/modelcheck`, a few hundred lines of Zig, no outside
+tool). The blocking protocols and the lock-free ones are modelled in
+`tests/models/`, each with variants that must fail
+([locking](locking.md#what-has-been-checked) has the table,
+[decisions](decisions.md#testing-and-ci) the rule). Not taken from the
+paper: a check that the model and the code still agree; that is by hand.
 
 ### The scalable commutativity rule (sv6, SOSP 2013)
 
@@ -194,9 +140,9 @@ model and the code still agree; that is by hand.
 implementation exists in which they do not contend. So an interface decides
 how well its implementation can scale.
 
-*For MyOS:* **adopt** as a design check; done, the table in
-[locking](locking.md#system-calls-and-contention). Our interface is Linux's and
-fixed, so the rule tells us which calls cannot scale whatever we do (`open`
+*For MyOS:* **adopt** as a design check: the table in
+[locking](locking.md#system-calls-and-contention). The interface is Linux's and
+fixed, so the rule says which calls cannot scale whatever is done (`open`
 must return the lowest free descriptor) and which must (two threads faulting
 on different pages).
 
@@ -217,8 +163,21 @@ interrupt stack table and `sysretq` with one entry point per privilege level
 and an atomic return. It removes the class of hazards that the entry code's audit checks by
 hand. In Panther Lake processors; on by default in Linux 7.1.
 
-*For MyOS:* **watch**. We could not confirm QEMU emulates it without KVM, so
-CI could not test a FRED entry path.
+*For MyOS:* **watch**. MyOS enters through the IDT and `syscall`. I
+could not confirm that QEMU emulates FRED without KVM, so CI could not
+test a FRED entry path ([roadmap](todo.md#hardening)).
+
+### Extended state: save at the switch, restore on the way out
+
+*Claims:* Linux saves a thread's x87, SSE and AVX state on every switch
+out but restores only on the return to user mode, and skips the restore
+when the CPU still holds that thread's state. That, with XSAVEOPT or
+XSAVES, is the modern form of the lazy switch. *Unverified*: written from
+memory.
+
+*For MyOS:* **adopt** in part. A switch away from a user thread saves
+with XSAVEOPT where the CPU has it (`arch/x86_64/fpu.zig`), and the
+state is restored at the switch in, not on the return to user mode.
 
 ### User interrupts: Skyloft (SOSP 2024), xUI (ASPLOS 2025, best paper)
 
@@ -238,9 +197,13 @@ the kernel fault on user addresses unless RFLAGS.AC is set, as SMAP does. In
 Linux 6.19, mostly off by default; corner cases fixed for 7.1. The maintainers
 call it a generic defence against side channels on kernel addresses.
 
-*For MyOS:* **adopt**: a task under [Hardening](todo.md#hardening). We already keep
-user access inside one `stac`/`clac` section, and we have no vsyscall page or
-firmware runtime calls, which are what made it hard for Linux.
+*For MyOS:* **adopt**, as a target: LASS is not enabled today
+([Hardening](todo.md#hardening)). User access is already inside one
+`stac`/`clac` section, and there is no vsyscall page and no firmware
+runtime call, which are what made it hard for Linux. It would also answer
+what KASLR without page-table isolation leaves open: the kernel's
+addresses can be probed from ring 3 by timing (prefetch attacks;
+*unverified*).
 
 ### Branch target injection: enhanced IBRS and AutoIBRS
 
@@ -248,9 +211,9 @@ firmware runtime calls, which are what made it hard for Linux.
 branch predictions trained in ring 3 from steering ring 0, at close to no
 cost. *Unverified*: written from memory.
 
-*For MyOS:* **adopt** as the first step of the Spectre task under
-[Hardening](todo.md#hardening), decided from capability bits like the
-Meltdown check.
+*For MyOS:* **adopt**, as a target: MyOS sets neither today
+([Hardening](todo.md#hardening)). It would be decided from capability
+bits, as the Meltdown check is.
 
 ### Pointer masking instead of `lfence` in user copies
 
@@ -259,8 +222,9 @@ branch instead of executing `lfence`, because the barrier was slow. An
 objection about AMD processors was raised on the list and rejected by the
 author; the pattern was already in `get_user`.
 
-*For MyOS:* **adopt**. Done: the copy routines clamp the address to 0
-when it is outside user space.
+*For MyOS:* **adopt**. The copy routines clamp the address to 0 when it
+is outside user space, with no `lfence`
+(`arch/x86_64/usercopy.zig`).
 
 ## Compatibility
 
@@ -271,18 +235,19 @@ needs, which can return `ENOSYS`, and which can pretend to succeed. More than
 half the calls Redis makes can be stubbed or faked. Half of the applications
 OSv supports need 37 calls. Tool and database are public.
 
-*For MyOS:* **adopt**. It gives a
-better work order than a plain `strace` list, which only says what is called.
-Done: `tools/syscall-survey` and [linux-programs](linux-programs.md).
+*For MyOS:* **adopt**. It gives a better work order than a plain
+`strace` list, which only says what is called: `tools/syscall-survey`,
+and its results in [linux-programs](linux-programs.md).
 
 ### "A fork() in the road" (HotOS 2019)
 
 *Claims:* `fork` is a poor primitive: it is slow, does not compose with
 threads, and forces overcommit and copy-on-write on the kernel.
 
-*For MyOS:* weighed when choosing spawn or `vfork` plus `execve` (MyOS
-has both `fork`, copy-on-write, and `vfork`). μFork (SOSP 2025) shows what
-`fork` costs a kernel that was not built around it.
+*For MyOS:* programs are started as on Linux: MyOS has `fork`,
+copy-on-write, and `vfork`
+([decisions](decisions.md#programs-are-started-as-on-linux)). μFork (SOSP
+2025) shows what `fork` costs a kernel that was not built around it.
 
 ### Asterinas (USENIX ATC 2025)
 
@@ -290,7 +255,7 @@ has both `fork`, copy-on-write, and `vfork`). μFork (SOSP 2025) shows what
 framework: 14% of the code base, against 44% to 66% in comparable kernels.
 
 *For MyOS:* Zig has no safe and unsafe split, but the discipline carries over:
-keep raw pointers and assembly in `arch/` and a few audited modules. No task.
+keep raw pointers and assembly in `arch/` and a few audited modules.
 
 ## Testing and verification
 
@@ -307,35 +272,448 @@ part that transfers.
 *Claims:* reaches the coverage of syzkaller on ten Linux components with
 configurations under 2% of the size of its hand-written grammars.
 
-*For MyOS:* **read first** for the coverage-guided syscall fuzzer (a
-roadmap task under Testing).
-Because our ABI is Linux's, syzkaller's own descriptions apply to us too.
+*For MyOS:* **read first** for a syscall fuzzer steered by coverage,
+which MyOS does not have: its fuzzer of system calls runs a fixed
+sequence ([testing](testing.md#fuzzing),
+[roadmap](todo.md#testing-ci-and-observability)). Because the ABI is
+Linux's, syzkaller's own descriptions apply to MyOS too.
 
 ### Biscuit (OSDI 2018)
 
 *Claims:* a POSIX kernel in Go is 5% to 15% slower than C on identical
 syscall, page-fault and context-switch paths.
 
-*For MyOS:* a method to copy for the comparison with Linux: the same paths,
-measured one by one. Done: `tools/bench`
+*For MyOS:* **adopt** the method for the comparison with Linux: the same
+paths, measured one by one, by `tools/bench`
 ([development](development.md#measured-against-linux)).
+
+## Beyond Linux: the design session of 2026-11-27
+
+MyOS runs unmodified Linux programs, and its system calls are Linux's.
+That decides what programs see; it does not decide what is behind it.
+This is the research of the session held once the first .NET programs
+ran: for five areas, what Linux does, what others do and what could be
+done better. Three decisions came out of it: security by design
+([views, rights and the network grant](decisions.md#security-by-design-views-rights-and-the-network-grant),
+with [Linux's access control as ABI and views around it](decisions.md#two-layers-linuxs-access-control-as-abi-views-around-it)),
+completion I/O and a TCP of MyOS's own
+([I/O as completions](decisions.md#io-as-completions),
+[the network](decisions.md#the-network)), and
+[a copy-on-write disk format of MyOS's own, kept replaceable](decisions.md#the-disk-is-a-copy-on-write-filesystem-of-myoss-own-kept-replaceable).
+Each section ends with what MyOS does with it today, and says which
+part of it is still a target.
+
+### The ABI .NET asks for
+
+Traces of test programs show what they call, and miss a call made only
+on a path they never take (`flock`, which every `FileStream` takes).
+This section is from the runtime's sources instead (`dotnet/runtime`, branch `release/10.0`:
+`src/native/libs/System.Native`, `src/coreclr/pal`, `src/coreclr/gc/unix`,
+`src/native/eventpipe`), so it covers what an ordinary app can reach.
+
+**Kernel version.** .NET 10 names no minimum kernel; its floor is glibc
+2.27 (RHEL 8: kernel 4.18). The runtime does parse `uname`'s release as
+`major.minor` and gates features on it: `memfd_create` from 3.17,
+`copy_file_range` from 5.3. MyOS says 6.1 and so is offered all of them,
+and answers `ENOSYS` for what it lacks.
+
+**What the runtime relies on.**
+
+- The thread-suspension signal is `SIGRTMIN` (34 under glibc), sent with
+  `tgkill`, and the handler takes it only if `si_pid` is the process's
+  own. `tgkill` reporting the sender (queued signals) is what makes that
+  hold.
+- The collector decides on control groups by `statfs("/sys/fs/cgroup")`
+  returning `0x63677270`, then reads `memory.max`, `memory.current`,
+  `memory.stat` (`inactive_file`) and `cpu.max`.
+- Every `FileStream` takes `flock(LOCK_SH or LOCK_EX | LOCK_NB)`; only
+  `EWOULDBLOCK` is an error.
+- Conditions wait with `FUTEX_WAIT_BITSET` and an absolute monotonic
+  time; `CLOCK_MONOTONIC_COARSE`, `CLOCK_BOOTTIME`, `/proc/self/maps`
+  for the main stack, `membarrier`, the alternate signal stack of each
+  thread.
+- Not used by .NET at all: `timerfd`, `eventfd`, `signalfd`, `io_uring`,
+  `pidfd`, `statx`, `close_range`. glibc may try `clone3` and `rseq` and
+  takes `ENOSYS`.
+
+**What an ordinary app can reach** beyond that, and what happens to it on
+a kernel that lacks the call:
+
+| Area | What | Triggered by | If missing |
+|---|---|---|---|
+| Processes | `waitid(P_ALL, WEXITED\|WNOHANG\|WNOWAIT)`, `getrusage`, `getpriority`/`setpriority` | `Process.Start` reaping, `Process` properties | Children not reaped; exceptions |
+| Files | `utimensat`/`futimens`, `symlink`, `link`, `fcntl(F_SETLK)` record locks, `fallocate`, `posix_fadvise`, `sendfile`, `copy_file_range`, `FICLONE` | `File.Copy`, `File.SetLastWriteTime`, `FileStream.Lock`, `File.CreateSymbolicLink`, preallocation | Exceptions (fallbacks for copy and advice) |
+| Watching | `inotify_init1`, `inotify_add_watch` with rename cookies and `IN_Q_OVERFLOW` | `FileSystemWatcher`; ASP.NET configuration with `reloadOnChange`, on by default in the generic host | Exception at startup of a web app |
+| Memory | `memfd_create` with `MFD_ALLOW_SEALING` and `F_ADD_SEALS`; `MAP_SHARED` of it (W^X double mapping, on by default); `madvise(MADV_DODUMP/DONTDUMP/DONTFORK)` | The JIT, anonymous `MemoryMappedFile` | W^X off (silently), or exceptions |
+| Shared mutexes | Robust process-shared pthread mutexes in `MAP_SHARED` files under `$TMPDIR/.dotnet/shm`: shared (not private) futexes, `set_robust_list` honored, `EOWNERDEAD` | Named `Mutex`, single-instance apps | Hangs or exceptions |
+| Diagnostics | A Unix socket `$TMPDIR/dotnet-diagnostic-<pid>-...-socket` (`fchmod` on the socket before `bind`), FIFOs `clr-debug-pipe-*` (`mkfifo`), `/proc/<pid>/stat` | Every startup, unless `DOTNET_EnableDiagnostics=0` | Tolerated: diagnostics off |
+| Sockets | `AF_INET`/`AF_INET6`/`AF_UNIX`, epoll with `EPOLLET\|EPOLLRDHUP`, `accept4`, non-blocking `connect` then `SO_ERROR`, `SO_REUSEADDR`/`SO_REUSEPORT`, `IPV6_V6ONLY=0`, `sendmsg`/`recvmsg` with `IP_PKTINFO`, `SO_PEERCRED`, `connect(AF_UNSPEC)` | Kestrel, `HttpClient` | No networking |
+| Names | glibc `getaddrinfo`: `/etc/nsswitch.conf`, `/etc/hosts`, `/etc/resolv.conf`, `/etc/gai.conf`, `libnss_*`, UDP with `sendmmsg`; `getifaddrs` over netlink (`RTM_GETLINK`, `RTM_GETADDR`) | `Dns`, `NetworkInterface` | No name lookups |
+| Console | `TIOCGWINSZ`, raw mode through termios (`IEXTEN`, `IXON`, `VMIN`/`VTIME`), `SIGWINCH`, `SIGCONT` re-applying termios | `Console.ReadKey`, `Console.WindowWidth` | Not looked up |
+| /proc, /sys | `/proc/self/status` (`TracerPid`), `/proc/self/statm`, `/proc/<pid>/task/<tid>/comm` (thread names), `/proc/self/mounts`, `/sys/devices/system/cpu/cpu0/cache/index*/size` (gen0 size), `/sys/devices/system/node` | `Debugger.IsAttached`, thread names, `DriveInfo`, the collector | Tolerated mostly |
+
+The environment variables that change what the runtime asks of the
+kernel (`DOTNET_EnableWriteXorExecute`, `DOTNET_GCHeapHardLimit`,
+`DOTNET_EnableDiagnostics`, `DOTNET_SYSTEM_IO_DISABLEFILELOCKING`,
+`DOTNET_GCgen0size`, ...) are for testing each path, not for users.
+
+*For MyOS:* **adopt**. The rows of the table are there, and the tests'
+.NET programs are real apps rather than a hello-world: `dotnet-realapp`
+(the generic host with configuration reload, a `FileSystemWatcher`,
+`Process.Start` of a child, `File.Copy`, a named mutex) and
+`dotnet-webapi` (Kestrel) run ([linux-programs](linux-programs.md)).
+
+### Security and the process model
+
+**What Linux does.** Ambient authority: anything can name anything, and
+a check decides. Its confinement came one layer at a time, each working
+around the one before: users and setuid, capabilities(7), seccomp,
+seven kinds of namespace over a decade, Landlock. seccomp sees system
+call numbers and registers but not what pointers point at, so `clone3`
+has to be blocked outright and glibc's move to it broke sandboxes; user
+namespaces became a steady source of privilege escalations.
+
+**What others do.**
+
+- **Fuchsia (Zircon):** every object is reached through a handle with a
+  rights mask that can only be narrowed; there is no ambient authority.
+  Its Starnix layer runs unmodified Linux programs as components that
+  hold only what their manifest routed to them.
+- **Capsicum (FreeBSD):** after `cap_enter`, a process acts only through
+  the descriptors it holds, with fine-grained rights, and `openat` below
+  directories it was given. A few percent of overhead.
+- **Plan 9:** each process has its own namespace (mount table), composed
+  by its parent with bind and mount; `/dev`, `/proc`, `/net` are servers
+  mounted into it. Containers and `chroot` fall out of it.
+- **OpenBSD pledge and unveil:** a program names the kinds of calls it
+  will make ("stdio rpath inet") and the paths it may see; it can only
+  narrow. It needs the program's cooperation (Go cannot pledge
+  reliably).
+- **WASI:** directories and sockets are opened in advance by the host
+  and handed in; the C library maps paths onto them.
+- **Genode:** a tree of sandboxes; a parent routes services and donates
+  memory to its children.
+- **Android:** an identity for each app, not for each person.
+
+**What can be better, for unmodified programs.** A process gets what its
+launcher gave it, and nothing else, from the start: Linux has to
+retrofit this.
+
+1. **Views** (Plan 9's namespace): the filesystem a process sees is
+   what its parent composed, which it inherits and can only narrow.
+2. **Rights on descriptors** (Capsicum, Zircon): each entry of the
+   descriptor table carries what may be done with it; `dup` and passing
+   it to another process can only narrow it.
+3. **Network as a grant**: binding, connecting and listening only with
+   a network right the launcher gave, filtered by port and address.
+   Denied calls fail with `EACCES`; nothing is killed.
+4. **Profiles applied from outside** (pledge's vocabulary, applied at
+   `execve` by the launcher): a short declaration of a view, rights and
+   limits, with ready ones for ".NET app", "Go server", "command".
+5. **Linux's own self-sandboxing calls** (Landlock, seccomp) mapped onto
+   these, for programs that confine themselves.
+
+**Users, as the session recommended.** No users in the kernel, the identity
+being the profile, with a believable picture for programs: `getuid`
+returns a stable number, `/etc/passwd` and `/etc/group` have an entry
+for it (else glibc's `getpwuid` fails, a shell prints "I have no name!"
+and Go's `os/user` errors), `HOME`, `USER` and `TMPDIR` are set, `stat`
+reports real modes, and `chown` succeeds as a rootless container's
+does.
+
+**Pitfalls.** A deny-by-default view must still hold what every program
+opens at startup (its own files, `/proc/self`, `/dev/null`,
+`/dev/urandom`, `/etc` basics); denials must be clean errors, never a
+`SIGSYS`; Go chooses fallbacks by the exact error number (`ENOSYS` is
+not `EPERM`).
+
+*For MyOS:* **adopt** for 1 to 4
+([decisions](decisions.md#security-by-design-views-rights-and-the-network-grant)).
+Views, rights on descriptors and the network grant are there. Profiles
+are the target and not built: they come after a first desktop has run
+([decisions](decisions.md#profiles-come-after-a-first-desktop-has-run),
+[roadmap](todo.md#views-rights-and-profiles)). Not taken: point 5 as
+written, and "no users in the kernel". Linux's users, permissions,
+set-user-ID programs and capabilities are there as Linux has them, with
+views as a layer around them
+([decisions](decisions.md#two-layers-linuxs-access-control-as-abi-views-around-it));
+Landlock and seccomp are not there, and are meant as Linux has them too.
+
+### I/O and networking
+
+**Readiness or completion.** In the readiness model (epoll) the kernel
+says "you can read now" and the program then reads: two calls for each
+operation, no buffers held by the kernel. In the completion model
+(io_uring, Windows' IOCP) the program hands over the operation and the
+buffer and is told when it is done: batching, and copies can be
+avoided. FlexSC (OSDI 2010) measured large gains from calls that do not
+trap.
+
+io_uring is also the warning: Google found about 60% of the kernel
+exploits submitted to its program in 2022 used it, and turned it off on
+ChromeOS, Android apps and its servers; Docker blocks it. Its
+operations run in kernel worker threads that bypass the checks of the
+ordinary calls, its shared memory brought complex lifetimes and
+use-after-free bugs, and it grew fast.
+
+**What can be better.** Make completion the kernel's inside: every
+operation on a socket, pipe or file is a request that ends in a
+callback, and a readiness change is just such an event. `epoll` and
+`poll` are thin layers on top, which is what Go, .NET, nginx and libuv
+call. Linux did the opposite (a synchronous core with io_uring added,
+whose operations often fall back to "try, else hand to a worker").
+
+Wait lists for each object come first: each epoll instance keeps a
+ready list, each object a list of who watches it (Linux's
+`ep_poll_callback`), so a packet wakes only those waiting for that
+socket. `EPOLLET`, `EPOLLONESHOT`, `EPOLLEXCLUSIVE` and `EPOLLRDHUP`
+exactly as Linux.
+
+**The stack.** Research dataplanes (IX, Arrakis, mTCP, Demikernel) need
+special hardware or rewritten programs; not for unmodified binaries.
+Google's Snap shows a network stack in its own address space is
+affordable with shared-memory queues and polling. Fuchsia's netstack3
+is a user-space stack with its core separate from a POSIX "bindings"
+layer, and publishes a POSIX-compatibility list. For MyOS: in the
+kernel, but written as a core with bindings, so that it can move out
+later.
+
+Reuse or write: smoltcp (Rust) is clean and needs no heap but has no
+SACK or timestamps and assumes one thread; lwIP (C) is mature but built
+around one lock, with semantics that are not Linux's. The socket
+semantics are the hard part, and no reused stack has Linux's.
+
+**Many cores.** Affinity-Accept and Fastsocket show that accept queues
+and connection tables for each core remove the contention that limits
+Linux; `SO_REUSEPORT` (a listen queue for each core) as the native
+model, with a plain listener sharing them inside. Locality: the
+interrupt, the protocol work and the woken thread on one core.
+
+**The device and the first test.** virtio-net over PCI (shared rings,
+reusable for a virtio disk, multiqueue later) rather than e1000, whose
+every register access is a VM exit. QEMU's user networking with
+`hostfwd=tcp::8080-:8080` gives the guest 10.0.2.15, a gateway and a
+DNS server. A packet capture (`filter-dump`) for Wireshark.
+
+*For MyOS:* **adopt**
+([I/O as completions](decisions.md#io-as-completions),
+[the network](decisions.md#the-network)). The kernel's inside is
+completions, with wait lists for each object and `epoll` and `poll` on
+top ([locking](locking.md#requests-and-completions)); the network is
+virtio-net (and e1000e) under a TCP of MyOS's own with SACK, RACK,
+D-SACK, PRR and SYN cookies. `SO_REUSEPORT` is there; connection tables
+and accept queues for each core are the target, not built: there is one
+table under one lock ([roadmap](todo.md#networking)).
+
+### Storage and crash consistency
+
+**FAT32 cannot be the disk.** Linux programs, .NET among them, rely on
+what FAT32 does not have: an atomic `rename` over an existing file
+(every "write a temporary, then rename" save, `File.Replace`), an
+`fsync` with a meaning, symbolic and hard links, modes and the execute
+bit, files over 4 GiB, case-sensitive names. Programs would appear to
+work and lose data in a crash. Linux does not use vfat as a root
+filesystem either.
+
+**What others do.**
+
+- **ZFS, btrfs, bcachefs:** never overwrite what is live; write new
+  blocks, then commit by replacing one root pointer; checksums kept in
+  the parent detect torn writes. Recovery is "use the last valid root".
+  Large: btrfs took a decade.
+- **littlefs:** the model for a small team. Copy-on-write, metadata in
+  pairs of blocks written as small logs, every operation including
+  rename atomic across power loss, about 6000 lines. Built for tiny
+  flash; its directories do not scale, so take its commit protocol, not
+  its structures.
+- **EROFS, SquashFS:** compressed read-only images, mountable from a
+  partition or a file.
+- **OSTree, Nix, ChromeOS, Silverblue, Talos:** the system read-only
+  and verified, updates written to the other of two slots and switched,
+  the writable state on its own partition.
+- **Crash consistency** (Pillai et al., OSDI 2014): 60 crash bugs in 11
+  major programs, mostly orderings the program assumed and the
+  filesystem never promised, behaving differently on ext3, ext4 and
+  btrfs. ALICE and BOB explore crash states.
+- **"fsyncgate" (2018):** Linux reported a failed write-back once,
+  marked the pages clean, and a later `fsync` said all was well;
+  PostgreSQL now stops on any `fsync` failure.
+
+**What can be better.**
+
+1. A write-back error sticks to the file; failed pages are never
+   quietly made clean.
+2. Commits are whole: a transaction of the filesystem commits at once,
+   so a `rename` is ordered after the writes to the file renamed, and
+   "write a temporary, rename" is safe even when the program forgets
+   `fsync` (what ext4 guesses at with `auto_da_alloc`).
+3. `fsync` means on the medium: an NVMe flush (or FUA) before the
+   commit block.
+4. The promises written down on one page, and tested by replaying every
+   prefix of the block writes a QEMU run recorded.
+5. One page cache, keyed by file and page, shared by `read`, `write`
+   and `mmap`, written back by a thread on a timer and a dirty threshold
+   no larger than Linux's; the block cache is the same cache.
+
+*For MyOS:* **adopt**
+([decisions](decisions.md#the-disk-is-a-copy-on-write-filesystem-of-myoss-own-kept-replaceable),
+[what a program is promised](decisions.md#what-a-program-is-promised)).
+All five points are there: myfs with its tools and the crash replay
+([persistence](persistence.md)), one page cache, FAT32 for exchanging
+files, and the system as a read-only EROFS image with the state on its
+own volume
+([decisions](decisions.md#the-system-is-a-read-only-image-and-the-writable-state-is-its-own-volume)).
+Updates written to the other of two partitions are the target, not
+built; myfs has no snapshots ([roadmap](todo.md#storage-and-filesystems)).
+
+### What myfs took from other filesystems
+
+Read for myfs's format ([persistence](persistence.md#part-two-myfs-the-format-on-the-disk),
+whose [sources](persistence.md#sources) list them), with what each does
+and what myfs does with it:
+
+- **ZFS** keeps the checksum of a block in the block pointer of its
+  parent (`blkptr_t`), so the tree is a Merkle tree: a block cannot be
+  torn, stale or misdirected without its parent noticing. myfs does the
+  same for tree nodes, the free-space map and data. ZFS does not hand
+  out a freed block until two transaction groups later; myfs waits until
+  the commit that freed it is on the medium. Its uberblocks sit in a
+  ring and the newest valid one wins, which is myfs's recovery with a
+  ring of two.
+- **btrfs** keeps the checksum in the node's own header and the child's
+  generation in the parent's pointer. myfs keeps the checksum in the
+  parent (as ZFS) and puts the generation, and the node's own block
+  number, in the node's header, where the parent's checksum covers them.
+  btrfs writes the tree blocks, flushes, then writes the superblocks,
+  and unpins freed extents only after that: myfs's commit in the same
+  order. Its single key space (an object, a type, an offset) for inodes,
+  directory entries and extents in one tree is what myfs's tree is. Its
+  log tree for `fsync` myfs does not have
+  ([decisions](decisions.md#myfss-superblock-is-written-with-force-unit-access-not-a-log-for-fsync)).
+- **bcachefs** keys directory entries by a hash of the name, with linear
+  probing for collisions, and uses the hash as the `readdir` cookie; its
+  default string hash is SipHash. myfs does the same, with SipHash-2-4
+  keyed per volume. bcachefs also explains why a data checksum is kept
+  with the pointer and not with the data: a checksum stored with the
+  data cannot tell stale data.
+- **littlefs** commits by writing a new copy and switching between two
+  blocks by a revision count, which is how myfs's superblocks and
+  free-space maps take turns. Its directories are linked lists of
+  metadata pairs, which a lookup walks, so myfs takes its commit and not
+  its directories.
+- **APFS** checksums every object and finds the newest checkpoint at
+  mount by the largest transaction id with a valid checksum, as myfs
+  finds its newest superblock.
+- **ext4**'s three kinds of features are myfs's, and its `EXT4_LINK_MAX`
+  (65000) is myfs's limit on hard links.
+
+### Scheduling, memory and measuring
+
+**What the runtimes want.**
+
+- **.NET:** the thread pool's idle workers spin, then sleep on a futex,
+  and a hill-climbing controller adds or removes threads by measured
+  throughput. So futex wake-up latency and fairness to spinners are
+  throughput. Suspending threads for a collection sends a signal to
+  each and calls `membarrier`: fast signals and a fast `membarrier`
+  shorten pauses. Server GC places its heaps by `sched_getcpu`.
+- **Go:** since 1.25, `GOMAXPROCS` follows the control group's
+  `cpu.max`; spinning threads call `sched_yield`; preemption is
+  `SIGURG` through `tgkill`; `nanotime` is on hot paths and comes from
+  the vDSO, which Go parses itself even in static programs.
+
+**What can be better.**
+
+- **One good scheduling policy, built in.** Ready queues for each CPU
+  with stealing, wake-up on the waker's CPU when that helps, and a
+  one-shot TSC-deadline timer instead of the tick. Linux's sched_ext
+  (6.12) lets BPF programs replace the policy, which shows the built-in
+  one does not suit everyone; MyOS can choose one for its workloads
+  without BPF.
+- **`sched_yield` defined:** if something else can run on this CPU, run
+  it; otherwise return at once; never sleep, never move the caller.
+- **A vDSO**: a read-only page with the clock's base, multiplier and a
+  sequence count, and a small ELF image at `AT_SYSINFO_EHDR`. glibc
+  2.35 and later read the CPU number from its `rseq` area: accepting
+  `rseq` and keeping `cpu_id` current gives a `sched_getcpu` without a
+  system call.
+- **Futex buckets** with a lock each, keyed by address space and
+  address.
+- **A mask of the CPUs that run each address space**: TLB shootdowns
+  only to those, a cheap `membarrier`, faster signal fan-out.
+- **Large pages without compaction**: a 2 MiB page on first touch of a
+  large anonymous region when one is free, and never a background
+  compactor (Linux's caused latency spikes for Go and .NET).
+  `MADV_DONTNEED` is the path that matters (Go went back to it in
+  1.16): batch its shootdowns, keep zeroed pages ready.
+- **Always-on counters**, cheap enough to leave on: for each thread,
+  calls made and cycles in each with a latency histogram; for each lock
+  class, contended acquisitions and cycles waited; time spent ready but
+  not running. In `/proc`. Tracing rings for each CPU, dumped on
+  demand.
+
+*For MyOS:* **adopt**
+([decisions](decisions.md#processes-threads-and-scheduling)). There
+today: a ready queue for each CPU with stealing, one-shot timers by TSC
+deadline and no tick while a thread runs alone, `sched_yield` as defined
+above, a vDSO for the clocks and `rseq` with the CPU number, futex
+buckets with a lock each, TLB flushes and `membarrier` sent only to the
+CPUs that run the address space, 2 MiB pages for anonymous memory with
+no compactor, and the counters in `/proc`
+([debugging](debugging.md#counters-while-it-runs)). Not there: tracing
+rings, and a stock of zeroed pages.
+
+### Measuring fairly
+
+LEBench (SOSP 2019) found 75% of Linux's core operations got slower
+from 3.0 to 4.20, mostly through mitigations and features; will-it-scale
+and lmbench are the other references. For a comparison that says
+something:
+
+1. The same static programs on both kernels, on one machine; record
+   Linux's version, tick rate, preemption model and configuration.
+2. Linux with default mitigations and with `mitigations=off`, and
+   MyOS's own mitigations listed: otherwise the system-call numbers say
+   nothing.
+3. Frequency fixed (performance governor, no turbo, limited C-states),
+   SMT stated.
+4. Under KVM, timer and IPI exits dominate futex and switch costs:
+   pinned vCPUs, an idle host, the same clock source; bare metal where
+   it can be had.
+5. Warm-up, many runs, median and 99th percentile.
+
+*For MyOS:* **adopt**: `tools/bench` measures so
+([decisions](decisions.md#performance-is-measured-against-linux-on-the-same-machine),
+[development](development.md#measured-against-linux)).
 
 ## Graphics and the desktop
 
-Read on 2026-12-01, ahead of the research session that [Next](todo.md#next)
-places before the [Desktop](todo.md#desktop): how MyOS should show
-windows, take input and use a GPU, and which compositors and window
-managers it can run. What programs see is Linux's ABI where a Linux
-program is meant to run unchanged; what is behind it is MyOS's own. Where
-MyOS stood then: the firmware's framebuffer (from Limine) drawn by the
-kernel's console, a PS/2 keyboard, no mouse, no `/dev/input`, no
-pseudo-terminals; but PCI with MSI-X, virtio, `memfd_create` and
-`MAP_SHARED`, descriptors passed over Unix-domain sockets, `epoll`, views
-and rights, and Debian's dynamically linked glibc programs running
-unchanged, which is what Debian's compositors, Mesa and terminals are.
-I answered its questions on the same day; what was decided is
-at the end of this section ([Decided](#decided-2026-12-01)), and the
-tasks are in the [Desktop](todo.md#desktop) and the areas they touch.
+**This section describes a target.** The desktop is not built: no
+compositor runs on MyOS yet. It is the research of 2026-12-01 on how
+MyOS should show windows, take input and use a GPU, and which
+compositors and window managers it can run; what I decided from it is in
+[decisions](decisions.md#the-desktop-as-decided-2026-12-01), and the
+work is in the [roadmap](todo.md#desktop). What programs see is Linux's
+ABI where a Linux program is meant to run unchanged; what is behind it
+is MyOS's own.
+
+What is there today, of what the entries below ask for:
+
+- the display as a KMS device with Linux's uAPI over the firmware's
+  framebuffer, as `simpledrm`, with atomic commits, the legacy calls and
+  dumb buffers (`src/kernel/drm/`), and panics drawn over it
+  ([decisions](decisions.md#the-display-is-a-kms-device-with-linuxs-uapi-as-simpledrm));
+- evdev devices for the PS/2 keyboard and mouse, virtio-input, and USB
+  keyboards and mice ([decisions](decisions.md#input-devices-are-evdev));
+- pseudo-terminals (`pty.zig`);
+- what the session started from: PCI with MSI-X, virtio, `memfd_create`
+  and `MAP_SHARED`, descriptors passed over Unix-domain sockets, `epoll`,
+  views and rights, and Debian's dynamically linked glibc programs
+  running unchanged, which is what Debian's compositors, Mesa and
+  terminals are.
+
+Not there: `dma-buf` and a GPU driver of any kind; and no seat daemon or
+compositor has been run on what is there.
 
 ### Own display protocols: Fuchsia, Haiku, Redox, Arcan
 
@@ -356,7 +734,8 @@ own surfaces and its own input, draws into buffers it shares, the
 compositor only composes; X11 let any client read every key and pixel).
 Recommended: Wayland as the only protocol, MyOS's own programs included;
 Zig can speak it without C (`zig-wayland`; River is written in Zig). What
-MyOS keeps of Arcan: a trust mark only the compositor draws (below).
+MyOS keeps of Arcan: a trust mark only the compositor draws
+([below](#security-on-the-desktop-security-context-v1-powerboxes-a-trusted-path)).
 
 ### What an unmodified Wayland compositor asks of the system
 
@@ -398,9 +777,9 @@ part that sees every pixel and every key stays small and trusted; the
 policy, which is most of the code, is a process confined like any other
 (it sees windows' metadata, not their pixels or other clients' input) and
 replaceable without touching the compositor. "Which window managers can
-MyOS run" then has an open answer: any written for that protocol. The
-choice is between River itself and a compositor of MyOS's own in Zig that
-speaks the same protocol: decided, both, in that order (below).
+MyOS run" then has an open answer: any written for that protocol. River
+itself comes first, then a compositor of MyOS's own in Zig that speaks
+the same protocol.
 
 ### The display in the kernel: DRM/KMS, simpledrm
 
@@ -415,20 +794,22 @@ switches seats by taking DRM master away and revoking evdev descriptors
 
 *For MyOS:* **adopt**. A KMS core with Linux's uAPI (atomic, the
 legacy calls libdrm still uses, dumb buffers, `dma-buf` export), drivers
-under it: the firmware framebuffer first (mapped write-combining: the
-Desktop task), virtio-gpu's 2D side next, real display engines with a
-hardware target. Beyond Linux: the primary node and the input devices
+under it: the firmware framebuffer first, virtio-gpu's 2D side next,
+real display engines with a hardware target. Beyond Linux: the primary node and the input devices
 are given to the compositor's profile by the launcher, and taking them
 back is revoking a right on a descriptor, a mechanism useful beyond the
 desktop (a grant withdrawn from a running process). The kernel keeps
 drawing panics over the compositor (Linux has a DRM panic handler,
 *unverified* since which version).
-Done (2026-12-13): the core with the legacy calls, dumb buffers and the
-firmware framebuffer as `simpledrm` (`src/kernel/drm/`), what a
-framebuffer shows copied into the screen as `simpledrm`'s shadow plane
-does, and panics drawn over it; atomic commits on one state, with the
-legacy calls as commits too (2026-12-14); `dma-buf` export is
-still to come (DESK-31).
+There today: the core with atomic commits on one state and the legacy
+calls as commits too
+([decisions](decisions.md#atomic-mode-setting-one-state-changed-only-by-commits)),
+dumb buffers, the firmware framebuffer as `simpledrm` (mapped
+write-combining,
+[decisions](decisions.md#linuxs-pat-the-framebuffer-write-combining-and-a-console-that-does-not-read-the-screen)),
+what a framebuffer shows copied into the screen as `simpledrm`'s shadow
+plane does, and panics drawn over it. Not there: `dma-buf` export,
+virtio-gpu, and the devices given by a profile.
 
 ### Input: evdev, virtio-input
 
@@ -439,10 +820,11 @@ its configuration and sends evdev's own events; its tablet gives an
 absolute pointer (*unverified*: from the virtio specification as
 remembered, not opened).
 
-*For MyOS:* **adopt**. evdev's ABI, virtio-input first (cheapest,
-and exact pointer positions make tests exact), a PS/2 mouse next to the
-keyboard, then xHCI and HID (the Hardware task). Only the compositor's
-profile holds input devices. Tests inject events through QEMU's monitor.
+*For MyOS:* **adopt**. There today: evdev's ABI for virtio-input, the
+PS/2 keyboard and mouse, and USB keyboards and mice through xHCI and HID
+([decisions](decisions.md#input-devices-are-evdev)); tests inject events
+through QEMU's monitor. The target, with the profiles: only the
+compositor's profile holds input devices (today the nodes are user 0's).
 
 ### GPU in QEMU: virtio-gpu with virgl, Venus and native contexts
 
@@ -457,12 +839,12 @@ over virtio (amdgpu: virglrenderer 1.1, Mesa 25 in the guest).
 Collabora's 2025 review: synchronization between guest and host is where
 the cost and instability still are.
 
-*For MyOS:* **adopt**: the most acceleration for the least kernel
-code, where MyOS runs. Before it, Mesa's CPU renderers (llvmpipe for
-OpenGL 4.5, lavapipe for Vulkan), which need nothing of the kernel and
-were Redox's and Haiku's first step, make GL programs start at all. To
-try: whether CI can test the 3D path with no GPU (virglrenderer on the
-host's lavapipe).
+*For MyOS:* **adopt**, as a target (no virtio-gpu driver today): the
+most acceleration for the least kernel code, where MyOS runs. Before it,
+Mesa's CPU renderers (llvmpipe for OpenGL 4.5, lavapipe for Vulkan),
+which need nothing of the kernel and were Redox's and Haiku's first
+step, make GL programs start at all. Not known: whether CI can test the
+3D path with no GPU (virglrenderer on the host's lavapipe).
 
 ### Real GPUs: LinuxKPI, firmware-heavy GPUs, drivers as processes
 
@@ -481,11 +863,11 @@ reachable from every browser's GPU process (Chromium's own reports).
 
 *For MyOS:* LinuxKPI is **not for us** (millions of lines of GPL C in a
 minimal Zig core). Drivers as processes are **adopt**, as the
-direction for real hardware: the kernel gives a driver process a
+target for real hardware (none is built): the kernel gives a driver process a
 device's MMIO and interrupts, confines its DMA with the IOMMU (VT-d or
 AMD-Vi; QEMU emulates VT-d), and forwards the device node's ioctls to it,
 so Mesa still sees Linux's DRM uAPI (Linux's CUSE is the nearest thing).
-The first GPU family: NVIDIA's, since Turing (decided below).
+The first GPU family: NVIDIA's, since Turing.
 
 ### Explicit synchronization (`linux-drm-syncobj-v1`)
 
@@ -495,8 +877,8 @@ Vulkan, Mutter, KWin, Smithay and NVIDIA's driver by 2024. Mixed cases
 (a non-`dma-buf` buffer on a surface with a sync object) still trip
 clients.
 
-*For MyOS:* **adopt**: sync objects and `sync_file`s first; the
-implicit side only as far as Mesa still needs it
+*For MyOS:* **adopt**, as a target with the GPU: sync objects and
+`sync_file`s first; the implicit side only as far as Mesa still needs it
 (`DMA_BUF_IOCTL_EXPORT_SYNC_FILE` and its import).
 
 ### Security on the desktop: security-context-v1, powerboxes, a trusted path
@@ -510,8 +892,8 @@ does it through a FUSE filesystem of documents). Arcan: with client-side
 decorations a window can draw anything, so trust cannot be shown inside
 it.
 
-*For MyOS:* **adopt**, with the profiles ([Next](todo.md#next)).
-The launcher is the sandbox engine and the profile's name the app id; the
+*For MyOS:* **adopt**, as a target with the profiles (neither is
+built). The launcher is the sandbox engine and the profile's name the app id; the
 compositor refuses what the profile does not allow (screen capture,
 global grabs, virtual input, surfaces over everything). A "graphical app"
 profile beside ".NET app", "Go server" and "command" holds one Wayland
@@ -530,37 +912,20 @@ written in Zig; on Linux a GTK4 program (GTK 4.18 and libadwaita 1.7 since
 its own and hands frames to GTK as `dma-buf`s.
 
 *For MyOS:* pseudo-terminals (`/dev/ptmx`, `devpts`) are needed before any
-desktop (ssh, tmux, `script`, test harnesses, every terminal emulator);
-done first (decided below): `pty.zig`, with Debian's `script` and tmux
-as a roadmap task still. foot is the first graphical terminal (no GPU
-needed); Ghostty a goal once GTK4 and GL run. To try: whether Ghostty
-under llvmpipe needs a kernel DRM device for its `dma-buf`s (Linux has `udmabuf`).
+desktop (ssh, tmux, `script`, test harnesses, every terminal emulator),
+and are there (`pty.zig`). The target: foot as the first graphical
+terminal (no GPU needed), Ghostty once GTK4 and GL run. Not known:
+whether Ghostty under llvmpipe needs a kernel DRM device for its
+`dma-buf`s (Linux has `udmabuf`).
 
-### Decided (2026-12-01)
+### What was decided
 
-My answers, one question at a time:
-
-1. **Wayland is the only display protocol**, MyOS's own programs
-   included; what is MyOS's own goes into Wayland extensions.
-2. **The compositor:** unmodified ones from Debian first (sway, labwc,
-   River), as the test of the kernel's side and an early desktop; then a
-   compositor of MyOS's own in Zig, speaking
-   `river-window-management-v1`, as the default.
-3. **GPU drivers split by kind:** virtio-gpu in the kernel; drivers for
-   real GPUs as processes, their DMA confined by the IOMMU.
-4. **The real GPU first targeted:** NVIDIA's, from Turing (RTX 20) on: a
-   thin driver over the GSP firmware, Mesa's NVK on top. It needs a real
-   machine to test on; QEMU has no such card.
-5. **KDE Plasma and GNOME are not a goal for now**; their programs run
-   as programs.
-6. **X11 programs only**, through Xwayland; no X11 window managers.
-7. **Pseudo-terminals now**, as a task of their own, before the I/O
-   completions.
-8. **The order** ([Next](todo.md#next)): pseudo-terminals, the I/O
-   completions, then the profiles together with the display and input
-   groundwork (write-combining, the KMS core, evdev), then the desktop.
-   Changed 2026-12-08: the profiles come after a first desktop has run
-   ([decisions](decisions.md#after-010)).
+The eight answers I gave to the session's questions (the protocol, the
+compositors, how GPU drivers are split, the first real GPU, KDE and
+GNOME, X11, pseudo-terminals, the order) are
+[the desktop, as decided 2026-12-01](decisions.md#the-desktop-as-decided-2026-12-01);
+that profiles come after a first desktop is
+[a later decision](decisions.md#profiles-come-after-a-first-desktop-has-run).
 
 ## Not looked at
 
@@ -569,7 +934,7 @@ My answers, one question at a time:
 
 ## Sources
 
-Code review and Linux practice:
+Linux practice:
 
 - [x86/uaccess: Avoid barrier_nospec() in copy_from_user()](https://lists.ozlabs.org/pipermail/linuxppc-dev/2024-October/277350.html)
 - [LWN: LASS merged for 6.19](https://lwn.net/Articles/1048869/), [pull request](https://lkml.iu.edu/2512.0/01584.html), [Phoronix: LASS for 7.1](https://www.phoronix.com/news/Intel-LASS-Linux-7.1)
@@ -610,5 +975,13 @@ Graphics and the desktop:
 - [linux-drm-syncobj-v1](https://wayland.app/protocols/linux-drm-syncobj-v1), [Mesa 24.1](https://phoronix.com/news/Mesa-24.1-Vulkan-Wayland-Exp)
 - [security-context-v1](https://wayland.app/protocols/security-context-v1), [Flatpak's support](https://Phoronix.com/news/Flatpak-Wayland-Security-Ctx), [Flatpak portals](https://github.com/flatpak/flatpak/wiki/Portals), [powerboxes, 2005](https://lists.gnome.org/archives/gtk-devel-list/2005-November/msg00108.html)
 - [foot](https://github.com/DanteAlighierin/foot/blob/master/INSTALL.md), [fcft](https://codeberg.org/twilligon/fcft), [Ghostty on Linux](https://ghostty.org/docs/linux), [Ghostty 1.4](https://www.omgubuntu.co.uk/2026/10/ghostty-1-4-released)
+
+The design session of 2026-11-27, by its sections:
+
+- The ABI .NET asks for: dotnet/runtime `release/10.0`: `src/native/libs/System.Native/pal_io.c`, `pal_process.c`, `pal_signal.c`, `pal_networking.c`, `pal_console.c`, `pal_time.c`; `src/coreclr/pal/src/exception/signal.cpp`, `thread/thread.cpp`, `synchobj/mutex.cpp`, `init/pal.cpp`; `src/coreclr/gc/unix/gcenv.unix.cpp`, `cgroup.cpp`; `src/native/minipal/Unix/doublemapping.cpp`; `src/native/eventpipe/ds-ipc-pal-socket.c`; dotnet/core `release-notes/10.0/supported-os.md`.
+- Security and the process model: Fuchsia rights and Starnix (fuchsia.dev/fuchsia-src/concepts/starnix); seL4 whitepaper (sel4.systems); Capsicum, USENIX Security 2010; OpenBSD pledge(2), unveil(2); Go issues 31927, 60322, 38599; Linux Landlock documentation (docs.kernel.org/userspace-api/landlock.html); LWN 738694, 673597; Plan 9 "The Use of Name Spaces" (9p.io/sys/doc/names.html); Genode Foundations; Android application sandbox (source.android.com).
+- I/O and networking: FlexSC, OSDI 2010; Google security blog, "Learnings from kCTF VRP's 42 Linux kernel exploits" (2023); Docker seccomp profile; IX and Arrakis, OSDI 2014; mTCP, NSDI 2014; Demikernel, SOSP 2021; Snap, SOSP 2019; Fuchsia netstack3 and its POSIX_COMPATIBILITY.md; smoltcp; packetdrill; Affinity-Accept, EuroSys 2012; Fastsocket, ASPLOS 2016; MegaPipe, OSDI 2012; virtio 1.2 specification, section 5.1; QEMU networking documentation.
+- Storage: OpenZFS documentation; bcachefs architecture; F2FS and NILFS documentation; littlefs DESIGN.md; EROFS and SquashFS documentation; OSTree, Nix; ChromeOS disk format, Fedora Silverblue, Talos architecture; Pillai et al., "All File Systems Are Not Created Equal", OSDI 2014 (ALICE); Dan Luu on file consistency and fsyncgate; LWN 752063; PostgreSQL wiki, Fsync Errors.
+- Scheduling, memory and measuring: EEVDF and sched_ext documentation (docs.kernel.org/scheduler); scheduler activations, SOSP 1991; dotnet/runtime PR 123921 and issue 51935; Go blog, container-aware GOMAXPROCS; vdso(7), time_namespaces(7); Go `runtime/vdso_linux_amd64.go`; Red Hat on rseq in glibc; Go issue 42894 (MADV_FREE); PAGEMAP_SCAN; Linux lock statistics documentation; LEBench (Ren et al., SOSP 2019); will-it-scale; lmbench.
 
 Lists searched: [SOSP 2025](https://sigops.org/s/conferences/sosp/2025/accepted.html), [OSDI 2025](https://www.usenix.org/conference/osdi25/technical-sessions), [USENIX ATC 2025](https://www.usenix.org/conference/atc25/technical-sessions), ASPLOS 2026, HotOS 2025.

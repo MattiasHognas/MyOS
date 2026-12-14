@@ -1,6 +1,6 @@
 //! Identities bound to a view: which users and groups a process in the
-//! view may take (`docs/decisions.md`, and decision 1 of
-//! `docs/design-beyond-linux.md`: security stays with views and rights,
+//! view may take (`docs/decisions.md`, under Security:
+//! security stays with views and rights,
 //! identities are a picture programs expect). A launcher gives a server
 //! its one user; then not even an effective user 0, which may take any
 //! identity on Linux, can take another: `setuid`, `setgid`, the `re` and

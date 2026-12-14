@@ -6,7 +6,7 @@
 //! even to know it exists (`ENOENT`). A process with no view (`null`) sees
 //! everything. A child gets its parent's view, `execve` keeps it, and a
 //! process can only narrow its own (`narrow`): never see more than it did
-//! (`docs/design-beyond-linux.md`, decision 1; Plan 9's namespaces).
+//! (`docs/decisions.md`, "Security by design"; Plan 9's namespaces).
 //!
 //! A view can also have a root: a directory it shows as `/` (`root`, the
 //! path it is in the one tree of mounts), as `chroot` and `pivot_root`

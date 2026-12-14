@@ -51,7 +51,7 @@ mkdir -p "$iso_root/boot/limine" "$iso_root/EFI/BOOT"
 # libraries in /usr/lib, and /bin, /sbin, /lib, /lib64 links to
 # usr/bin, usr/sbin, usr/lib and usr/lib64, so that paths programs have
 # written into them (/bin/sh, the loader in /lib64) lead there, and
-# Debian's tree laid over the image (docs/filesystem.md) finds its own
+# Debian's tree laid over the image (docs/persistence.md, part three) finds its own
 # layout. docs/architecture.md says what goes where.
 mkdir -p "$initrd/usr/bin" "$initrd/usr/sbin" "$initrd/usr/lib" "$initrd/usr/lib64" "$initrd/etc" \
     "$initrd/home" "$initrd/root" "$initrd/opt" "$initrd/var" "$initrd/mnt" "$initrd/media" "$initrd/run"

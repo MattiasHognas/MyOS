@@ -1,5 +1,5 @@
 //! EROFS, read: the read-only image format that is to hold the system
-//! (`docs/design-beyond-linux.md`, decision 3: the system image on two
+//! (`docs/decisions.md`: the system image on two
 //! partitions, A and B), checked as it is read.
 //!
 //! The reference is the format's own header, `fs/erofs/erofs_fs.h` of the

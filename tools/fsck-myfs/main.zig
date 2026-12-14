@@ -1,4 +1,4 @@
-//! Check a myfs volume (`docs/filesystem.md`) on a disk image or a
+//! Check a myfs volume (`docs/persistence.md`) on a disk image or a
 //! partition of one, read-only, with the kernel's own checker
 //! (`src/kernel/fs/myfs/check.zig`): every structure and every rule of
 //! the format. Each kind of damage found is said once, with how many times

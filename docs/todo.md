@@ -1,8 +1,9 @@
 # Roadmap
 
-Open work only. What is built, and how, is in the
-[architecture](architecture.md) and the documents it links; why it is as
-it is, in [decisions](decisions.md). Version 0.1 (2026-12-01) finished the
+Open work only, and the only document with tasks: the others say how
+things are today, or describe a target and say so. What is built, and
+how, is in the [architecture](architecture.md) and the documents it
+links; why it is as it is, in [decisions](decisions.md). Version 0.1 (2026-12-01) finished the
 milestones up to then; the roadmap as it stood, with every finished task
 and its notes, is this file at the tag `v0.1.0`
 (`git show v0.1.0:docs/todo.md`), which is where the old milestone numbers
@@ -52,8 +53,9 @@ installed beside another system (HW-1, HW-2, HW-14).
   weight. It is never changed and never given again: a new task takes
   its area's *Next free id*, written under the area's heading, and that
   line goes up by one. A task that moves between Planned and When needed
-  keeps its id; one that moves to another area keeps it too. Commits,
-  pull requests and comments may name a task by its id.
+  keeps its id; one that moves to another area keeps it too. Commits
+  and pull requests may name a task by its id; code comments and the
+  other documents do not.
 - **Two kinds of task in each area.** *Planned*: decided, to be done,
   and placed in Next.
   *When needed*: known and written down, but done only
@@ -61,18 +63,21 @@ installed beside another system (HW-1, HW-2, HW-14).
   with Linux that no program has met, features nothing uses yet, speed
   already within about twice Linux's). One that turns out to be needed
   moves to Planned.
-- **One task, one entry**: a bold title, then what and why, and where in
-  the code. Sub-points only for what was decided or measured, with its
-  date. A long design discussion goes into a document and is linked.
+- **One task, one entry**: a bold title, then what is to be done and
+  why, and where in the code. A measurement is given where it is the
+  reason for the task. What was decided goes into
+  [decisions](decisions.md) and is linked, not kept here; what is done
+  of a task is taken out of it, and the documents describe the result.
+  A long design discussion goes into a document and is linked.
   Another task is named by its id, never by where it stands ("below").
   A planned task ends with what it *Needs* (ids) where it needs
   something, and with *Done when*: what can be seen or tested once it
   is finished.
 - **Done means removed.** The commit that finishes a task takes it out and
   says what was done; what is worth keeping goes into the documents (a
-  decision into [decisions](decisions.md), a measurement into
-  [development](development.md#measured-against-linux), how a part works
-  into the comment at the top of its file).
+  decision into [decisions](decisions.md), the figure as it now stands
+  into [development](development.md#where-things-stand), how a part
+  works into the comment at the top of its file).
 - **Found on the way**: a new task in its area, under When needed unless
   it was decided otherwise.
 
@@ -96,7 +101,7 @@ Next free id: IO-23
   and pin them (`pagecache_core.Cache.copyInDirty`), to make them
   written (`markWritten`) and to unpin them (`unpinAll`). Making 2000
   files a copy with 4 copies, these were a fifth of the waits at the
-  lock (2026-12-13, [development](development.md)); all the waits at it
+  lock (`/proc/lockstat`, 2026-12-13); all the waits at it
   came to 20 ms in the whole benchmark, so it is not yet dear. Marking
   them written and unpinning them in one turn, as Linux's `folio_batch`
   puts a run of pages on their lists at once, is the first step.
@@ -106,7 +111,7 @@ Next free id: IO-23
   syncer (`pagecache.syncAway`), which wakes the syncer and then the
   asker: making 2000 files a copy with 4 copies, two fifths of the
   waits at the scheduler's lock were these sleeps and wake-ups
-  (2026-12-13, [development](development.md)). Linux writes back the
+  (`/proc/lockstat`, 2026-12-13). Linux writes back the
   dirty inodes on its flusher's lists, many at a time, and lets an
   inode go once it is clean.
 - [ ] **IO-18 Private mappings of EROFS and FAT32 files, and of the image
@@ -123,7 +128,7 @@ Next free id: IO-23
 - [ ] **IO-19 `execve` reads only what it checks of a program mapped
   from the cache**: it reads the whole file into the kernel's heap to
   parse it (`process.readFile`), 1.2 MiB for Debian's `bash`, every
-  time, though the segments are mapped from the page cache since IO-9;
+  time, though the segments are mapped from the page cache;
   the headers and the interpreter's name are what is needed (Linux reads
   the first page and the program headers). The heap keeps what eight
   `execve`s at once grew it by (`tests/user/filemap.zig`, exec).
@@ -133,8 +138,9 @@ Next free id: IO-23
   µs a 64 KiB call against 1.4–1.7, 2026-12-02), and 85% of it is the
   copy instruction itself; the same 64 KiB read over and over is as
   fast as Linux's (0.76 µs against 0.82), so what is left is where the
-  pages lie ([development](development.md#storage-against-linux), "After
-  the cached reads"). Linux keeps a file's pages in folios of 64 KiB and
+  pages lie (`native_seq_read` in
+  [development](development.md#where-things-stand) is the read as it
+  is measured now). Linux keeps a file's pages in folios of 64 KiB and
   more. Measure first whether pages from one run of the page allocator
   for a read-ahead window (and one cache entry for them) make the copy
   faster here; then an entry for a run of pages, which would also make
@@ -152,8 +158,7 @@ Next free id: IO-23
   where myfs's is 1.33); and EROFS's random reads from the disk with 4
   copies are 1.9–2.2 times, though EROFS fills a page without its
   volume's lock. The read-ahead of several sequences, or the I/O threads
-  (since 2026-12-01 they wait for no request they could start: measure
-  again first).
+  (they wait for no request they could start now: measure again first).
 - [ ] **IO-3 Sockets' receives as requests that carry the bytes**: a TCP or
   Unix-domain `recv` that waits is ended with "something changed" and
   copies itself (`io.waitKillable`), as the terminal's and inotify's do;
@@ -191,14 +196,14 @@ Next free id: IO-23
   reclaim than visiting every region of every mapper under one mutex
   (`filemap.zig`'s `mappers_lock`): a reverse map or an interval tree per
   object, once a benchmark of many mappers or large mappings shows it.
-  - Since IO-9 (2026-12-09) every process that maps a library or runs a
-    program from myfs is a mapper of its object, so taking one clean
-    page of `libc.so.6` back visits every process running a Debian
-    program; and a process stays a mapper until it ends.
+  Every process that maps a library or runs a program from myfs is a
+  mapper of its object, so taking one clean page of `libc.so.6` back
+  visits every process running a Debian program; and a process stays a
+  mapper until it ends.
 - [ ] **IO-12 Room kept for a page written through a mapping**, and its
   modification time set at that first write (Linux's `page_mkwrite`,
-  which gives `SIGBUS` on a full volume): `write` keeps room since the
-  writing side (2026-12-01), a mapping's write does not, so a full
+  which gives `SIGBUS` on a full volume): `write` keeps room, a
+  mapping's write does not, so a full
   volume is found at its write-back (`ENOSPC` from `msync`, `fsync` and
   `close` then), and its time is that of the write-back.
 - [ ] **IO-13 Room kept without the volume's mutex**: every `write` to a file
@@ -212,96 +217,38 @@ Next free id: IO-23
   takes, if a program on a nearly full volume shows it.
 - [ ] **IO-15 A write through a mapping wakes the committer**, as a `write`
   does: today the commit after it comes once the write-back thread has
-  written the page (up to 35 seconds; `persistence.md`, "Mappings").
+  written the page (up to 35 seconds; [persistence](persistence.md#mappings)).
 - [ ] **IO-16 An error of a FAT32 file told once to each open file**: FAT32's
   nodes of a file share one `fatfs.File`, so a failed write-back is told
   to every `close` after it, not once to each (as myfs's are).
 - [ ] **IO-17 A ring interface for I/O**, if one is ever offered (the completion
   core is underneath): a few operations, no hidden worker threads, the
-  same checks as the ordinary calls (io_uring's record: [beyond
-  Linux](design-beyond-linux.md), section 3).
+  same checks as the ordinary calls (io_uring's record: [research](research.md#io-and-networking)).
 
 ## Storage and filesystems
 
-Next free id: FS-159
+Next free id: FS-167
 
 *Planned*
 
-- [ ] **FS-52 A file is an object, not its path**: inside the kernel a
-  file or directory was known by its path. The calls that change a name
-  act on the walk's answer now, and an open directory and a working
-  directory are objects that follow a `rename` and know a removal
-  (`dirs.zig`), which a walk from them starts at where the filesystem's
-  handle of a directory lasts (the system's root, an overlay, too); but
-  a filesystem is still asked by a path in the calls that only read,
-  and the path of a held directory is a text the VFS rewrites, which
-  those calls go by. To do: the walk hands out what it came to as an
-  object (the mount and the
-  filesystem's handle, as the cache of names keeps them); every call
-  acts on that; a walk from an open directory or the working directory
-  starts at its object; the overlay's record of an open file (`Follow`)
-  goes by the object. Views stay on names, looked at on the walk.
-  - Decided 2026-12-08: planned, and before `apt` (chosen
-    over `apt` first): `dpkg`, `tar` and `rm -r` work through directory
-    descriptors, and permissions are of objects, so a check on
-    one walk and a change on another is a race. Reasons and what others
-    met: [decisions](decisions.md#after-010).
-  - It takes in what stood here as FS-30 (the other calls on the walk's
-    answer). FS-47 (the overlay's record) is looked at again when it
-    is done.
-  - In steps, each a pull request of its own that leaves every test
-    passing (2026-12-08), the names' benchmarks run after each. Done:
-    the calls that change a name act on the walk's answer, and a
-    filesystem is given the directory and the last name for them, by
-    handles never used again (`vfs.Name`, `Fs.root`: myfs, the
-    filesystem in memory, the overlay's top), which closed the two
-    races of a change against a rename above it and against another
-    change of its name ([decisions](decisions.md)); and an open
-    directory and a working directory are objects of the VFS's
-    (`vfs.Dir`), told of every `rename` and `rmdir`, whose present path
-    the calls through them go by; and a walk from one starts at the
-    object (its mount and the filesystem's handle of it: myfs, the
-    filesystems in memory, EROFS, and the overlay, whose directory has
-    one handle before its copy-up and after: the topmost read-only
-    layer's, or the top's own), a move of a directory is waited for
-    by whoever reads a held directory's path, an object is made only of
-    the directory its walk found, a removed directory answers
-    `stat(".")`, `fstat` and `openat(fd, ".")` as Linux's, and `umount`
-    of a filesystem with a held directory is `EBUSY`
-    ([architecture](architecture.md#subsystems),
-    [decisions](decisions.md)); and since then, what `stat` says of a
-    directory, a link and a FIFO by the handle the walk found (#149), a
-    directory made with its mode and owner in the one change (#150),
-    and a FIFO, a socket's name and a device node made with theirs in
-    the one change (#151), a name looked up by its directory's handle
-    (#152), and `statfs`, the error of a missing path and `readlink` by
-    the walk's answer (#153), and the calls after the walk acting on the
-    file it found and on a directory that is no more, the last try of a
-    change made with no move of a directory beside it (FS-109,
-    [decisions](decisions.md); `walk_test.zig` races `rename` against
-    `unlinkat`, `openat` and `truncate` through a held directory). A
-    directory held is a node of a tree of the held directories, one for
-    every mount it is seen through, told of a `rename` and an `rmdir` by
-    the object; `..` from it is its parent, and `getcwd` and `/proc` make
-    its path from the tree (`dirs.zig`, [decisions](decisions.md)). The
-    filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`, and
-    `/dev`) have handles that last and say what a directory is (a
-    process's by its ID), a name is found in a directory by its handle,
-    and a held one of theirs is a node of the tree too; a process's
-    directory held past its end finds nothing (`ENOENT`, a listing of it
-    too). No filesystem is given a path to change: FAT32 numbers its
-    directories, the overlay keeps the path of a directory a read-only
-    layer has a part of by its handle and asks its top by the handle of
-    one of the top alone, and the VFS no longer looks at a name's
-    directory by the path again ([decisions](decisions.md)). A `stat`
-    and an `open` for reading of names given from a held directory are
-    answered from its object and the cache of names, with no path made,
-    where no view and no mount below it asks for one, and the overlay's
-    record of an open file goes by the directory it was found in and its
-    name ([decisions](decisions.md), [architecture](architecture.md#subsystems)).
-    The rest is split into tasks, each a pull request of its own that
-    leaves every test passing: FS-122, FS-135, FS-136, FS-150 and
-    FS-113.
+- [ ] **FS-52 A file is an object, not its path**: the walk hands out
+  what it came to as an object (the mount and the filesystem's handle,
+  as the cache of names keeps them), and every call acts on that.
+  Permissions are of objects, and `dpkg`, `tar` and `rm -r` work
+  through directory descriptors, so a check on one walk and a change
+  on another is a race
+  ([decisions](decisions.md#views-go-by-names-a-file-is-an-object)).
+  Views stay on names, looked at on the walk. Where it stands is in
+  [decisions](decisions.md#names-and-the-vfs): the calls that change a
+  name act on the walk's answer by handles, and a held directory is an
+  object. What is left: a filesystem is still asked by a path in some
+  calls that only read, a held directory keeps a text of its path
+  which the calls after a walk go by, a mount point is found by its
+  path, and inotify goes by paths. It is split into tasks, each a pull
+  request of its own that leaves every test passing, the names'
+  benchmarks run after each: FS-122, FS-135, FS-136, FS-150 and
+  FS-113. The overlay's record of an open file (FS-47) is looked at
+  again when they are done.
   - *Done when*: no call asks a filesystem by a path after its walk,
     the names' benchmarks are measured before and after,
     and a `stat` of a name in the working directory or through a
@@ -385,8 +332,8 @@ Next free id: FS-159
   `erofs_tree_walk`, 1.5% and 4.5% slower since the walk by the object
   for the try that is not made, are no slower than 9729d97's.
 - [ ] **FS-150 An `open` of a whole path costs what it did before the
-  walk by the object**: measured against 9729d97's tree (2026-12-14,
-  [development](development.md)), `native_lookup` is 2% slower with
+  walk by the object**: measured against 9729d97's tree (2026-12-14),
+  `native_lookup` is 2% slower with
   two and four copies (371–376 → 380–382, 385 → 393–394 ns; the same
   with one), though a call that names no directory runs nothing of
   the walk by the object: one compare of the descriptor argument in
@@ -416,16 +363,16 @@ Next free id: FS-159
   text for. They go by the object: a watch by the mount and the handle
   of what it is on, a change told with the handle of the directory it
   was made in and the name, which the calls that change have
-  (`vfs.Name`). The overlay's record of an open file goes by the
-  directory and the name since 2026-12-14. Where: `inotify.zig`,
+  (`vfs.Name`). Where: `inotify.zig`,
   `syscall.zig` (the `notify` calls, `installMade`). *Done when*:
   inotify's watches go by the object, a change through a second hard
   link and through a renamed directory is told (`/test/inotify`), and
   no open file keeps a path.
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
-  3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
-  and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
-  writing side ([development](development.md#storage-against-linux)).
+  is 3.0 times Linux with one copy and 3.6 with four (235 µs a 64 KiB
+  call against 65 µs; the run in
+  [development](development.md#where-things-stand) has it at 5.4 and
+  5.0, 57 µs against 11).
   The profile of it alone (`tools/bench/results/storage-21c60bb-seq-write-profile.txt`):
   45% in `copyInDirty` at the page cache's one lock, 22% idle (the
   writer waiting for the write-back thread, the `fsync` for a syncer),
@@ -436,37 +383,26 @@ Next free id: FS-159
   twice a block for the volume's copy of the data (myfs's file pages are
   copied again into the device's pages: write the file's page as the
   block, with no second copy); one object written back by one thread at
-  `fsync` (several runs in flight); copy-on-write and the commit are not
-  what it costs. Not moved by myfs's locks (2026-12-01): 4.03 with one
-  copy, 3.81 with four. 2.98 with one after the cached reads
-  (2026-12-02; most likely the index sized to the cache, the writer's
-  lookups shorter: not profiled). The copy from the program could go
-  straight into the pages as a read's does (`uaccess.copyToUserNoFault`
-  the other way, a page that faults moved through a buffer at the system
-  call), once the lock is not what it costs.
+  `fsync` (several runs in flight). Copy-on-write, the commit and
+  myfs's own locks are not what it costs. The copy from the program
+  could go straight into the pages as a read's does
+  (`uaccess.copyToUserNoFault` the other way, a page that faults moved
+  through a buffer at the system call), once the lock is not what it
+  costs.
   - *Done when*: `native_seq_write` is within twice Linux's with one
     copy and with four, measured before and after.
 - [ ] **FS-105 A change in the install of Debian within twice the
-  benchmark's loop**: `rename`, `link` and `unlink` in the install were
-  2.4, 3-4 and 3.3 times `overlay_create`'s and `overlay_unlink`'s loops
-  (2026-12-10), and the aim is twice. What a layer was asked by a path
-  for is done ([development](development.md), 2026-12-14): a change asks
-  the top by a handle in a directory of the top alone and in one the
-  image has too (`overlay.spotOf`, `Spot.top`), and the walk before it
-  asks the overlay by the directory (`overlay.whatAt`). `link` is 1.7 to
-  1.8 times a create's loop now (28.5 k to 30.0 k cycles against
-  16.6 k), `unlink` 1.8 to 2.1 times an unlink's (16.8 k to 19.1 k
-  against 9.2 k), `rename` 2.0 to 2.2 times (33.7 k to 37.0 k): the
-  loops came down too (22.9 k and 11.0 k before), more than the calls
-  in the install, so by this measure `rename` is at the line and not
-  under it.
-  - Left, none of it the overlay asking a layer by a path: of a `rename`
-    in the install, its two walks (26.6 k cycles of 49.4 k before the
-    walk asked by the directory; FS-57), myfs's own change in a
-    directory of thousands of names (12.8 k; FS-2's), and the overlay's
-    own part of a change in a directory of the top alone (4 k; FS-148).
-    To be measured again after each of those.
-  - Found 2026-12-10 (FS-104). *Needs* FS-57. *Done when*:
+  benchmark's loop**: in the install `link` is 1.7 to 1.8 times
+  `overlay_create`'s loop (28.5 k to 30.0 k cycles against 16.6 k),
+  `unlink` 1.8 to 2.1 times `overlay_unlink`'s (16.8 k to 19.1 k
+  against 9.2 k) and `rename` 2.0 to 2.2 times (33.7 k to 37.0 k;
+  `/proc/syscalls` around the install, 2026-12-14): `rename` is at the
+  line and not under it. None of what is left is the overlay asking a
+  layer by a path: of a `rename` in the install, its two walks (FS-57), myfs's own change
+  in a directory of thousands of names (12.8 k cycles; FS-106), and the
+  overlay's own part of a change in a directory of the top alone (4 k;
+  FS-148). To be measured again after each of those.
+  - *Needs* FS-57. *Done when*:
     `rename`, `link` and `unlink` in the install take at most twice what
     `overlay_create`'s and `overlay_unlink`'s loops do, measured before
     and after.
@@ -476,48 +412,42 @@ Next free id: FS-159
   switches only when it is whole; the previous one kept to go back to.
   How the active one is marked, when a boot counts as good and who may
   update are decided here; and, since Debian's packages come through
-  `apt` (PROG-1), whether a new image comes the same way (a package of
+  `apt`, whether a new image comes the same way (a package of
   MyOS's own whose install writes the other partition) or by an updater
-  of its own.
-  - The partitions are there: `myos-install` makes `root-a` (written)
-    and `root-b` (empty, its first MiB zeroed), and the installed
-    command line names `root-a` by label. *Done
-    when*: a QEMU case updates a running system, restarts into the new
-    image, and after an update cut short or an image that does not boot
-    comes up in the old one.
+  of its own. `myos-install` makes both partitions already (`root-a`
+  written, `root-b` empty).
+  - *Done when*: a QEMU case updates a running system, restarts into
+    the new image, and after an update cut short or an image that does
+    not boot comes up in the old one.
 - [ ] **FS-57 What `stat` says, kept with the name**: the cache of names
   keeps what kind a name is, and a directory's permission bits and
-  owner for the walk (2026-12-14, below); size, times, a file's owner
-  and mode, and the link count are asked of the filesystem at every
-  `stat` (`Fs.file_meta`), which on EROFS takes the volume's mutex
-  (FS-15) and through the overlay asks a layer. Kept beside the entry
-  of the cache, filled by the first `stat` and taken away by whatever
-  changes them (a write, `chmod`, `chown`, `utimensat`, `truncate`, a
-  link made or removed: all go through the VFS), so a `stat` again asks
-  no filesystem.
-  - It changes the decision of 2026-12-01 that what `stat` says beyond
-    the kind is the filesystems' own
-    ([decisions](decisions.md#storage), "The VFS keeps names, not
-    inodes"): written there when this is done. myfs's own cache of
-    inodes (read as a seqlock) goes or stays by what is measured.
-  - Found 2026-12-08 (FS-55; FS-103 was done without it, 2026-12-10).
-    *Needs* FS-52. *Done when*: a
+  owner for the walk
+  ([decisions](decisions.md#a-directorys-permission-bits-and-owner-are-kept-with-its-name));
+  size, times, a file's owner and mode, and the link count are asked of
+  the filesystem at every `stat` (`Fs.file_meta`), which on EROFS takes
+  the volume's mutex (FS-15) and through the overlay asks a layer. Kept
+  beside the entry of the cache, filled by the first `stat` and taken
+  away by whatever changes them (a write, `chmod`, `chown`,
+  `utimensat`, `truncate`, a link made or removed: all go through the
+  VFS), so a `stat` again asks no filesystem.
+  - A file's attributes differ from a directory's kept bits in two
+    ways. They change with every write (size, times), so the one count
+    for the machine that makes a directory's kept bits wrong would make
+    every kept `stat` wrong all the time: a file's need a count of
+    their own, or to be taken away by the change, through every mount
+    the file is seen by. And an entry is 64 bytes with no room left:
+    what `stat` says is some 80 bytes more, beside the entry, for the
+    files that were asked.
+  - It changes the decision that what `stat` says beyond the kind is
+    the filesystems' own
+    ([decisions](decisions.md#the-vfs-keeps-names-not-inodes)), which is
+    rewritten there when this is done. myfs's own cache of inodes (read
+    as a seqlock) goes or stays by what is measured.
+  - *Needs* FS-52. *Done when*: a
     second `stat` of a file calls no filesystem (counted in a host
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
-  - Done of it (2026-12-14): the directories' half, which the walk
-    needs since permissions are enforced
-    ([decisions](decisions.md#storage), "A directory's permission bits
-    and owner are kept with its name";
-    [development](development.md#permissions)). What is left differs
-    from it in two ways. A file's attributes change with every write
-    (size, times), so one count for the machine, which is what makes a
-    directory's kept bits wrong, would make every kept `stat` wrong all
-    the time: a file's need a count of their own, or to be taken away
-    by the change, through every mount the file is seen by. And an
-    entry is 64 bytes with no room left: what `stat` says is some 80
-    bytes more, beside the entry, for the files that were asked.
 
 *When needed*
 
@@ -525,7 +455,7 @@ Next free id: FS-159
   the cache of names**: a checked walk that starts at the directory a
   `..` from a held one leads to reads that directory's bits from its
   entry in the cache of names, and keeps there what it asked
-  (`vfs.aboveWords`, `keepAttrs`; FS-151, 2026-12-14). The entry is
+  (`vfs.aboveWords`, `keepAttrs`). The entry is
   there while some walk came to the directory by its name; once it is
   evicted, nothing makes it again but such a walk, and until then each
   `stat("../x")` asks the filesystem for the directory's bits, as all
@@ -563,7 +493,7 @@ Next free id: FS-159
   set-group-ID, are the directory's (`syscall.madeBy`, `cred.made`),
   so every `open` with `O_CREAT`, `mkdir`, `mknod` and `symlink` wants
   its bits and group whoever calls. A checked walk hands them out
-  (`vfs.Walked.dir_attrs`, FS-130, 2026-12-14); the walk of user 0
+  (`vfs.Walked.dir_attrs`); the walk of user 0
   with its capabilities reads nothing kept, so `vfs.parentAttrs` asks
   the filesystem for them, by the directory's handle, once a name made
   (`dpkg` and `apt` run as user 0). And a link followed at a path's end
@@ -574,8 +504,7 @@ Next free id: FS-159
   whoever asks (`parentAttrs` knows the directory's handle and not
   where its entry is: `Keeper.set_attrs` goes by the directory above
   and the name); how the walk's check is written moved user 0's
-  `native_lookup` by 2% before, with none of it run
-  ([development](development.md#permissions)). Seen 2026-12-14. *When*:
+  `native_lookup` by 2% before, with none of it run. *When*:
   a profile of an install, or `native_create` with 4 copies, shows the
   asking (some 50 ns alone, more where the filesystem's locks are
   taken by others). *Done when*: user 0's `open` with `O_CREAT` asks
@@ -587,8 +516,7 @@ Next free id: FS-159
   file it changes the bits or owner of (`tmpfs.setMode`,
   `tmpfs.setOwner`), and leaves that of a directory, a link and a
   FIFO as it was, where Linux sets every inode's (`notify_change`).
-  Seen while its own directory's bits and owner were made changeable
-  (2026-12-14). *When*: a program is seen to go by a directory's
+  *When*: a program is seen to go by a directory's
   `st_ctime` (a backup tool, `make`). *Done when*: `stat` says a new
   change time after a `chmod` and a `chown` of each kind, the mount's
   own directory too, in `/test/tmp`.
@@ -598,7 +526,7 @@ Next free id: FS-159
   asks its top by that path, walked from the top's root, which nothing
   keeps warm now that walks go by the directory's handle: 9.4 k cycles
   of the 20 k a `getdents64` takes in the install of Debian (659
-  calls, 2026-12-14, [development](development.md)). The open directory
+  calls, 2026-12-14, by `/proc/syscalls`). The open directory
   has its handle (`vfs.Dir`, `vfs.dirs.handlesOf`, as `fstat` of it
   uses): a listing given it asks the top by the copy's handle
   (`KeptDir.top`) or by the top's own, and the lower layers by the kept
@@ -647,50 +575,73 @@ Next free id: FS-159
   users who are not user 0 are as slow as they were before anything
   was kept. A count for each filesystem (the overlay putting up those
   of its layers and its own) would keep a change on one volume from
-  the others. Found 2026-12-14. *When*: a measurement shows walks
+  the others. *When*: a measurement shows walks
   slowed by changes on another filesystem. *Done when*: a `chmod` of a
   directory on one volume leaves what is kept of another's (counted in
   a host test), every mount of the changed volume still sees it (the
-  tests of FS-57's directories' half hold), and `native_lookup` as user
+  tests of the directories' kept bits hold), and `native_lookup` as user
   1000 beside a loop of `chmod` on another volume is measured before
   and after.
 - [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
   parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
   Linux's (3.5/9.8/20.6 µs against 2.9/3.2/3.6) and `native_unlink`
-  0.78/1.71/3.58 (2.0/4.7/12.2 µs against 2.5/2.8/3.4), on 2026-12-10
-  after FS-2. FS-2 brought them down from 1.23/4.14/9.70 and
-  0.67/1.49/3.98: a commit lets changes in while it waits for the
-  device, a file is made with its mode in one change, and the kernel's
-  mutex and reader-writer lock spin as Linux's do. What is left is that
-  every change takes the whole tree and its readers take turns with it:
-  with 4 copies the tree's readers slept 91 000 times a run waiting for
-  its writers, and changes waited 27 000 times for readers to leave; the
-  profile is a fifth idle and a fifth spinning. The plan, in
-  [filesystem](filesystem.md#locking-in-the-kernel) ("What changes
-  taking turns costs"): first readers of the tree under a grace period
-  with no lock, as Linux's RCU-walk (nodes never written in place once
-  a reader can reach them, a new root published by a change, the nodes
-  it replaced freed after a grace period, a reader that needs the disk
-  walking again with `tree` shared); then room and counts without the
-  transaction's lock, the path and buffers per change, a lock per node
-  of the tree as btrfs's, a lock per directory, and `change` shared.
-  Each step measured.
-  Tried on 2026-12-13 and set aside: the first step, built whole
-  (a change copies each node it changes, readers walk the published
-  root in a read section), is right and tested and slower. With 1/2/4
-  copies `native_create` went from 3.8/9.3/20.4 to 4.6/12.9/25.9 µs
-  and `native_unlink` from 1.8/4.3/12.2 to 2.3/6.1/15.5: a file made
-  and written copies 8 nodes (26 KB), an unlink 5 (14 KB), and changes
-  still take turns. `native_lookup` and `native_stat` did not move:
-  the caches of names and of inodes answer before the tree is reached.
-  A variant that lets readers in with no lock only between changes
-  (a change shuts them out, waits a grace period and changes in
-  place) measured 3.9/10.4/22.7 and 1.8/4.4/11.7, no gain either. So
-  the readers alone are not worth their copies: this is taken up again
-  with the steps that let changes run in parallel, measured together.
+  0.78/1.71/3.58 (2.0/4.7/12.2 µs against 2.5/2.8/3.4, 2026-12-10;
+  [development](development.md#where-things-stand) has the latest
+  run). Every change
+  takes the whole tree and its readers take turns with it
+  ([locking](locking.md#the-locks-of-a-myfs-volume)): with 4 copies the
+  tree's readers slept 91 000 times a run waiting for its writers, and
+  changes waited 27 000 times for readers to leave; the profile is a
+  fifth idle and a fifth spinning. The plan, each step measured:
+  1. **Readers that take no lock**, as Linux's lookups walk the
+     dentries under RCU. A copy-on-write tree is where that fits: a
+     reader takes the root once and walks down from it; a change never
+     writes a node a reader can reach, but makes the nodes it changes
+     anew and publishes the new root with one store; the nodes it
+     replaced are freed only after a grace period. It needs nodes never
+     written in place once published (today a dirty node is changed in
+     place by the next change of it), the grace period the cache of
+     names has already (`names_core.zig`, "Reading without locks"),
+     with a reader that needs a node from the disk walking again with
+     `tree` shared, and the same wait for a node trimmed or a page
+     dropped.
+  2. **Room and counts without the transaction's lock**: the free-space
+     map behind a lock of its own, the counters (`next_ino`, `inodes`,
+     `written`, the tree's `dirty`) atomic, the bits of the changed
+     inodes set atomically, the room an operation may need taken from a
+     counter (`reserve`) and given back at its end.
+  3. **The tree's state kept per change, not per tree**: the path down
+     (`Tree.path`) and the scratch buffers (`Volume.buf`, `buf2`) in
+     the change's own memory.
+  4. **A lock per node of the tree for changes**, taken from the root
+     down as btrfs's are (`btrfs_search_slot`): let go of a level above
+     once the node below is held, exclusive on the leaf; a change that
+     splits or merges walks again with each node on the way exclusive.
+  5. **A lock per inode for what POSIX makes one step**: a directory's
+     for the names in it. `rename` takes two in the order of their
+     inode numbers, and a volume-wide one first if the directories
+     differ (Linux's `s_vfs_rename_mutex`, which keeps a directory from
+     being moved below itself meanwhile).
+  6. **`change` becomes a reader-writer lock**: changes take it shared,
+     the commit exclusive while it writes the tree and the map, then
+     lets them in.
+  - Steps 2 to 6 go together before changes run in parallel, and the
+    host's model check of the volume's operations is to run them from
+    several threads.
+  - Step 1 was built alone and is right, tested and slower, so it is
+    taken up together with the others, measured together. A change that
+    copies each node it changes took `native_create` from 3.8/9.3/20.4
+    to 4.6/12.9/25.9 µs and `native_unlink` from 1.8/4.3/12.2 to
+    2.3/6.1/15.5: a file made and written copies 8 nodes (26 KB), an
+    unlink 5 (14 KB), and changes still take turns. `native_lookup` and
+    `native_stat` did not move: the caches of names and of inodes
+    answer before the tree is reached. A variant that lets readers in
+    with no lock only between changes (a change shuts them out, waits a
+    grace period and changes in place) measured 3.9/10.4/22.7 and
+    1.8/4.4/11.7, no gain either.
   - *Done when*: `native_create` and `native_unlink` are within twice
-    Linux's with 1, 2 and 4 copies, and the install of Debian measured
-    in `docs/development.md` (FS-102) is too.
+    Linux's with 1, 2 and 4 copies, and `dpkg`'s part of the install of
+    Debian ([development](development.md#where-things-stand)) is too.
 - [ ] **FS-123 A held directory moved where its mount does not reach**:
   a directory held through a mount of a directory (a tree mounted from
   a volume) and moved, through the volume, out from under that
@@ -710,8 +661,9 @@ Next free id: FS-159
   inode cache). The cache is to give slots back when memory is low (as
   the page cache does below its watermark, `pagecache.zig`), keeping at
   least what Linux's table would be, and to grow again when there is
-  room. Found 2026-12-13, when its size was decided
-  ([decisions](decisions.md#storage)). *Done when*: with memory low the
+  room
+  ([decisions](decisions.md#myfss-cache-of-inodes-one-for-every-volume-a-slot-for-every-16-pages-of-memory)).
+  *Done when*: with memory low the
   cache's memory goes down to the floor and every inode still reads
   right (a test), and `native_lookup` and `native_stat` are measured
   before and after.
@@ -720,8 +672,9 @@ Next free id: FS-159
   tree's nodes in memory (`myfsfs.zig`, `Tree.keepNodes`: 512 nodes
   with 1 GiB, at most 4096, a node read and taken apart two or three
   pages), so every volume mounted adds as much again, as the cache of
-  inodes did before it was made one for all volumes (2026-12-13,
-  [decisions](decisions.md#storage)). Linux keeps a filesystem's
+  inodes did before it was made one for all volumes
+  ([decisions](decisions.md#myfss-cache-of-inodes-one-for-every-volume-a-slot-for-every-16-pages-of-memory)).
+  Linux keeps a filesystem's
   metadata blocks in its page cache and gives them back under
   pressure. The nodes kept are to be one count for all volumes (or
   counted in the page cache's quarter of memory), never above what
@@ -737,7 +690,7 @@ Next free id: FS-159
   what the caller found. With 4 copies `overlay_create` is 32 µs
   against `native_create`'s 21 and `overlay_rename` 17 µs against
   `native_rename`'s 13 (2026-12-13). To be done if the overlay's part is
-  what is left between those once myfs's own (FS-2) is done, with what a
+  what is left between those once myfs's own (FS-106) is done, with what a
   change by the path checks that another change by the handle could
   change meanwhile gone through (none makes a whiteout, an opaque
   directory or a directory). *Done when*: the benchmark's `overlay_*`
@@ -777,8 +730,7 @@ Next free id: FS-159
 - [ ] **FS-117 Why `unlink` of many small files got slower with 1 and 2
   copies**: over the steps that let changes in while a commit waits,
   made a file with its mode in one change and made the locks spin
-  (2026-12-10, [development](development.md#storage-against-linux),
-  "Many small files made at once"), `native_unlink` went from 0.67 to
+  (2026-12-10), `native_unlink` went from 0.67 to
   0.78 times Linux's with one copy and from 1.49 to 1.71 with two, while
   `create` and 4 copies of `unlink` got faster. One run a step: first
   three runs of main against 1c5305c to see whether it is there; then,
@@ -823,12 +775,12 @@ Next free id: FS-159
   shows it.
 - [ ] **FS-96 The counts of holds, no larger for a larger table**: each
   of the 256 counts' lines (`vfs.Pins`, one for each CPU the kernel may
-  have) has a 4-byte count for every slot, so 24 slots made a line two
-  (32 KiB together, 16 KiB with 12 slots). Half as wide counts would fit
-  one line again, if a count can be shown never to pass 65535 holds of
+  have) has a 4-byte count for every slot, so the table's 32 slots
+  (`vfs.MAX_MOUNTS`) take two cache lines a CPU (32 KiB together). Half
+  as wide counts would fit one line again, if a count can be shown never to pass 65535 holds of
   one mount taken on one CPU at once (a hold lasts a call, and a call
   may sleep in a filesystem); or lines only for the CPUs there are.
-  *Done when*: the counts take 16 KiB or less with 24 slots, and the
+  *Done when*: the counts take 16 KiB or less with 32 slots, and the
   model (`tests/models/mount_pin.zig`) holds.
 - [ ] **FS-114 A name in a directory of the filesystem in memory found
   without a look at every entry**: `ramfs.foundIn` (`tmpfs`'s
@@ -837,8 +789,7 @@ Next free id: FS-159
   directory's and the name, so a lookup in `/tmp` costs as many
   comparisons as `/tmp` has entries. An index of the names by their
   directory's handle (a hash of the two, as the cache of names keeps).
-  - Found 2026-12-13 (the walk by the handle, #152). *Done when*: a
-    lookup in a directory of the filesystem in memory costs the same
+  - *Done when*: a lookup in a directory of the filesystem in memory costs the same
     with 10 and with 10 000 entries in it (`native_lookup` on `/tmp`
     measured before and after), and `ramfs_test.zig` still passes.
 - [ ] **FS-115 The moves of directories, not one lock for the whole
@@ -850,7 +801,7 @@ Next free id: FS-159
   other process wait for its disk. Narrowed, by the mount (a flag and
   a lock for each) or by a count of moves that a reader checks (a
   seqcount) in place of the flag, if a measure shows it.
-  - Found 2026-12-13. *Done when*: a benchmark of several processes,
+  - *Done when*: a benchmark of several processes,
     one removing a tree of 10 000 names on one volume while the others
     look relative paths up on another, is measured, and if the lookups
     wait on the removal, they do not after the change.
@@ -859,8 +810,7 @@ Next free id: FS-159
   myfs's `symlink` is given 0 and 0), where Linux gives it the caller's
   filesystem user and group. Wanted when a program made by a user
   other than 0 looks at the owner of its links (`lchown` aside).
-  - Found 2026-12-13 (a directory over a whiteout made with its
-    owner). *Done when*: `symlink` gives the link the caller's
+  - *Done when*: `symlink` gives the link the caller's
     filesystem IDs in the same change, on myfs, the filesystem in
     memory and through the overlay, and a ring-3 case shows it.
 - [ ] **FS-101 `seekdir` to a listing's position**: `lseek` of a
@@ -871,8 +821,7 @@ Next free id: FS-159
   the ones in memory) taken from a program as it is, so each must be
   checked to refuse or end at one it never gave, not only to go on
   from one it did.
-  - Found 2026-12-09 (FS-54's ring-3 case, which could not seek).
-    *Done when*: a ring-3 case lists a directory of each filesystem,
+  - *Done when*: a ring-3 case lists a directory of each filesystem,
     goes back to each record's `d_off` and gets the records after it,
     and positions made up (past the end, between entries, the
     overlay's with a layer it has not) end the listing or go on
@@ -954,7 +903,7 @@ Next free id: FS-159
   - *Done when*: each says a number of its own, made once when it is
     made, and `/test/inodes` checks two pipes differ.
 - [ ] **FS-40 Whiteouts on a myfs volume through the VFS**: a device's
-  node on myfs is one through the VFS (FS-53), but a whiteout is
+  node on myfs is one through the VFS, but a whiteout is
   `What.kind` `.other` with `whiteout` set, and listings skip it: a
   program sees nothing there, where Linux shows a whiteout of an upper
   directory as a character device 0/0 (`stat`, `readdir` with
@@ -1014,17 +963,15 @@ Next free id: FS-159
   record on the heap (`Follow`, with its path), made at the open and
   looked for under a lock, so that the open file follows a copy-up; an
   `execve` of the image's program or a library opened by the dynamic
-  loader pays it. Measured with the overlay (*The overlay measured*,
-  under *Planned*); made cheaper if it shows (a record made only for a
+  loader pays it. To be measured; made cheaper if it shows (a record made only for a
   descriptor, or kept with the cache of names).
   - *Done when*: the cost of an open of the image's file over the overlay
     and without it is in [development](development.md), and the record's
     part of it is a task or is gone.
-- [ ] **FS-8 Where the tail of myfs's `create` comes from**: 97 µs on average
-  with a 99th percentile of 22 µs, so a few take milliseconds (a commit
-  every 8 MiB, or write-back, under the volume's lock; 2026-11-30).
-  Smaller on 2026-12-01: 10.2–10.7 µs on average, 9.9–10.0 µs at the 99th
-  percentile; `native_create` is 3.2–3.6 times ext4's with one copy.
+- [ ] **FS-8 Where the tail of myfs's `create` comes from**: a few
+  creates take milliseconds (a commit every 8 MiB, or write-back, under
+  the volume's lock): 10.2–10.7 µs on average and 9.9–10.0 µs at the
+  99th percentile, so the mean is above nearly every call.
 - [ ] **FS-9 myfs's free-space bitmaps read as needed**, through the page
   cache, not whole into memory at mount (two bitmaps of a bit per block:
   2 × 3.2 MiB for 100 GiB).
@@ -1038,41 +985,66 @@ Next free id: FS-159
 - [ ] **FS-14 myfs, later, once it is right**: snapshots (nearly free with
   copy-on-write, through an interface of MyOS's own), clones (`FICLONE`,
   which .NET's `File.Copy` tries first), compression.
+- [ ] **FS-159 myfs: small files kept in the tree**, as short links'
+  targets are: a new kind of item under an incompatible feature flag,
+  so a small file takes no block of its own and is read with its
+  inode. A tree of many small files (Debian's `/etc`, `/usr/share`)
+  takes a 4 KiB block a file today
+  ([persistence](persistence.md#file-data)). When a volume's room or
+  the reading of many small files is seen to matter. *Done when*: a
+  file up to the size chosen holds no block, `fsck-myfs` checks the
+  item, a volume without the feature is read and written as it is, and
+  `native_create` and a read of many small files are measured before
+  and after.
+- [ ] **FS-160 myfs: a log for `fsync`**: a log's root in the
+  superblock's unused bytes under an incompatible feature flag, so
+  that `fsync` of one file writes that file's changes and not a whole
+  commit. With much else dirty, one file's `fsync` writes all of it
+  today. It is a second recovery path, and it must keep the promise
+  that a `rename` is never on the medium before the writes before it,
+  which is why there is none
+  ([decisions](decisions.md#myfss-superblock-is-written-with-force-unit-access-not-a-log-for-fsync)).
+  When a measured workload pays for whole commits at `fsync`. *Done
+  when*: the crash replay passes with the log in every state, and
+  `fsync_append` beside other writers is measured before and after.
+- [ ] **FS-161 A repairing `fsck-myfs`**: the tool checks and repairs
+  nothing, and a volume whose newest commit is damaged is refused
+  ([persistence](persistence.md#the-tools-mkfs-myfs-and-fsck-myfs)). When a volume with data
+  somebody needs is found damaged. *Done when*: for each kind of
+  damage chosen as repairable (`check.zig`'s `Problem`), a host test
+  damages a volume that way, the tool repairs it, and the checker then
+  finds it whole.
 - [ ] **FS-15 EROFS: lookups without the volume's mutex.** The volume never
-  changes, yet each call into it takes turns at one mutex: `erofs_lookup`
-  is 6.6–7.5 times Linux with one copy and 73–84 times with 4
-  (2026-12-01); 3.7 and 9.1 since the VFS's cache of names, which
-  leaves one turn a lookup (`erofsfs.nodeOf`, reading the inode). Readers
+  changes, yet each call into it takes turns at one mutex:
+  `erofs_lookup` is 3.7 times Linux with one copy and 9.1 with 4, with
+  one turn a lookup left under the VFS's cache of names
+  (`erofsfs.nodeOf`, reading the inode; 2026-12-01). The latest runs
+  have it at 2.3 and 8.4
+  ([development](development.md#where-things-stand)). Readers
   of an image need no lock against each other beyond the caches they
   share (`erofsfs.zig`).
-  - 2026-12-10 (FS-55): a lookup one copy does got 15% faster (a name
-    asked of its directory by handle, the directory's inode kept), and
-    with 4 copies 4–5% slower (2104–2169 → 2214–2277 ns): the four take
-    turns at the mutex more often
-    ([development](development.md#storage-against-linux)).
 - [ ] **FS-36 EROFS: fragments** (`-Efragments`, `-Eall-fragments`): the
   tails of compressed files, or whole files, kept in one packed inode
   the superblock names. Refused today (`error.Unsupported`, `EIO` to a
   read; the reason in the file's top comment); `mkfs.erofs` does not
   make them unless asked. Needs a decoded extent of the packed inode
-  kept for the files that share it (taken out of FS-4, 2026-12-07).
+  kept for the files that share it.
   - *Done when*: every file of a `mkfs.erofs -zlz4hc -Efragments` and
     `-Eall-fragments` image of the test tree reads back as its source.
 - [ ] **FS-37 EROFS: the other compression algorithms** (LZMA, DEFLATE,
-  zstd: `-zlzma`, `-zdeflate`, `-zzstd`), each a decoder of our own in
+  zstd: `-zlzma`, `-zdeflate`, `-zzstd`), each a decoder of my own in
   Zig with the bounds of the LZ4 one; refused today
-  (`error.Unsupported`). When an image we must read uses one (taken out
-  of FS-4, 2026-12-07).
+  (`error.Unsupported`). When an image I must read uses one.
 - [ ] **FS-38 EROFS: lclusters of more than one block** (`h_clusterbits`
   not 0, made by no `mkfs.erofs` today) **and the 48-bit layout's extent
   records** (`Z_EROFS_ADVISE_EXTENTS`); both refused today
-  (`error.Unsupported`) (taken out of FS-4, 2026-12-07).
+  (`error.Unsupported`).
 - [ ] **FS-39 EROFS: a pcluster decoded into all of its pages at once**,
   as Linux does, instead of each page from the extent's start or from
   where the last read of the volume stopped (`erofs.Decoding`): a read
   that goes backwards, or two files read in turn, decodes again what it
-  had (taken out of FS-4, 2026-12-07). Measured first (development.md):
-  the read of a compressed file against Linux's.
+  had. To be measured first: the read of a compressed file against
+  Linux's.
 - [ ] **FS-16 The filesystem in memory: a file found without a scan.**
   `ramfs` keeps its entries in one list by path and looks through it for
   every lookup; under the VFS's cache of names only a file's node is
@@ -1094,8 +1066,8 @@ Next free id: FS-159
 - [ ] **FS-20 `umount2` as Linux's**: `EBUSY` for a working directory or an open
   directory on the volume (only open files make it busy today), and
   `MNT_DETACH` for a mount that is no bind (a bind, and a mount that
-  was moved or remounted in one table, is detached since 2026-12-14:
-  `vfs.unbind`; any other is `EINVAL`).
+  was moved or remounted in one table, is detached: `vfs.unbind`; any
+  other is `EINVAL`).
 - [ ] **FS-21 FAT32: `EIO` for read errors** through `sendfile`,
   `copy_file_range` and `execve`, and for a damaged directory (a lookup
   says `ENOENT`, a listing ends).
@@ -1108,17 +1080,15 @@ Next free id: FS-159
 - [ ] **FS-24 FAT32: names ending in a dot or a space** taken as Linux's `vfat`
   takes them (the dots and spaces dropped); refused with `EINVAL` today.
 - [ ] **FS-25 FAT32's `fsync`**: `vfat_fsync_append` 1.33 ms against Linux's
-  0.76 ms, 1.75 times, and 1.4–1.5 times with 4 threads (2026-12-01;
-  1.5–1.6 on 2026-11-30, when the time was the disk's and write-back went
-  a page at a time). Not profiled again.
+  0.76 ms, 1.75 times, and 1.4–1.5 times with 4 threads. Not profiled.
 - [ ] **FS-26 FAT32: a page not yet cached filled without the volume's lock
   held across the read from the disk** (`fatfs.objectRead`): random reads
   from the disk with 4 copies are 4.9–5.0 times Linux (1.1–1.3 with one;
   2026-12-01), each thread's miss waiting for the others'. With 4 copies
   `vfat_rand_write` is 2.0–2.5 times and `vfat_create` 1.65–1.72, every
-  change taking the same lock. myfs's way (2026-12-01: its readers
-  share a reader-writer lock, `sync/rwlock.zig`, and fill pages in
-  parallel; 4 copies 1.65 times Linux from 5.0) would fit here.
+  change taking the same lock. myfs's way (its readers share a
+  reader-writer lock, `sync/rwlock.zig`, and fill pages in parallel: 4
+  copies are 1.65 times Linux) would fit here.
 - [ ] **FS-27 FAT32: a cached read without the volume's mutex**: every `read`
   takes it to find the file's object (`fatfs.readUser`, `objectFor`),
   so `vfat_rand_read` is 1.26 times Linux with one copy but 2.1–2.4
@@ -1136,7 +1106,7 @@ Next free id: FS-159
   walked by `vfs.walk`, which starts again from the root after a link
   and has `a/link/..` as `a`. So a `chroot`ed program still gets `..`
   after a link wrong, and there are two walks to keep alike. With the
-  mount table taking over what `viewmoves.zig` does (VIEW-28), when a
+  mount table taking over what `viewmoves.zig` does, when a
   root is a mount and no path is rewritten. *Done when*: `vfs.walk`,
   `Walker`, `spliceTarget` and `Path.plainOf` are gone, `/test/paths`
   passes inside a `chroot`, and the names' benchmarks are measured
@@ -1164,8 +1134,8 @@ Next free id: FS-159
   (`WAIT_BEFORE`): started alone it does nothing here (the page cache
   writes back on its own), and with `WAIT_AFTER` it is a data sync of
   the whole file, not of the range. Starting the write-back of one
-  object without waiting, and a sync of a range, in the page cache;
-  with FS-102, when an install's time is looked into.
+  object without waiting, and a sync of a range, in the page cache,
+  when an install's time is looked into.
 - [ ] **FS-72 Extended attributes**: the twelve calls are there and say
   there are none (`listxattr` 0, the others `EOPNOTSUPP`), which is
   what `tar`, `cp -a`, `ls -l` and dpkg accept. Kept on myfs (an item
@@ -1243,11 +1213,54 @@ Next free id: FS-159
 - [ ] **FS-32 An unmount that fails hides the mount for a moment.** `unmount`
   closes the slot before it looks whether the mount is held or busy, and
   opens it again if it is: a walk in between does not see the mount and
-  finds what is under the mount point (as before this, for a shorter
-  moment: now the look at every CPU's count is in it). Linux's `umount`
+  finds what is under the mount point. Linux's `umount`
   of a busy mount hides nothing. A state of its own for "being
   unmounted", which walks see as mounted and wait out or take as busy,
   when a program is seen to meet it.
+- [ ] **FS-162 `unlink` and `rename` have two speeds from boot to
+  boot**: on one build `native_unlink` and `overlay_unlink` with one
+  copy come out at either of two values in a boot (about 2080 or
+  2720 ns, 2330 or 3030 ns), `native_rename` likewise (3300 or
+  3590 ns), `overlay_lookup` with one copy near 530 or near 950 ns,
+  and a cold listing through the overlay (`overlay_ls_lib_cold`) at
+  the disk's two speeds. A median over
+  a few boots falls on one or the other and reads as a change of a
+  quarter. Find what differs between the boots (where the kernel's
+  data or the files' blocks lie, most likely). *Done when*: the cause
+  is known, and either the two speeds are one or the benchmark's
+  result says which of the two a boot was.
+- [ ] **FS-163 `native_create` as a checked user with 4 copies, 2.6%
+  slower with no cause found**: since a made name's directory is
+  checked by the words the walk read, `native_create` as user 1000
+  with 4 copies is 2.6% slower (every median of the change above every
+  one of the tree before), and with 2 copies by as much within the
+  boots' spread (2026-12-14; the benchmark as it stands is in
+  [development](development.md#permissions)). Whether
+  it is where the code lies or how four copies take turns at myfs's
+  change lock (20 µs a file against 3.6 alone) is not known. *Done
+  when*: the cause is found and fixed, or shown to be the layout of
+  the code.
+- [ ] **FS-164 A first lookup of a name from the disk on myfs**:
+  `native_lookup_cold` is 5.9 times ext4's (82 µs a name against 14 to
+  19 µs; [development](development.md#where-things-stand)). Not
+  profiled. When a cold start of a userland is looked into. *Done
+  when*: what the 82 µs are spent on is known (the tree's nodes read
+  one by one, most likely), and `native_lookup_cold` is measured
+  before and after what is done about it.
+- [ ] **FS-165 `ls -l` through the overlay by several copies at once**:
+  `overlay_ls_bin` is 1.8 and 1.9 times Linux's with 2 and 4 copies
+  and `overlay_ls_lib` 2.1 and 2.2 (1.13 and 1.36 with one;
+  2026-12-13), not profiled; `native_stat` with 4
+  copies is 3.0 times Linux's too, and every `lstat` here goes into
+  myfs (FS-57). *Done when*: the two are profiled with 4 copies, and
+  what the profile shows is fixed or is a task.
+- [ ] **FS-166 `overlay_lookup` with four copies 1.5% slower since a
+  view has one root, with no cause found**: some 25 ns
+  (1847 to 1879 ns against 1827), on the one line where four copies
+  meet at a lock, though no line of that path changed
+  (2026-12-14): most likely where the kernel's data
+  came to lie. *Done when*: which data moved is found and put right,
+  or it is let go with the reason written down.
 
 ## Networking
 
@@ -1257,7 +1270,7 @@ Next free id: NET-27
 
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
-  ([beyond Linux](design-beyond-linux.md), decision 2). Needs a virtio-net
+  ([decisions](decisions.md#a-tcp-stack-of-myoss-own-in-the-kernel)). Needs a virtio-net
   queue pair per CPU (`VIRTIO_NET_F_MQ`, the device's hash steering, an
   MSI-X vector and a receive thread per queue); then the listener of a
   `SO_REUSEPORT` group chosen by the CPU a connection comes in on (Linux's
@@ -1273,7 +1286,7 @@ Next free id: NET-27
 - [ ] **NET-24 The other end of a Unix-domain socket as a pidfd**:
   `SO_PEERPIDFD`, `SO_PASSPIDFD` and `SCM_PIDFD`, which newer systemd,
   D-Bus brokers and polkit ask before falling back to the process's
-  number (`SO_PEERCRED`, NET-19). The pidfds are there (`pidfd.zig`:
+  number (`SO_PEERCRED`). The pidfds are there (`pidfd.zig`:
   the process kept by a handle, not by its number), so it is a pidfd
   made for the peer and passed; until then the options are
   `ENOPROTOOPT`.
@@ -1353,7 +1366,7 @@ Next free id: NET-27
   through QEMU's name server and the host's (needs the network outside);
   Go's own resolver and .NET's `Dns` class tried; `search` and `domain`
   lines from DHCP's options. With Debian's tree the files of `/etc` are
-  its packages' (the state over the whole tree, decided 2026-12-07): the kernel's
+  its packages' (the state lies over the whole tree): the kernel's
   `/etc/resolv.conf` is only what there is where no real one is.
 - [ ] **NET-16 Interfaces through `ioctl`, what is left**: `SIOCGIFCONF`,
   `SIOCETHTOOL` (.NET asks the speed; `ENOTTY` now), and the setting ones
@@ -1382,13 +1395,13 @@ Next free id: NET-27
 
 ## Memory and scheduling
 
-Next free id: MEM-16
+Next free id: MEM-22
 
 *When needed*
 
 - [ ] **MEM-15 The frames left on the deepest paths**: what the
-  suite's deepest chains still have that is large, after the cut of
-  2026-12-14 ([testing](testing.md#stack-frame-check)), none of it on
+  suite's deepest chains still have that is large
+  ([testing](testing.md#stack-frame-check)), none of it on
   the deepest one now (a page of a file read from myfs under a path's
   copy from user memory, 10744 bytes with `-Dstack-probe`). A view's
   move that binds a directory: `syscall.sysViewMove` 1376 bytes,
@@ -1397,7 +1410,9 @@ Next free id: MEM-16
   `smallText` 1848 under `syscall.openGenerated` 928, with the
   standard library's formatting below them (some 2.5 KiB to the
   allocation). A test's own frame under a cold lookup
-  (`main.erofsVolume` 2592). When one of them is the suite's deepest
+  (`main.erofsVolume` 2592). And `evdev_core.indexIn` reads its number
+  with `std.fmt.parseInt`, 740 bytes deep (a parser written by hand
+  would take other texts than it does). When one of them is the suite's deepest
   again, or the peak comes within 1 KiB of the 12288 the tests allow.
 - [ ] **MEM-12 `execve`'s arguments copied once, into the new stack**:
   the strings are copied from the caller into the kernel's heap
@@ -1427,7 +1442,7 @@ Next free id: MEM-16
   kernel option to force count mode, once MyOS runs on such hardware.
 - [ ] **MEM-2 The clock watched after bring-up**: the TSCs are checked as each
   CPU comes up, and KVM's word that it keeps them in step
-  (`PVCLOCK_TSC_STABLE_BIT`) is read then (2026-12-01); nothing looks
+  (`PVCLOCK_TSC_STABLE_BIT`) is read then; nothing looks
   again. Linux's clocksource watchdog compares the TSC with the HPET
   every half second and leaves it when they part, and follows KVM's
   flag. When the clocks case's check 3 fails again (it prints how far
@@ -1453,7 +1468,8 @@ Next free id: MEM-16
   pages now).
 - [ ] **MEM-6 The scheduler lock split per CPU** if a benchmark with more than
   8 CPUs shows it (measured 2026-11-28 on 8: 0.03 % of the CPU time
-  waited).
+  waited): a lock for each queue, with wake-ups and stealing taking
+  two in a fixed order.
 - [ ] **MEM-7 Profile and remove the hot spots the benchmarks show.** A sampling
   profiler is in kernels built with `-Dbench` (`profile.zig`,
   `/proc/profile`; `tools/bench/run.sh --only NAME --myos-only` profiles
@@ -1481,7 +1497,7 @@ Next free id: MEM-16
     whether they became empty; a count per table would avoid it.
   - Every switch between two processes reloads CR3 without PCID and
     flushes the user TLB entries. Measured 2026-11-28 and left (see
-    [decisions](decisions.md)): PCID needs a flush generation per address
+    [decisions](decisions.md#no-kernel-page-table-isolation)): PCID needs a flush generation per address
     space and a tag cache per CPU, for a gain that has to show in a
     workload of many processes on few CPUs first.
 - [ ] **MEM-9 Setting the clock**: `settimeofday`, `clock_settime`
@@ -1515,54 +1531,72 @@ Next free id: MEM-16
   from then on (`EAGAIN` past the limit, as Linux's
   `mlock_future_ok`), `MCL_ONFAULT`; and the pages of a locked range
   made at the call, as Linux's `populate_vma_page_range`.
+- [ ] **MEM-16 What a Debian `bash` takes beyond Linux's**: a
+  `bash -c` of Debian's takes 615 kB a process here and 320 kB on
+  Linux (`sleep` 138 kB against 151 kB;
+  [development](development.md#where-things-stand)). MyOS's figure has
+  the kernel's own pages for the process in it (16 KiB of kernel
+  stack, the `Process`), Linux's has not; the rest is not accounted for. *Done when*: what
+  the difference is made of is written down, and what of it is waste
+  is gone or is a task.
+- [ ] **MEM-17 A timer queue for each CPU**: CPU 0 runs the one timer
+  queue under the one timer lock, and every CPU arms its timers
+  through it (`timer.zig`). A queue and a lock for each CPU, when a
+  measurement shows timers armed often from every CPU waiting for the
+  lock. The callbacks are safe either way (`timer.WakeTimer`).
+- [ ] **MEM-18 The process-tree lock made finer**: one lock
+  (`process.tree_lock`) covers parent and child links, counts, exit
+  statuses and waiters, so `fork`, `execve`, `exit` and `wait4` of
+  unrelated processes all take it. A lock for each process's children,
+  say, when a benchmark of `fork` or `wait4` on many CPUs shows the
+  waiting.
+- [ ] **MEM-19 Extended state restored on the return to user mode**:
+  a switch saves a user thread's x87, SSE and AVX state with XSAVEOPT
+  where the CPU has it, and restores it at the switch in. Linux
+  restores only on the return to user mode, and not at all when the
+  CPU still holds that thread's state
+  ([research](research.md)). When a benchmark of switches between
+  kernel work and one user thread shows the restore.
+- [ ] **MEM-20 LLFree's bitmap behind the pages' caches for each
+  CPU**: free pages are one bitmap behind caches for each CPU
+  (`pmm.zig`). If finding a free 2 MiB frame in it ever shows in a
+  benchmark, LLFree's lock-free bitmap with reservations for each CPU
+  is the candidate ([research](research.md#llfree-usenix-atc-2023)).
+- [ ] **MEM-21 Zeroed pages kept ready**: `MADV_DONTNEED` followed by
+  a touch is the path Go's and .NET's collectors take, and the fault
+  zeroes its page under the address space's lock. A stock of zeroed
+  pages, when that fault shows in a benchmark (the flushes of the same
+  path are MEM-4).
 
 ## Views, rights and profiles
 
 Next free id: VIEW-59
 
-Two layers, kept apart (decided 2026-12-08,
-[decisions](decisions.md#after-010)). What Linux's programs can see of
-who may do what (users and groups, a file's owner and mode, set-user-ID
-programs, capabilities, mount namespaces, seccomp, Landlock) is ABI, and
-is built as Linux has it, on objects, and tested against Linux's own
-suites. Views, rights on descriptors and the network grant are MyOS's
-own, around that: they can only refuse more, and nothing of Linux's is
-built by means of them, so a refusal is either Linux's (the same on
-Linux) or the view's (said in one place).
+The tasks here are of two layers, kept apart
+([decisions](decisions.md#two-layers-linuxs-access-control-as-abi-views-around-it)):
+Linux's access control, built as Linux has it, and views, rights on
+descriptors and the network grant around it, which can only refuse
+more.
 
-*Planned* ([beyond Linux](design-beyond-linux.md), decision 1)
+*Planned* ([decisions](decisions.md#security-by-design-views-rights-and-the-network-grant))
 
 - [ ] **VIEW-1 Profiles applied from outside**: a short declaration of a view,
   rights, limits, the network grant (`myos_net`: set by the process itself
   until then) and the abstract names it may bind (`myos_names`), which the
   launcher applies at `execve` (pledge's vocabulary), with ready ones for
-  ".NET app", "Go server" and "command". A graphical program is started
-  through one.
-  - Decided 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
-    also a "graphical app" profile (one Wayland connection, made and
-    tagged by the launcher through `security-context-v1`; a render node
-    only if the GPU is granted; no input devices) and a "compositor"
-    profile (the primary DRM node and the input devices; no network).
-  - Decided 2026-12-07: a program with no profile of its own runs with
-    its session's view (the person's home, the system's tree read-only,
-    the session's sockets), which everything started in the session
-    inherits. So a program installed with `apt` works as on Debian and
-    cannot change the system, and a narrower profile is added where one
-    is written. This must not hang on who starts the program: under an
-    unmodified compositor it is the compositor or a shell, not a
-    launcher of MyOS's.
-  - To decide here, into [beyond Linux](design-beyond-linux.md): how a
+  ".NET app", "Go server", "command", "graphical app" and "compositor"
+  ([decisions](decisions.md#profiles-come-after-a-first-desktop-has-run)).
+  A graphical program is started through one, and a program with no
+  profile of its own runs with its session's view.
+  - To decide here, into [decisions](decisions.md#security): how a
     profile is written and where it is kept (a file a package may
     bring, a directory of them); how it finds its program when anyone
     may start it (by the program's path at `execve`, the kernel or a
     small loader applying it, or a command put in front); who makes the
-    session's view, and when (DESK-9's login step).
-  - Decided 2026-12-08: after the first desktop has run as user 0
-    (DESK-6), not before graphics as decided 2026-11-27: what is to be
-    decided here is asked of a session that runs (what a compositor,
-    its programs, D-Bus and a portal open and whom they start), not
-    worked out ahead of one. The first desktop runs with no profile
-    meanwhile, in QEMU.
+    session's view, and when (DESK-9's login step). It is asked of a
+    session that runs (what a compositor, its programs, D-Bus and a
+    portal open and whom they start), which is why this comes after
+    DESK-6.
   - *Needs* DESK-6. *Done when*: a program started
     from a shell with no profile cannot write under `/usr` or read
     another person's home; the same program with a profile that takes
@@ -1588,24 +1622,18 @@ Linux) or the view's (said in one place).
   the grant alone (the identity is the profile; a process with no grant
   could then change everything); or a right of a profile apart from the
   grant. And whether a confined process sees every interface and address
-  in the dumps, or only those its grant reaches. Decided 2026-11-30: the
-  rule stays until the profiles, which settle it.
+  in the dumps, or only those its grant reaches.
   - *Needs* VIEW-1. *Done when*: the rule chosen is written in
     [decisions](decisions.md) and the network cases test it both ways.
 - [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole
-  system and the person at the desktop is not user 0.
-  - Decided 2026-12-07: the system's tree is kept from a person's
-    programs twice over: their session's view has it read-only
-    (VIEW-1), and permissions are enforced.
-  - Changed 2026-12-08: the way in is Debian's own. Set-user-ID
-    programs run as Linux runs them (VIEW-16), so `sudo`, `su` and
-    polkit's `pkexec` work as shipped, and the stand-in for `sudo`
-    with a right of a profile is not built. What is left for this task
-    is the view's side: what a session's view lets a program that
-    became user 0 through `sudo` change (the system's tree, for that
-    command and what it starts, and nothing of another person's), and
-    how the person is asked where the view, not the password, is what
-    stands in the way.
+  system and the person at the desktop is not user 0. The way in is
+  Debian's own `sudo`, `su` and `pkexec`
+  ([decisions](decisions.md#two-layers-linuxs-access-control-as-abi-views-around-it)).
+  What is left is the view's side: what a session's view lets a program
+  that became user 0 through `sudo` change (the system's tree, for that
+  command and what it starts, and nothing of another person's), and
+  how the person is asked where the view, not the password, is what
+  stands in the way.
   - *Needs* VIEW-1, PROG-1. *Done when*: a person who
     is not user 0 cannot run `apt install` as they are, can with
     Debian's `sudo`, and a program they run cannot do so without them.
@@ -1815,8 +1843,8 @@ Linux) or the view's (said in one place).
   `EINVAL`, and `clone` of a thread without `CLONE_FILES` shares the
   table all the same; Linux gives the thread a copy of the descriptor
   table, as it gives a mount table, a root and a working directory
-  (which a thread can have for itself here since 2026-12-14,
-  `process.ThreadFs`). The table, its close-on-exec flags and its lock
+  (which a thread can have for itself here, `process.ThreadFs`). The
+  table, its close-on-exec flags and its lock
   are the process's (`Process.files`, `fd_info`, `files_lock`, some
   140 uses in `process.zig` and `syscall.zig`). To do: the table
   reached through the thread as the view is, a copy made at `unshare`
@@ -1891,7 +1919,7 @@ Linux) or the view's (said in one place).
     (a runtime cleaning up a bundle while a namespace lives).
 - [ ] **VIEW-36 `mprotect` adding `PROT_EXEC` to a file's mapping under
   a `noexec` mount**: `mmap` with `PROT_EXEC` of a file under a mount
-  with `MS_NOEXEC` is `EPERM` (since 2026-12-14), but `mprotect` of a
+  with `MS_NOEXEC` is `EPERM`, but `mprotect` of a
   mapping made without it adds `PROT_EXEC` all the same; Linux refuses
   it (`EACCES`, the mapping's `VM_MAYEXEC` cleared at `mmap`). To do:
   what a mapping may become kept with it at `mmap`, and `mprotect`
@@ -1931,8 +1959,6 @@ Linux) or the view's (said in one place).
   cleared by a write and by `chown`; `setcap` (with `CAP_SETFCAP`) and
   `getcap`. Debian's `iputils-ping` gives `ping` `cap_net_raw+p` this
   way when it is installed.
-  - Taken out of VIEW-17 (2026-12-10), which built the sets, `capget`,
-    `capset`, `prctl`'s and the transitions of `execve` and `set*id`.
   - *Needs* FS-72. *Done when*: Debian's `setcap` and `getcap` from
     `libcap2-bin` set and say a capability on myfs, Debian's `ping` run
     by `nobody` gets `CAP_NET_RAW` from its file, and the `userland`
@@ -1945,13 +1971,9 @@ Linux) or the view's (said in one place).
   no loops) run on every system call's number and arguments; an
   interpreter for those in the kernel, checked when a filter is
   installed, with the actions Linux has (`ALLOW`, `ERRNO`, `KILL`,
-  `TRAP`, `LOG`; `USER_NOTIF` and `TRACE` when something asks).
-  - Changed 2026-12-08: it was "onto rights", perhaps read once into
-    the set of calls a filter lets through. Filters of real programs
-    (Chromium's, Firefox's, `systemd`'s) look at arguments, which a set
-    of calls cannot say; and it waited to be planned until a package
-    needs it (`bwrap`, which the portals and GTK's image loaders run,
-    or a browser: about DESK-11 or DESK-15).
+  `TRAP`, `LOG`; `USER_NOTIF` and `TRACE` when something asks). When a
+  package needs it (`bwrap`, which the portals and GTK's image loaders
+  run, or a browser: about DESK-11 or DESK-15).
   - *Done when*: OpenSSH's filter and
     `bwrap`'s run as on Linux in QEMU, and a host test runs filters
     against a model of the interpreter.
@@ -1962,7 +1984,7 @@ Linux) or the view's (said in one place).
   refer), a refusal is `EACCES`, and layers add up. Beside views, not
   onto them: a view refuses with `ENOENT` and has no rights by kind.
   Which of Landlock's versions (its ABI number) is said to programs is
-  decided here (taken out of VIEW-3, 2026-12-08).
+  decided here.
   - *Needs* FS-52. *Done when*: Landlock's own sandboxer
     sample and the kernel's selftests for the version said run as on
     Linux.
@@ -1973,7 +1995,7 @@ Linux) or the view's (said in one place).
   `bwrap`, Flatpak and browsers' sandboxes are made of; `CLONE_NEWNET`,
   `CLONE_NEWIPC` and `CLONE_NEWUTS` as far as those ask. Linux's user
   namespaces have been a steady source of privilege escalations
-  ([beyond Linux](design-beyond-linux.md), section 2): what a process
+  ([research](research.md#security-and-the-process-model)): what a process
   in one may reach stays inside its view, whatever its capabilities
   there. When the first package needs them, with VIEW-3.
   - *Done when*: `bwrap --unshare-all` with a
@@ -2039,10 +2061,10 @@ Next free id: HARD-7
     scenario compares them), and the suite passes.
 - [ ] **HARD-6 Kernel page-table isolation after all?** So that CPUs affected by
   Meltdown can run untrusted programs (they are refused at boot today:
-  [decisions](decisions.md)).
-  - Decided 2026-12-07: planned. An ISO given out to people would not
-    start on Intel's machines from before about 2018; on a CPU not
-    affected nothing changes and nothing is paid.
+  [decisions](decisions.md#no-kernel-page-table-isolation)). An ISO
+  given out to people does not start on Intel's machines from before
+  about 2018; on a CPU not affected nothing is to change and nothing
+  to be paid.
   - *Done when*: on a CPU model that is affected MyOS boots with the
     kernel's pages out of a program's page tables, the Meltdown
     scenario reads nothing, the suite passes there, and what a system
@@ -2148,73 +2170,23 @@ Next free id: PROG-50
     writing through its link is written, in the userland scenario or
     from ring 3 on an overlay.
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS, what is left**:
-  Debian's own `dpkg` and `apt` run as they are on the seed's tree, as
-  user 0, installing onto the state volume through the state laid over
-  the whole tree (2026-12-08). What they asked of the kernel and got:
-  `select`, `pselect6` and `ppoll` (apt's methods), `sync_file_range`
-  (dpkg, on what it unpacks), the extended-attribute calls (answered:
-  none), `fchmodat2`, a script told the name it was run by and not
-  where its link led (`addgroup`, a link to `adduser`), a process
-  group whose leader has ended and is not yet waited for (dash, for a
-  pipeline), and `/etc/resolv.conf` giving way to a real file
-  ([syscalls](syscalls.md)). The QEMU scenario `apt`
-  ([testing](testing.md)) shows it against Debian's own archive, so it
-  is run by hand and not by CI: `dpkg --configure -a`, `apt-get
-  update`, an install of packages with scripts (`ca-certificates`,
-  `adduser`), each run (`curl` over TLS with those certificates), a
-  package with a service and one with many files (`openssh-server`,
-  which brings `systemd` and `dbus`, and `git`: systemd's tools make
-  their users through the links of `/proc/self/fd`), `libc6` installed
-  again under the running programs, a removal, `dpkg --audit`, and all
-  of it there after a restart. Used by hand as a person would on the
-  Debian `userland install debian` leaves (2026-12-09: 99 packages,
-  among them `git`, `gcc`, `python3`, `tmux`, `sudo`, `rsync`, `man-db`,
-  with `apt`'s update, install, remove, purge, autoremove, upgrade and
-  download and `dpkg`'s queries), it asked for and got: a program loaded
-  under a memory limit raised to unlimited, arguments of Linux's sizes,
-  times on the directories of `/tmp`, `/proc/uptime`, `loadavg` and
-  `version`, `clock_getres`, the console's name to `fstat`, another
-  owner for a pseudo-terminal's node, `__WALL` and the machine's name
-  in `/etc/hosts` ([syscalls](syscalls.md)). In CI the scenario
-  `userland` has `apt` itself fetch from the host: an archive of three
-  tiny packages with its `Release` and `Packages`, from which `apt-get`
-  updates, installs by name with a dependency and a script, upgrades,
-  removes and purges; and from a part of Debian's own archive at the
-  seed's snapshot that the host serves (the archive,
-  [development](development.md#the-archive-debians-own-packages-for-cis-apt)):
-  `apt-get update` with Debian's signature checked (and refused where
-  the signed file was changed), the packages of
-  `tools/archive/names.txt` installed by name with what they need, each
-  run; since 2026-12-13 among them a package with a service
-  (`openssh-server`, with `systemd` and `dbus`: `sshd` started and
-  answering) and one with many files (`git`: a repository committed
-  to, cloned and pulled), `libc6` and `libc-bin` upgraded under the
-  running programs from trixie at a later snapshot (the first after
-  the point release 13.8) and installed again, and a boot after it
-  where all of it is there and `git` is removed with `apt` ([testing](testing.md)). Left:
-  - The tests' own C library (`scripts/fetch-sysroot.sh`, its list in
-    `tests/fixtures/sysroot/`; what is left of `tools/add-glibc`,
-    retired 2026-12-09) goes when the cases that use it (the kernel
-    suite's glibc, .NET and Rust programs, `script`, tmux) run on the
-    seed's C library. The kernel suite runs its programs from the
-    initrd, with no userland, and the seed is fetched only for the
-    scenarios that boot it: decide whether the suite's cases
-    of a C library move to a scenario with the seed, or keep their own.
-  - Decided 2026-12-07: as early as it can be, so that fetching,
-    installing and running real packages is what tests the system, and
-    as user 0 at first (who may install is VIEW-8).
-  - Decided 2026-12-07: Debian is the one source of packages, for the
-    desktop too (weighed against Arch with the AUR, which needs a
-    toolchain, `fakeroot` and `sudo` on MyOS and follows no release, and
-    against a tree for each of several sources). The base is the tree
-    on the state volume, so another can take its place later.
-  - *Done when*: the tests' own C library is decided on (the scenario
-    `userland` runs all of the above in CI against the pinned archive
-    since 2026-12-13; the C library was left as it is then, to be
-    looked at again after 0.3).
+  Debian's own `dpkg` and `apt` run as they are, as user 0, and the
+  scenario `userland` shows it in CI against the pinned archive
+  ([testing](testing.md),
+  [development](development.md#the-archive-debians-own-packages-for-cis-apt)).
+  Left: the tests' own C library (`scripts/fetch-sysroot.sh`, its list
+  in `tests/fixtures/sysroot/`) goes when the cases that use it (the
+  kernel suite's glibc, .NET and Rust programs, `script`, tmux) run on
+  the seed's C library. The kernel suite runs its programs from the
+  initrd, with no userland, and the seed is fetched only for the
+  scenarios that boot it: decide whether the suite's cases of a C
+  library move to a scenario with the seed, or keep their own. To be
+  looked at after 0.3.
+  - *Done when*: the tests' own C library is decided on, and gone or
+    kept by that decision.
 - [ ] **PROG-30 What systemd's tools ask for and go without**: seen
-  when `systemd`'s and `dbus`'s packages were configured (PROG-1,
-  2026-12-08), none of it fatal. `/proc/sys/kernel/random/boot_id`
+  when `systemd`'s and `dbus`'s packages were configured, none of it
+  fatal. `/proc/sys/kernel/random/boot_id`
   (`systemd-tmpfiles` cannot fill in `%b` and passes over the lines of
   `systemd-tmp.conf` that have it); `/proc/sys/kernel/cap_last_cap`,
   `/proc/filesystems`, `/proc/1/root` and `/proc/sys/kernel/ngroups_max`
@@ -2228,14 +2200,12 @@ Next free id: PROG-50
   `invoke-rc.d` finds no runlevel, which is right while no service is
   started. When a program is seen to do less for one of them.
 - [ ] **PROG-35 What the installed Debian's programs ask for and go
-  without**: seen when it was used by hand (PROG-1, 2026-12-09), none
-  of it fatal. `pstree` prints `?` for the whole tree: it starts at
+  without**: seen when it was used by hand, none of it fatal. `pstree` prints `?` for the whole tree: it starts at
   process 1, and the first process here has another number (16; the
   kernel's threads take the first). `sudo`: `prctl(PR_SET_DUMPABLE)`
   (`EINVAL`) and `fcntl` with `F_SETLK` and `F_SETLKW` on the console
   (`EINVAL`; its record locks are for files). `strace` needs `ptrace`
-  (PROG-18). Permissions were not enforced when this was written, so
-  `sudo` and `su` changed who a process is and nothing was refused.
+  (PROG-18).
   - *Done when*: `pstree -p` draws the tree from process 1, and `sudo`
     makes neither call in vain.
 - [ ] **PROG-40 `/dev/tty` without a controlling terminal is `ENXIO`**:
@@ -2258,8 +2228,7 @@ Next free id: PROG-50
   `/fd-limit/session` and `/fd-limit/system` cases for it (`userland`
   scenario, 2026-12-10). The table grows by doubling, so a larger
   ceiling costs only the processes that use it. A hard limit is raised
-  with `CAP_SYS_RESOURCE` (since 2026-12-10), up to `MAX_FILES` for
-  this one.
+  with `CAP_SYS_RESOURCE`, up to `MAX_FILES` for this one.
   - *Done when*: the hard limit is 4096 by default, can be raised to
     `nr_open` with `CAP_SYS_RESOURCE` (`EPERM` without), the table holds
     what the limit allows, and those two cases of `test-dbus-daemon`
@@ -2295,8 +2264,8 @@ Next free id: PROG-50
 - [ ] **PROG-33 What `userland remove` leaves open**
   ([development](development.md#debian-taken-away-again)):
   - A `dpkg` an install left running is not looked for. An install
-    ended with SIGKILL frees the tree's lock while its `dpkg` works on
-    (PROG-19, the cut that is not followed): a removal then takes the
+    ended with SIGKILL frees the tree's lock while its `dpkg` works
+    on: a removal then takes the
     mounts away if nothing has a file open in them, and deletes the
     tree under that `dpkg`. To find it: the processes whose root is
     the tree (`/proc/<pid>/root`), ended as an install ends its own.
@@ -2310,15 +2279,14 @@ Next free id: PROG-50
     checked where the scenario `userland` runs with KVM, which in CI
     is the Debug run alone (in the release runs, under the emulator,
     the install after the removal is of three tiny packages): there
-    too once an install under the emulator takes seconds, not minutes
-    (FS-102).
+    too once an install under the emulator takes seconds, not minutes.
   - Only `debian` is known to it, as to `install` (PROG-21).
   - When one of them is met.
 - [ ] **PROG-21 A second userland to install**: another distribution's
   smallest tree beside Debian's as something `install` knows (Arch's
   through `pacman`, Alpine's through `apk` on musl), each its own
   pinned list and its own way of making its database. Nothing in the
-  ISO or on the disk stands in its way after PROG-19; what it costs is
+  ISO or on the disk stands in its way; what it costs is
   that every one is its own run through what its programs ask of the
   kernel. Two at once, each the root of its own sessions, have what they
   need of the kernel (`pivot_root`, a mount table for each view).
@@ -2327,9 +2295,8 @@ Next free id: PROG-50
   MyOS's shell runs `/etc/profile` and `~/.profile` as a login shell,
   but has no `.` (or `source`), so a profile cannot run another file,
   as Debian's `/etc/profile` does with `/etc/profile.d/*.sh`; nor
-  `${NAME:-default}`, `if` or `for`, which such files use. Left out when
-  the profiles were made read (2026-12-08): Debian's `sh` and `bash`
-  read theirs themselves once they are there.
+  `${NAME:-default}`, `if` or `for`, which such files use. Debian's
+  `sh` and `bash` read theirs themselves once they are there.
   - *Done when*: a profile that runs another file with `.` has that
     file's variables in the shell, in a case of the `shell` scenario.
 - [ ] **PROG-14 The CPU-time clocks tell CPU time**:
@@ -2376,7 +2343,7 @@ Next free id: PROG-50
   and signals, registers and memory read and written, the options that
   follow `fork` and `clone`. When a program must be looked at on MyOS
   itself and the kernel's own log is not enough. A traced process's
-  `execve` of a set-user-ID or set-group-ID program (VIEW-16) gains
+  `execve` of a set-user-ID or set-group-ID program gains
   nothing unless the tracer has `CAP_SYS_PTRACE`, as Linux's
   `LSM_UNSAFE_PTRACE` and `ptracer_capable` (`cred.exec`'s `nosuid`).
 - [ ] **PROG-36 A dump of a .NET process**: `createdump` (what
@@ -2388,7 +2355,7 @@ Next free id: PROG-50
   directory has `stat`, `status`, `cmdline` and the like only:
   `procfs_core.zig`, `OTHERS_ENTRIES`), after `PTRACE_ATTACH` to each
   thread and `prctl(PR_SET_PTRACER)` in the one that asks for it. The
-  program that was to be dumped goes on as on Linux. Found 2026-12-09,
+  program that was to be dumped goes on as on Linux. It is
   the one thing .NET asked for on the installed Debian and did not get
   ([development](development.md#net-on-the-installed-debian)). When a
   .NET program must be looked at after it crashed on MyOS.
@@ -2403,8 +2370,7 @@ Next free id: PROG-50
   descriptor (`pos`, `flags`, `mnt_id`, `ino`, and what its kind adds);
   a pidfd's says `Pid:` and `NSpid:` (-1 once the process was
   collected), which glibc's `pidfd_getpid` reads (`EBADF` without the
-  file, so a program that asks gets no answer). Found with pidfds
-  (2026-12-13); when a program asks.
+  file, so a program that asks gets no answer). When a program asks.
 - [ ] **PROG-43 `pidfd_send_signal` through a `/proc/<pid>` directory**:
   Linux takes a descriptor of a process's directory in `/proc` as well
   as a pidfd (`pidfd_to_pid`); here it is `EBADF`, as for any
@@ -2421,8 +2387,8 @@ Next free id: PROG-50
   (`process.signalPidInfo`; `/proc/<pid>` shows it too). A pidfd
   already counts a process that has ended with nobody left to collect
   it as gone (`pidfd.zig`); `kill` could ask the same, minding the
-  processes the kernel starts, which have no parent. Found with pidfds
-  (2026-12-13); when a program meets it.
+  processes the kernel starts, which have no parent. When a program
+  meets it.
 
 *Ideas, not plans* (the native ABI is Linux's, and there is one of it)
 
@@ -2439,7 +2405,7 @@ Next free id: PROG-50
 
 Next free id: HW-16
 
-*Planned* (the first boot on a real machine; decided 2026-12-01)
+*Planned* (the first boot on a real machine)
 
 - [ ] **HW-1 A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
   `r8169` drives it), under the same interface as virtio-net and the
@@ -2458,7 +2424,7 @@ Next free id: HW-16
     *Done when*: the machine reaches the shell from the ISO, the suite's
     cases that can run there have run, and every failure is a task.
 - [ ] **HW-3 Wi-Fi**: a machine with no cable must reach the network, or it
-  can install nothing. Decided 2026-12-07: planned (it was not). Three
+  can install nothing. Three
   parts, a stack of their own: the 802.11 layer (stations first:
   scanning, authentication and association, the 4-way handshake's keys,
   CCMP and GCMP, rate control, power save); Linux's `nl80211` over
@@ -2471,15 +2437,14 @@ Next free id: HW-16
   it in CI (Linux has `mac80211_hwsim`; a virtual radio of MyOS's own
   under the same layer), the regulatory domain, and whether the driver
   is in the kernel or a process as the GPU's will be.
-  - Decided 2026-12-07: after the first compositor runs (the minimal
-    ISO and the first desktop come first, in QEMU and on machines with
-    a cable), and before the desktop ISO is given out for laptops.
-  - Decided 2026-12-08: the research ends with my yes or no
-    before any of it is built. Linux's `rtw89` is among its
-    largest wireless drivers; the research says how large a driver of
-    MyOS's own is, and what the other ways cost (a card whose firmware
-    does more, a USB adapter, Linux's driver run behind a layer of its
-    kernel's interfaces as FreeBSD's LinuxKPI does).
+  - The research ends with my yes or no before any of it is built.
+    Linux's `rtw89` is among its largest wireless drivers; the research
+    says how large a driver of MyOS's own is, and what the other ways
+    cost (a card whose firmware does more, a USB adapter, Linux's
+    driver run behind a layer of its kernel's interfaces as FreeBSD's
+    LinuxKPI does).
+  - It comes after the first compositor runs (in QEMU and on machines
+    with a cable) and before the desktop ISO is given out for laptops.
   - *Needs* HW-2. Generic netlink and its `nl80211` family are this
     task's own (NET-18 has the families nothing plans yet). *Done
     when*: the research is written and its tasks stand here in this
@@ -2489,10 +2454,10 @@ Next free id: HW-16
   transfers and the mass-storage class, SCSI's few commands over it):
   NVMe is the only storage driver. Both under the block interface NVMe
   is under, each a binary of its own through the driver interface.
-  - Decided 2026-12-07: planned. People's machines have SATA disks,
-    and an ISO is written to a USB stick; `myos-install` writes NVMe
-    disks only until this is there. (It does not read the stick: the
-    image comes from the boot loader's modules in memory, HW-13.)
+  People's machines have SATA disks, and an ISO is written to a USB
+  stick; `myos-install` writes NVMe disks only until this is there. (It
+  does not read the stick: the image comes from the boot loader's
+  modules in memory, HW-13.)
   - *Done when*: the storage cases pass on QEMU's AHCI disk and on its
     USB stick as they do on NVMe, MyOS installs onto the one from the
     other, and a disk pulled out while in use gives `EIO`, not a hang.
@@ -2509,9 +2474,6 @@ Next free id: HW-16
   `limine.conf`, or for GRUB a chainload of Limine's EFI program with
   MyOS's entry (GRUB cannot start a kernel of Limine's protocol
   itself). Nothing of the other system changed but that entry.
-  - Decided 2026-12-10: planned (it was "a whole disk only").
-  - It takes in what stood here as PROG-22 (MyOS installed beside
-    another system, from Programs' When needed).
   - *Needs* HW-2. *Done when*: on a QEMU disk with a Debian install on
     GRUB, and on one with Limine, MyOS is installed into free space,
     both systems start from the boot loader's menu, and every byte of
@@ -2594,7 +2556,7 @@ Next free id: HW-16
 
 ## Testing, CI and observability
 
-Next free id: TEST-20
+Next free id: TEST-28
 
 *Planned*
 
@@ -2630,7 +2592,7 @@ Next free id: TEST-20
   samples at the tick, which is one timer 10 ms on, set again each time
   a CPU leaves its idle loop (`timer.arm(.running)`), so a load whose
   CPUs idle every few milliseconds is hardly sampled: 48 samples of the
-  5 seconds of dpkg's install (FS-102, 2026-12-10), where every call was
+  5 seconds of dpkg's install, where every call was
   then timed by hand. Sample on a timer of its own (the HPET or the
   APIC's, at Linux's `perf` default of 4000 a second), or keep the tick's
   phase across idle, in kernels built with `-Dbench`; measure that a
@@ -2642,9 +2604,7 @@ Next free id: TEST-20
   pools' pages with the free ones: `helpers.pagesBesidePools`; what its
   own CPU took: docs/testing.md, "a case counts what it owns"), wait
   for a condition, not a time, or give a bound the wait really has.
-  What is left (the timer, scheduler, clock, committer, NVMe, TLB,
-  polling, mutex, DHCP, link, flood and locking-model cases are done,
-  docs/testing.md, "A case and time"):
+  What is left:
   - *Times.* "UDP longer than a frame": one datagram through the host's
     echo and back, not sent again; one the host loses fails it, and
     sending it again would hide a fragment the stack got wrong now and
@@ -2666,8 +2626,7 @@ Next free id: TEST-20
     limits", "user faults kill only the process", "syscall return
     states" too): a heap user of the background moves the heap's bytes.
   - *Memory in a state.* "myfs: a file that is read has its pages in
-    the cache ...": counts its own file's object since 2026-12-10, but
-    still fails if the cache is at its limit and drops a clean page of
+    the cache ...": counts its own file's object, but still fails if the cache is at its limit and drops a clean page of
     it before the count.
 
 - [ ] **TEST-11 The `userland` scenario's apt that could not connect**:
@@ -2696,18 +2655,16 @@ Next free id: TEST-20
   frames (`net.pcap`) when that boot fails; a failed CI job uploads
   them as `userland-net-<mode>` (the pcap cut to the frames' headers).
   Then find the cause there.
-  One candidate is closed (2026-12-09, NET-21): a local port taken again
-  to the same peer within its TIME-WAIT, which QEMU's user networking
-  may answer with a reset; `connect` now walks the range per peer as
-  Linux does, so a port comes back to the same peer only after the whole
-  range. If it fails again, that is not why.
+  One candidate is ruled out: a local port taken again to the same peer
+  within its TIME-WAIT, which QEMU's user networking may answer with a
+  reset. `connect` walks the range per peer as Linux does, so a port
+  comes back to the same peer only after the whole range.
 
 - [ ] **TEST-1 Kernel cases that count every timer of the kernel**: `kernelStress`
   (check 7) and `timerChecks` (checks 1, 7, 13, 15, 17) compare
   `timer.pending()` with an earlier count, so another part's timer that
-  comes or goes meanwhile fails them, as it failed the wait-queue case
-  (fixed 2026-12-01 with `timer.pendingOf`). Count only their own timers
-  the same way.
+  comes or goes meanwhile fails them. Count only their own timers, as
+  the wait-queue case does with `timer.pendingOf`.
 - [ ] **TEST-2 What `check-frames` cannot see**: a function reached only through a
   pointer in a data table, and assembly that moves RSP by a computed
   amount. Or build with stack probes (`stack_check`), the fallback if a
@@ -2727,13 +2684,67 @@ Next free id: TEST-20
 - [ ] **TEST-9 The test image not held whole in memory**: the test
   kernel's image, with its fixtures (the .NET programs most of it), is
   208 MiB that the boot loader puts in memory, so the test machine has
-  512 MiB (384 until 2026-12-09, 256 before that) and each fixture
+  512 MiB and each fixture
   added takes from every case's room. The fixtures on the test disk, or
   the image as an EROFS volume read from the ISO, so that the machine's
   memory is what the cases need.
 - [ ] **TEST-6 CPU and memory usage statistics, scheduler tracing and kernel
   profiling** beyond `/proc/syscalls`, `/proc/lockstat`, `schedstat` and
-  the `-Dbench` profiler.
+  the `-Dbench` profiler. For tracing: a ring of events for each CPU,
+  cheap enough to leave on, dumped on demand and in a panic's report
+  ([research](research.md)).
+- [ ] **TEST-21 An install-like benchmark that runs without Debian**:
+  a benchmark in `tools/bench` with the shape of `dpkg`'s work (a file
+  unpacked as `.dpkg-new`, `fsync`, a `rename` into place, many
+  `execve`s) that `tools/bench/run.sh` runs on both guests, so the
+  install's speed is measured where there is no seed. The tasks judged
+  by the install (FS-105, FS-106) can be measured only with the seed
+  today. *Done when*: the benchmark is in the runs' results for MyOS
+  and Linux, and its ratio is near the install's own.
+- [ ] **TEST-22 The install of Debian measured against Linux again**:
+  Linux's side (the same 69 packages by the same `userland` program
+  over ext4: `dpkg`'s part 2.50 to 2.54 s) is of 2026-12-09 and was
+  not run again when MyOS's was last measured (2.76 to 2.90 s, 1.1
+  times); and the three steps of `userland install debian` together
+  (43 s with KVM, 2026-12-09) were never measured against
+  `debootstrap` on Linux
+  ([development](development.md#where-things-stand) has `dpkg`'s
+  part). *Done when*:
+  both sides are measured in one sitting and both figures are in
+  development.md.
+- [ ] **TEST-23 The benchmark as another user than 0, kept in the
+  tree**: every figure for a checked user's walk was made with a local
+  build of `tools/bench/bench.zig` that sets the filesystem user to
+  1000 around the timed part (`setfsuid`), and the profiles of one
+  walk with builds that loop one benchmark; neither is kept. *Done
+  when*: `tools/bench/run.sh` runs the storage benchmarks as user 1000
+  by an option, and one benchmark in a loop for the profile by
+  another.
+- [ ] **TEST-24 `native_seq_write` and `http_go` with one copy spread
+  too widely to compare**: one run of `native_seq_write` on myfs gives
+  34 to 161 µs a call across its five runs, and `http_go` with one
+  copy 11.8 to 42 µs (its fastest calls 7.8 to 8.0 µs).
+  Find what makes the spread (the
+  write-back's timing for the first, most likely), or mark the two in
+  the results as not comparable. *Done when*: each has a spread as the
+  other benchmarks', or the results say they have none to compare by.
+- [ ] **TEST-25 CI's Debug `others` job, measured with `userland`'s
+  boots under KVM**: the job's time with those boots was written as an
+  expectation (about 10 minutes, just under 7 without them), never as
+  a measurement. *Done when*: the figure of a CI run is in
+  [testing](testing.md), or the line is gone.
+- [ ] **TEST-26 `.vscode/launch.json`'s comment on test programs'
+  symbols**: it says to add a `target modules add` line for every test
+  program; all are linked at `0x400000`, so several lines give
+  overlapping symbols ([debugging](debugging.md)). *Done when*: the
+  comment says one program at a time.
+- [ ] **TEST-27 A model checked against the code it describes**: the
+  models in `tests/models/` name the functions they describe, and
+  keeping the two in step is by hand
+  ([research](research.md)). A candidate only: a check that fails when
+  a function a model names changes without the model (a hash of the
+  named functions' text kept beside each model, say). When a model is
+  found to have fallen behind its code.
 
 ---
 
@@ -2741,19 +2752,11 @@ Next free id: TEST-20
 
 Next free id: DESK-34
 
-As decided on 2026-12-01 ([research](research.md#graphics-and-the-desktop)):
-Wayland is the only display protocol, MyOS's own programs included;
-Debian's compositors run first, unmodified, and a compositor of MyOS's own
-in Zig follows; QEMU's virtio-gpu is driven in the kernel and real GPUs
-by drivers that are processes; NVIDIA's (Turing on) is the first real
-GPU. Not goals for now: KDE Plasma and GNOME as desktops (their
-programs run as programs), X11 window managers (X11 programs run through
-Xwayland).
+What the desktop is to be is in
+[decisions](decisions.md#the-desktop-as-decided-2026-12-01).
 
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
-
-*Groundwork* (with the profiles)
 
 *A first desktop, without a GPU*
 
@@ -2762,24 +2765,22 @@ them, and a graphical terminal runs.
   and devices coming and going announced as Linux does (a
   `NETLINK_KOBJECT_UEVENT` socket, the `uevent` files; this takes that
   family out of NET-18).
-  - To research again (2026-12-07): `libudev-zero` was chosen before
+  - To research first: `libudev-zero` was chosen before
     `apt` owned the tree. Debian's wlroots and libinput bring systemd's
     own `libudev1` as a dependency, a library put in its place is a
     file of nobody's in a tree `dpkg` keeps, and libinput reads
     properties that `udevd` writes. Find out whether Debian has
     `libudev-zero` at all, whether its `udevd` runs with no systemd
     beside it, and what each asks of the kernel; then decide.
-  - Changed 2026-12-08: it no longer waits for the profiles (VIEW-1
-    comes after the first desktop): the compositor is started as user 0
-    with no profile, and is given its devices through one when there
-    are profiles.
+  - The compositor is started as user 0 with no profile, and is given
+    its devices through one when there are profiles (VIEW-1).
   - *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.
 - [ ] **DESK-23 evtest and libinput on the event devices**, unmodified: the
-  kernel side is done (`kernel/input/`, in [decisions](decisions.md)):
-  Linux's `EVIOC*` requests, reads, `poll`, the `/sys` directories. What
+  kernel side is there (`kernel/input/`,
+  [decisions](decisions.md#input-devices-are-evdev)). What
   is left is running Debian's own programs on it: `evtest` from the
   tree `apt` installs, on the `input` scenario's devices (PS/2, virtio,
   and the `usb` scenario's), and `libinput debug-events`, which takes
@@ -2795,8 +2796,6 @@ them, and a graphical terminal runs.
   pinned for CI as the seed is (`tools/seed/`); it becomes the desktop ISO's
   seed (PROG-11). What any of their install scripts needs of the kernel
   is fixed here.
-  - Changed 2026-12-07: it was to be fetched by hand as the C library
-    was (`tools/add-glibc/`), before Debian's tree came through `apt`.
   - *Needs* PROG-1. *Done when*: `apt install` of the list ends well
     in QEMU, `dpkg --audit` finds nothing, and `foot --version` and
     `sway --version` run.
@@ -2811,13 +2810,12 @@ them, and a graphical terminal runs.
   - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
     (GTK3 on X11) show and take keys under the compositor, in a screen
     dump; what X11 asks that Wayland's programs did not (System V
-    shared memory for `MIT-SHM`, there since 2026-12-13; abstract
-    sockets) is built or is a task.
+    shared memory for `MIT-SHM`, which is there; abstract sockets) is
+    built or is a task.
 - [ ] **DESK-8 D-Bus**, unmodified: the system bus and a session's bus
   (`dbus-daemon` or `dbus-broker`, whichever Debian's packages bring).
   DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the
-  other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`
-  (NET-19).
+  other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`.
   - *Needs* PROG-1. *Done when*: both buses start, `busctl` or
     `dbus-send` lists and calls a service on each, a service is
     started by a call to its name (activation), and a peer's user is
@@ -2934,7 +2932,7 @@ them, and a graphical terminal runs.
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
   machine with such a card to test on.
-  - Decided 2026-12-08: research first, ending with my yes or no,
+  - Research first, ending with my yes or no,
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
@@ -3021,7 +3019,7 @@ them, and a graphical terminal runs.
 - A task meant to make something faster, or one that changes a path a
   benchmark covers (the I/O core, the page cache, the filesystems, the
   scheduler, the network stack, locks), is measured before and after with
-  `tools/bench/run.sh --save` on an idle machine: the numbers go into
-  [development](development.md#measured-against-linux) and the PR, and
-  what got worse by more than 10 % is explained or is a task (decided
-  2026-12-01).
+  `tools/bench/run.sh --save` on an idle machine: the numbers before
+  and after go into the PR, the figure as it now stands into
+  [development](development.md#where-things-stand), and what got worse
+  by more than 10 % is explained or is a task.

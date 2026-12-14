@@ -1,6 +1,6 @@
 //! virtio-net over PCI, the modern interface (virtio 1.x): the network
 //! card QEMU and KVM give a guest without emulating real hardware
-//! register by register (`docs/design-beyond-linux.md`, section 3).
+//! register by register (`docs/decisions.md`, "The cards").
 //!
 //! The device's registers are in its BARs, found through its vendor
 //! capabilities (common configuration, notification, the device's own

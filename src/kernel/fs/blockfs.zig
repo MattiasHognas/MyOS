@@ -486,7 +486,7 @@ pub const Cached = struct {
     /// cache. Anything else written to the device and not yet written
     /// back goes with it, with Force Unit Access too: in a commit, the
     /// blocks of the changes it lets in while it waits for the device
-    /// (`docs/filesystem.md`, "Changes while a commit flushes"), so the
+    /// (`docs/persistence.md`, "Changes while a commit flushes"), so the
     /// commit's wait grows with what other writers wrote meanwhile.
     fn devWriteFua(ctx: *anyopaque, lba: u64, _: u32, data: []const u8) blk.Error!void {
         const c = of(ctx);

@@ -1,7 +1,7 @@
 //! The user/kernel ABI: syscall numbers, error numbers and flags.
 //!
 //! MyOS's native syscall ABI is Linux's x86-64 ABI, so everything here has
-//! Linux's values, except the private syscalls at `PRIVATE_BASE`. The kernel
+//! Linux's values, except MyOS's own calls, numbered from 1024. The kernel
 //! and the user-space runtime (`tests/user/lib.zig`, as the module `abi`) both
 //! import this file, so the two cannot drift apart. It has no dependencies
 //! and is tested on the host. `docs/syscalls.md` describes the calls.
@@ -484,15 +484,11 @@ pub const Sys = struct {
     /// process pass a memory barrier.
     pub const membarrier = 324;
 
-    /// The first number of MyOS's early private calls, far above Linux's
-    /// range (under 500) and below the x32 bit (0x4000_0000). Both were
-    /// replaced by Linux's calls; MyOS's own calls today are the ones
-    /// above from 1024 (`myos_view` and the rest).
+    /// A base far above Linux's range (under 500) and below the x32 bit
+    /// (0x4000_0000). No call of the kernel's is numbered from it: MyOS's
+    /// own calls are the ones above from 1024 (`myos_view` and the rest).
+    /// The test kernel answers a few of its own from + 0x100.
     pub const PRIVATE_BASE = 0x4D59_00; // "MY"
-    // PRIVATE_BASE + 0 was `myos_getchar` (keys come through `read` on
-    // descriptor 0 now), + 1 `myos_run` (programs are started with `fork`
-    // and `execve`). The numbers stay unused. The test kernel answers a
-    // few above + 0x100 of its own.
 };
 
 /// Error numbers. A failing syscall returns the negated value in RAX.

@@ -384,6 +384,12 @@ pub fn identOf(fs: *const Fs) usize {
     return @intFromPtr(fs.ident orelse fs.ctx);
 }
 
+/// How `dirIdOf` lays an id out: bit 63 clear (that is a mount's own id),
+/// bit 62 set (apart from the cache's own ids, which count from 1), the
+/// mount's id without its top bit in the 22 bits below, and the
+/// filesystem's handle of the directory in the low 40. An overlay's
+/// handle fits those 40: its layer's index above the layer's own handle
+/// of 38 bits (`overlay.HANDLE_SHIFT`).
 const DIR_ID_HANDLE_BITS = 40;
 const DIR_ID_MOUNT_BITS = 22;
 

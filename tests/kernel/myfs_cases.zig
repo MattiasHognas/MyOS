@@ -1389,8 +1389,8 @@ fn nvmeMounted() u32 {
     return 0;
 }
 
-// Readers and changes at once (`docs/filesystem.md`, "Locking in the
-// kernel")
+// Readers and changes at once (`docs/locking.md`, "The locks of a
+// myfs volume")
 
 const KEPT = 48;
 const ROUNDS = 150;

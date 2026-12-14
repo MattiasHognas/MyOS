@@ -48,10 +48,9 @@ pub const MAX_STACKS = 4096;
 
 /// `record` warns when a stack was used beyond this many bytes, and the
 /// test runs fail past it (`MYOS_STACK_PEAK`): 12 KiB of the 16. The
-/// deepest paths of the Debug test runs reach about 10 KiB (measured
-/// 2026-12-06 with `-Dstack-probe`, docs/testing.md: the `execve` of a
-/// program with an interpreter -- the lookup of the interpreter's path
-/// and the name cache's insert of it under a spinlock); an interrupt
+/// deepest paths of the Debug test runs reach a little over 10 KiB
+/// (docs/testing.md, "How deep the stacks go", says which they are and
+/// where the peak stands); an interrupt
 /// that preempts a thread there adds about a kilobyte (the switch is
 /// made on the thread's stack). More than this limit is new depth, to be
 /// found (`-Dstack-probe`) and taken out before it adds up: 12 KiB

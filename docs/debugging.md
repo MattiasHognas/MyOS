@@ -18,8 +18,9 @@ Choose how much is printed at build time:
 | --- | --- |
 | `-Dlog-level=err\|warn\|info\|debug` | Messages above the level are compiled out. Default: `debug` for Debug builds, `info` otherwise. |
 | `-Dalloc-debug=true` | Log every kernel heap allocation and free (`debug(heap): ...`). Needs `-Dlog-level=debug`. |
-| `-Dstack-usage=true\|false` | Measure how much of each kernel stack gets used and warn (`warn(kstack): thread N used ...`) when a thread went past 10 of its 16 KiB. Default: on in Debug builds, off otherwise. |
+| `-Dstack-usage=true\|false` | Measure how much of each kernel stack gets used and warn (`warn(kstack): thread N used ...`) when a thread went past 12 of its 16 KiB (`kstack.WARN_BYTES`). Default: on in Debug builds, off otherwise. |
 | `-Dstack-probe=true` | Build the test kernel with every function measuring how deep its kernel stack is (`src/kernel/stack_probe.zig`), and print, at the end of a test run, the deepest paths per system call (and per test case, kernel thread, interrupt stack) with each frame's depth and size: where a stack's depth comes from. Slower; for finding paths, not for the suite's numbers. Default: off. |
+| `-Dpoison=true\|false` | Fill freed heap memory and freed pages with a pattern and check it when they are handed out again, so a write after a free panics and names the byte ([testing](testing.md#poisoned-memory-and-what-it-costs-under-the-emulator)). Default: on in Debug builds, off otherwise; always on in the test kernel. |
 | `-Dassertions=false` | Compile out the subsystem assertions (`kernel/debug/assert.zig`). Default: on, in every build mode. |
 
 In code, use a scoped logger: `const log = std.log.scoped(.my_subsystem);`,
@@ -211,7 +212,7 @@ scripts/test-qemu.sh tests_kvm`, then `target remote :1234`.
 2. Start QEMU paused, with a GDB server on `localhost:1234`:
 
    ```bash
-   scripts/run-qemu.sh --gdb          # add --bios for legacy BIOS boot, --no-kvm for TCG
+   scripts/run-qemu.sh --gdb          # add --bios for legacy BIOS boot, --no-kvm for TCG, --smp N for N CPUs
    ```
 
 3. In another terminal, attach GDB. `scripts/kernel.gdb` loads the kernel
@@ -277,8 +278,7 @@ task's terminal.
   as kernel breakpoints. The test programs are all linked at `0x400000`
   (`build.zig`), so the debugger can have the symbols of one of them at a
   time: change the `target modules add` line in `.vscode/launch.json` to
-  the one you are after (the comment there, which says to add a line for
-  every program, would give overlapping symbols).
+  the one you are after.
 - User programs keep their symbols and debug info in Debug builds only
   (`strip` in `build.zig`), so this needs the default `scripts/build.sh` build.
 - Stepping over a syscall does not follow it
