@@ -671,6 +671,20 @@ A decision that is changed is changed here too, with the date and why.
     this), and a file's bits move nothing. A count for each filesystem
     would need a filesystem laid over others to say whose a directory
     is; not done until a measurement asks for it.
+  - The directory a `..` from a held one leads to is reached by no
+    name either, and has no cell (2026-12-14): it has an entry in the
+    cache of names as any directory has, under the directory above it,
+    and a checked walk that starts there looks in that entry and keeps
+    there what it asks (`vfs.aboveWords`). The other way was a cell in
+    its node of the tree of held directories; a node is moved and freed
+    by renames and releases beside a walk, which would hold a pointer
+    into it, and an entry is found by an id made of the mount and the
+    handle, with nothing to outlive and nothing new to make wrong: the
+    entry is the directory's if it has its id and handle, whatever its
+    path is by then. The walk's start carries the id the entry is under
+    (`vfs.From.under`) and is no larger for it (its length is 32 bits).
+    Where the entry has left the cache the filesystem is asked, as
+    before (FS-157).
   - What is kept is a read of memory without a lock, so it is written
     so that a reader takes the two words as one writer left them, and
     the count is read after them: a walk beside a change is decided by

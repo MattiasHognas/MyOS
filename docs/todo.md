@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105, FS-151)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -224,7 +224,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-154
+Next free id: FS-159
 
 *Planned*
 
@@ -422,32 +422,46 @@ Next free id: FS-154
     by the change, through every mount the file is seen by. And an
     entry is 64 bytes with no room left: what `stat` says is some 80
     bytes more, beside the entry, for the files that were asked.
-- [ ] **FS-151 The directory a `..` leads to, searched by what is
-  kept**: a path from a held directory that goes up by `..` starts at
-  the directory above it, by that one's handle from the tree of held
-  directories (`vfs.Above`). The walk comes to it by no name, and
-  nothing is kept of its bits and owner for such a start (`From.attrs`
-  is null there: `cellOf` finds no cell, and `keepAttrs` no entry), so a
-  walk that is checked asks its filesystem for them every time, though
-  the directory has an entry in the cache of names with the two words
-  in it. What is left of FS-130, whose other half, the directory a name
-  is made or removed in, is done (2026-12-14,
-  [decisions](decisions.md#storage)). `Above.of` has what finds that
-  entry: the handle of the directory above (`handles[level - 1]`, so
-  its id) and the name (the last of the text it cuts). Either the walk
-  begins a name higher and comes to the directory by a look in the
-  cache, as it comes to any (`Walk.kept` reads the words, and what is
-  asked is kept with the entry), or the directory's node in the tree
-  has a cell (`dirattrs.Cell`), which then must outlive a walk beside a
-  move of the node. Where: `Above.of`, `Walk.beginFrom`, `cellOf`
-  (`vfs.zig`), `dirs.Node`. *Done when*: a second `stat("../x")` from a
-  held directory as a checked user asks no filesystem for a
-  directory's bits (counted in a host test), a `chmod` of that
-  directory is seen by the next such walk, and such a `stat` is
-  measured before and after as user 0 and as user 1000.
 
 *When needed*
 
+- [ ] **FS-157 The directory a `..` leads to, when its entry has left
+  the cache of names**: a checked walk that starts at the directory a
+  `..` from a held one leads to reads that directory's bits from its
+  entry in the cache of names, and keeps there what it asked
+  (`vfs.aboveWords`, `keepAttrs`; FS-151, 2026-12-14). The entry is
+  there while some walk came to the directory by its name; once it is
+  evicted, nothing makes it again but such a walk, and until then each
+  `stat("../x")` asks the filesystem for the directory's bits, as all
+  did before. The walk cannot make the entry from what the tree of
+  held directories says alone: an entry also says whether the
+  directory is a lower layer's (`names_core.Found.lower`), which only
+  its filesystem knows. Either the walk asks the filesystem for the
+  name on a miss and keeps the answer (a look more, off the frames
+  that are under a filesystem), or a held directory's node keeps its
+  entries from being evicted. Where: `aboveWords` (`vfs.zig`),
+  `names_core.zig`. *Done when*: with the cache of names emptied, a
+  second `stat("../x")` from a held directory as a checked user asks
+  no filesystem for a directory's bits (a host test), or a measurement
+  shows the entries are never gone where it matters.
+- [ ] **FS-158 `..` from a held directory of an EROFS volume, walked
+  from its parent**: a held directory is in the tree of held
+  directories only where its filesystem says the handle of its own
+  directory (`vfs.Fs.root`, asked by `holdDir` before `holdInTree`).
+  EROFS has handles that last (`dirs_last`, the inode's number and
+  one) and names none for its root, so a directory of an EROFS volume
+  goes by its text, and a path that leaves it by `..` is walked from
+  the root of everything, each name a look in the cache and each
+  directory searched again. Measured 2026-12-14 with `stat_up` of
+  `tools/bench` (`stat("../x")` from an open directory four names
+  deep): 416 ns as user 0 and 485 as user 1000 on EROFS, where myfs
+  takes 288 and 319 ([development](development.md#permissions)). A
+  userland's lower layer is EROFS, but under the overlay, which has
+  handles of its own: this is the volume mounted alone. Where:
+  `erofsfs.zig` (the `vfs.Fs` it gives), `vfs.holdDir`. *Done when*:
+  `..` from a directory of an EROFS volume starts at the directory
+  above (a host or kernel case counting the names asked), and
+  `erofs_stat_up` is measured before and after.
 - [ ] **FS-152 What a walk that is not checked still asks of a
   directory**: a new file's group, and whether a new directory is
   set-group-ID, are the directory's (`syscall.madeBy`, `cred.made`),

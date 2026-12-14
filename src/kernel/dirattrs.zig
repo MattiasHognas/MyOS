@@ -4,7 +4,10 @@
 //! and asks no filesystem: in the directory's entry in the cache of names
 //! (`names_core.zig`), and, for the two directories a walk comes to by
 //! no name, in a cell of its own (`Cell`): a mount's own directory
-//! (`vfs.zig`'s `root_attrs`) and a held one (`dirs.Dir.attrs`).
+//! (`vfs.zig`'s `root_attrs`) and a held one (`dirs.Dir.attrs`). (A third
+//! it comes to by no name, the directory a `..` from a held one leads
+//! to, has its entry in the cache of names, and the walk looks there:
+//! `vfs.aboveWords`.)
 //!
 //! **Two words.** The bits and when they were read are one word (`word`:
 //! the 12 bits, and above them the stamp), the owner and group another

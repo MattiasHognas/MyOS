@@ -1463,11 +1463,29 @@ fn opWalk(_: usize, _: usize) ?u64 {
     return n;
 }
 
+/// `stat("../x")` from an open directory of the tree, the names next to
+/// it in turn: a path that leaves the directory it is given from by
+/// `..`, and is walked from the directory above.
+fn opStatUp(_: usize, _: usize) ?u64 {
+    const fd = fsOpen(FS_DIR ++ "/tree/D00/E00", .{ .ACCMODE = .RDONLY, .DIRECTORY = true }) orelse return null;
+    defer _ = linux.close(fd);
+    var buf: [16]u8 = undefined;
+    var ops: u64 = 0;
+    while (ops < LOOKUP_OPS) : (ops += 1) {
+        const path = (std.mem.printSentinel(&buf, "../E{d:0>2}", .{ops % TREE_FAN}, 0) catch unreachable).ptr;
+        const t0 = rdtsc();
+        _ = fsStat(fd, path, null) orelse return null;
+        tailFrom(t0);
+        if (ops % 256 == 255 and pastDeadline()) return ops + 1;
+    }
+    return ops;
+}
+
 /// The names of the storage benchmarks, without the volume's label.
 const fs_names = [_][]const u8{
     "seq_write", "seq_read", "seq_read_cold", "rand_read",   "rand_read_cold", "rand_write",     "rand_write_cold", "fsync_append",
     "create",    "stat",     "unlink",        "lookup",      "lookup_cold",    "tree_walk_cold", "tree_walk",       "rename",
-    "link",      "ls_bin",   "ls_lib",        "ls_bin_cold", "ls_lib_cold",
+    "link",      "ls_bin",   "ls_lib",        "ls_bin_cold", "ls_lib_cold",    "stat_up",
 };
 
 /// Whether any benchmark of `label` is selected.
@@ -1562,6 +1580,7 @@ fn storageSet(cpus: usize) void {
     fsBench("lookup_cold", 1, prepBigCold, opLookupCold);
     fsBench("tree_walk_cold", 1, prepTreeCold, opWalk);
     fsBench("tree_walk", 1, prepTree, opWalk);
+    fsBench("stat_up", 1, prepTree, opStatUp);
 }
 
 // An overlay: a writable filesystem laid over a read-only one.
