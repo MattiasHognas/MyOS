@@ -1232,6 +1232,69 @@ A decision that is changed is changed here too, with the date and why.
   the view hides at another place. A view may take the kernel's own
   mounts (`/proc`, `/sys`, `/dev`, `/tmp`) out of its table, as a
   container does on Linux; the machine's table keeps them.
+- **A bind is a mount of its own, made of another: a slot whose
+  filesystem is the other's, or a directory of it** (2026-12-14).
+  `mount` with `MS_BIND` fills a slot of the VFS's table with the
+  source mount's filesystem (all of it), or with a directory of it
+  (`subtree.zig`), and puts it in the caller's table (`vfs.bind`). So
+  a walk reads a bind as it reads any mount, and nothing was added to
+  its path (measured, development.md); the mount it was made of is
+  kept while the bind is, also out of every table. A bind of a
+  directory holds the directory as an open one is held (`dirs.zig`),
+  so it shows it wherever it is renamed to, and nothing once it is
+  removed, as Linux's does by its dentry. Chosen over an entry of the
+  table that names a path of another mount, resolved by the walk:
+  every walk would have looked for one. What it costs: each slot has
+  its own names in the cache, so the mounts of one filesystem tell
+  each other of every changed name (`vfs.kinBegin`, `kinEnd`: a count
+  in each while a change is under way, and the name's entry removed
+  in each that shows it), which a filesystem mounted once never pays;
+  a slot of the 32 for each bind (VIEW-30); and the limits of
+  VIEW-42, VIEW-43, VIEW-45 and VIEW-46 (no file on a file, no mount
+  over a mount point, a bind not busy by its open files, a bind's
+  lookups by a path put together).
+  - **A bind has the flags of the mount its source is in; the call's
+    are not looked at.** That is Linux (`clone_mnt` copies the
+    source's flags, and `mount --bind -o ro` is two calls, the second
+    with `MS_REMOUNT | MS_BIND`). The plan first said a bind takes
+    them as its flags say; I kept Linux's, since `mount(8)` and
+    `bwrap` make the second call anyway, and a program that passes
+    `MS_RDONLY` with `MS_BIND` alone gets a writable bind on Linux
+    too.
+  - **`MS_REMOUNT | MS_BIND` writes the mount's flags in place** where
+    only the caller's table holds the mount (one atomic store, read by
+    the next call and by files already open through it), and gives
+    the caller's table a mount of its own at the same place where
+    another table holds it too. **`MS_MOVE` is a bind of all of the
+    mount at the new place**, the old one out of the table and kept
+    out of sight; the directories held through it are moved over to
+    the new one (`dirs.rehomed`), so a working directory in a moved
+    mount says its new path and stays held.
+  - **Every table is private, and `MS_SHARED` succeeds all the same.**
+    No mount made in one table shows in another, so `MS_PRIVATE` and
+    `MS_SLAVE` (with or without `MS_REC`) ask for what is there, and
+    `MS_UNBINDABLE` is taken and not kept. `MS_SHARED` asks for what
+    is not there (mounts that spread to the tables copied from this
+    one). An init system asks it of `/` at boot (`systemd`), and a
+    caller that unshares after makes its mounts private first, so
+    what each sees is the same as with it; refusing would only turn
+    them away. `EINVAL` as Linux's for more than one of them, for another
+    flag beside them and for what is no mount point.
+  - **`unshare(CLONE_NEWNS)` makes a view that differs from the old
+    one by its mount table alone** (`view.unshared`, `View.plain`):
+    tables belong to views, so a table of one's own is a view of
+    one's own, with the paths, users, names and moves of the old one,
+    which confines nothing (`view.limitOf`: what asks whether a
+    process is in a view looks past it). `clone` with `CLONE_NEWNS`
+    gives the child one. Both want `CAP_SYS_ADMIN`, as Linux. Chosen
+    over making the caller's own view's table its own
+    (`view.ownTable`), which every process of that view would have
+    seen change.
+  - **A filesystem is not made read-only by `MS_REMOUNT`** (VIEW-44):
+    nothing here stops a filesystem's writers and writes out what it
+    holds while it stays mounted, and a remount that only said yes
+    would let `fsck` run on a volume being written. `EBUSY`, which is
+    what Linux says when it cannot make one read-only now.
 - **A view that moves is pairs of a path shown and the path it is, and
   the paths stay the ones they are inside the kernel** (2026-12-07): a
   shown path goes by the pair whose shown path is the longest at or above

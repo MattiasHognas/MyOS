@@ -1119,6 +1119,23 @@ mounted or unmounted, else the one it was made in, or the machine's
 (`mounttable.zig`, [decisions](decisions.md)); `/proc`'s files and directories are numbered by their
 handles (`procfs_core.Handle`).
 
+**A directory mounted at another place** (`mount` with `MS_BIND`,
+`vfs.bind`) is a mount of its own in the caller's table: its filesystem
+is the filesystem of the mount the directory is in, or that directory
+of it (`subtree.zig`), held as an open directory is, so the bind shows
+it wherever it is renamed to and nothing once it is removed. It has
+the device of the mount it was made of, as on Linux (`stat` of a file
+says the same through either), its own flags (`MS_REMOUNT | MS_BIND`
+changes them), and `mountinfo` says the directory it shows (the fourth
+field, a bind's root). The mount it was made of is kept while it is,
+out of its table too. A name changed through one mount of a
+filesystem is forgotten in the others (each mount has its own names in
+the cache; `vfs.kinEnd`). `MS_MOVE` (`vfs.moveMount`) makes such a mount
+of all of the moved one at the new place and takes the old one out of
+the table; the directories held through it follow. What is not there:
+a file on a file, a mount over a mount point (VIEW-42, VIEW-43 in the
+[todo](todo.md)).
+
 **Inode numbers that are no addresses.** No inode number is where a
 file is in the kernel's memory: `stat` and `getdents64` show it to every
 program, and an address of the kernel's would undo its randomization

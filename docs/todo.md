@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-56, FS-57, FS-130)
 - Linux's credentials, whole and enforced (VIEW-23, VIEW-24)
-- A mount table for each view (VIEW-12, VIEW-28, VIEW-31, VIEW-13)
+- A mount table for each view (VIEW-28, VIEW-31, VIEW-13)
 - The desktop's groundwork (DESK-32, DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -910,7 +910,9 @@ Next free id: FS-135
   image.
 - [ ] **FS-20 `umount2` as Linux's**: `EBUSY` for a working directory or an open
   directory on the volume (only open files make it busy today), and
-  `MNT_DETACH`.
+  `MNT_DETACH` for a mount that is no bind (a bind, and a mount that
+  was moved or remounted in one table, is detached since 2026-12-14:
+  `vfs.unbind`; any other is `EINVAL`).
 - [ ] **FS-21 FAT32: `EIO` for read errors** through `sendfile`,
   `copy_file_range` and `execve`, and for a damaged directory (a lookup
   says `ENOENT`, a listing ends).
@@ -1319,7 +1321,7 @@ Next free id: MEM-14
 
 ## Views, rights and profiles
 
-Next free id: VIEW-42
+Next free id: VIEW-49
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1394,10 +1396,17 @@ Linux) or the view's (said in one place).
   root mount below the new one (as Linux's, `put_old` a mount of the
   table), and `viewmoves.zig` goes with the commit that does this;
   `myos_view_move` becomes a call onto the table, or goes. The walk's
-  `moveIn` and `Allowed.moves` go with it; `/proc/self/mountinfo`
-  then says each entry's root within its filesystem (field 4, `/`
-  today).
-  - *Needs* VIEW-12 (a bind is what a moved directory is). *Done
+  `moveIn` and `Allowed.moves` go with it. A directory mounted at
+  another place is there since 2026-12-14 (`vfs.bind`: a mount of the
+  caller's table whose filesystem is a directory of another mount,
+  with its root said in `/proc/self/mountinfo`), `MS_MOVE`
+  (`vfs.moveMount`) and `umount2` with `MNT_DETACH` of such a mount
+  too: the table's root is to be such a mount, which `pivot_root`
+  puts at `/` and the old root below it. What a container's runtime
+  calls before `pivot_root` runs (`/test/binds`); its
+  `pivot_root(".", ".")` and `umount2(".", MNT_DETACH)` after are this
+  task's.
+  - *Done
     when*: the `moves`, `procmount` and `view` cases pass with no
     `viewmoves.zig`, `pivot_root(".", ".")` then `umount2(".",
     MNT_DETACH)` leaves the new root alone in the table, and
@@ -1411,28 +1420,6 @@ Linux) or the view's (said in one place).
   - *Needs* VIEW-28. *Done when*: two views each mount a `tmpfs` at one
     place, write a file there and see only their own; it is gone, its
     pages given back, when the view ends.
-- [ ] **VIEW-12 `mount` with `MS_BIND`, `MS_MOVE` and `MS_REMOUNT` on the
-  caller's table, and `unshare(CLONE_NEWNS)`**: what container runtimes
-  and `unshare -m` do before `pivot_root` (a bind of the new root onto
-  itself, `MS_PRIVATE` on `/`, a bind made read-only by a second
-  `mount` with `MS_REMOUNT|MS_BIND|MS_RDONLY`) is `EINVAL` today. A bind is an entry of the caller's table
-  (`mounttable.zig`) for a directory of a filesystem;
-  `unshare(CLONE_NEWNS)` and `clone` with it give the caller a table
-  of its own, a copy (what a view's first `mount` does,
-  `view.ownTable`; outside a view, a view made for it); the
-  propagation flags (`MS_PRIVATE`, `MS_SLAVE`, `MS_SHARED`, `MS_REC`)
-  are taken, and every table is private.
-  - Changed 2026-12-08: it was a move of the caller's view, with an
-    `unshare` that only said yes.
-  - Since 2026-12-14 each mount of a table keeps `MS_RDONLY`,
-    `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` (`vfs.MountFlags`), and
-    the calls refuse by them; `MS_REMOUNT` here changes them (one
-    mount's, in the caller's table only), and a bind takes them as its
-    flags say.
-  - *Done when*: `unshare -m` from util-linux and a
-    container runtime's root setup (bind, `pivot_root(".", ".")`,
-    `umount2(".", MNT_DETACH)`) run in QEMU, the binds are seen in the
-    caller's table only, and a bind made read-only refuses a write.
 - [ ] **VIEW-13 `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
   package's maintainer scripts in the tree it installs into by `chroot`,
   which is there (views that move); what is left is to see it work, with
@@ -1575,6 +1562,8 @@ Linux) or the view's (said in one place).
   `mountpoints.zig`, says a slot in a cache line for 32 of them; more
   need a second level, or a table of its own per view), with the walk
   as fast as it is with 32 (`native_lookup`, `overlay_lookup`).
+  A bind, a moved mount and a mount remounted in one table of two
+  each take a slot too (`vfs.bind`).
   - When a sandbox or a desktop session needs more than a dozen
     mounts of its own beside another's.
 - [ ] **VIEW-33 `umount` of a mount another table holds too, busy by the
@@ -1588,6 +1577,91 @@ Linux) or the view's (said in one place).
   once one of them unmounts it.
   - When a program meets it (a container's runtime unmounting what its
     host has busy).
+- [ ] **VIEW-42 A file mounted on a file**: `mount` with `MS_BIND` of
+  what is no directory is `EINVAL` (onto a directory `ENOTDIR`, as on
+  Linux); Linux binds a file, a device's node or a socket's name onto
+  a file. A mount point is a directory everywhere here (the walk goes
+  into a mount at a name and asks it for `/`; `subtree.zig` shows a
+  directory). To do: a mount whose root is a file (the walk ends at
+  the mount point with the file of the source, by its handle), listed
+  with its root in `mountinfo`.
+  - When a sandbox binds one (`bwrap --bind` of `/etc/resolv.conf`, a
+    container runtime's `/etc/hosts` and `/dev/null` over a file).
+- [ ] **VIEW-43 A mount on a mount point**: `mount` with `MS_BIND` or
+  `MS_MOVE` onto a directory that is a mount point of the caller's
+  table already is `EBUSY`, so a bind of a mount point onto itself
+  (`mount --bind / /`, `mount --rbind /sys /sys`) and a second mount
+  over a first are refused; Linux lays the new mount over the old one,
+  which shows again when the new one is unmounted. A table holds one
+  mount at a path (`vfs.sees` takes the longest path; two at one path
+  are not told apart). To do: an order among the mounts at one path
+  (the last made is walked into), kept by the table, and `umount2`
+  taking the top one.
+  - When a program does it (a container runtime that binds its root
+    onto itself where that root is a mount point already).
+- [ ] **VIEW-44 `MS_REMOUNT` of the filesystem: read-only and back, and
+  its options**: `mount` with `MS_REMOUNT` and without `MS_BIND` sets
+  the mount's own flags (`vfs.remountFlags`), but asking a filesystem
+  that takes changes to be read-only is `EBUSY`, and one that is
+  read-only stays so whatever is asked (as EROFS on Linux; myfs and
+  FAT32 mounted read-only would become writable there); the data
+  (`size=` of a tmpfs, FAT's `uid=`) is not read. Linux's `do_remount`
+  makes the superblock read-only once no file is open for writing
+  (`EBUSY` else) and what it holds is written out. To do: an
+  `Fs.remount` for myfs and FAT32 that refuses while a file is open
+  for writing or mapped shared and writable, commits or flushes, and
+  refuses writes from then on; and the way back.
+  - When a program needs it (`mount -o remount,ro /` before a
+    filesystem check or at shutdown by an init system).
+- [ ] **VIEW-45 A bind busy and found as Linux's mount is**: a bind is
+  unmounted while a file is open through it (its filesystem stays
+  while the mount it was made of does; a held directory or a working
+  directory does make it `EBUSY`), where Linux says `EBUSY`; a mount
+  two tables hold that one of them remounts (`MS_REMOUNT | MS_BIND`)
+  or moves becomes a mount of that table's own, and the directories
+  held and files open through the old one stay with it and its flags;
+  `rename` and `link` between two mounts of all of one filesystem at
+  paths of the same length go through, where Linux says `EXDEV`
+  (`vfs.renameOnce` tells mounts apart by their filesystem and the
+  length of their path). To do: with VIEW-33, the holds of a mount
+  counted per table and per mount, and the two names of a `rename`
+  compared by their mounts.
+  - When a program meets one of them.
+- [ ] **VIEW-46 A bind of a directory asked by handles, not by a path
+  put together**: a bind of a directory of a mount (`subtree.zig`
+  followed by `vfs.boundWhere`) asks its filesystem by the path of the
+  directory as it is now with the rest after it, so a name looked up
+  through the bind while the directory is being renamed elsewhere may
+  be `ENOENT` once (the path was the old one), and each call copies
+  the path; the mounts of one filesystem tell each other of a changed
+  name by translating its path into each mount (`vfs.kinForget`: 12
+  KiB taken for a moment at each change in a filesystem with binds;
+  without that memory those mounts keep no names from then on), and
+  a filesystem whose handles are used again (FAT32) keeps no names at
+  all while a bind of it is mounted. To do: the bind's root as a
+  handle the calls start from (`Fs.what_in`, `Name`), and one cache of
+  names for a filesystem however often it is mounted.
+  - With FS-52 (a file is an object, not its path), or when a profile
+    shows a bind's lookups.
+- [ ] **VIEW-47 A change of the mounts of one filesystem that waits
+  rather than spins**: making or taking away a bind closes every mount
+  of its filesystem to changes of names for a moment
+  (`vfs.closeKin`), and waits for the changes under way in them by
+  spinning; a change that waits long (a `rename` behind a slow device)
+  holds the CPU of whoever binds. To do: a wait that sleeps, or the
+  count of changes kept for the filesystem instead of each mount.
+  - When a profile or a stall shows it.
+- [ ] **VIEW-48 `unshare(CLONE_NEWNS)` by one thread of several**:
+  `unshare` with `CLONE_NEWNS`, `CLONE_FS` or `CLONE_FILES` is `EINVAL`
+  in a process with more than one thread; Linux gives the calling
+  thread alone a mount namespace, working directory or descriptor table
+  of its own (a Go program does it on a thread it keeps:
+  `runtime.LockOSThread`, then `unshare`). A view, the working
+  directory and the descriptors belong to the process here. To do: the
+  view and the working directory kept by the thread (as its
+  credentials are), a process's being its first thread's.
+  - When a program needs it (a container tool written in Go that does
+    not start a single-threaded helper first, as `runc` does).
 - [ ] **VIEW-36 `mprotect` adding `PROT_EXEC` to a file's mapping under
   a `noexec` mount**: `mmap` with `PROT_EXEC` of a file under a mount
   with `MS_NOEXEC` is `EPERM` (since 2026-12-14), but `mprotect` of a
@@ -1675,7 +1749,7 @@ Linux) or the view's (said in one place).
   ([beyond Linux](design-beyond-linux.md), section 2): what a process
   in one may reach stays inside its view, whatever its capabilities
   there. When the first package needs them, with VIEW-3.
-  - *Needs* VIEW-12. *Done when*: `bwrap --unshare-all` with a
+  - *Done when*: `bwrap --unshare-all` with a
     root of its own runs a program in QEMU as on Linux, and that
     program reaches nothing its starter's view does not have.
 

@@ -76,6 +76,7 @@ const perm = @import("permission.zig");
 const uts = @import("uts.zig");
 const fatfs = @import("fs/fatfs.zig");
 const fat32 = @import("fs/fat32.zig");
+const blockfs = @import("fs/blockfs.zig");
 const power = @import("../firmware/power.zig");
 const erofsfs = @import("fs/erofsfs.zig");
 const myfsfs = @import("fs/myfsfs.zig");
@@ -9331,12 +9332,22 @@ fn sysClone3(f: *const arch.Frame) u64 {
 /// `CLONE_DETACHED`. The child's copy of the table does not have it.
 fn newProcess(f: *const arch.Frame, args: proc.CloneArgs, exit_signal: u32, pidfd_at: u64) u64 {
     const C = proc.CLONE;
-    const known = C.VM | C.FS | C.VFORK | C.SETTLS | C.PARENT_SETTID | C.CHILD_SETTID | C.CHILD_CLEARTID | C.SYSVSEM | C.DETACHED | C.PIDFD;
+    const known = C.VM | C.FS | C.VFORK | C.SETTLS | C.PARENT_SETTID | C.CHILD_SETTID | C.CHILD_CLEARTID | C.SYSVSEM | C.DETACHED | C.PIDFD | C.NEWNS;
     if (args.flags & ~@as(u64, known) != 0) return err(.INVAL);
+    // `CLONE_NEWNS`: a mount table of its own for the new process, as
+    // `unshare` gives the caller (`EPERM` without `CAP_SYS_ADMIN`; not
+    // with `CLONE_FS`, as on Linux).
+    if (args.flags & C.NEWNS != 0) {
+        if (args.flags & C.FS != 0) return err(.INVAL);
+        if (mayMount()) |e| return e;
+    }
     if (exit_signal > abi.NSIG) return err(.INVAL);
     if (args.flags & C.PIDFD != 0 and args.flags & C.DETACHED != 0) return err(.INVAL);
     var with = args;
     var fd: usize = 0;
+    if (args.flags & C.NEWNS != 0) with.view = kview.unshared(viewNow()) catch return err(.NOMEM);
+    // (The new process holds it for itself.)
+    defer if (with.view) |v| kview.release(v);
     if (args.flags & C.PIDFD != 0) {
         const p = thread.current().process.?;
         const h = kpidfd.create() catch return err(.NOMEM);
@@ -10186,6 +10197,208 @@ noinline fn vfatOwners(data: u64, out: *fat32.Owners) ?u64 {
     return null;
 }
 
+/// `mount`: of a new filesystem (`sysMount`), or, with `MS_REMOUNT`,
+/// `MS_BIND`, `MS_MOVE` or a propagation flag, of a mount there is or of
+/// the caller's table (`mountChange`), which reads no type.
+fn mountCall(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
+    const asked = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
+    if (asked & abi.MS.CHANGES != 0) return mountChange(source_ptr, target_ptr, asked);
+    return sysMount(source_ptr, target_ptr, type_ptr, flags, data);
+}
+
+/// `mount` with `MS_REMOUNT`, `MS_BIND`, `MS_MOVE` or a propagation flag
+/// (`bits`, the magic number taken out): what is asked of a mount there
+/// is or of the caller's table, in the order Linux's `path_mount` looks:
+/// `MS_REMOUNT | MS_BIND`, `MS_REMOUNT`, `MS_BIND`, the propagation
+/// flags, `MS_MOVE`. The type and the data are not looked at.
+///
+/// `MS_REMOUNT | MS_BIND`: the mount at `target` has the call's
+/// `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` from now on and
+/// no others (`vfs.remountFlags`: in the caller's table alone, read at
+/// once, by files open through it too); `EINVAL` for a `target` that is
+/// no mount point (Linux's `do_reconfigure_mnt`; its `EPERM` for a flag
+/// locked in a user namespace has nothing to refuse here).
+///
+/// `MS_REMOUNT` alone: the same flags for the mount, and the filesystem
+/// read-only or not as `MS_RDONLY` says (Linux's `do_remount`). No
+/// filesystem here can be made read-only while it is mounted (nothing
+/// stops its writers and writes out what it holds): `EBUSY`, as Linux
+/// says when a filesystem cannot be made read-only now. One that cannot
+/// be written stays so and the call succeeds, as EROFS's does on Linux.
+///
+/// `MS_BIND`: the directory `source` is at `target` too (`vfs.bind`),
+/// with `MS_REC` the mounts below it as well. The new mount has the
+/// flags of the one `source` is in: the call's are not looked at, as on
+/// Linux (`do_loopback`), where a second call with `MS_REMOUNT` sets
+/// them. `ENOTDIR` for a directory onto what is none; `EINVAL` for a
+/// source that is no directory (a file is not mounted on a file here)
+/// and for no source; `EBUSY` for a `target` that is a mount point
+/// already (mounts are not laid over each other here); `EPERM` in a view
+/// for a source the view does not show all of.
+///
+/// The propagation flags (`MS_SHARED`, `MS_PRIVATE`, `MS_SLAVE`,
+/// `MS_UNBINDABLE`, with or without `MS_REC`): every table is private
+/// and stays so. Each succeeds and changes nothing, `MS_SHARED` too: no
+/// mount made in one table ever shows in another, which is what a
+/// caller that makes its mounts private asks for, and one that asks
+/// for shared ones (an init system, at boot) is not turned away for
+/// what it does not get. `EINVAL` for more than one of them, for any
+/// other flag beside, and for no mount point (`do_change_type`).
+///
+/// `MS_MOVE`: the mount at `source` is at `target` from now on, with
+/// the mounts below it and the directories held in them
+/// (`vfs.moveMount`); `EINVAL` for a `source` that is no mount point or
+/// the root, or a `target` that is no directory; `ELOOP` for a `target`
+/// at or below `source` (`do_move_mount`); `EBUSY` for a `target` that
+/// is a mount point already.
+///
+/// `ENOMEM`, `ENOSPC` when the mount table is full, and the path errors.
+noinline fn mountChange(source_ptr: u64, target_ptr: u64, bits: u64) u64 {
+    const M = abi.MS;
+    if (mayMount()) |e| return e;
+    var target: Path = undefined;
+    var target_dir = false;
+    if (mountTarget(target_ptr, &target, &target_dir)) |e| return e;
+    defer target.deinit();
+    if (bits & M.REMOUNT != 0) return remount(&target, target_dir, bits);
+    if (bits & M.BIND != 0) return bindMount(source_ptr, &target, target_dir, bits & M.REC != 0);
+    if (bits & M.SPREAD != 0) {
+        if (!target_dir or !vfs.isMountPoint(target.text)) return err(.INVAL);
+        const kind = bits & ~@as(u64, M.REC | M.SILENT);
+        if (kind & ~@as(u64, M.SPREAD) != 0 or !std.math.isPowerOfTwo(kind)) return err(.INVAL);
+        return 0;
+    }
+    return moveMount(source_ptr, &target, target_dir);
+}
+
+/// The target of `mountChange`, walked (links followed), into `out`, and
+/// whether it is a directory: an error number, or null. In a frame of
+/// its own, as `mountFrom`.
+noinline fn mountTarget(target_ptr: u64, out: *Path, is_dir: *bool) ?u64 {
+    out.* = switch (Path.from(CWD, target_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    is_dir.* = switch (namedWalked(out)) {
+        .directory => true,
+        .none => {
+            const e = missing(out.text, &out.walked);
+            out.deinit();
+            return e;
+        },
+        else => false,
+    };
+    return null;
+}
+
+/// `mount` with `MS_REMOUNT`, with `MS_BIND` or without (`mountChange`).
+noinline fn remount(target: *const Path, target_dir: bool, bits: u64) u64 {
+    const M = abi.MS;
+    if (!target_dir or !vfs.isMountPoint(target.text)) return err(.INVAL);
+    const read_only = bits & M.RDONLY != 0;
+    if (bits & M.BIND == 0 and read_only) {
+        if (vfs.takesChangesAt(target.text) orelse return err(.INVAL)) return err(.BUSY);
+    }
+    ownCallerTable();
+    blockfs.startReleaser();
+    vfs.remountFlags(heap.allocator, target.text, .{ .read_only = read_only, .nosuid = bits & M.NOSUID != 0, .nodev = bits & M.NODEV != 0, .noexec = bits & M.NOEXEC != 0 }) catch |e| return switch (e) {
+        error.NotMounted => err(.INVAL),
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+    };
+    return 0;
+}
+
+/// The source of a bind or a move, walked (links followed), into `out`:
+/// an error number, or null. `EINVAL` for none given. In a frame of its
+/// own: what the walk needs is gone before the mount is made.
+noinline fn mountFrom(source_ptr: u64, out: *Path) ?u64 {
+    if (source_ptr == 0) return err(.INVAL);
+    out.* = switch (Path.from(CWD, source_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    return null;
+}
+
+/// `mount` with `MS_BIND` (`mountChange`). In a frame of its own: the
+/// source's path is not in `mountChange`'s beside the target's.
+noinline fn bindMount(source_ptr: u64, target: *const Path, target_dir: bool, recursive: bool) u64 {
+    var source: Path = undefined;
+    if (mountFrom(source_ptr, &source)) |e| return e;
+    defer source.deinit();
+    switch (namedWalked(&source)) {
+        .directory => {},
+        .none => return missing(source.text, &source.walked),
+        // (A file on a file: not built. A file on a directory is
+        // `ENOTDIR` on Linux too.)
+        else => return if (target_dir) err(.NOTDIR) else err(.INVAL),
+    }
+    if (!target_dir) return err(.NOTDIR);
+    if (!kview.covers(viewNow(), source.text)) return err(.PERM);
+    ownCallerTable();
+    blockfs.startReleaser();
+    vfs.bind(heap.allocator, source.text, target.text, recursive) catch |e| return switch (e) {
+        error.NotFound => err(.NOENT),
+        error.Busy => err(.BUSY),
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+    };
+    return 0;
+}
+
+/// `mount` with `MS_MOVE` (`mountChange`).
+noinline fn moveMount(source_ptr: u64, target: *const Path, target_dir: bool) u64 {
+    var source: Path = undefined;
+    if (mountFrom(source_ptr, &source)) |e| return e;
+    defer source.deinit();
+    switch (namedWalked(&source)) {
+        .directory => {},
+        .none => return missing(source.text, &source.walked),
+        else => return err(.INVAL),
+    }
+    if (!target_dir) return err(.INVAL);
+    if (!kview.covers(viewNow(), source.text)) return err(.PERM);
+    ownCallerTable();
+    blockfs.startReleaser();
+    vfs.moveMount(heap.allocator, source.text, target.text) catch |e| return switch (e) {
+        error.NotMounted => err(.INVAL),
+        error.Loop => err(.LOOP),
+        error.Busy => err(.BUSY),
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+    };
+    return 0;
+}
+
+/// `unshare(flags)`: with `CLONE_NEWNS`, the calling process has a mount
+/// table of its own from now on, a copy of the one it saw
+/// (`view.unshared`: a view made for it that differs from its old one
+/// by the table alone), and so have the children it makes after; what
+/// it mounts, binds, moves and unmounts then is seen by them and by no
+/// one else. `EPERM` without `CAP_SYS_ADMIN`. `CLONE_FS`, `CLONE_FILES`
+/// and `CLONE_SYSVSEM` ask for what a process with one thread has
+/// already (nothing of those is shared between processes): taken.
+/// `EINVAL` in a process with more than one thread: Linux gives the
+/// calling thread alone a table, a working directory or descriptors of
+/// its own, and those are the process's here. The other namespaces are
+/// not there: `EINVAL`, as on a Linux built without them.
+fn sysUnshare(flags: u64) u64 {
+    const C = proc.CLONE;
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (flags & ~@as(u64, C.NEWNS | C.FS | C.FILES | C.SYSVSEM) != 0) return err(.INVAL);
+    if (flags == 0) return 0;
+    if (@atomicLoad(u32, &p.thread_count, .acquire) > 1) return err(.INVAL);
+    if (flags & C.NEWNS == 0) return 0;
+    if (mayMount()) |e| return e;
+    while (true) {
+        const v = viewNow();
+        const new = kview.unshared(v) catch return err(.NOMEM);
+        if (proc.swapView(p, v, new)) return 0;
+        // Another thread changed the view meanwhile: made again from it.
+    }
+}
+
 /// The kernel's own filesystem of type `kind`, which has no device.
 fn kernelFs(kind: MountType) vfs.Fs {
     return switch (kind) {
@@ -10257,13 +10470,20 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
     // the view's, not the machine's.
     if (thread.current().process) |p| if (unmountMoved(p, target_ptr, flags)) |r| return r;
     if (mayMount()) |e| return e;
-    if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW) != 0) return err(.INVAL);
+    if (flags & ~@as(u64, abi.UMOUNT.NOFOLLOW | abi.UMOUNT.DETACH) != 0) return err(.INVAL);
     var target = switch (Path.fromFollowing(CWD, target_ptr, flags & abi.UMOUNT.NOFOLLOW == 0)) {
         .path => |p| p,
         .fail => |e| return e,
     };
     defer target.deinit();
     ownCallerTable();
+    // A bind, or a mount that was moved (`vfs.unbind`); only such a one
+    // is detached.
+    const detach = flags & abi.UMOUNT.DETACH != 0;
+    if (vfs.unbind(target.text, detach)) |_| return 0 else |e| switch (e) {
+        error.Busy => return err(.BUSY),
+        error.NotMounted => if (detach) return err(.INVAL),
+    }
     fatfs.unmount(target.text) catch |e| switch (e) {
         error.Busy => return err(.BUSY),
         // Not a volume's: the kernel's own filesystem mounted there?
@@ -10325,7 +10545,8 @@ fn ownCallerTable() void {
 noinline fn mayNotPrivileged(cap: kcred.Cap) ?u64 {
     const me = thread.current();
     const p = me.process orelse return err(.NOSYS);
-    if (@atomicLoad(?*kview.View, &p.view, .acquire) != null) return err(.PERM);
+    // (A view that is only a mount table of its own confines nothing.)
+    if (kview.limitOf(@atomicLoad(?*kview.View, &p.view, .acquire)) != null) return err(.PERM);
     if (!kcred.capable(&me.cred, cap)) return err(.PERM);
     return null;
 }
@@ -10718,8 +10939,9 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.mremap => memory(.mremap, f),
         Sys.statfs => sysStatfs(f.rdi, f.rsi),
         Sys.fstatfs => sysFstatfs(f.rdi, f.rsi),
-        Sys.mount => sysMount(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
+        Sys.mount => mountCall(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.umount2 => sysUmount2(f.rdi, f.rsi),
+        Sys.unshare => sysUnshare(f.rdi),
         Sys.reboot => sysReboot(f.rdi, f.rsi, f.rdx, f.r10),
         // Who the calling thread is (`cred.zig`): Linux's credentials,
         // each thread's own, changed by Linux's rules and enforced; and

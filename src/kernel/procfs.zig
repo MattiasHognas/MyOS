@@ -424,8 +424,10 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
             if (o.info) {
                 // id parent major:minor root mount-point options - type source super-options
                 // (The super-options' `ro` or `rw` is the filesystem's.)
+                // The root is the mount's own directory in its filesystem:
+                // a bind's is the directory it shows (`vfs.bind`).
                 const fs_mode = if (m.fs_read_only) "ro" else "rw";
-                try o.list.print(heap.allocator, "{d} {d} {d}:{d} / {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.path, mode, opts, m.kind, source, fs_mode });
+                try o.list.print(heap.allocator, "{d} {d} {d}:{d} {s} {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.root, m.path, mode, opts, m.kind, source, fs_mode });
             } else {
                 try o.list.print(heap.allocator, "{s} {s} {s} {s}{s},relatime 0 0\n", .{ source, m.path, m.kind, mode, opts });
             }

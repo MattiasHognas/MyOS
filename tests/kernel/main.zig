@@ -2410,6 +2410,30 @@ fn viewMounts() TestError!void {
     try check(!vfs.goneWaiting());
 }
 
+/// Binds, remounts, moves and `unshare(CLONE_NEWNS)` (`/test/binds`): the
+/// calls `unshare -m` and `mount` of util-linux make, and those `bwrap`
+/// makes before its `pivot_root`, each in a process with a mount table
+/// of its own, seen by no other. The processes end with their binds
+/// mounted, one of them detached under a working directory: with no
+/// call made (the kernel's thread takes them apart, waited for a second
+/// at most), no slot of the table is left taken, none waits, and no
+/// directory is left held by a bind.
+fn bindMounts() TestError!void {
+    const vfs = root.kernel.vfs;
+    const timer = root.kernel.timer;
+    const before = vfs.slotsInUse();
+    const held_before = vfs.dirs.count();
+    const code = helpers.runProgram("/test/binds") orelse return error.Failed;
+    if (code != 0) report("/test/binds failed check", code);
+    try check(code == 0);
+    var waited: usize = 0;
+    while ((vfs.slotsInUse() != before or vfs.goneWaiting()) and waited < 1000) : (waited += 10) timer.sleepMs(10);
+    if (vfs.slotsInUse() != before) report("mount slots left by binds", vfs.slotsInUse() - before);
+    try check(vfs.slotsInUse() == before);
+    try check(!vfs.goneWaiting());
+    try check(vfs.dirs.count() == held_before);
+}
+
 /// `select`, `pselect6` and `ppoll` from ring 3: the sets and what is
 /// written back, the waits, their signal masks. Two copies at once;
 /// nothing left behind.
@@ -5823,6 +5847,7 @@ fn runCases() noreturn {
         .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again, a disk written only when not in use (ring 3)", .func = deviceNodes },
         .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, the disks of /sys/block, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
         .{ .name = "a mount table for each view: two views mounting at one place see their own, EBUSY under a held directory, twenty in one view, the machine's unmounted in a view alone, a volume closed when its view ends, read-only, nodev, noexec and nosuid per mount, nothing left once the views end (ring 3)", .func = viewMounts },
+        .{ .name = "binds, remounts and moves in a mount table of the caller's own: unshare -m and mount's calls, bwrap's before its pivot_root, clone with CLONE_NEWNS, seen by no other process, nothing left once the processes end (ring 3)", .func = bindMounts },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },

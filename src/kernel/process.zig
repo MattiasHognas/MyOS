@@ -1844,6 +1844,8 @@ pub const CLONE = struct {
     pub const CHILD_SETTID = 0x1000000;
     /// A pidfd for the new process, in the caller (`pidfd.zig`).
     pub const PIDFD = 0x1000;
+    /// The new process in a mount table of its own (`view.unshared`).
+    pub const NEWNS = 0x20000;
     /// What makes a `clone` a new thread of the calling process.
     pub const THREAD_FLAGS = VM | SIGHAND | THREAD;
 };
@@ -1851,6 +1853,9 @@ pub const CLONE = struct {
 /// What `cloneThread` needs to know about the new thread.
 pub const CloneArgs = struct {
     flags: u64,
+    /// `CLONE_NEWNS`: the view the new process starts with, made for it
+    /// (`view.unshared`), which it holds for itself; null: its parent's.
+    view: ?*kview.View = null,
     /// The stack pointer it starts with; 0 for its creator's.
     stack: u64,
     parent_tid: u64,
@@ -2110,6 +2115,12 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     errdefer if (!files_given) for (files) |slot| if (slot) |of| open_file.unref(of);
 
     initChild(child, parent, root, name, pages, exit_signal, args.flags & CLONE.VFORK != 0, &mem);
+    // A view made for it in place of its parent's (`CLONE_NEWNS`).
+    if (args.view) |own| {
+        if (child.view) |v| kview.release(v);
+        kview.retain(own);
+        child.view = own;
+    }
     child.files = files;
     child.fd_info = cloexec;
     child.cwd = cwd;
