@@ -1175,7 +1175,7 @@ test "myfs: the whiteouts' feature is known, and an unknown one beside it is ref
     const sb = try newest(d);
     try expectEqual(fmt.INCOMPAT_WHITEOUTS, sb.incompat);
     const b = blockOf(d, fmt.SB_BLOCK[sb.slot]);
-    fmt.put(u64, b, fmt.Superblock.fields.incompat, fmt.INCOMPAT_WHITEOUTS | 1 << 1);
+    fmt.put(u64, b, fmt.Superblock.fields.incompat, fmt.INCOMPAT_WHITEOUTS | 1 << 2);
     resealSuper(d, sb.slot);
     try expectError(error.Unsupported, fmt.Superblock.decode(b, sb.slot, d.bytes.len / BS));
 }
@@ -1214,4 +1214,354 @@ test "myfs: the names' hash is SipHash-2-4, the standard library's, for every le
         const want = std.crypto.auth.siphash.SipHash64(2, 4).toInt(name[0..len], &key);
         try expectEqual(want, fmt.sipHash24(&key, name[0..len]));
     }
+}
+
+// Links' targets in the tree
+
+/// A target of `len` bytes, no two lengths the same bytes.
+fn targetOf(buf: *[fmt.SYMLINK_MAX]u8, len: usize) []const u8 {
+    for (buf[0..len], 0..) |*b, i| b.* = 'a' + @as(u8, @intCast((i * 7 + len) % 26));
+    return buf[0..len];
+}
+
+/// Whether link `ino` has an item of its target in the newest tree on `d`.
+fn hasTargetItem(d: *Disk, ino: u64) bool {
+    _ = findItem(d, .link_target, ino) catch return false;
+    return true;
+}
+
+test "myfs: a link's target of up to 255 bytes is in the tree, beside its inode: no block, and nothing read for it once its inode was; one byte longer is in a block" {
+    const d = try Disk.init(1 << 20, 4096);
+    defer d.deinit();
+    var tb: [fmt.SYMLINK_MAX]u8 = undefined;
+    var buf: [fmt.SYMLINK_MAX]u8 = undefined;
+    var inos: [4]u64 = undefined;
+    const lens = [4]usize{ 1, 7, fmt.INLINE_LINK_MAX, fmt.INLINE_LINK_MAX + 1 };
+    {
+        const v = try t.makeOn(d);
+        defer v.close();
+        try v.commit();
+        const used = v.stats().blocks - v.stats().free;
+        var name: [8]u8 = undefined;
+        for (lens, &inos) |len, *ino| {
+            ino.* = try v.symlink(ROOT, try std.fmt.bufPrint(&name, "l{d}", .{len}), targetOf(&tb, len), 5, 6);
+            const i = try v.stat(ino.*);
+            try expectEqual(len, i.size);
+            try expectEqual(@as(u64, if (len <= fmt.INLINE_LINK_MAX) 0 else 1), i.blocks);
+            try expectEqual(0o120777, i.mode);
+            try expectEqual(5, i.uid);
+            try expectEqual(6, i.gid);
+            try expectEqualStrings(targetOf(&tb, len), buf[0..try v.readlink(ino.*, &buf)]);
+        }
+        // A buffer too short gets the head, and the whole length is said.
+        var short: [3]u8 = undefined;
+        try expectEqual(7, try v.readlink(inos[1], &short));
+        try expectEqualStrings(targetOf(&tb, 7)[0..3], &short);
+        try v.commit();
+        // One data block on the whole volume: the long target's.
+        var r = try t.report(d);
+        try expect(r.ok());
+        try expectEqual(3, r.tree_links);
+        // (The tree is one leaf here, written to a new block by the commit.)
+        try expectEqual(used + 1, r.used_blocks);
+    }
+    for (inos, lens) |ino, len| try expectEqual(len <= fmt.INLINE_LINK_MAX, hasTargetItem(d, ino));
+
+    // From the medium: once a link's inode was read, its target asks the
+    // device for nothing where it is in the tree, and for its block where
+    // it is not.
+    const v = try t.openOn(d);
+    defer v.close();
+    for (inos, lens) |ino, len| {
+        _ = try v.stat(ino);
+        const reads = d.reads;
+        const loads = v.tree.loads;
+        try expectEqualStrings(targetOf(&tb, len), buf[0..try v.readlink(ino, &buf)]);
+        try expectEqual(loads, v.tree.loads);
+        try expectEqual(reads + @intFromBool(len > fmt.INLINE_LINK_MAX), d.reads);
+    }
+}
+
+test "myfs: a link changed across the boundary by unlink and symlink again: its item or its block goes with it, and nothing is left behind" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    var tb: [fmt.SYMLINK_MAX]u8 = undefined;
+    var buf: [fmt.SYMLINK_MAX]u8 = undefined;
+    var v = try t.makeOn(d);
+    var open = true;
+    defer if (open) v.close();
+    try v.commit();
+    const empty = (try t.report(d)).used_blocks;
+    const lens = [_]usize{ 10, 256, 255, 4095, 1, 300, 255 };
+    for (lens, 0..) |len, round| {
+        if (round != 0) try v.unlink(ROOT, "l");
+        const ino = try v.symlink(ROOT, "l", targetOf(&tb, len), 0, 0);
+        try v.commit();
+        const r = try t.report(d);
+        if (!r.ok()) t.printReport(&r);
+        try expect(r.ok());
+        const in_tree = len <= fmt.INLINE_LINK_MAX;
+        try expectEqual(@as(u64, @intFromBool(in_tree)), r.tree_links);
+        try expectEqual(empty + @intFromBool(!in_tree), r.used_blocks);
+        try expectEqual(2, r.inodes);
+        try expectEqual(in_tree, hasTargetItem(d, ino));
+        // Across a reopen too.
+        if (round % 2 == 1) {
+            v.close();
+            open = false;
+            v = try t.openOn(d);
+            open = true;
+        }
+        try expectEqualStrings(targetOf(&tb, len), buf[0..try v.readlink(ino, &buf)]);
+    }
+    // The last one gone: the volume is as it was made.
+    try v.unlink(ROOT, "l");
+    try v.commit();
+    const r = try t.report(d);
+    try expect(r.ok());
+    try expectEqual(0, r.tree_links);
+    try expectEqual(empty, r.used_blocks);
+    try expectEqual(1, r.inodes);
+}
+
+test "myfs: a link with its target in the tree under the other operations: a second name, a rename over it, a whiteout over it, its times and owner, and open when its last name goes" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    var buf: [64]u8 = undefined;
+    var open: OpenSet = .{};
+    const v = try t.makeOn(d);
+    defer v.close();
+    v.keep_open = open.keep();
+    try v.commit();
+    const empty = (try t.report(d)).used_blocks;
+    // Two names: the target stays until the second goes.
+    const a = try v.symlink(ROOT, "a", "to/a", 0, 0);
+    try v.link(a, ROOT, "a2");
+    try v.unlink(ROOT, "a");
+    try expectEqualStrings("to/a", buf[0..try v.readlink(a, &buf)]);
+    try v.setAttr(a, .{ .uid = 7, .gid = 8, .mtime = .{ .sec = 99, .nsec = 5 } });
+    try v.commit();
+    try t.expectClean(d);
+    try expectEqualStrings("to/a", buf[0..try v.readlink(a, &buf)]);
+    try expectEqual(7, (try v.stat(a)).uid);
+    // A rename over it, by a file and by another link: it goes whole.
+    const f = try v.create(ROOT, "f", .{});
+    try v.rename(ROOT, "f", ROOT, "a2");
+    try expectError(error.NotFound, v.stat(a));
+    try expectEqual(f, (try v.lookup(ROOT, "a2")).?.ino);
+    const b = try v.symlink(ROOT, "b", "to/b", 0, 0);
+    const c = try v.symlink(ROOT, "c", "to/c", 0, 0);
+    try v.rename(ROOT, "b", ROOT, "c");
+    try expectError(error.NotFound, v.stat(c));
+    try expectEqualStrings("to/b", buf[0..try v.readlink(b, &buf)]);
+    try v.commit();
+    try t.expectClean(d);
+    try expectEqual(1, (try t.report(d)).tree_links);
+    // A whiteout over it; a link made over a whiteout.
+    try v.whiteout(ROOT, "c");
+    try expectError(error.NotFound, v.stat(b));
+    const e = try v.symlink(ROOT, "c", "to/e", 0, 0);
+    try v.commit();
+    try t.expectClean(d);
+    try expectEqualStrings("to/e", buf[0..try v.readlink(e, &buf)]);
+    // Open when its last name goes: on the orphan list with its target,
+    // read on, and gone whole when it is closed.
+    open.open[0] = e;
+    try v.unlink(ROOT, "c");
+    try expect(try v.isOrphan(e));
+    try expectEqualStrings("to/e", buf[0..try v.readlink(e, &buf)]);
+    try v.commit();
+    try t.expectClean(d);
+    try expectEqual(1, (try t.report(d)).tree_links);
+    open.open[0] = 0;
+    try v.releaseOrphan(e);
+    try v.unlink(ROOT, "a2");
+    try v.commit();
+    const r = try t.report(d);
+    try expect(r.ok());
+    try expectEqual(0, r.tree_links);
+    try expectEqual(1, r.inodes);
+    try expectEqual(empty, r.used_blocks);
+}
+
+test "myfs: the feature for targets in the tree: not set by a volume made nor by a long link, set by the first short one, and a volume from before it is read, written and checked as it is" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    var tb: [fmt.SYMLINK_MAX]u8 = undefined;
+    var buf: [fmt.SYMLINK_MAX]u8 = undefined;
+    var old: [3]u64 = undefined;
+    {
+        // A volume as one made before the feature holds its links: each
+        // target in a block, however short.
+        const v = try t.makeOn(d);
+        defer v.close();
+        v.links_in_tree = false;
+        old[0] = try v.symlink(ROOT, "short", "etc/motd", 0, 0);
+        old[1] = try v.symlink(ROOT, "edge", targetOf(&tb, fmt.INLINE_LINK_MAX), 0, 0);
+        old[2] = try v.symlink(ROOT, "long", targetOf(&tb, 1000), 0, 0);
+        for (old) |ino| try expectEqual(1, (try v.stat(ino)).blocks);
+        try v.commit();
+    }
+    try expectEqual(@as(u64, 0), (try newest(d)).incompat);
+    try t.expectClean(d);
+    try expectEqual(0, (try t.report(d)).tree_links);
+    for (old) |ino| try expect(!hasTargetItem(d, ino));
+    const before = try d.copy();
+    defer before.deinit();
+    {
+        // Opened by this code: read as it is, and a change that makes no
+        // short link (a long one, a file, a link removed) leaves the
+        // feature off, so that code from before it still opens the volume.
+        const v = try t.openOn(d);
+        defer v.close();
+        try expectEqualStrings("etc/motd", buf[0..try v.readlink(old[0], &buf)]);
+        try expectEqualStrings(targetOf(&tb, fmt.INLINE_LINK_MAX), buf[0..try v.readlink(old[1], &buf)]);
+        try expectEqualStrings(targetOf(&tb, 1000), buf[0..try v.readlink(old[2], &buf)]);
+        _ = try v.symlink(ROOT, "long2", targetOf(&tb, 256), 0, 0);
+        _ = try v.create(ROOT, "f", .{});
+        try v.unlink(ROOT, "edge");
+        try v.commit();
+        try expectEqual(@as(u64, 0), (try newest(d)).incompat);
+        try t.expectClean(d);
+        // The first short link sets it, in the commit that writes the
+        // link; the old links stay in their blocks, beside the new one.
+        const new = try v.symlink(ROOT, "new", "etc/motd", 0, 0);
+        try expectEqual(0, (try v.stat(new)).blocks);
+        try expectEqual(@as(u64, 0), (try newest(d)).incompat);
+        try v.commit();
+        try expectEqual(fmt.INCOMPAT_INLINE_LINKS, (try newest(d)).incompat);
+        try t.expectClean(d);
+        try expectEqual(1, (try t.report(d)).tree_links);
+        try expectEqualStrings("etc/motd", buf[0..try v.readlink(old[0], &buf)]);
+        try expectEqualStrings("etc/motd", buf[0..try v.readlink(new, &buf)]);
+        // An old link removed gives its block back.
+        const used = (try t.report(d)).used_blocks;
+        try v.unlink(ROOT, "short");
+        try v.commit();
+        try t.expectClean(d);
+        try expectEqual(used - 1, (try t.report(d)).used_blocks);
+    }
+    {
+        // Opened read-only, a volume from before stays what it was.
+        const ro = before.device();
+        const v = try Volume.open(gpa, &ro, .{ .read_only = true });
+        defer v.close();
+        try expectEqualStrings("etc/motd", buf[0..try v.readlink(old[0], &buf)]);
+        try expectError(error.ReadOnly, v.symlink(ROOT, "x", "y", 0, 0));
+    }
+    // The feature is known, and an unknown one beside it is refused.
+    const sb = try newest(d);
+    const b = blockOf(d, fmt.SB_BLOCK[sb.slot]);
+    try expectEqual(fmt.KNOWN_INCOMPAT, fmt.INCOMPAT_WHITEOUTS | fmt.INCOMPAT_INLINE_LINKS);
+    fmt.put(u64, b, fmt.Superblock.fields.incompat, fmt.INCOMPAT_INLINE_LINKS | 1 << 2);
+    resealSuper(d, sb.slot);
+    try expectError(error.Unsupported, fmt.Superblock.decode(b, sb.slot, d.bytes.len / BS));
+}
+
+test "myfs: a link's target in the tree damaged: each kind found, and reading the link gives Corrupt, not something else's bytes" {
+    const base = try Disk.init(1 << 20, 512);
+    defer base.deinit();
+    const L = 2; // a link with its target in the tree
+    const F = 3; // a file
+    const B = 4; // a link with its target in a block
+    var tb: [fmt.SYMLINK_MAX]u8 = undefined;
+    {
+        const v = try t.makeOn(base);
+        defer v.close();
+        try expectEqual(L, try v.symlink(ROOT, "l", "etc/motd", 0, 0));
+        try expectEqual(F, try v.create(ROOT, "f", .{}));
+        try expectEqual(B, try v.symlink(ROOT, "b", targetOf(&tb, 300), 0, 0));
+        try v.commit();
+    }
+    try t.expectClean(base);
+    // A NUL in it.
+    try damageItem(base, .link_target, L, 3, '/', .symlink_target, false);
+    // The link's size not the target's length; and blocks said beside it.
+    try damageItem(base, .inode, L, 16, 1, .link_target_bad, false);
+    try damageItem(base, .inode, L, 24, 1, .link_target_bad, false);
+    // The item at something that is not a link (the link's type made a
+    // file's).
+    try damageItem(base, .inode, L, 1, 0x20, .link_target_bad, false);
+    {
+        // The item at another offset.
+        const d = try base.copy();
+        defer d.deinit();
+        const s = try findItem(d, .link_target, L);
+        var key = s.key;
+        key.off = 1;
+        key.encode(blockOf(d, s.leaf)[fmt.NODE_HEADER + s.index * fmt.ITEM_SIZE ..][0..fmt.Key.SIZE]);
+        try expect(resealTree(d));
+        try expectProblem(d, .link_target_bad);
+    }
+    {
+        // The item gone (its kind made one nobody knows): the link has
+        // no target, and reading it says so.
+        const d = try base.copy();
+        defer d.deinit();
+        const s = try findItem(d, .link_target, L);
+        const leaf = blockOf(d, s.leaf);
+        leaf[fmt.NODE_HEADER + s.index * fmt.ITEM_SIZE + 8] = 9;
+        try expect(resealTree(d));
+        try expectProblem(d, .item_kind);
+        try expectProblem(d, .inode_blocks);
+        const v = try t.openOn(d);
+        defer v.close();
+        var buf: [16]u8 = undefined;
+        try expectError(error.Corrupt, v.readlink(L, &buf));
+    }
+    {
+        // The item's length not the link's size: reading it gives
+        // `Corrupt`, never bytes past the target.
+        const d = try base.copy();
+        defer d.deinit();
+        const s = try findItem(d, .inode, L);
+        s.value[16] ^= 0x10;
+        try expect(resealTree(d));
+        const v = try t.openOn(d);
+        defer v.close();
+        var buf: [64]u8 = undefined;
+        try expectError(error.Corrupt, v.readlink(L, &buf));
+    }
+    // The feature not set.
+    const d = try base.copy();
+    defer d.deinit();
+    const sb = try newest(d);
+    fmt.put(u64, blockOf(d, fmt.SB_BLOCK[sb.slot]), fmt.Superblock.fields.incompat, 0);
+    resealSuper(d, sb.slot);
+    try expectEqual(1, (try t.report(d)).count(.link_target_feature));
+}
+
+test "mkfs-myfs: what it writes is what the volume's own calls write, links of both kinds among them" {
+    var tb: [fmt.SYMLINK_MAX]u8 = undefined;
+    const long = targetOf(&tb, 700);
+    var images: [2]*Disk = undefined;
+    for (&images, 0..) |*img, n| {
+        img.* = try Disk.init(2 << 20, 512);
+        const dev = img.*.device();
+        var p: mkfs.Plan = .{};
+        try mkfs.parseArgs(&.{ "--seed", "4", "--time", "77", "img" }, &p);
+        const v = try mkfs.make(gpa, &dev, &p);
+        defer v.close();
+        if (n == 0) {
+            try mkfs.add(v, .{ .path = "/usr", .kind = .directory, .mode = 0o755 });
+            try mkfs.add(v, .{ .path = "/bin", .kind = .symlink, .mode = 0o777, .data = "usr/bin" });
+            try mkfs.add(v, .{ .path = "/usr/far", .kind = .symlink, .mode = 0o777, .data = long });
+            try mkfs.add(v, .{ .path = "/usr/f", .kind = .file, .mode = 0o644, .data = "f\n" });
+        } else {
+            // As the kernel makes them (`myfsfs.zig` calls the same).
+            v.now = .{ .sec = 77 };
+            const usr = try v.mkdir(ROOT, "usr", 0o755, 0, 0);
+            _ = try v.symlink(ROOT, "bin", "usr/bin", 0, 0);
+            _ = try v.symlink(usr, "far", long, 0, 0);
+            const f = try v.create(usr, "f", .{ .mode = 0o644 });
+            _ = try v.write(f, 0, "f\n");
+        }
+        try v.commit();
+    }
+    defer for (images) |img| img.deinit();
+    try expectEqualSlices(u8, images[0].bytes, images[1].bytes);
+    try t.expectClean(images[0]);
+    const r = try t.report(images[0]);
+    try expectEqual(1, r.tree_links);
+    try expectEqual(fmt.INCOMPAT_INLINE_LINKS, (try newest(images[0])).incompat);
 }

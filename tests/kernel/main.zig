@@ -4232,6 +4232,15 @@ fn myfsCachedReads() TestError!void {
     try expectChecks("myfs cached reads", myfs_cases.onThread(myfs_cases.cachedReads));
 }
 
+/// A short link's target is in the volume's tree, a long one's in a
+/// block (`myfs_cases.linkTargets`). Twice, as `myfsMemory`.
+fn myfsLinkTargets() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    _ = myfs_cases.onThread(myfs_cases.linkTargets);
+    try expectChecks("myfs link targets", myfs_cases.onThread(myfs_cases.linkTargets));
+}
+
 /// The committer commits by itself, after its time and when much waits.
 fn myfsCommitter() TestError!void {
     const irq = helpers.enableInterrupts();
@@ -5632,6 +5641,7 @@ fn runCases() noreturn {
         .{ .name = "system image: which layers apply under a directory, kept by the overlay across changes of files, while other CPUs ask it and directories under them are made, taken away, made again opaque and renamed", .func = overlayKept },
         .{ .name = "system image: execve of a program with an interpreter and of a script, statx, statfs, openat, an openat that makes a file and a faccessat of a path in a page of a file mapped private, faulted in, through the overlay into a myfs volume and into a directory of one, read cold (ring 3)", .func = systemImageCold },
         .{ .name = "myfs: a file that is read has its pages in the cache: read once, not kept twice, written through, cut, removed", .func = myfsCachedReads },
+        .{ .name = "myfs: a link's target of up to 255 bytes is read with its inode, nothing asked of the disk; a longer one from its block; each changed for the other, across mounts", .func = myfsLinkTargets },
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: fsync on a disk with Force Unit Access is one flush and the superblock written with it after the flush", .func = myfsFuaCommit },
         .{ .name = "myfs: a commit lets changes in once it has written the tree, and they are the next commit's", .func = myfsCommitLetsIn },

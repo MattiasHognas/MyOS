@@ -49,6 +49,8 @@ pub const Disk = struct {
     pending: std.ArrayList(Write) = .empty,
     recording: bool = false,
     on_flush: ?*Crash = null,
+    /// Requests to read, of any length.
+    reads: usize = 0,
     writes: usize = 0,
     flushes: usize = 0,
     /// It writes with Force Unit Access (`Ops.write_fua`): such writes.
@@ -108,6 +110,7 @@ pub const Disk = struct {
     fn read(ctx: *anyopaque, lba: u64, count: u32, buf: []u8) block.Error!void {
         const d: *Disk = @ptrCast(@alignCast(ctx));
         _ = count;
+        d.reads += 1;
         @memcpy(buf, d.bytes[@intCast(lba * d.sector)..][0..buf.len]);
     }
 
@@ -818,7 +821,19 @@ const Run = struct {
             },
             22...25 => { // a symbolic link
                 const path = r.fresh(&pb);
-                const target = r.pick();
+                // Its target in the tree, mostly; one in eight too long
+                // for that, and one in four of the others in a block
+                // all the same, as a volume made before targets went
+                // into the tree has them: the two kinds side by side.
+                var long: [fmt.INLINE_LINK_MAX + 300]u8 = undefined;
+                const short = r.pick();
+                const target: []const u8 = if (rand.uintLessThan(u8, 8) == 0) blk: {
+                    @memset(&long, 't');
+                    @memcpy(long[0..short.len], short);
+                    break :blk long[0 .. fmt.INLINE_LINK_MAX + 1 + rand.uintLessThan(usize, 300)];
+                } else short;
+                r.v.links_in_tree = rand.uintLessThan(u8, 4) != 0;
+                defer r.v.links_in_tree = true;
                 const got = blk: {
                     const at = r.vAt(path) catch |e| break :blk e;
                     _ = r.v.symlink(at.dir, at.name, target, 0, 0) catch |e| break :blk e;

@@ -60,6 +60,12 @@ pub const Kind = enum(u8) {
     /// the next read-write open after a crash. Under the read-only
     /// compatible feature `RO_COMPAT_ORPHANS`.
     orphan = 4,
+    /// A symbolic link's target, where it is short enough to be kept in
+    /// the tree (offset 0; the value is the target, `1` to
+    /// `INLINE_LINK_MAX` bytes): it sorts after its inode, in the same
+    /// leaf or the next, so the target is there once the inode was read.
+    /// Under the incompatible feature `INCOMPAT_INLINE_LINKS`.
+    link_target = 5,
     _,
 };
 
@@ -126,7 +132,7 @@ pub const VERSION: u32 = 1;
 /// kinds are ext4's (and btrfs's, and APFS's).
 pub const KNOWN_COMPAT: u64 = 0;
 pub const KNOWN_RO_COMPAT: u64 = RO_COMPAT_ORPHANS;
-pub const KNOWN_INCOMPAT: u64 = INCOMPAT_WHITEOUTS;
+pub const KNOWN_INCOMPAT: u64 = INCOMPAT_WHITEOUTS | INCOMPAT_INLINE_LINKS;
 
 /// The volume may have an orphan list (items of kind `orphan`): files whose
 /// last name went while they were open. Code that does not know it may
@@ -143,6 +149,15 @@ pub const RO_COMPAT_ORPHANS: u64 = 1 << 0;
 /// layer hides. Set when the first whiteout or opaque flag is written, so
 /// a volume that never has one still opens where the feature is unknown.
 pub const INCOMPAT_WHITEOUTS: u64 = 1 << 0;
+
+/// The volume may have links whose targets are kept in the tree (items of
+/// kind `link_target`), with no block of their own. Code that does not
+/// know it would find such a link without its data and an item of a kind
+/// it takes for damage, so it must not open the volume. Set when the
+/// first such link is made, so a volume that never has one still opens
+/// where the feature is unknown; a volume without it is read and written
+/// as before, and the links it has in blocks stay there.
+pub const INCOMPAT_INLINE_LINKS: u64 = 1 << 1;
 
 /// Bits of the free-space map in one of its blocks.
 pub const BITS_PER_BITMAP: u64 = BLOCK * 8;
@@ -576,6 +591,12 @@ pub const MAX_FILE_SIZE: u64 = std.math.maxInt(i64);
 pub const NAME_MAX = 255;
 /// Longest target of a symbolic link (Linux's `PATH_MAX` less the NUL).
 pub const SYMLINK_MAX = 4095;
+/// Longest target kept in the tree, in an item of kind `link_target`; a
+/// longer one is the link's data, in a block. As long as the longest
+/// name: the item is then no larger than the largest directory entry, so
+/// a leaf holds no fewer items than it could before. (ext4 keeps a target
+/// of up to 59 bytes in the inode, XFS and btrfs what fits in theirs.)
+pub const INLINE_LINK_MAX = 255;
 
 /// An inode flag: the directory is opaque, so that a layer below the one
 /// it is in is not looked into under it (a directory made where one of a
@@ -593,7 +614,8 @@ pub const Inode = struct {
     gid: u32 = 0,
     nlink: u32,
     size: u64 = 0,
-    /// Data blocks the file holds: the sum of its extents' lengths.
+    /// Data blocks the file holds: the sum of its extents' lengths. 0 for
+    /// a symbolic link whose target is in the tree (`Kind.link_target`).
     blocks: u64 = 0,
     atime: Time = .{},
     mtime: Time = .{},

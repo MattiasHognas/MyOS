@@ -24,8 +24,8 @@ page and that file differ, the file is right and this page is to be fixed.
 - **Two superblocks**, in blocks 0 and 1. The commit of generation `g`
   writes superblock `g % 2`, so they take turns; the valid one with the
   higher generation is the volume.
-- **One B+tree** holds everything else: inodes, directory entries and
-  extents, sorted by key. It is **copied on write**: no block the newest
+- **One B+tree** holds everything else: inodes, directory entries,
+  extents and short links' targets, sorted by key. It is **copied on write**: no block the newest
   commit uses is ever written, so a commit is a new tree whose root the new
   superblock names.
 - **File data is copied on write too**: a block written goes to a new
@@ -165,7 +165,7 @@ newest commit's map is always whole.
 One B+tree of items, each with a key and a value. A key is the inode
 number (8 bytes), the kind (1 byte) and an offset (8 bytes), compared in
 that order, so all of one inode's items are together: its inode, then its
-directory entries, then its extents.
+directory entries, then its extents, then a link's target.
 
 | Kind | Number | Offset | Value |
 | --- | --- | --- | --- |
@@ -173,6 +173,7 @@ directory entries, then its extents.
 | Directory entry | 2 | The name's position (below) | The inode named, its type, the name |
 | Extent | 3 | The file block it starts at | Where it is, its length, a checksum per block |
 | Orphan | 4 | The orphan's inode number (the key's inode number is 0) | Nothing |
+| Link target | 5 | 0 | A symbolic link's target, 1 to 255 bytes ([below](#file-data)) |
 
 A node is one block:
 
@@ -215,7 +216,7 @@ halves that fit.
 | 8 | 4 | Group |
 | 12 | 4 | Links (0 only for a file on the orphan list) |
 | 16 | 8 | Size in bytes |
-| 24 | 8 | Data blocks it holds (its extents' lengths added up) |
+| 24 | 8 | Data blocks it holds (its extents' lengths added up); 0 for a link whose target is in the tree |
 | 32 | 8 × 4 | Seconds of the access, modification, change and birth times (signed, since 1970) |
 | 64 | 4 × 4 | Their nanoseconds (below 10^9) |
 | 80 | 8 | Device number, for a character or block device |
@@ -332,9 +333,25 @@ and joins the extent before it if it follows that one on the device too:
 a file written in order gets extents of 64 blocks, from a next-fit
 allocator.
 
-A symbolic link's target (1 to 4095 bytes, no NUL) is its data, in one
-block, the same way. Small files and link targets are not kept inside the
-tree in version 1 (below).
+A symbolic link's target is 1 to 4095 bytes, no NUL. One of up to 255
+bytes is kept in the tree, in an item of its own (kind 5, offset 0, the
+value the target and nothing else) that sorts right after the link's
+inode: the leaf that was read for the inode has the target too (or, where
+a leaf ends between the two, the next one does), so `readlink` reads
+nothing more. Such a link holds no block: its inode's block count is 0,
+which is how a link with its target in the tree is told from one with its
+target in a block (a target is never empty, so a link in a block holds
+one). The item goes with the link's last name, as a file's extents do. A
+longer target is the link's data, in one block, as a file's is. 255, the
+longest name, so that the item is no larger than the largest directory
+entry and a leaf holds no fewer items than it could before; ext4 keeps a
+target of up to 59 bytes in the inode.
+
+Targets in the tree are under the incompatible feature
+`INCOMPAT_INLINE_LINKS` ([below](#versions-and-features)). A volume from
+before it has every target in a block; it is read and written as it is,
+its links stay where they are, and the first short link made on it sets
+the feature. Small files are not kept inside the tree.
 
 ## Committing and recovering
 
@@ -679,7 +696,7 @@ lock of the volume.
 | Volume | 16 blocks to 64 × 1018 × 32768 blocks (about 8 TiB) |
 | File | 2^63 − 1 bytes (Linux's `MAX_LFS_FILESIZE`), sparse |
 | Name | 255 bytes |
-| Symbolic link target | 4095 bytes |
+| Symbolic link target | 4095 bytes; up to 255 in the tree, longer in a block |
 | Hard links | 65000 |
 | Entries in a directory | As many as the volume holds (32768 with the same 47-bit hash) |
 | Inodes | 2^63 − 1 numbers, none given out twice |
@@ -692,17 +709,18 @@ The version is 1, and a different one is refused. Changes come as feature
 flags, three 64-bit words, as ext4 has them: an unknown bit in
 **incompatible** makes the volume one this code must not open; in
 **read-only compatible**, one it may open only to read; in **compatible**,
-one it may ignore. Version 1 defines two:
+one it may ignore. Version 1 defines three:
 
 | Kind | Bit | Name | What |
 | --- | --- | --- | --- |
 | Read-only compatible | 0 | `RO_COMPAT_ORPHANS` | The volume may have an orphan list (above). Code that does not know it can read the volume (an orphan is an inode nothing names) but must not write it: it would neither free the orphans nor keep the list right. Set on every volume made, and on an older one when its first orphan is listed. |
 | Incompatible | 0 | `INCOMPAT_WHITEOUTS` | The volume may have whiteouts (entries of the type `DT_WHT`, inode 0) and opaque directories (inode flag bit 0). Code that does not know them would take a whiteout's entry for damage, or show the layers below an opaque directory, so it must not open the volume. Set in the commit that writes the first of either, never on a volume made. |
+| Incompatible | 1 | `INCOMPAT_INLINE_LINKS` | The volume may have links whose targets are in the tree (items of kind 5) and which hold no block. Code that does not know them would find a link without its data and an item of a kind it takes for damage, so it must not open the volume. Set in the commit that writes the first such link (any link of up to 255 bytes made by code that knows the feature), never on a volume made; a volume without it has every target in a block, and is read and written by this code as it is. |
 
 What the format leaves room for:
 
-- **Inline data** (small files and link targets as tree items): a new item
-  kind, under an incompatible flag.
+- **Small files in the tree**, as links' targets are: a new item kind,
+  under an incompatible flag.
 - **A log for `fsync`**: a log root in the superblock's zero bytes, under
   an incompatible flag.
 - **Snapshots**: a tree of roots, each a tree like today's, with the
@@ -736,9 +754,13 @@ there and of the type said, no name twice; a whiteout's inode 0); the
 feature `INCOMPAT_WHITEOUTS` set if there is a whiteout or an opaque
 directory; extents (valid, in order, not overlapping,
 within the size, the block count, every data block's checksum, zeroes past
-the end). Each kind of damage has a message of its own. `fsck-myfs`
-says how many whiteouts and opaque directories a volume has, when it has
-any.
+the end); links (a target all in its block or in the tree, never both and
+never neither; one in the tree its link's size, at most 255 bytes, no
+NUL, at offset 0, a link's and nothing else's, and the feature
+`INCOMPAT_INLINE_LINKS` set if there is one). Each kind of damage has a
+message of its own. `fsck-myfs` says how many whiteouts and opaque
+directories a volume has, and how many links with their targets in the
+tree, when it has any.
 
 ```
 zig build                                    # zig-out/bin/mkfs-myfs, fsck-myfs
@@ -816,6 +838,25 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   size wrong with a whiteout in it, the opaque flag on a file, an unknown
   inode flag and the feature missing each found, an unknown incompatible
   feature beside it refused.
+- **Links' targets in the tree**: targets of 1, 7 and 255 bytes are in
+  the tree and hold no block, one of 256 is in a block; once a link's
+  inode was read from the medium, its target asks the device for nothing
+  where it is in the tree, and for one block where it is not. A link
+  changed between the two by `unlink` and `symlink` again, back and
+  forth, leaves neither item nor block behind. A second name, a rename
+  over it, a whiteout over it, new times and owner, and its last name
+  gone while it is open. The feature: not set on a volume made nor by a
+  long link, set in the commit of the first short one; a volume as one
+  from before the feature has them (every target in a block, made by
+  the volume with its targets kept out of the tree) checks clean, reads,
+  takes changes with the feature still off, and gets it with its first
+  short link, the old links staying in their blocks. Damage: a NUL in
+  the item, a size that is not its length, blocks beside it, the item on
+  a file, at another offset, gone (the link then reads as `Corrupt`),
+  the feature missing. Among the random operations against the model and
+  in every crash state, a link in eight has a target too long for the
+  tree and a quarter of the rest are made in blocks as an older volume's.
+  `mkfs-myfs` writes the same bytes as the volume's own calls do.
 - **Readers in parallel**: three threads look up names, read inodes,
   file blocks and listings of a directory of 1500 files, with the tree
   read in from nothing, while a fourth makes and removes files beside
@@ -830,7 +871,9 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   committed by its timer, on a disk that fails, from four threads at
   once, and with readers (`stat` by handle and by node, reads) on two
   CPUs while two others make and remove files, move directories in
-  opposite directions and commit; across a reboot, with every crash state of the first boot's
+  opposite directions and commit; links read after a mount with nothing
+  asked of the disk for a target in the tree and a block for one that
+  is not, each kind changed for the other, across mounts; across a reboot, with every crash state of the first boot's
   writes replayed and checked (`persistence.md`), the layer's operations
   among them (`tests/kernel/myfs_persist.zig`: each step whole or not
   there); and `fsck-myfs` on the disk every scenario leaves behind.
@@ -851,7 +894,8 @@ Each of these is a task in the [roadmap](todo.md#storage-and-filesystems).
   the page cache, is later.
 - An extent joins only the one before it; one written before its
   neighbour on the right is not merged with it.
-- Inline data, a log for `fsync`, snapshots, clones, compression (above).
+- Small files in the tree, a log for `fsync`, snapshots, clones,
+  compression (above).
 - A repairing `fsck`.
 
 ## Sources
