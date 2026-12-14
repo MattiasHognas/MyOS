@@ -2368,3 +2368,67 @@ A decision that is changed is changed here too, with the date and why.
     picture standing), and a plane that shows another part of a larger
     framebuffer shows that part. The connector's `DPMS` is off until
     a mode is first set.
+- **A path is walked as the program gave it: one copy, `.` and `..`
+  walked, a link walked on from its directory** (2026-12-14). A path was
+  copied from the program, made absolute and plain into a second buffer
+  (`vfs.normalize`, with the working directory's text copied twice for
+  a relative one), and copied a third time by the walk, which put a
+  link's target into the text and began again from the root; `..` was
+  taken out of the text before anything was looked up, so `a/link/..`
+  was `a` where Linux says the directory above what the link points to.
+  Now (`vfs.walkGiven`, `Path.Walking.prepareGiven`):
+  - The text is copied once, into the middle of the call's path buffer,
+    and walked where it lies. Each name walked is put behind the path
+    walked so far, which is never further on than where the name was
+    read, so a path with no `.`, `..` or doubled slash moves no byte;
+    the path the walk came to is plain and absolute without a pass of
+    its own, and is what `getcwd`, `/proc/self/fd/<n>` and the calls
+    after the walk get. A relative path's directory is copied once, to
+    end just before the text. A link's target is read into the buffer's
+    first third and put before the text not yet read.
+  - `.` and `..` are of a directory: after a file they are `ENOTDIR`,
+    after a missing name `ENOENT`, in a directory the caller may not
+    search `EACCES`, as `path_resolution(7)` has it; `stat("d/.")` no
+    longer answers for a `d` it could not search. `..` goes up from
+    where the walk is, after a link from where the link led.
+  - `..` is taken by cutting the last name off the path walked so far
+    and going through the names left again (hits in the cache of
+    names), not by a parent kept with the directory. The cache has no
+    parent to ask, a mount point and a bind come out right by the text
+    (the directory the mount is in, as Linux), and a view is asked of
+    the path `..` leads to as of any other, so `..` leaves no view. A
+    parent in the cache is a task for when such paths are measured
+    ([todo](todo.md), FS-139).
+  - A name longer than 255 bytes is `ENAMETOOLONG` only where its
+    directory is there (in a missing one `ENOENT`, after a file
+    `ENOTDIR`), as Linux's filesystems say it when asked; a link with an
+    empty target is `ENOENT`.
+  - `execve` alone wants the name the program gave, made plain but with
+    no link followed (`/proc/self/exe` aside, what `argv[0]` and an
+    interpreter's script are made from). That is the path the walk came
+    to unless it went through a link (`Path.linked`); then, and only
+    then, the text is read from the program again and made plain
+    (`Path.namedAgain`). A program that changes the text between the
+    two reads gets the name it wrote last, of a file the walk already
+    chose and checked: nothing is decided by the second read.
+  - Not for a view that moves, the files `execve` loads for a program,
+    and the kernel's own calls by a path: those still make the path
+    plain and walk it the old way ([todo](todo.md), FS-138).
+  - The three buffers of `PATH_MAX` were never on the kernel stack:
+    they are one block of 12 KiB from the heap, kept for each CPU
+    between calls (`getPathBuffer`), and stay so, the middle one now
+    the directory's text and the last the program's. One copy frees no
+    stack. The walk's frames in a Debug build are some hundred bytes
+    less than they were on the way to a filesystem (the system call's
+    frame, the walk's and `next`'s: 2656 bytes from 2768), kept so by
+    having what is seldom gone through in functions of its own.
+  - Measured ([development](development.md), "A path copied once"): a
+    `stat` 2% faster, as root and as another user, a lookup 2 to 3%.
+    The copies and the pass were some 5% of a `stat`'s profile, and the
+    walk of a text in place does a little more for each name (what
+    comes after it, to know the last). A byte stored into the text just
+    before the hashes read the words around it cost that gain and 2%
+    more until the slash between two names was written only where it
+    was missing; and the walker's `next` cut into functions for a
+    smaller frame cost as much again, inlined or not, so only its rare
+    parts are cut out.

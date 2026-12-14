@@ -304,15 +304,22 @@ Every other number returns `ENOSYS`.
   When the shell gets the terminal back, the settings are put back.
 - **Symbolic links** are followed in every part of a path, at most 40
   of them (`ELOOP`); not in the last part for `lstat`, `readlink`,
-  `unlink`, `rename` and `open` with `O_NOFOLLOW` (`ELOOP`). Paths are
-  made plain before links are followed, so ".." after a link goes back
-  to where the link is, not up from where it points, as Linux has it.
+  `unlink`, `rename` and `open` with `O_NOFOLLOW` (`ELOOP`); before a
+  "." or a slash at the end they are (`lstat("link/.")` is the
+  directory). A link's target is walked from the directory the link is
+  in, and ".." after a link goes up from where it points, as on Linux.
+  (Not yet in a `chroot`: there paths are made plain before links are
+  followed, and ".." after a link goes back to where the link is.)
   The image has the links of a merged `/usr`; `symlink` makes them in `/tmp` and on myfs.
 - **Paths** are at most 4095 bytes, each name in them at most 255
   (`ENAMETOOLONG`). A relative path starts at the working directory, or
-  at a directory descriptor for the `...at` calls. "." and ".." and
-  doubled slashes are resolved before anything is looked up, ".." at the
-  root staying there; a slash at the end asks for a directory.
+  at a directory descriptor for the `...at` calls. "." and ".." are
+  walked as names are: each needs a directory before it (`ENOTDIR`
+  after a file, `ENOENT` after a missing name, so `missing/../file` is
+  `ENOENT`) that the caller may search (`EACCES`), ".." at the root
+  stays there, and doubled slashes count as one; a slash at the end
+  asks for a directory. What the kernel says back (`getcwd`,
+  `/proc/self/cwd`, `/proc/self/fd/<n>`) has none of them.
 - **Unix-domain addresses** (`bind`, `connect`, `sendto`): a path ends at
   its NUL, or where the address's length ends if it has none before, as
   Linux's `unix_mkname_bsd` reads it (D-Bus gives its paths so); a name
