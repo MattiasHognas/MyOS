@@ -107,7 +107,7 @@ scripts/run-qemu.sh   # boots into the shell; try "ls /usr/bin", or "exit"
 | `zig build docs` | Generate API docs from `//!` and `///` comments into `zig-out/docs/`. |
 | `zig build test-host` | Native host unit tests. |
 | `zig build test-kernel` | Compile the test kernel only (no QEMU). |
-| `zig build check-frames` | Check that no kernel function has a stack frame near the size of a stack guard page (see [testing](testing.md#stack-frame-check)). |
+| `zig build check-frames` | Check that no kernel function has a stack frame near the size of a stack guard page, and in a Debug build that the functions on the deepest paths stay under their ceilings (see [testing](testing.md#stack-frame-check)). |
 | `zig build check-models` | Model-check the kernel's blocking protocols (see [testing](testing.md#model-checks)). |
 | `zig build check-dispatch` | Check that the normal kernel calls its syscall dispatcher directly (see [testing](testing.md#syscall-dispatch-check)). |
 | `zig build test-qemu` | Package a test ISO and run the QEMU scenarios (listed in [testing](testing.md#qemu-integration-test-scenarios)). |
@@ -2848,6 +2848,10 @@ of its own under `createOnce` (48 bytes for three more functions).
 `evdev_core.indexIn` still reads its number with `std.fmt.parseInt`,
 740 bytes deep: one written by hand would take other texts than it
 does. What is large and not on the deepest path now is MEM-15.
+Two guards keep the room: the frames cut here have ceilings in
+`check-frames` (`scripts/frame-ceilings.txt`, a Debug build), and
+`tests_kvm` notes a peak over 11300 bytes
+([testing](testing.md#stack-frame-check)).
 
 The names' benchmarks, the tree before (05b527f) and the tree after
 booted in turn, `tools/bench/run.sh --myos-only --only native_` and
