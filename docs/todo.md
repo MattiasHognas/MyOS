@@ -24,7 +24,7 @@ needed*.
 
 - `fsync` with four programs, slower than five days ago (IO-26)
 - What a desktop's programs meet: `/dev/shm`, timers at their time, POSIX timers (PROG-50, MEM-13, PROG-51)
-- Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
+- Profiles, before the desktop, and the rule they settle (VIEW-1, VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
 - A second desktop: niri, drawn through Mesa on the CPU (DESK-34)
@@ -43,7 +43,7 @@ needed*.
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
 - A and B partitions for the system image (FS-3)
 - Hardening (HARD-6, HARD-1, HARD-2, HARD-3)
-- Decide where programs come from once Debian is gone (PROG-60)
+- Decide where programs come from once Debian is gone, and who may change the system (PROG-60, VIEW-8)
 - MyOS's own compositor, if it is still wanted then (DESK-20, DESK-21, DESK-22)
 
 Beside these, whenever I am at the test machine: the test
@@ -1865,18 +1865,20 @@ more.
   in the dumps, or only those its grant reaches.
   - *Needs* VIEW-1. *Done when*: the rule chosen is written in
     [decisions](decisions.md) and the network cases test it both ways.
-- [ ] **VIEW-8 Who may install**: `apt` and `dpkg` change the whole
-  system and the person at the desktop is not user 0. The way in is
-  Debian's own `sudo`, `su` and `pkexec`
+- [ ] **VIEW-8 Who may change the system**: the person at the desktop
+  is not user 0, and installing changes the whole system. The rule is
+  MyOS's own and is decided with where programs come from: what a
+  session's view lets a program that became user 0 change (the system's
+  tree, for that command and what it starts, and nothing of another
+  person's), how the person is asked where the view, not the password,
+  is what stands in the way, and that a person's shell held by the
+  default profile stays held through `sudo` until this says otherwise.
+  Debian's `sudo`, `su` and `pkexec` are one way in, not what this is
+  built for
   ([decisions](decisions.md#two-layers-linuxs-access-control-as-abi-views-around-it)).
-  What is left is the view's side: what a session's view lets a program
-  that became user 0 through `sudo` change (the system's tree, for that
-  command and what it starts, and nothing of another person's), and
-  how the person is asked where the view, not the password, is what
-  stands in the way.
-  - *Needs* VIEW-1, PROG-1. *Done when*: a person who
-    is not user 0 cannot run `apt install` as they are, can with
-    Debian's `sudo`, and a program they run cannot do so without them.
+  - *Needs* PROG-60. *Done when*: a person who is not user 0 cannot
+    change the system as they are, can through the way decided, and a
+    program they run cannot do so without them.
 - [ ] **VIEW-25 A change of a file's mode or owner decided in the
   filesystem's own step**: `chmod`, `chown` and the clearing of the
   set-ID bits by a write (`syscall.removePrivs`) read the file's mode
