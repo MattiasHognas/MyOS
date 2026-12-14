@@ -292,16 +292,37 @@ const Path = struct {
     /// `AGAIN`: the path is relative, and a directory is being renamed or
     /// removed (`vfs.dirs.isMoving`): the base's path may be behind its
     /// filesystem, and the caller waits for the move and comes again.
+    ///
+    /// (The copy from user memory and the rest in frames of their own:
+    /// the copy can fault, and the page be read from a disk on top of it,
+    /// with no more than the frames of its callers under it.)
     noinline fn plainFromUser(p: *proc.Process, v: ?*const kview.View, w: *Walking, ptr: u64, raw_buf: []u8, out: []u8, base_buf: []u8) u64 {
-        const len = if (w.given) |g| given: {
+        var len: usize = 0;
+        const failed = rawFromUser(w, ptr, raw_buf, &len);
+        if (failed != 0) return failed;
+        return plainOf(p, v, w, raw_buf[0..len], out, base_buf);
+    }
+
+    /// For `plainFromUser`: the path as the program gave it, into
+    /// `raw_buf`, its length into `len`; 0, or the error.
+    noinline fn rawFromUser(w: *const Walking, ptr: u64, raw_buf: []u8, len: *usize) u64 {
+        if (w.given) |g| {
             if (g.len >= raw_buf.len) return err(.NAMETOOLONG);
             @memcpy(raw_buf[0..g.len], g);
-            break :given g.len;
-        } else uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return switch (e) {
+            len.* = g.len;
+            return 0;
+        }
+        len.* = uaccess.copyStringFromUser(raw_buf, ptr) catch |e| return switch (e) {
             error.Fault => err(.FAULT),
             error.TooLong => err(.NAMETOOLONG),
         };
-        const raw = raw_buf[0..len];
+        return 0;
+    }
+
+    /// For `plainFromUser`: the path `raw` as the program gave it made
+    /// plain, into `out`.
+    noinline fn plainOf(p: *proc.Process, v: ?*const kview.View, w: *Walking, raw: []const u8, out: []u8, base_buf: []u8) u64 {
+        const len = raw.len;
         if (len == 0) return err(.NOENT);
         w.shown = kview.isMoving(v);
         w.directory_wanted = raw[len - 1] == '/';
@@ -377,10 +398,16 @@ const Path = struct {
     /// `stat`, whose frame is on the stack under a filesystem read cold
     /// (the deepest the test suite goes): a `Result` taken apart there
     /// is the path twice in that frame. The same steps as `fromWalk`.
-    fn fromObjectsInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool) u64 {
+    inline fn fromObjectsInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool) u64 {
+        return fromWalkInto(out, dirfd_arg, ptr, follow_last, true);
+    }
+
+    /// `fromWalk`, the path made in `out` (`fromObjectsInto`; `pathInto`
+    /// of a path not followed at its end).
+    fn fromWalkInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool, objects: bool) u64 {
         const p = thread.current().process orelse return err(.NOSYS);
         const storage = getPathBuffer() orelse return err(.NOMEM);
-        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = true };
+        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects };
         var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
         if (fail == 0) fail = @call(hot_call, Walking.walk, .{&w});
         if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
@@ -493,7 +520,12 @@ const Path = struct {
         fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             const out = w.storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
             const v = @atomicLoad(?*kview.View, &p.view, .acquire);
-            const failed = plainFromUser(p, v, w, ptr, w.rawBuf(), out, w.followedBuf());
+            // (`plainFromUser`'s two steps, each from this frame: the copy,
+            // which can fault, has nothing more under it.)
+            var len: usize = 0;
+            var failed = rawFromUser(w, ptr, w.rawBuf(), &len);
+            if (failed != 0) return failed;
+            failed = plainOf(p, v, w, w.rawBuf()[0..len], out, w.followedBuf());
             if (failed != 0) return failed;
             if (w.shown or !kview.isMoving(v)) w.named = w.plain;
             // A shown path is made the path it is by the walk, which asks
@@ -1267,10 +1299,12 @@ fn copyStringList(ptr: u64, bytes_left: *usize) union(enum) { list: StringList, 
 /// through links, an overlay and a filesystem on a disk: they are kept
 /// small, what is done before and after in functions of their own.)
 fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
-    var given = switch (Path.from(dirfd, ptr)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
+    // (Made in place, `fromWalkInto`: this frame is under the program's
+    // run, whose interpreter is looked up with each link on the way
+    // checked, the deepest a Debian boot goes.)
+    var given: Path = undefined;
+    const failed = Path.fromWalkInto(&given, dirfd, ptr, true, false);
+    if (failed != 0) return failed;
     defer given.deinit();
     return execGiven(f, &given, argv, envp);
 }
@@ -1871,12 +1905,8 @@ fn renameTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
 }
 
 /// `Path.fromNoFollow` into `out`: 0, or the error to return.
-fn pathInto(dirfd: u64, ptr: u64, out: *Path) u64 {
-    switch (Path.fromNoFollow(dirfd, ptr)) {
-        .path => |p| out.* = p,
-        .fail => |e| return e,
-    }
-    return 0;
+inline fn pathInto(dirfd: u64, ptr: u64, out: *Path) u64 {
+    return Path.fromWalkInto(out, dirfd, ptr, false, false);
 }
 
 /// For `renameTry`: whether what `old` names is a directory, into
@@ -3378,27 +3408,34 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
         what = .none;
     };
     const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
-    var opened: OpenFile = .{};
     const access = flags & abi.O.ACCMODE;
     if (access == abi.O.ACCMODE) return err(.INVAL);
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
     if (openMountRefused(given, &what, flags)) |e| return e;
     if (openRefused(given, &what, flags)) |e| return e;
     if (noatimeRefused(given, &what, flags)) |e| return e;
+    // The open file is made on the heap before what it opens is (as
+    // Linux's `alloc_empty_file`), not in this frame, which is under the
+    // deepest of them (a file made in a filesystem on a disk).
+    const opened = heap.allocator.create(OpenFile) catch return err(.NOMEM);
+    opened.* = .{};
     const failed: ?u64 = switch (what) {
         .symlink => err(.LOOP),
-        .none => openCreated(path, &given.walked, flags, mode, directory_wanted, sure, &opened),
-        .directory => openDirectory(path, &given.walked, access, sure, &opened),
-        .node => |n| if (directory_wanted) err(.NOTDIR) else openNode(path, n, flags, &opened),
+        .none => openCreated(path, &given.walked, flags, mode, directory_wanted, sure, opened),
+        .directory => openDirectory(path, &given.walked, access, sure, opened),
+        .node => |n| if (directory_wanted) err(.NOTDIR) else openNode(path, n, flags, opened),
         // A socket's name is not opened: it is connected to (Linux's error).
         .socket => err(.NXIO),
-        .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, &opened),
-        .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, path, access, &opened),
-        .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, sure, &opened),
-        .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, null, flags, sure, &opened),
+        .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, opened),
+        .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, path, access, opened),
+        .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, sure, opened),
+        .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, null, flags, sure, opened),
     };
-    if (failed) |e| return e;
-    return installOpened(p, path, flags, &opened);
+    if (failed) |e| {
+        heap.allocator.destroy(opened);
+        return e;
+    }
+    return installMade(p, path, flags, opened);
 }
 
 /// `openNamed` of a path that names nothing: made with `O_CREAT`. `AGAIN`
@@ -3410,21 +3447,10 @@ noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64,
     if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
     const access = flags & abi.O.ACCMODE;
     var made = true;
-    opened.node = vfs.createAs(path, walked, madeBy(path, mode, false, 0o644)) catch |e| switch (e) {
-        // Another thread made it between the look and now: opened as it
-        // is, its mode and owner the other's, with what any open of it
-        // asks (as on Linux, whose `O_CREAT` that finds a file opens it
-        // by `may_open`).
-        error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else blk: {
-            if (lostCreateRefused(path, flags)) |refused| return refused;
-            if (access != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return byPathError(e2);
-            made = false;
-            break :blk vfs.lookup(path) orelse return err(.NOENT);
-        },
-        // (Not so on the last try, with the moves held off.)
-        error.Stale => return if (sure) err(.NOENT) else AGAIN,
-        else => |other| return vfsError(other),
-    };
+    if (vfs.createAs(path, walked, madeBy(path, mode, false, 0o644))) |node| opened.node = node else |e| {
+        if (notCreated(e, path, flags, sure, opened)) |failed| return failed;
+        made = false;
+    }
     opened.mount = vfs.mountRefWalked(path, walked);
     opened.readable = access != abi.O.WRONLY;
     opened.writable = access != abi.O.RDONLY;
@@ -3450,6 +3476,28 @@ noinline fn lostCreateRefused(path: []const u8, flags: u64) ?u64 {
     if (!perm.mayFile(&node, mask)) return err(.ACCES);
     if (noatime and !perm.mayNoatime(vfs.attrsOfNode(&node).uid)) return err(.PERM);
     return null;
+}
+
+/// For `openCreated`: what a file that was not made (`e`) comes to:
+/// the error, or null with the file another made at `path` meanwhile in
+/// `opened`. A frame of its own: not under the make.
+noinline fn notCreated(e: vfs.ChangeError, path: []const u8, flags: u64, sure: bool, opened: *OpenFile) ?u64 {
+    switch (e) {
+        // Another thread made it between the look and now: opened as it
+        // is, its mode and owner the other's, with what any open of it
+        // asks (as on Linux, whose `O_CREAT` that finds a file opens it
+        // by `may_open`).
+        error.Exists => {
+            if (flags & abi.O.EXCL != 0) return err(.EXIST);
+            if (lostCreateRefused(path, flags)) |refused| return refused;
+            if (flags & abi.O.ACCMODE != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return byPathError(e2);
+            opened.node = vfs.lookup(path) orelse return err(.NOENT);
+            return null;
+        },
+        // (Not so on the last try, with the moves held off.)
+        error.Stale => return if (sure) err(.NOENT) else AGAIN,
+        else => |other| return vfsError(other),
+    }
 }
 
 /// `openNamed` of a directory: for reading only. The open file holds
@@ -3780,19 +3828,9 @@ fn startWriting(opened: *OpenFile) ?u64 {
     return null;
 }
 
-/// The end of `openNamed`: `opened` in a descriptor of its own.
+/// An open file made in the caller's frame (`opened`) in a descriptor
+/// of its own: copied to the heap first.
 fn installOpened(p: *proc.Process, path: []const u8, flags: u64, opened: *OpenFile) u64 {
-    opened.nonblock = flags & abi.O.NONBLOCK != 0;
-    // A file open for writing keeps its path: what it is changed through
-    // is told to watchers by it (`inotify`), and its closing too.
-    if (opened.kind == .file and opened.writable and opened.generated == null and opened.comm_target == null) {
-        opened.path = heap.allocator.dupe(u8, path) catch {
-            open_file.stopWriting(opened);
-            vfs.release(&opened.node);
-            return err(.NOMEM);
-        };
-    }
-
     // Allocated before the table is locked, and freed again if it is full.
     const of = heap.allocator.create(OpenFile) catch {
         open_file.stopWriting(opened);
@@ -3804,6 +3842,24 @@ fn installOpened(p: *proc.Process, path: []const u8, flags: u64, opened: *OpenFi
         return err(.NOMEM);
     };
     of.* = opened.*;
+    return installMade(p, path, flags, of);
+}
+
+/// `installOpened` of an open file made on the heap already (`of`):
+/// given to the process, or freed with what it holds.
+fn installMade(p: *proc.Process, path: []const u8, flags: u64, of: *OpenFile) u64 {
+    of.nonblock = flags & abi.O.NONBLOCK != 0;
+    // A file open for writing keeps its path: what it is changed through
+    // is told to watchers by it (`inotify`), and its closing too.
+    if (of.kind == .file and of.writable and of.generated == null and of.comm_target == null) {
+        of.path = heap.allocator.dupe(u8, path) catch {
+            open_file.stopWriting(of);
+            vfs.release(&of.node);
+            open_file.freeContents(of);
+            heap.allocator.destroy(of);
+            return err(.NOMEM);
+        };
+    }
     return installFileFlags(p, of, 0, flags & abi.O.CLOEXEC != 0) orelse {
         open_file.destroy(of);
         return err(.MFILE);
@@ -5155,10 +5211,11 @@ noinline fn accessChecked(dirfd: u64, path_ptr: u64, mode: u32, follow: bool, re
         me.checks_by = null;
         heap.allocator.destroy(b);
     };
-    var given = switch (Path.fromObjects(dirfd, path_ptr, follow)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
+    // (Made in place, `fromObjectsInto`: this frame is under the copy of
+    // the path from user memory, which can fault and read from a disk.)
+    var given: Path = undefined;
+    const failed = Path.fromObjectsInto(&given, dirfd, path_ptr, follow);
+    if (failed != 0) return failed;
     defer given.deinit();
     if (given.walked.object) return accessObject(&given, mode);
     return accessWalked(&given, mode);
@@ -5212,17 +5269,25 @@ noinline fn accessObject(given: *const Path, mode: u32) u64 {
 /// `/proc/self/exe`, by which a program finds its own file. `EINVAL` for
 /// what exists and is no link, or a size of zero; `ENOENT`; `EFAULT`.
 fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
-    var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
+    // (The path through `pathInto`, the rest in `readlinkGiven`: this
+    // frame is on the stack under the walk, which through `/sys` is among
+    // the deepest a system call goes.)
+    var given: Path = undefined;
+    const failed = pathInto(dirfd, path_ptr, &given);
+    if (failed != 0) return failed;
     defer given.deinit();
-    const path = given.text;
     if (size == 0) return err(.INVAL);
+    return readlinkGiven(&given, buf, size);
+}
+
+/// `readlink` of the path `given`, once walked: the link's target, as
+/// much of it as fits in `size` bytes at `buf`.
+noinline fn readlinkGiven(given: *Path, buf: u64, size: u64) u64 {
+    const path = given.text;
     var target_buf: [384]u8 = undefined; // most targets; longer ones on the heap
     var heap_buf: ?[]u8 = null;
     defer if (heap_buf) |h| heap.allocator.free(h);
-    const target = switch (namedWalked(&given)) {
+    const target = switch (namedWalked(given)) {
         .none => return missing(path, &given.walked),
         .file, .directory, .generated, .node, .fifo, .socket => return err(.INVAL),
         .symlink => blk: {
