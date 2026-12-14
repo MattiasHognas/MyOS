@@ -22,6 +22,7 @@ test {
     std.testing.refAllDecls(@import("raw_spinlock_test.zig"));
     std.testing.refAllDecls(@import("lock_order_test.zig"));
     std.testing.refAllDecls(@import("startup_stack_test.zig"));
+    std.testing.refAllDecls(@import("profile_sort_test.zig"));
     std.testing.refAllDecls(@import("sh_words_test.zig"));
     std.testing.refAllDecls(@import("net_text_test.zig"));
     std.testing.refAllDecls(@import("dns_text_test.zig"));

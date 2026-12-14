@@ -116,10 +116,11 @@
 #          installs curl, python3, openssh-server, git and others by
 #          name, which run, and upgrades libc6 under what runs, and
 #          Debian's own `dpkg --root` installs the seed's packages
-#          and vim into an empty tree on the volume and on a tmpfs,
-#          and vim through a bind, its scripts run in the tree by `chroot`:
-#          session-userland-apt.txt, and over TLS where the host has
-#          openssl: session-userland-tls.txt; MYOS_USERLAND_APT=0
+#          and vim into an empty tree on the volume, its scripts run in
+#          the tree by `chroot`: session-userland-apt.txt; with
+#          MYOS_USERLAND_ROOT=all into one on a tmpfs too and vim
+#          through a bind: session-userland-root-more.txt; and over
+#          TLS where the host has openssl: session-userland-tls.txt; MYOS_USERLAND_APT=0
 #          leaves that out, saying so; MYOS_USERLAND_PCAP_MAXLEN cuts
 #          each frame of that boot's pcap to its first bytes), and a
 #          .NET program runs under Debian's own C library; with the
@@ -1233,11 +1234,19 @@ boot_scenario() {
                 # session-userland-mark.txt at #mark), or with the
                 # archive in a boot after it, which shows that what apt
                 # installed is there after a restart.
-                local apt_lines=/dev/null tls_lines=/dev/null debian_timeout="$timeout_s" debian_prompt="$MYOS_PROMPT_TIMEOUT"
+                local apt_lines=/dev/null tls_lines=/dev/null root_lines=/dev/null debian_timeout="$timeout_s" debian_prompt="$MYOS_PROMPT_TIMEOUT"
                 local debian_mark=tests/shell/session-userland-mark.txt
-                rm -f "$out/userland/debian-archive" "$out/userland/debian-updates" "$out/userland/tls"
+                rm -f "$out/userland/debian-archive" "$out/userland/debian-updates" "$out/userland/tls" "$out/userland/root-more"
                 if [[ -d "$served/debian" ]]; then
                     apt_lines=tests/shell/session-userland-apt.txt
+                    # Debian's own `dpkg --root` into a tree on the volume
+                    # always; into one on a tmpfs and through a bind only
+                    # when asked for (MYOS_USERLAND_ROOT=all), as the two
+                    # take a minute and a half of CI's emulated boot.
+                    if [[ "${MYOS_USERLAND_ROOT:-volume}" == all ]]; then
+                        root_lines=tests/shell/session-userland-root-more.txt
+                        : >"$out/userland/root-more"
+                    fi
                     debian_timeout=$((timeout_s * 2))
                     debian_prompt=$((MYOS_PROMPT_TIMEOUT * 2))
                     debian_mark=/dev/null
@@ -1252,6 +1261,7 @@ boot_scenario() {
                 fi
                 sed -e '/^#debian-archive$/{' -e "r $apt_lines" -e 'd' -e '}' tests/shell/session-userland-debian.txt |
                     sed -e '/^#tls$/{' -e "r $tls_lines" -e 'd' -e '}' |
+                    sed -e '/^#root-more$/{' -e "r $root_lines" -e 'd' -e '}' |
                     sed -e '/^#mark$/{' -e "r $debian_mark" -e 'd' -e '}' |
                     sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@TLSPORT@/$tls_port/g" \
                         -e "s/@NAMES@/$(grep -v '^#' tools/archive/names.txt | tr '\n' ' ' | sed 's/ *$//')/" >"$out/userland/session-debian.txt"
@@ -2426,10 +2436,15 @@ run_scenario() {
                 # own vi untouched.
                 expect_line "^root-fetched=0 $seed_packages\$"
                 expect_line '^root-vim=0 2$'
-                expect_line '^root-tmpfs-mount=0 tmpfs$'
-                expect_line '^root-bind-mount=0$'
-                local tree
-                for tree in disk tmpfs bind; do
+                # The tmpfs and the bind only when asked for
+                # (MYOS_USERLAND_ROOT=all).
+                local tree trees=(disk)
+                if [[ -f "$out/userland/root-more" ]]; then
+                    trees=(disk tmpfs bind)
+                    expect_line '^root-tmpfs-mount=0 tmpfs$'
+                    expect_line '^root-bind-mount=0$'
+                fi
+                for tree in "${trees[@]}"; do
                     if [[ $tree == bind ]]; then
                         expect_line "^root-bind-installed=0 /usr/bin/vim\\.tiny\$"
                     else
@@ -2440,10 +2455,14 @@ run_scenario() {
                     expect_line "^root-$tree removed=0 deinstall ok config-files conf 1 vi gone\$"
                     expect_line "^root-$tree purged=0 known 0 left 0 audit 0\$"
                 done
-                (($(grep -c '^VIM - Vi IMproved 9\.' "$log") == 3)) || fail "vi did not run in each of the three trees dpkg --root installed: $(grep -c '^VIM - Vi IMproved' "$log") times"
-                expect_line '^root-through-bind /var/tmp/root-disk/usr/bin/dpkg outer-vi /usr/bin/vim\.tiny 0$'
-                expect_line '^root-tar=0 etc/debian_version$'
-                expect_line '^root-umount=0$'
+                (($(grep -c '^VIM - Vi IMproved 9\.' "$log") == ${#trees[@]})) || fail "vi did not run in each of the ${#trees[@]} trees dpkg --root installed: $(grep -c '^VIM - Vi IMproved' "$log") times"
+                if [[ -f "$out/userland/root-more" ]]; then
+                    expect_line '^root-through-bind /var/tmp/root-disk/usr/bin/dpkg outer-vi /usr/bin/vim\.tiny 0$'
+                    expect_line '^root-tar=0 etc/debian_version$'
+                    expect_line '^root-umount=0$'
+                else
+                    echo "note: MYOS_USERLAND_ROOT is not all: dpkg --root into a tree on a tmpfs and through a bind is left out"
+                fi
                 expect_line '^root-cleaned=0 in [0-9]+ ms$'
                 grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"
                 grep -q '^serve: 200 /file/debian/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's InRelease from the host ($serve_log)"

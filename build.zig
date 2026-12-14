@@ -317,7 +317,8 @@ pub fn build(b: *std.Build) void {
 
     // With `-Dstack-probe`, what is installed is the same kernel instrumented
     // (`probeKernel`).
-    const install_test_kernel = b.addInstallArtifact(if (kopts.stack_probe) probeKernel(b, test_kernel, target, optimize) else test_kernel, .{});
+    const shipped_test_kernel = if (kopts.stack_probe) probeKernel(b, test_kernel, target, optimize) else test_kernel;
+    const install_test_kernel = b.addInstallArtifact(shipped_test_kernel, .{});
     const test_kernel_step = b.step("test-kernel", "Compile the QEMU test kernel");
     test_kernel_step.dependOn(&install_test_kernel.step);
 
@@ -606,10 +607,13 @@ pub fn build(b: *std.Build) void {
     qemu_step.dependOn(&run_qemu.step);
 
     // No kernel function may have a stack frame that could step over a kernel
-    // stack's guard page. Checks the installed kernels, like the QEMU tests.
-    const run_frames = b.addSystemCommand(&.{ "bash", "scripts/check-frames.sh", "zig-out/bin/kernel.elf", "zig-out/bin/kernel-test.elf" });
-    run_frames.step.dependOn(&install_test_kernel.step);
-    run_frames.step.dependOn(b.getInstallStep());
+    // stack's guard page. Checks the kernels as built, the ones that would
+    // be installed, without installing them: so that `-Dbench` checks the
+    // kernels built to be benchmarked without putting them in place of the
+    // others.
+    const run_frames = b.addSystemCommand(&.{ "bash", "scripts/check-frames.sh" });
+    run_frames.addArtifactArg(kernel);
+    run_frames.addArtifactArg(shipped_test_kernel);
     const frames_step = b.step("check-frames", "Check the stack frame sizes of the kernel and the test kernel");
     frames_step.dependOn(&run_frames.step);
 
@@ -688,6 +692,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "timer_queue", "src/kernel/sync/timer_queue.zig" },
         .{ "io_core", "src/kernel/io_core.zig" },
         .{ "startup_stack", "src/kernel/startup_stack.zig" },
+        .{ "profile_sort", "src/kernel/profile_sort.zig" },
         .{ "sh_words", "app/sh_words.zig" },
         .{ "net_text", "app/net_text.zig" },
         .{ "dns_text", "app/dns_text.zig" },
