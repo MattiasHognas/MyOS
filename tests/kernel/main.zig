@@ -2650,6 +2650,36 @@ fn sysvShmProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// POSIX shared memory in `/dev/shm` from ring 3 (a name made, sized,
+/// mapped shared by two processes, removed; the sticky bit; a view with
+/// its own mount table), and `/proc/cmdline`, `pid_max` and `tainted`.
+/// The program is given the kernel's command line to compare with; every
+/// file it made is gone after, and its memory.
+fn devShmProgram() TestError!void {
+    const argv = [_][]const u8{ "devshm", root.commandLine() };
+    _ = helpers.runProgramArgs("/test/devshm", &argv, &.{}); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgramArgs("/test/devshm", &argv, &.{}) orelse return error.Failed;
+    if (code != 0) report("/test/devshm failed check", code);
+    try checkAt(@src(), code == 0);
+    try expectFootprint(memory);
+    // The same through each C library's `shm_open` and `shm_unlink`.
+    if (helpers.haveFixtures(&.{"musl-shm-open-static"})) {
+        const musl = helpers.runProgram("/fixtures/musl-shm-open-static") orelse return error.Failed;
+        if (musl != 0) report("shm_open (musl) exit status", musl);
+        try checkAt(@src(), musl == 0);
+    }
+    if (helpers.haveFixtures(&.{"glibc-shm-open-dynamic"})) {
+        if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
+            root.print("  skipped for glibc: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
+            return;
+        }
+        const glibc = helpers.runProgram("/fixtures/glibc-shm-open-dynamic") orelse return error.Failed;
+        if (glibc != 0) report("shm_open (glibc) exit status", glibc);
+        try checkAt(@src(), glibc == 0);
+    }
+}
+
 /// What `poll` and `epoll` report, as Linux does: hang-ups, `POLLRDHUP` and
 /// errors of pipes and sockets, edges, one-shot watches, taking fewer than
 /// are ready, instances watching instances; two copies at once; nothing
@@ -6148,6 +6178,7 @@ fn runCases() noreturn {
         .{ .name = "framebuffer: time to fill and to scroll the screen", .func = framebufferDrawTimes },
         .{ .name = "timerfd: once, repeating, absolute, each clock, poll, select, epoll, fork, dup (ring 3)", .func = timerfdProgram },
         .{ .name = "System V shared memory: keys, IDs, attach, detach, removal, permissions (ring 3)", .func = sysvShmProgram },
+        .{ .name = "POSIX shared memory in /dev/shm, /proc/cmdline, pid_max and tainted (ring 3)", .func = devShmProgram },
         .{ .name = "DRM: modes, dumb buffers, page flips and their events, master, a panic over the picture, nothing left after a kill (ring 3)", .func = drmDisplay },
         .{ .name = "DRM: atomic commits as a compositor makes them, tested and refused ones changing nothing, blobs, the legacy calls on the same state (ring 3)", .func = drmAtomic },
     };

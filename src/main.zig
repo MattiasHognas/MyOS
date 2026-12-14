@@ -714,6 +714,7 @@ noinline fn initRest() void {
     // there), and the pseudo-terminals' in them.
     vfs.mount("/dev", kernel.fs.devtmpfs.get()) catch unreachable;
     vfs.mount("/dev/pts", kernel.fs.devpts.get()) catch unreachable;
+    mountShm();
     mountProcAndSys();
 
     // The terminal: keys from the keyboard and the serial line, what is
@@ -728,9 +729,18 @@ noinline fn initRest() void {
     if (drivers.xhci.isPresent()) drivers.hid.start();
 }
 
+/// POSIX shared memory's place, `/dev/shm`: a filesystem in memory of its
+/// own, mode 1777, `nosuid` and `nodev` as Linux's distributions mount
+/// it, there in every boot (with a userland laid over the root too, which
+/// keeps the mounts made here) and in every view's table made from the
+/// machine's. Not inlined, as `mountProcAndSys`.
+noinline fn mountShm() void {
+    vfs.mountWith("/dev/shm", tmpfs.initShm(), .{ .nosuid = true, .nodev = true }) catch unreachable;
+}
+
 /// What the kernel tells of the processes and the machine, mounted:
-/// Linux's proc, sysfs and the one control group's cgroup2 (the fifth to
-/// seventh of the nine mounts made at boot). Not inlined: each filesystem is a
+/// Linux's proc, sysfs and the one control group's cgroup2 (the sixth to
+/// eighth of the ten mounts made at boot). Not inlined: each filesystem is a
 /// value of some hundred bytes, which would be in `initRest`'s frame.
 noinline fn mountProcAndSys() void {
     vfs.mount("/proc", kernel.fs.proc.get()) catch unreachable;

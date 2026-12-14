@@ -2286,6 +2286,20 @@ run_scenario() {
             expect_line '^su-back=[1-9][0-9]*$'
             expect_line '^su=0$'
             expect_line '^after-su 0$'
+            # POSIX shared memory's place in Debian's tree: a tmpfs of
+            # its own, anyone's to make files in, nobody's to remove
+            # another's; and the three files of /proc LTP stops at.
+            expect_line '^shm 1777 root directory tmpfs tmpfs rw,nosuid,nodev,relatime$'
+            expect_line '^shared$'
+            expect_line '^shm-made=0$'
+            expect_line '^sticky=1$'
+            expect_line '^root-removed=0$'
+            if [[ -e zig-out/test/initrd/fixtures/glibc-shm-open-dynamic ]]; then
+                expect_line '^shm_open: shared$'
+                expect_line '^shm-open=0$'
+            fi
+            expect_line '^proc-files 1 4194304 0$'
+            expect_line '^cmdline: .*state='
             # Capabilities through Debian's `setpriv` (libcap-ng): what
             # user 0 has, as Linux 6.1 says it; the bounding set dropped
             # from; `no_new_privs`; `nobody` with CAP_NET_RAW from the

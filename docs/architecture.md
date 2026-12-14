@@ -133,7 +133,7 @@ files (`app/deb.zig`, `app/untar.zig`), then `dpkg`'s empty database
 ([development](development.md#debian-from-the-prompt)). Then Debian's
 own `dpkg` installs and configures every package again inside the tree,
 as `debootstrap`'s second stage: `userland` mounts `/proc`, `/sys`,
-`/dev` and `/dev/pts` in the tree, enters it with `chroot` for each run
+`/dev`, `/dev/pts` and `/dev/shm` in the tree, enters it with `chroot` for each run
 of `dpkg`, and takes the mounts away at the end. It writes the tree's
 `apt` sources, and last makes the volume's link `/var/lib/myos/userland`
 -> `userlands/debian` (under another name, then renamed), which the
@@ -406,12 +406,15 @@ user thread to another. Read: `src/arch/x86_64/fpu.zig`.
 **Files.** A small virtual filesystem layer with filesystems mounted at
 paths: the read-only initrd at the root (or, when the command line names
 them, the system's myfs state volume laid over its EROFS image from the
-disk as the root, by `fs/overlay.zig`), the filesystem in memory at
-`/tmp`, and FAT32, EROFS and myfs volumes that `mount(2)` puts at a
-directory. The mount table has 32 slots (a boot from the disk takes 9,
-a Debian tree with `/proc`, `/sys`, `/dev` and `/dev/pts` mounted in it
-4 more; one more than fit is `ENOSPC`, as Linux's limit gives) and no
-lock. Whether a path is a mount point, which a walk asks of every name
+disk as the root, by `fs/overlay.zig`), the filesystems in memory at
+`/tmp` and `/dev/shm` (POSIX shared memory, mode 1777, `nosuid` and
+`nodev`; in every boot, with a userland laid over the root too, and in
+every view as its other mounts), and FAT32, EROFS and myfs volumes that `mount(2)` puts at a
+directory. The mount table has 32 slots (a boot from the disk takes 10,
+a Debian tree with `/proc`, `/sys`, `/dev`, `/dev/pts` and `/dev/shm`
+mounted in it 5 more; one more than fit is `ENOSPC`, as Linux's limit
+gives, once the mounts no table holds any more are taken apart:
+`blockfs.roomForMount`) and no lock. Whether a path is a mount point, which a walk asks of every name
 it comes to, is said by one cache line for the whole table
 (`mountpoints.zig`): a filter of 256 bits, in which each mount point
 sets the bit a hash of its path's length and last eight bytes chooses,
@@ -573,7 +576,7 @@ it, which is what bash's `<(...)` hands a program as `/dev/fd/63`.
 Read: `src/kernel/vfs.zig`, `dirs.zig`, and for each part:
 
 - the initrd: `src/kernel/fs/tarfs.zig`, its archive format `fs/tar.zig`;
-- `/tmp`, and each `mount -t tmpfs` (a filesystem of its own, with
+- `/tmp`, `/dev/shm`, and each `mount -t tmpfs` (a filesystem of its own, with
   Linux's options: `fs/tmpfs_options.zig`): `fs/ramfs.zig`, `fs/tmpfs.zig`;
 - FAT32: the volume code in `fs/fat32.zig` (read, and written in an order
   that keeps a crash to the file changed; no kernel dependencies, tested on

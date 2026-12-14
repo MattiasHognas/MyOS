@@ -1,8 +1,9 @@
 //! The filesystems in memory: `ramfs.zig` with pages for its blocks and
 //! a lock around it, one for each mount. The kernel mounts one at `/tmp`
-//! at boot (`init`), which stays; `mount -t tmpfs` makes another for each
-//! call (`mountAt`: an `Instance`, with its own entries, lock and
-//! limits, in the caller's mount table), and it is taken apart, its
+//! at boot (`init`) and another at `/dev/shm` (`initShm`), which stay;
+//! `mount -t tmpfs` makes another for each call (`mountAt`: an
+//! `Instance`, with its own entries, lock and limits, in the caller's
+//! mount table), and it is taken apart, its
 //! pages and entries given back, once its mount is gone: by `umount2`
 //! (`unmountAt`) or, where it left its last table with something still
 //! holding it or with the view that mounted it, by the VFS
@@ -96,6 +97,9 @@ const Instance = struct {
 
 /// The one the kernel mounts at `/tmp` (`init`).
 var boot: Instance = undefined;
+/// The one the kernel mounts at `/dev/shm` (`initShm`), where `shm_open`
+/// makes its files.
+var shm: Instance = undefined;
 
 fn instance(ctx: *anyopaque) *Instance {
     return @ptrCast(@alignCast(ctx));
@@ -215,6 +219,20 @@ pub fn init() vfs.Fs {
     const t = now();
     boot = .{ .fs = .{ .gpa = heap.allocator, .blocks_max = pmm.totalPages() / 2, .root_times = .{ .atime = t, .mtime = t, .ctime = t } } };
     return fsOf(&boot);
+}
+
+/// The filesystem of POSIX shared memory, empty, to be mounted at
+/// `/dev/shm`: one of its own, with Linux's defaults for a `tmpfs` (half
+/// of the machine's memory, as many entries as half its pages, mode
+/// 1777, root's). Call once.
+pub fn initShm() vfs.Fs {
+    const t = now();
+    const half = pmm.totalPages() / 2;
+    shm = .{
+        .fs = .{ .gpa = heap.allocator, .blocks_max = half, .root_times = .{ .atime = t, .mtime = t, .ctime = t }, .root_mode = 0o1777 },
+        .inodes_max = half,
+    };
+    return fsOf(&shm);
 }
 
 /// The filesystem of the instance `in`, for the VFS.
@@ -767,7 +785,7 @@ pub fn unmountAt(target: []const u8) vfs.UnmountError!void {
     mounts_lock.lock();
     defer mounts_lock.unlock();
     const at = vfs.fsMountedAt(target) orelse return error.NotMounted;
-    if (at.lookup != &lookup or at.ctx == @as(*anyopaque, @ptrCast(&boot))) return error.NotMounted;
+    if (at.lookup != &lookup or at.ctx == @as(*anyopaque, @ptrCast(&boot)) or at.ctx == @as(*anyopaque, @ptrCast(&shm))) return error.NotMounted;
     // (A bind of one has its filesystem, and is `vfs.unbind`'s.)
     if (vfs.isBind(target)) return error.NotMounted;
     const in = instance(at.ctx);

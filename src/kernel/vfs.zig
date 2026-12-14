@@ -280,11 +280,11 @@ pub const MountFlags = packed struct(u8) {
     _: u4 = 0,
 };
 
-/// What a boot from the disk mounts (9), a Debian tree with `/proc`,
-/// `/sys`, `/dev` and `/dev/pts` mounted in it for its `dpkg` (4), and
-/// room for volumes and the mounts of views' own tables (`tables`),
-/// twenty in one view beside the boot's. A walk does not pay for the
-/// size: it reads a slot only where `points` says a mount may be.
+/// What a boot from the disk mounts (10), a Debian tree with `/proc`,
+/// `/sys`, `/dev`, `/dev/pts` and `/dev/shm` mounted in it for its `dpkg`
+/// (5), and room for volumes and the mounts of views' own tables
+/// (`tables`), twenty in one view beside the boot's. A walk does not pay
+/// for the size: it reads a slot only where `points` says a mount may be.
 pub const MAX_MOUNTS = 32;
 
 comptime {

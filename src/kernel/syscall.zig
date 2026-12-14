@@ -1171,6 +1171,7 @@ fn pivotErrno(e: vfs.PivotError) u64 {
 /// directory of those that worked in the old one, and the old root's
 /// mounts taken out of the table (`proc.pivotEnd`).
 noinline fn pivotTo(p: *proc.Process, new: []const u8, put_old: []const u8) u64 {
+    blockfs.roomForMount();
     const top = heap.allocator.dupe(u8, kview.rootOf(viewNow())) catch return err(.NOMEM);
     defer heap.allocator.free(top);
     // Asked of the table as it is, before anything is made.
@@ -11723,6 +11724,8 @@ noinline fn vfatOwners(data: u64, out: *fat32.Owners) ?u64 {
 /// the caller's table (`mountChange`), which reads no type.
 fn mountCall(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
     const asked = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
+    // Slots that only wait to be emptied count as free.
+    blockfs.roomForMount();
     if (asked & abi.MS.CHANGES != 0) return mountChange(source_ptr, target_ptr, asked);
     return sysMount(source_ptr, target_ptr, type_ptr, flags, data);
 }

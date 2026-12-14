@@ -738,6 +738,23 @@ fn reapGoneMounts() void {
     while (vfs.reapGone() != 0 and tries < REAP_TRIES) : (tries += 1) timer.sleepMs(REAP_WAIT_MS);
 }
 
+/// Room in the mount table for one more mount, if the table is full only
+/// of mounts that no table holds any more and wait to be taken apart (the
+/// mounts of a process that ended a moment ago): the releaser asked to do
+/// it now, and waited for, a moment at most. A mount made then does not
+/// fail for slots that are as good as empty. Called before a mount is
+/// made, with no mounter's lock held (taking a mount apart takes them).
+pub fn roomForMount() void {
+    var waited: u32 = 0;
+    while (vfs.slotsInUse() >= vfs.MAX_MOUNTS and vfs.goneWaiting() and waited < ROOM_WAIT_MS) : (waited += 1) {
+        reapSoon();
+        timer.sleepMs(1);
+    }
+}
+
+/// The longest `roomForMount` waits: a few turns of the releaser.
+const ROOM_WAIT_MS = 2 * REAP_WAIT_MS;
+
 fn releaser() void {
     while (true) {
         {
