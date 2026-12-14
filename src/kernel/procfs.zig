@@ -409,6 +409,9 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
         list: std.ArrayList(u8) = .empty,
         info: bool,
         view: ?*const kview.View,
+        /// The process has ended: it has no mounts (Linux refuses the
+        /// open).
+        ended: bool = false,
 
         fn mount(o: *@This(), m: *const vfs.MountLine) error{OutOfMemory}!void {
             // As the process's root shows it (`chroot`, `pivot_root`): a
@@ -438,10 +441,11 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
         }
     };
     // (Held: its main thread's, which may end meanwhile.)
-    var out: Out = .{ .info = info, .view = proc.viewHeldOf(p) };
+    var out: Out = .{ .info = info, .view = null };
+    out.view = proc.viewHeldOf(p, &out.ended);
     defer proc.putView(out.view);
     errdefer out.list.deinit(heap.allocator);
-    try vfs.eachMountIn(kview.tableOf(@constCast(out.view)), &out, Out.mount);
+    if (!out.ended) try vfs.eachMountIn(kview.tableOf(@constCast(out.view)), &out, Out.mount);
     return out.list.toOwnedSlice(heap.allocator);
 }
 

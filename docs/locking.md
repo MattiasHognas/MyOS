@@ -31,6 +31,18 @@ protocols have also been model-checked (see
   ([filesystem](filesystem.md#locking-in-the-kernel)). They
   are taken after the table of mounted volumes' mutex and, for myfs, the
   list of its volumes' (`fs/myfsfs.zig`), never the other way round.
+  A `pivot_root` holds one mutex from before it looks at the views of
+  its table's processes until each has its new one and the old root's
+  mounts left (`view.zig`, `gate`), and so does whatever gives a
+  process a view made from the one it had or copies a mount table (a
+  narrowing, `chroot`, `unshare(CLONE_NEWNS)`, a first mount): it is
+  taken first, with no lock held, before the process-tree lock, the
+  table of mounted volumes' mutex and `dirs_lock`, never under them. A
+  walk, `fork` and `exit` do not take it: a child takes its parent's
+  view and working directory under the process-tree lock and its
+  parent's descriptor-table lock as it joins the list of processes, and
+  a walk that began with the root a pivot replaced and found nothing is
+  made again.
   The list of held directories (open ones and working directories,
   `dirs.zig`) and their paths are changed under a mutex too
   (`names.zig`, `dirs_lock`): taken by `open` and `close` of a
@@ -654,6 +666,7 @@ is also a model with the rule switched off, which must fail:
 | The cache of names: the store that takes an entry out, the read section's start and `synchronize`'s look at the counts sequentially consistent (an `xchg` and `lock xadd`; modelled with x86's store buffers) | No entry is read after it was freed | A release store taking it out (a plain `mov`) waits in the store buffer while `synchronize` reads an even count, and a lookup begun then reads the entry freed; so does a section begun with a plain store |
 | A directory's permission bits and owner kept for the walk (`dirattrs.zig`): a change counts itself in and puts the machine's count up before its filesystem is asked; a walk that keeps what it asked reads the count before it asks and keeps nothing while a change is in progress; the writers of an entry's two words take turns and make the first none before the second is written; a walk reads the first, the second, the first again, then the count | A lookup takes two words one walk wrote; a walk is decided by bits and an owner the directory had while it walked | A first word left in place while the second is written, or not read again, pairs one walk's bits with another's owner, and so do writers that take no turns; a stamp read after the filesystem was asked, or kept while a change is in progress, or a count put up after the change, lets a walk be decided by what a change replaced before the walk began |
 | A mount held against its unmount: a walk counts itself on its CPU's count and looks at the slot's state again after, the unmount closes the slot and looks at the counts after, each with a locked instruction (`lock xadd`, `lock cmpxchg`; modelled with x86's store buffers) | No filesystem is used after its unmount took it apart; an unmount that finds a hold says `Busy` and the mount stays | A count put up with a plain store waits in the store buffer while the unmount reads 0; so does a slot closed with a plain store while the walk finds it live; a walk that looks only before it counts is unmounted under |
+| `pivot_root` for every process of its table (`process.pivotBegin`, `pivotEnd`): a narrowing waits for the pivot (`view.gate`); a child gets the view its parent has as it joins the list of processes; a walk that found nothing by a view that is its process's no more is made again; the old root's mounts leave the table after every process has its view | Every process of the table that had the old root, and a child made meanwhile, have the new one; no walk of a name both roots have finds nothing | A view put in between the pivot's look and its change keeps the old root, and so does a child given the view read when its fork began; a walk not made again, or the mounts taken out first, finds nothing |
 
 A model is not the code: these results say the design holds, and each model
 names the functions it describes so that the two can be kept in step. The

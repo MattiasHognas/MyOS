@@ -3301,19 +3301,45 @@ pub const PivotError = error{
 /// made, and the caller keeps that it is to be taken away
 /// (`view.View.stacked`).
 ///
+/// With `outside`, a process of the table has a root that is not at or
+/// below `root` (the caller's root is a directory below another's): the
+/// mounts that are not at or below `root` stay in the table, for that
+/// process, and only the old root's leave.
+///
 /// Linux's rules, in its order: `error.Busy` for `new` or `put_old` in
 /// the mount `root` is in; `error.Invalid` for a `root` or a `new` that
 /// is not its mount's own directory, and for a `put_old` not at or below
 /// `new`. All paths as walked (absolute, no link left). With an error
 /// nothing has changed.
-pub fn pivot(gpa: std.mem.Allocator, root: []const u8, new: []const u8, put_old: []const u8) PivotError!void {
+///
+/// In two halves, between which the caller gives the table's processes
+/// their new root: what is made (`pivotBind`, which may fail) only adds
+/// to what a process with the old root sees, and what leaves
+/// (`pivotLeave`, which cannot) is out of the reach of one with the new
+/// root already. So a walk beside a pivot is in the old root's tree
+/// whole or in the new one's, but for one that began with the old root
+/// and comes to the table after the second half: it finds nothing, and
+/// is walked again by the root its process has then (`syscall.zig`).
+pub fn pivot(gpa: std.mem.Allocator, root: []const u8, new: []const u8, put_old: []const u8, outside: bool) PivotError!void {
+    try pivotBind(gpa, root, new, put_old);
+    pivotLeave(root, new, outside);
+}
+
+/// The first half of `pivot`: its rules, and the old root mounted at
+/// `put_old`.
+pub fn pivotBind(gpa: std.mem.Allocator, root: []const u8, new: []const u8, put_old: []const u8) PivotError!void {
     try pivotChecked(root, new, put_old);
     if (put_old.len != new.len) {
         // (Mounts are not laid over each other.)
         if (isMountPoint(put_old)) return error.Busy;
         try bindOldRoot(gpa, root, new, put_old);
     }
-    leaveAllBut(new);
+}
+
+/// The second half of `pivot`: the mounts that are not at or below `new`
+/// leave the table.
+pub fn pivotLeave(root: []const u8, new: []const u8, outside: bool) void {
+    leaveAllBut(new, if (outside) root else null);
 }
 
 /// `pivot`'s rules, asked of the caller's table as it is.
@@ -3368,15 +3394,17 @@ noinline fn bindOldRoot(gpa: std.mem.Allocator, root: []const u8, new: []const u
 }
 
 /// For `pivot`: every mount of the caller's table that is not at or
-/// below `new` leaves it; one that was in no other table is taken apart
-/// once nothing holds it (`reapGone`). A mount nothing could take apart
-/// then (no bind, no `Release`, in no other table) stays.
-noinline fn leaveAllBut(new: []const u8) void {
+/// below `new` leaves it (with `only`, of those at or below that alone);
+/// one that was in no other table is taken apart once nothing holds it
+/// (`reapGone`). A mount nothing could take apart then (no bind, no
+/// `Release`, in no other table) stays.
+noinline fn leaveAllBut(new: []const u8, only: ?[]const u8) void {
     const t = callerTable();
     var gone: u32 = 0;
     var live = tableSlots();
     while (live.next()) |s| {
         if (atOrBelow(s, new)) continue;
+        if (only) |top| if (!atOrBelow(s, top)) continue;
         const i = slotIndex(s);
         if (boundOf(i) == null and s.mount.release == null and tables.holdersOf(i) < 2) continue;
         if (tables.remove(t, i)) gone |= slotBit(i);

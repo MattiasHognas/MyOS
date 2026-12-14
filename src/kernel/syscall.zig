@@ -540,7 +540,7 @@ const Path = struct {
         // A path from a held directory, with a directory renamed or
         // removed beside its walk: made and walked again (`again`). A
         // path from the root reads nothing of a held directory.
-        if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen)) fail = again(&w, p, ptr, follow_last);
+        if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen) or w.stale(fail)) fail = again(&w, p, ptr, follow_last);
         if (fail != 0) {
             if (w.object) |d| vfs.dirs.release(d);
             putPathBuffer(storage);
@@ -568,7 +568,7 @@ const Path = struct {
         if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
         if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
         w.over();
-        if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen)) fail = again(&w, p, ptr, follow_last);
+        if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen) or w.stale(fail)) fail = again(&w, p, ptr, follow_last);
         if (fail != 0) {
             if (w.object) |d| vfs.dirs.release(d);
             putPathBuffer(storage);
@@ -607,6 +607,7 @@ const Path = struct {
             w.* = .{ .storage = w.storage, .dirfd = w.dirfd, .follow = follow_last, .objects = w.objects, .given = w.given };
             const fail = w.all(p, ptr);
             if (fail == AGAIN) continue;
+            if (w.stale(fail)) continue;
             if (!w.relative or locked or vfs.dirs.steady(w.seen)) return fail;
         }
     }
@@ -713,6 +714,23 @@ const Path = struct {
             if (of.kind == .directory) w.from.keep(of.dir.?);
         }
 
+        /// Whether the walk, which failed with `fail`, went by a view
+        /// that is the caller's no more: a `pivot_root` of its table gave
+        /// its process the view with the new root beside the walk, and
+        /// the mounts the old root named may have left the table. Walked
+        /// again, by the view it has now. (A walk that came to a path in
+        /// no mount by such a view says `AGAIN` itself, `Reach.atEnd`;
+        /// one that found its name is asked nothing.)
+        inline fn stale(w: *const Walking, fail: u64) bool {
+            if (fail == 0) return false;
+            return w.staleNow();
+        }
+
+        noinline fn staleNow(w: *const Walking) bool {
+            @branchHint(.cold);
+            return w.reach.view != viewNow();
+        }
+
         /// The steps, one after another; 0, the system call's error, or
         /// `AGAIN`.
         fn all(w: *Walking, p: *proc.Process, ptr: u64) u64 {
@@ -728,6 +746,7 @@ const Path = struct {
         fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             const out = w.storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
             const v = proc.viewOf(p);
+            w.reach.view = v; // (what a walk that fails is asked by: `fromWalk`)
             // Only a view that moves has its paths made plain before the
             // walk: any other path is walked as it was given.
             if (!kview.isMoving(v)) return w.prepareGiven(p, v, ptr);
@@ -806,7 +825,10 @@ const Path = struct {
         }
 
         fn finish(w: *Walking) u64 {
-            if (w.object == null and !w.reach.allows(w.text)) return err(.NOENT);
+            if (w.object == null) {
+                const fail = w.reach.atEnd(w.text, &w.walked);
+                if (fail != 0) return fail;
+            }
             // (Walked as given: the path named is the one the walk came
             // to, but through a link, `Path.namedAgain`.)
             if (w.as_given) {
@@ -1010,7 +1032,7 @@ fn sysViewNames(names_ptr: u64, count: u64) u64 {
 fn changeRoot(p: *proc.Process, top: []const u8, strict: bool, nosuid: bool) u64 {
     while (true) {
         const v = viewNow();
-        const new = kview.rooted(v, top, strict, false, false) catch |e| return switch (e) {
+        const new = kview.rooted(v, top, strict) catch |e| return switch (e) {
             error.Wider => err(.PERM),
             error.OutOfMemory => err(.NOMEM),
         };
@@ -1089,10 +1111,14 @@ fn sysChroot(path_ptr: u64) u64 {
 /// that is a mount point already (mounts are not laid over each other
 /// here). `ENOMEM`; `ENOSPC` when the mount table is full.
 ///
-/// The caller's mount table is one of its own from then on (a view made
-/// for it, as `unshare(CLONE_NEWNS)` makes one): a process that shared
-/// the table it had keeps that one as it was, where Linux changes the
-/// root of every process in the namespace.
+/// As on Linux, it is the mount table that is pivoted: every process and
+/// thread that sees the caller's table and had the caller's root has the
+/// new one from then on, and the new root for its working directory if
+/// that was the old root (`chroot_fs_refs`); one with another root (a
+/// `chroot` of its own) keeps it, and one with a table of its own is not
+/// touched (`pivotTo`). Only the machine's table is never pivoted: a
+/// caller that sees it, or a table that is not its own to change, gets a
+/// copy first, as `unshare(CLONE_NEWNS)` makes one, and pivots that.
 fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
     if (mayNotMove(p, .sys_admin)) |e| return e;
@@ -1125,50 +1151,51 @@ fn pivotErrno(e: vfs.PivotError) u64 {
 }
 
 /// The rest of `pivot_root`, with its two paths walked (the paths they
-/// are). In three steps, each of which leaves the process whole if the
-/// next fails: a view with a mount table of its own (`view.unshared`);
-/// the mounts of that table moved (`vfs.pivot`); a view with the new
-/// root, to which the table goes over (`view.rooted`, `view.leftFor`).
+/// are). The caller's table is changed where it is if it is a view's own
+/// (`view.inOwn`: after `unshare(CLONE_NEWNS)`, a mount, an earlier
+/// `pivot_root`); the machine's, and that of a view the caller's was
+/// only made from, is not: the caller gets a copy of its own first
+/// (`view.unshared`), as before its first mount. Then, each step leaving
+/// every process whole if the next fails: a view with the new root made
+/// for each process and thread of the table that has the old one
+/// (`proc.pivotBegin`); the old root mounted at `put_old`
+/// (`vfs.pivotBind`); the views put in, the new root made the working
+/// directory of those that worked in the old one, and the old root's
+/// mounts taken out of the table (`proc.pivotEnd`).
 noinline fn pivotTo(p: *proc.Process, new: []const u8, put_old: []const u8) u64 {
     const top = heap.allocator.dupe(u8, kview.rootOf(viewNow())) catch return err(.NOMEM);
     defer heap.allocator.free(top);
     // Asked of the table as it is, before anything is made.
     vfs.pivotChecked(top, new, put_old) catch |e| return pivotErrno(e);
-    // Where the working directory is: at the old root it moves to the
-    // new one, held before anything changes (`ENOMEM` with nothing done).
+    // Where the caller's working directory is, if not at the old root.
     const was = blk: {
         const cwd = cwdHeld(p);
         defer vfs.dirs.release(cwd);
         break :blk DirText.of(cwd) orelse return err(.NOMEM);
     };
     defer was.deinit();
-    const at_root = !was.gone and std.mem.eql(u8, was.text, top);
-    var new_cwd: ?*vfs.Dir = if (at_root) vfs.holdDirAt(new) orelse return err(.NOMEM) else null;
-    defer if (new_cwd) |d| vfs.dirs.release(d);
     blockfs.startReleaser();
-    // A table of its own, which what follows changes.
-    const mine = while (true) {
-        const v = viewNow();
-        const a = kview.unshared(v) catch return err(.NOMEM);
-        if (proc.swapView(p, v, a)) {
-            kview.leftFor(v, a);
-            break a;
-        }
-    };
     const stacked = put_old.len == new.len;
-    const rooted = kview.rooted(mine, new, false, false, stacked) catch return err(.NOMEM);
-    vfs.pivot(heap.allocator, top, new, put_old) catch |e| {
-        kview.release(rooted);
+    const pv = while (true) {
+        break proc.pivotBegin(p, top, new, stacked) catch |e| switch (e) {
+            error.OutOfMemory => return err(.NOMEM),
+            // Another thread gave the process another root meanwhile.
+            error.Changed => return err(.BUSY),
+            error.NotOwn => {
+                // A table of its own, which what follows changes.
+                const v = viewNow();
+                const a = kview.unshared(v) catch return err(.NOMEM);
+                _ = proc.swapView(p, v, a);
+                continue;
+            },
+        };
+    };
+    vfs.pivotBind(heap.allocator, top, new, put_old) catch |e| {
+        proc.pivotEnd(pv, false, stacked);
         return pivotErrno(e);
     };
-    // The table, as it is now, is the new view's own.
-    kview.ownTable(rooted);
-    if (!proc.swapView(p, mine, rooted)) return err(.BUSY);
-    kview.leftFor(mine, rooted);
-    if (new_cwd) |d| {
-        setCwdTo(d);
-        new_cwd = null;
-    } else if (!stacked and !was.gone and kview.within(was.text, top) and !kview.within(was.text, new)) {
+    proc.pivotEnd(pv, true, stacked);
+    if (!stacked and !was.gone and was.text.len != top.len and kview.within(was.text, top) and !kview.within(was.text, new)) {
         // In the old root, which is at `put_old` now: held there.
         const tail = was.text[if (top.len == 1) 0 else top.len..];
         const moved = std.mem.concat(heap.allocator, u8, &.{ put_old, tail }) catch return 0;
@@ -1467,6 +1494,20 @@ const Reach = struct {
     fn deinit(self: *Reach) void {
         if (self.beneath) |t| t.deinit();
         self.beneath = null;
+    }
+
+    /// `allows` of the path a walk came to, which it found in the mount
+    /// `walked` says: 0, `ENOENT`, or `AGAIN` for a path in no mount by
+    /// a view that is the caller's no more: a `pivot_root` of its table
+    /// gave it the view with the new root beside the walk, and the
+    /// mounts its root named have left the table; the path is walked
+    /// again by the view it has now. (With no view everything is
+    /// allowed, and no table is pivoted under a process without one.)
+    fn atEnd(self: *const Reach, path: []const u8, walked: *const vfs.Walked) u64 {
+        const v = self.view orelse return 0;
+        if (!self.allows(path)) return err(.NOENT);
+        if (walked.instance == 0 and v != viewNow()) return AGAIN;
+        return 0;
     }
 
     fn allows(self: *const Reach, path: []const u8) bool {
@@ -10469,17 +10510,27 @@ fn newProcess(f: *const arch.Frame, args: proc.CloneArgs, exit_signal: u32, pidf
         with.pidfd = h;
         with.pidfd_file = of;
     }
-    const pid = proc.forkProcess(f, with, exit_signal) catch |e| {
-        if (with.pidfd_file) |of| dropInstalled(thread.current().process.?, fd, of);
-        return switch (e) {
-            error.OutOfMemory => err(.NOMEM),
-            error.Fault => err(.FAULT),
-            error.BadAddress => err(.PERM),
-            error.TooManyProcesses => err(.AGAIN),
-            error.Interrupted => err(.INTR),
+    while (true) {
+        return proc.forkProcess(f, with, exit_signal) catch |e| {
+            if (e == error.ViewChanged) {
+                // The caller's view changed since the table was copied
+                // for the child (`pivot_root`): copied again from it.
+                if (kview.unshared(viewNow())) |again| {
+                    kview.release(with.view.?);
+                    with.view = again;
+                    continue;
+                } else |_| {}
+            }
+            if (with.pidfd_file) |of| dropInstalled(thread.current().process.?, fd, of);
+            return switch (e) {
+                error.OutOfMemory, error.ViewChanged => err(.NOMEM),
+                error.Fault => err(.FAULT),
+                error.BadAddress => err(.PERM),
+                error.TooManyProcesses => err(.AGAIN),
+                error.Interrupted => err(.INTR),
+            };
         };
-    };
-    return pid;
+    }
 }
 
 /// Take `of` out of descriptor `fd` again, where a call that put it there

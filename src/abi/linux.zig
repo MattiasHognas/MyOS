@@ -315,7 +315,8 @@ pub const Sys = struct {
     /// `chroot(path) -> 0`: the directory is the caller's `/` (its view's
     /// root, `view.rooted`). `pivot_root(new_root, put_old) -> 0`: the
     /// mount at `new_root` is, and the old root's mounts are at `put_old`
-    /// (`vfs.pivot`), in a mount table of the caller's own.
+    /// (`vfs.pivot`), for every process of the caller's mount table that
+    /// had its root (`process.pivotBegin`).
     pub const chroot = 161;
     pub const pivot_root = 155;
     /// `reboot(magic1, magic2, cmd, arg)`: restart, halt or power off the

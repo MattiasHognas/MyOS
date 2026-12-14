@@ -2540,6 +2540,34 @@ fn threadFs() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `pivot_root` for every process of the mount table (`/test/pivots`):
+/// processes and threads that share a table, one pivots, and each that
+/// had the old root has the new one; a root of its own and a table of
+/// its own are kept; the machine's table is not pivoted; and rounds of a
+/// pivot beside walks, `fork`, a narrowing and exits in the other
+/// processes of the table. Its processes end with their mounts mounted
+/// (the new root, the old one at `put_old`, `/proc` in the tree): no
+/// slot of the table is left taken, no directory is left held (a working
+/// directory a pivot took out of a process), and the memory is what it
+/// was (so are the views a pivot made and those it left).
+fn pivotShared() TestError!void {
+    const vfs = root.kernel.vfs;
+    const before = vfs.slotsInUse();
+    const held_before = vfs.dirs.count();
+    const first = helpers.runProgram("/test/pivots") orelse return error.Failed;
+    if (first != 0) report("/test/pivots failed check", first);
+    try check(first == 0);
+    try mountsGone(before);
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/pivots") orelse return error.Failed;
+    if (code != 0) report("/test/pivots failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/pivots"));
+    try mountsGone(before);
+    try check(vfs.dirs.count() == held_before);
+    try expectFootprint(memory);
+}
+
 /// The mounts of views that ended are taken apart (waited for, a second
 /// at most): `before` slots of the table are taken as before them, none
 /// waits, and no filesystem in memory of a `mount -t tmpfs` is left.
@@ -5991,6 +6019,7 @@ fn runCases() noreturn {
         .{ .name = "a mount table for each view: two views mounting at one place see their own, EBUSY under a held directory, twenty in one view, the machine's unmounted in a view alone, a volume closed when its view ends, read-only, nodev, noexec and nosuid per mount, nothing left once the views end (ring 3)", .func = viewMounts },
         .{ .name = "mounts in a table of the caller's own: unshare -m and mount's calls, bwrap's whole sequence with a tmpfs as its base and both its pivot_roots, unshare -m and chroot, mount -t tmpfs with its options, clone with CLONE_NEWNS, seen by no other process; no mount, no memory and no held directory left once the processes end (ring 3)", .func = bindMounts },
         .{ .name = "a mount table, root, working directory and mask of one thread's own: unshare(CLONE_NEWNS) and CLONE_FS by one thread of several, the threads it makes, fork and execve from it, a view narrowed beside it; nothing left once the processes end (ring 3)", .func = threadFs },
+        .{ .name = "pivot_root is the mount table's: every process and thread that sees the table and had the old root has the new one, a root and a table of its own are kept, the machine's is not pivoted; a pivot beside walks, fork, a narrowing and exits; nothing left once the processes end (ring 3)", .func = pivotShared },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
