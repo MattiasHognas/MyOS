@@ -30,7 +30,9 @@
 //! others' bits, by the filesystem user and group and the supplementary
 //! groups, and `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH`; who may
 //! remove a name from a sticky directory is `mayUnlinkIn`; `access`
-//! asks by the real IDs (`forAccess`).
+//! asks by the real IDs (`forAccess`). Debian's protected links are
+//! `mayLink` and `mayFollowLink`; who may read what `/proc` shows only to
+//! a tracer is `mayTraceRead`.
 //!
 //! Only the logic is here, with no kernel dependencies (tested on the
 //! host, exhaustively over small sets of IDs and capabilities against
@@ -789,6 +791,62 @@ pub fn forAccess(c: *const Cred) Cred {
 /// (`permission` with `MAY_WRITE`).
 pub fn ownerOrCapable(c: *const Cred, owner: u32) bool {
     return c.uid[FS] == owner or capable(c, .fowner);
+}
+
+/// Whether `who` may make a hard link to a file that has `a` and is a
+/// regular file if `regular`, with `fs.protected_hardlinks` set to 1 as
+/// Debian sets it (proc(5); Linux's `may_linkat`): its owner (the
+/// filesystem user) or a thread with `CAP_FOWNER` may link anything;
+/// anyone else only a "safe" source (`safe_hardlink_source`): a regular
+/// file, not set-user-ID, not set-group-ID with the group's execute bit,
+/// that it may both read and write (`permission`).
+pub fn mayLink(who: Who, a: Attrs, regular: bool) bool {
+    if (ownerOrCapable(who.cred, a.uid)) return true;
+    if (!regular or a.mode & S_ISUID != 0) return false;
+    if (a.mode & (S_ISGID | S_IXGRP) == S_ISGID | S_IXGRP) return false;
+    return permission(who, a, MAY_READ | MAY_WRITE, false);
+}
+
+/// Whether a symbolic link that is the last name of a path, owned by
+/// `link_owner`, in a directory that has `dir`, may be followed by `c`,
+/// with `fs.protected_symlinks` set to 1 as Debian sets it (proc(5);
+/// Linux's `may_follow_link`): always, unless the directory is sticky
+/// and writable by others (as `/tmp`); then only by the link's owner (the
+/// filesystem user), or if the directory's owner owns the link too. No
+/// capability passes it: user 0 too is refused another's link in `/tmp`.
+/// (`linkOwnerAsked` says whether the owner need be read at all.)
+pub fn mayFollowLink(c: *const Cred, dir: Attrs, link_owner: u32) bool {
+    if (!linkOwnerAsked(dir.mode)) return true;
+    return c.uid[FS] == link_owner or dir.uid == link_owner;
+}
+
+/// Whether, in a directory of mode `dir_mode`, a link's owner decides
+/// whether it is followed (`mayFollowLink`): the directory is sticky and
+/// others may write it.
+pub fn linkOwnerAsked(dir_mode: u32) bool {
+    return dir_mode & (S_ISVTX | 0o002) == S_ISVTX | 0o002;
+}
+
+/// Whether a thread with `c` may read what Linux shows of another
+/// process only to who may trace it (`/proc/<pid>/maps`, its descriptors),
+/// `target` that process's credentials (its main thread's), `same` true
+/// when it is the caller's own process, `dumpable` its `PR_GET_DUMPABLE`
+/// being 1 (ptrace(2), "Ptrace access mode checking", with
+/// `PTRACE_MODE_READ_FSCREDS`, as `/proc` asks; Linux's
+/// `__ptrace_may_access`): the caller's own process always; otherwise the
+/// target's real, effective and saved users must all be the caller's
+/// filesystem user and its three groups the caller's filesystem group,
+/// or the caller has `CAP_SYS_PTRACE`; and a target that is not dumpable
+/// only with `CAP_SYS_PTRACE`. (The supplementary groups count for
+/// nothing; no security module is asked.)
+pub fn mayTraceRead(c: *const Cred, target: *const Cred, same: bool, dumpable: bool) bool {
+    if (same) return true;
+    const t = target;
+    const ids_match = t.uid[REAL] == c.uid[FS] and t.uid[EFFECTIVE] == c.uid[FS] and t.uid[SAVED] == c.uid[FS] and
+        t.gid[REAL] == c.gid[FS] and t.gid[EFFECTIVE] == c.gid[FS] and t.gid[SAVED] == c.gid[FS];
+    const ptrace = capable(c, .sys_ptrace);
+    if (!ids_match and !ptrace) return false;
+    return dumpable or ptrace;
 }
 
 /// `RLIM_INFINITY`: no limit.

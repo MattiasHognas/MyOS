@@ -13,10 +13,18 @@
 //! (`mayRun`); the calls that make, remove and rename names the
 //! directories they change (`mayMakeIn`, `mayRemoveFrom`).
 //!
+//! Besides the bits: what only an owner may do (`O_NOATIME`:
+//! `mayNoatime`), Debian's `fs.protected_hardlinks` and
+//! `protected_symlinks`, always on (`mayLink`; the walk asks `mayFollow`
+//! of a link at a path's end in a sticky directory others may write),
+//! and who may read what `/proc` shows only to a tracer
+//! (`mayTraceRead`, ptrace(2)'s access mode check).
+//!
 //! A thread whose capabilities allow a check whatever the file's bits
 //! (user 0 with its capabilities: `cred.allowedAnyway`) is asked nothing
-//! of the file: no metadata is read for it, and its walks check nothing.
-//! A kernel thread is never checked.
+//! of the file: no metadata is read for it, and its walks check nothing
+//! but a link at a path's end in such a sticky directory, which Linux
+//! refuses user 0 too. A kernel thread is never checked.
 //!
 //! The checks go by the thread's credentials, or by those it checks by
 //! for the rest of a system call (`Thread.checks_by`: `access` asks by
@@ -34,7 +42,7 @@ pub const MAY_READ = cred.MAY_READ;
 /// The walks check the directories they go through from now on. Once,
 /// at boot.
 pub fn init() void {
-    vfs.useChecks(.{ .needed = walkChecked, .may_search = maySearch });
+    vfs.useChecks(.{ .needed = walkChecked, .may_search = maySearch, .may_follow = mayFollow });
 }
 
 /// The credentials the calling thread's permission checks go by.
@@ -112,6 +120,46 @@ pub fn mayMakeIn(path: []const u8, walked: ?*const vfs.Walked) bool {
     if (mayAnyway(MAY_WRITE | MAY_EXEC, true)) return true;
     const a = vfs.parentAttrs(path, walked) orelse return true;
     return may(a, MAY_WRITE | MAY_EXEC, true);
+}
+
+/// Whether the calling thread counts as the owner of anything, for what
+/// only an owner may do (`O_NOATIME`, a hard link to any file): with
+/// `CAP_FOWNER`, and nothing of the file need be read.
+pub fn ownerAnyway() bool {
+    return !checked() or cred.capable(credNow(), .fowner);
+}
+
+/// Whether the calling thread may open with `O_NOATIME` what `owner`
+/// owns (open(2): "the effective UID of the caller", its filesystem one,
+/// "did not match the owner of the file and the caller was not
+/// privileged", `EPERM`; Linux's `inode_owner_or_capable`).
+pub fn mayNoatime(owner: u32) bool {
+    return !checked() or cred.ownerOrCapable(credNow(), owner);
+}
+
+/// Whether the calling thread may make a hard link to the regular file
+/// that has `a` (`fs.protected_hardlinks`, `cred.mayLink`); a caller with
+/// `CAP_FOWNER` need not ask (`ownerAnyway`).
+pub fn mayLink(a: vfs.Attrs) bool {
+    return !checked() or cred.mayLink(whoNow(), attrs(a), true);
+}
+
+/// `vfs.Checks.may_follow`: whether the calling thread may follow a link
+/// owned by `link_owner` that is the last name of a path, in a directory
+/// of `dir` (`fs.protected_symlinks`, `cred.mayFollowLink`). The kernel's
+/// own walks follow any.
+fn mayFollow(dir: vfs.Attrs, link_owner: u32) bool {
+    if (!checked()) return true;
+    return cred.mayFollowLink(credNow(), attrs(dir), link_owner);
+}
+
+/// Whether the calling thread may read what `/proc` shows of the process
+/// whose credentials are `target` only to who may trace it (`same`: its
+/// own process; `dumpable`: `PR_GET_DUMPABLE` is 1), as `cred.mayTraceRead`
+/// says. The kernel's own threads may.
+pub fn mayTraceRead(target: *const cred.Cred, same: bool, dumpable: bool) bool {
+    if (!checked()) return true;
+    return cred.mayTraceRead(credNow(), target, same, dumpable);
 }
 
 /// What a name to be removed or renamed away names, for

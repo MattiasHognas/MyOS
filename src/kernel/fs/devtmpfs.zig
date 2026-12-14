@@ -465,13 +465,13 @@ fn mkfifo(_: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid:
     return fs.mkfifoWith(path, id, mode, uid, gid) catch |e| toVfs(e);
 }
 
-fn symlink(_: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+fn symlink(_: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
     var ch: Change = .{};
     defer ch.end();
     const held = lock.acquire();
     defer lock.release(held);
     const path = try ch.begin(at);
-    return fs.symlink(path, target) catch |e| toVfs(e);
+    return fs.symlinkWith(path, target, uid, gid) catch |e| toVfs(e);
 }
 
 fn link(_: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {

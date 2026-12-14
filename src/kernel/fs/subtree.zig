@@ -311,12 +311,12 @@ fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gi
     return s.inner.mkfifo.?(s.inner.ctx, &in, id, mode, uid, gid);
 }
 
-fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
     var in: vfs.Name = undefined;
     const p = try inside(s, at, &in);
     defer drop(s, p);
-    return s.inner.symlink.?(s.inner.ctx, &in, target);
+    return s.inner.symlink.?(s.inner.ctx, &in, target, uid, gid);
 }
 
 fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {

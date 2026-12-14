@@ -1437,3 +1437,148 @@ test "a file's times: named only by its owner or with CAP_FOWNER" {
     const root: c.Cred = .{};
     try expect(c.ownerOrCapable(&root, 1001));
 }
+
+/// A hard link with `fs.protected_hardlinks` 1, from proc(5): "hardlinks
+/// cannot be created by users if they do not already own the source
+/// file, or do not have read/write access to it"; and from Linux's
+/// `may_linkat` and `safe_hardlink_source`, where proc(5) is silent: the
+/// owner is the filesystem user, `CAP_FOWNER` counts as owning it, and a
+/// source that is not a regular file, is set-user-ID, or is set-group-ID
+/// and runnable by its group is never safe.
+fn modelLink(cr: *const c.Cred, groups: []const u32, a: c.Attrs, regular: bool) bool {
+    if (cr.uid[F] == a.uid or c.capable(cr, .fowner)) return true;
+    if (!regular or a.mode & 0o4000 != 0 or a.mode & 0o2010 == 0o2010) return false;
+    return modelPermission(cr, groups, a, c.MAY_READ | c.MAY_WRITE, false);
+}
+
+test "a hard link to another's file as fs.protected_hardlinks has it (proc(5), exhaustive over the bits)" {
+    const caps = [_]c.Cap{ .fowner, .dac_override, .dac_read_search };
+    const group_lists = [_][]const u32{ &.{}, &.{2} };
+    var cases: usize = 0;
+    for (0..3) |fuid| for (0..3) |fgid| for (0..3) |me| for (0..3) |my_group| for (group_lists) |groups| for (0..8) |cap_set| {
+        var cr = who(.{ 5, 5, 5, @intCast(me) }, .{ 5, 5, 5, @intCast(my_group) });
+        cr.effective = spread(cap_set, &caps);
+        for (0..0o10000) |mode| for ([_]bool{ false, true }) |regular| {
+            const a: c.Attrs = .{ .mode = @intCast(mode), .uid = @intCast(fuid), .gid = @intCast(fgid) };
+            const got = c.mayLink(.{ .cred = &cr, .groups = groups }, a, regular);
+            if (got != modelLink(&cr, groups, a, regular)) {
+                std.debug.print("mode {o} owner {d}:{d} caller {d}:{d} groups {any} caps {b} regular {}: {}\n", .{ mode, fuid, fgid, me, my_group, groups, cr.effective, regular, got });
+                return error.TestUnexpectedResult;
+            }
+            cases += 1;
+        };
+    };
+    try expect(cases > 1_000_000);
+}
+
+test "hard links, written out: one's own anything, another's only if read and written, never a set-ID program" {
+    const u = user(1000, 100);
+    const me: c.Who = .{ .cred = &u, .groups = &.{} };
+    // Its own, whatever the bits.
+    try expect(c.mayLink(me, .{ .mode = 0, .uid = 1000, .gid = 1 }, true));
+    try expect(c.mayLink(me, .{ .mode = 0o4755, .uid = 1000, .gid = 1 }, false));
+    // Another's: read and written by the caller.
+    try expect(c.mayLink(me, .{ .mode = 0o666, .uid = 0, .gid = 0 }, true));
+    try expect(!c.mayLink(me, .{ .mode = 0o644, .uid = 0, .gid = 0 }, true)); // `/etc/passwd`
+    try expect(!c.mayLink(me, .{ .mode = 0o646, .uid = 0, .gid = 0 }, false)); // a FIFO, a device
+    // A set-user-ID program, and a set-group-ID one its group runs, never;
+    // set-group-ID without the group's execute bit (mandatory locking) is
+    // a plain file.
+    try expect(!c.mayLink(me, .{ .mode = 0o4666, .uid = 0, .gid = 0 }, true));
+    try expect(!c.mayLink(me, .{ .mode = 0o2676, .uid = 0, .gid = 0 }, true));
+    try expect(c.mayLink(me, .{ .mode = 0o2666, .uid = 0, .gid = 0 }, true));
+    // `CAP_FOWNER` owns everything; `CAP_DAC_OVERRIDE` reads and writes
+    // everything, but a set-user-ID program is still not safe.
+    var fowner = u;
+    fowner.effective = c.bit(.fowner);
+    try expect(c.mayLink(.{ .cred = &fowner, .groups = &.{} }, .{ .mode = 0o4755, .uid = 0, .gid = 0 }, true));
+    var dac = u;
+    dac.effective = c.bit(.dac_override);
+    try expect(c.mayLink(.{ .cred = &dac, .groups = &.{} }, .{ .mode = 0o600, .uid = 0, .gid = 0 }, true));
+    try expect(!c.mayLink(.{ .cred = &dac, .groups = &.{} }, .{ .mode = 0o4755, .uid = 0, .gid = 0 }, true));
+    // User 0 with its capabilities: anything.
+    const root: c.Cred = .{};
+    try expect(c.mayLink(.{ .cred = &root, .groups = &.{} }, .{ .mode = 0o4755, .uid = 1, .gid = 1 }, false));
+}
+
+test "a link at a path's end in a sticky directory others write, as fs.protected_symlinks has it (proc(5), exhaustive)" {
+    for (0..4) |me| for (0..4) |dir_owner| for (0..4) |link_owner| for ([_]bool{ false, true }) |caps| for (0..0o10000) |mode| {
+        var cr = user(@intCast(me), 7);
+        cr.effective = if (caps) ALL else 0;
+        const dir: c.Attrs = .{ .mode = @intCast(mode), .uid = @intCast(dir_owner), .gid = 7 };
+        // proc(5): "symlinks are permitted to be followed only when
+        // outside a sticky world-writable directory, or when the uid of
+        // the symlink and follower match, or when the directory owner
+        // matches the symlink's owner". No capability is named, and Linux
+        // asks none (`may_follow_link`); the follower is its filesystem
+        // user.
+        const sticky_world_writable = mode & 0o1000 != 0 and mode & 0o002 != 0;
+        const want = !sticky_world_writable or me == link_owner or dir_owner == link_owner;
+        try expectEqual(want, c.mayFollowLink(&cr, dir, @intCast(link_owner)));
+        // The owner is asked only where it can matter.
+        try expectEqual(sticky_world_writable, c.linkOwnerAsked(@intCast(mode)));
+    };
+    // The filesystem user decides, not the effective one.
+    const fs_other = who(.{ 1, 1, 1, 2 }, .{ 1, 1, 1, 1 });
+    try expect(!c.mayFollowLink(&fs_other, .{ .mode = 0o1777, .uid = 0, .gid = 0 }, 1));
+    try expect(c.mayFollowLink(&fs_other, .{ .mode = 0o1777, .uid = 0, .gid = 0 }, 2));
+    // User 0 is refused another's link in `/tmp`.
+    const root: c.Cred = .{};
+    try expect(!c.mayFollowLink(&root, .{ .mode = 0o1777, .uid = 0, .gid = 0 }, 1000));
+}
+
+/// ptrace(2), "Ptrace access mode checking", for
+/// `PTRACE_MODE_READ_FSCREDS`: (1) the same thread group is always
+/// allowed; (2) with `FSCREDS` the caller's filesystem user and group are
+/// used; (3) "deny access if neither of the following is true: the real,
+/// effective, and saved-set user IDs of the target match the caller's
+/// user ID, and the real, effective, and saved-set group IDs of the
+/// target match the caller's group ID; the caller has the
+/// CAP_SYS_PTRACE capability"; (4) "deny access if the target process
+/// "dumpable" attribute has a value other than 1 (SUID_DUMP_USER), and
+/// the caller does not have the CAP_SYS_PTRACE capability". (No LSM.)
+fn modelTrace(caller: *const c.Cred, target: *const c.Cred, same_group: bool, dumpable: bool) bool {
+    if (same_group) return true;
+    const t = target;
+    const uids = t.uid[R] == caller.uid[F] and t.uid[E] == caller.uid[F] and t.uid[S] == caller.uid[F];
+    const gids = t.gid[R] == caller.gid[F] and t.gid[E] == caller.gid[F] and t.gid[S] == caller.gid[F];
+    const cap = c.capable(caller, .sys_ptrace);
+    if (!(uids and gids) and !cap) return false;
+    if (!dumpable and !cap) return false;
+    return true;
+}
+
+test "who may read what /proc shows only to a tracer is ptrace(2)'s READ_FSCREDS check (exhaustive over small IDs)" {
+    var cases: usize = 0;
+    for (0..27) |tu| for (0..8) |tg| for (0..3) |fsuid| for (0..2) |fsgid| for (0..2) |cap| for (0..2) |same_group| for (0..2) |dumpable| {
+        const target = who(.{ @intCast(tu % 3), @intCast(tu / 3 % 3), @intCast(tu / 9), 0 }, .{ @intCast(tg & 1), @intCast(tg >> 1 & 1), @intCast(tg >> 2), 0 });
+        // The caller's real, effective and saved IDs are not asked: 2
+        // and 1, which never match alone.
+        var caller = who(.{ 2, 2, 2, @intCast(fsuid) }, .{ 1, 1, 1, @intCast(fsgid) });
+        caller.effective = if (cap == 1) c.bit(.sys_ptrace) else 0;
+        const got = c.mayTraceRead(&caller, &target, same_group == 1, dumpable == 1);
+        if (got != modelTrace(&caller, &target, same_group == 1, dumpable == 1)) {
+            std.debug.print("target {any}/{any} caller fs {d}:{d} cap {d} same_group {d} dumpable {d}: {}\n", .{ target.uid, target.gid, fsuid, fsgid, cap, same_group, dumpable, got });
+            return error.TestUnexpectedResult;
+        }
+        cases += 1;
+    };
+    try expect(cases == 27 * 8 * 3 * 2 * 2 * 2 * 2);
+    // Written out: a user reads its own processes' and not another's; a
+    // set-user-ID program it runs (saved user 0) not; nothing not
+    // dumpable; user 0 everything.
+    const u = user(1000, 100);
+    const mine = user(1000, 100);
+    try expect(c.mayTraceRead(&u, &mine, false, true));
+    try expect(!c.mayTraceRead(&u, &mine, false, false));
+    try expect(c.mayTraceRead(&u, &mine, true, false));
+    try expect(!c.mayTraceRead(&u, &user(1001, 100), false, true));
+    try expect(!c.mayTraceRead(&u, &who(.{ 1000, 0, 0, 0 }, .{ 100, 100, 100, 100 }), false, true));
+    const root: c.Cred = .{};
+    try expect(c.mayTraceRead(&root, &u, false, false));
+    // User 0 without `CAP_SYS_PTRACE` is a user like any other.
+    var bare = root;
+    bare.effective = ALL & ~c.bit(.sys_ptrace);
+    try expect(!c.mayTraceRead(&bare, &u, false, true));
+    try expect(c.mayTraceRead(&bare, &root, false, true));
+}

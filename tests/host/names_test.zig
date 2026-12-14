@@ -541,9 +541,9 @@ pub const CountFs = struct {
         self.ram.rename(old, new) catch |e| return toVfs(e);
     }
 
-    fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+    fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
         const path = at.path;
-        of(ctx).ram.symlink(path, target) catch |e| return toVfs(e);
+        of(ctx).ram.symlinkWith(path, target, uid, gid) catch |e| return toVfs(e);
     }
 
     fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {

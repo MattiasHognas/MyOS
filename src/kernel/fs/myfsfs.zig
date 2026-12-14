@@ -1719,12 +1719,12 @@ fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeE
     noteChange(v);
 }
 
-fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
     setNow(v);
-    _ = v.vol.symlink(at.dir, at.name, target, 0, 0) catch |e| return toVfs(v, e);
+    _ = v.vol.symlink(at.dir, at.name, target, uid, gid) catch |e| return toVfs(v, e);
     noteChange(v);
 }
 

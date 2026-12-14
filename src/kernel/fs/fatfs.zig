@@ -55,10 +55,14 @@
 //!
 //! **What FAT cannot do, it says.** No owners, no permission bits but the
 //! read-only attribute, no links, no FIFOs or sockets: `EPERM`, as Linux's
-//! `vfat` says. Files are `rwxr-xr-x`, as Linux shows a FAT volume by
-//! default, without the write bits when they have the read-only
+//! `vfat` says. Everything is the owner's and group's the mount's options
+//! name (`uid=`, `gid=`; user 0's by default), and a `chown` to another
+//! is `EPERM`. Files are `rwxrwxrwx` without the mount's `fmask` (or
+//! `umask`), and without the write bits when they have the read-only
 //! attribute, which `chmod` sets and clears (a mode with other bits
-//! changed is `EPERM`); directories `rwxr-xr-x`. Times are FAT's: the
+//! changed is `EPERM`); directories `rwxrwxrwx` without its `dmask`. The
+//! masks are the mounter's umask by default (`rwxr-xr-x` for 022), as
+//! Linux's (`fat32.Owners`). Times are FAT's: the
 //! last change to two seconds, the last access to the day, the creation
 //! time as `ctime`. Names are found without regard to the case of ASCII
 //! letters. A `rename` is not atomic (`fat32.zig`, rule 5). A private
@@ -119,6 +123,8 @@ const Volume = struct {
     /// To be unmounted: the committer leaves it alone (its write-back
     /// holds the files). Under `list_lock`.
     unmounting: bool = false,
+    /// Its owner, group and the masks of its modes: the mount's options.
+    owners: fat32.Owners = .{},
     vol: fat32.Volume,
 };
 
@@ -160,19 +166,32 @@ pub const UnmountError = blockfs.UnmountError;
 /// read-only if `read_only`. `error.Unrecognized` for a device without
 /// one (the log says why).
 pub fn mount(device: []const u8, path: []const u8, read_only: bool) MountError!void {
-    return blockfs.mount(device, path, read_only, open, fsOf);
+    return mountWith(device, path, read_only, .{}, .{});
 }
 
-/// `mount` with the mount's `flags` (`mount`'s `MS_NOSUID`).
-pub fn mountWith(device: []const u8, path: []const u8, read_only: bool, flags: vfs.MountFlags) MountError!void {
+/// `mount` with the mount's `flags` (`mount`'s `MS_NOSUID`), and the
+/// owner, group and masks of its modes its options give (`owners`).
+pub fn mountWith(device: []const u8, path: []const u8, read_only: bool, flags: vfs.MountFlags, owners: fat32.Owners) MountError!void {
+    owners_lock.lock();
+    defer owners_lock.unlock();
+    next_owners = owners;
+    defer next_owners = .{};
     return blockfs.mountWith(device, path, read_only, flags, open, fsOf);
 }
 
 /// `mount` of a device that need not be in the registry (a test's), which
 /// stays where it is while it is mounted.
 pub fn mountDevice(dev: *const blk.Device, path: []const u8, read_only: bool) MountError!void {
+    owners_lock.lock();
+    defer owners_lock.unlock();
     return blockfs.mountDevice(dev, dev.name, path, read_only, open, fsOf);
 }
+
+/// What the volume `open` opens next is given as its `Volume.owners`: set
+/// for one mount, under `owners_lock`, which is held over it (taken
+/// before `blockfs`' lock), so that a mount beside it does not take them.
+var owners_lock: Mutex = .{};
+var next_owners: fat32.Owners = .{};
 
 /// Unmount what `mount` (of any filesystem on a block device) put at
 /// `path`; a FAT volume is committed and marked clean first.
@@ -215,6 +234,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     v.object_count = 0;
     v.reserved = 0;
     v.unmounting = false;
+    v.owners = next_owners;
     v.names.init();
     errdefer v.names.deinit();
     v.next = null;
@@ -614,22 +634,17 @@ fn fileOf(node: *const vfs.Node) *File {
     return @ptrFromInt(node.ctx);
 }
 
-const MODE = 0o755;
-
-fn modeFor(attributes: u8) u16 {
-    return if (attributes & fat32.ATTR.READ_ONLY != 0 and attributes & fat32.ATTR.DIRECTORY == 0) MODE & ~@as(u16, 0o222) else MODE;
+/// The permission bits of an entry of `v` with `attributes`, as the
+/// mount's options make them (`fat32.Owners.modeOf`).
+fn modeFor(v: *const Volume, attributes: u8) u16 {
+    return v.owners.modeOf(attributes);
 }
 
-/// The attributes a `chmod` to `mode` gives a file of `attributes`, as
-/// Linux's `vfat` allows it: the read and execute bits as they are shown,
-/// the write bits all there (or, for a file, all gone: read-only);
+/// The attributes a `chmod` to `mode` gives an entry of `v` with
+/// `attributes`, as Linux's `vfat` allows it (`fat32.Owners.attributesFor`):
 /// anything else is `EPERM`.
-fn attributesFor(attributes: u8, mode: u16) vfs.Error!u8 {
-    const perm = mode & 0o777 & ~@as(u16, 0o022);
-    if (perm & 0o555 != 0o555) return error.NotPermitted;
-    if (perm & 0o200 != 0) return attributes & ~@as(u8, fat32.ATTR.READ_ONLY);
-    if (attributes & fat32.ATTR.DIRECTORY != 0) return error.NotPermitted;
-    return attributes | fat32.ATTR.READ_ONLY;
+fn attributesFor(v: *const Volume, attributes: u8, mode: u16) vfs.Error!u8 {
+    return v.owners.attributesFor(attributes, mode) catch error.NotPermitted;
 }
 
 // The filesystem's functions (`vfs.Fs`): each with the volume locked
@@ -713,18 +728,19 @@ fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
     defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
     lookupCached(v, path, &e) catch return null;
-    if (listed(v, e.location)) |f| return modeFor(f.f.attributes);
-    return modeFor(e.attributes);
+    if (listed(v, e.location)) |f| return modeFor(v, f.f.attributes);
+    return modeFor(v, e.attributes);
 }
 
-/// Everything on a FAT volume is root's, as Linux shows it by default.
+/// Everything on a FAT volume is the mount's owner's and group's
+/// (`uid=`, `gid=`; user 0's by default), as Linux shows it.
 fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
     lookupCached(v, path, &e) catch return null;
-    return .{ 0, 0 };
+    return .{ v.owners.uid, v.owners.gid };
 }
 
 fn make(ctx: *anyopaque, path: []const u8, kind: fat32.Kind, out: *fat32.Entry) vfs.Error!*Volume {
@@ -876,7 +892,7 @@ fn mkfifo(_: *anyopaque, _: *const vfs.Name, _: u64, _: u16, _: u32, _: u32) vfs
     return error.NotPermitted;
 }
 
-fn symlink(_: *anyopaque, _: *const vfs.Name, _: []const u8) vfs.ChangeError!void {
+fn symlink(_: *anyopaque, _: *const vfs.Name, _: []const u8, _: u32, _: u32) vfs.ChangeError!void {
     return error.NotPermitted;
 }
 
@@ -884,8 +900,8 @@ fn link(_: *anyopaque, _: *const vfs.Name, _: *const vfs.Name) vfs.ChangeError!v
     return error.NotPermitted;
 }
 
-fn setOwner(_: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32, _: bool) vfs.ChangeError!void {
-    return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
+fn setOwner(ctx: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32, _: bool) vfs.ChangeError!void {
+    return if (volumeOf(ctx).owners.ownerKept(uid, gid)) {} else error.NotPermitted;
 }
 
 fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
@@ -896,7 +912,7 @@ fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void
     var e: fat32.Entry = undefined;
     v.vol.lookupInto(path, &e) catch |err| return toVfs(v, err);
     if (e.kind == .directory) {
-        _ = try attributesFor(e.attributes, mode);
+        _ = try attributesFor(v, e.attributes, mode);
         return; // a directory's are always rwxr-xr-x
     }
     // Through the file listed for it (made for this if there is none), so
@@ -904,7 +920,7 @@ fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void
     const node = nodeFor(v, &e) orelse return error.NoSpace;
     const f = fileOf(&node);
     defer releaseLocked(v, f);
-    const attributes = try attributesFor(f.f.attributes, mode);
+    const attributes = try attributesFor(v, f.f.attributes, mode);
     if (attributes == f.f.attributes) return;
     f.f.attributes = attributes;
     f.f.stale = true;
@@ -1547,7 +1563,7 @@ fn meta(node: *const vfs.Node) vfs.Meta {
     defer f.vol.common.lock.unlock();
     // A write not yet written back changed the file's time.
     const written: i64 = if (f.object) |fo| fo.mtime.load(.acquire) else 0;
-    return .{ .atime = f.f.atime, .mtime = @max(f.f.mtime, written), .ctime = f.f.ctime, .nlink = if (f.f.location == 0) 0 else 1, .mode = modeFor(f.f.attributes), .ino = node.ino };
+    return .{ .atime = f.f.atime, .mtime = @max(f.f.mtime, written), .ctime = f.f.ctime, .nlink = if (f.f.location == 0) 0 else 1, .mode = modeFor(f.vol, f.f.attributes), .uid = f.vol.owners.uid, .gid = f.vol.owners.gid, .ino = node.ino };
 }
 
 /// FAT keeps the last change to two seconds and the last access to the
@@ -1579,15 +1595,15 @@ fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
     if (v.read_only) return error.ReadOnly;
     v.common.lock.lock();
     defer v.common.lock.unlock();
-    const attributes = try attributesFor(f.f.attributes, mode);
+    const attributes = try attributesFor(v, f.f.attributes, mode);
     if (attributes == f.f.attributes) return;
     f.f.attributes = attributes;
     f.f.stale = true;
     noteChange(v);
 }
 
-fn setNodeOwner(_: *const vfs.Node, uid: ?u32, gid: ?u32, _: bool) vfs.Error!void {
-    return if ((uid orelse 0) == 0 and (gid orelse 0) == 0) {} else error.NotPermitted;
+fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32, _: bool) vfs.Error!void {
+    return if (fileOf(node).vol.owners.ownerKept(uid, gid)) {} else error.NotPermitted;
 }
 
 fn retain(node: *const vfs.Node) void {

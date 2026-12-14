@@ -43,7 +43,10 @@
 //! filesystem (`attrsIn`: by the directory's handle if it has one,
 //! `Fs.meta_at`, else by its path) and keeps the answer. Nothing is kept
 //! of a filesystem whose names are not kept (`Fs.uncached`), nor for the
-//! directory a `..` leads to (`Above`).
+//! directory a `..` leads to (`Above`). A link at the path's end is
+//! followed only if the hook allows its owner (Linux's
+//! `may_follow_link`, asked of every caller: `followable`), and only a
+//! link in a sticky directory others may write is asked so.
 //!
 //! **A change acts on what the walk found** (Linux's `LOOKUP_PARENT`).
 //! The walk also hands out the directory the last name is in, as the
@@ -394,6 +397,11 @@ pub const Checks = struct {
     needed: *const fn () bool,
     /// Whether the calling thread may search a directory of `a`.
     may_search: *const fn (a: Attrs) bool,
+    /// Whether the calling thread may follow a link owned by
+    /// `link_owner` that is the last name of a path, in a directory of
+    /// `dir`: asked of everyone, user 0 too, but only where the
+    /// directory is sticky and others may write it (`cred.linkOwnerAsked`).
+    may_follow: *const fn (dir: Attrs, link_owner: u32) bool,
 };
 
 /// The permission checks of the walks, once there are any (`useChecks`).
@@ -1171,9 +1179,10 @@ pub const Fs = struct {
     /// (FAT, as Linux's).
     fifo_at: ?*const fn (ctx: *anyopaque, path: []const u8) ?u64 = null,
     mkfifo: ?*const fn (ctx: *anyopaque, at: *const Name, id: u64, mode: u16, uid: u32, gid: u32) ChangeError!void = null,
-    /// A symbolic link at `at` to `target`; a second name `new` for the
-    /// file at `old` (a hard link: `error.Invalid` for what is not a file).
-    symlink: ?*const fn (ctx: *anyopaque, at: *const Name, target: []const u8) ChangeError!void = null,
+    /// A symbolic link at `at` to `target`, owned by `uid` and `gid` from
+    /// the start; a second name `new` for the file at `old` (a hard link:
+    /// `error.Invalid` for what is not a file).
+    symlink: ?*const fn (ctx: *anyopaque, at: *const Name, target: []const u8, uid: u32, gid: u32) ChangeError!void = null,
     /// The permission bits of what `path` names (its root included); and
     /// giving what `at` names others (`chmod`). Null where they are not
     /// kept.
@@ -2008,22 +2017,22 @@ pub fn setNodeMode(node: *const Node, mode: u16) Error!void {
     return f(node, mode);
 }
 
-/// Make a symbolic link at `path` to `target` (stored as given).
+/// Make a symbolic link at `path` to `target` (stored as given), user 0's.
 pub fn symlink(path: []const u8, target: []const u8) Error!void {
-    return byPath(symlinkWalked(path, null, target));
+    return byPath(symlinkWalked(path, null, target, 0, 0));
 }
 
-/// `symlink` where the walk of `path` found nothing (`walked`): in its
-/// mount, and its entry in the cache of names removed by the directory
-/// the walk found it in (`endChangeOf`). What is there now is the
-/// filesystem's to say (`error.Exists`): nothing is looked at again.
-/// `error.Stale` if the directory the walk found is not the one the path
-/// names by then (`namedNew`): the caller walks again.
-pub fn symlinkWalked(path: []const u8, walked: ?*const Walked, target: []const u8) ChangeError!void {
-    return settle(symlinkOnce, .{ path, walked, target }, walked == null);
+/// `symlink` where the walk of `path` found nothing (`walked`), owned by
+/// `uid` and `gid`: in its mount, and its entry in the cache of names
+/// removed by the directory the walk found it in (`endChangeOf`). What is
+/// there now is the filesystem's to say (`error.Exists`): nothing is
+/// looked at again. `error.Stale` if the directory the walk found is not
+/// the one the path names by then (`namedNew`): the caller walks again.
+pub fn symlinkWalked(path: []const u8, walked: ?*const Walked, target: []const u8, uid: u32, gid: u32) ChangeError!void {
+    return settle(symlinkOnce, .{ path, walked, target, uid, gid }, walked == null);
 }
 
-fn symlinkOnce(path: []const u8, walked: ?*const Walked, target: []const u8) ChangeError!void {
+fn symlinkOnce(path: []const u8, walked: ?*const Walked, target: []const u8, uid: u32, gid: u32) ChangeError!void {
     var w = walked;
     const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
@@ -2032,7 +2041,7 @@ fn symlinkOnce(path: []const u8, walked: ?*const Walked, target: []const u8) Cha
     defer endChangeOf(&at, w, gen);
     var n: Name = undefined;
     try namedNew(&at, w, gen, &n);
-    return f(at.fs().ctx, &n, target);
+    return f(at.fs().ctx, &n, target, uid, gid);
 }
 
 /// `named` for a call that makes a name where the walk found nothing:
@@ -3194,6 +3203,39 @@ noinline fn keepAttrs(st: *const Walk, s: *Slot, dir: []const u8, from: ?*const 
     if (st.search != .ask_kept or st.mode != .cached) return;
     const k = keeper orelse return;
     k.set_attrs(k.ctx, st.last_parent, lastName(dir), s.mount.fs.fold_case, st.w.handle, w, o, &s.gen, st.seen orelse return);
+}
+
+/// For `walk`: whether the link the walker `wk` just found (`out` up to
+/// and with it) may be followed, if it is the last name of the path
+/// (`Checks.may_follow`, Linux's `may_follow_link`): the
+/// directory it is in is asked for its bits (by the handle the walk found
+/// it by, where it can be), and only if that is sticky and others may
+/// write it, the link for its owner (`linkFollowable`). A function of its
+/// own, as `searchable`, and as small: its frame is under a filesystem's
+/// when the walk is deep in an `execve`.
+noinline fn followable(wk: *const Walker) bool {
+    if (checks == null or wk.end != wk.len) return true;
+    const s = wk.st.slot orelse return true;
+    const dir = attrsIn(&s.mount.fs, wk.st.last_dir, linkDir(wk), true);
+    if (dir.mode & 0o1002 != 0o1002) return true;
+    return linkFollowable(wk, dir);
+}
+
+/// For `followable`: the path in its mount of the directory the link
+/// `wk` found is in ("/" for the mount's root).
+noinline fn linkDir(wk: *const Walker) []const u8 {
+    const at = wk.out[0..wk.end];
+    const cut = std.mem.lastIndexOfScalar(u8, at, '/') orelse 0;
+    const start = @min(wk.st.skipped, cut);
+    return if (start == cut) "/" else at[start..cut];
+}
+
+/// For `followable`: whether the link `wk` found, in a directory of
+/// `dir`, may be followed, by its owner (`Checks.may_follow`).
+noinline fn linkFollowable(wk: *const Walker, dir: Attrs) bool {
+    const s = wk.st.slot orelse return true;
+    const rest = wk.out[@min(wk.st.skipped, wk.end)..wk.end];
+    return checks.?.may_follow(dir, attrsIn(&s.mount.fs, 0, rest, false).uid);
 }
 
 /// For `walk`: whether the caller's walks are checked (`Checks.needed`).
@@ -4789,6 +4831,9 @@ const Walker = struct {
                     wk.at_object = true;
                     return false;
                 }
+                // The last name of the path, in a sticky directory others
+                // may write: followed only as `Checks.may_follow` says.
+                if (!followable(wk)) return error.AccessDenied;
                 wk.hops += 1;
                 if (wk.hops > MAX_LINKS) return error.Loop;
                 wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, if (wk.moves().len != 0) wk.moved else null);

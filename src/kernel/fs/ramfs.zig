@@ -381,8 +381,14 @@ pub fn RamFs(comptime Blocks: type) type {
             e.gid = gid;
         }
 
-        /// Make a symbolic link at `path` to `target`.
+        /// Make a symbolic link at `path` to `target`, root's.
         pub fn symlink(self: *Self, path: []const u8, target: []const u8) Error!void {
+            return self.symlinkWith(path, target, 0, 0);
+        }
+
+        /// Make a symbolic link at `path` to `target`, owned by `uid` and
+        /// `gid` in the same change.
+        pub fn symlinkWith(self: *Self, path: []const u8, target: []const u8, uid: u32, gid: u32) Error!void {
             if (path.len == 1 or self.find(path) != null) return error.Exists;
             try self.checkParent(path);
             const copy = self.gpa.dupe(u8, target) catch return error.NoSpace;
@@ -390,7 +396,10 @@ pub fn RamFs(comptime Blocks: type) type {
                 self.gpa.free(copy);
                 return e;
             };
-            self.entries.items[self.entries.items.len - 1].link = copy;
+            const e = &self.entries.items[self.entries.items.len - 1];
+            e.link = copy;
+            e.uid = uid;
+            e.gid = gid;
         }
 
         /// What the symbolic link `path` points to, or null if it is not one.

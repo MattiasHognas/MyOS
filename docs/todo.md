@@ -21,7 +21,7 @@ needed*.
 
 - A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-127, FS-56, FS-57, FS-130)
-- Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
+- Linux's credentials, whole and enforced (VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-12, VIEW-28, VIEW-31, VIEW-13)
 - The desktop's groundwork (DESK-32, DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
@@ -246,7 +246,7 @@ Next free id: FS-132
   goes by the object. Views stay on names, looked at on the walk.
   - Decided 2026-12-08: planned, and before `apt` (chosen
     over `apt` first): `dpkg`, `tar` and `rm -r` work through directory
-    descriptors, and permissions (VIEW-9) are of objects, so a check on
+    descriptors, and permissions are of objects, so a check on
     one walk and a change on another is a race. Reasons and what others
     met: [decisions](decisions.md#after-010).
   - It takes in what stood here as FS-30 (the other calls on the walk's
@@ -982,7 +982,7 @@ Next free id: FS-132
   what `tar`, `cp -a`, `ls -l` and dpkg accept. Kept on myfs (an item
   of its own beside the inode) when a program needs one:
   `security.capability` for a program given a capability instead of
-  setuid (`ping` on Debian, with VIEW-9), `user.*` for a desktop's
+  setuid (`ping` on Debian, now that permissions are enforced), `user.*` for a desktop's
   file manager. Who may set which, as Linux's `xattr_permission`:
   `trusted.*` only with `CAP_SYS_ADMIN` (and not read without it),
   `security.capability` with `CAP_SETFCAP`, `user.*` on files and
@@ -1316,7 +1316,7 @@ Next free id: MEM-14
 
 ## Views, rights and profiles
 
-Next free id: VIEW-39
+Next free id: VIEW-42
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1361,7 +1361,7 @@ Linux) or the view's (said in one place).
     its programs, D-Bus and a portal open and whom they start), not
     worked out ahead of one. The first desktop runs with no profile
     meanwhile, in QEMU.
-  - *Needs* VIEW-9, DESK-6. *Done when*: a program started
+  - *Needs* DESK-6. *Done when*: a program started
     from a shell with no profile cannot write under `/usr` or read
     another person's home; the same program with a profile that takes
     the network away cannot connect, started by anyone; the ready
@@ -1456,7 +1456,7 @@ Linux) or the view's (said in one place).
   system and the person at the desktop is not user 0.
   - Decided 2026-12-07: the system's tree is kept from a person's
     programs twice over: their session's view has it read-only
-    (VIEW-1), and permissions are enforced (VIEW-9).
+    (VIEW-1), and permissions are enforced.
   - Changed 2026-12-08: the way in is Debian's own. Set-user-ID
     programs run as Linux runs them (VIEW-16), so `sudo`, `su` and
     polkit's `pkexec` work as shipped, and the stand-in for `sudo`
@@ -1466,62 +1466,9 @@ Linux) or the view's (said in one place).
     command and what it starts, and nothing of another person's), and
     how the person is asked where the view, not the password, is what
     stands in the way.
-  - *Needs* VIEW-1, VIEW-9, PROG-1. *Done when*: a person who
+  - *Needs* VIEW-1, PROG-1. *Done when*: a person who
     is not user 0 cannot run `apt install` as they are, can with
     Debian's `sudo`, and a program they run cannot do so without them.
-- [ ] **VIEW-9 Permissions enforced between processes**: a file's owner,
-  group and mode decide who may open, change, list and run it, and who
-  may signal whom, as on Linux, on top of the identities, never in
-  place of views and rights.
-  - Decided 2026-12-07: planned (it waited for a reason). Debian's
-    tools take it for granted (`apt` downloads as `_apt`, services have
-    users of their own), and without it a person who is not user 0 can
-    write under `/usr`. Views stay the boundary; permissions are
-    enforced as well.
-  - Decided 2026-12-08: this is ABI, built and tested as Linux's, on
-    objects: a check is of the directory or file the walk came to, in
-    the same step as what is done to it (FS-52), never of a path looked
-    up again. The view is asked besides, and can only refuse more.
-  - Built: Linux's credentials whole and who may signal whom
-    (2026-12-09), and the checks themselves (2026-12-13): the walk's
-    search on each directory, `open`, making, removing and renaming in a
-    directory with the sticky bit, `truncate`, `utimensat`, `chdir`,
-    `chroot`, `execve`'s execute bit, `access` by the real IDs, device
-    nodes by their modes (a disk is user 0's alone, 0600 as Linux's
-    devtmpfs makes it) ([decisions](decisions.md#after-010),
-    "Permissions are checked where each kind of call goes through";
-    `/test/perms` on `/tmp` and on myfs). What is left, each a change
-    with its tests:
-    1. Calls that do not go through the walk's checks yet: `fchdir`
-       (Linux searches the directory: `EACCES`); `open` of
-       `/proc/<pid>/fd/<n>` and `/dev/fd/<n>` (Linux checks the file
-       the link names as for any `open`; `openObject` asks nothing);
-       a Unix-domain socket's path (`bind` writes and searches its
-       directory, `connect` writes the socket: `bindPathTry`,
-       `connect`'s lookup); `open` with `O_CREAT` that loses the race to
-       another maker (`openCreated` gives `error.Exists` and the file is
-       opened with no check).
-    2. `O_NOATIME` (the owner or `CAP_FOWNER`, `EPERM`); Debian's
-       `fs.protected_hardlinks` and `protected_symlinks` (a hard link
-       to another's file only with read and write permission or
-       `CAP_FOWNER`; a link in a sticky directory followed only by its
-       owner or the directory's).
-    3. `/proc/<pid>`: its generated files owned by the process's
-       effective user (today user 0's: only its directories follow it),
-       and what Linux reads only with `ptrace`'s permission (`mem`,
-       `environ`, `maps`, `fd`) by it and `dumpable`; the generated
-       files' own bits asked of who opens them (they keep their own
-       rules today).
-    4. FAT32's owner and modes from the mount's `uid=`, `gid=` and
-       `umask=`, as Linux's `vfat` (today everything on it is user 0's,
-       0755 and 0644 by what the filesystem says).
-    5. The interpreter of a script and the program interpreter of an
-       ELF file are looked up with the checks, but a refusal there
-       shows as `ENOENT` or `ENOEXEC`, not Linux's `EACCES`.
-  - *Done when*: the permission cases of a known suite for Linux (LTP's
-    or xfstests' `generic` ones that fit) pass on myfs and the
-    filesystem in memory, and every case of today still passes as user
-    0.
 - [ ] **VIEW-23 LTP's cases for the set-user-ID and set-group-ID bits**:
   VIEW-16 built them as Linux's (`execve`, `MS_NOSUID`, the bits cleared
   by a write, a truncation and `chown`) and tests them against a model
@@ -1580,6 +1527,42 @@ Linux) or the view's (said in one place).
     another user without the capabilities are `EPERM`, from ring 3.
 
 *When needed*
+
+- [ ] **VIEW-34 Another process's `fd`, `cwd`, `root`, `exe`, `environ`
+  and `mem` in `/proc`**: Linux shows them to whoever may trace the
+  process (ptrace(2)'s access mode check, `cred.mayTraceRead`, which
+  `maps` already uses); MyOS lists `fd`, `cwd`, `root` and `exe` only in
+  the caller's own directory, and has no `environ` or `mem` at all.
+  `ps e`, `lsof` and `pgrep -a` read them.
+  - *Done when*: user 1000 lists and reads another of its own dumpable
+    processes' `fd`, `cwd`, `exe` and `environ`, and is refused user
+    0's (`EACCES`), from ring 3.
+- [ ] **VIEW-35 `fstat` of an open text of `/proc`**: `stat` of
+  `/proc/<pid>/status` says the process's user and Linux's bits, but
+  `fstat` of it once open says user 0's and 0444 (the open file's node
+  is the text's, not the filesystem's).
+  - *Done when*: `fstat` and `stat` of every text of `/proc/<pid>` say
+    the same owner and mode, from ring 3.
+- [ ] **VIEW-39 vfat's `showexec` and `quiet`, and a `chmod` it cannot
+  keep**: the options are taken and change nothing (Linux: `showexec`
+  gives the execute bits only to `.EXE`, `.COM` and `.BAT`; `quiet`
+  makes a refused `chown` and `chmod` succeed); a `chmod` whose bits a
+  FAT volume cannot hold is `EPERM`, where Linux's
+  `fat_sanitize_mode_change` leaves the mode and returns 0.
+  - *Done when*: the three behave as Linux's, from ring 3 on the test
+    disk's FAT32 volume.
+- [ ] **VIEW-40 Hard links to FIFOs, sockets and device nodes**: `link`
+  of one is `EPERM` always; Linux makes them (with
+  `fs.protected_hardlinks`, only for the owner or `CAP_FOWNER`:
+  `cred.mayLink` already says so).
+  - *Done when*: `link` of a FIFO and a device node on `/tmp` and myfs
+    works for its owner and is `EPERM` for another, from ring 3.
+- [ ] **VIEW-41 `O_NOATIME` kept with the open file**: it is checked at
+  `open` and `F_SETFL` and then forgotten: `F_GETFL` never says it, and
+  no access time is kept anyway (myfs and `/tmp` keep none from
+  reads).
+  - *Done when*: `F_GETFL` says `O_NOATIME` where it was given, as
+    Linux's.
 
 - [ ] **VIEW-30 A mount table as large as memory allows**: the machine's
   mounts are 32 slots (`vfs.MAX_MOUNTS`), every table's together (a
@@ -1891,7 +1874,7 @@ Next free id: PROG-46
   comparing mount IDs); `prctl` with `PR_CAPBSET_READ`,
   `PR_GET_SECUREBITS`, `PR_GET_NO_NEW_PRIVS` and `PR_CAP_AMBIENT`
   (`EINVAL`; with
-  the credentials, VIEW-9); `splice` (`grep` copies instead); a
+  the credentials); `splice` (`grep` copies instead); a
   netlink audit socket (`EPROTONOSUPPORT`, `useradd` goes on).
   `invoke-rc.d` finds no runlevel, which is right while no service is
   started. When a program is seen to do less for one of them.
@@ -1902,8 +1885,8 @@ Next free id: PROG-46
   kernel's threads take the first). `sudo`: `prctl(PR_SET_DUMPABLE)`
   (`EINVAL`) and `fcntl` with `F_SETLK` and `F_SETLKW` on the console
   (`EINVAL`; its record locks are for files). `strace` needs `ptrace`
-  (PROG-18). Permissions are not enforced, so `sudo` and `su` change
-  who a process is and nothing is refused to anyone (VIEW-9).
+  (PROG-18). Permissions were not enforced when this was written, so
+  `sudo` and `su` changed who a process is and nothing was refused.
   - *Done when*: `pstree -p` draws the tree from process 1, and `sudo`
     makes neither call in vain.
 - [ ] **PROG-40 `/dev/tty` without a controlling terminal is `ENXIO`**:
@@ -2033,7 +2016,7 @@ Next free id: PROG-46
   made under a lock the target's own reads of them take too.
 - [ ] **PROG-18 `ptrace`**: none today, so `strace` and `gdb` do not run
   on MyOS. `PTRACE_TRACEME`, `PTRACE_SEIZE` and `PTRACE_ATTACH` (whom a
-  process may trace is VIEW-9's and the view's), stops at system calls
+  process may trace is `cred.mayTraceRead`'s and the view's), stops at system calls
   and signals, registers and memory read and written, the options that
   follow `fork` and `clone`. When a program must be looked at on MyOS
   itself and the kernel's own log is not enough. A traced process's
@@ -2520,7 +2503,7 @@ them, and a graphical terminal runs.
   Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
   its place. The login step is also where a session's view is made
   (VIEW-1).
-  - *Needs* DESK-8, VIEW-1, VIEW-9. *Done when*: a person logs in on
+  - *Needs* DESK-8, VIEW-1. *Done when*: a person logs in on
     the console and lands in the compositor with `XDG_RUNTIME_DIR` set
     and theirs alone, `loginctl` shows the session, logging out ends
     its programs and removes the directory, and a second person's

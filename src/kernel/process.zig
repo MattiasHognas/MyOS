@@ -2476,15 +2476,14 @@ pub fn growFiles(p: *Process, slots: usize) bool {
 /// The file at the absolute path `path`, symbolic links followed: what
 /// `/bin/sh` or `/lib64/ld-linux-x86-64.so.2` is, as the calling
 /// process's view shows it (`view.zig`). Released with `vfs.release`.
-/// `error.FileNotFound`, `error.NameTooLong`, `error.OutOfMemory`.
+/// `error.FileNotFound`, `error.OutOfMemory`, and `error.AccessDenied`
+/// where a directory on the way may not be searched by the caller (or a
+/// link at its end may not be followed: `vfs.walk`).
 ///
 /// (Its frame is on the stack under the walk, deep in an `execve`: what
 /// comes before and after the walk is done in functions of their own.)
-pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory }!vfs.Node {
-    return lookupFollowingWith(path, null, false) catch |e| switch (e) {
-        error.AccessDenied => unreachable, // (asked only to run)
-        else => |other| other,
-    };
+pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory, AccessDenied }!vfs.Node {
+    return lookupFollowingWith(path, null, false);
 }
 
 /// `lookupFollowing`; with `run`, of a file to be run (a script's
@@ -2499,7 +2498,7 @@ fn lookupFollowingWith(path: []const u8, nosuid: ?*bool, run: bool) error{ FileN
     defer at.deinit();
     // One walk: the links followed, and the file found by what the walk
     // came to.
-    if (!at.walk()) return error.FileNotFound;
+    if (!at.walk()) return if (at.denied) error.AccessDenied else error.FileNotFound;
     const node = at.node() orelse return error.FileNotFound;
     if (!run and nosuid == null) return node;
     const flags = vfs.mountFlagsWalked(at.followed, &at.walked);
@@ -2521,6 +2520,8 @@ const Following = struct {
     /// What the walk came to.
     followed: []const u8 = &.{},
     walked: vfs.Walked = .{},
+    /// The walk was refused by permission (`walk`).
+    denied: bool = false,
     /// The path made plain, where the walk takes it, and space for the
     /// walk to work in: three buffers of `PATH_MAX` bytes.
     storage: [3 * abi.PATH_MAX]u8,
@@ -2533,6 +2534,7 @@ const Following = struct {
         errdefer heap.allocator.destroy(at);
         at.followed = &.{};
         at.walked = .{};
+        at.denied = false;
         at.plain = vfs.normalize(at.storage[0..abi.PATH_MAX], "/", path) catch return error.FileNotFound;
         at.view = callerView();
         at.allowed = viewCheck(at.view);
@@ -2540,9 +2542,13 @@ const Following = struct {
     }
 
     /// The walk, from a frame that holds nothing else (what it calls goes
-    /// deep); false if it found nothing.
+    /// deep); false if it found nothing, with `denied` set where the
+    /// caller may not go where the path leads (`error.AccessDenied`).
     noinline fn walk(at: *Following) bool {
-        at.followed = vfs.walk(at.storage[abi.PATH_MAX..][0..abi.PATH_MAX], at.storage[2 * abi.PATH_MAX ..], at.plain, true, at.allowed, &at.walked, false, null) catch return false;
+        at.followed = vfs.walk(at.storage[abi.PATH_MAX..][0..abi.PATH_MAX], at.storage[2 * abi.PATH_MAX ..], at.plain, true, at.allowed, &at.walked, false, null) catch |e| {
+            at.denied = e == error.AccessDenied;
+            return false;
+        };
         return true;
     }
 
@@ -3137,20 +3143,20 @@ const ExecFiles = struct {
     }
 
     /// The interpreter the program names, read whole as `readWhole` reads
-    /// it; a file that is there but cannot be run or read is
-    /// `error.NotExecutable`, one open for writing `error.TextBusy` (as
-    /// Linux's `open_exec` of it).
+    /// it: as Linux's `open_exec` of it, `error.AccessDenied` (`EACCES`)
+    /// for one the caller may not run, or not reach (a directory on the
+    /// way it may not search), `error.TextBusy` for one open for writing,
+    /// `error.FileNotFound` for none; one that is there but cannot be read
+    /// is `error.NotExecutable`.
     noinline fn readInterpreter(files: *ExecFiles) ExecError!void {
         const path = try interpreterOf(files.program.?.image) orelse return;
-        // (Under a `noexec` mount: `error.NotExecutable`, as one that
-        // cannot be run.)
-        const node = lookupFollowingWith(path, null, true) catch |e| return switch (e) {
-            error.AccessDenied => error.NotExecutable,
-            else => |other| other,
-        };
+        // (Under a `noexec` mount, as one the caller may not run:
+        // `error.AccessDenied`.)
+        const node = try lookupFollowingWith(path, null, true);
         files.interp_image = readFile(node, &files.interp_object, null) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.TextBusy => error.TextBusy,
+            error.AccessDenied => error.AccessDenied,
             else => error.NotExecutable,
         };
     }

@@ -673,6 +673,8 @@ pub const O = struct {
     pub const NONBLOCK = 0o4000;
     pub const DIRECTORY = 0o200000;
     pub const NOFOLLOW = 0o400000;
+    /// No access time kept: only for the file's owner or `CAP_FOWNER`.
+    pub const NOATIME = 0o1000000;
     pub const CLOEXEC = 0o2000000;
 };
 

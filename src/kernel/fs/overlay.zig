@@ -1326,7 +1326,7 @@ noinline fn copyLink(o: *const Overlay, i: usize, path: []const u8) vfs.ChangeEr
     try topAt(o, path, 0, &at);
     if (top.symlink_as) |f| return f(top.ctx, &at, buf[0..n], &c);
     const mk = top.symlink orelse return error.ReadOnly;
-    try mk(top.ctx, &at, buf[0..n]);
+    try mk(top.ctx, &at, buf[0..n], c.uid, c.gid);
     if (top.set_owner) |f| try f(top.ctx, &at, c.uid, c.gid, false);
 }
 
@@ -1457,7 +1457,7 @@ noinline fn mkdirTop(o: *const Overlay, path: []const u8, mode: u16, uid: u32, g
     return f(top.ctx, &n, mode, uid, gid);
 }
 
-fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
@@ -1465,7 +1465,7 @@ fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeE
     const f = top.symlink orelse return error.ReadOnly;
     var n: vfs.Name = undefined;
     try newAt(o, at, &n);
-    return f(top.ctx, &n, target);
+    return f(top.ctx, &n, target, uid, gid);
 }
 
 fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {

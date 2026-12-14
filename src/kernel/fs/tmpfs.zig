@@ -409,12 +409,12 @@ fn linkOf(_: *anyopaque, handle: u64, buf: []u8) ?usize {
     return target.len;
 }
 
-fn symlink(_: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+fn symlink(_: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
     const held = lock.acquire();
     defer lock.release(held);
     const path = try pathOf(at);
     defer done(path);
-    fs.symlink(path, target) catch |e| return toVfs(e);
+    fs.symlinkWith(path, target, uid, gid) catch |e| return toVfs(e);
     made(path);
 }
 
