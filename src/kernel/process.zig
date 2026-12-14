@@ -115,6 +115,7 @@ const signal = @import("signal.zig");
 const kpidfd = @import("pidfd.zig");
 const vdso = @import("vdso.zig");
 const abi = @import("abi");
+const build_options = @import("build_options");
 
 /// Highest address a user stack can end at. Each process's stack ends at
 /// a random page up to `STACK_RANDOM_PAGES` below this (`Process.stack_top`).
@@ -2738,6 +2739,8 @@ pub fn viewAllowsOwner(uid: ?u32, gid: ?u32) bool {
 /// out. With `nosuid`, set-ID bits count for nothing in it
 /// (`view.markNosuid`).
 pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32, nosuid: bool) kview.IdsError!void {
+    const racing = build_options.is_test and execRaceNarrowing(p);
+    defer if (racing) force_exec_race.store(3, .release);
     const tree = tree_lock.acquire();
     defer tree_lock.release(tree);
     const held = p.files_lock.acquire();
@@ -3209,23 +3212,34 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
     // (`AT_UID` and the rest, and `AT_SECURE`): the calling thread's,
     // with the saved and filesystem ones made the effective ones
     // (`commitExecCred`).
-    const after = execCred(p, me, files.setid);
-    const cred = after.cred;
+    var after = execCred(p, me, files.setid);
+    if (comptime build_options.is_test) execRaceWindow(p);
     // The files mapped from their objects (`elf.loadAt`): the process one
     // of their mappers before any of their pages is mapped in it (a
     // process stays one until it ends, so one whose `execve` fails is
     // only listed once too often).
     if (file.object) |fo| try filemap.addMapper(fo, p);
     if (files.interp_object) |fo| try filemap.addMapper(fo, p);
-    buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object, .secure = after.secure }, &p.limits, cred.uid[0..3].*, cred.gid[0..3].*, &img) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.TooLarge => error.TooLarge,
-        error.ArgumentsTooLong => error.ArgumentsTooLong,
-        error.FileNotFound => error.FileNotFound,
-        else => error.NotExecutable,
-    };
-    errdefer img.destroy();
-    try execWith(frame, p, me, &img, &cred, req.path, req.name);
+    while (true) {
+        buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object, .secure = after.secure }, &p.limits, after.cred.uid[0..3].*, after.cred.gid[0..3].*, &img) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooLarge => error.TooLarge,
+            error.ArgumentsTooLong => error.ArgumentsTooLong,
+            error.FileNotFound => error.FileNotFound,
+            else => error.NotExecutable,
+        };
+        execWith(frame, p, me, &img, &after.cred, &files.setid, req.path, req.name) catch |e| {
+            img.destroy();
+            // The view answered otherwise once the other threads had
+            // ended: the program built again for what it gives now.
+            if (e == error.ViewChanged) {
+                after = execCred(p, me, files.setid);
+                continue;
+            }
+            return @errorCast(e);
+        };
+        break;
+    }
     // (The other threads are gone: nothing else reads it now.)
     setExeObject(p, file.object);
 }
@@ -3249,8 +3263,11 @@ fn setExeObject(p: *Process, object: ?*filemap.FileObject) void {
 /// other threads end, and this one goes on in the new program. Not
 /// inlined, so that `execve`'s frame, which is on the stack while the
 /// program is looked up and loaded (deep, in a Debug build), stays small.
-/// On an error `execve` destroys `img`.
-noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, cred: *const Cred, path: []const u8, name: []const u8) ExecError!void {
+/// On an error `execve` destroys `img`; on `error.ViewChanged` (the
+/// process's view, asked again once no other thread of it runs, no longer
+/// gives `cred` from `setid`: `execCred`) it builds the program again,
+/// with the other threads ended already.
+noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, cred: *const Cred, setid: *const cred_mod.File, path: []const u8, name: []const u8) (ExecError || error{ViewChanged})!void {
     const name_copy = try heap.allocator.dupe(u8, path);
     errdefer heap.allocator.free(name_copy);
     const exec_name = if (name.len != 0) try heap.allocator.dupe(u8, name) else &.{};
@@ -3272,6 +3289,10 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
     }
     p.exec_thread.store(null, .release);
     if (p.killed.load(.acquire)) return error.Interrupted;
+    // No other thread of the process runs from here on, and only its own
+    // threads change its view: what the view says now holds for the
+    // program, as Linux decides the credentials under `cred_guard_mutex`.
+    if (!execCredStands(p, me, setid, cred)) return error.ViewChanged;
 
     replaceProgram(p, img, name_copy, exec_name);
     resetForExec(p, me);
@@ -3334,10 +3355,13 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
 /// holds an ID its view leaves out; and in a view narrowed or moved by a
 /// caller without the privilege Linux asks for that (`view.noSuid`), as
 /// in a user namespace there. (Only the calling thread changes its
-/// own credentials. The view's lists are narrowed only by the process
-/// itself, `setViewIds`, which another of its threads can still do
-/// between this and `execWith` ending them: the program then holds an
-/// ID the view leaves out. Not closed yet.)
+/// own credentials. The view is changed only by the process itself
+/// (`setViewIds`, `setView`, `swapView`), which another of its threads
+/// can still do between this and `execWith` ending them; `execWith` asks
+/// again once they have ended (`execCredStands`), and the program is
+/// built again if the answer changed. The program is read and built
+/// without a lock held, and the second answer costs one more look under
+/// `files_lock`.)
 fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec {
     const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
     const after = cred_mod.exec(&me.cred, groups, file);
@@ -3352,6 +3376,44 @@ fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec 
     var bare = file;
     bare.nosuid = true;
     return cred_mod.exec(&me.cred, groups, bare);
+}
+
+/// Whether `execCred` still gives `cred` for `me` running from `file`:
+/// false if `p`'s view was narrowed or moved since it was asked, so that
+/// the set-ID bits now count for nothing where they counted, or the other
+/// way round. Not inlined: its credentials stay out of `execWith`'s frame.
+noinline fn execCredStands(p: *Process, me: *thread.Thread, file: *const cred_mod.File, cred: *const Cred) bool {
+    const now = execCred(p, me, file.*);
+    return std.meta.eql(now.cred, cred.*);
+}
+
+/// In the test kernel: a narrowing of a view by one thread made to fall
+/// between another's `execve` asking the view (`execCred`) and its ending
+/// the other threads (set by tests). 1, armed: the next `execve` of a
+/// process with another thread beside the caller waits
+/// there (2) until a thread of its process has narrowed its view
+/// (`setViewIds`, 3), which, with another thread beside it, waits until
+/// that `execve` is there. Each wait ends after two seconds whatever
+/// happened; the test reads 3 if the narrowing fell into the window.
+pub var force_exec_race: std.atomic.Value(u32) = .init(0);
+
+/// `execve`'s side of `force_exec_race`, once the view was asked.
+noinline fn execRaceWindow(p: *const Process) void {
+    if (@atomicLoad(u32, &p.thread_count, .acquire) < 2) return;
+    if (force_exec_race.cmpxchgStrong(1, 2, .acq_rel, .acquire) != null) return;
+    var waited: u64 = 0;
+    while (force_exec_race.load(.acquire) == 2 and waited < 2 * timer.HZ) : (waited += 1) timer.sleepTicks(1);
+}
+
+/// `setViewIds`'s side of `force_exec_race`: true if this narrowing is
+/// the one the waiting `execve` waits for.
+noinline fn execRaceNarrowing(p: *Process) bool {
+    const state = force_exec_race.load(.acquire);
+    if (state != 1 and state != 2) return false;
+    if (@atomicLoad(u32, &p.thread_count, .acquire) < 2) return false;
+    var waited: u64 = 0;
+    while (force_exec_race.load(.acquire) == 1 and waited < 2 * timer.HZ) : (waited += 1) timer.sleepTicks(1);
+    return force_exec_race.load(.acquire) == 2;
 }
 
 /// What `execve` does to who the process is, once the new program is in

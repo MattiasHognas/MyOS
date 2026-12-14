@@ -1657,6 +1657,24 @@ fn setidPrograms() TestError!void {
     try expectFootprint(memory);
 }
 
+/// A view narrowed by another thread between `execve`'s asking it about a
+/// set-user-ID program's IDs and its ending the other threads
+/// (`process.force_exec_race` puts the narrowing there): one that leaves
+/// the owner out runs the program as its caller, built again (not
+/// secure); one that still lists it runs it as the owner
+/// (`/test/setid race-out`, `race-kept`).
+fn setidRacedNarrowing() TestError!void {
+    defer process.force_exec_race.store(0, .release);
+    for ([_][]const u8{ "race-out", "race-kept" }) |mode| {
+        process.force_exec_race.store(1, .release);
+        const code = helpers.runProgramArgs("/test/setid", &.{ "/test/setid", mode }, &.{}) orelse return error.Failed;
+        if (code != 0) report("/test/setid race failed check", code);
+        try check(code == 0);
+        // The narrowing fell into the window.
+        try check(process.force_exec_race.load(.acquire) == 3);
+    }
+}
+
 /// Who may read, write, run and search what, from ring 3, at `/tmp`
 /// (`permission.zig`): the owner's, group's and others' bits, the
 /// walk's search permission, making and removing in a directory, the
@@ -5769,6 +5787,7 @@ fn runCases() noreturn {
         .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
         .{ .name = "capabilities as Linux's: capget and capset, KEEPCAPS, the bounding and ambient sets, no_new_privs, the secure bits, privileges by capability (ring 3)", .func = capabilities },
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
+        .{ .name = "a view narrowed by another thread while execve takes a set-user-ID program's IDs: the program built again without them if the view leaves them out by then, with them if it lists them (ring 3)", .func = setidRacedNarrowing },
         .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
         .{ .name = "what only an owner may do and Debian's protections: O_NOATIME, protected hard links and links, /proc/<pid> owners and maps by the ptrace rule, interpreters refused by permission, at /tmp and on myfs (ring 3)", .func = protections },
         .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
