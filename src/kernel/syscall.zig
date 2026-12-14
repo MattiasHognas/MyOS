@@ -51,6 +51,7 @@ const percpu = @import("../arch/x86_64/percpu.zig");
 const kfutex = @import("futex.zig");
 const kpipe = @import("pipe.zig");
 const kclock = @import("clock.zig");
+const cputime = @import("cputime.zig");
 const readiness = @import("readiness.zig");
 const kepoll = @import("epoll.zig");
 const kpidfd = @import("pidfd.zig");
@@ -10314,8 +10315,6 @@ fn clockNanos(clock: u64) ?u64 {
     return switch (clock) {
         abi.CLOCK.MONOTONIC, abi.CLOCK.MONOTONIC_RAW, abi.CLOCK.MONOTONIC_COARSE, abi.CLOCK.BOOTTIME => futex.monotonicNanos(),
         abi.CLOCK.REALTIME, abi.CLOCK.REALTIME_COARSE => kclock.wallNanos(),
-        // CPU time used is not counted yet; time since boot is an upper bound.
-        abi.CLOCK.PROCESS_CPUTIME_ID, abi.CLOCK.THREAD_CPUTIME_ID => futex.monotonicNanos(),
         else => null,
     };
 }
@@ -10334,23 +10333,76 @@ fn userNanos(ptr: u64) union(enum) { ns: u64, fail: u64 } {
     return .{ .ns = sec * NS_PER_SEC + @as(u64, @intCast(ts.nsec)) };
 }
 
-/// `clock_gettime`.
+/// The CPU-time clock `clock` names, if it names one (`cputime.decode`).
+fn cpuClockOf(clock: u64) ?cputime.CpuClock {
+    return cputime.decode(@bitCast(@as(u32, @truncate(clock))));
+}
+
+/// What the CPU-time clock `c` tells, in nanoseconds; null if it names no
+/// process or thread there is. A thread's clock is of a thread of the
+/// caller's own process only, as on Linux; a process's of any.
+fn cpuClockNanos(c: cputime.CpuClock) ?u64 {
+    const me = thread.current();
+    const p = me.process orelse return null;
+    if (c.thread) {
+        // Its own, the most read: without the tree lock.
+        if ((c.pid == 0 or c.pid == me.id) and c.which == .sched) return proc.cpuNs(thread.runTime(me));
+        return proc.cpuNs(proc.cpuClock(p, if (c.pid == 0) me.id else c.pid, c.which) orelse return null);
+    }
+    if (c.pid == 0 or c.pid == p.pid) return proc.cpuNs(proc.cpuClock(p, null, c.which).?);
+    const other = proc.findRetained(c.pid) orelse return null;
+    defer proc.release(other);
+    return proc.cpuNs(proc.cpuClock(other, null, c.which).?);
+}
+
+/// `clock_gettime`: also the CPU-time clocks, of the caller, of another
+/// process (`clock_getcpuclockid`) and of another of its threads
+/// (`pthread_getcpuclockid`); `EINVAL` for one of a process or thread
+/// there is not.
 fn sysClockGetTime(clock: u64, ptr: u64) u64 {
-    const ns = clockNanos(clock) orelse return err(.INVAL);
+    const ns = if (cpuClockOf(clock)) |c| cpuClockNanos(c) orelse return err(.INVAL) else clockNanos(clock) orelse return err(.INVAL);
     return if (toUser(ptr, timeSpec(ns))) 0 else err(.FAULT);
 }
 
 /// `clock_getres`: how fine a clock is, into the `timespec` at `ptr`
 /// (null: only whether there is such a clock). 1 ns, as Linux says of its
-/// high-resolution clocks; for the coarse ones the length of a timer
-/// tick, as Linux says of them (they are read from the one source here
-/// too, finer than that: what is said is what a program may count on).
+/// high-resolution clocks and of the CPU-time clocks that tell the run
+/// time itself; for the coarse ones, and the CPU-time clocks of user (and
+/// system) time, which are sampled, the length of a timer tick, as Linux
+/// says of them (they are read from the one source here too, finer than
+/// that: what is said is what a program may count on).
 fn sysClockGetRes(clock: u64, ptr: u64) u64 {
-    _ = clockNanos(clock) orelse return err(.INVAL);
+    var coarse = clock == abi.CLOCK.REALTIME_COARSE or clock == abi.CLOCK.MONOTONIC_COARSE;
+    if (cpuClockOf(clock)) |c| {
+        _ = cpuClockNanos(c) orelse return err(.INVAL);
+        coarse = c.which != .sched;
+    } else _ = clockNanos(clock) orelse return err(.INVAL);
     if (ptr == 0) return 0;
-    const coarse = clock == abi.CLOCK.REALTIME_COARSE or clock == abi.CLOCK.MONOTONIC_COARSE;
     const res: abi.TimeSpec = .{ .sec = 0, .nsec = if (coarse) @intCast(timer.NS_PER_TICK) else 1 };
     return if (toUser(ptr, res)) 0 else err(.FAULT);
+}
+
+/// `clock_nanosleep` on a CPU-time clock: until the process has had the
+/// time at `request` (or with `absolute` until its clock reads that), by
+/// looking at every tick. A thread's clock: `EINVAL`, as Linux has it
+/// for the caller's own.
+fn sleepOnCpuClock(c: cputime.CpuClock, absolute: bool, request: u64, remaining: u64) u64 {
+    if (c.thread) return err(.INVAL);
+    const start = cpuClockNanos(c) orelse return err(.INVAL);
+    const ns = switch (userNanos(request)) {
+        .ns => |n| n,
+        .fail => |e| return e,
+    };
+    const target = if (absolute) ns else start +| ns;
+    while (true) {
+        // A process that is gone has no more time to have: done.
+        const now = cpuClockNanos(c) orelse return 0;
+        if (now >= target) return 0;
+        if (!timer.sleepTicksKillable(0)) {
+            if (!absolute and remaining != 0 and !toUser(remaining, timeSpec(target -| now))) return err(.FAULT);
+            return err(.INTR);
+        }
+    }
 }
 
 /// `time`: seconds of the real-time clock, also stored at `tloc` if that
@@ -10397,12 +10449,43 @@ fn itimerValOf(state: proc.AlarmState) abi.ITimerVal {
     };
 }
 
-/// `getitimer(which, curr_value)`: the real-time alarm of the calling
-/// process as it stands. `EINVAL` for the virtual and profile timers,
-/// which are not kept.
+/// The time of an `itimerval` in nanoseconds, or `EINVAL` for a negative
+/// one; a time too far off is clamped, as good as forever.
+fn itimerNanosOf(tv: abi.TimeVal) union(enum) { ns: u64, fail: u64 } {
+    if (tv.sec < 0 or tv.usec < 0 or tv.usec >= 1_000_000) return .{ .fail = err(.INVAL) }; // as Linux
+    const sec: u64 = @intCast(tv.sec);
+    if (sec > std.math.maxInt(u64) / NS_PER_SEC / 2) return .{ .ns = std.math.maxInt(u64) / 2 };
+    return .{ .ns = sec * NS_PER_SEC + @as(u64, @intCast(tv.usec)) * 1000 };
+}
+
+/// Nanoseconds as the time of an `itimerval`, a part of a microsecond
+/// counted as one (what is set is not told as nothing).
+fn itimerTimeValOfNs(ns: u64) abi.TimeVal {
+    const us = ns / 1000 + @intFromBool(ns % 1000 != 0);
+    return .{ .sec = @intCast(us / 1_000_000), .usec = @intCast(us % 1_000_000) };
+}
+
+/// The CPU-time interval timer `which` names, null for `ITIMER_REAL`.
+fn cpuTimerKind(which: u64) ?proc.CpuTimerKind {
+    return switch (which) {
+        abi.ITIMER.VIRTUAL => .virt,
+        abi.ITIMER.PROF => .prof,
+        else => null,
+    };
+}
+
+fn cpuTimerValOf(state: proc.CpuTimerState) abi.ITimerVal {
+    return .{ .interval = itimerTimeValOfNs(state.interval), .value = itimerTimeValOfNs(state.left) };
+}
+
+/// `getitimer(which, curr_value)`: an interval timer of the calling
+/// process as it stands: the real-time alarm, or one that counts its
+/// user time (`ITIMER_VIRTUAL`) or its user and system time
+/// (`ITIMER_PROF`). `EINVAL` for another `which`.
 fn sysGetitimer(which: u64, ptr: u64) u64 {
-    if (which != abi.ITIMER.REAL) return err(.INVAL);
     const p = thread.current().process orelse return err(.NOSYS);
+    if (cpuTimerKind(which)) |kind| return if (toUser(ptr, cpuTimerValOf(proc.setCpuTimer(p, kind, null)))) 0 else err(.FAULT);
+    if (which != abi.ITIMER.REAL) return err(.INVAL);
     return if (toUser(ptr, itimerValOf(proc.setAlarm(p, null)))) 0 else err(.FAULT);
 }
 
@@ -10425,12 +10508,27 @@ fn sysAlarm(seconds: u64) u64 {
 /// one every `it_interval` after it), and the alarm it replaces at
 /// `old_value`, if given, before anything is set. No time left cancels
 /// the alarm, whatever the interval; no interval after the first makes
-/// it one shot. `EINVAL` for the virtual and profile timers, which are
-/// not kept.
+/// it one shot. `ITIMER_VIRTUAL` and `ITIMER_PROF` are the same, counting
+/// the process's user time (`SIGVTALRM`) or its user and system time
+/// (`SIGPROF`), to the nanosecond, looked at in each timer tick, as on
+/// Linux. `EINVAL` for another `which`.
 fn sysSetitimer(which: u64, new_ptr: u64, old_ptr: u64) u64 {
-    if (which != abi.ITIMER.REAL) return err(.INVAL);
     const p = thread.current().process orelse return err(.NOSYS);
     const nv = fromUser(abi.ITimerVal, new_ptr) orelse return err(.FAULT);
+    if (cpuTimerKind(which)) |kind| {
+        const interval = switch (itimerNanosOf(nv.interval)) {
+            .ns => |n| n,
+            .fail => |e| return e,
+        };
+        const value = switch (itimerNanosOf(nv.value)) {
+            .ns => |n| n,
+            .fail => |e| return e,
+        };
+        if (old_ptr != 0 and !toUser(old_ptr, cpuTimerValOf(proc.setCpuTimer(p, kind, null)))) return err(.FAULT);
+        _ = proc.setCpuTimer(p, kind, .{ .left = value, .interval = interval });
+        return 0;
+    }
+    if (which != abi.ITIMER.REAL) return err(.INVAL);
     const interval = switch (itimerTicksOf(nv.interval)) {
         .ticks => |t| t,
         .fail => |e| return e,
@@ -10481,6 +10579,7 @@ fn sleepUntil(deadline: u64) u64 {
 /// `EINTR`, and a relative sleep then writes what was left at `remaining`
 /// (if not null), as Linux does.
 fn sysSleep(clock: u64, absolute: bool, request: u64, remaining: u64) u64 {
+    if (cpuClockOf(clock)) |c| return sleepOnCpuClock(c, absolute, request, remaining);
     const now = clockNanos(clock) orelse return err(.INVAL);
     const ns = switch (userNanos(request)) {
         .ns => |n| n,
@@ -10798,7 +10897,7 @@ fn sysWait4(pid_arg: u64, status_ptr: u64, options: u64, rusage_ptr: u64) u64 {
     })) {
         .exited => |x| blk: {
             if (status_ptr != 0 and !toUser(status_ptr, @as(i32, @bitCast(x.status)))) break :blk err(.FAULT);
-            if (rusage_ptr != 0 and !toUser(rusage_ptr, rusageOf(x.run_cycles, 0, x.max_pages))) break :blk err(.FAULT);
+            if (rusage_ptr != 0 and !toUser(rusage_ptr, rusageOf(x.cpu, 0, x.max_pages))) break :blk err(.FAULT);
             break :blk x.pid;
         },
         .none_yet => 0,
@@ -10807,14 +10906,12 @@ fn sysWait4(pid_arg: u64, status_ptr: u64, options: u64, rusage_ptr: u64) u64 {
     };
 }
 
-/// `struct rusage` for `cycles` of CPU time (all of it counted as user
-/// time: the kernel does not tell the two apart), `slices` time slices and
-/// at most `pages` pages of memory.
-fn rusageOf(cycles: u64, slices: u64, pages: u64) abi.RUsage {
-    const hz = kclock.cycleHz();
-    const us: u64 = if (hz == 0) 0 else @intCast(@as(u128, cycles) * 1_000_000 / hz);
+/// `struct rusage` for `times`, user and system time in cycles, `slices`
+/// time slices and at most `pages` pages of memory.
+fn rusageOf(times: cputime.Split, slices: u64, pages: u64) abi.RUsage {
     return .{
-        .utime = .{ .sec = @intCast(us / 1_000_000), .usec = @intCast(us % 1_000_000) },
+        .utime = timeValOfNs(proc.cpuNs(times.user)),
+        .stime = timeValOfNs(proc.cpuNs(times.sys)),
         .maxrss = @intCast(pages * 4), // in KiB
         .nvcsw = @intCast(slices),
     };
@@ -10874,7 +10971,7 @@ fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64)
             std.mem.writeInt(i32, info[8..12], code, .little);
             std.mem.writeInt(i32, info[16..20], @intCast(x.pid), .little);
             std.mem.writeInt(i32, info[24..28], status, .little);
-            if (rusage_ptr != 0 and !toUser(rusage_ptr, rusageOf(x.run_cycles, 0, x.max_pages))) return err(.FAULT);
+            if (rusage_ptr != 0 and !toUser(rusage_ptr, rusageOf(x.cpu, 0, x.max_pages))) return err(.FAULT);
         },
         // All zero: si_pid 0 says nothing was ready. A nonblocking pidfd
         // asked without `WNOHANG`: `EAGAIN`.
@@ -10886,19 +10983,50 @@ fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64)
     return 0;
 }
 
-/// `getrusage`: CPU time (as user time) and the most memory used, of the
-/// calling process (`RUSAGE_SELF`; `RUSAGE_THREAD` reports the same) or
-/// of its children that were waited for (`RUSAGE_CHILDREN`). `EINVAL`
-/// for another `who`.
+/// `getrusage`: user and system time and the most memory used, of the
+/// calling process (`RUSAGE_SELF`), of the calling thread
+/// (`RUSAGE_THREAD`: its time and slices, the process's memory) or of
+/// its children that were waited for (`RUSAGE_CHILDREN`). `EINVAL` for
+/// another `who`.
 fn sysGetrusage(who: u64, ptr: u64) u64 {
-    const p = thread.current().process orelse return err(.NOSYS);
+    const me = thread.current();
+    const p = me.process orelse return err(.NOSYS);
     const w: i64 = @bitCast(who);
-    const u = switch (w) {
+    var u = switch (w) {
         abi.RUSAGE.SELF, abi.RUSAGE.THREAD => proc.usage(p, false),
         abi.RUSAGE.CHILDREN => proc.usage(p, true),
         else => return err(.INVAL),
     };
-    return if (toUser(ptr, rusageOf(u.run_cycles, u.slices, u.max_pages))) 0 else err(.FAULT);
+    if (w == abi.RUSAGE.THREAD) {
+        u.cpu = proc.threadCpuTimes(p, me.id).?;
+        u.slices = @atomicLoad(u64, &me.slices, .monotonic);
+    }
+    return if (toUser(ptr, rusageOf(u.cpu, u.slices, u.max_pages))) 0 else err(.FAULT);
+}
+
+/// Nanoseconds as a `timeval`, rounded down.
+fn timeValOfNs(ns: u64) abi.TimeVal {
+    return .{ .sec = @intCast(ns / NS_PER_SEC), .usec = @intCast(ns % NS_PER_SEC / 1000) };
+}
+
+/// `times`: the user and system time of the calling process and of its
+/// children that were waited for, in clock ticks (`USER_HZ`, 100 a
+/// second), at `ptr` if it is not null; returns the clock ticks since
+/// boot.
+fn sysTimes(ptr: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (ptr != 0) {
+        const own = proc.usage(p, false).cpu;
+        const children = proc.usage(p, true).cpu;
+        const ticks = struct {
+            fn f(cycles: u64) i64 {
+                return @intCast(cputime.nsToClockTicks(proc.cpuNs(cycles)));
+            }
+        }.f;
+        const tms = [4]i64{ ticks(own.user), ticks(own.sys), ticks(children.user), ticks(children.sys) };
+        if (!toUser(ptr, tms)) return err(.FAULT);
+    }
+    return cputime.nsToClockTicks(futex.monotonicNanos());
 }
 
 /// `getpriority` and `setpriority` for a process (`PRIO_PROCESS`; `who`
@@ -11069,8 +11197,9 @@ fn sysUname(ptr: u64) u64 {
 /// pages), the descriptor limit `RLIMIT_NOFILE`, the descendant limit
 /// `RLIMIT_NPROC`, and `RLIMIT_MEMLOCK`, `RLIMIT_NICE` and
 /// `RLIMIT_RTPRIO` are asked by `mlock`, `setpriority` and
-/// `sched_setscheduler`; the others are kept and reported as they are
-/// set, and not enforced. A limit may be set up to its ceiling, and the
+/// `sched_setscheduler`; `RLIMIT_CPU` sends `SIGXCPU` and `SIGKILL` as on
+/// Linux (`proc.cpuTimersDue`); the others are kept and reported as they
+/// are set, and not enforced. A limit may be set up to its ceiling, and the
 /// ceiling lowered, and raised only with `CAP_SYS_RESOURCE` (`EPERM`;
 /// `cred.mayRaiseLimit`), as on Linux; the descriptors' never past
 /// `MAX_FILES`. `EINVAL` for an unknown resource, or a value above its
@@ -11090,6 +11219,8 @@ fn sysPrlimit(pid: u64, resource_arg: u64, new: u64, old: u64) u64 {
         if (resource == abi.RLIMIT.NOFILE and want.max > proc.MAX_FILES) return err(.PERM);
         if (!kcred.mayRaiseLimit(&thread.current().cred, now.max, want.max)) return err(.PERM);
         if (enforced != null) p.limits.set(resource, want) else p.other_limits[resource] = want;
+        // Looked at in each tick from now on (`proc.cpuTimersDue`).
+        if (resource == abi.RLIMIT.CPU) proc.cpuLimitChanged(p);
     }
     if (old != 0 and !toUser(old, now)) return err(.FAULT);
     return 0;
@@ -12298,6 +12429,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.sendfile => sysSendfile(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.copy_file_range => sysCopyFileRange(f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9),
         Sys.getrusage => sysGetrusage(f.rdi, f.rsi),
+        Sys.times => sysTimes(f.rdi),
         Sys.getpriority => sysGetpriority(f.rdi, f.rsi),
         Sys.setpriority => sysSetpriority(f.rdi, f.rsi, f.rdx),
         Sys.execve => sysExecve(f, CWD, f.rdi, f.rsi, f.rdx),

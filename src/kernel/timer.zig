@@ -69,6 +69,11 @@ pub var no_tick_when_alone: bool = true;
 /// (`idleNs`).
 const IDLE_MAX_NS: u64 = 1_000_000_000;
 
+/// How often the timer comes while a program runs alone on a CPU (no
+/// tick otherwise): often enough for its user and system time to be
+/// told apart, a tenth of the ticks it would take otherwise.
+pub const ALONE_SAMPLE_NS: u64 = 100_000_000;
+
 /// Set this CPU's timer (one-shot) to fire next: when the first kernel
 /// timer is due, and at most a tick from now while it runs threads (the
 /// scheduler counts its slices in ticks) or `IDLE_MAX_NS` while it idles.
@@ -81,20 +86,27 @@ pub fn arm(mode: enum { running, idle }) void {
     // idle (Linux's `nohz_full`), until a thread comes to wait
     // (`thread.pushOn` interrupts this CPU, and `wakeUp` sets it again).
     // Not where the profiler samples at every tick.
-    const alone = mode == .running and !profile.enabled and @atomicLoad(bool, &no_tick_when_alone, .monotonic) and thread.runsAlone(c);
+    // A program's whose CPU time has timers or a limit on it takes every
+    // tick: they are looked at there (`thread.sampleCpuTime`).
+    const alone = mode == .running and !profile.enabled and @atomicLoad(bool, &no_tick_when_alone, .monotonic) and thread.runsAlone(c) and !thread.cpuTimeWatched(c);
+    // A program alone still has its time sampled, every `ALONE_SAMPLE_NS`,
+    // for its user and system time to be told apart (`cputime.zig`).
+    const sampled = alone and thread.runsProgram(c);
     @atomicStore(bool, &c.tickless, alone, .seq_cst);
-    if ((mode == .idle or alone) and c.id != 0) {
-        c.timer_deadline = std.math.maxInt(u64);
-        apic.timerStop();
+    if (alone) {
         // Look again: a thread may have come to wait meanwhile, and its
         // waker may not have seen this CPU as tickless yet.
-        if (alone and !thread.runsAlone(c)) {
+        if (!thread.runsAlone(c)) {
             @atomicStore(bool, &c.tickless, false, .seq_cst);
             return arm(.running);
         }
+    }
+    if ((mode == .idle or alone) and c.id != 0 and !sampled) {
+        c.timer_deadline = std.math.maxInt(u64);
+        apic.timerStop();
         return;
     }
-    const most: u64 = if (mode == .running and !alone) NS_PER_TICK else IDLE_MAX_NS;
+    const most: u64 = if (mode == .running and !alone) NS_PER_TICK else if (sampled) ALONE_SAMPLE_NS else IDLE_MAX_NS;
     const t = clock.nanos();
     var ns = most;
     {

@@ -323,7 +323,8 @@ pub fn main() noreturn {
         expect(wait4(-1, &status, 0x8000_0000) == lib.err(.INVAL), 242); // `__WCLONE`: no such children
     }
 
-    // getrusage: CPU time and memory, its own and its children's.
+    // getrusage: CPU time and memory, its own and its children's (user
+    // and system time together: they are apart in `/test/cputime`).
     {
         var ru: abi.RUsage = .{};
         // Until the process has run for `n` ms more by the kernel's own
@@ -334,7 +335,7 @@ pub fn main() noreturn {
             fn micros() i64 {
                 var u: abi.RUsage = .{};
                 _ = lib.syscall(Sys.getrusage, 0, @intFromPtr(&u), 0);
-                return u.utime.sec * 1_000_000 + u.utime.usec;
+                return u.utime.sec * 1_000_000 + u.utime.usec + u.stime.sec * 1_000_000 + u.stime.usec;
             }
             fn ms(n: i64) void {
                 const from = micros();
@@ -343,12 +344,12 @@ pub fn main() noreturn {
         };
         burn.ms(30);
         expect(lib.syscall(Sys.getrusage, 0, @intFromPtr(&ru), 0) == 0, 93);
-        expect(ru.utime.sec * 1_000_000 + ru.utime.usec >= 20_000 and ru.maxrss > 0, 94);
+        expect(ru.utime.sec * 1_000_000 + ru.utime.usec + ru.stime.sec * 1_000_000 + ru.stime.usec >= 20_000 and ru.maxrss > 0, 94);
         expect(lib.syscall(Sys.getrusage, 1, @intFromPtr(&ru), 0) == 0, 95); // RUSAGE_THREAD
         expect(lib.syscall(Sys.getrusage, 5, @intFromPtr(&ru), 0) == lib.err(.INVAL), 96);
         const before_children = blk: {
             _ = lib.syscall(Sys.getrusage, @bitCast(@as(i64, -1)), @intFromPtr(&ru), 0);
-            break :blk ru.utime.sec * 1_000_000 + ru.utime.usec;
+            break :blk ru.utime.sec * 1_000_000 + ru.utime.usec + ru.stime.sec * 1_000_000 + ru.stime.usec;
         };
         const worker = lib.syscall(Sys.fork, 0, 0, 0);
         if (worker == 0) {
@@ -357,7 +358,7 @@ pub fn main() noreturn {
         }
         expect(wait4(@intCast(worker), &status, 0) == worker, 97);
         expect(lib.syscall(Sys.getrusage, @bitCast(@as(i64, -1)), @intFromPtr(&ru), 0) == 0, 98);
-        expect(ru.utime.sec * 1_000_000 + ru.utime.usec >= before_children + 20_000, 99);
+        expect(ru.utime.sec * 1_000_000 + ru.utime.usec + ru.stime.sec * 1_000_000 + ru.stime.usec >= before_children + 20_000, 99);
     }
 
     // Nice values: kept and told, not used by the scheduler.

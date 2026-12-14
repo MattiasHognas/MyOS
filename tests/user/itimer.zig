@@ -90,12 +90,12 @@ pub fn main() noreturn {
 fn intervalTimers() void {
     catchAlarm();
 
-    // Nothing set: zero everywhere, and not the virtual or profile timers.
+    // Nothing set: zero everywhere (the virtual timer too, `/test/cputime`).
     var v: abi.ITimerVal = .{};
     expect(lib.syscall6(Sys.getitimer, 0, @intFromPtr(&v), 0, 0, 0, 0) == 0); // 1
     expect(v.value.sec == 0 and v.value.usec == 0 and v.interval.sec == 0 and v.interval.usec == 0); // 2
-    expect(lib.syscall6(Sys.getitimer, 1, @intFromPtr(&v), 0, 0, 0, 0) == err(.INVAL)); // 3
-    expect(lib.syscall6(Sys.setitimer, 1, @intFromPtr(&v), 0, 0, 0, 0) == err(.INVAL)); // 4
+    expect(lib.syscall6(Sys.getitimer, 1, @intFromPtr(&v), 0, 0, 0, 0) == 0 and v.value.sec == 0 and v.value.usec == 0); // 3
+    expect(lib.syscall6(Sys.getitimer, 3, @intFromPtr(&v), 0, 0, 0, 0) == err(.INVAL)); // 4: no such timer
 
     // One shot: 5 ticks (50 ms), no interval; nothing was set before.
     var nv: abi.ITimerVal = .{ .value = .{ .sec = 0, .usec = 50_000 } };

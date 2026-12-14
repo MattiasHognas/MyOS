@@ -319,6 +319,7 @@ fn netConfigure() void {
 /// used up.
 fn onTick(f: *idt.Frame) void {
     kernel.profile.sample(f.rip, f.cs & 3 == 3);
+    thread.sampleCpuTime(f.cs & 3 == 3); // user or system time, and the CPU-time timers
     if (comptime build_options.is_test) watchdog(f);
     kernel.timer.tick(); // first: a thread a timer wakes can run right away
     kernel.timer.arm(.running); // one-shot: the next one (before a switch, which may idle)

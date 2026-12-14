@@ -160,6 +160,8 @@ pub const Sys = struct {
     pub const copy_file_range = 326;
     /// `getrusage(who, usage)`: CPU time and memory used.
     pub const getrusage = 98;
+    /// `times(buf) -> clock ticks since boot`: CPU time used, in clock ticks.
+    pub const times = 100;
     /// `getpriority(which, who)` and `setpriority(which, who, prio)`: nice values.
     pub const getpriority = 140;
     pub const setpriority = 141;
@@ -1072,6 +1074,7 @@ pub const RLimit = extern struct {
 pub const RLIM_INFINITY: u64 = ~@as(u64, 0);
 /// Resource-limit numbers (`getrlimit`, `prlimit64`).
 pub const RLIMIT = struct {
+    pub const CPU = 0;
     pub const FSIZE = 1;
     pub const DATA = 2;
     pub const STACK = 3;
