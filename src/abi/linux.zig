@@ -308,8 +308,9 @@ pub const Sys = struct {
     /// `MS_MOVE` or a propagation flag: of a mount there is.
     pub const mount = 165;
     pub const umount2 = 166;
-    /// `unshare(flags) -> 0`: with `CLONE_NEWNS`, the caller's mount
-    /// table is its own from now on, a copy (`view.unshared`).
+    /// `unshare(flags) -> 0`: with `CLONE_NEWNS`, the calling thread's
+    /// mount table is its own from now on, a copy (`view.unshared`);
+    /// with `CLONE_FS`, its root, working directory and creation mask.
     pub const unshare = 272;
     /// `chroot(path) -> 0`: the directory is the caller's `/` (its view's
     /// root, `view.rooted`). `pivot_root(new_root, put_old) -> 0`: the

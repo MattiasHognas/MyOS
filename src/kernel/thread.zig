@@ -595,6 +595,16 @@ pub const Thread = struct {
     /// (`cred.forAccess`), its walk included. Set and cleared by the
     /// thread itself; what others see of it is `cred` all along.
     checks_by: ?*const cred.Cred = null,
+    /// Where it sees the filesystem from, if not as its process does
+    /// (`process.ThreadFs`: a view with its mount table and root, a
+    /// working directory and a creation mask, Linux's mount namespace
+    /// and `fs_struct` of one task): its own since it called `unshare`
+    /// beside other threads, or the one of the thread that made it.
+    /// Null: the process's. Set before it runs and changed by the thread
+    /// itself only, under its process's `files_lock`; read by it without
+    /// a lock, by others under the tree lock and that one. Given up by
+    /// the thread as it ends (`process.leaveOwnFs`).
+    own_fs: ?*proc.ThreadFs = null,
     /// The head of its list of robust mutexes in its program's memory
     /// (`set_robust_list`), 0 for none: walked when it ends (`robust.zig`).
     robust_head: u64 = 0,
