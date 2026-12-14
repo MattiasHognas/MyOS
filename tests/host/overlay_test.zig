@@ -520,7 +520,7 @@ const State = struct {
         return s.nodeFor(at.ino);
     }
 
-    fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+    fn nodeOf(ctx: *anyopaque, handle: u64, _: *const vfs.Name) ?vfs.Node {
         return of(ctx).nodeFor(handle);
     }
 
@@ -2144,13 +2144,13 @@ test "handles are the layers', marked with the layer" {
     var w: vfs.What = undefined;
     k.fs.what.?(k.fs.ctx, "/etc/hostname", &w, &.{});
     try expect(w.kind == .file);
-    const up = k.fs.node_of.?(k.fs.ctx, w.handle, "/etc/hostname").?;
+    const up = k.fs.node_of.?(k.fs.ctx, w.handle, &nameOf(k.fs, "/etc/hostname")).?;
     defer vfs.release(&up);
     try expectEqual(@as(u64, 5), up.size);
     k.fs.what.?(k.fs.ctx, "/etc/motd", &w, &.{});
     try expect(w.handle >> overlay.HANDLE_SHIFT == 1);
     // The image's layer has no `node_of`: the VFS then looks the path up.
-    try expect(k.fs.node_of.?(k.fs.ctx, w.handle, "/etc/motd") == null);
+    try expect(k.fs.node_of.?(k.fs.ctx, w.handle, &nameOf(k.fs, "/etc/motd")) == null);
     // A whiteout is nothing to the VFS.
     try k.fs.unlink.?(k.fs.ctx, &nameOf(k.fs, "/etc/motd"));
     k.fs.what.?(k.fs.ctx, "/etc/motd", &w, &.{});
@@ -2549,6 +2549,66 @@ test "a file of the image open before its copy-up reads what was written after; 
     try ov.unlink.?(ov.ctx, &nameOf(ov, "/usr/bin/ls"));
     try expectEqualStrings("LS program", buf[0..vfs.read(&ls, 0, &buf)]);
     try expect(k.untouched());
+}
+
+test "a lower layer's open file is kept by its directory's handle and its name, and copied up there" {
+    // A lower layer that hands out a file's node by its handle (a state
+    // under a state): the overlay's record is made with no path.
+    const lower = try State.make();
+    defer lower.deinit();
+    try lower.fs.mkdir.?(lower.fs.ctx, &nameOf(lower.fs, "/d"), 0o755, 0, 0);
+    try lower.fs.mkdir.?(lower.fs.ctx, &nameOf(lower.fs, "/d/e"), 0o755, 0, 0);
+    for ([_][]const u8{ "/top", "/d/e/f", "/d/e/g" }) |path| {
+        const node = try lower.fs.create.?(lower.fs.ctx, &nameOf(lower.fs, path));
+        defer vfs.release(&node);
+        _ = try vfs.write(&node, 0, "lower\n");
+    }
+    const top = try State.make();
+    defer top.deinit();
+    var ov: vfs.Fs = undefined;
+    try expect(overlay.make(gpa, &.{ &top.fs, &lower.fs }, .{}, &ov));
+    defer overlay.destroy(ov);
+    var buf: [16]u8 = undefined;
+    var dir: vfs.What = undefined;
+    ov.what.?(ov.ctx, "/d/e", &dir, &.{});
+    try expect(dir.kind == .directory and dir.handle != 0);
+    var w: vfs.What = undefined;
+    ov.what.?(ov.ctx, "/d/e/f", &w, &.{});
+    try expect(w.kind == .file and w.lower);
+    // Without the directory it was found in there is no record to make:
+    // the caller asks by the path.
+    try expect(ov.node_of.?(ov.ctx, w.handle, &.{ .name = "f", .was = w.handle }) == null);
+    const open = ov.node_of.?(ov.ctx, w.handle, &.{ .dir = dir.handle, .name = "f", .was = w.handle }).?;
+    defer vfs.release(&open);
+    // By the path, the same record.
+    const again = ov.lookup(ov.ctx, "/d/e/f").?;
+    try expectEqual(open.ctx, again.ctx);
+    vfs.release(&again);
+    // A change through it copies the file up where it was found, and
+    // the directories above it with it.
+    var t: vfs.What = undefined;
+    top.fs.what.?(top.fs.ctx, "/d", &t, &.{});
+    try expect(t.kind == .none);
+    try vfs.setNodeMode(&open, 0o600);
+    top.fs.what.?(top.fs.ctx, "/d/e/f", &t, &.{});
+    try expect(t.kind == .file);
+    try expectEqual(@as(u16, 0o600), ov.mode_of.?(ov.ctx, "/d/e/f").?);
+    try expectEqualStrings("lower\n", buf[0..vfs.read(&open, 0, &buf)]);
+    // One in the overlay's own directory, by the handle of that.
+    ov.what.?(ov.ctx, "/top", &w, &.{});
+    try expect(w.lower);
+    const in_root = ov.node_of.?(ov.ctx, w.handle, &.{ .dir = ov.root, .name = "top", .was = w.handle }).?;
+    defer vfs.release(&in_root);
+    try vfs.setNodeMode(&in_root, 0o640);
+    top.fs.what.?(top.fs.ctx, "/top", &t, &.{});
+    try expect(t.kind == .file);
+    // One whose name was taken away since is not copied.
+    ov.what.?(ov.ctx, "/d/e/g", &w, &.{});
+    const gone = ov.node_of.?(ov.ctx, w.handle, &.{ .dir = dir.handle, .name = "g", .was = w.handle }).?;
+    defer vfs.release(&gone);
+    try ov.unlink.?(ov.ctx, &nameOf(ov, "/d/e/g"));
+    try expectError(error.ReadOnly, vfs.setNodeMode(&gone, 0o700));
+    try expectEqualStrings("lower\n", buf[0..vfs.read(&gone, 0, &buf)]);
 }
 
 test "a crash at any point of a copy-up leaves the image's file or the whole copy" {
@@ -3300,7 +3360,7 @@ test "inode numbers: none twice over the layers, a listing's as stat's, a direct
     try expect(replaced != motd and replaced >> 56 == 0);
     // By the handle the cache of names keeps, as by the path.
     ov.what.?(ov.ctx, "/etc/hostname", &w, &.{});
-    const by_handle = ov.node_of.?(ov.ctx, w.handle, "/etc/hostname").?;
+    const by_handle = ov.node_of.?(ov.ctx, w.handle, &nameOf(ov, "/etc/hostname")).?;
     defer vfs.release(&by_handle);
     try expectEqual(k.statIno("/etc/hostname").?.ino, vfs.inoOf(&by_handle));
     // The whole tree: each name listed with the number `stat` gives it,

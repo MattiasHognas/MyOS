@@ -821,6 +821,9 @@ const PATH_BUFFER = 3 * abi.PATH_MAX;
 /// the line the others' slots were on.
 const PathSlot = struct {
     b: std.atomic.Value(?*[PATH_BUFFER]u8) align(64) = .init(null),
+    /// What this CPU remembers of the directories paths were given from
+    /// (`HeldHints`): here, on the line every path takes anyway.
+    held: HeldHints.Set = .{},
 };
 var path_buffers: [percpu.MAX_CPUS]PathSlot = @splat(.{});
 
@@ -3236,10 +3239,11 @@ fn isOpen(fd: u64) bool {
 /// is in it. `ENOTDIR` for `O_DIRECTORY` or a path ending in a slash that
 /// names something else. `ENOENT`, `EMFILE`, `ENOMEM`, and what `Path.from`
 /// says.
-fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
-    if (comptime build_options.is_test) if (lockedOpenForced()) return openAtAgain(dirfd, ptr, flags, mode, true);
-    const r = @call(hot_call, openAtOnce, .{ dirfd, ptr, flags, mode, false });
-    return if (r == AGAIN) openAtAgain(dirfd, ptr, flags, mode, false) else r;
+noinline fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+    // (From a directory, for reading: by its object first. Either way
+    // from a frame of its own, with this one gone.)
+    if (fdArg(dirfd) != CWD and flags & ~OPEN_HELD_FLAGS == 0) return @call(.always_tail, openFromDir, .{ dirfd, ptr, flags, mode });
+    return @call(.always_tail, openAtByText, .{ dirfd, ptr, flags, mode });
 }
 
 /// How many `openat` calls came to the last try, with the moves of
@@ -3261,6 +3265,341 @@ fn lockedOpenForced() bool {
 /// between their look and their making (`openCreated`'s `error.Exists`),
 /// so that the open of what the other made is seen (set by tests).
 pub var force_lost_creates: std.atomic.Value(u32) = .init(0);
+
+// A path from a held directory, by its object
+//
+// `stat` and a plain `open` of names given from a directory's descriptor
+// are answered from the directory's object and
+// the cache of names, where that says all there is to say
+// (`vfs.walkHeld`): the directory's path is not read, no path is made,
+// and no filesystem is given one. What is found is read by its handle.
+// Anything out of the ordinary (a view, a mount below the directory, a
+// link or `..` in the path, a name the cache has not, a filesystem that
+// does not answer by a handle, an error to tell) is left to the call's
+// own way by the path's text, as if this had not been tried: nothing here
+// changes anything before it is sure of its answer.
+//
+// It is tried by the system call, before anything else, for a call that
+// names a directory (`sysOpenAt`, `sysNewfstatat`, `sysStatx`), in
+// functions the others never enter: a call that names none, which most
+// are and which most often gives a whole path from the root, runs what
+// it ran before, and one compare of the descriptor argument. So a name
+// given from the working directory is walked by the text as before.
+
+/// The walk of the path at the user address `ptr`, given from the
+/// directory `dirfd`, by the directory's object
+/// (`vfs.walkHeld`): what it came to, in `walked`, and its last name
+/// with the slash before it, in `name` (in a path's buffer, taken once
+/// the directory is known to be one to walk from so and left in `kept`
+/// for the caller to give back). False where the call is to go by the
+/// path's text.
+///
+/// Where the mounts lie below the directory is found out here if it is
+/// not known (`vfs.noteBelow`), by the directory's text, read as the
+/// walk by the text reads it: once for an object, and again after a
+/// mount is made or a directory moves.
+noinline fn heldWalk(dirfd: u64, ptr: u64, kept: *?[]u8, walked: *vfs.Walked, name: *[]const u8) bool {
+    const p = thread.current().process orelse return false;
+    // The directory, held by its open file while it is walked from.
+    var rights: proc.Rights = undefined;
+    const of = getFileRights(fdArg(dirfd), &rights) orelse return false;
+    defer putFile(of);
+    if (!rights.lookup or of.kind != .directory) return false;
+    const d = of.dir.?;
+    const seen = vfs.dirs.seen();
+    if (!vfs.belowNoted(d, seen)) {
+        vfs.noteBelow(d, vfs.dirs.textOf(d), seen);
+        if (!vfs.dirs.still(seen)) return false;
+    }
+    if (!vfs.heldClear(d, seen) or vfs.dirs.isGone(d) or vfs.dirs.isOutside(d)) {
+        HeldHints.never(p, fdArg(dirfd));
+        return false;
+    }
+    const storage = getPathBuffer() orelse return false;
+    kept.* = storage;
+    storage[0] = '/';
+    const len = uaccess.copyStringFromUser(storage[1..abi.PATH_MAX], ptr) catch return false;
+    const rel = storage[1..][0..len];
+    // (A path from the root is not the directory's.)
+    if (len == 0 or rel[0] == '/') return false;
+    const found = vfs.walkHeld(rel, &vfs.From.of(d, 0, seen), walked);
+    HeldHints.tried(p, fdArg(dirfd), found);
+    if (!found) return false;
+    const cut = if (std.mem.lastIndexOfScalar(u8, rel, '/')) |i| i + 1 else 0;
+    name.* = storage[cut .. len + 1];
+    return true;
+}
+
+/// What is remembered of the directories paths were given from, so that
+/// a walk by the object is not tried where it was just found to be of no
+/// use, and the call pays for one walk, not two. After a try whose names
+/// the cache of names did not have, or whose path was not plain names
+/// (`tried`), the next call from that directory goes by the text at
+/// once, then the next two after another such try, up to 64; a try that
+/// found its names ends it. A directory that is walked from by the text
+/// for what lies below it or what its filesystem is (`never`) is left
+/// alone for 64 calls at once. So such a directory is tried once in 65
+/// calls, and a tree walked for the first time likewise.
+///
+/// Kept a CPU (on the line of its path buffer, `PathSlot`, which every
+/// path takes anyway), a few directories each, by the process and the
+/// descriptor argument, and read and written with nothing held: they are
+/// hints. A
+/// descriptor number that is another directory's by the next call, a
+/// thread that moved to another CPU, or two that wrote one at once make
+/// one wrong for 64 calls at most, which go by the text. (Not kept with
+/// the thread: a field more in `Thread` moved the others, and a `stat`
+/// was 20 ns slower, 2026-12-14.)
+const HeldHints = struct {
+    const Hint = struct {
+        /// The process and the descriptor argument (`keyOf`); 0: none.
+        key: u64 = 0,
+        /// How many of the next calls go by the text with nothing tried.
+        skip: u8 = 0,
+        /// How many the last try that came to nothing made that.
+        after_miss: u8 = 0,
+    };
+
+    const Set = struct {
+        hints: [3]Hint = @splat(.{}),
+    };
+
+    const MOST = 64;
+
+    fn set() *Set {
+        const id: usize = if (percpu.currentIfReady()) |c| c.id else 0;
+        return &path_buffers[id].held;
+    }
+
+    fn keyOf(p: *const proc.Process, dirfd: u64) u64 {
+        return (@as(u64, @intFromPtr(p)) << 20) ^ (dirfd +% 1);
+    }
+
+    fn find(key: u64) ?*Hint {
+        for (&set().hints) |*h| if (h.key == key) return h;
+        return null;
+    }
+
+    /// The hint of `key`, made in the place of the one least in the way
+    /// (one that says nothing) if there is none.
+    fn of(key: u64) *Hint {
+        if (find(key)) |h| return h;
+        const hints = &set().hints;
+        var at: *Hint = &hints[key % hints.len];
+        for (hints) |*h| if (h.skip == 0 and h.after_miss == 0) {
+            at = h;
+            break;
+        };
+        at.* = .{ .key = key };
+        return at;
+    }
+
+    /// Whether the next call of `p` from `dirfd` is to go by the text at
+    /// once; counted, if so.
+    fn skips(p: *const proc.Process, dirfd: u64) bool {
+        const h = find(keyOf(p, dirfd)) orelse return false;
+        if (h.skip == 0) return false;
+        h.skip -%= 1;
+        return true;
+    }
+
+    /// The directory `dirfd` of `p` is not one to walk from by its object.
+    fn never(p: *const proc.Process, dirfd: u64) void {
+        const h = of(keyOf(p, dirfd));
+        h.after_miss = MOST;
+        h.skip = MOST;
+    }
+
+    /// A walk by the object from `dirfd` of `p` came to nothing (`found`
+    /// false), or found its names.
+    fn tried(p: *const proc.Process, dirfd: u64, found: bool) void {
+        if (found) {
+            if (find(keyOf(p, dirfd))) |h| h.after_miss = 0;
+            return;
+        }
+        const h = of(keyOf(p, dirfd));
+        h.after_miss = if (h.after_miss == 0) 1 else @min(h.after_miss *| 2, MOST);
+        h.skip = h.after_miss;
+    }
+};
+
+/// Whether a path given from the directory `dirfd` may be one for
+/// `heldWalk`: from a directory that the hints do not say is to be
+/// walked from by the text (`HeldHints`), by a process with no view,
+/// with no directory being renamed or removed. Asked before anything is
+/// set up for the walk, and nothing of the program's is read for it: a
+/// directory that is not walked from by its object costs this and no
+/// more.
+fn heldMay(dirfd: u64) bool {
+    const p = thread.current().process orelse return false;
+    if (HeldHints.skips(p, fdArg(dirfd))) return false;
+    if (@atomicLoad(?*kview.View, &p.view, .acquire) != null) return false;
+    return !vfs.dirs.isMoving();
+}
+
+/// `statPath` by the directory's object (`heldWalk`): of a file or a
+/// directory, what its filesystem says by its handle (`vfs.statHeld`).
+/// A name that is nothing's is answered too: `out` says so by a mode of
+/// 0, which nothing has (`heldStatSaid`). False, with `out` as it was or
+/// half filled in, where the call is to go by the path's text.
+fn statByHeld(dirfd: u64, ptr: u64, out: *abi.Stat) bool {
+    var storage: ?[]u8 = null;
+    defer if (storage) |s| putPathBuffer(s);
+    var walked: vfs.Walked = undefined;
+    var name: []const u8 = undefined;
+    if (!heldWalk(dirfd, ptr, &storage, &walked, &name)) return false;
+    if (walked.kind == .none) {
+        out.mode = 0;
+        return heldNothing(name);
+    }
+    var fm: vfs.FileMeta = undefined;
+    if (!vfs.statHeld(&walked, &fm)) return false;
+    if (walked.kind == .file) {
+        statOfMeta(fm.size, &fm.meta, out);
+        return true;
+    }
+    // (As `directoryStat`; one its filesystem does not number is numbered
+    // by its path.)
+    if (fm.meta.ino == 0) return false;
+    out.* = .{};
+    out.nlink = 2;
+    out.mode = abi.S.IFDIR;
+    metaStat(out, &fm.meta);
+    return true;
+}
+
+/// What `statAt` returns once `statByHeld` answered into `out`: nothing,
+/// or `ENOENT` for a name that is nothing's.
+fn heldStatSaid(out: *const abi.Stat) ?u64 {
+    return if (out.mode == 0) err(.NOENT) else null;
+}
+
+/// `newfstatat` of a path given from the directory `dirfd`: by the
+/// directory's object where that says it all (`statDirHeld`), else what
+/// the call does for any path, from a frame of its own once this one is
+/// gone, so that the walk by the text goes as deep as it did.
+noinline fn newfstatatFromDir(dirfd: u64, path_ptr: u64, stat_ptr: u64, flags: u64) u64 {
+    const said = statDirHeld(dirfd, path_ptr, flags, stat_ptr, false);
+    if (said != AGAIN) return said;
+    return @call(.always_tail, newfstatatByText, .{ dirfd, path_ptr, stat_ptr, flags });
+}
+
+/// `statx` of a path given from the directory `dirfd`, as
+/// `newfstatatFromDir`.
+noinline fn statxFromDir(dirfd: u64, path_ptr: u64, flags: u64, mask: u64, buf: u64) u64 {
+    const sync_bits: u64 = 0x6000; // AT_STATX_FORCE_SYNC, AT_STATX_DONT_SYNC
+    const said = statDirHeld(dirfd, path_ptr, flags & ~sync_bits, buf, true);
+    if (said != AGAIN) return said;
+    return @call(.always_tail, statxByText, .{ dirfd, path_ptr, flags, mask, buf });
+}
+
+/// The answer of `newfstatat` (or of `statx`, in its structure) at
+/// `buf` by the directory's object (`statByHeld`), or `AGAIN` if the
+/// path's text is to be walked: only with the flags that change nothing
+/// of it (a link is the text's either way, and nothing is mounted by a
+/// walk). (Its `Stat` is off the stack before that walk.)
+noinline fn statDirHeld(dirfd: u64, path_ptr: u64, flags: u64, buf: u64, comptime statx: bool) u64 {
+    if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | 0x800) != 0) return AGAIN; // 0x800: AT_NO_AUTOMOUNT
+    if (!heldMay(dirfd)) return AGAIN;
+    var st: abi.Stat = undefined;
+    if (!statByHeld(dirfd, path_ptr, &st)) return AGAIN;
+    if (heldStatSaid(&st)) |e| return e;
+    if (statx) return statxToUser(buf, &st);
+    return if (toUserFrom(buf, &st)) 0 else err(.FAULT);
+}
+
+/// `newfstatat` by the path's text.
+noinline fn newfstatatByText(dirfd: u64, path_ptr: u64, stat_ptr: u64, flags: u64) u64 {
+    var st: abi.Stat = undefined;
+    if (statAt(dirfd, path_ptr, flags, &st)) |e| return e;
+    return if (toUserFrom(stat_ptr, &st)) 0 else err(.FAULT);
+}
+
+/// `statx` by the path's text.
+noinline fn statxByText(dirfd: u64, path_ptr: u64, flags: u64, mask: u64, buf: u64) u64 {
+    _ = mask;
+    const sync_bits: u64 = 0x6000; // AT_STATX_FORCE_SYNC, AT_STATX_DONT_SYNC
+    var st: abi.Stat = undefined;
+    if (statAt(dirfd, path_ptr, flags & ~sync_bits, &st)) |e| return e;
+    return statxToUser(buf, &st);
+}
+
+/// `openat` of a path given from the directory `dirfd`, with flags that
+/// only read (`OPEN_HELD_FLAGS`): by the directory's object where that
+/// says it all (`openByHeld`), else as any `open`, from a frame of its
+/// own once this one is gone. (Not by the object while a test has every
+/// try by the text turned back.)
+noinline fn openFromDir(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+    const opened = openDirHeld(dirfd, ptr, flags);
+    if (opened != AGAIN) return opened;
+    return @call(.always_tail, openAtByText, .{ dirfd, ptr, flags, mode });
+}
+
+/// For `openFromDir`: what the call returns by the directory's object,
+/// or `AGAIN` if the path's text is to be walked.
+noinline fn openDirHeld(dirfd: u64, ptr: u64, flags: u64) u64 {
+    if (!heldMay(dirfd) or (build_options.is_test and force_locked_opens.load(.monotonic) != 0)) return AGAIN;
+    return openByHeld(dirfd, ptr, flags) orelse AGAIN;
+}
+
+/// `openat` by the path's text.
+noinline fn openAtByText(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+    if (comptime build_options.is_test) if (lockedOpenForced()) return openAtAgain(dirfd, ptr, flags, mode, true);
+    const r = @call(hot_call, openAtOnce, .{ dirfd, ptr, flags, mode, false });
+    return if (r == AGAIN) openAtAgain(dirfd, ptr, flags, mode, false) else r;
+}
+
+/// Whether a last name the cache of names says is nothing's (`name`, with
+/// the slash before it) is nothing to the caller too: but for the
+/// resolver's configuration, which the kernel stands in with where the
+/// filesystem has none (`namedBy`, by the whole path).
+fn heldNothing(name: []const u8) bool {
+    return !std.mem.eql(u8, name, "/resolv.conf");
+}
+
+/// The flags of an `open` that only reads what is there: `openByHeld`
+/// opens no other. (`O_LARGEFILE` is what every open has here.)
+const OPEN_HELD_FLAGS: u64 = abi.O.CLOEXEC | abi.O.DIRECTORY | abi.O.NONBLOCK | abi.O.NOFOLLOW | 0o100000;
+
+/// `sysOpenAt` by the directory's object (`heldWalk`), of a file or a
+/// directory opened for reading and nothing else: read by the caller's
+/// permission, as `openRefused` asks it, and opened by its handle
+/// (`vfs.fileHeld`, `vfs.holdHeld`). Null, with nothing opened, where
+/// the call is to go by the path's text, which also says every error but
+/// that of a full table of descriptors.
+noinline fn openByHeld(dirfd: u64, ptr: u64, flags: u64) ?u64 {
+    const p = thread.current().process orelse return null;
+    var storage: ?[]u8 = null;
+    defer if (storage) |s| putPathBuffer(s);
+    var walked: vfs.Walked = undefined;
+    var name: []const u8 = undefined;
+    if (!heldWalk(dirfd, ptr, &storage, &walked, &name)) return null;
+    if (walked.kind == .none) return if (heldNothing(name)) err(.NOENT) else null;
+    const is_dir = walked.kind == .directory;
+    if (!is_dir and (walked.kind != .file or flags & abi.O.DIRECTORY != 0)) return null;
+    if (!perm.mayAnyway(perm.MAY_READ, is_dir)) {
+        var fm: vfs.FileMeta = undefined;
+        if (!vfs.statHeld(&walked, &fm)) return null;
+        if (!perm.may(.{ .mode = fm.meta.mode, .uid = fm.meta.uid, .gid = fm.meta.gid }, perm.MAY_READ, is_dir)) return null;
+    }
+    const opened = heap.allocator.create(OpenFile) catch return null;
+    opened.* = .{};
+    if (is_dir) {
+        opened.kind = .directory;
+        opened.dir = (vfs.holdHeld(&walked, name) catch null) orelse {
+            heap.allocator.destroy(opened);
+            return null;
+        };
+    } else {
+        opened.node = vfs.fileHeld(&walked, name[1..]) orelse {
+            heap.allocator.destroy(opened);
+            return null;
+        };
+        opened.mount = vfs.mountRefHeld(&walked);
+        opened.readable = true;
+    }
+    return installMade(p, "", flags, opened);
+}
 
 /// One of `counter`'s left taken, if any is.
 fn takeForced(counter: *std.atomic.Value(u32)) bool {
@@ -5230,10 +5569,11 @@ fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, t
 /// `newfstatat`: `stat` of the file at a path, or of the descriptor
 /// itself with an empty path and `AT_EMPTY_PATH`. `ENOENT`, `EINVAL`
 /// for unknown flags, `EFAULT`.
-fn sysNewfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, flags: u64) u64 {
-    var st: abi.Stat = undefined;
-    if (statAt(dirfd, path_ptr, flags, &st)) |e| return e;
-    return if (toUserFrom(stat_ptr, &st)) 0 else err(.FAULT);
+noinline fn sysNewfstatat(dirfd: u64, path_ptr: u64, stat_ptr: u64, flags: u64) u64 {
+    // (From a directory: by its object first. Either way from a frame
+    // of its own, with this one gone.)
+    if (fdArg(dirfd) != CWD) return @call(.always_tail, newfstatatFromDir, .{ dirfd, path_ptr, stat_ptr, flags });
+    return @call(.always_tail, newfstatatByText, .{ dirfd, path_ptr, stat_ptr, flags });
 }
 
 // (The `stat` calls fill in one `Stat` through a pointer, from the system
@@ -6188,12 +6528,11 @@ fn lastStat(path: []const u8, out: *[vfs.dirs.LAST]u8) bool {
 /// standard library uses. Every field `mask` may ask for is given
 /// (`STATX_BASIC_STATS`); there are no birth times. `AT_STATX_*` sync
 /// flags are accepted: nothing is cached elsewhere.
-fn sysStatx(dirfd: u64, path_ptr: u64, flags: u64, mask: u64, buf: u64) u64 {
-    _ = mask;
-    const sync_bits: u64 = 0x6000; // AT_STATX_FORCE_SYNC, AT_STATX_DONT_SYNC
-    var st: abi.Stat = undefined;
-    if (statAt(dirfd, path_ptr, flags & ~sync_bits, &st)) |e| return e;
-    return statxToUser(buf, &st);
+noinline fn sysStatx(dirfd: u64, path_ptr: u64, flags: u64, mask: u64, buf: u64) u64 {
+    // (From a directory: by its object first. Either way from a frame
+    // of its own, with this one gone.)
+    if (fdArg(dirfd) != CWD) return @call(.always_tail, statxFromDir, .{ dirfd, path_ptr, flags, mask, buf });
+    return @call(.always_tail, statxByText, .{ dirfd, path_ptr, flags, mask, buf });
 }
 
 /// `statx`'s structure made from `st`, at `buf`. (Not in `sysStatx`'s

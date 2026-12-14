@@ -302,7 +302,7 @@ const Flicker = struct {
         return .{ .size = 0, .ctx = 7, .ops = &ops };
     }
 
-    fn nodeOf(_: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+    fn nodeOf(_: *anyopaque, handle: u64, _: *const vfs.Name) ?vfs.Node {
         enter();
         defer leave();
         if (handle != 7) return null;
@@ -717,7 +717,7 @@ const Station = struct {
         return .{ .size = 0, .ctx = file(ctx), .ops = &ops };
     }
 
-    fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+    fn nodeOf(ctx: *anyopaque, handle: u64, _: *const vfs.Name) ?vfs.Node {
         if (handle != file(ctx)) return null;
         return .{ .size = 0, .ctx = handle, .ops = &ops };
     }

@@ -389,6 +389,12 @@ pub const Dir = struct {
     /// last read them (`dirattrs.zig`: such a walk comes to it by no
     /// name, so no entry of the cache of names keeps them).
     attrs: dirattrs.Cell = .{},
+    /// Whether a mount lies below it, as the VFS last found out by its
+    /// path, with what that answer is good for (`vfs.heldClear`: this
+    /// count and the VFS's of its mounts); 0: never looked. Where none
+    /// does, a walk from it meets no mount point, and needs no text to
+    /// ask for one by.
+    below: std.atomic.Value(u64) = .init(0),
     /// Its directory in the tree (`Node`), for one of a filesystem whose
     /// handles of directories last; null: it goes by its text, which the
     /// path of a `rename` rewrites (`movedAs`). Never changed.

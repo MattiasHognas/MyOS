@@ -2309,6 +2309,87 @@ A decision that is changed is changed here too, with the date and why.
   the cache of names holds, and it goes cold in a tree of tens of
   thousands of names. What the by-path questions that are left cost is
   FS-146 and FS-147.
+- **A name from a held directory is found by the directory's object,
+  with no path made, where nothing asks for one** (2026-12-14). A walk
+  from the working directory or a directory's descriptor started at the
+  object already, but the call made the whole path's text first (the
+  directory's, read while no directory moves, and the names after it),
+  walked by it and asked the filesystem by it after. Taking the text
+  away from every call at once is not a step: some 140 places in
+  `syscall.zig` go by it after the walk, a mount point is found by its
+  path, a view is asked about paths, inotify is told by them, and a
+  directory is listed by its text. So the walk by the object is a way
+  of its own beside the walk by the text, for the calls a tree walk
+  makes most (`stat`, and `open` for reading, of a file or a
+  directory, from a directory's descriptor), and gives up, with nothing
+  changed, wherever it cannot say all there is to say; the call then
+  goes by the text as before.
+  - It is tried only for a call that names a directory (`dirfd` is not
+    `AT_FDCWD`), which the system call sees by one compare and leaves
+    for a function of its own: a `stat` or an `open` of a whole path
+    from the root, the commonest call there is, runs what it ran
+    before. A first form asked before every path (a word kept a CPU
+    said whether the process's last path with no directory named was
+    from the working directory), and a `stat` from the root was 4% to
+    8% slower for it, by where the code lay more than by what was run.
+    So a name given from the working directory is walked by the text
+    until one walk does both (FS-122).
+  - It looks each name up in the cache of names under the directory
+    before it, from the held one on, and asks no filesystem: a name the
+    cache has not, a link, `.`, `..`, a search permission not kept with
+    the directory, a change of a name under way in the mount are the
+    text's. What it finds is read by the handle (`vfs.statHeld`,
+    `fileHeld`, `holdHeld`), under the same rule as the calls after a
+    walk by the text: a handle of a filesystem that gives it again, or
+    of a file of a read-only layer, is used only if no name changed in
+    the mount since.
+  - A mount point is known by its path alone, so a walk by the object
+    would not see one. Each held directory keeps whether a mount lies
+    below its path (`Dir.below`), with the count of directories' moves
+    and the count of mounts made that the answer is good for, in one
+    word, read with one load; where it is not known it is found out by
+    the directory's text, read as the walk by the text reads it
+    (`vfs.noteBelow`): once for an object, and again after a mount is
+    made or a directory moves. The count of mounts goes up before
+    a mount is shown, with its slot among those looked at from before
+    that, so an answer kept under the present count has looked at every
+    mount a walk could have gone into. Mounts of every table count: an
+    answer may say a mount where the caller sees none, never the other
+    way. A directory with a mount below (`/`, always) is walked from by
+    the text; finding a mount by the directory is FS-135.
+  - A process with a view goes by the text: a view is asked about
+    paths. Only a filesystem that says a file's and a directory's
+    metadata and a file's node by the handle is walked so (myfs and the
+    overlay, the system's root with its EROFS layers); one in memory,
+    FAT32 and an EROFS volume mounted by itself are not tried (FS-136).
+  - A call that tries the object and then goes by the text pays for
+    both, so the kernel remembers, a CPU, by the process and the
+    descriptor argument, which directories not to try
+    (`syscall.HeldHints`, three of them a CPU, on the line of the CPU's
+    path buffer): after a try that came to nothing (a mount below, a
+    filesystem that does not answer by handles) the next 64 calls from
+    that directory go by the text at once; after a name the cache did
+    not have or a path that is not plain names the next one, then two,
+    up to 64, until a try finds its names. They
+    are hints: one that is wrong costs 64 calls by the text at most.
+    Without them a tree walk on FAT32 and EROFS was 8% to 10% slower
+    and a first walk of a tree on myfs 5%; kept with the thread, the
+    fields moved the rest of `Thread` and a `stat` was 20 ns slower.
+  - A name the cache says is nothing's is `ENOENT` with no path made,
+    but for `resolv.conf`, which the kernel stands in with by its whole
+    path. Every other error is the walk by the text's to say.
+  - The overlay's record of a read-only layer's open file (`Follow`)
+    goes by the handle of the directory the file was found in and its
+    name, and makes the path when the file is copied up, from what it
+    keeps of that directory (`Spot`): so `Fs.node_of` is given the
+    directory and the name (`vfs.Name`), not a path, and a file of a
+    read-only layer is opened by its handle through the overlay with no
+    text. A directory a read-only layer has a part of is never renamed,
+    so the path kept before was never wrong; what is gained is that no
+    filesystem is given a path to open a file by its handle.
+  - Measured ([development](development.md)); counted in
+    `vfs.held_walks`, which `/test/dirobj held` is checked by on myfs
+    and on an overlay, one, four and eight directories deep.
 
 - **A directory over a whiteout is made with its mode and owner**
   (2026-12-13). `mkdir` through the overlay where a lower layer's name

@@ -25,6 +25,9 @@
 //! layer of an overlay has and the third a file in it: held while it is
 //! copied to the writable layer, it is the same directory (`layered`).
 //!
+//! With `held` and a directory, names given from held directories at
+//! three depths are checked against their whole paths (`heldObjects`).
+//!
 //! With an argument, the directory to work in (default `/tmp`). Its names
 //! are its process's, and are removed again, after a failed check too
 //! (`fail`). Exits with 0, or with the number of the first failing check.
@@ -449,6 +452,136 @@ fn lockedTries(dir: [*:0]const u8) noreturn {
     lib.exit(0);
 }
 
+/// `<base><dir><rest>`, in the name's slot `slot`.
+fn below(slot: usize, dir: []const u8, rest: []const u8) [*:0]const u8 {
+    return (std.fmt.bufPrintSentinel(&names[slot], "{s}{s}{s}", .{ base, dir, rest }, 0) catch unreachable).ptr;
+}
+
+/// Whether two answers of `stat` are of one thing as it is.
+fn sameStat(a: abi.Stat, b: abi.Stat) bool {
+    return a.ino == b.ino and a.dev == b.dev and a.mode == b.mode and a.size == b.size and a.nlink == b.nlink and
+        a.uid == b.uid and a.gid == b.gid and a.mtime.sec == b.mtime.sec and a.mtime.nsec == b.mtime.nsec;
+}
+
+/// Names given from a directory's descriptor and from the working
+/// directory, one, four and eight directories deep, say what the whole
+/// path says, each time they are asked: a file and a directory (`stat`,
+/// `open`, a listing, the path `/proc/self/fd/<n>` shows), a name that is
+/// nothing's, a link, a path of two names, through `.` and `..`, through
+/// a file. What changes is seen by the next call: a file removed and made
+/// again, a directory renamed, a filesystem mounted on a directory below
+/// and taken away again. (The kernel answers what it can of these from
+/// the directory's object, with no path made: its test counts that.)
+fn heldObjects() noreturn {
+    const pid = lib.syscall(Sys.getpid, 0, 0, 0);
+    expect(mkdir(at(0, "")) == 0, 300);
+    main_pid = pid;
+    var way: [64]u8 = undefined;
+    var len: usize = 0;
+    for (1..9) |depth| {
+        len += (std.fmt.bufPrint(way[len..], "/d{d}", .{depth}) catch unreachable).len;
+        const dir = way[0..len];
+        expect(mkdir(below(0, dir, "")) == 0, 301);
+        if (depth != 1 and depth != 4 and depth != 8) continue;
+        expect(mkdir(below(0, dir, "/s")) == 0, 302);
+        writeFile(below(0, dir, "/s/x"), "");
+        writeFile(below(0, dir, "/f"), "data");
+        expect(lib.syscall(Sys.symlink, @intFromPtr("f"), @intFromPtr(below(0, dir, "/l")), 0) == 0, 303);
+        const dfd = openDir(below(0, dir, ""));
+        expect(!lib.isError(dfd), 304);
+        // Asked many times over, the same each time. (Enough of them for
+        // the kernel's test to count on: the kernel leaves a directory
+        // alone for up to 64 calls after names it had to ask for.)
+        const first_f = stat(below(0, dir, "/f")) orelse fail(306);
+        const first_s = stat(below(0, dir, "/s")) orelse fail(306);
+        for (0..200) |_| {
+            expect(sameStat(statAt(dfd, "f", 0) orelse fail(307), first_f), 307);
+            expect(sameStat(statAt(dfd, "s", 0) orelse fail(308), first_s), 308);
+        }
+        for (0..4) |round| {
+            // The working directory on the last two rounds.
+            const from = if (round < 2) dfd else CWD;
+            if (round == 2) expect(chdir(below(0, dir, "")) == 0, 305);
+            const f = statAt(from, "f", 0) orelse fail(310);
+            expect(f.size == 4 and f.mode & S.IFMT == S.IFREG, 311);
+            expect(sameStat(f, stat(below(0, dir, "/f")) orelse fail(312)), 312);
+            const s = statAt(from, "s", 0) orelse fail(313);
+            expect(s.mode & S.IFMT == S.IFDIR, 314);
+            expect(sameStat(s, stat(below(0, dir, "/s")) orelse fail(315)), 315);
+            expect(std.mem.eql(u8, contents(from, "f"), "data"), 316);
+            const sfd = openAt(from, "s", O.RDONLY | O.DIRECTORY);
+            expect(!lib.isError(sfd), 317);
+            expect(std.mem.eql(u8, listing(sfd), "x "), 318);
+            expect(std.mem.eql(u8, readlink(fdPath(0, "/proc/self/fd", sfd, "")), std.mem.span(below(1, dir, "/s"))), 319);
+            expect(sameStat(fstat(sfd) orelse fail(320), s), 320);
+            expect((statAt(sfd, "x", 0) orelse fail(321)).size == 0, 321);
+            _ = lib.close(sfd);
+            expect(statErrAt(from, "none") == lib.err(.NOENT), 322);
+            expect(lib.isError(openAt(from, "none", O.RDONLY)), 323);
+            expect((statAt(from, "l", 0) orelse fail(324)).ino == f.ino, 324);
+            expect((statAt(from, "l", abi.AT_SYMLINK_NOFOLLOW) orelse fail(325)).mode & S.IFMT == S.IFLNK, 325);
+            expect((statAt(from, "s/x", 0) orelse fail(326)).size == 0, 326);
+            expect((statAt(from, "s/../f", 0) orelse fail(327)).ino == f.ino, 327);
+            expect((statAt(from, "./f", 0) orelse fail(328)).ino == f.ino, 328);
+            expect(statErrAt(from, "f/x") == lib.err(.NOTDIR), 329);
+            expect(statErrAt(from, "f/") == lib.err(.NOTDIR), 330);
+            expect((statAt(from, "s/", 0) orelse fail(331)).ino == s.ino, 331);
+            expect(openAt(from, "f", O.RDONLY | O.DIRECTORY) == lib.err(.NOTDIR), 332);
+            expect(openAt(from, "s", O.WRONLY) == lib.err(.ISDIR), 333);
+        }
+        // Removed, and made again: the next call says so.
+        expect(unlink(below(0, dir, "/f")) == 0, 340);
+        expect(statErrAt(dfd, "f") == lib.err(.NOENT) and statErr("f") == lib.err(.NOENT), 341);
+        expect(std.mem.eql(u8, contents(dfd, "f"), "<none>"), 342);
+        expect(statErrAt(dfd, "l") == lib.err(.NOENT), 343);
+        writeFile(below(0, dir, "/f"), "more!");
+        expect((statAt(dfd, "f", 0) orelse fail(344)).size == 5, 344);
+        expect(std.mem.eql(u8, contents(CWD, "f"), "more!"), 345);
+        // A directory renamed: by its new name, the same.
+        const was = statAt(dfd, "s", 0) orelse fail(346);
+        expect(rename(below(0, dir, "/s"), below(1, dir, "/t")) == 0, 347);
+        expect(statErrAt(dfd, "s") == lib.err(.NOENT) and statErrAt(dfd, "s/x") == lib.err(.NOENT), 348);
+        // (The same directory: numbered by its path where its
+        // filesystem keeps no number for it.)
+        const now = statAt(dfd, "t", 0) orelse fail(349);
+        expect(sameStat(now, stat(below(0, dir, "/t")) orelse fail(349)) and now.mode == was.mode and now.dev == was.dev, 349);
+        expect((statAt(CWD, "t/x", 0) orelse fail(350)).size == 0, 350);
+        // A filesystem mounted on it: what is found there is the mount's,
+        // and the directory's own again once it is taken away.
+        expect(chdir("/") == 0, 351);
+        if (depth == 1) {
+            expect(rename(below(0, dir, "/t"), at(1, "/mp")) == 0, 352);
+            const top = openDir(at(0, ""));
+            expect(!lib.isError(top), 353);
+            const under = stat(at(0, "/mp")) orelse fail(354);
+            for (0..2) |_| expect(sameStat(statAt(top, "mp", 0) orelse fail(354), under), 354);
+            for (0..2) |_| expect((statAt(top, "mp/x", 0) orelse fail(355)).size == 0, 355);
+            expect(mount("devtmpfs", at(0, "/mp"), "devtmpfs") == 0, 356);
+            const over = statAt(top, "mp", 0) orelse fail(357);
+            expect(over.dev != was.dev and over.mode & S.IFMT == S.IFDIR, 357);
+            expect(statErrAt(top, "mp/x") == lib.err(.NOENT), 358);
+            const mfd = openAt(top, "mp", O.RDONLY | O.DIRECTORY);
+            expect(!lib.isError(mfd), 359);
+            expect(!std.mem.eql(u8, listing(mfd), "x "), 360);
+            expect((statAt(mfd, "null", 0) orelse fail(360)).mode & S.IFMT == S.IFCHR, 360);
+            expect((statAt(top, "mp/null", 0) orelse fail(360)).mode & S.IFMT == S.IFCHR, 360);
+            _ = lib.close(mfd);
+            expect(umount(at(0, "/mp")) == 0, 361);
+            for (0..2) |_| expect(sameStat(statAt(top, "mp", 0) orelse fail(362), under), 362);
+            expect((statAt(top, "mp/x", 0) orelse fail(363)).size == 0, 363);
+            _ = lib.close(top);
+            expect(rename(at(0, "/mp"), below(1, dir, "/t")) == 0, 364);
+        }
+        // (Taken away here: `removeTree` goes eight directories deep.)
+        expect(unlink(below(0, dir, "/t/x")) == 0 and rmdir(below(0, dir, "/t")) == 0, 365);
+        expect(unlink(below(0, dir, "/f")) == 0 and unlink(below(0, dir, "/l")) == 0, 366);
+        expect(statErrAt(dfd, "f") == lib.err(.NOENT) and statErrAt(dfd, "t") == lib.err(.NOENT), 367);
+        _ = lib.close(dfd);
+    }
+    removeTree(CWD, at(7, ""), 0);
+    lib.exit(0);
+}
+
 /// The error of `newfstatat` of `path` from `dirfd`; 0 if it succeeds.
 fn statErrAt(dirfd: u64, path: [*:0]const u8) u64 {
     var st: abi.Stat = undefined;
@@ -678,9 +811,11 @@ fn onFat() noreturn {
 pub fn main() noreturn {
     const args = lib.argv();
     if (args.len > 2 and std.mem.eql(u8, std.mem.span(args[1]), "locked")) lockedTries(args[2]);
-    const where: []const u8 = if (args.len > 1) std.mem.span(args[1]) else "/tmp";
+    const held = args.len > 2 and std.mem.eql(u8, std.mem.span(args[1]), "held");
+    const where: []const u8 = if (held) std.mem.span(args[2]) else if (args.len > 1) std.mem.span(args[1]) else "/tmp";
     const pid = lib.syscall(Sys.getpid, 0, 0, 0);
     base = std.fmt.bufPrint(&base_buf, "{s}/dirobj-{d}", .{ where, pid }) catch unreachable;
+    if (held) heldObjects();
     if (args.len > 2 and std.mem.eql(u8, std.mem.span(args[2]), "fat")) {
         expect(mkdir(at(0, "")) == 0, 2);
         main_pid = pid;

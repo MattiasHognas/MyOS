@@ -1513,7 +1513,7 @@ noinline fn whatOf(v: *Volume, ino: u64, out: *vfs.What, target: []u8) void {
 }
 
 /// `vfs.Fs.node_of`: the node of the file inode `ino`, without a walk.
-fn nodeOf(ctx: *anyopaque, ino: u64, _: []const u8) ?vfs.Node {
+fn nodeOf(ctx: *anyopaque, ino: u64, _: *const vfs.Name) ?vfs.Node {
     const v = volumeOf(ctx);
     readBegin(v);
     defer readEnd(v);
