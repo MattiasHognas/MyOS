@@ -23,6 +23,14 @@
 //!   `CAP_FSETID`, the set-group-ID bit only with the group's execute
 //!   bit, a directory's not by `chown`; a FIFO's and a device node's by
 //!   `chown` as a file's.
+//! - In a view that lists the owner, another thread (user 0) narrows it
+//!   while one runs the program, 40 times: it holds the owner's ID only
+//!   in a view that still lists it. With `race-out` and `race-kept`, run
+//!   by the kernel's tests with the narrowing put between `execve`'s
+//!   asking the view and its ending the other threads
+//!   (`process.force_exec_race`), that once only: a view that leaves
+//!   the owner out by then runs the program as its caller, not secure;
+//!   one that still lists it, as the owner.
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -186,7 +194,8 @@ pub fn main() noreturn {
         if (std.mem.eql(u8, mode, "as-caller")) asCaller();
         if (std.mem.eql(u8, mode, "script")) asCaller();
         if (std.mem.eql(u8, mode, "ids-other")) idsOther();
-        lib.exit(99);
+        if (std.mem.eql(u8, mode, "held-checked")) heldChecked();
+        if (!std.mem.eql(u8, mode, "race-out") and !std.mem.eql(u8, mode, "race-kept")) lib.exit(99);
     }
     const self = av[0];
     const pid = lib.syscall(Sys.getpid, 0, 0, 0);
@@ -205,6 +214,12 @@ pub fn main() noreturn {
     copy(self, p(&names.other), 4321, 4322, 0o6755, 1);
     copy(self, p(&names.root), 0, 0, 0o4755, 5);
     expect(modeOf(p(&names.other)) == 0o6755 and statOf(p(&names.other)).?.uid == 4321, 9);
+    if (av.len > 1) {
+        run(if (std.mem.eql(u8, std.mem.span(av[1]), "race-out")) racedOut else racedKept);
+        _ = lib.syscall(Sys.unlink, @intFromPtr(p(&names.other)), 0, 0);
+        _ = lib.syscall(Sys.unlink, @intFromPtr(p(&names.root)), 0, 0);
+        lib.exit(0);
+    }
     run(otherUser);
     run(rootUser);
     run(noNewPrivs);
@@ -215,6 +230,7 @@ pub fn main() noreturn {
     run(viewNarrowedByUser);
     run(namesNarrowedByUser);
     run(idsNarrowedByUser);
+    run(narrowedMany);
     run(viewMovedByRoot);
     run(chrootByRoot);
     run(clearing);
@@ -533,6 +549,134 @@ fn idsNarrowedByUser() noreturn {
     const groups = [_]u32{ 100, 4322 };
     expect(lib.syscall6(Sys.myos_ids, @intFromPtr(&users), users.len, @intFromPtr(&groups), groups.len, 0, 0) == 0, 148);
     execAs(p(&names.other), "as-caller", 149);
+}
+
+// A view narrowed by another thread while `execve` takes the program's
+// IDs.
+
+const CLONE_VM = 0x100;
+const CLONE_FS = 0x200;
+const CLONE_FILES = 0x400;
+const CLONE_SIGHAND = 0x800;
+const CLONE_THREAD = 0x10000;
+
+// setid_clone_raw(flags: rdi, stack: rsi) -> tid. The new thread finds
+// its argument and its function at the top of its stack, calls the
+// function, and exits (itself only).
+comptime {
+    asm (
+        \\.section .text
+        \\.global setid_clone_raw
+        \\.type setid_clone_raw, @function
+        \\setid_clone_raw:
+        \\  xor %edx, %edx
+        \\  xor %r10d, %r10d
+        \\  xor %r8d, %r8d
+        \\  mov $56, %eax
+        \\  syscall
+        \\  test %rax, %rax
+        \\  jnz 1f
+        \\  pop %rdi
+        \\  pop %rax
+        \\  call *%rax
+        \\  mov %eax, %edi
+        \\  mov $60, %eax
+        \\  syscall
+        \\  ud2
+        \\1:
+        \\  ret
+    );
+}
+extern fn setid_clone_raw(flags: u64, stack: u64) callconv(.c) u64;
+
+const STACK_SIZE = 64 * 1024;
+
+/// The users and groups the views below list first, the owner of the
+/// set-user-ID copy among them, and those another thread narrows them to
+/// (`narrowing`): without it, or with it still.
+const wide_users = [_]u32{ 0, 1000, 4321 };
+const wide_groups = [_]u32{ 0, 100, 4322 };
+const out_users = [_]u32{ 0, 1000 };
+const out_groups = [_]u32{ 0, 100 };
+
+fn setIds(users: []const u32, groups: []const u32) u64 {
+    return lib.syscall6(Sys.myos_ids, @intFromPtr(users.ptr), users.len, @intFromPtr(groups.ptr), groups.len, 0, 0);
+}
+
+/// A thread's: after `arg >> 1` turns, narrow the view to leave the
+/// copy's owner out (`arg & 1` 0) or to keep it (1). User 0's, so the
+/// view is not one in which the bits count for nothing for that.
+fn narrowing(arg: usize) callconv(.c) u32 {
+    var turns = arg >> 1;
+    while (turns != 0) : (turns -= 1) _ = lib.syscall(Sys.getpid, 0, 0, 0);
+    const r = if (arg & 1 == 0) setIds(&out_users, &out_groups) else setIds(&wide_users, &wide_groups);
+    return if (lib.isError(r)) 1 else 0;
+}
+
+/// On a thread of its own, `narrowing(arg)`, left running.
+fn startNarrowing(arg: usize, check: u64) void {
+    const stack = lib.mmap(0, STACK_SIZE, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.STACK);
+    expect(!lib.isError(stack), check);
+    const top: [*]u64 = @ptrFromInt(stack + STACK_SIZE);
+    (top - 1)[0] = @intFromPtr(&narrowing);
+    (top - 2)[0] = arg;
+    const flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    expect(!lib.isError(setid_clone_raw(flags, @intFromPtr(top - 2))), check);
+}
+
+/// In a view that lists the copy's owner, one thread runs the copy as
+/// user 1000 while another, user 0, narrows the view after `arg >> 1`
+/// turns (`narrowing`); the program runs as `mode` says.
+fn narrowedWhileRunning(arg: usize, mode: [*:0]const u8) noreturn {
+    expect(setIds(&wide_users, &wide_groups) == 0, 155);
+    startNarrowing(arg, 156);
+    // This thread alone: the other stays user 0.
+    becomeUser();
+    execAs(p(&names.other), mode, 157);
+}
+
+/// `/test/setid race-out` and `race-kept`, run by the kernel's tests with
+/// the narrowing made to fall between `execve`'s asking the view and its
+/// ending the other threads (`process.force_exec_race`): a view that
+/// leaves the owner out by then runs the program as its caller (and not
+/// secure: it is built again); one that still lists it, as the owner.
+fn racedOut() noreturn {
+    narrowedWhileRunning(0, "as-caller");
+}
+
+fn racedKept() noreturn {
+    narrowedWhileRunning(1, "ids-other");
+}
+
+/// The same race left to the scheduler, many times, the narrowing after
+/// a different number of turns each: the program holds the owner's ID
+/// only if its view lists it (`heldChecked`).
+fn narrowedMany() noreturn {
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        const child = lib.syscall(Sys.fork, 0, 0, 0);
+        if (child == 0) narrowedWhileRunning((i * 37 % 200) << 1, "held-checked");
+        const status = wait(child);
+        if (status & 0x7F != 0) lib.exit(200);
+        const code: u64 = @intCast((status >> 8) & 0xFF);
+        if (code != 0) lib.exit(code);
+    }
+    lib.exit(0);
+}
+
+/// Run with either outcome of the race: as the owner only in a view that
+/// still lists it (`myos_ids` with the owner says `EPERM` in one that
+/// does not: wider than it).
+fn heldChecked() noreturn {
+    const uids = ids(Sys.getresuid);
+    if (uids[1] == 4321) {
+        expect(eql(uids, .{ 1000, 4321, 4321 }), 158);
+        expect(setIds(&wide_users, &wide_groups) == 0, 159);
+    } else {
+        expect(eql(uids, .{ 1000, 1000, 1000 }) and eql(ids(Sys.getresgid), .{ 100, 100, 100 }), 160);
+        expect(secure() == 0, 161);
+    }
+    lib.exit(0);
 }
 
 fn viewMovedByRoot() noreturn {

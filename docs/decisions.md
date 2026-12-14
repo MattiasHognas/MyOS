@@ -1815,10 +1815,32 @@ A decision that is changed is changed here too, with the date and why.
     file's bits, owner, group and `nosuid` (`tests/host/cred_test.zig`),
     and from ring 3 (`/test/setid`): a program of another user and one
     of user 0 run by user 1000, `no_new_privs`, a `nosuid` mount of
-    `/dev`, a view, scripts, and what clears the bits. Left as tasks (`sudo`
-    in the scenario, VIEW-20, is done: below):
-    LTP's cases for the bits (VIEW-23); a view narrowed by another
-    thread while `execve` takes the program's IDs (VIEW-24).
+    `/dev`, a view, scripts, and what clears the bits. (`sudo`
+    in the scenario, VIEW-20, is done: below; LTP's cases for the bits
+    are for the one run of LTP on my machine.)
+  - Added 2026-12-14 (VIEW-24): a view narrowed or moved by another
+    thread while `execve` takes the program's IDs. The view is asked
+    when the program's credentials are made (`process.execCred`), and
+    the program is read and built after that with no lock held; another
+    thread of the process could narrow the view meanwhile, and the
+    program then started with an ID the view no longer listed, or with
+    the bits in a view where they count for nothing. `execve` now asks
+    the view again once it has ended the other threads (`execWith`,
+    `execCredStands`): only the process's own threads change its view,
+    so from there the answer holds, as Linux decides the credentials
+    under `cred_guard_mutex` and commits them after `de_thread`. If the
+    answer changed, the program is built again with the credentials it
+    gives now, since its `AT_UID`, `AT_EUID`, `AT_GID`, `AT_EGID` and
+    `AT_SECURE` are on the stack the build made. I chose this over
+    counting the IDs an `execve` is taking as held (a narrowing then
+    refused): it costs one more look under `files_lock` per `execve`,
+    holds no lock across the program's read, covers the `nosuid`
+    marking the same way, and refuses no narrowing. A build again that
+    fails (memory) is the caller's error with its other threads ended
+    already, as an `execve` interrupted there is. Tested from ring 3:
+    `/test/setid race-out` and `race-kept`, run with the narrowing put
+    into the window by the test kernel (`process.force_exec_race`), and
+    in `/test/setid` the same race left to the scheduler 40 times.
 - **A view's list of users and groups stays, and `chown` asks it too**
   (2026-12-10; VIEW-7). With Linux's credentials and capabilities
   enforced, Linux's rule says who may give a file to whom: only a
