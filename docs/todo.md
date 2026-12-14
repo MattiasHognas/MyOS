@@ -105,12 +105,19 @@ Next free id: IO-26
   `F_GETPIPE_SZ` and `F_SETPIPE_SZ` are `EINVAL` and
   `/proc/sys/fs/pipe-max-size` is not there; and one `read` returns at
   most 256 bytes (`pipeRead`'s `CHUNK`) where Linux returns everything
-  in the pipe up to the count. A write of 4096 bytes that waits needs the
+  in the pipe up to the count. On a non-blocking descriptor a write of
+  257 to `PIPE_BUF` bytes puts in what fits, where Linux puts in all or
+  nothing: all or nothing needs `poll` to say "can be written" only
+  while a whole page is free, which a pipe of one page is only when
+  empty (tried: `apt`'s methods then never see their pipe writable
+  after a first message, and two cases of the suite fail). A write of 4096 bytes that waits needs the
   pipe empty, and smaller writes that fit may go in before it for as
   long as they come. Linux allocates a pipe's pages as they
   are written, so 64 KiB is its limit, not its cost.
   - *Done when*: 65536 bytes are written to a pipe nobody reads without
-    a wait, a `read` of 65536 returns them at once, `F_GETPIPE_SZ`
+    a wait, a write of up to 4096 bytes that may not wait goes in whole
+    or is `EAGAIN`, `poll` says a pipe can be written while 4096 bytes
+    are free, a `read` of 65536 returns them at once, `F_GETPIPE_SZ`
     answers and `F_SETPIPE_SZ` sets within Linux's bounds, an empty
     pipe costs no more memory than today, and `pipe_pingpong` is no
     slower.

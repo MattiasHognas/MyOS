@@ -322,13 +322,14 @@ pub fn main() noreturn {
     for (records) |n| expect(n == RECORDS, 121);
     expect(lib.close(fd(shared[0])) == 0, 122);
 
-    // Non-blocking, a write of up to PIPE_BUF goes in whole or not at
-    // all; a larger one takes the room there is, and EAGAIN once none is.
+    // Non-blocking, a write longer than a short one takes the room there
+    // is, and is EAGAIN once there is none; `poll` says it can be written while it has any.
     const nb = pipe(O.NONBLOCK);
     expect(writeAll(fd(nb[1]), big[0..10]) == 10, 123);
-    expect(writeAll(fd(nb[1]), big[0..PIPE_SIZE]) == lib.err(.AGAIN), 124);
-    expect(writeAll(fd(nb[1]), big[0 .. 2 * PIPE_SIZE]) == PIPE_SIZE - 10, 125);
-    expect(writeAll(fd(nb[1]), big[0 .. 2 * PIPE_SIZE]) == lib.err(.AGAIN), 126);
+    expect(poll(nb[1], POLL.OUT, 0) == POLL.OUT, 124);
+    expect(writeAll(fd(nb[1]), big[0..PIPE_SIZE]) == PIPE_SIZE - 10, 125);
+    expect(poll(nb[1], POLL.OUT, 0) == 0, 126);
+    expect(writeAll(fd(nb[1]), big[0..PIPE_SIZE]) == lib.err(.AGAIN), 131);
     total = 0;
     while (total < PIPE_SIZE) {
         const n = lib.read(fd(nb[0]), got[total..PIPE_SIZE]);

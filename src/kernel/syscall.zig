@@ -1833,17 +1833,17 @@ fn pipeRead(of: *OpenFile, ptr: u64, len: u64) u64 {
 
 /// `write` to a pipe: all of it, waiting for room. Up to a pipe's size
 /// (`PIPE_BUF`) it goes in as one piece, never mixed with another
-/// writer's bytes, and on a non-blocking descriptor all of it or nothing
-/// (`EAGAIN`); a larger write goes in pieces of that size, and is short
-/// only if a later piece cannot be read from the program, finds no room
-/// on a non-blocking descriptor, or finds the reader gone. A piece is
+/// writer's bytes; a larger write goes in pieces of that size. It is
+/// short only if a later piece cannot be read from the program, finds
+/// the reader gone, or on a non-blocking descriptor: there up to `CHUNK`
+/// bytes go in whole or not at all (`EAGAIN`), and more takes the room
+/// there is (`EAGAIN` when there is none). A piece is
 /// copied from the program whole before it is put in: up to `CHUNK`
 /// bytes through the stack, more through the heap (`ENOMEM` if there is
 /// none, as Linux's when it has no page for them).
 fn pipeWrite(of: *OpenFile, ptr: u64, len: u64) u64 {
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const nonblock = nonblocking(of);
-    const whole = len <= kpipe.SIZE;
     var chunk: [CHUNK]u8 = undefined;
     const big = len > CHUNK;
     const buf: []u8 = if (big) heap.allocator.alloc(u8, @intCast(@min(len, kpipe.SIZE))) catch return err(.NOMEM) else &chunk;
@@ -1852,7 +1852,7 @@ fn pipeWrite(of: *OpenFile, ptr: u64, len: u64) u64 {
     while (done < len) {
         const part = buf[0..@intCast(@min(buf.len, len - done))];
         uaccess.copyFromUser(part, ptr + done) catch return if (done == 0) err(.FAULT) else done;
-        switch (kpipe.write(of.pipe, part, nonblock, whole)) {
+        switch (kpipe.write(of.pipe, part, nonblock, !big)) {
             .bytes => |n| done += n,
             .again => return if (done == 0) err(.AGAIN) else done,
             // And SIGPIPE, which ends the program unless it handles or

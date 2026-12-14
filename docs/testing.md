@@ -803,7 +803,7 @@ Files, names and filesystems:
 | Program | What it checks |
 | --- | --- |
 | `files` | Directories, the entries of `/proc` and `/dev`, a descriptor table that grows, the answers of a filesystem that cannot be changed; the scheduling calls a runtime makes |
-| `pipes`, `fifo` | The standard streams, duplicates and pipes (a write of up to `PIPE_BUF` whole among several writers, and all or nothing when it may not wait); FIFOs as Linux has them |
+| `pipes`, `fifo` | The standard streams, duplicates and pipes (a write of up to `PIPE_BUF` whole among several writers, and what fits when it may not wait); FIFOs as Linux has them |
 | `tmp` | A filesystem that can be written, at `/tmp` or at the mount point given (the same body for `/tmp` and a myfs volume): files, directories, renames, a program copied there and run |
 | `myfs`, `myfs_persist` | What only a disk has, on the test disk's myfs volume (`statfs`, `fsync`, many files, large files); the ring-3 half of the `persist` scenario |
 | `fat`, `fatwrite` | The test disk's FAT32 volume walked, and written |

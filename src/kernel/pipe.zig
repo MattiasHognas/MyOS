@@ -16,9 +16,11 @@
 //! page is atomic (it is not mixed with another writer's bytes), as POSIX
 //! asks for `PIPE_BUF` bytes: the caller copies all of it from the
 //! program first and puts it in with one `write`, which waits for the
-//! room for all of it, or on a non-blocking descriptor puts in all or
-//! nothing. A larger write goes in pieces of a page, which another
-//! writer's may come between.
+//! room for all of it. A larger write goes in pieces of a page, which
+//! another writer's may come between. A write that may not wait puts in
+//! what fits (a short one, all of it or nothing): `poll` says a pipe can be written while it has any room,
+//! and a pipe of one page cannot promise room for `PIPE_BUF` bytes
+//! whenever it says so, as Linux's of sixteen does.
 //!
 //! One spinlock per pipe (rank `condition`) protects the buffer, the two
 //! counts and the two queues of requests. Bytes never go between the
@@ -220,10 +222,10 @@ pub fn read(p: *Pipe, dst: []u8, nonblock: bool) ReadResult {
 
 /// Put the first `SIZE` bytes of `src` in (all of it if it is shorter)
 /// as one piece, waiting for the room for all of them. `nonblock` never
-/// waits: with `whole` it puts in all of them or nothing (`again`), as
-/// POSIX asks of a write of up to `PIPE_BUF`; without, as many as fit
-/// (`again` only when there is no room at all), as for a part of a
-/// larger write. A write that waits is a request, ended by the reads
+/// waits: with `whole` it puts in all of them or nothing (`again`), for
+/// a caller in the kernel whose piece must not be split; without, as
+/// many as fit (`again` only when there is no room at all), as a
+/// program's write does. A write that waits is a request, ended by the reads
 /// that make the room for it (with its bytes put in) or by the last
 /// reader's close (broken).
 pub fn write(p: *Pipe, src: []const u8, nonblock: bool, whole: bool) WriteResult {
