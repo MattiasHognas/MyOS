@@ -9,8 +9,10 @@ and its notes, is this file at the tag `v0.1.0`
 (`git show v0.1.0:docs/todo.md`), which is where the old milestone numbers
 (2.9, 11.4, 12.0, ...) in commits and code comments point. Version 0.2
 (2026-12-09): the ISO is MyOS alone and installs it onto a disk, Debian
-installs from its prompt, and Debian's packages install and run; what
-of its tasks is left stands at the top of [Next](#next).
+installs from its prompt, and Debian's packages install and run. Version
+0.3 (2026-12-14): Linux's users, permissions and capabilities are
+enforced, every view has a mount table, and the display and input are
+there for a desktop to be built on.
 
 ## Next
 
@@ -20,7 +22,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- **Version 0.3: everything before it is on main; the version is ready to set after the three fixes above and some docu work.**
 - Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once, whether `futex_pingpong` compares like with like, and a first read in sequence from the disk (TEST-28, NET-27, TEST-29, IO-23)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What ordinary programs meet: CPU time, a pipe as large as Linux's, timers at their time, more processes, `/dev/shm`, POSIX timers, threads under `/proc`, and three programs that wait for ever (PROG-14, IO-25, MEM-13, MEM-23, PROG-50, PROG-51, PROG-54, PROG-53, PROG-52)

@@ -1819,7 +1819,7 @@ and a newer `libc6` from a later snapshot of trixie (2026-12-13);
   check. It said what it did not have: everything ran as user 0 with
   permissions not enforced.
 - **0.3**: the install's speed, credentials enforced, a mount table
-  for each view and the desktop's groundwork.
+  for each view and the desktop's groundwork (reached 2026-12-14).
 - **0.4**: profiles, the first desktop, and programs confined in it.
 
 ## Testing and CI

@@ -5,7 +5,7 @@ Linux programs. The kernel is my own; the system-call interface is
 Linux's, so a stock .NET, Go, Rust or C binary built for `linux-x64`
 starts and runs without being recompiled.
 
-Version 0.2: the ISO is MyOS alone. It boots to MyOS's prompt and
+Version 0.3: the ISO is MyOS alone. It boots to MyOS's prompt and
 installs MyOS onto a disk; from there `userland install debian` brings
 Debian in from Debian's own archive, and Debian's unmodified `dpkg` and
 `apt` install the rest. Linux's users, permissions and capabilities are
