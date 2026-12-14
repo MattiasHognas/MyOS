@@ -58,6 +58,13 @@
 //!   lower layer has (it would need to be made opaque in the same step,
 //!   which myfs's `rename` does not do).
 //!
+//! A change in a directory of the top alone (one the overlay knows by the
+//! top's own handle, which no lower layer has a part of) that makes,
+//! takes away or renames no directory is asked of the top by that handle
+//! and the name, and made so (`aloneDir`): no path walked on any layer,
+//! as on the top mounted alone. The rest are looked at by the path, over
+//! the layers.
+//!
 //! **Open files of a lower layer follow their copy** (as Linux's since
 //! 4.19): the node handed out for one (`lookup`, `nodeOf`) is the
 //! overlay's own, of a record (`Follow`) that holds the lower layer's node
@@ -331,6 +338,7 @@ noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
         .what = what,
         .node_of = nodeOf,
         .file_meta = fileMeta,
+        .meta_at = metaAt,
         .link_of = linkOf,
         // By directories if the top goes by them: the handle of the
         // overlay's own directory is the top's of its own.
@@ -751,6 +759,23 @@ fn fileMeta(ctx: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {
     return true;
 }
 
+/// `vfs.Fs.meta_at`: what `stat` says of the link, FIFO or directory of
+/// the top whose handle `what` gave, by the handle, as `metaOf` says it
+/// by the path. Where a directory's handle lasts (`lasting`), one known
+/// by the top's own handle is the top's alone and stays so, which
+/// `dirMeta` says as the top does; a directory merged with a lower
+/// layer's is given that layer's handle, and the overlay's root (merged
+/// too) is not asked here: those, and what a lower layer has (a link of
+/// it may be copied up, and its handle does not say whether it is a
+/// directory), by the path.
+fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+    const o = of(ctx);
+    if (!o.lasts or handle >> HANDLE_SHIFT != 0 or handle == handleOf(0, o.layers[0].root)) return false;
+    const l = o.layers[0];
+    const f = l.meta_at orelse return false;
+    return f(l.ctx, handle, out);
+}
+
 /// `vfs.Fs.link_of`, as `nodeOf`.
 fn linkOf(ctx: *anyopaque, handle: u64, buf: []u8) ?usize {
     const l = layerOf(of(ctx), handle) orelse return null;
@@ -865,10 +890,9 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
 }
 
 /// `vfs.Fs.list`: what `next` gives, a batch at a time: the directory
-/// found over the layers once, and room for a path taken once (only for
-/// a directory merged over several layers: no layer above is asked
-/// otherwise), for all the entries `to` takes. Each layer is listed as a
-/// batch too (`vfs.listIn`).
+/// found over the layers once for all the entries `to` takes. Each layer
+/// is listed as a batch too (`vfs.listIn`). Room for a path is taken
+/// only where an entry needs one (`Batch.room`), and once a batch.
 fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
     const o = of(ctx);
     // At the end already (the call after the last batch): no layer asked.
@@ -876,10 +900,7 @@ fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
     var f: Found = undefined;
     find(o, dir, &.{}, true, &f);
     if (!f.isDir()) return;
-    const layers = bit(f.top.?) | f.merged;
-    const path: []u8 = if (@popCount(layers) > 1) (o.gpa.alloc(u8, PATH_MAX) catch return) else &.{};
-    defer if (path.len != 0) o.gpa.free(path);
-    listLayers(o, dir, layers, cookie, to, path);
+    listLayers(o, dir, bit(f.top.?) | f.merged, cookie, to);
 }
 
 /// What a layer's entries go through on their way to a listing (`list`):
@@ -891,7 +912,8 @@ const Batch = struct {
     layers: u8,
     /// The layer listed.
     i: usize,
-    path: []u8,
+    /// Room for a path, from the heap once an entry needs it (`room`).
+    path: []u8 = &.{},
     to: *vfs.List,
     /// Past the last entry `to` took.
     cookie: u64,
@@ -905,21 +927,33 @@ const Batch = struct {
             return false;
         }
         const c = if (b.i == 0) after else LOWER | @as(u64, b.i) << NUMBER_SHIFT | after;
+        // Only in a directory merged over several layers is a layer above
+        // asked about a lower layer's name, or a subdirectory over the
+        // layers: then with a path. (None: no more this batch, as if it
+        // were full.)
+        const asks = @popCount(b.layers) > 1 and (b.i != 0 or e.kind == .directory);
+        const path = if (asks) b.room() orelse return false else b.path;
         // Taken, not listed: the next batch starts after it all the same.
-        if (b.i != 0 and hiddenAbove(b.o, b.dir, e.name, b.layers & above(b.i), b.path)) return true;
+        if (b.i != 0 and hiddenAbove(b.o, b.dir, e.name, b.layers & above(b.i), path)) return true;
         var out = e.*;
-        numberEntry(b.o, b.dir, b.layers, c, b.path, &out);
+        numberEntry(b.o, b.dir, b.layers, c, path, &out);
         if (!b.to.put(&out, c)) return false;
         b.cookie = c;
         return true;
     }
+
+    fn room(b: *Batch) ?[]u8 {
+        if (b.path.len == 0) b.path = b.o.gpa.alloc(u8, PATH_MAX) catch return null;
+        return b.path;
+    }
 };
 
 /// `list` over the layers in `layers` (a bit each), from `cookie` on.
-noinline fn listLayers(o: *const Overlay, dir: []const u8, layers: u8, cookie: *u64, to: *vfs.List, path: []u8) void {
+noinline fn listLayers(o: *const Overlay, dir: []const u8, layers: u8, cookie: *u64, to: *vfs.List) void {
     var i: usize = if (cookie.* & LOWER == 0) 0 else @intCast((cookie.* >> NUMBER_SHIFT) & 0x3f);
     var at: u64 = if (cookie.* & LOWER == 0) cookie.* else cookie.* & NUMBER_INNER;
-    var b: Batch = .{ .o = o, .dir = dir, .layers = layers, .i = i, .path = path, .to = to, .cookie = cookie.* };
+    var b: Batch = .{ .o = o, .dir = dir, .layers = layers, .i = i, .to = to, .cookie = cookie.* };
+    defer if (b.path.len != 0) o.gpa.free(b.path);
     while (i < o.count) : ({
         i += 1;
         at = 0;
@@ -1060,7 +1094,8 @@ fn dirEnds(o: *const Overlay, was: u64, a: []const u8, b: ?[]const u8) void {
 
 // A change is given the name it is of as the directory and the name in it
 // that its caller found (`vfs.Name`), with the path that led there. Here
-// the layers are gone through by the path still: a read-only layer never
+// the layers are gone through by the path (but in a directory of the top
+// alone, `aloneDir`): a read-only layer never
 // changes, so a path in it is always the same thing, and the top is
 // changed by nobody else while the change lock is held. So what the
 // caller found is looked at under that lock first, against the layers:
@@ -1088,6 +1123,75 @@ fn isHandle(o: *const Overlay, path: []const u8, f: *const Found, want: u64) boo
     if (own == want) return want != 0;
     if (want >> HANDLE_SHIFT == 0 or !mayMerge(o, path, f)) return false;
     return handleAt(o, path, f) == want;
+}
+
+// A change in a directory of the top alone goes by its handle. The
+// caller found the name in a directory the overlay knows by the top's own
+// handle (`lasting`), the overlay's own excepted: one no lower layer has
+// a part of, now or ever after (the lower layers never change, it is
+// never renamed to where one has a name, and one made where a lower
+// layer's was taken away is opaque). Nothing of a lower layer is under
+// it, so what is at a name there is what the top says, asked by the
+// directory's handle (`vfs.Fs.what_in`: no path walked, on the top or on
+// the layers below), and the top is changed by that handle and the name,
+// as the caller found them (`vfs.nameIn` not asked). Its path is not
+// looked at: the directory is the one the caller found, wherever it is
+// now, as on the top mounted alone. A whiteout at the name (none is
+// left in such a directory) sends the change the long way, by the path;
+// so does a change of a directory (`mkdir`, `rmdir`, a directory
+// renamed), which changes which layers apply below it, kept by its path
+// (`Memo`).
+
+/// The top's handle of the directory the name of `at` is in, if it is a
+/// directory of the top alone (above); null: by the path.
+fn aloneDir(o: *const Overlay, at: *const vfs.Name) ?u64 {
+    const top = topFs(o);
+    if (!o.lasts or top.what_in == null) return null;
+    if (at.dir == 0 or at.dir >> HANDLE_SHIFT != 0 or at.dir == top.root or at.name.len == 0) return null;
+    return at.dir;
+}
+
+/// What the top has at the name of `at` in its directory `dir`, into `w`.
+fn aloneWhat(o: *const Overlay, dir: u64, at: *const vfs.Name, w: *vfs.What) void {
+    const top = topFs(o);
+    top.what_in.?(top.ctx, dir, at.name, w, &.{});
+}
+
+/// What is at the name of `at`, in a directory of the top alone, is what
+/// the caller found there: into `w`, and the name as the top is given it
+/// (with its handle there) into `out`. False: by the path.
+noinline fn aloneOld(o: *const Overlay, at: *const vfs.Name, w: *vfs.What, out: *vfs.Name) vfs.ChangeError!bool {
+    const dir = aloneDir(o, at) orelse return false;
+    aloneWhat(o, dir, at, w);
+    if (w.whiteout) return false;
+    if (w.kind == .unknown) return error.Io;
+    if (w.kind == .none) return if (at.was != 0) error.Stale else error.NotFound;
+    if (at.was != 0 and at.was != w.handle) return error.Stale;
+    out.* = .{ .dir = dir, .name = at.name, .was = w.handle, .path = at.path };
+    return true;
+}
+
+/// Where something is to be put at the name of `at`, in a directory of
+/// the top alone: the name as the top is given it into `out`, with
+/// nothing for the top to find there (as `topAt` gives a new name). False:
+/// by the path. With `free` (a name made), anything there is
+/// `error.Exists`; else (the new name of a `rename` of what is no
+/// directory) what is there is what the caller found (`at.was`), and no
+/// directory.
+noinline fn aloneNew(o: *const Overlay, at: *const vfs.Name, free: bool, out: *vfs.Name) vfs.ChangeError!bool {
+    const dir = aloneDir(o, at) orelse return false;
+    var w: vfs.What = undefined;
+    aloneWhat(o, dir, at, &w);
+    if (w.whiteout) return false;
+    if (w.kind == .unknown) return error.Io;
+    if (free) {
+        if (w.kind != .none) return error.Exists;
+    } else {
+        if (at.was != 0 and (w.kind == .none or w.handle != at.was)) return error.Stale;
+        if (w.kind == .directory) return error.IsDirectory;
+    }
+    out.* = .{ .dir = dir, .name = at.name, .path = at.path };
+    return true;
 }
 
 /// The top layer's handle of what `f` found, for the top to find there
@@ -1311,14 +1415,22 @@ noinline fn nothingAt(o: *const Overlay, path: []const u8) vfs.ChangeError!void 
     if (f.top != null) return error.Exists;
 }
 
+/// Where a name is made (`create`, `symlink`, `mkfifo`): `at` as the top
+/// is given it, into `out`; by the directory's handle in a directory of
+/// the top alone, else after `roomFor`.
+fn newAt(o: *const Overlay, at: *const vfs.Name, out: *vfs.Name) vfs.ChangeError!void {
+    if (try aloneNew(o, at, true, out)) return;
+    try roomFor(o, at);
+    return topAt(o, at.path, 0, out);
+}
+
 fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
-    try roomFor(o, at);
     const top = topFs(o);
     var n: vfs.Name = undefined;
-    try topAt(o, at.path, 0, &n);
+    try newAt(o, at, &n);
     return top.create.?(top.ctx, &n);
 }
 
@@ -1349,11 +1461,10 @@ fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8) vfs.ChangeE
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
-    try roomFor(o, at);
     const top = topFs(o);
     const f = top.symlink orelse return error.ReadOnly;
     var n: vfs.Name = undefined;
-    try topAt(o, at.path, 0, &n);
+    try newAt(o, at, &n);
     return f(top.ctx, &n, target);
 }
 
@@ -1361,11 +1472,10 @@ fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gi
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
-    try roomFor(o, at);
     const top = topFs(o);
     const f = top.mkfifo orelse return error.ReadOnly;
     var n: vfs.Name = undefined;
-    try topAt(o, at.path, 0, &n);
+    try newAt(o, at, &n);
     return f(top.ctx, &n, id, mode, uid, gid);
 }
 
@@ -1373,11 +1483,27 @@ fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeE
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
+    if (try linkAlone(o, old, new)) return;
     const was = try linkFrom(o, old);
     try roomFor(o, new);
     // A second name for a file of a lower layer: for its copy.
     if (was.lower) |t| try copyFile(o, t, old.path, true, null);
     return linkTop(o, old.path, was.top, new.path);
+}
+
+/// `link` where both names are in directories of the top alone, by their
+/// handles; false: by the paths.
+noinline fn linkAlone(o: *const Overlay, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!bool {
+    if (aloneDir(o, new) == null) return false;
+    var w: vfs.What = undefined;
+    var pair: [2]vfs.Name = undefined;
+    if (!try aloneOld(o, old, &w, &pair[0])) return false;
+    if (w.kind == .directory) return error.Invalid;
+    if (!try aloneNew(o, new, true, &pair[1])) return false;
+    const top = topFs(o);
+    const l = top.link orelse return error.ReadOnly;
+    try l(top.ctx, &pair[0], &pair[1]);
+    return true;
 }
 
 /// For `link`: what is at `old` may be given a second name. The lower
@@ -1407,6 +1533,7 @@ fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const o = of(ctx);
     lockChanges(o);
     defer unlockChanges(o);
+    if (try unlinkAlone(o, at)) return;
     var f: Found = undefined;
     find(o, at.path, &.{}, true, &f);
     if (f.w.kind == .unknown) return error.Io;
@@ -1414,6 +1541,19 @@ fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const t = f.top orelse return error.NotFound;
     if (f.w.kind == .directory) return error.IsDirectory;
     return takeAway(o, at.path, t, f.under, topWas(&f));
+}
+
+/// `unlink` of a name in a directory of the top alone, by its handle;
+/// false: by the path.
+noinline fn unlinkAlone(o: *const Overlay, at: *const vfs.Name) vfs.ChangeError!bool {
+    var w: vfs.What = undefined;
+    var n: vfs.Name = undefined;
+    if (!try aloneOld(o, at, &w, &n)) return false;
+    if (w.kind == .directory) return error.IsDirectory;
+    const top = topFs(o);
+    const f = top.unlink orelse return error.ReadOnly;
+    try f(top.ctx, &n);
+    return true;
 }
 
 /// The name `path`, whose topmost layer is `t` (the top's handle of it
@@ -1483,6 +1623,7 @@ fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs
     const new = new_at.path;
     lockChanges(o);
     defer unlockChanges(o);
+    if (try renameAlone(o, old_at, new_at)) return;
     // (Each look in a frame of its own: `Found` is not small.)
     const from = try renameFrom(o, old_at, new);
     if (std.mem.eql(u8, old, new)) return;
@@ -1500,6 +1641,23 @@ fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs
     const was = dirBegins(o);
     defer dirEnds(o, was, old, new);
     return renameTop(o, old, from.was, new, from.leave);
+}
+
+/// `rename` of what is no directory, where both names are in directories
+/// of the top alone, by their handles; false: by the paths (a directory
+/// renamed among them).
+noinline fn renameAlone(o: *const Overlay, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!bool {
+    if (aloneDir(o, new_at) == null) return false;
+    var w: vfs.What = undefined;
+    var pair: [2]vfs.Name = undefined;
+    if (!try aloneOld(o, old_at, &w, &pair[0])) return false;
+    if (w.kind == .directory) return false;
+    if (old_at.dir == new_at.dir and std.mem.eql(u8, old_at.name, new_at.name)) return true;
+    if (!try aloneNew(o, new_at, false, &pair[1])) return false;
+    const top = topFs(o);
+    const f = top.rename orelse return error.ReadOnly;
+    try f(top.ctx, &pair[0], &pair[1]);
+    return true;
 }
 
 /// `rename` on the top, of what it has at `old` (`was`: its handle
@@ -1643,6 +1801,9 @@ fn copyUp(ctx: *anyopaque, at: *const vfs.Name, keep_data: bool) vfs.ChangeError
 /// (a directory, a link or a file of a lower layer copied up), as the
 /// top is given it, into `out`.
 fn onTop(o: *Overlay, at: *const vfs.Name, out: *vfs.Name) vfs.ChangeError!void {
+    // In a directory of the top alone: there already, by its handle.
+    var w: vfs.What = undefined;
+    if (try aloneOld(o, at, &w, out)) return;
     const was = try copied(o, at, true);
     return topAt(o, at.path, was, out);
 }

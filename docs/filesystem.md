@@ -942,7 +942,10 @@ entry, and each layer is listed as a batch too (a userland's tree joins
 its path once; myfs and EROFS find the directory once a stage of
 entries read under their lock, `vfs.Gathered`). The names a layer above
 has are asked of it only where the directory is merged over several
-layers.
+layers, and the room for the path they are asked by is taken from the
+heap only for a batch that comes to such a name, or to a subdirectory
+(whose number is found over the layers): none for the state's own files
+in a userland's `/usr/bin`.
 
 **Which layers apply under a directory** (`reach`: a walk from the root
 asking each layer about each directory on the way, for whiteouts, opaque
@@ -953,6 +956,19 @@ changes, odd while one is under way, says whether what was kept is still
 good, and every change goes through the overlay. Where it says the state
 does not apply (a directory of the image alone), the state is not asked
 at all. Linux's overlayfs keeps the same with each directory's dentry.
+
+**A change in a directory of the state alone** (one the overlay knows by
+the state's own handle: no layer below has a part of it, now or after)
+goes by that handle, as on myfs mounted alone: what is at the name is
+asked of the state in that directory (`Fs.what_in`), and the state is
+changed by the directory and the name the caller found, with no path
+walked on any layer (`aloneDir`). So for a file made, renamed, linked,
+taken away or given a mode, an owner or times there; the directory is
+the one the caller found, wherever it was renamed to meanwhile. A
+directory made, removed or renamed goes by the path all the same, since
+it changes which layers apply below it, which is kept by the path; so
+does anything in a directory merged with the image's, whose lower layers
+are read by the path.
 
 **`rename`.** A directory the image has, or has a part of, fails with
 `EXDEV`, as overlayfs's does by default (`mv` copies and removes), and
@@ -1035,7 +1051,11 @@ counted over the layers. A listing's entries have the numbers `stat`
 gives (`d_ino`; a subdirectory of a merged directory is asked of the
 layers for its own, one look more an entry that is a directory).
 `statfs` gives the state's numbers (what can still be written) with
-overlayfs's type, `0x794c7630`.
+overlayfs's type, `0x794c7630`. What `stat` says of a link, a FIFO or a
+directory of the state is asked of the state by the handle the walk
+found (`Fs.meta_at`), with no path walked, where that handle is the
+state's own (a directory of the state alone stays so); a directory merged
+with the image's, the root, and what the image has, by the path.
 
 **A device for each mount.** Every mount of the VFS is an anonymous
 device (major 0, as Linux gives a filesystem with no device of its own),
@@ -1084,7 +1104,10 @@ owners), on names the image has among others, are applied to the
 overlay and to a model of one plain tree with the overlay's rules, and
 agree error for error; every 25 operations the two are compared whole,
 and the volume is committed, checked and opened again; the image's
-bytes never change; seeds 1 to 4, 300 operations each. Files of the
+bytes never change; seeds 1 to 4, 300 operations each, by the paths
+alone, and seeds 5 to 8 with each name given as a walk finds it (the
+handles of its directory and of what is there: in a directory of the
+state alone, the change by the handle). Files of the
 image are written, truncated, given modes, owners and times, linked to
 and renamed among the operations (each a copy-up the first time), and a
 few are held open over 25 operations and read what the model says their
@@ -1099,7 +1122,15 @@ named) opened under an overlay of its own, which shows the image's file
 or the whole copy; the VFS's walk and cache of names keeping the mark;
 names taken away, made again and renamed over; directories copied up
 with the image's metadata, removed and made again, and refused a rename;
-a listing's positions; handles; three layers, with a whiteout and an
+a listing's positions (`telldir` and `seekdir` in the state's entries
+and the image's), a merged directory of thousands of names listed in
+pieces with names made and taken away between them (each there
+throughout listed once, none twice), and the heap asked for room only
+where an entry needs it; handles, and what `stat` says by one; changes
+in a directory of the state
+alone (inside the image's, an opaque one, one renamed or removed after
+the name was found) asking the state by the handle only, counted, and
+the image nothing; three layers, with a whiteout and an
 opaque directory in the middle one, and each layer's inode numbers told
 apart; and the whole tree walked, each name listed with the number
 `stat` gives it and none twice, a directory's number kept when it is

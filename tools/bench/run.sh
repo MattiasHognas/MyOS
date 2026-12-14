@@ -140,6 +140,18 @@ for ((a = 0; a < 16; a++)); do
         done
     done
 done
+# The image's own names in the two directories `overlay_ls_*` lists (a
+# userland's /usr/bin and /usr/lib/x86_64-linux-gnu over MyOS's image:
+# 29 and 18 names, 20 and 10 of them the userland's too).
+mkdir -p "$tree/bench/deb/bin" "$tree/bench/deb/lib"
+for ((j = 0; j < 29; j++)); do
+    if ((j < 20)); then printf -v name 'f%04d' $j; else printf -v name 'i%04d' $j; fi
+    : >"$tree/bench/deb/bin/$name"
+done
+for ((j = 0; j < 18; j++)); do
+    if ((j < 10)); then printf -v name 'f%04d' $j; else printf -v name 'i%04d' $j; fi
+    : >"$tree/bench/deb/lib/$name"
+done
 patterns=()
 for i in 0 1 2 3; do patterns+=(--pattern "bench/seq$i:64M" --pattern "bench/rnd$i:32M"); done
 zig-out/bin/mkerofs --offset $((p4 * 512)) --length $((p4_blocks * 512)) --label bench "${patterns[@]}" "$template" "$tree" >/dev/null

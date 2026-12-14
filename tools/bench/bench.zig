@@ -37,11 +37,13 @@
 //! Then storage (`native_*`, `vfat_*`, `erofs_*`), on the NVMe disk
 //! `run.sh` gives the guest: files written and read sequentially and at
 //! random, cached and cold, small appends each made durable with `fsync`,
-//! small files made, looked at and removed, names looked up in a large
-//! directory, and a tree walked; on the system's own filesystem (myfs on
-//! MyOS, ext4 on Linux), FAT32 and EROFS; then through an overlay of the
-//! first over the last (`overlay_*`). Nanoseconds per call (see the
-//! section for what a call is in each).
+//! small files made, looked at, removed, renamed and given a second name
+//! (FAT32 has none), names looked up in a large directory, and a tree
+//! walked; on the system's own filesystem (myfs on MyOS, ext4 on
+//! Linux), FAT32 and EROFS; then through an overlay of the first over the
+//! last (`overlay_*`), with two directories listed as `ls -l` lists them
+//! (`ls_bin`, `ls_lib`). Nanoseconds per call (see the section for what a
+//! call is in each).
 //!
 //! Then, where the machine has a network card and the host a peer
 //! (`tools/net-peer`, whose port is the second argument: MyOS's run only,
@@ -459,6 +461,11 @@ pub fn main(init: std.process.Init.Minimal) void {
         dumpFile("/proc/profile");
         print("BENCH_DONE\n", .{});
         exit(0);
+    }
+    // "overlay-cold": a run of a listing from the disk (`runOverlayCold`).
+    if (args.len > 3 and std.mem.eql(u8, std.mem.span(args[3]), "overlay-cold")) {
+        overlay_given = true;
+        exit(runOverlayCold());
     }
     var uts: linux.utsname = undefined;
     _ = linux.uname(&uts);
@@ -1221,10 +1228,15 @@ fn opAppend(copy: usize, _: usize) ?u64 {
 
 // Many small files in one directory (one per copy).
 
-/// The copy's directory emptied of what `opCreate` makes, and there.
+/// The copy's directory emptied of what `opCreate` makes (and the names
+/// `opRename` and `opLink` give its files), and there.
 fn emptyCreateDir(copy: usize) bool {
     var buf: [128]u8 = undefined;
-    for (0..CREATE_N) |j| _ = linux.unlink(fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j }));
+    for (0..CREATE_N) |j| {
+        _ = linux.unlink(fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j }));
+        _ = linux.unlink(fsPath(&buf, "c{d}/R{d:0>7}", .{ copy, j }));
+        _ = linux.unlink(fsPath(&buf, "c{d}/L{d:0>7}", .{ copy, j }));
+    }
     const rc = linux.mkdir(fsPath(&buf, "c{d}", .{copy}), 0o755);
     return ok(rc) or linux.errno(rc) == .EXIST;
 }
@@ -1282,6 +1294,61 @@ fn opUnlink(copy: usize, _: usize) ?u64 {
         const path = fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j });
         const t0 = rdtsc();
         if (!ok(linux.unlink(path))) return null;
+        tailFrom(t0);
+    }
+    return CREATE_N;
+}
+
+/// The files of `opCreate` there by their own names, with none of the
+/// names `opRename` gives them (given back, untimed).
+fn prepRenamable(copies: usize) bool {
+    var buf: [128]u8 = undefined;
+    var to: [128]u8 = undefined;
+    for (0..copies) |i| {
+        if (fsStat(linux.AT.FDCWD, fsPath(&buf, "c{d}/R{d:0>7}", .{ i, CREATE_N - 1 }), null) == null) continue;
+        for (0..CREATE_N) |j| {
+            if (!ok(linux.rename(fsPath(&buf, "c{d}/R{d:0>7}", .{ i, j }), fsPath(&to, "c{d}/C{d:0>7}", .{ i, j })))) return false;
+        }
+    }
+    return prepCreated(copies);
+}
+
+/// Each of them renamed to a name of its own in the same directory, as
+/// `dpkg` puts each file it unpacked in its place.
+fn opRename(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    var to: [128]u8 = undefined;
+    for (0..CREATE_N) |j| {
+        const from = fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j });
+        const new = fsPath(&to, "c{d}/R{d:0>7}", .{ copy, j });
+        const t0 = rdtsc();
+        if (!ok(linux.rename(from, new))) return null;
+        tailFrom(t0);
+    }
+    return CREATE_N;
+}
+
+/// The files of `opCreate` there, with none of the second names `opLink`
+/// gives them (taken away, untimed).
+fn prepLinkable(copies: usize) bool {
+    if (!prepRenamable(copies)) return false;
+    var buf: [128]u8 = undefined;
+    for (0..copies) |i| {
+        for (0..CREATE_N) |j| _ = linux.unlink(fsPath(&buf, "c{d}/L{d:0>7}", .{ i, j }));
+    }
+    linux.sync();
+    return true;
+}
+
+/// Each of them given a second name in the same directory (`link`).
+fn opLink(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    var to: [128]u8 = undefined;
+    for (0..CREATE_N) |j| {
+        const from = fsPath(&buf, "c{d}/C{d:0>7}", .{ copy, j });
+        const new = fsPath(&to, "c{d}/L{d:0>7}", .{ copy, j });
+        const t0 = rdtsc();
+        if (!ok(linux.link(from, new))) return null;
         tailFrom(t0);
     }
     return CREATE_N;
@@ -1398,8 +1465,9 @@ fn opWalk(_: usize, _: usize) ?u64 {
 
 /// The names of the storage benchmarks, without the volume's label.
 const fs_names = [_][]const u8{
-    "seq_write", "seq_read", "seq_read_cold", "rand_read", "rand_read_cold", "rand_write",     "rand_write_cold", "fsync_append",
-    "create",    "stat",     "unlink",        "lookup",    "lookup_cold",    "tree_walk_cold", "tree_walk",
+    "seq_write", "seq_read", "seq_read_cold", "rand_read",   "rand_read_cold", "rand_write",     "rand_write_cold", "fsync_append",
+    "create",    "stat",     "unlink",        "lookup",      "lookup_cold",    "tree_walk_cold", "tree_walk",       "rename",
+    "link",      "ls_bin",   "ls_lib",        "ls_bin_cold", "ls_lib_cold",
 };
 
 /// Whether any benchmark of `label` is selected.
@@ -1482,6 +1550,11 @@ fn storageSet(cpus: usize) void {
             fsBench("create", c, prepCreate, opCreate);
             fsBench("stat", c, prepCreated, opStat);
             fsBench("unlink", c, prepCreated, opUnlink);
+            // (FAT32 has no second names.)
+            if (!std.mem.eql(u8, fs_volume.label, "vfat")) {
+                fsBench("rename", c, prepRenamable, opRename);
+                fsBench("link", c, prepLinkable, opLink);
+            }
         }
     }
     i = 0;
@@ -1500,7 +1573,7 @@ fn storageSet(cpus: usize) void {
 /// lower layer looked up by absolute paths and by paths from open
 /// directories (`lookup`, `tree_walk`: the 10,000 names and the tree the
 /// EROFS volume holds), and files made, looked at and removed on the
-/// upper one through it (`create`, `stat`, `unlink`).
+/// upper one through it (`create`, `stat`, `unlink`, `rename`, `link`).
 const overlay_volume: Volume = .{ .label = "overlay", .device = "overlay", .fstype = "overlay", .writable = true };
 const OVERLAY_LOWER = "/lower";
 const OVERLAY_UPPER = "/upper";
@@ -1537,14 +1610,224 @@ fn runOverlay(cpus: usize) void {
         fsBench("create", c, prepCreate, opCreate);
         fsBench("stat", c, prepCreated, opStat);
         fsBench("unlink", c, prepCreated, opUnlink);
+        fsBench("rename", c, prepRenamable, opRename);
+        fsBench("link", c, prepLinkable, opLink);
     }
     i = 0;
     while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("lookup", c, prepBig, opLookup);
     fsBench("tree_walk", 1, prepTree, opWalk);
+    i = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) {
+        fsBench("ls_bin", c, prepLsBin, opLsBin);
+        fsBench("ls_lib", c, prepLsLib, opLsLib);
+    }
+    // (MyOS's from the disk: `runOverlayCold`, a laying afresh each.)
     if (!mine) return;
+    fsBench("ls_bin_cold", 1, prepLsBinCold, opLsBinCold);
+    fsBench("ls_lib_cold", 1, prepLsLibCold, opLsLibCold);
     _ = linux.umount2(FS_MNT, 0);
     _ = linux.umount2(OVERLAY_UPPER, 0);
     _ = linux.umount2(OVERLAY_LOWER, 0);
+}
+
+// `ls -l` of a userland's directories, through the overlay.
+
+/// A directory `ls_bin` or `ls_lib` lists: made on the top through the
+/// overlay, in a directory the EROFS volume has too with names of its own
+/// (`run.sh`), some of them the top's as well; so it is merged over the
+/// two, as a userland's `/usr/bin` is over the image's. Its shape is
+/// Debian 13's as the seed has it (`tools/seed`): `/usr/bin` 227 files,
+/// a second name of one of them and 20 symbolic links;
+/// `/usr/lib/x86_64-linux-gnu` 62 files, 38 links and 5 directories. The
+/// image's own: 29 names in `/usr/bin` and 18 in the other, 20 and 10 of
+/// them the top's too (`run.sh` makes them).
+const LsDir = struct {
+    path: [*:0]const u8,
+    files: usize,
+    /// Second names of the first files (`h0000`, ...).
+    hard: usize,
+    /// Symbolic links to the files (`l0000`, ...).
+    links: usize,
+    dirs: usize,
+    /// Names the lower layer alone has.
+    lower_only: usize,
+
+    fn entries(d: LsDir) u64 {
+        return d.files + d.hard + d.links + d.dirs + d.lower_only;
+    }
+};
+const ls_bin: LsDir = .{ .path = FS_DIR ++ "/deb/bin", .files = 227, .hard = 1, .links = 20, .dirs = 0, .lower_only = 9 };
+const ls_lib: LsDir = .{ .path = FS_DIR ++ "/deb/lib", .files = 62, .hard = 0, .links = 38, .dirs = 5, .lower_only = 8 };
+/// Listings a run makes of a directory cached (one from the disk).
+const LS_ROUNDS = 40;
+
+/// The directory's names on the top (made if they are not, untimed);
+/// the names the lower layer has too become the top's (a file opened to
+/// be written over: a copy of its metadata).
+fn prepLs(d: *const LsDir) bool {
+    var buf: [128]u8 = undefined;
+    var to: [128]u8 = undefined;
+    const p = std.mem.span(d.path);
+    const last = std.fmt.bufPrintSentinel(&buf, "{s}/l{d:0>4}", .{ p, d.links - 1 }, 0) catch return false;
+    if (fsStat(linux.AT.FDCWD, last.ptr, null) != null) return true;
+    for (0..d.files) |j| {
+        const f = std.fmt.bufPrintSentinel(&buf, "{s}/f{d:0>4}", .{ p, j }, 0) catch return false;
+        const fd = fsOpen(f.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse return false;
+        _ = linux.close(fd);
+    }
+    for (0..d.hard) |j| {
+        const f = std.fmt.bufPrintSentinel(&buf, "{s}/f{d:0>4}", .{ p, j }, 0) catch return false;
+        const h = std.fmt.bufPrintSentinel(&to, "{s}/h{d:0>4}", .{ p, j }, 0) catch return false;
+        if (!ok(linux.link(f.ptr, h.ptr))) return false;
+    }
+    for (0..d.dirs) |j| {
+        const n = std.fmt.bufPrintSentinel(&buf, "{s}/d{d:0>4}", .{ p, j }, 0) catch return false;
+        if (!ok(linux.mkdir(n.ptr, 0o755))) return false;
+    }
+    for (0..d.links) |j| {
+        const target = std.fmt.bufPrintSentinel(&to, "f{d:0>4}", .{j % d.files}, 0) catch return false;
+        const l = std.fmt.bufPrintSentinel(&buf, "{s}/l{d:0>4}", .{ p, j }, 0) catch return false;
+        if (!ok(linux.symlink(target.ptr, l.ptr))) return false;
+    }
+    linux.sync();
+    return true;
+}
+
+fn prepLsBin(_: usize) bool {
+    return prepLs(&ls_bin);
+}
+
+fn prepLsLib(_: usize) bool {
+    return prepLs(&ls_lib);
+}
+
+fn prepLsBinCold(_: usize) bool {
+    return prepLs(&ls_bin) and overlayRemount();
+}
+
+fn prepLsLibCold(_: usize) bool {
+    return prepLs(&ls_lib) and overlayRemount();
+}
+
+/// What `ls -l` asks of the kernel for a directory: its entries
+/// (`getdents64`, in a buffer of 32 KiB as the C library's `readdir`),
+/// each `lstat`ed, and a symbolic link's target read. The entries listed,
+/// or null on failure or if they are not the directory's.
+fn lsOnce(d: *const LsDir) ?u64 {
+    const fd = fsOpen(d.path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true }) orelse return null;
+    defer _ = linux.close(fd);
+    var dents: [32768]u8 align(8) = undefined;
+    var target: [256]u8 = undefined;
+    var count: u64 = 0;
+    while (true) {
+        const got = linux.getdents64(fd, &dents, dents.len);
+        if (!ok(got)) return null;
+        if (got == 0) break;
+        var at: usize = 0;
+        while (at < got) {
+            const reclen = std.mem.readInt(u16, dents[at + 16 ..][0..2], .little);
+            const name: [*:0]const u8 = @ptrCast(&dents[at + 19]);
+            at += reclen;
+            const n = std.mem.span(name);
+            if (std.mem.eql(u8, n, ".") or std.mem.eql(u8, n, "..")) continue;
+            var mode: u32 = 0;
+            _ = fsStat(fd, name, &mode) orelse return null;
+            if (mode & 0o170000 == 0o120000 and !ok(linux.readlinkat(fd, name, &target, target.len))) return null;
+            count += 1;
+        }
+    }
+    return if (count == d.entries()) count else null;
+}
+
+/// `LS_ROUNDS` listings: per entry.
+fn lsRounds(d: *const LsDir) ?u64 {
+    var all: u64 = 0;
+    for (0..LS_ROUNDS) |_| all += lsOnce(d) orelse return null;
+    return all;
+}
+
+fn opLsBin(_: usize, _: usize) ?u64 {
+    return lsRounds(&ls_bin);
+}
+
+fn opLsLib(_: usize, _: usize) ?u64 {
+    return lsRounds(&ls_lib);
+}
+
+fn opLsBinCold(_: usize, _: usize) ?u64 {
+    return lsOnce(&ls_bin);
+}
+
+fn opLsLibCold(_: usize, _: usize) ?u64 {
+    return lsOnce(&ls_lib);
+}
+
+/// Linux's overlay and its two volumes unmounted and mounted again:
+/// nothing of them cached.
+fn overlayRemount() bool {
+    if (!ok(linux.umount2(FS_MNT, 0))) return false;
+    if (!ok(linux.umount2(OVERLAY_UPPER, 0))) return false;
+    if (!ok(linux.umount2(OVERLAY_LOWER, 0))) return false;
+    return overlayMount();
+}
+
+/// The listings from the disk through MyOS's overlay, which a program
+/// cannot mount again: one run a start of this program, which says with
+/// `COLD_AGAIN` that the kernel is to lay the overlay afresh, from
+/// unmounted volumes, and start it once more (the test kernel's "bench"
+/// scenario). Where it is, and the runs so far, are kept in
+/// `COLD_STATE` between the starts. The exit status.
+const COLD_AGAIN = 3;
+const COLD_STATE = "/tmp/bench-cold";
+const ColdState = extern struct { case: u64 = 0, run: u64 = 0, samples: [RUNS + 1]f64 = undefined };
+const cold_cases = [_]struct { what: []const u8, d: *const LsDir, op: FsOp }{
+    .{ .what = "ls_bin_cold", .d = &ls_bin, .op = opLsBinCold },
+    .{ .what = "ls_lib_cold", .d = &ls_lib, .op = opLsLibCold },
+};
+
+fn runOverlayCold() u8 {
+    fs_volume = &overlay_volume;
+    storageReady();
+    var s: ColdState = .{};
+    const in = linux.open(COLD_STATE, .{ .ACCMODE = .RDONLY }, 0);
+    if (ok(in)) {
+        const fd: i32 = @intCast(in);
+        if (!readFull(fd, std.mem.asBytes(&s))) s = .{};
+        _ = linux.close(fd);
+    }
+    var name_buf: [64]u8 = undefined;
+    while (s.case < cold_cases.len) : (s.case += 1) {
+        const name = std.fmt.bufPrint(&name_buf, "overlay_{s}", .{cold_cases[s.case].what}) catch unreachable;
+        if (selected(name)) break;
+    }
+    if (s.case == cold_cases.len) {
+        _ = linux.unlink(COLD_STATE);
+        return 0;
+    }
+    const c = cold_cases[s.case];
+    const name = std.fmt.bufPrint(&name_buf, "overlay_{s}", .{c.what}) catch unreachable;
+    // (The first run, as `fsBench`'s, is not counted: made here if the
+    // tree was not there.)
+    if (s.run == 0 and !prepLs(c.d)) {
+        print("bench,error,{s} with 1: preparing failed\n", .{name});
+        return 1;
+    }
+    const per_op = fsTimed(c.op, 1);
+    if (per_op < 0) {
+        print("bench,error,{s} with 1: an operation failed\n", .{name});
+        return 1;
+    }
+    s.samples[s.run] = per_op;
+    s.run += 1;
+    if (s.run == RUNS + 1) {
+        report(name, 1, s.samples[1..], null);
+        s.case += 1;
+        s.run = 0;
+    }
+    const out = fsOpen(COLD_STATE, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }) orelse return 1;
+    defer _ = linux.close(out);
+    if (!writeAll(out, std.mem.asBytes(&s))) return 1;
+    return COLD_AGAIN;
 }
 
 /// As process 1 of a Linux guest: the NVMe driver and the filesystems
