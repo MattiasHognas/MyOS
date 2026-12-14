@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105, FS-151, FS-153)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105, FS-151)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -445,29 +445,6 @@ Next free id: FS-154
   directory's bits (counted in a host test), a `chmod` of that
   directory is seen by the next such walk, and such a `stat` is
   measured before and after as user 0 and as user 1000.
-- [ ] **FS-153 A new file's owner, given without a walk and without
-  the count of directories' bits going up**: only myfs makes a file
-  with its mode and owner in one change (`Fs.create_as`). On the
-  others (a filesystem laid over others, a `tmpfs`, `/tmp`) a file made
-  by a user other than 0 is made and then given its owner by its path
-  (`vfs.createAs`: `madeAs` calls `setOwner`), which is a second walk
-  and a second change; and that `chown` has no walk's answer that says
-  the name is a file, so it counts as a change of a directory's bits
-  (`attrsChange`, `dirattrs.changeBegin`). Every file such a user makes
-  in `/tmp` or on a root laid over the image so makes what is kept of
-  every directory's bits wrong, for the whole machine, and each
-  checked walk after it asks every directory of its path once again.
-  Seen 2026-12-14, measuring FS-130: `overlay_create` as user 1000
-  takes 1.6 times what it takes user 0, where `native_create` takes
-  both the same ([development](development.md#permissions)). Either
-  the owner is set through the new file's node, as its mode is
-  (`setNodeOwner` beside `setNodeMode`: nothing walked, nothing
-  counted), or those filesystems make a file with its owner too.
-  Where: `madeAs` (`vfs.zig`), `overlay.create`, `tmpfs.zig`. *Done
-  when*: a file made by user 1000 through the overlay and in a `tmpfs`
-  has the mode and owner asked for and leaves the count
-  (`dirattrs.genNow`) where it was (a host test), and `overlay_create`
-  is measured before and after as user 0 and as user 1000.
 
 *When needed*
 

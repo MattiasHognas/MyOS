@@ -118,6 +118,57 @@ pub fn walkedMeta() u32 {
     return 0;
 }
 
+/// A file made with its mode and owner in `/tmp` (the filesystem in
+/// memory): it has them, by its node and by its name, and no change of a
+/// directory's bits is counted for it (`dirattrs.genNow`), whether it
+/// is made by a walk's answer or by the path. A name that is there is
+/// not made again and keeps what it has.
+pub fn madeOwned() u32 {
+    const D = "/tmp/madeowned";
+    const names = [_][]const u8{ D ++ "/walked", D ++ "/by-path", D ++ "/group", D ++ "/roots" };
+    const clean = struct {
+        fn all() void {
+            inline for (names) |n| vfs.unlink(n) catch {};
+            vfs.rmdir(D) catch {};
+        }
+    }.all;
+    clean();
+    defer clean();
+    vfs.mkdirWalked(D, null, 0o1777, 0, 0) catch return 1;
+    const Case = struct { mode: u16, uid: u32, gid: u32, walked: bool };
+    const cases = [names.len]Case{
+        .{ .mode = 0o640, .uid = 1000, .gid = 1000, .walked = true },
+        .{ .mode = 0o600, .uid = 1000, .gid = 1000, .walked = false },
+        .{ .mode = 0o2664, .uid = 0, .gid = 7, .walked = true },
+        .{ .mode = 0o400, .uid = 0, .gid = 0, .walked = true },
+    };
+    var w: vfs.Walked = undefined;
+    for (cases, names, 0..) |c, name, i| {
+        const base: u32 = @intCast(10 * (i + 1));
+        _ = walkOf(name, true, null, &w) catch return base;
+        if (w.kind != .none) return base + 1;
+        const count = vfs.dirattrs.genNow();
+        const node = vfs.createAs(name, if (c.walked) &w else null, .{ .mode = c.mode, .uid = c.uid, .gid = c.gid }) catch return base + 2;
+        defer vfs.release(&node);
+        if (vfs.dirattrs.genNow() != count) return base + 3;
+        const m = vfs.metaOf(&node) orelse return base + 4;
+        if (m.mode & 0o7777 != c.mode or m.uid != c.uid or m.gid != c.gid) return base + 5;
+        const mode = vfs.modeOf(name) orelse return base + 6;
+        const owner = vfs.ownerOf(name) orelse return base + 6;
+        if (mode & 0o7777 != c.mode or owner[0] != c.uid or owner[1] != c.gid) return base + 7;
+    }
+    const count = vfs.dirattrs.genNow();
+    if (vfs.createAs(names[0], null, .{ .mode = 0o777, .uid = 5, .gid = 5 })) |node| {
+        vfs.release(&node);
+        return 90;
+    } else |e| if (e != error.Exists) return 91;
+    if (vfs.dirattrs.genNow() != count) return 92;
+    const kept_mode = vfs.modeOf(names[0]) orelse return 93;
+    const kept = vfs.ownerOf(names[0]) orelse return 93;
+    if (kept_mode & 0o7777 != 0o640 or kept[0] != 1000 or kept[1] != 1000) return 94;
+    return 0;
+}
+
 fn remove() void {
     for (0..CHAIN) |i| {
         const name = std.fmt.bufPrint(&name_buf, DIR ++ "/c{d}", .{i}) catch return;
