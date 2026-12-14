@@ -2481,12 +2481,18 @@ pub fn growFiles(p: *Process, slots: usize) bool {
 /// (Its frame is on the stack under the walk, deep in an `execve`: what
 /// comes before and after the walk is done in functions of their own.)
 pub fn lookupFollowing(path: []const u8) error{ FileNotFound, OutOfMemory }!vfs.Node {
-    return lookupFollowingWith(path, null);
+    return lookupFollowingWith(path, null, false) catch |e| switch (e) {
+        error.AccessDenied => unreachable, // (asked only to run)
+        else => |other| other,
+    };
 }
 
-/// `lookupFollowing`, and with `nosuid` whether the mount the walk came
-/// to has `MS_NOSUID` (`vfs.nosuidAt`), there.
-fn lookupFollowingWith(path: []const u8, nosuid: ?*bool) error{ FileNotFound, OutOfMemory }!vfs.Node {
+/// `lookupFollowing`; with `run`, of a file to be run (a script's
+/// interpreter, a program's dynamic loader): `error.AccessDenied` for one
+/// under a `noexec` mount, as Linux's `do_open_execat` refuses it
+/// (`may_open`, before the file's own permission). With `nosuid`, whether
+/// the mount the walk came to has `MS_NOSUID`, there.
+fn lookupFollowingWith(path: []const u8, nosuid: ?*bool, run: bool) error{ FileNotFound, OutOfMemory, AccessDenied }!vfs.Node {
     // (What the lookup keeps is on the heap with its buffers, not in this
     // frame: `Following.make`.)
     const at = try Following.make(path);
@@ -2494,8 +2500,15 @@ fn lookupFollowingWith(path: []const u8, nosuid: ?*bool) error{ FileNotFound, Ou
     // One walk: the links followed, and the file found by what the walk
     // came to.
     if (!at.walk()) return error.FileNotFound;
-    if (nosuid) |out| out.* = vfs.nosuidAt(at.followed);
-    return at.node() orelse error.FileNotFound;
+    const node = at.node() orelse return error.FileNotFound;
+    if (!run and nosuid == null) return node;
+    const flags = vfs.mountFlagsWalked(at.followed, &at.walked);
+    if (run and flags.noexec) {
+        vfs.release(&node);
+        return error.AccessDenied;
+    }
+    if (nosuid) |out| out.* = flags.nosuid;
+    return node;
 }
 
 /// A lookup by `lookupFollowing`, in the steps it is made in.
@@ -3097,7 +3110,14 @@ const ExecFiles = struct {
     /// (`execve`).
     noinline fn readProgramAt(files: *ExecFiles, path: []const u8, shown: []const u8, argv: []const []const u8) ExecError!void {
         var object: ?*filemap.FileObject = null;
-        const first = try readFile(vfs.lookup(path) orelse return error.FileNotFound, &object, &files.setid);
+        const node = vfs.lookup(path) orelse return error.FileNotFound;
+        // Not from a `noexec` mount: before the file's own permission and
+        // its writers, as Linux's `may_open` (`do_open_execat`).
+        if (vfs.mountFlagsAt(path).noexec) {
+            vfs.release(&node);
+            return error.AccessDenied;
+        }
+        const first = try readFile(node, &object, &files.setid);
         setidAt(&files.setid, path);
         // (A script's interpreter is read from here, not from under
         // `programOf`: one frame less above its lookup, which goes deep.)
@@ -3122,7 +3142,12 @@ const ExecFiles = struct {
     /// Linux's `open_exec` of it).
     noinline fn readInterpreter(files: *ExecFiles) ExecError!void {
         const path = try interpreterOf(files.program.?.image) orelse return;
-        const node = lookupFollowing(path) catch |e| return e;
+        // (Under a `noexec` mount: `error.NotExecutable`, as one that
+        // cannot be run.)
+        const node = lookupFollowingWith(path, null, true) catch |e| return switch (e) {
+            error.AccessDenied => error.NotExecutable,
+            else => |other| other,
+        };
         files.interp_image = readFile(node, &files.interp_object, null) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.TextBusy => error.TextBusy,
@@ -3490,8 +3515,9 @@ noinline fn scriptArgs(image: []u8, storage: []u8, interp_len: usize, arg_len: u
 /// `MS_NOSUID` by the path the walk came to (`setidAt`).
 fn readWhole(path: []const u8, object: ?*?*filemap.FileObject, setid: ?*cred_mod.File) ExecError![]u8 {
     var nosuid = false;
-    const image = try readFile(lookupFollowingWith(path, if (setid != null) &nosuid else null) catch |e| return switch (e) {
+    const image = try readFile(lookupFollowingWith(path, if (setid != null) &nosuid else null, true) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
+        error.AccessDenied => error.AccessDenied,
         else => error.FileNotFound,
     }, object, setid);
     if (setid) |out| out.nosuid = nosuid;

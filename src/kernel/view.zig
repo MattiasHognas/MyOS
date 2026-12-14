@@ -411,7 +411,8 @@ pub fn release(v: *View) void {
         if (one.refs.fetchSub(1, .acq_rel) != 1) return;
         at = one.parent;
         // Its own mount table goes with it: the mounts only it held are
-        // taken apart (`vfs.reapGone`).
+        // taken apart by a thread of the kernel's, told now (this may be
+        // where nothing sleeps: `vfs.dropTable`).
         if (one.table.counted) vfs.dropTable(&one.table);
         heap.allocator.free(one.storage);
         heap.allocator.free(one.list);

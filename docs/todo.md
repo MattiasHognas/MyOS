@@ -22,7 +22,7 @@ needed*.
 - A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-127, FS-56, FS-57, FS-130)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
-- A mount table for each view (VIEW-12, VIEW-28, VIEW-29, VIEW-31, VIEW-32, VIEW-13)
+- A mount table for each view (VIEW-12, VIEW-28, VIEW-31, VIEW-13)
 - The desktop's groundwork (DESK-32, DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -1316,7 +1316,7 @@ Next free id: MEM-14
 
 ## Views, rights and profiles
 
-Next free id: VIEW-34
+Next free id: VIEW-39
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1399,18 +1399,6 @@ Linux) or the view's (said in one place).
     `viewmoves.zig`, `pivot_root(".", ".")` then `umount2(".",
     MNT_DETACH)` leaves the new root alone in the table, and
     `getcwd` under a `chroot` says the path from its root.
-- [ ] **VIEW-29 A mount's own flags: `MS_RDONLY`, `MS_NODEV`,
-  `MS_NOEXEC`**: read-only is its filesystem's today, and only
-  `MS_NOSUID` is kept with a mount (`vfs.MountFlags`). To do: the
-  three kept with each mount of a table, looked at by the walk's
-  callers that write (`EROFS`), by `open` of a device node (`EACCES`
-  under `MS_NODEV`) and by `execve` and `mmap` with `PROT_EXEC`
-  (`EACCES`, `EPERM`), and said in `/proc/self/mounts`; with
-  `MS_REMOUNT` (VIEW-12) to change them.
-  - *Needs* VIEW-12. *Done when*: a write under a bind made read-only
-    is `EROFS` there and goes through where the same directory is
-    shown writable; a device node under a `nodev` mount does not
-    open; a program under a `noexec` mount does not run.
 - [ ] **VIEW-31 A filesystem in memory per `mount -t tmpfs`**: `tmpfs.zig`
   is one filesystem, mounted at `/tmp` at boot; `mount` has no
   `tmpfs`. A sandbox as `bwrap` makes one mounts a filesystem in
@@ -1420,21 +1408,6 @@ Linux) or the view's (said in one place).
   - *Needs* VIEW-28. *Done when*: two views each mount a `tmpfs` at one
     place, write a file there and see only their own; it is gone, its
     pages given back, when the view ends.
-- [ ] **VIEW-32 A mount no table holds, taken apart when its view
-  ends**: since 2026-12-13 a mount whose last table went (its view's
-  last process ended) is taken out of every walk at once but taken
-  apart (its slot emptied, a volume closed) by the next `mount` or
-  `umount2`, or at shutdown (`vfs.reapGone`): its view ends where
-  sleeping may not be allowed (`process.release`, from the scheduler),
-  and a volume's way out (`blockfs`) sleeps. Until then its device is
-  busy to an open for writing and to another `mount`, and a held
-  directory of it from another view keeps it longer still. To do: the
-  taking apart handed to a thread of the kernel's (as `blockfs`'s
-  releaser), and tried again when the last directory or file held in
-  it is let go of.
-  - *Done when*: a volume mounted in a view is closed when the view's
-    last process ends, with no call made after; its device opens for
-    writing at once.
 - [ ] **VIEW-12 `mount` with `MS_BIND`, `MS_MOVE` and `MS_REMOUNT` on the
   caller's table, and `unshare(CLONE_NEWNS)`**: what container runtimes
   and `unshare -m` do before `pivot_root` (a bind of the new root onto
@@ -1448,6 +1421,11 @@ Linux) or the view's (said in one place).
   are taken, and every table is private.
   - Changed 2026-12-08: it was a move of the caller's view, with an
     `unshare` that only said yes.
+  - Since 2026-12-14 each mount of a table keeps `MS_RDONLY`,
+    `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` (`vfs.MountFlags`), and
+    the calls refuse by them; `MS_REMOUNT` here changes them (one
+    mount's, in the caller's table only), and a bind takes them as its
+    flags say.
   - *Done when*: `unshare -m` from util-linux and a
     container runtime's root setup (bind, `pivot_root(".", ".")`,
     `umount2(".", MNT_DETACH)`) run in QEMU, the binds are seen in the
@@ -1624,6 +1602,40 @@ Linux) or the view's (said in one place).
   once one of them unmounts it.
   - When a program meets it (a container's runtime unmounting what its
     host has busy).
+- [ ] **VIEW-36 `mprotect` adding `PROT_EXEC` to a file's mapping under
+  a `noexec` mount**: `mmap` with `PROT_EXEC` of a file under a mount
+  with `MS_NOEXEC` is `EPERM` (since 2026-12-14), but `mprotect` of a
+  mapping made without it adds `PROT_EXEC` all the same; Linux refuses
+  it (`EACCES`, the mapping's `VM_MAYEXEC` cleared at `mmap`). To do:
+  what a mapping may become kept with it at `mmap`, and `mprotect`
+  asking it.
+  - When a program depends on it (a sandbox's tests, LTP's `mprotect`
+    cases).
+- [ ] **VIEW-37 A read-only mount's `EROFS` in Linux's order for a name
+  that is not there and a `rename`**: `unlink` and `rmdir` of a name
+  that is not there under a read-only mount say `ENOENT` (Linux
+  `EROFS`: `mnt_want_write` comes before the lookup), `rename` says a
+  missing source's `ENOENT` before `EXDEV` and `EROFS`, and a `rename`
+  between two read-only mounts says `EROFS` where Linux says `EXDEV`;
+  `getxattr` family name errors come after the lookup. Where the
+  filesystem itself is read-only (an EROFS volume, the boot's tree)
+  and its mount is not, the calls that change say what they find
+  before `EROFS`, as before mounts had flags: `unlink` and `rmdir`
+  `EISDIR`, `ENOTDIR` and `EBUSY`, `rename` `EXDEV` (the `errors`,
+  `files`, `tmp` and `fatwrite` cases expect that order today). To do:
+  the
+  mount looked at by the parent's walk before the last name is looked
+  up, in `syscall.zig`'s `removeRefused` and `renameRefused`.
+  - When a program or LTP's cases depend on the order.
+- [ ] **VIEW-38 `statfs` of a filesystem with no numbers of its own**:
+  an EROFS volume and `devtmpfs` have no `statfs` (`vfs.Fs.statfs`),
+  and `statfs` says `TMPFS_MAGIC` and `ST_RDONLY` for them wherever
+  they are mounted, a writable `devtmpfs` too; Linux says
+  `EROFS_SUPER_MAGIC_V1` and the image's blocks, and `devtmpfs`'s
+  `TMPFS_MAGIC` read-write. To do: a `statfs` for each, and the
+  fallback's `ST_RDONLY` taken from whether the filesystem can be
+  changed.
+  - When a program looks at it (`df`, a package's check for room).
 - [ ] **VIEW-21 Capabilities kept with a file**: `execve` of a file
   with `security.capability` (versions 2 and 3, the latter's root ID)
   gives its permitted, inheritable and effective sets by

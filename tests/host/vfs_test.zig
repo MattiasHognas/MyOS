@@ -791,3 +791,190 @@ test "VFS: each view's mount table, seen by its own walks alone" {
     while (vfs.mount("/x", later.fs())) |_| n += 1 else |e| try std.testing.expectEqual(error.TooManyMounts, e);
     try std.testing.expectEqual(vfs.MAX_MOUNTS, n);
 }
+
+/// How often the VFS told the reaper (`vfs.useReaper`) that a mount no
+/// table holds waits to be taken apart. The tests' reaper takes them
+/// apart at once, as the kernel's thread does when it is woken.
+var told: usize = 0;
+
+fn reapAtOnce() void {
+    told += 1;
+    _ = vfs.reapGone();
+}
+
+test "VFS: a table that goes has the mounts only it held taken apart at once by the reaper it tells; one still held, when the last of it is let go of" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    caller_table = vfs.machineTable();
+    vfs.useTables(callerTable);
+    defer vfs.useTables(null);
+    vfs.useReaper(reapAtOnce);
+    defer vfs.useReaper(null);
+    var root: ListFs = .{ .files = &.{ "/mnt/.keep", "/srv/.keep", "/opt/.keep" } };
+    var one: ListFs = .{ .files = &.{"/sub/file"} };
+    var two: ListFs = .{ .files = &.{"/other"} };
+    var three: ListFs = .{ .files = &.{"/third"} };
+    vfs.mountRoot(root.fs());
+    const before = vfs.slotsInUse();
+
+    // A view's table with three mounts of its own.
+    var a: vfs.mounttable.Table = .{};
+    try std.testing.expect(vfs.copyTable(vfs.machineTable(), &a));
+    caller_table = &a;
+    try vfs.mountOwned("/mnt", one.fs(), .{}, &counted);
+    try vfs.mountOwned("/srv", two.fs(), .{}, &counted);
+    try vfs.mountOwned("/opt", three.fs(), .{}, &counted);
+    try std.testing.expectEqual(before + 3, vfs.slotsInUse());
+    // A directory of one of them held (a working directory, an open one).
+    const held = vfs.holdDirAt("/mnt/sub") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), vfs.heldIn("/mnt/sub"));
+
+    // The view goes: the reaper is told at once, and the two mounts
+    // nothing holds are taken apart then, with no other call; the held
+    // one stays, out of every walk, and waits.
+    caller_table = vfs.machineTable();
+    freed = 0;
+    told = 0;
+    vfs.dropTable(&a);
+    try std.testing.expectEqual(@as(usize, 1), told);
+    try std.testing.expectEqual(@as(usize, 2), freed);
+    try std.testing.expectEqual(before + 1, vfs.slotsInUse());
+    try std.testing.expect(vfs.goneWaiting());
+    try std.testing.expect(!exists("/mnt/sub/file") and exists("/mnt/.keep"));
+
+    // Its last directory let go of: told again, and taken apart then.
+    vfs.dirs.release(held);
+    try std.testing.expectEqual(@as(usize, 2), told);
+    try std.testing.expectEqual(@as(usize, 3), freed);
+    try std.testing.expectEqual(before, vfs.slotsInUse());
+    try std.testing.expect(!vfs.goneWaiting());
+
+    // A table that held nothing of its own: nobody is told.
+    var b: vfs.mounttable.Table = .{};
+    try std.testing.expect(vfs.copyTable(vfs.machineTable(), &b));
+    vfs.dropTable(&b);
+    try std.testing.expectEqual(@as(usize, 2), told);
+    try std.testing.expectEqual(@as(usize, 3), freed);
+}
+
+/// What `eachMount` says of each mount's flags (`MountLine`).
+const FlagLines = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    fn add(l: *FlagLines, m: *const vfs.MountLine) error{OutOfMemory}!void {
+        try l.text.print(std.testing.allocator, "{s} {s}{s}{s}{s} {s};", .{
+            m.path,
+            if (m.read_only) "ro" else "rw",
+            if (m.flags.nosuid) ",nosuid" else "",
+            if (m.flags.nodev) ",nodev" else "",
+            if (m.flags.noexec) ",noexec" else "",
+            if (m.fs_read_only) "ro" else "rw",
+        });
+    }
+};
+
+fn flagsOf(table: *const vfs.mounttable.Table) ![]u8 {
+    var l: FlagLines = .{};
+    try vfs.eachMountIn(table, &l, FlagLines.add);
+    return l.text.toOwnedSlice(std.testing.allocator);
+}
+
+/// `Fs.create` of a filesystem that the VFS is to take for one that can
+/// be changed (nothing is made: the tests ask what may be changed).
+fn createNothing(_: *anyopaque, _: *const vfs.Name) vfs.ChangeError!vfs.Node {
+    return error.ReadOnly;
+}
+
+/// The flags of a mount as one byte, for comparing.
+fn byte(f: vfs.MountFlags) u8 {
+    return @bitCast(f);
+}
+
+test "VFS: each mount's own flags: one filesystem shown read-only, nodev, noexec and nosuid in one table and not in another" {
+    vfs.unmountAll();
+    defer vfs.unmountAll();
+    caller_table = vfs.machineTable();
+    vfs.useTables(callerTable);
+    defer vfs.useTables(null);
+    var root: ListFs = .{ .files = &.{"/mnt/.keep"} };
+    var shared: ListFs = .{ .files = &.{ "/dir/file", "/node" } };
+    var root_fs = root.fs();
+    root_fs.create = createNothing;
+    var shared_fs = shared.fs();
+    shared_fs.create = createNothing;
+    vfs.mountRoot(root_fs);
+
+    // Two views, each with a table of its own, mount the same filesystem
+    // at one place: one with every flag, the other with none.
+    var a: vfs.mounttable.Table = .{};
+    var b: vfs.mounttable.Table = .{};
+    try std.testing.expect(vfs.copyTable(vfs.machineTable(), &a));
+    try std.testing.expect(vfs.copyTable(vfs.machineTable(), &b));
+    const all: vfs.MountFlags = .{ .read_only = true, .nodev = true, .noexec = true, .nosuid = true };
+    caller_table = &a;
+    try vfs.mountOwned("/mnt", shared_fs, all, null);
+    caller_table = &b;
+    try vfs.mountOwned("/mnt", shared_fs, .{}, null);
+
+    // In `a` nothing changes through it, by a path, by a walk's answer,
+    // and for a name in it; the mount point's own name is the root's,
+    // which can (an `rmdir` of it is `Busy`, not read-only).
+    caller_table = &a;
+    var out: [256]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    var w_a: vfs.Walked = .{};
+    _ = try vfs.walk(&out, &scratch, "/mnt/dir/file", true, null, &w_a, false, null);
+    try std.testing.expect(!vfs.isWritablePath("/mnt/dir/file"));
+    try std.testing.expect(!vfs.isWritableWalked("/mnt/dir/file", &w_a));
+    try std.testing.expect(!vfs.isWritableWalked("/mnt/dir/new", null));
+    try std.testing.expect(vfs.nameMountFlagsWalked("/mnt/dir/file", &w_a).read_only);
+    try std.testing.expect(!vfs.nameMountFlagsWalked("/mnt", null).read_only and !vfs.isWritablePath("/mnt"));
+    try std.testing.expectEqual(byte(all), byte(vfs.mountFlagsWalked("/mnt/dir/file", &w_a)));
+    try std.testing.expectEqual(byte(all), byte(vfs.mountFlagsAt("/mnt/node")));
+    try std.testing.expect(vfs.nosuidAt("/mnt/node"));
+    // What an open file keeps of its mount says the flags later.
+    const ref_a = vfs.mountRefWalked("/mnt/dir/file", &w_a);
+    try std.testing.expectEqual(byte(all), byte(vfs.mountFlagsOf(ref_a)));
+
+    // In `b` the same filesystem at the same place: everything goes.
+    caller_table = &b;
+    var w_b: vfs.Walked = .{};
+    _ = try vfs.walk(&out, &scratch, "/mnt/dir/file", true, null, &w_b, false, null);
+    try std.testing.expect(w_b.slot != w_a.slot);
+    try std.testing.expect(vfs.isWritablePath("/mnt/dir/file") and vfs.isWritableWalked("/mnt/dir/file", &w_b));
+    try std.testing.expect(!vfs.nameMountFlagsWalked("/mnt/dir/file", &w_b).read_only);
+    try std.testing.expectEqual(@as(u8, 0), byte(vfs.mountFlagsWalked("/mnt/dir/file", &w_b)));
+    try std.testing.expect(!vfs.nosuidAt("/mnt/node"));
+    const ref_b = vfs.mountRefWalked("/mnt/dir/file", null);
+    try std.testing.expectEqual(@as(u8, 0), byte(vfs.mountFlagsOf(ref_b)));
+    // `a`'s answer stays `a`'s, whoever asks.
+    try std.testing.expectEqual(byte(all), byte(vfs.mountFlagsWalked("/mnt/dir/file", &w_a)));
+    try std.testing.expectEqual(byte(all), byte(vfs.mountFlagsOf(ref_a)));
+
+    // Each table's listing says its own mount's flags; the filesystem's
+    // own (the super-options) can be changed in both.
+    const a_text = try flagsOf(&a);
+    defer std.testing.allocator.free(a_text);
+    try std.testing.expectEqualStrings("/ rw rw;/mnt ro,nosuid,nodev,noexec rw;", a_text);
+    const b_text = try flagsOf(&b);
+    defer std.testing.allocator.free(b_text);
+    try std.testing.expectEqualStrings("/ rw rw;/mnt rw rw;", b_text);
+
+    // The machine's table has neither; its root has no flags.
+    caller_table = vfs.machineTable();
+    try std.testing.expectEqual(@as(u8, 0), byte(vfs.mountFlagsAt("/mnt")));
+    try std.testing.expect(vfs.isWritablePath("/mnt/.keep"));
+
+    // `a`'s mount gone: what was kept of it says nothing, and a walk's
+    // answer of it goes by the path (the root's now); its slot taken by
+    // another mount, with flags of its own, is not taken for it.
+    caller_table = &a;
+    try std.testing.expect((try vfs.unmountFrom("/mnt")).last);
+    try std.testing.expectEqual(@as(u8, 0), byte(vfs.mountFlagsOf(ref_a)));
+    try std.testing.expectEqual(@as(u8, 0), byte(vfs.mountFlagsWalked("/mnt/dir/file", &w_a)));
+    try vfs.mountOwned("/mnt", shared_fs, .{ .noexec = true }, null);
+    try std.testing.expectEqual(@as(u8, 0), byte(vfs.mountFlagsOf(ref_a)));
+    try std.testing.expect(vfs.mountFlagsAt("/mnt/dir").noexec and vfs.isWritablePath("/mnt/dir"));
+}

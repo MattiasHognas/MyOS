@@ -35,6 +35,7 @@ const table = @import("../block/table.zig");
 const registry = @import("../block/registry.zig");
 const devnode = @import("../block/devnode.zig");
 const evdev = @import("../input/evdev.zig");
+const blockfs = @import("blockfs.zig");
 
 /// The device number `stat` gives everything in it: the one `/dev` has
 /// had since before it was a filesystem of its own.
@@ -159,6 +160,8 @@ pub const MountError = error{ OutOfMemory, TooManyMounts, Busy };
 /// system call, with the mount's `flags`. `error.Busy` if something is
 /// mounted there.
 pub fn mountAt(target: []const u8, fs_: vfs.Fs, flags: vfs.MountFlags) MountError!void {
+    // What takes it apart once no table holds it (a view's that ended).
+    blockfs.startReleaser();
     mounts_lock.lock();
     defer mounts_lock.unlock();
     if (vfs.isMountPoint(target)) return error.Busy;
@@ -203,7 +206,7 @@ pub fn unmountAt(target: []const u8) vfs.UnmountError!void {
 }
 
 /// A mount of `mountAt`'s no table holds any more, taken apart by the VFS
-/// (`vfs.reapGone`): its path given back.
+/// (`vfs.reapGone`, from `blockfs`'s releaser): its path given back.
 const gone: vfs.Release = .{ .free = goneFree };
 
 fn goneFree(path: []const u8, _: *const vfs.Fs) void {

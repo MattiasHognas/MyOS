@@ -412,12 +412,20 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
 
         fn mount(o: *@This(), m: *const vfs.MountLine) error{OutOfMemory}!void {
             const mode = if (m.read_only) "ro" else "rw";
-            const opts = if (m.nosuid) ",nosuid" else "";
+            // The mount's own flags, in Linux's order (`show_mnt_opts`).
+            var opts_buf: [32]u8 = undefined;
+            const opts = std.fmt.bufPrint(&opts_buf, "{s}{s}{s}", .{
+                if (m.flags.nosuid) ",nosuid" else "",
+                if (m.flags.nodev) ",nodev" else "",
+                if (m.flags.noexec) ",noexec" else "",
+            }) catch unreachable;
             var source_buf: [64]u8 = undefined;
             const source = if (m.device.len == 0) m.kind else std.fmt.bufPrint(&source_buf, "/dev/{s}", .{m.device}) catch m.kind;
             if (o.info) {
                 // id parent major:minor root mount-point options - type source super-options
-                try o.list.print(heap.allocator, "{d} {d} {d}:{d} / {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.path, mode, opts, m.kind, source, mode });
+                // (The super-options' `ro` or `rw` is the filesystem's.)
+                const fs_mode = if (m.fs_read_only) "ro" else "rw";
+                try o.list.print(heap.allocator, "{d} {d} {d}:{d} / {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.path, mode, opts, m.kind, source, fs_mode });
             } else {
                 try o.list.print(heap.allocator, "{s} {s} {s} {s}{s},relatime 0 0\n", .{ source, m.path, m.kind, mode, opts });
             }

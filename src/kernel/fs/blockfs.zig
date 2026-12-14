@@ -6,7 +6,8 @@
 //! cache (myfs, FAT32), a partition's cached pages as a block device
 //! (`Cached`, whose disk waits are the cache's I/O threads'); and the
 //! thread that gives up mappings' holds on files
-//! where the region that held one could not (`releaseLater`).
+//! where the region that held one could not (`releaseLater`), and takes
+//! apart the mounts no table holds any more (`reapSoon`).
 //!
 //! Mounts and unmounts are made one at a time (`table_lock`: opening a
 //! volume reads the disk, so a mutex); paths are walked meanwhile (the VFS
@@ -30,6 +31,7 @@ const SpinLock = @import("../sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("../sync/wait_queue.zig").WaitQueue;
 const pagecache = @import("../pagecache.zig");
 const thread = @import("../thread.zig");
+const timer = @import("../timer.zig");
 
 const log = std.log.scoped(.mount);
 
@@ -331,8 +333,8 @@ pub fn unmount(path: []const u8) UnmountError!void {
 }
 
 /// A volume no mount table holds any more, taken apart by the VFS
-/// (`vfs.reapGone`): what `unmount` does, for a mount whose last table
-/// went with the last process of a view.
+/// (`vfs.reapGone`, from the releaser: `reapSoon`): what `unmount` does,
+/// for a mount whose last table went with the last process of a view.
 const gone: vfs.Release = .{ .prepare = goneUncache, .kept = goneKept, .free = goneFree };
 
 fn goneUncache(fs: *const vfs.Fs) void {
@@ -698,25 +700,70 @@ fn releaseWaiting() void {
     }
 }
 
+// Mounts no table holds, taken apart where sleeping is allowed
+
+// A mount whose last table went with its view's last process (`vfs.dropTable`)
+// is taken apart by the releaser too: the view ends where nothing may
+// sleep (the process is freed from the scheduler, interrupts off), and a
+// volume's way out takes this module's mutex and writes back (`gone`).
+// The VFS tells the releaser (`reapSoon`, its `vfs.useReaper`) when such
+// a mount is left, and again when the last directory of one held, or
+// the last file of a volume, is let go of; one a call is still inside is
+// looked at again a moment later (`REAP_TRIES`).
+
+/// A take-apart of mounts no table holds is asked for (under
+/// `later_lock`, as the holds are).
+var reap_asked = false;
+
+/// One more look for a mount no table holds that is still in use, a
+/// moment apart: a call inside it ends soon (one reading the table of
+/// mounts holds every mount for as long as it takes to print it).
+const REAP_TRIES = 20;
+const REAP_WAIT_MS = 10;
+
+/// `vfs.useReaper`: the releaser woken to take apart the mounts no table
+/// holds. Takes only `later_lock`, a spinlock: from wherever a view goes.
+fn reapSoon() void {
+    const held = later_lock.acquire();
+    defer later_lock.release(held);
+    reap_asked = true;
+    _ = later_work.wakeAll();
+}
+
+/// The mounts no table holds taken apart (`vfs.reapGone`), and looked at
+/// again a moment later while one is still in use, a few times; then it
+/// waits until the last of it is let go of, which asks again.
+fn reapGoneMounts() void {
+    var tries: u32 = 0;
+    while (vfs.reapGone() != 0 and tries < REAP_TRIES) : (tries += 1) timer.sleepMs(REAP_WAIT_MS);
+}
+
 fn releaser() void {
     while (true) {
         {
             const held = later_lock.acquire();
             defer later_lock.release(held);
-            while (later_head == null) later_work.wait(&later_lock);
+            while (later_head == null and !reap_asked) later_work.wait(&later_lock);
+            reap_asked = false;
         }
+        // The holds first: a mapping gone a moment ago keeps no volume busy.
         drainLater();
+        if (vfs.goneWaiting()) reapGoneMounts();
     }
 }
 
-/// The releaser, made with the first volume mounted and kept. Without it
-/// (no thread could be made) holds wait until an unmount gives them up.
-fn startReleaser() void {
+/// The releaser, made with the first mount that can outlive its table (a
+/// volume, or one of `devtmpfs.mountAt`'s) and kept. Without it (no
+/// thread could be made) holds wait until an unmount gives them up, and
+/// a mount whose last table went stays until the machine ends.
+pub fn startReleaser() void {
     releaser_lock.lock();
     defer releaser_lock.unlock();
     if (releaser_started) return;
     releaser_started = true;
-    _ = thread.spawn(releaser, null) catch log.warn("no releaser thread: mappings' holds on files are given up at unmount", .{});
+    if (thread.spawn(releaser, null)) |_| {
+        vfs.useReaper(reapSoon);
+    } else |_| log.warn("no releaser thread: mappings' holds on files are given up at unmount, and the mounts of views that ended stay", .{});
 }
 
 /// The files of type `F` that nodes hold, counted: `F` has a `mounted`
@@ -752,7 +799,9 @@ pub fn Files(comptime F: type) type {
             if (f.refs.fetchSub(1, .acq_rel) != 1) return;
             const m = f.mounted;
             heap.allocator.destroy(f);
-            _ = m.open.fetchSub(1, .release);
+            // The volume's last file: if its mount is no table's, it can
+            // be taken apart now.
+            if (m.open.fetchSub(1, .release) == 1 and vfs.goneWaiting()) reapSoon();
         }
 
         /// `vfs.Ops.hold_map`: a mapping holds the file as a node does;

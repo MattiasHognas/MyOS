@@ -114,7 +114,12 @@
 //! rest. A mount out of the caller's table stays where other tables
 //! hold it (`unmountFrom`); one no table holds any more (its last view
 //! went: `dropTable`) is taken apart once nothing holds it (`reapGone`,
-//! with its mounter's `Release`). Whether a directory with a mount on it
+//! with its mounter's `Release`), by a thread of the kernel's that is
+//! told at once (`useReaper`), and again when the last directory or file
+//! of it held is let go of. Each mount has flags of its own
+//! (`MountFlags`: read-only, `nodev`, `noexec`, `nosuid`), looked at by
+//! the system calls that change, open or run what is in it, not by the
+//! walk. Whether a directory with a mount on it
 //! may be removed or renamed is asked of every table's mounts
 //! (`holdsMount`): its path is in the slot.
 //!
@@ -224,11 +229,27 @@ pub const Release = struct {
 };
 
 /// What of `mount`'s flags is kept with a mount, beyond what its
-/// filesystem keeps (read-only is the filesystem's).
-pub const MountFlags = struct {
+/// filesystem keeps: each mount of a filesystem (in one table or in
+/// several) has its own, as Linux's `mnt_flags`. Looked at by the system
+/// calls, as Linux's `mnt_want_write`, `may_open_dev` and `path_noexec`
+/// are by its callers of the walk, not by the walk: the calls that change
+/// something (`isWritableWalked`, `nameMountFlagsWalked`), `open` of a
+/// device's node, `execve` and `mmap` (`mountFlagsWalked`, `mountFlagsOf`).
+/// A byte, read whole (`@atomicLoad`), so that a remount may change it
+/// under readers.
+pub const MountFlags = packed struct(u8) {
     /// `MS_NOSUID`: the set-user-ID and set-group-ID bits of its files
     /// count for nothing (`nosuidAt`).
     nosuid: bool = false,
+    /// `MS_RDONLY`: nothing is changed through it (`EROFS`), whether or
+    /// not its filesystem could be.
+    read_only: bool = false,
+    /// `MS_NODEV`: a device's node in it does not open (`EACCES`).
+    nodev: bool = false,
+    /// `MS_NOEXEC`: no program of it runs (`EACCES`), and no file of it
+    /// is mapped to be run (`EPERM`).
+    noexec: bool = false,
+    _: u4 = 0,
 };
 
 /// What a boot from the disk mounts (9), a Debian tree with `/proc`,
@@ -2242,7 +2263,24 @@ pub fn isWritableWalked(path: []const u8, walked: ?*const Walked) bool {
     var w = walked;
     const at = atFor(path, &w) orelse return false;
     defer at.done();
-    return at.fs().create != null;
+    return writableAt(&at);
+}
+
+/// The flags of the mount the last name of `path` is in (`walked`: its
+/// walk's answer; null: by the path): for a mount point, the one it is
+/// mounted on, as Linux's `unlink`, `rmdir` and `rename` ask the mount of
+/// the directory the name is in (a mount point is `Busy` to them after
+/// that).
+pub fn nameMountFlagsWalked(path: []const u8, walked: ?*const Walked) MountFlags {
+    var w = walked;
+    const at = atFor(path, &w) orelse return .{};
+    if (at.rest.len == 1 and path.len > 1) {
+        at.done();
+        const cut = std.mem.lastIndexOfScalar(u8, path, '/') orelse return .{};
+        return mountFlagsAt(if (cut == 0) "/" else path[0..cut]);
+    }
+    defer at.done();
+    return flagsOfSlot(at.slot);
 }
 
 /// The number of the FIFO at `path` (normalized, absolute), or null if
@@ -2352,11 +2390,40 @@ pub fn mountOwned(path: []const u8, fs: Fs, flags: MountFlags, release_fn: ?*con
 /// (`inTable`); `reapGone` empties their slots once nothing holds them.
 var gone_slots: std.atomic.Value(u32) = .init(0);
 
+/// `reapGone` is at work: one at a time, each mount taken apart once.
+var reaping: std.atomic.Value(bool) = .init(false);
+
+/// Who takes apart the mounts no table holds (`useReaper`): told when one
+/// is no table's any more, and again when one that was held is let go
+/// of. Null: nobody; they wait for a caller of `reapGone`.
+var reaper: ?*const fn () void = null;
+
+/// Tell `f` from now on when a mount no table holds waits to be taken
+/// apart (`reapGone`): it is called where nothing may sleep (a view goes
+/// with its last process, from the scheduler), so it only wakes whoever
+/// does it. Set once, by the kernel's thread that does it; null for tests.
+pub fn useReaper(f: ?*const fn () void) void {
+    reaper = f;
+}
+
+/// The mounts of `gone` (a bit each) are no table's: the reaper told.
+fn noteGone(gone: u32) void {
+    _ = gone_slots.fetchOr(gone, .seq_cst);
+    if (reaper) |f| f();
+}
+
+/// Whether a mount no table holds waits to be taken apart: for a holder
+/// that lets go of the last of a filesystem's files (`blockfs`), which
+/// then tells the reaper (`reapGone` found it busy).
+pub fn goneWaiting() bool {
+    return gone_slots.load(.seq_cst) != 0;
+}
+
 /// The table `t` (a view's own) is no more: the mounts only it held are
-/// gone, to be taken apart by `reapGone`. Takes nothing that sleeps.
+/// gone, and the reaper is told (`useReaper`). Takes nothing that sleeps.
 pub fn dropTable(t: *mounttable.Table) void {
     const gone = tables.drop(t);
-    if (gone != 0) _ = gone_slots.fetchOr(gone, .seq_cst);
+    if (gone != 0) noteGone(gone);
 }
 
 /// Copy the table `from` into `to` (a view's, not yet a table) and count
@@ -2373,10 +2440,15 @@ pub fn holdersOf(i: usize) u16 {
 /// The mounts no table holds, taken apart where nothing holds them any
 /// more (no call in them, no directory of them held, their filesystem
 /// not busy): each slot emptied and its `Mount.release` called. One that
-/// is still held stays for a later call. To be called where the
-/// mounters' own locks are not held (`mount`, `umount2` before they
-/// begin). How many are left.
+/// is still held stays for a later call, which the last directory of it
+/// let go of asks for (`dirLeft`), as its filesystem's last file does
+/// (`goneWaiting`). By the reaper (`useReaper`: a thread of the
+/// kernel's, where sleeping is allowed and the mounters' own locks are
+/// not held), and by tests; one caller at a time (another returns at
+/// once, with what is waiting counted). How many are left.
 pub fn reapGone() usize {
+    if (reaping.swap(true, .acquire)) return @popCount(gone_slots.load(.seq_cst));
+    defer reaping.store(false, .release);
     var left: usize = 0;
     var todo = gone_slots.load(.seq_cst);
     while (todo != 0) : (todo &= todo - 1) {
@@ -2439,9 +2511,70 @@ fn fsBusy(fs: *const Fs) bool {
 /// for nothing (`execve`). Of the mount the path is in now: a file
 /// already open is asked by the path it was walked by.
 pub fn nosuidAt(path: []const u8) bool {
-    const at = resolve(path) orelse return false;
+    return mountFlagsAt(path).nosuid;
+}
+
+/// The flags of the mount in `s`, read whole: a remount may change them
+/// while others read.
+fn flagsOfSlot(s: *const Slot) MountFlags {
+    return @atomicLoad(MountFlags, &s.mount.flags, .acquire);
+}
+
+/// A mount, by its place in the table and its id (`Walked.slot`,
+/// `Walked.instance`): what an open file keeps of the mount it was opened
+/// in (Linux's `f_path.mnt`), for its flags when it is changed or mapped
+/// later (`mountFlagsOf`). It holds nothing.
+pub const MountRef = struct {
+    slot: u8 = 0,
+    /// 0: none.
+    instance: u64 = 0,
+};
+
+/// The mount the walk of `path` came to (`walked`; null: by the path).
+pub fn mountRefWalked(path: []const u8, walked: ?*const Walked) MountRef {
+    if (walked) |w| if (w.instance != 0) return .{ .slot = w.slot, .instance = w.instance };
+    const at = resolve(path) orelse return .{};
     defer at.done();
-    return at.slot.mount.flags.nosuid;
+    return .{ .slot = @intCast(slotIndex(at.slot)), .instance = at.slot.instance.load(.acquire) };
+}
+
+/// The flags of the mount `ref`, read with nothing held; null if it is
+/// gone. As `sees` reads a slot: the id, what it vouches for, then the
+/// state and the id again (a slot filled again has another id).
+fn flagsIf(ref: MountRef) ?MountFlags {
+    if (ref.instance == 0) return null;
+    const s = &slots[ref.slot];
+    if (s.instance.load(.acquire) != ref.instance) return null;
+    const f = flagsOfSlot(s);
+    if (s.state.load(.acquire) != LIVE or s.instance.load(.acquire) != ref.instance) return null;
+    return f;
+}
+
+/// The flags of the mount `ref` (none for one gone).
+pub fn mountFlagsOf(ref: MountRef) MountFlags {
+    return flagsIf(ref) orelse .{};
+}
+
+/// The flags of the mount the walk of `path` came to (`walked`, read
+/// with nothing held), or of the one `path` is in now if that is gone
+/// or there is no walk's answer.
+pub fn mountFlagsWalked(path: []const u8, walked: ?*const Walked) MountFlags {
+    if (walked) |w| if (flagsIf(.{ .slot = w.slot, .instance = w.instance })) |f| return f;
+    return mountFlagsAt(path);
+}
+
+/// The flags of the mount `path` (absolute, normalized, as walked) is in
+/// now, in the caller's table.
+pub fn mountFlagsAt(path: []const u8) MountFlags {
+    const at = resolve(path) orelse return .{};
+    defer at.done();
+    return flagsOfSlot(at.slot);
+}
+
+/// Whether what is in the mount `at` is in can be changed through it:
+/// its filesystem can be, and the mount is not read-only.
+fn writableAt(at: *const At) bool {
+    return at.fs().create != null and !flagsOfSlot(at.slot).read_only;
 }
 
 pub const UnmountError = error{
@@ -2526,7 +2659,7 @@ noinline fn unmountIn(path: []const u8, which: Holders, fs: ?*Fs) UnmountError!U
         defer p.done();
         if (heldOf(s).load(.seq_cst) != 0 or fsBusy(&s.mount.fs)) return error.Busy;
         // (The other tables gone meanwhile: the last, taken apart later.)
-        if (tables.remove(t, i)) _ = gone_slots.fetchOr(@as(u32, 1) << @intCast(i), .seq_cst);
+        if (tables.remove(t, i)) noteGone(@as(u32, 1) << @intCast(i));
         return .{ .path = s.mount.path, .ctx = s.mount.fs.ctx, .last = false };
     }
     if (which == .shared) return error.NotMounted;
@@ -2554,6 +2687,7 @@ pub fn unmountAll() void {
     pins = @splat(.{});
     tables = .{};
     gone_slots.store(0, .seq_cst);
+    reaping.store(false, .seq_cst);
 }
 
 /// Remove every mount for a reboot or a power-off, after the syncs: each
@@ -3589,11 +3723,12 @@ pub fn isMountPoint(path: []const u8) bool {
     return false;
 }
 
-/// Whether the filesystem `path` belongs to can be changed.
+/// Whether the filesystem `path` belongs to can be changed, through the
+/// mount it is in (`MountFlags.read_only`).
 pub fn isWritablePath(path: []const u8) bool {
     const at = resolve(path) orelse return false;
     defer at.done();
-    return at.fs().create != null;
+    return writableAt(&at);
 }
 
 /// Make an empty file at `path`; `error.Exists` if anything is there.
@@ -4478,7 +4613,10 @@ pub fn holdDirAt(path: []const u8) ?*Dir {
 fn dirLeft(place: *const dirs.Place) void {
     const s = &slots[place.slot];
     if (s.instance.load(.acquire) != place.instance) return;
-    _ = heldOf(s).fetchSub(1, .seq_cst);
+    // The last of a mount no table holds: it can be taken apart now.
+    if (heldOf(s).fetchSub(1, .seq_cst) == 1 and gone_slots.load(.seq_cst) & @as(u32, 1) << @intCast(place.slot) != 0) {
+        if (reaper) |f| f();
+    }
 }
 
 /// Whether the held directory `d` is of a filesystem the kernel makes up
@@ -4851,8 +4989,13 @@ pub const MountLine = struct {
     path: []const u8,
     kind: []const u8,
     device: []const u8,
+    /// Nothing can be changed through it: its filesystem cannot be, or
+    /// the mount is read-only (`flags`).
     read_only: bool,
-    nosuid: bool,
+    /// Its filesystem cannot be changed (Linux's superblock's `ro`).
+    fs_read_only: bool,
+    /// The mount's own flags (`MountFlags`).
+    flags: MountFlags,
 };
 
 /// `f(ctx, line)` for every mount in the caller's table, a mount before
@@ -4910,7 +5053,9 @@ pub fn eachMountIn(table: *const mounttable.Table, ctx: anytype, f: fn (@TypeOf(
                 parent_len = other.path.len;
             }
         }
-        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = m.fs.create == null and m.fs.mkdir == null, .nosuid = m.flags.nosuid });
+        const fs_read_only = m.fs.create == null and m.fs.mkdir == null;
+        const flags = flagsOfSlot(&slots[i]);
+        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = fs_read_only or flags.read_only, .fs_read_only = fs_read_only, .flags = flags });
     }
 }
 
