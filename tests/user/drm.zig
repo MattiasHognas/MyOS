@@ -10,7 +10,9 @@
 //! was master in its own process, a caller without `CAP_SYS_ADMIN`, what
 //! a file that is not master may not call, `GET_MAGIC` and
 //! `AUTH_MAGIC`); a master killed with its buffers mapped and shown, and
-//! all of it gone after; `/sys/class/drm`.
+//! all of it gone after; the card in `/sys` as libdrm's `drmGetDevices2`
+//! and udev find it (`/sys/dev/char/226:0`, the links into
+//! `/sys/devices/platform`).
 //!
 //! What reached the screen is asked of the test kernel through a call of
 //! its own (`tests/kernel/drm_cases.zig`): a pixel, a row's hash, whether
@@ -179,8 +181,16 @@ pub fn main() noreturn {
     var date: [4]u8 = undefined;
     v = .{ .name_len = name.len, .name = @intFromPtr(&name), .date_len = date.len, .date = @intFromPtr(&date) };
     expect(ioctl(fd, R.VERSION, &v) == 0 and std.mem.eql(u8, &name, "simpledrm") and std.mem.eql(u8, &date, "2020") and v.date_len == 8, 5);
+    // No name until the master asks for interface 1.1 or later: libdrm
+    // opens a device by its driver's name only if it has none
+    // (`drmOpenByName`, `modetest -M simpledrm`).
     var u: uapi.Unique = .{};
-    expect(ioctl(fd, R.GET_UNIQUE, &u) == 0 and u.unique_len == "simple-framebuffer.0".len, 6);
+    expect(ioctl(fd, R.GET_UNIQUE, &u) == 0 and u.unique_len == 0, 6);
+    var sv: uapi.SetVersion = .{ .drm_di_major = 1, .drm_di_minor = 4, .drm_dd_major = -1, .drm_dd_minor = 0 };
+    expect(ioctl(fd, R.SET_VERSION, &sv) == 0 and sv.drm_di_minor == 4, 18);
+    var unique_name: [24]u8 = undefined;
+    u = .{ .unique_len = unique_name.len, .unique = @intFromPtr(&unique_name) };
+    expect(ioctl(fd, R.GET_UNIQUE, &u) == 0 and std.mem.eql(u8, unique_name[0..u.unique_len], "simple-framebuffer.0"), 19);
     var cap: uapi.GetCap = .{ .capability = uapi.CAP.DUMB_BUFFER };
     expect(ioctl(fd, R.GET_CAP, &cap) == 0 and cap.value == 1, 7);
     cap = .{ .capability = uapi.CAP.CRTC_IN_VBLANK_EVENT };
@@ -545,6 +555,7 @@ pub fn main() noreturn {
     const n = lib.read(sys, &text);
     expect(n == 6 and std.mem.eql(u8, text[0..6], "226:0\n"), 241);
     _ = lib.close(sys);
+    sysCard();
 
     // Taken apart: the framebuffer shown removed turns the CRTC off and
     // gives the screen back.
@@ -559,4 +570,65 @@ pub fn main() noreturn {
     // The other stays mapped and its handle open: both go with the
     // process.
     lib.exit(0);
+}
+
+var sys_buf: [256]u8 = undefined;
+
+fn readlinkText(path: [*:0]const u8) []const u8 {
+    const n = lib.syscall(Sys.readlink, @intFromPtr(path), @intFromPtr(&sys_buf), sys_buf.len);
+    return if (lib.isError(n)) "" else sys_buf[0..n];
+}
+
+fn fileText(path: [*:0]const u8) []const u8 {
+    const fd = lib.open(path);
+    if (lib.isError(fd)) return "";
+    defer _ = lib.close(fd);
+    const n = lib.read(fd, &sys_buf);
+    return if (lib.isError(n)) "" else sys_buf[0..n];
+}
+
+/// Whether the directory `dir` lists `name`, as a directory (`d_type` 4)
+/// or a link (10).
+fn lists(dir: [*:0]const u8, name: []const u8, d_type: u8) bool {
+    const fd = lib.syscall(Sys.open, @intFromPtr(dir), abi.O.RDONLY | abi.O.DIRECTORY, 0);
+    if (lib.isError(fd)) return false;
+    defer _ = lib.close(fd);
+    var dents: [1024]u8 align(8) = undefined;
+    while (true) {
+        const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&dents), dents.len);
+        if (lib.isError(n) or n == 0) return false;
+        var at: usize = 0;
+        while (at < n) {
+            const reclen = std.mem.readInt(u16, dents[at + 16 ..][0..2], .little);
+            if (std.mem.eql(u8, std.mem.sliceTo(dents[at + 19 .. at + reclen], 0), name)) return dents[at + 18] == d_type;
+            at += reclen;
+        }
+    }
+}
+
+/// The card in `/sys`, read the way libdrm's `drmGetDevices2` reads it
+/// (`drmNodeIsDRM`: `/sys/dev/char/226:0/device/drm` there;
+/// `get_subsystem_type`: the last name of `device/subsystem`'s target;
+/// `drmParseOFBusInfo`: `MODALIAS` of `device/uevent`;
+/// `drmGetMinorNameForFD`: the card's name in `device/drm`) and udev
+/// does (`/sys/dev/char/226:0` resolved to a directory with `uevent`,
+/// its `subsystem`).
+fn sysCard() void {
+    expect(std.mem.eql(u8, readlinkText("/sys/class/drm/card0"), "../../devices/platform/simple-framebuffer.0/drm/card0"), 242);
+    expect(std.mem.eql(u8, readlinkText("/sys/dev/char/226:0"), "../../devices/platform/simple-framebuffer.0/drm/card0"), 243);
+    var st: abi.Stat = undefined;
+    expect(lib.syscall(Sys.stat, @intFromPtr("/sys/dev/char/226:0/device/drm"), @intFromPtr(&st), 0) == 0 and st.mode & 0o170000 == 0o040000, 244);
+    expect(std.mem.endsWith(u8, readlinkText("/sys/dev/char/226:0/device/subsystem"), "/platform"), 245);
+    expect(std.mem.indexOf(u8, fileText("/sys/dev/char/226:0/device/uevent"), "MODALIAS=platform:simple-framebuffer\n") != null, 246);
+    expect(lists("/sys/dev/char/226:0/device/drm", "card0", 4), 247);
+    expect(std.mem.eql(u8, fileText("/sys/dev/char/226:0/uevent"), "MAJOR=226\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n"), 248);
+    expect(std.mem.endsWith(u8, readlinkText("/sys/class/drm/card0/subsystem"), "/class/drm"), 249);
+    // The connector, named by its type; the class lists both as links.
+    expect(std.mem.eql(u8, fileText("/sys/class/drm/card0-Unknown-1/status"), "connected\n"), 256);
+    expect(std.mem.eql(u8, fileText("/sys/class/drm/card0/card0-Unknown-1/uevent"), "DEVTYPE=drm_connector\n"), 257);
+    expect(lists("/sys/class/drm", "card0", 10) and lists("/sys/class/drm", "card0-Unknown-1", 10), 258);
+    expect(lists("/sys/dev/char", "226:0", 10), 259);
+    // The platform bus has the device and its driver.
+    expect(std.mem.eql(u8, readlinkText("/sys/bus/platform/devices/simple-framebuffer.0"), "../../../devices/platform/simple-framebuffer.0"), 260);
+    expect(lib.syscall(Sys.stat, @intFromPtr("/sys/devices/platform/simple-framebuffer.0/driver/simple-framebuffer.0/drm/card0/dev"), @intFromPtr(&st), 0) == 0, 261);
 }

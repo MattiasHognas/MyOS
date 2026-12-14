@@ -61,6 +61,21 @@
 //! takes the screen from whoever has it (`console.takeForPanic`, from
 //! `seizeConsole`) and draws its report over what was shown.
 //!
+//! The console is the kernel's own, not a client of DRM as Linux's
+//! framebuffer console is of `simpledrm`: so no mode is set until a
+//! program sets one, where on Linux the console has set it by then.
+//!
+//! ## The card in `/sys`
+//!
+//! As Linux lays out `simpledrm`'s on a PC, which is what libdrm's
+//! `drmGetDevices2` and udev go by: the platform device the firmware's
+//! framebuffer is (`/sys/devices/platform/simple-framebuffer.0`), the
+//! card in it and the connector in that, and the links to them from
+//! `/sys/class/drm`, `/sys/dev/char` and `/sys/bus/platform`. The paths
+//! and listings are `kms.sysFind` and `kms.sysNext`, made when the
+//! kernel is built; the files' texts `sysText`; `fs/sysfs.zig` asks
+//! them.
+//!
 //! ## Who holds what
 //!
 //! A buffer (`Gem`) is held by each handle on it and each framebuffer
@@ -82,7 +97,7 @@ const root = @import("root");
 const abi = @import("abi");
 const E = abi.E;
 const uapi = @import("uapi.zig");
-const kms = @import("kms.zig");
+pub const kms = @import("kms.zig");
 const heap = @import("../heap.zig");
 const memfd = @import("../memfd.zig");
 const Mutex = @import("../sync/mutex.zig").Mutex;
@@ -201,46 +216,66 @@ pub fn init(f: *const limine.Framebuffer) void {
     present = true;
 }
 
-/// Whether there is a device (its node, its `/sys/class/drm` entries).
+/// Whether there is a device (its node, its entries in `/sys`).
 pub fn isPresent() bool {
     return present;
 }
 
-/// The screen's size, for `/sys/class/drm`.
+/// The screen's size, for the connector's `modes` in `/sys`.
 pub fn screenSize() kms.Screen {
     return screen;
 }
 
-/// The connector's DPMS state's name, for `/sys/class/drm`.
+/// The connector's DPMS state's name, for its `dpms` in `/sys`.
 pub fn dpmsName() []const u8 {
     lock.lock();
     defer lock.unlock();
     return if (state.dpms == uapi.DPMS.ON) "On" else "Off";
 }
 
-/// Whether the connector is on the CRTC, for `/sys/class/drm`'s
-/// `enabled`.
+/// Whether the connector is on the CRTC, for its `enabled` in `/sys`.
 pub fn enabled() bool {
     lock.lock();
     defer lock.unlock();
     return state.conn_crtc;
 }
 
-/// The text of a file of `/sys/class/drm` (`procfs.sys_tree`'s
-/// argument): DRM's version, the card's device number and its `uevent`,
-/// and its connector's state, as Linux's sysfs has them.
+/// The text of a file of the card's in `/sys` (`kms.SysFile`, by its
+/// number): DRM's version, the card's device number and its `uevent`,
+/// its connector's state, and the platform device's `uevent` and
+/// `modalias`, as Linux's sysfs has them.
 pub fn sysText(which: u8) error{OutOfMemory}![]u8 {
     const a = heap.allocator;
-    return switch (which) {
-        0 => a.dupe(u8, "drm 1.1.0 20060810\n"),
-        1 => std.fmt.allocPrint(a, "{d}:0\n", .{MAJOR}),
-        2 => std.fmt.allocPrint(a, "MAJOR={d}\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n", .{MAJOR}),
-        3 => a.dupe(u8, if (present) "connected\n" else "disconnected\n"),
-        4 => a.dupe(u8, if (enabled()) "enabled\n" else "disabled\n"),
-        5 => std.fmt.allocPrint(a, "{s}\n", .{dpmsName()}),
-        6 => if (present) std.fmt.allocPrint(a, "{d}x{d}\n", .{ screen.width, screen.height }) else a.dupe(u8, ""),
-        else => a.dupe(u8, ""),
+    const file = std.enums.fromInt(kms.SysFile, which) orelse return a.dupe(u8, "");
+    return switch (file) {
+        .version => a.dupe(u8, "drm 1.1.0 20060810\n"),
+        .card_dev => std.fmt.allocPrint(a, "{d}:0\n", .{MAJOR}),
+        .card_uevent => std.fmt.allocPrint(a, "MAJOR={d}\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n", .{MAJOR}),
+        .status => a.dupe(u8, if (present) "connected\n" else "disconnected\n"),
+        .enabled => a.dupe(u8, if (enabled()) "enabled\n" else "disabled\n"),
+        .dpms => std.fmt.allocPrint(a, "{s}\n", .{dpmsName()}),
+        .modes => if (present) std.fmt.allocPrint(a, "{d}x{d}\n", .{ screen.width, screen.height }) else a.dupe(u8, ""),
+        // What the driver core and the platform bus say of the device
+        // (`dev_uevent`, `platform_uevent`): its driver, and the alias
+        // a module for it is found by, which libdrm takes the device's
+        // name from when it has no device tree's (`drmParseOFBusInfo`).
+        .platform_uevent => a.dupe(u8, "DRIVER=" ++ kms.PLATFORM_DRIVER ++ "\nMODALIAS=platform:" ++ kms.PLATFORM_DRIVER ++ "\n"),
+        .platform_modalias => a.dupe(u8, "platform:" ++ kms.PLATFORM_DRIVER ++ "\n"),
+        // A connector has no device number: only its type (`drm_sysfs.c`).
+        .connector_uevent => a.dupe(u8, "DEVTYPE=drm_connector\n"),
     };
+}
+
+/// What `path` is below `/sys` of the card's (`kms.sysFind`); with no
+/// device, only DRM's version.
+pub fn sysFind(path: []const u8) error{NotFound}!?kms.SysNode {
+    return kms.sysFind(path, present);
+}
+
+/// The next of the card's entries of the directory `dir` of `/sys`
+/// (`kms.sysNext`).
+pub fn sysNext(dir: []const u8, at: *u64) ?kms.SysEntry {
+    return kms.sysNext(dir, at, present);
 }
 
 pub const OpenError = error{ NoDevice, OutOfMemory };
@@ -258,6 +293,10 @@ pub fn open(minor: u32) OpenError!*File {
         return error.OutOfMemory;
     };
     master.opened(&f.opener, kcred.capable(&t.cred, .sys_admin));
+    // Of the master there is: named if it is.
+    for (files.items) |o| {
+        if (o != f and o.opener.group == f.opener.group) f.opener.unique = o.opener.unique;
+    }
     return f;
 }
 
@@ -611,7 +650,7 @@ fn call(f: *File, nr: u8, k: [*]u8) ?E {
     const n = uapi.nrOf;
     return switch (nr) {
         n(R.VERSION) => version(as(uapi.Version, k)),
-        n(R.GET_UNIQUE) => unique(as(uapi.Unique, k)),
+        n(R.GET_UNIQUE) => unique(as(uapi.Unique, k), if (f.opener.unique) kms.UNIQUE else ""),
         n(R.GET_MAGIC) => getMagic(f, as(uapi.Auth, k)),
         n(R.AUTH_MAGIC) => authMagic(as(uapi.Auth, k).magic),
         n(R.GET_CAP) => blk: {
@@ -623,7 +662,15 @@ fn call(f: *File, nr: u8, k: [*]u8) ?E {
             const v = as(uapi.SetClientCap, k);
             break :blk f.caps.set(v.capability, v.value, thread.current().comm[0] == 'X');
         },
-        n(R.SET_VERSION) => kms.setVersion(as(uapi.SetVersion, k)),
+        n(R.SET_VERSION) => blk: {
+            var named = false;
+            const e = kms.setVersion(as(uapi.SetVersion, k), &named);
+            // The caller's master is named, in every file of it.
+            if (named) for (files.items) |o| {
+                if (o.opener.group == f.opener.group) o.opener.unique = true;
+            };
+            break :blk e;
+        },
         n(R.SET_MASTER), n(R.DROP_MASTER) => blk: {
             const t = thread.current();
             const pid = if (t.process) |p| p.pid else 0;
@@ -767,9 +814,11 @@ fn version(v: *uapi.Version) ?E {
     return copyField(kms.DRIVER_DESC, &v.desc_len, v.desc);
 }
 
-fn unique(v: *uapi.Unique) ?E {
-    if (v.unique_len >= kms.UNIQUE.len) uaccess.copyToUser(v.unique, kms.UNIQUE) catch return .FAULT;
-    v.unique_len = kms.UNIQUE.len;
+/// `drm_getunique`: the name the caller's master was given, empty until
+/// one was (`kms.Opener.unique`).
+fn unique(v: *uapi.Unique, name: []const u8) ?E {
+    if (v.unique_len >= name.len and name.len != 0) uaccess.copyToUser(v.unique, name) catch return .FAULT;
+    v.unique_len = name.len;
     return null;
 }
 
@@ -897,8 +946,8 @@ fn getConnector(f: *File, v: *uapi.GetConnector) ?E {
     if (v.connector_id != kms.ID.CONNECTOR) return .NOENT;
     if (v.count_encoders >= 1) if (put(u32, v.encoders_ptr, 0, kms.ID.ENCODER)) |e| return e;
     v.count_encoders = 1;
-    v.connector_type = uapi.CONNECTOR_UNKNOWN;
-    v.connector_type_id = 1;
+    v.connector_type = kms.CONNECTOR_TYPE;
+    v.connector_type_id = kms.CONNECTOR_TYPE_ID;
     v.mm_width = kms.millimetres(screen.width);
     v.mm_height = kms.millimetres(screen.height);
     v.subpixel = 0; // `SubPixelUnknown`

@@ -390,6 +390,18 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(userland_list);
 
+    // A picture of the screen held to what libdrm's `modetest` shows
+    // (`tools/screen-check`): the QEMU scenario `modetest`.
+    const screen_check = b.addExecutable(.{
+        .name = "screen-check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/screen-check/main.zig"),
+            .target = tool_target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(screen_check);
+
     // The seed's packages as `.deb` files again (`tools/seed-debs`): what
     // the QEMU scenario `userland` serves in place of Debian's archive.
     const seed_debs = b.addExecutable(.{
@@ -684,6 +696,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "deb", "app/deb.zig" },
         .{ "http_get", "app/http_get.zig" },
         .{ "userland_list", "tools/userland-list/list.zig" },
+        .{ "screen_check", "tools/screen-check/screen.zig" },
         .{ "seed_debs", "tools/seed-debs/debs.zig" },
         .{ "net_peer_served", "tools/net-peer/served.zig" },
         .{ "util", "app/util.zig" },

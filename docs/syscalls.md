@@ -426,9 +426,29 @@ Every other number returns `ENOSYS`.
   shows anything: master dropped or closed, the framebuffer removed);
   a panic is drawn over the picture. PRIME and
   `WAIT_VBLANK` are not there (`ENOSYS`, `EOPNOTSUPP`, as a
-  Linux driver without them). `/sys/class/drm` has `version`, `card0`
-  (`dev`, `uevent`) and `card0-Unknown-1` (`status`, `enabled`,
-  `dpms`, `modes`).
+  Linux driver without them). `GET_UNIQUE` gives the device's name,
+  `simple-framebuffer.0`, only after the master (Linux's `drm_master`,
+  which a file shares with the files opened while it is master) has
+  asked `SET_VERSION` for interface 1.1 or later, and an empty one
+  before, as Linux: libdrm's `drmOpenByName` (`modetest -M simpledrm`)
+  takes a device whose name is set as one that is not free. In `/sys`
+  the card is laid out as Linux lays out simpledrm's on a PC, which is
+  what libdrm's `drmGetDevices2` and udev go by: the platform device
+  `/sys/devices/platform/simple-framebuffer.0` (`uevent` with its
+  driver and `MODALIAS=platform:simple-framebuffer`, `modalias`,
+  `subsystem` -> `bus/platform`, `driver` ->
+  `bus/platform/drivers/simple-framebuffer`), in it `drm/card0`
+  (`dev`, `uevent`, `device`, `subsystem` -> `class/drm`) and in that
+  the connector's `card0-Unknown-1`, named by its type and number as
+  Linux names it (`status`, `enabled`, `dpms`, `modes`, `uevent`,
+  `device`, `subsystem`); links to them in `/sys/class/drm` (beside
+  `version`), `/sys/dev/char/226:0` and `/sys/bus/platform`
+  (`devices`, `drivers/simple-framebuffer`). Unlike Linux's simpledrm,
+  whose framebuffer console is a DRM client that has set the mode by
+  the time a program asks, no mode is set until a program sets one:
+  the console is the kernel's own, so `modetest` lists the CRTC with
+  no framebuffer and no mode, and the encoder and the plane on no
+  CRTC, until then.
   Mode setting is atomic underneath: the plane, the CRTC and the
   connector have one state, `DRM_IOCTL_MODE_ATOMIC` changes it by a
   commit that is checked whole and applied whole or not at all, and

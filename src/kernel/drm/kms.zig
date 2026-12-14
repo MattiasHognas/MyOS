@@ -101,7 +101,7 @@ pub const DRIVER_DATE = "20200625";
 pub const DRIVER_DESC = "DRM driver for simple-framebuffer platform devices";
 pub const DRIVER_MAJOR = 1;
 pub const DRIVER_MINOR = 0;
-pub const UNIQUE = "simple-framebuffer.0";
+pub const UNIQUE = PLATFORM_DEVICE;
 /// The DRM interface version `DRM_IOCTL_SET_VERSION` answers with
 /// (`DRM_IF_MAJOR`, `DRM_IF_MINOR`).
 pub const IF_MAJOR = 1;
@@ -392,27 +392,50 @@ pub const Opener = struct {
     /// Whether it may call what needs authentication: it was opened with
     /// `CAP_SYS_ADMIN`, has been master, or a master authenticated it.
     authenticated: bool = false,
+    /// The master it belongs to (Linux's `file_priv->master`, a
+    /// `drm_master`): one made for it when it became master the first
+    /// time, or that of the file that was master when it was opened.
+    /// What `GET_UNIQUE` answers is that master's (`unique`).
+    group: u64 = 0,
+    /// Whether its master has the device's name (`drm_set_busid`, by a
+    /// `SET_VERSION` of 1.1 or later): until then `GET_UNIQUE` gives an
+    /// empty one, which is how libdrm's `drmOpenByName` (`modetest -M`)
+    /// knows the device for one it may open. Kept the same in every file
+    /// of one master (`drm.zig`).
+    unique: bool = false,
 };
 
 /// Who is master of the device: one open file at a time.
 pub const Master = struct {
     holder: ?u64 = null,
+    /// The holder's master (`Opener.group`), and how many have been made.
+    group: u64 = 0,
+    made: u64 = 0,
 
     pub fn isMaster(m: *const Master, f: *const Opener) bool {
         return m.holder == f.id;
     }
 
+    /// `f` master: with a master of its own if it never was one
+    /// (`drm_new_set_master`), else with the one it had.
     fn become(m: *Master, f: *Opener) void {
+        if (!f.was_master) {
+            m.made += 1;
+            f.group = m.made;
+            f.unique = false;
+        }
         m.holder = f.id;
+        m.group = f.group;
         f.was_master = true;
         f.authenticated = true;
     }
 
     /// A file just opened: master if nobody is (`drm_master_open`), and
-    /// authenticated with `CAP_SYS_ADMIN`.
+    /// authenticated with `CAP_SYS_ADMIN`; else of the master there is
+    /// (whose `unique` the caller gives it).
     pub fn opened(m: *Master, f: *Opener, cap_sys_admin: bool) void {
         f.authenticated = cap_sys_admin;
-        if (m.holder == null) m.become(f);
+        if (m.holder == null) m.become(f) else f.group = m.group;
     }
 
     /// `drm_master_check_perm`: the process that opened a file that has
@@ -702,11 +725,15 @@ pub const ClientCaps = struct {
 
 /// `DRM_IOCTL_SET_VERSION` (`drm_setversion`): `EINVAL` for an interface
 /// or driver version this one is not; `v` then says the versions there
-/// are, either way.
-pub fn setVersion(v: *uapi.SetVersion) ?E {
+/// are, either way. An interface of 1.1 or later asked for gives the
+/// caller's master the device's name (`unique` set true: `drm_set_busid`,
+/// before the driver's version is checked, as on Linux).
+pub fn setVersion(v: *uapi.SetVersion, unique: *bool) ?E {
     var e: ?E = null;
     if (v.drm_di_major != -1) {
-        if (v.drm_di_major != IF_MAJOR or v.drm_di_minor < 0 or v.drm_di_minor > IF_MINOR) e = .INVAL;
+        if (v.drm_di_major != IF_MAJOR or v.drm_di_minor < 0 or v.drm_di_minor > IF_MINOR) {
+            e = .INVAL;
+        } else if (v.drm_di_minor >= 1) unique.* = true;
     }
     if (e == null and v.drm_dd_major != -1) {
         if (v.drm_dd_major != DRIVER_MAJOR or v.drm_dd_minor < 0 or v.drm_dd_minor > DRIVER_MINOR) e = .INVAL;
@@ -1330,4 +1357,214 @@ pub fn lowestFree(used: []const u32, from: u32) u32 {
     var n = from;
     while (std.mem.indexOfScalar(u32, used, n) != null) n += 1;
     return n;
+}
+
+// The card in `/sys`.
+
+/// The connector's type and its number among those of its type, as
+/// `DRM_IOCTL_MODE_GETCONNECTOR` gives them: `simpledrm`'s one connector
+/// is of no known type (`DRM_MODE_CONNECTOR_Unknown`), the first of it.
+pub const CONNECTOR_TYPE: u32 = uapi.CONNECTOR_UNKNOWN;
+pub const CONNECTOR_TYPE_ID: u32 = 1;
+
+/// Linux's names of the connector types (`drm_connector_enum_list`), by
+/// type: what a connector's name begins with.
+const connector_type_names = [_][]const u8{
+    "Unknown", "VGA",    "DVI-I", "DVI-D", "DVI-A",   "Composite", "SVIDEO", "LVDS",      "Component", "DIN", "DP",
+    "HDMI-A",  "HDMI-B", "TV",    "eDP",   "Virtual", "DSI",       "DPI",    "Writeback", "SPI",       "USB",
+};
+
+/// The connector's name, `<type>-<number>` (`drm_connector_init`):
+/// "Unknown-1". Made when the kernel is built, as every name and link
+/// target below: they are asked for deep in a walk's stack, where
+/// formatting one would cost more of it than the rest of the walk.
+pub const CONNECTOR_NAME = connector_type_names[CONNECTOR_TYPE] ++ std.fmt.comptimePrint("-{d}", .{CONNECTOR_TYPE_ID});
+
+/// The files of the card's directories in `/sys`, as Linux's sysfs has
+/// them; their texts are the kernel's (`drm.sysText`, which they number).
+pub const SysFile = enum(u8) {
+    /// `/sys/class/drm/version`: DRM's own version.
+    version = 0,
+    /// The card's (`drm_minor`'s): its device number and its `uevent`.
+    card_dev = 1,
+    card_uevent = 2,
+    /// The connector's (`drm_sysfs.c`'s attributes).
+    status = 3,
+    enabled = 4,
+    dpms = 5,
+    modes = 6,
+    /// The platform device the card is made for, and its connector's
+    /// `uevent`.
+    platform_uevent = 7,
+    platform_modalias = 8,
+    connector_uevent = 9,
+};
+
+/// What a path below `/sys` is, of the card's.
+pub const SysNode = union(enum) {
+    directory,
+    file: SysFile,
+    /// The link's target (the kernel's memory, which stays).
+    link: []const u8,
+};
+
+/// An entry of a listing of one of the card's directories.
+pub const SysEntry = struct {
+    /// The kernel's memory, which stays.
+    name: []const u8,
+    kind: enum { directory, file, link },
+};
+
+/// The platform device of the firmware's framebuffer, as Linux's
+/// `sysfb` makes it on a PC (`simple-framebuffer`, the first: `.0`), and
+/// the driver bound to it (`simpledrm`'s platform driver is named after
+/// the device it takes).
+pub const PLATFORM_DEVICE = "simple-framebuffer.0";
+pub const PLATFORM_DRIVER = "simple-framebuffer";
+
+const CONNECTOR_DIR = "card0-" ++ CONNECTOR_NAME;
+const DEVICE_DIR = "/sys/devices/platform/" ++ PLATFORM_DEVICE;
+const CARD_DIR = DEVICE_DIR ++ "/drm/card0";
+const DRIVER_DIR = "/sys/bus/platform/drivers/" ++ PLATFORM_DRIVER;
+const TO_CARD = "devices/platform/" ++ PLATFORM_DEVICE ++ "/drm/card0";
+
+/// The card's entries below `/sys`, by path, but for its connector's
+/// files (`connector_files`): what each is, a link with its target as
+/// Linux's sysfs makes it.
+const sys_nodes = [_]struct { []const u8, SysNode }{
+    .{ "/sys/class/drm/card0", .{ .link = "../../" ++ TO_CARD } },
+    .{ "/sys/class/drm/" ++ CONNECTOR_DIR, .{ .link = "../../" ++ TO_CARD ++ "/" ++ CONNECTOR_DIR } },
+    .{ "/sys/dev/char/226:0", .{ .link = "../../" ++ TO_CARD } },
+    .{ "/sys/bus/platform/devices/" ++ PLATFORM_DEVICE, .{ .link = "../../../devices/platform/" ++ PLATFORM_DEVICE } },
+    .{ DRIVER_DIR, .directory },
+    .{ DRIVER_DIR ++ "/" ++ PLATFORM_DEVICE, .{ .link = "../../../../devices/platform/" ++ PLATFORM_DEVICE } },
+    .{ DEVICE_DIR, .directory },
+    .{ DEVICE_DIR ++ "/uevent", .{ .file = .platform_uevent } },
+    .{ DEVICE_DIR ++ "/modalias", .{ .file = .platform_modalias } },
+    .{ DEVICE_DIR ++ "/subsystem", .{ .link = "../../../bus/platform" } },
+    .{ DEVICE_DIR ++ "/driver", .{ .link = "../../../bus/platform/drivers/" ++ PLATFORM_DRIVER } },
+    .{ DEVICE_DIR ++ "/drm", .directory },
+    .{ CARD_DIR, .directory },
+    .{ CARD_DIR ++ "/dev", .{ .file = .card_dev } },
+    .{ CARD_DIR ++ "/uevent", .{ .file = .card_uevent } },
+    .{ CARD_DIR ++ "/device", .{ .link = "../../../" ++ PLATFORM_DEVICE } },
+    .{ CARD_DIR ++ "/subsystem", .{ .link = "../../../../../class/drm" } },
+    .{ CARD_DIR ++ "/" ++ CONNECTOR_DIR, .directory },
+    .{ CARD_DIR ++ "/" ++ CONNECTOR_DIR ++ "/device", .{ .link = "../../card0" } },
+    .{ CARD_DIR ++ "/" ++ CONNECTOR_DIR ++ "/subsystem", .{ .link = "../../../../../../class/drm" } },
+};
+
+/// The files of the connector's directory, by name, in a listing's
+/// order (its links after them).
+const connector_files = [_]struct { []const u8, SysFile }{
+    .{ "dpms", .dpms },
+    .{ "enabled", .enabled },
+    .{ "modes", .modes },
+    .{ "status", .status },
+    .{ "uevent", .connector_uevent },
+};
+
+/// What the absolute, normalized `path` is of the card's, as Linux lays
+/// it out for `simpledrm` on a PC: the platform device's directory
+/// (`/sys/devices/platform/simple-framebuffer.0`) with the card's
+/// (`drm/card0`) in it and the connector's in that
+/// (`card0-<connector>`), and the links to them, which are what udev
+/// and libdrm go by: `/sys/class/drm/card0` and
+/// `/sys/class/drm/card0-<connector>`, `/sys/dev/char/226:0`, each
+/// directory's `subsystem` and `device`, and the platform bus's
+/// `devices` and `drivers`. Null if `path` is not the card's (the
+/// caller looks elsewhere: `/sys/class/drm`, `/sys/dev/char` and the
+/// bus's directories themselves are not), `error.NotFound` if it is in
+/// one of the card's directories and names nothing. With no card
+/// (`present` false) nothing is the card's but `/sys/class/drm/version`,
+/// which DRM has without one.
+pub fn sysFind(path: []const u8, present: bool) error{NotFound}!?SysNode {
+    if (same(path, "/sys/class/drm/version")) return .{ .file = .version };
+    if (!present) return null;
+    for (sys_nodes) |n| {
+        if (same(path, n[0])) return n[1];
+    }
+    const in_connector = CARD_DIR ++ "/" ++ CONNECTOR_DIR ++ "/";
+    if (begins(path, in_connector)) {
+        for (connector_files) |f| {
+            if (same(path[in_connector.len..], f[0])) return .{ .file = f[1] };
+        }
+        return error.NotFound;
+    }
+    if (begins(path, DEVICE_DIR ++ "/") or begins(path, DRIVER_DIR ++ "/")) return error.NotFound;
+    return null;
+}
+
+/// The entries of the card's directories, in a listing's order.
+const sys_listings = [_]struct { []const u8, []const SysEntry }{
+    .{ "/sys/dev/char", &.{.{ .name = "226:0", .kind = .link }} },
+    .{ "/sys/devices/platform", &.{.{ .name = PLATFORM_DEVICE, .kind = .directory }} },
+    .{ "/sys/bus/platform/devices", &.{.{ .name = PLATFORM_DEVICE, .kind = .link }} },
+    .{ "/sys/bus/platform/drivers", &.{.{ .name = PLATFORM_DRIVER, .kind = .directory }} },
+    .{ DRIVER_DIR, &.{.{ .name = PLATFORM_DEVICE, .kind = .link }} },
+    .{ DEVICE_DIR, &.{
+        .{ .name = "driver", .kind = .link },
+        .{ .name = "drm", .kind = .directory },
+        .{ .name = "modalias", .kind = .file },
+        .{ .name = "subsystem", .kind = .link },
+        .{ .name = "uevent", .kind = .file },
+    } },
+    .{ DEVICE_DIR ++ "/drm", &.{.{ .name = "card0", .kind = .directory }} },
+    .{ CARD_DIR, &.{
+        .{ .name = CONNECTOR_DIR, .kind = .directory },
+        .{ .name = "dev", .kind = .file },
+        .{ .name = "device", .kind = .link },
+        .{ .name = "subsystem", .kind = .link },
+        .{ .name = "uevent", .kind = .file },
+    } },
+    .{ CARD_DIR ++ "/" ++ CONNECTOR_DIR, &.{
+        .{ .name = "dpms", .kind = .file },
+        .{ .name = "enabled", .kind = .file },
+        .{ .name = "modes", .kind = .file },
+        .{ .name = "status", .kind = .file },
+        .{ .name = "uevent", .kind = .file },
+        .{ .name = "device", .kind = .link },
+        .{ .name = "subsystem", .kind = .link },
+    } },
+};
+
+const class_entries = [_]SysEntry{
+    .{ .name = "version", .kind = .file },
+    .{ .name = "card0", .kind = .link },
+    .{ .name = CONNECTOR_DIR, .kind = .link },
+};
+
+/// The entry at `at.*` of the directory `dir`, of the card's, with `at`
+/// moved past it; null after the last, and for a directory that has
+/// none of the card's. In `/sys/class/drm`, `/sys/dev/char` and the
+/// platform bus's directories the card's entries are among others: the
+/// caller lists those besides.
+pub fn sysNext(dir: []const u8, at: *u64, present: bool) ?SysEntry {
+    const entries: []const SysEntry = blk: {
+        if (same(dir, "/sys/class/drm")) break :blk if (present) &class_entries else class_entries[0..1];
+        if (!present) return null;
+        for (sys_listings) |l| {
+            if (same(dir, l[0])) break :blk l[1];
+        }
+        return null;
+    };
+    if (at.* >= entries.len) return null;
+    defer at.* += 1;
+    return entries[@intCast(at.*)];
+}
+
+/// Whether `a` and `b` are the same bytes. A loop of its own, not
+/// `std.mem.eql`: these names are compared at the bottom of the deepest
+/// path the kernel has (a directory of `/sys` opened: the walk, the
+/// listing, each entry asked what it is), and a Debug build's
+/// `std.mem.eql` takes over a kilobyte of stack there.
+fn same(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+/// Whether `text` begins with `prefix` (`same`).
+fn begins(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and same(text[0..prefix.len], prefix);
 }
