@@ -93,6 +93,7 @@ pub const SIG = struct {
     pub const TTIN = 21;
     pub const TTOU = 22;
     pub const URG = 23;
+    pub const XFSZ = 25;
     pub const WINCH = 28;
 };
 

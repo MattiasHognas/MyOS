@@ -149,10 +149,10 @@ test "dontFork: marked by range, kept through protect, never merged with unmarke
     try r.setDontFork(gpa, 12 * P, 2 * P, true);
     try expectRegions(&r, &.{ .{ 10, 12 }, .{ 12, 14 }, .{ 14, 16 } });
     try expect(r.items()[1].dont_fork and !r.items()[0].dont_fork and !r.items()[2].dont_fork);
-    try expectEqual(Regions.Share.all, r.dontForkIn(12 * P, 14 * P));
-    try expectEqual(Regions.Share.part, r.dontForkIn(11 * P, 13 * P));
-    try expectEqual(Regions.Share.none, r.dontForkIn(10 * P, 12 * P));
-    try expectEqual(Regions.Share.none, r.dontForkIn(0, 10 * P)); // nothing there at all
+    try expectEqual(Regions.Share.all, r.uncopiedIn(12 * P, 14 * P));
+    try expectEqual(Regions.Share.part, r.uncopiedIn(11 * P, 13 * P));
+    try expectEqual(Regions.Share.none, r.uncopiedIn(10 * P, 12 * P));
+    try expectEqual(Regions.Share.none, r.uncopiedIn(0, 10 * P)); // nothing there at all
     // mprotect leaves it as it is.
     try r.protect(gpa, 12 * P, P, ro);
     try expect(r.items()[1].dont_fork and r.items()[2].dont_fork);
@@ -196,6 +196,24 @@ test "locked: marked by range, counted once, kept through protect, cleared for a
     r.unlockAll();
     try expectEqual(@as(u64, 0), r.lockedIn(0, std.math.maxInt(u64)));
     try expectRegions(&r, &.{.{ 10, 16 }});
+}
+
+test "wipeOnFork: marked by range, not copied, kept by dropDontFork" {
+    var r: Regions = .{};
+    defer r.deinit(gpa);
+    try r.add(gpa, 10 * P, 6 * P, Prot.rw, .anon);
+    try r.setWipeOnFork(gpa, 12 * P, 2 * P, true);
+    try expectRegions(&r, &.{ .{ 10, 12 }, .{ 12, 14 }, .{ 14, 16 } });
+    try expect(r.items()[1].wipe_on_fork and !r.items()[0].wipe_on_fork);
+    try expect(r.anyUncopied() and !r.anyDontFork());
+    try expectEqual(Regions.Share.all, r.uncopiedIn(12 * P, 14 * P));
+    try expectEqual(Regions.Share.part, r.uncopiedIn(13 * P, 15 * P));
+    // The child keeps the region: only what DONTFORK marked goes.
+    r.dropDontFork();
+    try expectRegions(&r, &.{ .{ 10, 12 }, .{ 12, 14 }, .{ 14, 16 } });
+    try r.setWipeOnFork(gpa, 12 * P, 2 * P, false);
+    try expectRegions(&r, &.{.{ 10, 16 }});
+    try expect(!r.anyUncopied());
 }
 
 test "dropDontFork leaves the other regions" {

@@ -1,6 +1,6 @@
 //! `/test/vm`: the memory calls a runtime is built on: `mmap`, `munmap`,
-//! `mprotect`, `madvise`, `brk`, and memory that is only there once it is
-//! touched.
+//! `mprotect`, `madvise` (what `fork` copies, what is a hint and what is
+//! refused), `brk`, and memory that is only there once it is touched.
 //!
 //! Without arguments it runs the checks that must succeed and exits with
 //! 0, or with the number of the first failing check. With one argument it
@@ -109,6 +109,103 @@ fn dontFork() void {
     if (third == 0) lib.exit(if (bytes(moved, 1)[0] == 2) 0 else 6);
     expect(waitFor(third) == 0, 129);
     expect(lib.munmap(m, PAGE) == 0 and lib.munmap(m + 2 * PAGE, PAGE) == 0 and lib.munmap(moved, 2 * PAGE) == 0, 130);
+}
+
+/// `MADV_WIPEONFORK` and `MADV_KEEPONFORK`: a child made by `fork` has
+/// the mapping but reads zeroes where the parent's was marked (its own
+/// child too), while the parent keeps its bytes; also inside a 2 MiB
+/// page. `EINVAL` for a file's mapping and a shared one.
+fn wipeOnFork() void {
+    const m = lib.mmap(0, 3 * PAGE, RW, 0);
+    expect(!lib.isError(m), 150);
+    @memset(bytes(m, 3 * PAGE), 0x5A);
+    expect(lib.syscall(Sys.madvise, m + PAGE, PAGE, abi.MADV.WIPEONFORK) == 0, 151);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        if (bytes(m, 1)[0] != 0x5A or bytes(m + 2 * PAGE, 1)[0] != 0x5A) lib.exit(1);
+        if (!allZero(m + PAGE, PAGE)) lib.exit(2);
+        // The child's own memory, to write; marked in it too.
+        bytes(m + PAGE, 1)[0] = 7;
+        const grandchild = lib.syscall(Sys.fork, 0, 0, 0);
+        if (grandchild == 0) lib.exit(if (bytes(m + PAGE, 1)[0] == 0) 0 else 1);
+        lib.exit(if (waitFor(grandchild) == 0 and bytes(m + PAGE, 1)[0] == 7) 0 else 3);
+    }
+    expect(waitFor(child) == 0, 152);
+    expect(bytes(m + PAGE, 1)[0] == 0x5A and bytes(m + 2 * PAGE - 1, 1)[0] == 0x5A, 153);
+    // MADV_KEEPONFORK: a child has the parent's bytes again.
+    expect(lib.syscall(Sys.madvise, m, 3 * PAGE, abi.MADV.KEEPONFORK) == 0, 154);
+    const second = lib.syscall(Sys.fork, 0, 0, 0);
+    if (second == 0) lib.exit(if (bytes(m + PAGE, 1)[0] == 0x5A) 0 else 1);
+    expect(waitFor(second) == 0, 155);
+    expect(lib.munmap(m, 3 * PAGE) == 0, 156);
+
+    // Part of a 2 MiB page: the page is cut, and only the part marked is
+    // empty in the child.
+    const h = lib.mmap(0, 4 * MIB, RW, 0);
+    expect(!lib.isError(h), 157);
+    var at: u64 = 0;
+    while (at < 4 * MIB) : (at += PAGE) bytes(h + at, 1)[0] = 0x33;
+    expect(lib.syscall(Sys.madvise, h + MIB, 2 * PAGE, abi.MADV.WIPEONFORK) == 0, 158);
+    const third = lib.syscall(Sys.fork, 0, 0, 0);
+    if (third == 0) {
+        if (bytes(h + MIB, 1)[0] != 0 or bytes(h + MIB + PAGE, 1)[0] != 0) lib.exit(1);
+        if (bytes(h + MIB - PAGE, 1)[0] != 0x33 or bytes(h + MIB + 2 * PAGE, 1)[0] != 0x33) lib.exit(2);
+        if (bytes(h, 1)[0] != 0x33 or bytes(h + 3 * MIB, 1)[0] != 0x33) lib.exit(3);
+        lib.exit(0);
+    }
+    expect(waitFor(third) == 0, 159);
+    expect(bytes(h + MIB, 1)[0] == 0x33, 160);
+    expect(lib.munmap(h, 4 * MIB) == 0, 161);
+
+    // Not for a file's mapping, nor for shared memory.
+    const file = lib.open("/etc/motd");
+    const fm = lib.syscall6(Sys.mmap, 0, PAGE, RW, MAP.PRIVATE, file, 0);
+    expect(!lib.isError(fm), 162);
+    expect(lib.syscall(Sys.madvise, fm, PAGE, abi.MADV.WIPEONFORK) == lib.err(.INVAL), 163);
+    expect(lib.syscall(Sys.madvise, fm, PAGE, abi.MADV.KEEPONFORK) == lib.err(.INVAL), 164);
+    expect(lib.munmap(fm, PAGE) == 0 and lib.close(file) == 0, 165);
+    const sh = lib.syscall6(Sys.mmap, 0, PAGE, RW, MAP.SHARED | MAP.ANONYMOUS, ~@as(u64, 0), 0);
+    expect(!lib.isError(sh), 166);
+    expect(lib.syscall(Sys.madvise, sh, PAGE, abi.MADV.WIPEONFORK) == lib.err(.INVAL), 167);
+    expect(lib.munmap(sh, PAGE) == 0, 168);
+}
+
+/// The rest of `madvise`'s advice: a hint is taken and changes nothing;
+/// advice Linux does not know, or knows only with a feature MyOS does
+/// not have, is `EINVAL` (before the address is looked at, as there);
+/// the populating advice asks the permission it needs; `MADV_HWPOISON`
+/// is `EINVAL` for a thread with `CAP_SYS_ADMIN` and `EPERM` for one
+/// without.
+fn adviceKinds() void {
+    const m = lib.mmap(0, 2 * PAGE, RW, 0);
+    expect(!lib.isError(m), 170);
+    bytes(m, 1)[0] = 9;
+    const M = abi.MADV;
+    for ([_]u64{ M.NORMAL, M.RANDOM, M.SEQUENTIAL, M.WILLNEED, M.HUGEPAGE, M.NOHUGEPAGE, M.DONTDUMP, M.DODUMP, M.COLD, M.PAGEOUT, M.COLLAPSE }) |hint| {
+        expect(lib.syscall(Sys.madvise, m, 2 * PAGE, hint) == 0, 171);
+    }
+    expect(bytes(m, 1)[0] == 9, 172); // a hint changes nothing
+    for ([_]u64{ 5, 6, 7, 26, 99, 104, 1000, M.MERGEABLE, M.UNMERGEABLE, M.GUARD_INSTALL, M.GUARD_REMOVE }) |unknown| {
+        expect(lib.syscall(Sys.madvise, m, 2 * PAGE, unknown) == lib.err(.INVAL), 173);
+        expect(lib.syscall(Sys.madvise, m + 1, 0, unknown) == lib.err(.INVAL), 174);
+    }
+    expect(lib.syscall(Sys.madvise, m, 2 * PAGE, M.POPULATE_READ) == 0 and lib.syscall(Sys.madvise, m, 2 * PAGE, M.POPULATE_WRITE) == 0, 175);
+    expect(lib.mprotect(m + PAGE, PAGE, PROT.READ) == 0, 176);
+    expect(lib.syscall(Sys.madvise, m, 2 * PAGE, M.POPULATE_WRITE) == lib.err(.INVAL), 177);
+    expect(lib.syscall(Sys.madvise, m, 2 * PAGE, M.POPULATE_READ) == 0, 178);
+    expect(lib.syscall(Sys.madvise, m, PAGE, M.REMOVE) == lib.err(.INVAL), 179); // private memory
+    expect(lib.syscall(Sys.madvise, m, PAGE, M.HWPOISON) == lib.err(.INVAL), 180);
+    expect(lib.syscall(Sys.madvise, m, PAGE, M.SOFT_OFFLINE) == lib.err(.INVAL), 181);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        // Another user: no capabilities left.
+        if (lib.syscall(Sys.setresuid, 65534, 65534, 65534) != 0) lib.exit(1);
+        if (lib.syscall(Sys.madvise, m, PAGE, M.HWPOISON) != lib.err(.PERM)) lib.exit(2);
+        if (lib.syscall(Sys.madvise, m, PAGE, M.SOFT_OFFLINE) != lib.err(.PERM)) lib.exit(3);
+        lib.exit(0);
+    }
+    expect(waitFor(child) == 0, 182);
+    expect(lib.munmap(m, 2 * PAGE) == 0, 183);
 }
 
 pub fn main() noreturn {
@@ -366,6 +463,8 @@ pub fn main() noreturn {
     expect(recurse(512) < 512 * 256, 80); // half a megabyte
 
     dontFork();
+    wipeOnFork();
+    adviceKinds();
 
     lib.exit(0);
 }

@@ -9570,7 +9570,7 @@ fn rqEnder() void {
 /// Writes "abc" to `rq_pipe` once a reader waits on it.
 fn rqPipeWriter() void {
     while (kpipe.waiting(rq_pipe) == 0) timer.sleepTicks(1);
-    _ = kpipe.write(rq_pipe, "abc", false);
+    _ = kpipe.write(rq_pipe, "abc", false, true);
     signalDone(&rq_done, &rq_done_q);
 }
 
@@ -9631,9 +9631,9 @@ pub fn ioRequests() u32 {
     // A waiting writer's bytes are put in by the read that makes room.
     const full = &rq_page;
     @memset(full, 1);
-    if (kpipe.write(rq_pipe, full, true) != .bytes) return 14;
+    if (kpipe.write(rq_pipe, full, true, true) != .bytes) return 14;
     _ = thread.spawn(rqPipeReader, null) catch return 15;
-    switch (kpipe.write(rq_pipe, &(@as([50]u8, @splat(2))), false)) {
+    switch (kpipe.write(rq_pipe, &(@as([50]u8, @splat(2))), false, true)) {
         .bytes => |n| if (n != 50) return 16,
         else => return 17,
     }

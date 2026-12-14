@@ -478,9 +478,11 @@ pub const Process = struct {
     /// (`WCONTINUED`). Under the tree lock.
     stop_report: u32 = 0,
     continued_report: bool = false,
-    /// The limits not enforced (`RLIMIT_STACK`, `RLIMIT_CORE`,
-    /// `RLIMIT_CPU`, ...), by number: kept as the program sets them and
-    /// reported (`Limits` has those that are). Inherited like `limits`.
+    /// The limits `Limits` does not hold, by number: kept as the program
+    /// sets them and reported; some are asked where they apply
+    /// (`RLIMIT_FSIZE` by the writes to files, `RLIMIT_MEMLOCK`,
+    /// `RLIMIT_NICE`, `RLIMIT_RTPRIO`, `RLIMIT_SIGPENDING`), others not at
+    /// all (`RLIMIT_CORE`, `RLIMIT_CPU`, ...). Inherited like `limits`.
     /// The stack is reserved at 8 MiB whatever `RLIMIT_STACK` says; only
     /// what `execve`'s arguments may take goes by it (`syscall.argLimit`).
     other_limits: [abi.RLIMIT.COUNT]abi.RLimit = default_other_limits,
@@ -2340,9 +2342,11 @@ noinline fn copyMemory(parent: *Process, root: u64, mem: *user_memory.UserMemory
             if (mem.regions.list.capacity >= parent.mem.regions.list.items.len) {
                 mem.regions.list.clearRetainingCapacity();
                 mem.regions.list.appendSliceAssumeCapacity(parent.mem.regions.list.items);
-                // What `MADV_DONTFORK` left out is not the child's at all.
-                const leave_out = mem.regions.anyDontFork();
-                if (leave_out) mem.regions.dropDontFork();
+                // What `MADV_DONTFORK` left out is not the child's at all;
+                // what `MADV_WIPEONFORK` marked is, but its pages are not
+                // copied, so the child reads zeroes there.
+                const leave_out = mem.regions.anyUncopied();
+                if (mem.regions.anyDontFork()) mem.regions.dropDontFork();
                 // Locks are the parent's alone (mlock(2): not inherited).
                 mem.regions.unlockAll();
                 mem.regions.holdAll(); // the child's regions hold what the parent's do (memory objects)
@@ -2350,7 +2354,7 @@ noinline fn copyMemory(parent: *Process, root: u64, mem: *user_memory.UserMemory
                 mem.brk_end = parent.mem.brk_end;
                 mem.mmap_top = parent.mem.mmap_top;
                 // (An empty space has nothing mapped already.)
-                const skip: ?vmm.Skip = if (leave_out) .{ .ctx = &parent.mem.regions, .in = user_memory.dontForkIn } else null;
+                const skip: ?vmm.Skip = if (leave_out) .{ .ctx = &parent.mem.regions, .in = user_memory.uncopiedIn } else null;
                 return vmm.copyUserSpace(parent.root, root, skip) catch error.OutOfMemory;
             }
             room = parent.mem.regions.list.items.len + 8;

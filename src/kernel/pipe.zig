@@ -14,7 +14,11 @@
 //!
 //! The buffer is one page: Linux gives a pipe sixteen. A write of up to a
 //! page is atomic (it is not mixed with another writer's bytes), as POSIX
-//! asks for `PIPE_BUF` bytes.
+//! asks for `PIPE_BUF` bytes: the caller copies all of it from the
+//! program first and puts it in with one `write`, which waits for the
+//! room for all of it, or on a non-blocking descriptor puts in all or
+//! nothing. A larger write goes in pieces of a page, which another
+//! writer's may come between.
 //!
 //! One spinlock per pipe (rank `condition`) protects the buffer, the two
 //! counts and the two queues of requests. Bytes never go between the
@@ -214,12 +218,15 @@ pub fn read(p: *Pipe, dst: []u8, nonblock: bool) ReadResult {
     return .{ .bytes = w.req.result };
 }
 
-/// Put `src` in, all of it if it is at most `SIZE` bytes (waiting for the
-/// room), otherwise as much as fits (waiting for some room). `nonblock`
-/// never waits. A write that waits is a request, ended by the reads that
-/// make the room for it (with its bytes put in) or by the last reader's
-/// close (broken).
-pub fn write(p: *Pipe, src: []const u8, nonblock: bool) WriteResult {
+/// Put the first `SIZE` bytes of `src` in (all of it if it is shorter)
+/// as one piece, waiting for the room for all of them. `nonblock` never
+/// waits: with `whole` it puts in all of them or nothing (`again`), as
+/// POSIX asks of a write of up to `PIPE_BUF`; without, as many as fit
+/// (`again` only when there is no room at all), as for a part of a
+/// larger write. A write that waits is a request, ended by the reads
+/// that make the room for it (with its bytes put in) or by the last
+/// reader's close (broken).
+pub fn write(p: *Pipe, src: []const u8, nonblock: bool, whole: bool) WriteResult {
     if (src.len == 0) return .{ .bytes = 0 };
     const need = @min(src.len, SIZE);
     const held = p.lock.acquire();
@@ -230,7 +237,13 @@ pub fn write(p: *Pipe, src: []const u8, nonblock: bool) WriteResult {
         settle(p, .{ .wrote = true });
         return .{ .bytes = need };
     }
-    if (nonblock) return .again;
+    if (nonblock) {
+        if (whole or p.len == SIZE) return .again;
+        const room = SIZE - p.len;
+        put(p, src[0..room]);
+        settle(p, .{ .wrote = true });
+        return .{ .bytes = room };
+    }
     var w = io.Waiter.transfer(0, &.{}, src[0..need]);
     if (!w.waitEnded(&p.write_requests, &p.lock, .signal)) return .killed;
     if (w.req.result == BROKEN) return .broken;
