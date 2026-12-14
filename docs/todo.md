@@ -33,6 +33,7 @@ needed*.
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
+- A second desktop: niri, drawn through Mesa on the CPU (DESK-34)
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
 - Drivers as processes: the way of it, the first one, then the rest (HW-16, HW-17, HW-18)
 - The disks people have (HW-8)
@@ -3159,7 +3160,7 @@ Next free id: TEST-31
 
 ## Desktop
 
-Next free id: DESK-34
+Next free id: DESK-35
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3215,6 +3216,17 @@ them, and a graphical terminal runs.
     up, foot opens in it, text typed through the injected keyboard
     shows in the screen dump as the reference has it, and a second
     window can be opened, moved to and closed.
+- [ ] **DESK-34 niri running**, unmodified, as the second desktop: it
+  draws through OpenGL ES, so it needs what sway and labwc do and Mesa
+  with GBM and EGL under it, on the CPU's renderer first (llvmpipe).
+  Find out first what its display code asks of the kernel beyond dumb
+  buffers (GEM handles, `dma-buf`, a render node), and where niri comes
+  from: Debian's archive if it has a usable one, else built from its
+  source in CI.
+  - *Needs* DESK-6. *Done when*: in QEMU niri comes up, a terminal
+    opens in it, text typed through the injected keyboard shows in the
+    screen dump, and a second window scrolls into view beside the
+    first.
 - [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
   - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
     (GTK3 on X11) show and take keys under the compositor, in a screen

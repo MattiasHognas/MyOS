@@ -1658,6 +1658,11 @@ After a research session held before any graphics work
    over the GSP firmware, Mesa's NVK on top.
 5. **KDE Plasma and GNOME are not a goal**; their programs run as
    programs.
+
+The order of the desktops (2026-12-14): one from Debian first, then
+niri. Where programs come from once Debian is gone (packages of
+MyOS's own and where they are kept, or another source) is open, and
+whether a compositor of MyOS's own is still wanted is decided with it.
 6. **X11 programs only**, through Xwayland; no X11 window managers.
 7. Pseudo-terminals came first (`pty.zig`).
 
