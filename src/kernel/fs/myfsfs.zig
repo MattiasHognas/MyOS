@@ -1287,6 +1287,21 @@ fn keepsFile(fo: *const filemap.FileObject) bool {
 /// inode is freed, and its number may be another file's next): out of
 /// their chain, and no longer kept.
 fn unchainObjects(v: *Volume, ino: u64) void {
+    while (unchainOne(v, ino)) |fo| {
+        // Its pages written and not yet written back will take no room
+        // of the volume's: counted out now, not when the releaser has
+        // let the object go, or the room they stood for would be missing
+        // (to `statfs`, and to a write that needs it) for as long as
+        // that takes. The page cache's lock ranks before the chains', so
+        // it is taken here, on a hold of the object.
+        pagecache.ungroup(&fo.obj);
+        filemap.put(fo);
+    }
+}
+
+/// `unchainObjects` for one object of `ino`, held for the caller; null
+/// when there is none left.
+fn unchainOne(v: *Volume, ino: u64) ?*filemap.FileObject {
     const g = objectGroup(v, ino);
     const held = g.acquire();
     defer g.release(held);
@@ -1301,8 +1316,11 @@ fn unchainObjects(v: *Volume, ino: u64) void {
         // Pages written to it and not yet written back go nowhere now
         // (`objectWrite`): never into the freed inode.
         fo.gone = true;
+        filemap.get(fo);
         uncache(fo);
+        return fo;
     }
+    return null;
 }
 
 /// The files of `ino` are orphans now if its last name went (in a change).

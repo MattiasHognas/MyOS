@@ -1919,6 +1919,7 @@ pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ Out
     t.fs_base = if (args.flags & CLONE.SETTLS != 0) args.tls else bases.fs;
     t.gs_base = bases.gs;
     t.signal_mask = me.signal_mask;
+    t.affinity = thread.affinityOf(me); // as on Linux, a new thread's is its creator's
     inheritCred(t, me); // its creator's users and groups, as on Linux
     t.comm = me.comm; // a new thread has its creator's name, as on Linux
     t.comm_len = me.comm_len;

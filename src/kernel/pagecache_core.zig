@@ -2473,6 +2473,17 @@ pub fn Cache(comptime Env: type) type {
             o.needs_flush = false;
         }
 
+        /// The pages of `o` written and not yet in the object count for
+        /// its group no longer, now or later: the object is of no file
+        /// any more, and they will be thrown away, not written.
+        pub fn ungroup(c: *Self, o: *Object) void {
+            const held = c.env.lock();
+            defer c.env.unlock(held);
+            const g = o.group orelse return;
+            o.group = null;
+            _ = g.fetchSub(o.unwritten.load(.acquire), .release);
+        }
+
         /// Drop the pages `first` to `first + count - 1` of `o` that are
         /// clean and that nobody holds; returns how many. For what was
         /// read through this object only to be kept elsewhere (a file's
