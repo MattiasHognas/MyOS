@@ -1712,6 +1712,17 @@ fn pathDescriptors() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `RLIMIT_FSIZE` from ring 3 (`/test/fsize`): a write cut at the limit,
+/// then `EFBIG` and `SIGXFSZ` (caught, ignored and by default the end),
+/// from every call that writes or grows a file; nothing of it for a pipe,
+/// a socket or a device; nothing left behind in `/tmp`.
+fn fileSizeLimit() TestError!void {
+    const code = helpers.runProgram("/test/fsize") orelse return error.Failed;
+    if (code != 0) report("/test/fsize failed check", code);
+    try check(code == 0);
+    try check(helpers.tmpBlocksUsed() == 0);
+}
+
 /// `/test/perms` on the myfs partition mounted at /mnt: the same rules
 /// where the owners and bits are kept on a disk.
 fn myfsPermissions() TestError!void {
@@ -5939,6 +5950,7 @@ fn runCases() noreturn {
         .{ .name = "a view narrowed by another thread while execve takes a set-user-ID program's IDs: the program built again without them if the view leaves them out by then, with them if it lists them (ring 3)", .func = setidRacedNarrowing },
         .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
         .{ .name = "O_PATH: a descriptor of a name opens nothing, what works on one and what is EBADF, a link itself, no way around a permission, a right or a view (ring 3)", .func = pathDescriptors },
+        .{ .name = "RLIMIT_FSIZE: a write cut at the limit, then EFBIG and SIGXFSZ, from write, pwrite, writev, O_APPEND, sendfile, copy_file_range, truncate, ftruncate and fallocate; not for a pipe, a socket or a device (ring 3)", .func = fileSizeLimit },
         .{ .name = "a path as a program gives it: dots, doubled slashes, .. after a link and across a mount point, a link followed before /., the errors of path_resolution(7), a view not left, paths told plain (ring 3)", .func = pathsAsGiven },
         .{ .name = "what only an owner may do and Debian's protections: O_NOATIME, protected hard links and links, /proc/<pid> owners and maps by the ptrace rule, interpreters refused by permission, at /tmp and on myfs (ring 3)", .func = protections },
         .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
@@ -6000,7 +6012,7 @@ fn runCases() noreturn {
         .{ .name = "CPUs (all online, own per-CPU state, tables and stacks, same setup, timer interrupts)", .func = cpus, .alone = true },
         .{ .name = "speculation barrier after the conditional swapgs at kernel entry", .func = swapgsFences },
         .{ .name = "Linux startup: initial stack, FS and GS base, writev, ioctl, set_tid_address, exit_group", .func = linuxStartup, .fxsave = true },
-        .{ .name = "memory on demand: mmap, munmap, mprotect, madvise, brk, stack growth, faults, the limit", .func = userMemory },
+        .{ .name = "memory on demand: mmap, munmap, mprotect, madvise (DONTFORK, WIPEONFORK, hints and refusals), brk, stack growth, faults, the limit", .func = userMemory },
         .{ .name = "a static musl program built for Linux runs (arguments, environment, printf)", .func = muslHello, .fxsave = true },
         .{ .name = "threads and futexes (clone, own FS base, join, wake counts, timeouts, requeue, how a threaded process ends)", .func = threadsAndFutexes, .fxsave = true },
         .{ .name = "one address space changed from several threads at once (faults racing munmap, mmap, mprotect, fork; ring 3)", .func = addressSpaceRaces },
@@ -6018,7 +6030,7 @@ fn runCases() noreturn {
         .{ .name = "compat: what real programs found missing (int descriptors, /dev/zero, close_range, SIGCHLD on a signalfd; ring 3)", .func = compatAbi },
         .{ .name = "compat: busybox's applets agree with Linux (files, text, archives, shell, processes, loopback network)", .func = compatBusybox },
         .{ .name = "compat: Debian's script and tmux on the pseudo-terminals", .func = compatTerminals },
-        .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends (ring 3)", .func = descriptorsAndPipes },
+        .{ .name = "descriptors: standard streams, dup, pipes that wait, closed ends, a write of up to PIPE_BUF whole among several writers (ring 3)", .func = descriptorsAndPipes },
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
         .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again, a disk written only when not in use (ring 3)", .func = deviceNodes },

@@ -1,5 +1,8 @@
 //! `/test/pipes`: file descriptors that are more than files: the standard
-//! streams, duplicates, and pipes.
+//! streams, duplicates, and pipes: what goes in comes out in order, a
+//! write of up to `PIPE_BUF` from several writers at once is never mixed
+//! with another's, and on a non-blocking descriptor goes in whole or
+//! not at all.
 //!
 //! Without arguments it runs the checks that must succeed and exits with
 //! 0, or with the number of the first failing check. With `blocked` a
@@ -20,6 +23,9 @@ const O = abi.O;
 const POLL = abi.POLL;
 
 const PIPE_SIZE = 4096;
+/// Processes writing records into one pipe at once, and records each.
+const WRITERS = 4;
+const RECORDS = 16;
 const F_DUPFD = 0;
 const F_GETFL = 3;
 const F_SETFL = 4;
@@ -129,6 +135,13 @@ fn readsForEver(from: usize) callconv(.c) u32 {
     var b: [8]u8 = undefined;
     _ = lib.read(from, &b);
     return 0;
+}
+
+/// The status of the child `pid`, once it has ended.
+fn waitFor(pid: u64) u32 {
+    var status: u32 = 0xFFFF;
+    _ = lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, 0, 0, 0);
+    return status;
 }
 
 fn eql(s: [*:0]const u8, want: []const u8) bool {
@@ -270,6 +283,62 @@ pub fn main() noreturn {
     expect(total == big.len and written.load(.acquire) == big.len, 101);
     expect(std.mem.eql(u8, &got, &big), 102);
     expect(lib.close(fd(r[0])) == 0, 103);
+
+    // A write of up to a pipe's size (PIPE_BUF) is never mixed with
+    // another writer's: four processes write records of that size of one
+    // letter each, and every record read is whole.
+    const shared = pipe(0);
+    var writers: [WRITERS]u64 = undefined;
+    for (&writers, 0..) |*w, i| {
+        const pid = lib.syscall(Sys.fork, 0, 0, 0);
+        expect(!lib.isError(pid), 104);
+        if (pid == 0) {
+            _ = lib.close(fd(shared[0]));
+            var rec: [PIPE_SIZE]u8 = undefined;
+            @memset(&rec, @intCast('A' + i));
+            for (0..RECORDS) |_| if (writeAll(fd(shared[1]), &rec) != PIPE_SIZE) lib.exit(1);
+            lib.exit(0);
+        }
+        w.* = pid;
+    }
+    expect(lib.close(fd(shared[1])) == 0, 105);
+    var records: [WRITERS]usize = @splat(0);
+    while (true) {
+        var n: usize = 0;
+        while (n < PIPE_SIZE) {
+            const got_now = lib.read(fd(shared[0]), got[n..PIPE_SIZE]);
+            expect(!lib.isError(got_now), 106);
+            if (got_now == 0) break;
+            n += got_now;
+        }
+        if (n == 0) break; // every writer is done
+        expect(n == PIPE_SIZE, 107);
+        const letter = got[0];
+        expect(letter >= 'A' and letter < 'A' + WRITERS, 108);
+        for (got[0..PIPE_SIZE]) |b| expect(b == letter, 109);
+        records[letter - 'A'] += 1;
+    }
+    for (writers) |w| expect(waitFor(w) == 0, 120);
+    for (records) |n| expect(n == RECORDS, 121);
+    expect(lib.close(fd(shared[0])) == 0, 122);
+
+    // Non-blocking, a write longer than a short one takes the room there
+    // is, and is EAGAIN once there is none; `poll` says it can be written while it has any.
+    const nb = pipe(O.NONBLOCK);
+    expect(writeAll(fd(nb[1]), big[0..10]) == 10, 123);
+    expect(poll(nb[1], POLL.OUT, 0) == POLL.OUT, 124);
+    expect(writeAll(fd(nb[1]), big[0..PIPE_SIZE]) == PIPE_SIZE - 10, 125);
+    expect(poll(nb[1], POLL.OUT, 0) == 0, 126);
+    expect(writeAll(fd(nb[1]), big[0..PIPE_SIZE]) == lib.err(.AGAIN), 131);
+    total = 0;
+    while (total < PIPE_SIZE) {
+        const n = lib.read(fd(nb[0]), got[total..PIPE_SIZE]);
+        expect(!lib.isError(n) and n != 0, 127);
+        total += n;
+    }
+    expect(lib.read(fd(nb[0]), got[0..1]) == lib.err(.AGAIN), 128); // the refused write left nothing
+    expect(std.mem.eql(u8, got[0..10], big[0..10]) and std.mem.eql(u8, got[10..PIPE_SIZE], big[0 .. PIPE_SIZE - 10]), 129);
+    expect(lib.close(fd(nb[0])) == 0 and lib.close(fd(nb[1])) == 0, 130);
 
     // What is refused, and nothing stays open after a failure.
     expect(lib.syscall(Sys.pipe2, 8, 0, 0) == lib.err(.FAULT), 110);

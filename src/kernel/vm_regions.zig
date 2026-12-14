@@ -112,6 +112,11 @@ pub const Region = struct {
     /// Left out of a child made by `fork` (`MADV_DONTFORK`; Linux's
     /// `VM_DONTCOPY`). Kept through `mprotect`, as there.
     dont_fork: bool = false,
+    /// Kept by a child made by `fork`, but empty there: its pages are
+    /// not copied, so the child reads zeroes (`MADV_WIPEONFORK`; Linux's
+    /// `VM_WIPEONFORK`). Only for private anonymous memory. Kept through
+    /// `mprotect` and `mremap`, and by the child, as there.
+    wipe_on_fork: bool = false,
     /// Locked in memory (`mlock`, `MAP_LOCKED`; Linux's `VM_LOCKED`),
     /// counted against `RLIMIT_MEMLOCK`. Kept through `mprotect`; not
     /// given to a child made by `fork`, as there.
@@ -135,7 +140,7 @@ pub const Region = struct {
 
     fn mergeable(a: Region, b: Region) bool {
         // Only anonymous memory: the others are known by their extent.
-        return a.end == b.start and a.kind == .anon and b.kind == .anon and a.prot.eql(b.prot) and a.dont_fork == b.dont_fork and a.locked == b.locked;
+        return a.end == b.start and a.kind == .anon and b.kind == .anon and a.prot.eql(b.prot) and a.dont_fork == b.dont_fork and a.wipe_on_fork == b.wipe_on_fork and a.locked == b.locked;
     }
 };
 
@@ -371,6 +376,14 @@ pub const Regions = struct {
         return self.setFlag("dont_fork", gpa, start, len, on);
     }
 
+    /// Mark `[start, start + len)` as empty in a child made by `fork`, or
+    /// not (`MADV_WIPEONFORK`, `MADV_KEEPONFORK`). All of it must be in
+    /// regions (`error.NotMapped` otherwise, and nothing changes); the
+    /// caller sees that they are private anonymous memory.
+    pub fn setWipeOnFork(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64, on: bool) Error!void {
+        return self.setFlag("wipe_on_fork", gpa, start, len, on);
+    }
+
     /// Mark `[start, start + len)` as locked in memory, or not (`mlock`,
     /// `munlock`). All of it must be in regions (`error.NotMapped`
     /// otherwise, and nothing changes).
@@ -414,17 +427,18 @@ pub const Regions = struct {
         if (any) self.mergeAround(0, self.list.items.len);
     }
 
-    /// How much of `[start, end)` is in regions left out of `fork`.
+    /// How much of a range `fork` does not copy.
     pub const Share = enum { none, all, part };
 
-    /// How much of `[start, end)` is in regions left out of `fork`
-    /// (`MADV_DONTFORK`).
-    pub fn dontForkIn(self: *const Regions, start: u64, end: u64) Share {
+    /// How much of `[start, end)` is in regions whose pages `fork` does
+    /// not copy: left out of the child (`MADV_DONTFORK`) or empty there
+    /// (`MADV_WIPEONFORK`).
+    pub fn uncopiedIn(self: *const Regions, start: u64, end: u64) Share {
         var covered: u64 = 0;
         var i = self.lowerBound(start);
         while (i < self.list.items.len and self.list.items[i].start < end) : (i += 1) {
             const r = self.list.items[i];
-            if (r.dont_fork) covered += @min(r.end, end) - @max(r.start, start);
+            if (r.dont_fork or r.wipe_on_fork) covered += @min(r.end, end) - @max(r.start, start);
         }
         return if (covered == 0) .none else if (covered == end - start) .all else .part;
     }
@@ -432,6 +446,12 @@ pub const Regions = struct {
     /// True if any region is left out of `fork`.
     pub fn anyDontFork(self: *const Regions) bool {
         for (self.list.items) |r| if (r.dont_fork) return true;
+        return false;
+    }
+
+    /// True if any region's pages are not copied by `fork` (`uncopiedIn`).
+    pub fn anyUncopied(self: *const Regions) bool {
+        for (self.list.items) |r| if (r.dont_fork or r.wipe_on_fork) return true;
         return false;
     }
 

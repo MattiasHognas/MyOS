@@ -739,8 +739,11 @@ modelled with each CPU's store buffer (`tests/models/names_grace.zig`,
 Memory is `RLIMIT_DATA` (not `RLIMIT_AS`, which runtimes that reserve
 much would trip over), descendants are `RLIMIT_NPROC`, descriptors
 `RLIMIT_NOFILE`. `RLIMIT_MEMLOCK`, `RLIMIT_NICE` and `RLIMIT_RTPRIO`
-start as Linux's and are enforced with their capabilities. The others
-are kept and reported, not enforced.
+start as Linux's and are enforced with their capabilities.
+`RLIMIT_FSIZE` holds every write and truncation of a regular file, in
+one place for the writes (`sizeLimited`) and one for the truncations
+(`growthLimited`), as Linux's `generic_write_check_limits` and
+`inode_newsize_ok`. The others are kept and reported, not enforced.
 
 ### A pidfd holds a handle of the process, not the process
 

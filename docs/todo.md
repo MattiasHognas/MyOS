@@ -20,7 +20,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- Three promises to programs that were not kept: a pipe's write whole, `madvise` that says no, the file-size limit (IO-24, MEM-22, HARD-7)
 - **Version 0.3: everything before it is on main; the version is ready to set after the three fixes above and some docu work.**
 - Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once, whether `futex_pingpong` compares like with like, and a first read in sequence from the disk (TEST-28, NET-27, TEST-29, IO-23)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -100,28 +99,25 @@ Next free id: IO-26
 
 *Planned*
 
-- [ ] **IO-24 A pipe's write of up to 4096 bytes goes in whole**:
-  `pipeWrite` (`syscall.zig`) copies 256 bytes at a time and calls
-  `kpipe.write` for each piece, so another writer's piece comes in
-  between: two `dd bs=4096` into one pipe come out mixed at 256-byte
-  steps (19315 of 19316 runs of one letter were no multiple of 4096;
-  on Linux none). POSIX promises a write of up to `PIPE_BUF` (4096)
-  is not mixed with another's, and programs that log through a shared
-  pipe depend on it.
-  - *Done when*: a ring-3 case with several writers of 4096-byte
-    records of one letter each reads only whole records, a write of
-    more than a pipe holds still goes in pieces, and `pipe_pingpong`
-    is no slower.
 - [ ] **IO-25 A pipe as large as Linux's, and a `read` that takes what
   is there**: a pipe holds 4096 bytes where Linux's holds 65536, so a
   program that writes 64 KiB before anyone reads waits for ever;
   `F_GETPIPE_SZ` and `F_SETPIPE_SZ` are `EINVAL` and
   `/proc/sys/fs/pipe-max-size` is not there; and one `read` returns at
   most 256 bytes (`pipeRead`'s `CHUNK`) where Linux returns everything
-  in the pipe up to the count. Linux allocates a pipe's pages as they
+  in the pipe up to the count. On a non-blocking descriptor a write of
+  257 to `PIPE_BUF` bytes puts in what fits, where Linux puts in all or
+  nothing: all or nothing needs `poll` to say "can be written" only
+  while a whole page is free, which a pipe of one page is only when
+  empty (tried: `apt`'s methods then never see their pipe writable
+  after a first message, and two cases of the suite fail). A write of 4096 bytes that waits needs the
+  pipe empty, and smaller writes that fit may go in before it for as
+  long as they come. Linux allocates a pipe's pages as they
   are written, so 64 KiB is its limit, not its cost.
   - *Done when*: 65536 bytes are written to a pipe nobody reads without
-    a wait, a `read` of 65536 returns them at once, `F_GETPIPE_SZ`
+    a wait, a write of up to 4096 bytes that may not wait goes in whole
+    or is `EAGAIN`, `poll` says a pipe can be written while 4096 bytes
+    are free, a `read` of 65536 returns them at once, `F_GETPIPE_SZ`
     answers and `F_SETPIPE_SZ` sets within Linux's bounds, an empty
     pipe costs no more memory than today, and `pipe_pingpong` is no
     slower.
@@ -1516,20 +1512,6 @@ Next free id: MEM-25
 
 *Planned*
 
-- [ ] **MEM-22 `madvise` answers `EINVAL` for advice it does not carry
-  out**: every advice but the few it knows is answered 0 and ignored
-  (`user_memory.madvise`), `MADV_WIPEONFORK` among it: a child still
-  reads the parent's bytes. A random number generator asks for it so
-  that a child does not share its state, and learns from `EINVAL`
-  that it must protect itself another way. Linux carries out
-  `MADV_WIPEONFORK` and `MADV_KEEPONFORK` and answers `EINVAL` for
-  advice it does not know; advice that is only a hint (`MADV_NORMAL`,
-  `MADV_RANDOM`, `MADV_SEQUENTIAL`, `MADV_WILLNEED`) may stay ignored.
-  - *Done when*: `MADV_WIPEONFORK` on a private anonymous mapping gives
-    the child zeroes (and `EINVAL` on any other mapping, as on Linux),
-    `MADV_KEEPONFORK` undoes it, an unknown advice and
-    `MADV_HWPOISON` without the capability are refused as on Linux,
-    and a ring-3 case checks each.
 - [ ] **MEM-23 More than 1024 processes below `init`**: a `fork` is
   refused with `EAGAIN` when any ancestor has 1024 descendants
   (`Limits.max_descendants`, `process.zig`), `init` too, and only
@@ -2221,15 +2203,6 @@ Next free id: HARD-8
   before KASLR.
   - *Done when*: two boots put each region at different addresses (a
     scenario compares them), and the suite passes.
-- [ ] **HARD-7 `RLIMIT_FSIZE` is enforced**: the limit is kept and told
-  but nothing asks it: `ulimit -f 8` and a write of 100 KiB writes all
-  of it. On Linux a write, `truncate`, `ftruncate` or `fallocate` that
-  would take a regular file past the limit is cut at it, or is `EFBIG`
-  with `SIGXFSZ` sent when nothing fits.
-  - *Done when*: a ring-3 case with the limit set sees a write cut at
-    the limit, then `EFBIG` and `SIGXFSZ`, the same from `ftruncate`,
-    `truncate` and `fallocate`, and nothing of it for a pipe, a socket
-    or a device.
 - [ ] **HARD-6 Kernel page-table isolation after all?** So that CPUs affected by
   Meltdown can run untrusted programs (they are refused at boot today:
   [decisions](decisions.md#no-kernel-page-table-isolation)). An ISO
@@ -2340,7 +2313,8 @@ Next free id: PROG-60
   `signal.zig` does keep such a signal, so the cause is elsewhere).
   `locktests` (fcntl locks between processes that talk through
   pipes) stops at "try to set a write lock on a write lock", twice of
-  two: to be run again once a pipe's write is whole (IO-24).
+  two: to be run again, a pipe's write of up to 4096 bytes being whole
+  now.
   `starvation` (sched) did not finish in 51 s. With them,
   `epoll_wait16`: one event wakes four waiters where two are
   expected.

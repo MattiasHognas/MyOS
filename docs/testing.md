@@ -791,7 +791,7 @@ Memory:
 
 | Program | What it checks |
 | --- | --- |
-| `vm` | `mmap`, `munmap`, `mprotect`, `madvise`, `brk`, and memory that is only there once it is touched |
+| `vm` | `mmap`, `munmap`, `mprotect`, `madvise` (what `fork` copies, what is a hint and what is refused), `brk`, and memory that is only there once it is touched |
 | `hugepages` | Anonymous memory given 2 MiB pages, and what holds when part of one is unmapped, protected, given back or moved, and across `fork` |
 | `memfd` | `memfd_create`, shared mappings that see each other's writes (one writable, one executable, as the .NET JIT has them), sealing |
 | `shm` | System V shared memory: `shmget`, `shmat`, `shmctl` and their errors, two processes sharing a segment |
@@ -803,13 +803,14 @@ Files, names and filesystems:
 | Program | What it checks |
 | --- | --- |
 | `files` | Directories, the entries of `/proc` and `/dev`, a descriptor table that grows, the answers of a filesystem that cannot be changed; the scheduling calls a runtime makes |
-| `pipes`, `fifo` | The standard streams, duplicates and pipes; FIFOs as Linux has them |
+| `pipes`, `fifo` | The standard streams, duplicates and pipes (a write of up to `PIPE_BUF` whole among several writers, and what fits when it may not wait); FIFOs as Linux has them |
 | `tmp` | A filesystem that can be written, at `/tmp` or at the mount point given (the same body for `/tmp` and a myfs volume): files, directories, renames, a program copied there and run |
 | `myfs`, `myfs_persist` | What only a disk has, on the test disk's myfs volume (`statfs`, `fsync`, many files, large files); the ring-3 half of the `persist` scenario |
 | `fat`, `fatwrite` | The test disk's FAT32 volume walked, and written |
 | `erofs` | The test disk's EROFS volume mounted and walked, compressed files among them |
 | `iostress` | File I/O from eight processes at once on `/tmp`, myfs or FAT32, and over TCP |
 | `flock` | Advisory locks on whole files, shared and exclusive, waiting and not |
+| `fsize` | `RLIMIT_FSIZE`: a write cut at the limit, then `EFBIG` and `SIGXFSZ` (caught, ignored, and by default the end), from every call that writes or grows a regular file; a pipe, a socket and `/dev/null` not held to it |
 | `inotify` | Changes told as Linux tells them: files made, written, renamed (one cookie for both halves), removed |
 | `inodes` | Device and inode numbers over the whole tree ([below](#device-and-inode-numbers)) |
 | `devnodes` | `/dev` as a filesystem of device nodes: a node opens the device of its number wherever it is |

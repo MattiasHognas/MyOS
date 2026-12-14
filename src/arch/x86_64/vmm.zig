@@ -525,8 +525,8 @@ pub fn copyUserSpace(from: u64, to: u64, skip: ?Skip) MapError!usize {
     return taken;
 }
 
-/// Ranges `copyUserSpace` leaves out (`MADV_DONTFORK`): how much of
-/// `[start, end)` is to be left out.
+/// Ranges `copyUserSpace` copies no pages of (`MADV_DONTFORK`,
+/// `MADV_WIPEONFORK`): how much of `[start, end)` is to be left out.
 pub const Skip = struct {
     ctx: *const anyopaque,
     in: *const fn (ctx: *const anyopaque, start: u64, end: u64) Share,

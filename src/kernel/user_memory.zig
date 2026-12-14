@@ -1200,6 +1200,7 @@ pub fn mremap(p: *Process, addr: u64, old_length: u64, new_length: u64, flags: u
             } else p.mem.regions.add(heap.allocator, tail, more, region.prot, .anon) catch |e| return mapError(e);
             // (Exactly the new region: nothing to split, nothing can fail.)
             if (region.dont_fork) p.mem.regions.setDontFork(heap.allocator, tail, more, true) catch {};
+            if (region.wipe_on_fork) p.mem.regions.setWipeOnFork(heap.allocator, tail, more, true) catch {};
             if (region.locked) p.mem.regions.setLocked(heap.allocator, tail, more, true) catch {};
             return addr;
         }
@@ -1228,6 +1229,7 @@ fn moveLocked(p: *Process, region: vm_regions.Region, addr: u64, old_len: u64, n
         p.mem.regions.addBacked(heap.allocator, to, new_len, region.prot, region.kind, b) catch |e| return mapError(e);
     } else p.mem.regions.add(heap.allocator, to, new_len, region.prot, .anon) catch |e| return mapError(e);
     if (region.dont_fork) p.mem.regions.setDontFork(heap.allocator, to, new_len, true) catch {};
+    if (region.wipe_on_fork) p.mem.regions.setWipeOnFork(heap.allocator, to, new_len, true) catch {};
     if (region.locked) p.mem.regions.setLocked(heap.allocator, to, new_len, true) catch {};
 
     // The pages that are there, one by one; on running out of memory (for
@@ -1444,39 +1446,140 @@ pub fn mprotect(p: *Process, addr: u64, length: u64, prot_bits: u64) u64 {
 }
 
 /// For `vmm.copyUserSpace`: how much of `[start, end)` the regions `ctx`
-/// leave out of `fork`.
-pub fn dontForkIn(ctx: *const anyopaque, start: u64, end: u64) vmm.Skip.Share {
+/// keep `fork` from copying (left out of the child, or empty there).
+pub fn uncopiedIn(ctx: *const anyopaque, start: u64, end: u64) vmm.Skip.Share {
     const regions: *const vm_regions.Regions = @ptrCast(@alignCast(ctx));
-    return switch (regions.dontForkIn(start, end)) {
+    return switch (regions.uncopiedIn(start, end)) {
         .none => .none,
         .all => .all,
         .part => .part,
     };
 }
 
-/// `madvise`: `MADV_DONTNEED` and `MADV_FREE` give the pages back (they
-/// read as zeroes when touched again); `MADV_DONTFORK` leaves the range
-/// out of a child made by `fork` (it has nothing there), `MADV_DOFORK`
-/// puts it back; other advice is accepted and ignored, as it may be.
+/// What `madvise` does with an advice: Linux's list of the advice it
+/// knows (`madvise_behavior_valid`), each carried out, taken as the hint
+/// it is, or refused as a Linux built without the feature refuses it.
+const Advice = enum {
+    /// Not advice Linux knows, or a feature MyOS does not have (no KSM,
+    /// no guard regions): `EINVAL`.
+    unknown,
+    /// A hint: 0, nothing done. How memory will be read, that it may be
+    /// paged out (it never is), whether it goes in a core dump (there are
+    /// none), and 2 MiB pages, which anonymous memory gets where they fit
+    /// whatever the hint says.
+    hint,
+    /// `MADV_DONTNEED`, `MADV_FREE`, `MADV_DONTNEED_LOCKED`.
+    give_back,
+    dont_fork,
+    do_fork,
+    wipe_on_fork,
+    keep_on_fork,
+    /// `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE`: pages are made when
+    /// touched and never taken away, so only the permission is asked.
+    populate_read,
+    populate_write,
+    /// `MADV_REMOVE`: frees a shared mapping's file range.
+    remove,
+    /// `MADV_HWPOISON`, `MADV_SOFT_OFFLINE`: for testing memory failure.
+    memory_failure,
+
+    fn of(advice: u64) Advice {
+        const M = abi.MADV;
+        return switch (advice) {
+            M.NORMAL, M.RANDOM, M.SEQUENTIAL, M.WILLNEED => .hint,
+            M.HUGEPAGE, M.NOHUGEPAGE, M.COLLAPSE, M.DONTDUMP, M.DODUMP, M.COLD, M.PAGEOUT => .hint,
+            M.DONTNEED, M.FREE, M.DONTNEED_LOCKED => .give_back,
+            M.DONTFORK => .dont_fork,
+            M.DOFORK => .do_fork,
+            M.WIPEONFORK => .wipe_on_fork,
+            M.KEEPONFORK => .keep_on_fork,
+            M.POPULATE_READ => .populate_read,
+            M.POPULATE_WRITE => .populate_write,
+            M.REMOVE => .remove,
+            M.HWPOISON, M.SOFT_OFFLINE => .memory_failure,
+            else => .unknown,
+        };
+    }
+};
+
+/// `madvise`, in Linux's order of checks: `EINVAL` for advice it does
+/// not know (`Advice`), then for an address not page aligned; a length
+/// of 0 does nothing; `ENOMEM` for a range not all mapped.
+/// `MADV_DONTNEED` and `MADV_FREE` give the pages back (they read as
+/// zeroes when touched again); `MADV_DONTFORK` leaves the range out of a
+/// child made by `fork` (it has nothing there), `MADV_DOFORK` puts it
+/// back; `MADV_WIPEONFORK` makes the range empty in such a child (it
+/// reads zeroes; `EINVAL` unless all of it is private anonymous memory),
+/// `MADV_KEEPONFORK` undoes that. `MADV_HWPOISON` and
+/// `MADV_SOFT_OFFLINE` are `EPERM` without `CAP_SYS_ADMIN` and `EINVAL`
+/// with it (no memory failure to inject).
 pub fn madvise(p: *Process, addr: u64, length: u64, advice: u64) u64 {
+    const what = Advice.of(advice);
+    if (what == .unknown) return abi.err(.INVAL);
     if (addr % PAGE != 0 or length > MAP_MAX) return abi.err(.INVAL);
     if (length == 0) return 0;
     const len = std.mem.alignForward(u64, length, PAGE);
+    if (what == .memory_failure) {
+        return if (kcred.capable(&thread.current().cred, .sys_admin)) abi.err(.INVAL) else abi.err(.PERM);
+    }
     if (!mappable(addr, len)) return abi.err(.NOMEM);
-    if (advice == abi.MADV.DONTNEED or advice == abi.MADV.FREE) return giveBack(p, addr, len);
+    if (what == .give_back) return giveBack(p, addr, len);
     const held = p.mem.lock.acquire();
     defer p.mem.lock.release(held);
     if (!p.mem.regions.isCovered(addr, len)) return abi.err(.NOMEM);
-    switch (advice) {
-        abi.MADV.DONTFORK, abi.MADV.DOFORK => {
+    switch (what) {
+        .dont_fork, .do_fork => {
             // The 2 MiB pages it cuts through first: the copy leaves out
             // whole small pages.
             splitFor(p, addr, addr + len, false) catch return abi.err(.NOMEM);
-            p.mem.regions.setDontFork(heap.allocator, addr, len, advice == abi.MADV.DONTFORK) catch |e| return mapError(e);
+            p.mem.regions.setDontFork(heap.allocator, addr, len, what == .dont_fork) catch |e| return mapError(e);
         },
-        else => {},
+        .wipe_on_fork, .keep_on_fork => {
+            // Linux's: only memory that is the process's own and no file's
+            // (the heap and the stack are such too). Refused whole, before
+            // anything changes.
+            if (!allRegions(p, addr, len, isPrivateAnon)) return abi.err(.INVAL);
+            splitFor(p, addr, addr + len, false) catch return abi.err(.NOMEM);
+            p.mem.regions.setWipeOnFork(heap.allocator, addr, len, what == .wipe_on_fork) catch |e| return mapError(e);
+        },
+        .populate_read => if (!allRegions(p, addr, len, isReadable)) return abi.err(.INVAL),
+        .populate_write => if (!allRegions(p, addr, len, isWritable)) return abi.err(.INVAL),
+        // A shared mapping's range would be punched out of its object,
+        // which none of them can do (Linux's `EOPNOTSUPP` from the
+        // filesystem); for anything else Linux says `EINVAL`.
+        .remove => return if (allRegions(p, addr, len, isShared)) abi.err(.OPNOTSUPP) else abi.err(.INVAL),
+        .hint => {},
+        .unknown, .give_back, .memory_failure => unreachable,
     }
     return 0;
+}
+
+fn isPrivateAnon(r: *const vm_regions.Region) bool {
+    return r.kind == .anon or r.kind == .heap or r.kind == .stack;
+}
+
+fn isReadable(r: *const vm_regions.Region) bool {
+    return r.prot.read;
+}
+
+fn isWritable(r: *const vm_regions.Region) bool {
+    return r.prot.write;
+}
+
+fn isShared(r: *const vm_regions.Region) bool {
+    return r.kind == .shared;
+}
+
+/// Whether every region `[addr, addr + len)` touches passes `ok`. The
+/// range is covered; the lock is held.
+fn allRegions(p: *Process, addr: u64, len: u64, comptime ok: fn (*const vm_regions.Region) bool) bool {
+    var at = addr;
+    while (at < addr + len) {
+        const region = p.mem.regions.find(at).?;
+        if (!ok(&region)) return false;
+        at = region.end;
+    }
+    return true;
 }
 
 /// `MADV_DONTNEED` and `MADV_FREE`: the pages of `[addr, addr + len)` given

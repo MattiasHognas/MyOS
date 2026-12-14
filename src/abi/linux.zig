@@ -883,10 +883,33 @@ pub const MAP = struct {
 
 /// `madvise` advice.
 pub const MADV = struct {
+    pub const NORMAL = 0;
+    pub const RANDOM = 1;
+    pub const SEQUENTIAL = 2;
+    pub const WILLNEED = 3;
     pub const DONTNEED = 4;
     pub const FREE = 8;
+    pub const REMOVE = 9;
     pub const DONTFORK = 10;
     pub const DOFORK = 11;
+    pub const MERGEABLE = 12;
+    pub const UNMERGEABLE = 13;
+    pub const HUGEPAGE = 14;
+    pub const NOHUGEPAGE = 15;
+    pub const DONTDUMP = 16;
+    pub const DODUMP = 17;
+    pub const WIPEONFORK = 18;
+    pub const KEEPONFORK = 19;
+    pub const COLD = 20;
+    pub const PAGEOUT = 21;
+    pub const POPULATE_READ = 22;
+    pub const POPULATE_WRITE = 23;
+    pub const DONTNEED_LOCKED = 24;
+    pub const COLLAPSE = 25;
+    pub const HWPOISON = 100;
+    pub const SOFT_OFFLINE = 101;
+    pub const GUARD_INSTALL = 102;
+    pub const GUARD_REMOVE = 103;
 };
 
 /// Signal numbers go from 1 to this.
@@ -1049,6 +1072,7 @@ pub const RLimit = extern struct {
 pub const RLIM_INFINITY: u64 = ~@as(u64, 0);
 /// Resource-limit numbers (`getrlimit`, `prlimit64`).
 pub const RLIMIT = struct {
+    pub const FSIZE = 1;
     pub const DATA = 2;
     pub const STACK = 3;
     pub const NPROC = 6;

@@ -1831,18 +1831,28 @@ fn pipeRead(of: *OpenFile, ptr: u64, len: u64) u64 {
     }
 }
 
-/// `write` to a pipe: all of it, a piece at a time, waiting for room;
-/// short only if a later piece cannot be read from the program, would
-/// have to wait on a non-blocking descriptor, or finds the reader gone.
+/// `write` to a pipe: all of it, waiting for room. Up to a pipe's size
+/// (`PIPE_BUF`) it goes in as one piece, never mixed with another
+/// writer's bytes; a larger write goes in pieces of that size. It is
+/// short only if a later piece cannot be read from the program, finds
+/// the reader gone, or on a non-blocking descriptor: there up to `CHUNK`
+/// bytes go in whole or not at all (`EAGAIN`), and more takes the room
+/// there is (`EAGAIN` when there is none). A piece is
+/// copied from the program whole before it is put in: up to `CHUNK`
+/// bytes through the stack, more through the heap (`ENOMEM` if there is
+/// none, as Linux's when it has no page for them).
 fn pipeWrite(of: *OpenFile, ptr: u64, len: u64) u64 {
     if (!user_range.valid(ptr, len)) return err(.FAULT);
     const nonblock = nonblocking(of);
     var chunk: [CHUNK]u8 = undefined;
+    const big = len > CHUNK;
+    const buf: []u8 = if (big) heap.allocator.alloc(u8, @intCast(@min(len, kpipe.SIZE))) catch return err(.NOMEM) else &chunk;
+    defer if (big) heap.allocator.free(buf);
     var done: u64 = 0;
     while (done < len) {
-        const part = chunk[0..@intCast(@min(CHUNK, len - done))];
+        const part = buf[0..@intCast(@min(buf.len, len - done))];
         uaccess.copyFromUser(part, ptr + done) catch return if (done == 0) err(.FAULT) else done;
-        switch (kpipe.write(of.pipe, part, nonblock)) {
+        switch (kpipe.write(of.pipe, part, nonblock, !big)) {
             .bytes => |n| done += n,
             .again => return if (done == 0) err(.AGAIN) else done,
             // And SIGPIPE, which ends the program unless it handles or
@@ -1900,19 +1910,22 @@ fn sysPipe(fds_ptr: u64, flags: u64) u64 {
 
 /// `write` and `pwrite64` to a file: at `at`, or (null) at the
 /// descriptor's offset, which moves on, or at the file's end for a
-/// descriptor opened with `O_APPEND`. Short only if the space runs out
-/// or part of the buffer cannot be read; `ENOSPC`, `EFBIG`, `EFAULT` if
+/// descriptor opened with `O_APPEND`. Short only if the space runs out,
+/// part of the buffer cannot be read, or it would go past the caller's
+/// `RLIMIT_FSIZE` (`sizeLimited`); `ENOSPC`, `EFBIG`, `EFAULT` if
 /// nothing could be written.
 ///
 /// Two threads appending through one descriptor at once may write over
 /// each other: the end is looked at and written to in two steps.
-fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
-    if (!user_range.valid(ptr, len)) return err(.FAULT);
-    if (len != 0) if (removePrivs(&of.node)) |e| return e;
+fn fileWrite(of: *OpenFile, ptr: u64, count: u64, at: ?u64) u64 {
+    if (!user_range.valid(ptr, count)) return err(.FAULT);
     var offset = at orelse blk: {
         if (of.append) break :blk vfs.sizeOf(&of.node);
         break :blk open_file.getOffset(of);
     };
+    const len = sizeLimited(of, offset, count);
+    if (abi.isError(len)) return len;
+    if (len != 0) if (removePrivs(&of.node)) |e| return e;
     var chunk: [CHUNK]u8 = undefined;
     const bounce = Bounce.of(&of.node, len, &chunk);
     defer bounce.deinit();
@@ -1938,6 +1951,73 @@ fn fileWrite(of: *OpenFile, ptr: u64, len: u64, at: ?u64) u64 {
     if (at == null) open_file.setOffset(of, offset);
     if (done != 0 and of.path.len != 0) kinotify.notify(of.path, kinotify.IN.MODIFY, 0, false);
     return if (done == 0) failure orelse 0 else done;
+}
+
+/// The calling process's `RLIMIT_FSIZE`, the largest a regular file may
+/// grow by its writes and truncations; null when it has none (the
+/// default), and then nothing more is looked at.
+inline fn fileSizeLimit() ?u64 {
+    const p = thread.current().process orelse return null;
+    const limit = @atomicLoad(u64, &p.other_limits[abi.RLIMIT.FSIZE].cur, .monotonic);
+    return if (limit == abi.RLIM_INFINITY) null else limit;
+}
+
+/// How many of `count` bytes a write at `offset` to the open file `of`
+/// may write under the caller's `RLIMIT_FSIZE` (Linux's
+/// `generic_write_check_limits`): all of them, or those below the
+/// limit; for one that starts at or past it nothing, `EFBIG` with
+/// `SIGXFSZ` sent (`pastSizeLimit`). Only a regular file has the limit
+/// (not a device, nor a file of `/proc`), and a write of nothing never
+/// meets it. What every write to a file asks: `write`, `pwrite64`, their
+/// vector forms, `sendfile` and `copy_file_range`.
+fn sizeLimited(of: *const OpenFile, offset: u64, count: u64) u64 {
+    const limit = fileSizeLimit() orelse return count;
+    if (count == 0 or of.generated != null or devnode.of(&of.node) != null) return count;
+    if (offset >= limit) return pastSizeLimit();
+    return @min(count, limit - offset);
+}
+
+/// Whether the regular file of `node` may be made `length` long under
+/// the caller's `RLIMIT_FSIZE` (Linux's `inode_newsize_ok`): null if
+/// so, as always when it does not grow; else `EFBIG`, `SIGXFSZ` sent.
+/// For `truncate`, `ftruncate` and `fallocate`, before anything changes.
+fn growthLimited(node: *const vfs.Node, length: u64) ?u64 {
+    const limit = fileSizeLimit() orelse return null;
+    if (length <= limit or length <= vfs.sizeOf(node) or devnode.of(node) != null) return null;
+    return pastSizeLimit();
+}
+
+/// `growthLimited` for the file at `path` (as walked, `walked`), for
+/// `truncate`: found only when there is a limit.
+fn growthLimitedAt(path: []const u8, walked: ?*const vfs.Walked, length: u64) ?u64 {
+    if (fileSizeLimit() == null) return null;
+    const node = (if (walked) |w| vfs.lookupWalked(path, w) else vfs.lookup(path)) orelse return null;
+    defer vfs.release(&node);
+    return growthLimited(&node, length);
+}
+
+/// Whether the next buffer of a `writev` or `pwritev` to `fd` (at `at`,
+/// or the descriptor's offset or end) would start at or past the
+/// caller's `RLIMIT_FSIZE`. Linux cuts the whole vector at the limit and
+/// sends no signal when some of it was written; here each buffer is a
+/// write of its own, so the call ends before the one that would meet
+/// the limit and send it.
+fn atSizeLimit(fd: u64, at: ?u64) bool {
+    const limit = fileSizeLimit() orelse return false;
+    const of = getFile(fd) orelse return false;
+    defer putFile(of);
+    if (of.kind != .file or of.generated != null or devnode.of(&of.node) != null) return false;
+    const offset = at orelse if (of.append) vfs.sizeOf(&of.node) else open_file.getOffset(of);
+    return offset >= limit;
+}
+
+/// A file would go past `RLIMIT_FSIZE`: `SIGXFSZ` to the calling thread
+/// (it ends the process unless handled or ignored, as on Linux), and
+/// `EFBIG`.
+noinline fn pastSizeLimit() u64 {
+    const me = thread.current();
+    _ = proc.withThread(me.process.?, me.id, signal.sendThreadLocked, signal.SIG.XFSZ);
+    return err(.FBIG);
 }
 
 /// Before a write to or truncation of the regular file of `node` by the
@@ -1993,6 +2073,7 @@ fn sysFtruncate(fd: u64, length: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .file or !of.writable or length > std.math.maxInt(i64)) return err(.INVAL);
+    if (of.generated == null) if (growthLimited(&of.node, length)) |e| return e;
     if (removePrivs(&of.node)) |e| return e;
     vfs.truncate(&of.node, length) catch |e| return vfsError(e);
     if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.MODIFY, 0, false);
@@ -2199,6 +2280,7 @@ fn truncateTry(path_ptr: u64, length: u64, by_path: bool) u64 {
     var writer: ?*@import("filemap.zig").FileObject = null;
     if (truncateWriter(given.text, &writer)) |e| return e;
     defer if (writer) |fo| @import("filemap.zig").putWriter(fo);
+    if (growthLimitedAt(given.text, answerOf(&given, by_path), length)) |e| return e;
     // (A file of the image: copied to the state first.)
     if (removePrivsAt(given.text, answerOf(&given, by_path))) |e| return e;
     vfs.truncateWalked(given.text, answerOf(&given, by_path), length) catch |e| return changeError(e);
@@ -2820,6 +2902,8 @@ fn sysWritev(fd: u64, iov: u64, count: u64) u64 {
     for (0..count) |i| {
         const v = readIoVec(iov, i) orelse break;
         if (v.len == 0) continue;
+        // Cut at the size limit as one write would be, without the signal.
+        if (done != 0 and atSizeLimit(fd, null)) break;
         const n = sysWrite(fd, v.base, v.len);
         if (abi.isError(n)) return if (done == 0) n else done;
         done += n;
@@ -5492,6 +5576,7 @@ fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
     if (len == 0 or offset > std.math.maxInt(i64) or len > std.math.maxInt(i64)) return err(.INVAL);
     if (mode & ~@as(u64, KEEP_SIZE) != 0) return err(.OPNOTSUPP);
     const end = std.math.add(u64, offset, len) catch return err(.FBIG);
+    if (mode & KEEP_SIZE == 0) if (growthLimited(&of.node, end)) |e| return e;
     if (removePrivs(&of.node)) |e| return e;
     if (mode & KEEP_SIZE != 0) return 0;
     if (end > vfs.sizeOf(&of.node)) vfs.truncate(&of.node, end) catch |e| return vfsError(e);
@@ -5617,14 +5702,16 @@ fn writeKernel(of: *OpenFile, data: []const u8, at: ?u64) u64 {
     switch (of.kind) {
         .file => {
             if (!of.writable) return err(.BADF);
-            if (data.len != 0) if (removePrivs(&of.node)) |e| return e;
             const offset = at orelse if (of.append) vfs.sizeOf(&of.node) else open_file.getOffset(of);
-            const n = vfs.write(&of.node, offset, data) catch |e| return vfsError(e);
+            const len = sizeLimited(of, offset, data.len);
+            if (abi.isError(len)) return len;
+            if (len != 0) if (removePrivs(&of.node)) |e| return e;
+            const n = vfs.write(&of.node, offset, data[0..@intCast(len)]) catch |e| return vfsError(e);
             if (at == null) open_file.setOffset(of, offset + n);
             if (n != 0 and of.path.len != 0) kinotify.notify(of.path, kinotify.IN.MODIFY, 0, false);
             return n;
         },
-        .pipe_write, .pipe_both => return switch (kpipe.write(of.pipe, data, nonblocking(of))) {
+        .pipe_write, .pipe_both => return switch (kpipe.write(of.pipe, data, nonblocking(of), true)) {
             .bytes => |n| n,
             .again => err(.AGAIN),
             .broken => blk: {
@@ -5734,7 +5821,8 @@ fn sysCopyFileRange(in_fd: u64, off_in_ptr: u64, out_fd: u64, off_out_ptr: u64, 
     if (out.append) return err(.BADF);
     var off_in: u64 = if (off_in_ptr != 0) fromUser(u64, off_in_ptr) orelse return err(.FAULT) else open_file.getOffset(in);
     var off_out: u64 = if (off_out_ptr != 0) fromUser(u64, off_out_ptr) orelse return err(.FAULT) else open_file.getOffset(out);
-    const total = @min(len, abi.MAX_RW_COUNT);
+    const total = sizeLimited(out, off_out, @min(len, abi.MAX_RW_COUNT));
+    if (abi.isError(total)) return total;
     if (in.node.ctx == out.node.ctx and in.node.ops == out.node.ops and off_in < off_out + total and off_out < off_in + total) return err(.INVAL);
     if (total != 0) if (removePrivs(&out.node)) |e| return e;
     var chunk: [CHUNK]u8 = undefined;
@@ -7077,6 +7165,7 @@ fn sysPreadv(fd: u64, iov: u64, count: u64, offset: u64, write: bool) u64 {
     for (0..count) |i| {
         const v = readIoVec(iov, i) orelse break;
         if (v.len == 0) continue;
+        if (write and done != 0 and atSizeLimit(fd, offset + done)) break; // as in `writev`
         const n = if (write) sysPwrite(fd, v.base, v.len, offset + done) else sysPread(fd, v.base, v.len, offset + done);
         if (abi.isError(n)) return if (done == 0) n else done;
         done += n;
