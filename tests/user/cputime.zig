@@ -116,11 +116,13 @@ fn sleepMs(ms: u64) u64 {
 
 var sink: u64 = 0;
 
-/// Work in the program, no system call: a few microseconds of it.
+/// Work in the program, no system call: a few microseconds of it. Each
+/// step goes through memory the compiler may not leave out: a sum it
+/// can work out is folded to its value in an optimized build, and the
+/// loops around this were then loops of system calls.
 fn spinABit() void {
-    var x: u64 = 0;
-    for (0..20_000) |i| x +%= i *% 2654435761;
-    @as(*volatile u64, &sink).* = x;
+    const s: *volatile u64 = &sink;
+    for (0..20_000) |i| s.* +%= i *% 2654435761;
 }
 
 /// Loop in the program until `ns` of wall time have passed.
@@ -221,14 +223,18 @@ fn clocks() void {
     var best: u64 = 0;
     var over = false;
     for (0..3) |_| {
+        // The wall time is read around the CPU time, so that it holds all of
+        // it. CPU time is TSC cycles turned into time by the rate measured
+        // at boot, which is not the monotonic clock where the TSC is not
+        // invariant (the HPET's, under TCG): a fiftieth more is allowed.
+        const m0 = mono();
         const p0 = processCpu();
         const t0 = threadCpu();
-        const m0 = mono();
         spinWall(200 * MS);
         const t1 = threadCpu();
         const p1 = processCpu();
         const wall = mono() - m0;
-        if (t1 - t0 > wall or p1 - p0 < t1 - t0) over = true;
+        if (t1 - t0 > wall + wall / 50 or p1 - p0 < t1 - t0) over = true;
         best = @max(best, (t1 - t0) * 100 / wall);
         if (best >= 75) break;
     }
@@ -322,9 +328,19 @@ fn otherThread() void {
 /// User time grows in a loop without system calls, system time in a loop
 /// of them.
 fn userAndSystem() void {
-    const r0 = usage(0);
-    spinWall(300 * MS);
-    const r1 = usage(0);
+    // The division is sampled: a sample may fall on the loop's look at
+    // the clock, and while this runs alone the timer comes every 100 ms,
+    // so one sample weighs a third of the loop. The best of three tries.
+    var r0: Usage = undefined;
+    var r1: Usage = undefined;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        r0 = usage(0);
+        spinWall(300 * MS);
+        r1 = usage(0);
+        const u = r1.user - r0.user;
+        if ((u >= 100 * MS and r1.sys - r0.sys <= u / 4) or tries == 2) break;
+    }
     const user = r1.user - r0.user;
     expect(user >= 100 * MS); // 22
     expect(r1.sys - r0.sys <= user / 4); // 23
@@ -340,7 +356,7 @@ fn userAndSystem() void {
     const a = threadCpu();
     const t = usage(1); // RUSAGE_THREAD
     const b = threadCpu();
-    expect(t.user + t.sys + 1000 >= a and t.user + t.sys <= b); // 25
+    expect(t.user + t.sys + 3000 >= a and t.user + t.sys <= b); // 25: each part cut to the microsecond
 }
 
 /// `times`, `getrusage` and the clock agree.
@@ -349,8 +365,8 @@ fn agreement() void {
     const r = usage(0);
     const t = times();
     const b = processCpu();
-    // The parts add up to the clock's reading (to the microsecond).
-    expect(r.user + r.sys + 1000 >= a and r.user + r.sys <= b); // 26
+    // The parts add up to the clock's reading (each cut to the microsecond).
+    expect(r.user + r.sys + 3000 >= a and r.user + r.sys <= b); // 26
     const ticks: u64 = @intCast(t[0] + t[1]);
     const r_ticks = (r.user + r.sys) / (10 * MS);
     expect(ticks + 2 >= r_ticks and ticks <= r_ticks + 2); // 27: in clock ticks (100 a second)
