@@ -1,0 +1,118 @@
+//! `screen-check`: a picture of the screen, taken by QEMU's `screendump`
+//! (a binary PPM), held to what libdrm's `modetest` shows, made again
+//! from libdrm's rules for the picture's size (`screen.zig`). What the
+//! QEMU scenario `modetest` (`scripts/test-qemu.sh`) checks its pictures
+//! with.
+//!
+//!   screen-check smpte PICTURE      every pixel the SMPTE pattern's
+//!                                   (`modetest -s`)
+//!   screen-check flipping PICTURE   every pixel the SMPTE pattern's or
+//!                                   the plain one's (`modetest -s -v`,
+//!                                   flipping between the two)
+//!   screen-check panic PICTURE FONT the SMPTE pattern with the
+//!                                   console's text drawn over it in
+//!                                   whole cells of the font FONT (a PSF
+//!                                   file, the kernel's
+//!                                   `src/assets/font.psf`), as a panic
+//!                                   draws it; the text is printed, a
+//!                                   line for each row of cells that has
+//!                                   any of it
+//!
+//! Says what it found on standard output; exits with 0 if the picture is
+//! what it should be, 1 if not, 2 for wrong arguments or a file that is
+//! no picture (or no font). Linux only, with the system calls
+//! themselves, as the other tools.
+
+const std = @import("std");
+const linux = std.os.linux;
+const screen = @import("screen.zig");
+
+const gpa = std.heap.page_allocator;
+
+fn out(comptime fmt: []const u8, args: anytype) void {
+    var buf: [1024]u8 = undefined;
+    const line = std.fmt.bufPrint(&buf, "screen-check: " ++ fmt ++ "\n", args) catch return;
+    _ = linux.write(1, line.ptr, line.len);
+}
+
+fn readFile(path: []const u8) ?[]const u8 {
+    var z_buf: [4096]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&z_buf, "{s}", .{path}, 0) catch return null;
+    const rc = linux.open(z, .{ .CLOEXEC = true }, 0);
+    if (@as(isize, @bitCast(rc)) < 0) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var data: std.ArrayList(u8) = .empty;
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const got = linux.read(fd, &buf, buf.len);
+        if (@as(isize, @bitCast(got)) < 0) return null;
+        if (got == 0) break;
+        data.appendSlice(gpa, buf[0..got]) catch return null;
+    }
+    return data.items;
+}
+
+fn picture(path: []const u8) ?screen.Image {
+    const bytes = readFile(path) orelse {
+        out("{s}: cannot be read", .{path});
+        return null;
+    };
+    return screen.parsePpm(bytes) catch |e| {
+        out("{s}: not a picture QEMU's screendump makes ({s})", .{ path, @errorName(e) });
+        return null;
+    };
+}
+
+pub fn main(init: std.process.Init.Minimal) u8 {
+    const argv = init.args.vector;
+    if (argv.len < 3) {
+        out("usage: screen-check smpte|flipping PICTURE, or screen-check panic PICTURE FONT", .{});
+        return 2;
+    }
+    const what = std.mem.span(argv[1]);
+    const path = std.mem.span(argv[2]);
+    if (std.mem.eql(u8, what, "smpte") or std.mem.eql(u8, what, "flipping")) {
+        if (argv.len != 3) return 2;
+        const img = picture(path) orelse return 2;
+        const flipping = what[0] == 'f';
+        const c = screen.compare(img, if (flipping) .flipping else .smpte);
+        if (c.first) |m| {
+            out("{s}: {d}x{d}, {d} pixels not {s}; the first at ({d}, {d}): #{x:0>6}, not #{x:0>6}", .{
+                path, img.width, img.height, c.differ, if (flipping) "the SMPTE pattern's or the plain one's" else "the SMPTE pattern's", m.x, m.y, m.got, m.want,
+            });
+            return 1;
+        }
+        if (flipping) {
+            out("{s}: {d}x{d}, every pixel the SMPTE pattern's or the plain one's ({d} the plain one's)", .{ path, img.width, img.height, c.plain });
+        } else {
+            out("{s}: {d}x{d}, every pixel modetest's SMPTE pattern's", .{ path, img.width, img.height });
+        }
+        return 0;
+    }
+    if (std.mem.eql(u8, what, "panic")) {
+        if (argv.len != 4) return 2;
+        const img = picture(path) orelse return 2;
+        const font_path = std.mem.span(argv[3]);
+        const font = screen.Font.ofPsf(readFile(font_path) orelse "") orelse {
+            out("{s}: not a PSF font of glyphs 8 pixels wide", .{font_path});
+            return 2;
+        };
+        const text = gpa.alloc(u8, (img.width / 8 + 1) * (img.height / font.height)) catch return 2;
+        const o = screen.readCells(img, font, text);
+        out("{s}: {d}x{d}, {d} cells of {d} the SMPTE pattern's, {d} the console's, {d} neither", .{
+            path, img.width, img.height, o.picture, o.cols * o.rows, o.console, o.other,
+        });
+        // The rows with any of the console's text in them.
+        var lines = std.mem.splitScalar(u8, text, '\n');
+        var row: u32 = 0;
+        while (lines.next()) |line| : (row += 1) {
+            const shown = std.mem.trim(u8, line, ". ");
+            if (shown.len == 0) continue;
+            out("row {d}: {s}", .{ row, std.mem.trimEnd(u8, line, ".") });
+        }
+        return if (o.other == 0 and o.picture != 0 and o.console != 0) 0 else 1;
+    }
+    out("unknown check: {s}", .{what});
+    return 2;
+}

@@ -132,6 +132,24 @@
 #          for those where /dev/kvm can be used (MYOS_USERLAND_CPU=max:
 #          the emulator; MYOS_USERLAND_TIMEOUT: a boot's limit in
 #          seconds, 600, and twice that for the boot with the archive)
+#   modetest  libdrm's own `modetest` and `drmdevice` on the display:
+#          one boot of the image with the seed on an empty state volume,
+#          the seed unpacked, then Debian's apt installs libdrm-tests
+#          from the archive the host serves (zig-out/archive/archive.tar
+#          or MYOS_ARCHIVE, as the userland scenario's), `drmdevice`
+#          lists the card with its bus, `modetest` lists the device and
+#          sets the mode with its pattern, and with page flips; then a
+#          panic is forced while it shows the pattern
+#          (session-modetest.txt). QEMU's `screendump` is taken of each
+#          (QMP) and held to the pattern libdrm's rules make for the
+#          screen's size (tools/screen-check): SMPTE, SMPTE or plain while
+#          flipping, and the panic's report read off the SMPTE pattern it
+#          was drawn over. Skipped where there is no seed or no archive,
+#          or under UEFI (MYOS_SEED_REQUIRED=1: a failure without them,
+#          once an archive is pinned; MYOS_USERLAND_APT=0 leaves it out,
+#          saying so, as it leaves out the userland scenario's apt). With
+#          KVM where /dev/kvm can be used (MYOS_USERLAND_CPU=max: the
+#          emulator)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -313,6 +331,10 @@ scenario_args=()
 # The port the usb and input scenarios' QMP socket listens on (set by
 # `boot_scenario`; the host injects through it while the kernel runs).
 usb_qmp_port=""
+# The modetest scenario's: the QMP socket a session's "#screendump" asks
+# QEMU through, and where the pictures go (`screen_dump`).
+screen_qmp_port=""
+screen_dir=""
 # Only the test cases whose name has PART in it, each N times in a row:
 # MYOS_TEST_CASES="PART" or "PART*N" (`caseFilter` in tests/kernel/main.zig),
 # to run a case that fails now and then in a loop. The checks of a whole
@@ -489,7 +511,9 @@ wait_for_prompt() {
 # sent at once and alone: it is for a program that runs, and no prompt
 # comes before it. "#wait N" pauses N seconds (for a program to be
 # running, or to end), "#until TEXT" until the program that runs has said
-# TEXT; "# " lines are comments; \xNN in a line is a control character.
+# TEXT, "#screendump NAME" has QEMU write what the screen shows into
+# NAME.ppm beside the boot's log (`screen_dump`); "# " lines are
+# comments; \xNN in a line is a control character.
 type_session() {
     local line raw="$2" typed_at=0
     while IFS= read -r line; do
@@ -502,6 +526,7 @@ type_session() {
                 local tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
                 while ((tries-- > 0)) && ! tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -aqF -- "${line#\#until }"; do sleep 0.05; done
                 ;;
+            "#screendump "*) screen_dump "${line#\#screendump }" ;;
             "# "* | "#") ;;
             *)
                 if [[ "$line" =~ ^\\x[0-9a-fA-F]{2}$ ]]; then
@@ -901,6 +926,24 @@ qmp_once() {
     [[ "$resp" == *'"return"'* ]]
 }
 
+# Have QEMU write what the screen shows into $screen_dir/$1.ppm (QMP's
+# `screendump`, a binary PPM, through the socket at $screen_qmp_port),
+# and wait until it has: the command answers when the file is written.
+# A failure leaves no file, which the scenario's checks find.
+screen_dump() {
+    local file="$screen_dir/$1.ppm" resp=""
+    [[ -n "$screen_qmp_port" ]] || return 0
+    rm -f "$file"
+    exec 4<>/dev/tcp/127.0.0.1/"$screen_qmp_port" || return 0
+    IFS= read -r -t 5 _greeting <&4 &&
+        printf '{"execute":"qmp_capabilities"}\r\n' >&4 &&
+        IFS= read -r -t 5 _capabilities <&4 &&
+        printf '{"execute":"screendump","arguments":{"filename":"%s"}}\r\n' "$PWD/$file" >&4 &&
+        IFS= read -r -t 30 resp <&4
+    exec 4>&-
+    [[ "$resp" == *'"return"'* ]] || echo "screendump $1: $resp" >&2
+}
+
 # Send one batch of QMP input events, trying until QEMU takes it.
 qmp_event() {
     local port="$1" events="$2" device="${3:-}" tries=0
@@ -1021,6 +1064,42 @@ boot_scenario() {
             boot apt "$apt_cpu" 2 apt tests/shell/session-apt.txt "$out/apt/state.img"
             echo "$status" >"$out/apt/first-status"
             boot apt_reboot "$apt_cpu" 2 apt tests/shell/session-apt-reboot.txt "$out/apt/state.img"
+            ;;
+        # The image with the seed, an empty state volume of its own, the
+        # network, and the archive the host serves (as the userland
+        # scenario's, `net-peer --serve`, its port put into the session):
+        # the seed unpacked, then libdrm's test programs installed
+        # by apt and run on the display, with QMP's socket for the
+        # session's pictures of the screen (`screen_dump`). The test
+        # kernel answers its call about the screen there (`modetest`),
+        # by which the session forces a panic at the end, and holds that
+        # end until the host has its picture.
+        modetest)
+            iso="$out/os-seed.iso"
+            mem=1G
+            local modetest_cpu="${MYOS_USERLAND_CPU:-}"
+            if [[ -z "$modetest_cpu" ]]; then
+                modetest_cpu=max
+                [[ -w /dev/kvm ]] && modetest_cpu=host
+            fi
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-600}"
+            local timeout_s="${MYOS_USERLAND_TIMEOUT:-1200}"
+            local served="$out/modetest/archive" serve_pid port_file="$out/modetest/serve.port"
+            rm -f "$out/modetest/state.img" "$port_file" "$out/modetest/serve.log" "$out/modetest"/*.ppm
+            zig-out/bin/mkgpt --size 1G "$out/modetest/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/modetest/state.img" >/dev/null
+            zig-out/bin/net-peer --serve "$served" "$port_file" "$out/modetest/serve.log" &
+            serve_pid=$!
+            local waited=0
+            while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
+            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-modetest.txt >"$out/modetest/session.txt"
+            screen_qmp_port=$(usb_find_port) || screen_qmp_port=49779
+            screen_dir="$out/modetest"
+            scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off")
+            boot modetest "$modetest_cpu" 2 modetest "$out/modetest/session.txt" "$out/modetest/state.img"
+            screen_qmp_port=""
+            kill "$serve_pid" 2>/dev/null || true
+            wait "$serve_pid" 2>/dev/null || true
             ;;
         # The image alone (no seed), an empty state volume of 1 GiB and
         # the network outside: `userland install debian` as a person
@@ -1256,7 +1335,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | apt | debian | install) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | modetest | apt | debian | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -1293,7 +1372,7 @@ run_scenario() {
     # The image with the seed is made only where there is a seed
     # (scripts/fetch-seed.sh, or MYOS_SEED): skipped without one, unless
     # MYOS_SEED_REQUIRED=1 says it must be there.
-    if [[ ("$scenario" == seed || "$scenario" == apt) && ! -f "$out/os-seed.iso" ]]; then
+    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest) && ! -f "$out/os-seed.iso" ]]; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
             fail "there is no image with the seed ($out/os-seed.iso): run scripts/fetch-seed.sh before packaging"
         else
@@ -1357,6 +1436,38 @@ run_scenario() {
             return
         fi
         sed 's/^/note: /' "$out/userland/list-check.txt"
+    fi
+    # The modetest scenario: Debian's packages come from the archive, as
+    # the userland scenario's apt has them, and are left out the same
+    # ways: under UEFI (the BIOS run has it), on purpose
+    # (MYOS_USERLAND_APT=0), and without an archive, which with
+    # MYOS_SEED_REQUIRED=1 is a failure once one is pinned.
+    if [[ "$scenario" == modetest ]]; then
+        if ((uefi)); then
+            skip "under UEFI (the BIOS run has it)"
+            return
+        fi
+        if [[ "${MYOS_USERLAND_APT:-1}" == 0 ]]; then
+            skip "MYOS_USERLAND_APT=0: Debian's packages from the archive are left out (CI runs it in the ReleaseSafe build's job)"
+            return
+        fi
+        mkdir -p "$out/modetest"
+        rm -rf "$out/modetest/archive"
+        mkdir -p "$out/modetest/archive"
+        if ! make_debian_archive "$out/modetest/archive"; then
+            local pinned
+            pinned="$(grep -v '^#' tools/archive/archive.sha256 | awk 'NF{print $1; exit}')"
+            if [[ "${MYOS_SEED_REQUIRED:-}" == 1 && -n "$pinned" && "$pinned" != none ]]; then
+                fail "there is no archive of Debian's packages for apt (zig-out/archive/archive.tar: scripts/fetch-seed.sh archive fetches it)"
+            else
+                skip "no archive of Debian's own packages (scripts/fetch-seed.sh archive fetches one once it is pinned; MYOS_ARCHIVE names one)"
+            fi
+            return
+        fi
+        if [[ ! -f src/assets/font.psf ]]; then
+            fail "there is no console font to read the panic's text with (src/assets/font.psf: scripts/fetch-font.sh)"
+            return
+        fi
     fi
     if [[ "$scenario" == install && ! -f "$out/os-install.iso" ]]; then
         fail "there is no image to install from ($out/os-install.iso): run scripts/build.sh --package-test"
@@ -1457,6 +1568,75 @@ run_scenario() {
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
+            ;;
+        modetest)
+            # The end is the panic the session forced, held until the
+            # host had its picture.
+            expect_status 3
+            expect_line '^MYOS_SEED_HELD before=1$'
+            expect_line "^seed: Debian's tree is unpacked: "
+            expect_line '^modetest-update=0$'
+            expect_line '^modetest-install=0$'
+            # libdrm's drmGetDevices2 finds the card by /sys, on the
+            # platform bus, named as Linux names simpledrm's device.
+            expect_line '^--- Devices reported 1 ---$'
+            expect_line '^\|   \+-> nodes\[0\] /dev/dri/card0$'
+            expect_line '^\+-> bustype 0002$'
+            expect_line $'^\\|       \\+-> fullname\tsimple-framebuffer$'
+            expect_line '^--- Retrieving device info, for node /dev/dri/card0 ---$'
+            expect_line '^drmdevice=0$'
+            # modetest lists what the device has, then sets the mode.
+            expect_line '^Encoders:$'
+            expect_line $'^34\t0\tnone\t0x00000001\t0x00000001$'
+            expect_line '^Connectors:$'
+            expect_line $'^35\t0\tconnected\tUnknown-1 +\t338x211\t\t1\t34$'
+            expect_line $'^  #0 1280x800 60\\.00 1280 1280 1280 1280 800 800 800 800 61440 flags: ; type: preferred, driver$'
+            expect_line '^CRTCs:$'
+            expect_line '^Planes:$'
+            expect_line '^modetest-list=0$'
+            expect_line '^setting mode [0-9]+x[0-9]+-60\.00Hz on connectors 35, crtc 33$'
+            expect_line '^modetest-set=0$'
+            expect_line '^freq: '
+            expect_line '^modetest-flip=0$'
+            expect_line '^PANIC: forced while DRM shows a picture: 1 DRM files open$'
+            expect_line '^MYOS_HALT_HELD$'
+            # The pictures, held to libdrm's patterns for their size.
+            local shot
+            for shot in smpte:smpte flipping:flipping before-panic:smpte; do
+                if [[ ! -f "$out/modetest/${shot%%:*}.ppm" ]]; then
+                    fail "no picture of the screen: ${shot%%:*}"
+                elif ! zig-out/bin/screen-check "${shot##*:}" "$out/modetest/${shot%%:*}.ppm" >"$out/modetest/${shot%%:*}.txt"; then
+                    fail "the screen is not modetest's pattern: $(cat "$out/modetest/${shot%%:*}.txt")"
+                else
+                    sed 's/^/note: /' "$out/modetest/${shot%%:*}.txt"
+                fi
+            done
+            if [[ ! -f "$out/modetest/panic.ppm" ]]; then
+                fail "no picture of the screen after the panic"
+            elif ! zig-out/bin/screen-check panic "$out/modetest/panic.ppm" src/assets/font.psf >"$out/modetest/panic.txt"; then
+                fail "the panic is not drawn over the pattern in the console's cells: $(head -1 "$out/modetest/panic.txt")"
+            else
+                # The panic's report scrolls over the screen: what is
+                # left on it is the report's last lines, each as the
+                # serial log has it after the panic began (the picture's
+                # cells, '.', and the blanks right of a row's text left
+                # out).
+                local report rows=0 missing=""
+                report="$(sed -n '/^PANIC: forced while DRM shows a picture/,$p' "$log" | sed 's/[ \r]*$//')"
+                while IFS= read -r row; do
+                    row="$(sed -e 's/^screen-check: row [0-9]*: //' -e 's/[ .]*$//' <<<"$row")"
+                    [[ -n "$row" ]] || continue
+                    rows=$((rows + 1))
+                    grep -qxF -- "$row" <<<"$report" || missing="$row"
+                done < <(grep '^screen-check: row ' "$out/modetest/panic.txt")
+                if ((rows < 10)); then
+                    fail "the panic's report is not on the screen: $rows rows of text"
+                elif [[ -n "$missing" ]]; then
+                    fail "a row on the screen is not a line of the panic's report: $missing"
+                else
+                    echo "note: $(head -1 "$out/modetest/panic.txt"), $rows rows of the panic's report"
+                fi
+            fi
             ;;
         panic)
             expect_status 3

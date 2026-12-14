@@ -1,0 +1,40 @@
+# Typed in the "modetest" scenario's boot (scripts/test-qemu.sh), in
+# Debian's shell, once the seed is unpacked onto the empty state volume,
+# with the network up and the archive the host serves (@PORT@): apt
+# installs libdrm's test programs from it, checked by Debian's own
+# signed index, as the userland scenario's apt does. Then, on the
+# display: libdrm's `drmdevice` lists the card (`drmGetDevices2`, by
+# /sys) and gets it again by its node; `modetest` lists the device's objects and properties, sets the mode
+# with its SMPTE pattern (`-s`, the connector and CRTC by their numbers,
+# the mode by the name the connector's `modes` in /sys gives) and holds
+# it until Enter, while the host takes a picture of the screen; then the
+# same with page flips (`-v`); then once more, in the background, and a
+# panic is forced while it shows the pattern (the test kernel's call
+# about the screen, 0x4D5A20, asked through Debian's `perl`, its 7: a
+# panic held until the host has its picture). Each line is typed when
+# the prompt is there.
+echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
+echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
+export APT_CONFIG=/tmp/apt-debian.conf
+apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo modetest-update=$s
+apt-get install -y -qq --no-install-recommends libdrm-tests >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo modetest-install=$s
+drmdevice; echo drmdevice=$?
+modetest -M simpledrm; echo modetest-list=$?
+modetest -M simpledrm -s 35@33:$(cat /sys/class/drm/card0-Unknown-1/modes)
+#until setting mode
+#wait 2
+#screendump smpte
+\x0d
+echo modetest-set=$?
+modetest -M simpledrm -s 35@33:$(cat /sys/class/drm/card0-Unknown-1/modes) -v
+#until freq:
+#screendump flipping
+\x0d
+echo modetest-flip=$?
+sleep 600 | modetest -M simpledrm -s 35@33:$(cat /sys/class/drm/card0-Unknown-1/modes) >/tmp/held.log 2>&1 &
+#wait 3
+#screendump before-panic
+perl -e 'syscall(0x4D5A20, 7, 0, 0)'
+#until MYOS_HALT_HELD
+#screendump panic
+\x0d

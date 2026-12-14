@@ -545,14 +545,52 @@ test "capabilities and SET_VERSION" {
     try expectEqual(0, kms.capability(uapi.CAP.PRIME).?);
     try expectEqual(1, kms.capability(uapi.CAP.CRTC_IN_VBLANK_EVENT).?);
     try expectEqual(null, kms.capability(0x15)); // newer than 6.1
+    var named = false;
     var v: uapi.SetVersion = .{ .drm_di_major = 1, .drm_di_minor = 4, .drm_dd_major = -1, .drm_dd_minor = 0 };
-    try expectEqual(null, kms.setVersion(&v));
+    try expectEqual(null, kms.setVersion(&v, &named));
     try expectEqual(uapi.SetVersion{ .drm_di_major = 1, .drm_di_minor = 4, .drm_dd_major = 1, .drm_dd_minor = 0 }, v);
+    try testing.expect(named); // 1.1 or later: the master is named
+    named = false;
     v = .{ .drm_di_major = 1, .drm_di_minor = 5, .drm_dd_major = -1, .drm_dd_minor = 0 };
-    try expectEqual(E.INVAL, kms.setVersion(&v).?);
+    try expectEqual(E.INVAL, kms.setVersion(&v, &named).?);
     try expectEqual(1, v.drm_dd_major); // said all the same
+    try testing.expect(!named);
     v = .{ .drm_di_major = -1, .drm_di_minor = 0, .drm_dd_major = 2, .drm_dd_minor = 0 };
-    try expectEqual(E.INVAL, kms.setVersion(&v).?);
+    try expectEqual(E.INVAL, kms.setVersion(&v, &named).?);
+    try testing.expect(!named);
+    // 1.0 names nothing; 1.1 with a driver version that is not this
+    // one's still does, as on Linux, and is refused.
+    v = .{ .drm_di_major = 1, .drm_di_minor = 0, .drm_dd_major = -1, .drm_dd_minor = 0 };
+    try expectEqual(null, kms.setVersion(&v, &named));
+    try testing.expect(!named);
+    v = .{ .drm_di_major = 1, .drm_di_minor = 1, .drm_dd_major = 2, .drm_dd_minor = 0 };
+    try expectEqual(E.INVAL, kms.setVersion(&v, &named).?);
+    try testing.expect(named);
+}
+
+test "DRM master: the master a file belongs to, whose name GET_UNIQUE gives" {
+    var m: kms.Master = .{};
+    var a: kms.Opener = .{ .id = 1, .pid = 10 };
+    var b: kms.Opener = .{ .id = 2, .pid = 20 };
+    m.opened(&a, false);
+    m.opened(&b, false);
+    // Opened while a is master: of a's master.
+    try testing.expect(a.group != 0 and b.group == a.group);
+    // Master dropped, and taken by b, which never was: a master of its
+    // own, not yet named.
+    a.unique = true;
+    b.unique = true;
+    try expectEqual(null, m.drop(&a, 10, false));
+    try expectEqual(null, m.set(&b, 20, true));
+    try testing.expect(b.group != a.group and !b.unique);
+    var c: kms.Opener = .{ .id = 3, .pid = 30 };
+    m.opened(&c, false);
+    try expectEqual(b.group, c.group);
+    // b gives it up and a takes it back: a's own again, with its name.
+    try expectEqual(null, m.drop(&b, 20, false));
+    try expectEqual(null, m.set(&a, 10, false));
+    try testing.expect(a.group == 1 and a.unique);
+    try expectEqual(a.group, m.group);
 }
 
 test "the events of a file: in order, 4096 bytes of them, one put back first" {
@@ -1410,4 +1448,98 @@ test "source and screen rectangles at their bounds" {
     try expectEqual(null, kms.checkCrtcCoords(-2147483648, -2147483648, 0x7FFF_FFFF, 0x7FFF_FFFF));
     try expectEqual(E.RANGE, kms.checkCrtcCoords(1, 0, 0x7FFF_FFFF, 0).?);
     try expectEqual(E.RANGE, kms.checkCrtcCoords(0, 0, 0, 0x8000_0000).?);
+}
+
+test "the card's paths in /sys, as Linux lays them out for simpledrm" {
+    const S = std.testing;
+    try S.expectEqualStrings("Unknown-1", kms.CONNECTOR_NAME);
+    // The links udev and libdrm go by.
+    try S.expectEqualStrings("../../devices/platform/simple-framebuffer.0/drm/card0", (try kms.sysFind("/sys/class/drm/card0", true)).?.link);
+    try S.expectEqualStrings("../../devices/platform/simple-framebuffer.0/drm/card0/card0-Unknown-1", (try kms.sysFind("/sys/class/drm/card0-Unknown-1", true)).?.link);
+    try S.expectEqualStrings("../../devices/platform/simple-framebuffer.0/drm/card0", (try kms.sysFind("/sys/dev/char/226:0", true)).?.link);
+    try S.expectEqualStrings("../../../simple-framebuffer.0", (try kms.sysFind("/sys/devices/platform/simple-framebuffer.0/drm/card0/device", true)).?.link);
+    try S.expectEqualStrings("../../../../../class/drm", (try kms.sysFind("/sys/devices/platform/simple-framebuffer.0/drm/card0/subsystem", true)).?.link);
+    try S.expectEqualStrings("../../card0", (try kms.sysFind("/sys/devices/platform/simple-framebuffer.0/drm/card0/card0-Unknown-1/device", true)).?.link);
+    try S.expectEqualStrings("../../../../../../class/drm", (try kms.sysFind("/sys/devices/platform/simple-framebuffer.0/drm/card0/card0-Unknown-1/subsystem", true)).?.link);
+    // libdrm's bus type is the last name of the device's `subsystem`
+    // link ("/platform"), and `drmNodeIsDRM` is whether the device has
+    // `drm`.
+    try S.expectEqualStrings("../../../bus/platform", (try kms.sysFind("/sys/devices/platform/simple-framebuffer.0/subsystem", true)).?.link);
+    try S.expectEqualStrings("../../../bus/platform/drivers/simple-framebuffer", (try kms.sysFind("/sys/devices/platform/simple-framebuffer.0/driver", true)).?.link);
+    try expectEqual(kms.SysNode.directory, (try kms.sysFind("/sys/devices/platform/simple-framebuffer.0/drm", true)).?);
+    try S.expectEqualStrings("../../../devices/platform/simple-framebuffer.0", (try kms.sysFind("/sys/bus/platform/devices/simple-framebuffer.0", true)).?.link);
+    try S.expectEqualStrings("../../../../devices/platform/simple-framebuffer.0", (try kms.sysFind("/sys/bus/platform/drivers/simple-framebuffer/simple-framebuffer.0", true)).?.link);
+    // The directories and files.
+    const D = "/sys/devices/platform/simple-framebuffer.0";
+    try expectEqual(kms.SysNode.directory, (try kms.sysFind(D, true)).?);
+    try expectEqual(kms.SysNode.directory, (try kms.sysFind(D ++ "/drm/card0", true)).?);
+    try expectEqual(kms.SysNode.directory, (try kms.sysFind(D ++ "/drm/card0/card0-Unknown-1", true)).?);
+    try expectEqual(kms.SysNode.directory, (try kms.sysFind("/sys/bus/platform/drivers/simple-framebuffer", true)).?);
+    try expectEqual(kms.SysFile.platform_uevent, (try kms.sysFind(D ++ "/uevent", true)).?.file);
+    try expectEqual(kms.SysFile.platform_modalias, (try kms.sysFind(D ++ "/modalias", true)).?.file);
+    try expectEqual(kms.SysFile.card_dev, (try kms.sysFind(D ++ "/drm/card0/dev", true)).?.file);
+    try expectEqual(kms.SysFile.card_uevent, (try kms.sysFind(D ++ "/drm/card0/uevent", true)).?.file);
+    try expectEqual(kms.SysFile.status, (try kms.sysFind(D ++ "/drm/card0/card0-Unknown-1/status", true)).?.file);
+    try expectEqual(kms.SysFile.modes, (try kms.sysFind(D ++ "/drm/card0/card0-Unknown-1/modes", true)).?.file);
+    try expectEqual(kms.SysFile.connector_uevent, (try kms.sysFind(D ++ "/drm/card0/card0-Unknown-1/uevent", true)).?.file);
+    try expectEqual(kms.SysFile.version, (try kms.sysFind("/sys/class/drm/version", true)).?.file);
+    // Not the card's: the caller looks elsewhere.
+    for ([_][]const u8{ "/sys/class/drm", "/sys/dev/char", "/sys/dev/char/13:64", "/sys/devices/platform", "/sys/bus/platform/drivers", "/sys/class/drm/card1", "/sys/block/nvme0n1" }) |p|
+        try expectEqual(@as(?kms.SysNode, null), try kms.sysFind(p, true));
+    // The card's, naming nothing.
+    for ([_][]const u8{ D ++ "/drm/card1", D ++ "/power", D ++ "/drm/card0/card0-VGA-1", D ++ "/drm/card0/card0-Unknown-1/edid/x", D ++ "/drm/card0/card0-Unknown-1/x", "/sys/bus/platform/drivers/simple-framebuffer/bind" }) |p|
+        try std.testing.expectError(error.NotFound, kms.sysFind(p, true));
+    // With no card, DRM's version alone.
+    try expectEqual(kms.SysFile.version, (try kms.sysFind("/sys/class/drm/version", false)).?.file);
+    for ([_][]const u8{ "/sys/class/drm/card0", "/sys/dev/char/226:0", D, D ++ "/uevent", "/sys/bus/platform/devices/simple-framebuffer.0" }) |p|
+        try expectEqual(@as(?kms.SysNode, null), try kms.sysFind(p, false));
+}
+
+fn sysListing(dir: []const u8, present: bool, out: []u8) []const u8 {
+    var at: u64 = 0;
+    var n: usize = 0;
+    while (kms.sysNext(dir, &at, present)) |e| {
+        const s = std.fmt.bufPrint(out[n..], "{s}{s} ", .{ e.name, switch (e.kind) {
+            .directory => "/",
+            .link => "@",
+            .file => "",
+        } }) catch unreachable;
+        n += s.len;
+    }
+    return out[0..n];
+}
+
+test "the card's directories in /sys listed" {
+    var buf: [256]u8 = undefined;
+    const S = std.testing;
+    const D = "/sys/devices/platform/simple-framebuffer.0";
+    try S.expectEqualStrings("version card0@ card0-Unknown-1@ ", sysListing("/sys/class/drm", true, &buf));
+    try S.expectEqualStrings("226:0@ ", sysListing("/sys/dev/char", true, &buf));
+    try S.expectEqualStrings("simple-framebuffer.0/ ", sysListing("/sys/devices/platform", true, &buf));
+    try S.expectEqualStrings("driver@ drm/ modalias subsystem@ uevent ", sysListing(D, true, &buf));
+    try S.expectEqualStrings("card0/ ", sysListing(D ++ "/drm", true, &buf));
+    try S.expectEqualStrings("card0-Unknown-1/ dev device@ subsystem@ uevent ", sysListing(D ++ "/drm/card0", true, &buf));
+    try S.expectEqualStrings("dpms enabled modes status uevent device@ subsystem@ ", sysListing(D ++ "/drm/card0/card0-Unknown-1", true, &buf));
+    try S.expectEqualStrings("simple-framebuffer.0@ ", sysListing("/sys/bus/platform/devices", true, &buf));
+    try S.expectEqualStrings("simple-framebuffer/ ", sysListing("/sys/bus/platform/drivers", true, &buf));
+    try S.expectEqualStrings("simple-framebuffer.0@ ", sysListing("/sys/bus/platform/drivers/simple-framebuffer", true, &buf));
+    // Every entry listed is found, as what it was listed as.
+    for ([_][]const u8{ "/sys/class/drm", "/sys/dev/char", "/sys/devices/platform", D, D ++ "/drm", D ++ "/drm/card0", D ++ "/drm/card0/card0-Unknown-1", "/sys/bus/platform/devices", "/sys/bus/platform/drivers", "/sys/bus/platform/drivers/simple-framebuffer" }) |dir| {
+        var at: u64 = 0;
+        while (kms.sysNext(dir, &at, true)) |e| {
+            var path_buf: [128]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, e.name });
+            const node = (try kms.sysFind(path, true)).?;
+            try expectEqual(@as(@TypeOf(e.kind), switch (node) {
+                .directory => .directory,
+                .file => .file,
+                .link => .link,
+            }), e.kind);
+        }
+    }
+    // With no card, DRM's version alone.
+    try S.expectEqualStrings("version ", sysListing("/sys/class/drm", false, &buf));
+    try S.expectEqualStrings("", sysListing("/sys/dev/char", false, &buf));
+    try S.expectEqualStrings("", sysListing(D, false, &buf));
+    try S.expectEqualStrings("", sysListing("/sys/block", true, &buf));
 }

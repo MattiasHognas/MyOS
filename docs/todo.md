@@ -23,9 +23,9 @@ needed*.
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-56, FS-57, FS-130)
 - Linux's credentials, whole and enforced (VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-28, VIEW-31, VIEW-13)
-- The desktop's groundwork (DESK-32, DESK-29)
+- The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
-- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
+- A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
@@ -474,6 +474,15 @@ Next free id: FS-135
   tests of FS-57's directories' half hold), and `native_lookup` as user
   1000 beside a loop of `chmod` on another volume is measured before
   and after.
+- [ ] **FS-129 A path that ends in `/.` after a link**: `lstat` of
+  `link/.` gives the link itself, as if the path were `link`: the path
+  is made plain before the walk, and the `.` with it, so the link is
+  its last part and not followed. Linux follows it (only the last part
+  is left as it is) and gives the directory: `ls -la` of
+  `/sys/dev/char/226:0/` lists its `.` as a link (2026-12-14). A path
+  that ends in `/` is already walked so.
+  - *Done when*: `lstat`, `stat` and `open(O_NOFOLLOW)` of `link/.`
+    for a link to a directory are the directory's, from ring 3.
 
 - [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
   parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
@@ -1840,10 +1849,32 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-46
+Next free id: PROG-47
 
 *Planned*
 
+- [ ] **PROG-46 `O_PATH`**: `open` takes the flag and does nothing with
+  it, so an `O_PATH` open is a real one (a device's own open, the file's
+  rights asked for reading), and with `O_NOFOLLOW` of a symbolic link it
+  fails with `ELOOP` where Linux gives a descriptor of the link itself.
+  systemd's `chase()`, which every path of `sd-device` goes through,
+  opens each part of a path that way and asks `fstat` whether it is a
+  link: so `udevadm info /dev/dri/card0` says "No such device" (debug:
+  "Failed to get target of '/sys/dev/char/226:0': Too many levels of
+  symbolic links", 2026-12-14), though `/sys` has the card as Linux
+  lays it out for simpledrm and libdrm's `drmdevice` finds it there.
+  Linux's descriptor: no open of the file itself and no rights on it
+  but search on the directories above; `close`, `fstat`, `fstatfs`,
+  `dup`, `fcntl(F_GETFL)`, `fchdir` for a directory, `*at` calls from it
+  and `readlinkat(fd, "")` for a link work, `read`, `write`, `ioctl`
+  and `mmap` give `EBADF`.
+  - *Done when*: `O_PATH` opens of a file without read rights, of a
+    device (not opening it: DRM's first open is no master) and with
+    `O_NOFOLLOW` of a link behave as Linux's from ring 3, and
+    `udevadm info /dev/dri/card0` (udev in the archive's list then, with
+    `libkmod2` it needs, 1.5 MB) shows the card, its `DEVNAME`,
+    `SUBSYSTEM=drm` and its path below
+    `/devices/platform/simple-framebuffer.0`, in the scenario `modetest`.
 
 - [ ] **PROG-45 openssh-server's own script makes no host keys**: on
   Debian, configuring `openssh-server` makes its three host keys
@@ -2477,35 +2508,22 @@ them, and a graphical terminal runs.
 
 *Groundwork* (with the profiles)
 
-- [ ] **DESK-29 libdrm's `modetest` and the screen compared**: the KMS
-  core (`src/kernel/drm/`) is tested by `/test/drm`, a program of
-  MyOS's own that runs `modetest`'s sequence with the kernel checking
-  the pixels that reached the framebuffer. Still to do: Debian's own
-  `modetest` (`libdrm-tests`), unmodified, sets the mode and shows its
-  pattern (`modetest -M simpledrm -s <connector>@<crtc>:<mode>`, and
-  `-v` for page flips), and the screen, taken by QEMU's `screendump`,
-  is compared with reference images, as a test scenario of
-  `scripts/test-qemu.sh`; and a panic drawn over it is seen there too
-  (today the test kernel draws one over a picture and checks the
-  glyphs, but no real panic is caught on the screen).
-  - *Needs* PROG-1. *Done when*: `modetest` from Debian's package
-    shows its pattern under the scenario, the `screendump` matches the
-    reference, and a panic forced after it is drawn over the pattern.
-- [ ] **DESK-32 The display card in sysfs as udev and libdrm find it**:
-  `/sys/class/drm` has `card0` (`dev`, `uevent`) and its connector
-  (`status`, `enabled`, `dpms`, `modes`), as directories of their own
-  (`procfs.zig`). Linux's are symbolic links into `/sys/devices`, with
-  `device` and `subsystem` links, and `/sys/dev/char/226:0` names the
-  card; libdrm's `drmGetDevices2` and libudev go by them, and a
-  `card0-<connector>` name follows the connector's type (`Unknown`
-  today, simpledrm's). To be done the way DESK-3 lays out
-  `/sys/class/input` and `/sys/dev/char`, with the same links.
-  - *Done when*: `drmGetDevices2` (libdrm's `drmdevice`
-    test) lists the card with its bus, and `udevadm info /dev/dri/card0`
-    shows it.
-
 *A first desktop, without a GPU*
 
+- [ ] **DESK-29 The `modetest` scenario in every run**: Debian's own
+  `modetest` and `drmdevice` (`libdrm-tests`), unmodified, run on the
+  display in the scenario `modetest` (`scripts/test-qemu.sh modetest`),
+  with QEMU's `screendump` compared against the pattern rebuilt from
+  libdrm's rules (`tools/screen-check`). It ran and passed on 2026-12-14
+  against an archive made on the machine. It is not among the scenarios
+  a run without a name makes, and so not in CI: the pinned archive has
+  no `libdrm-tests`. What that needs is four packages on the list
+  (`libdrm-tests`, `libdrm2`, `libdrm-amdgpu1`, `libdrm-common`, 2.4.124-2,
+  some 125 KB), which is my decision, the archive pinned anew by the
+  Seed workflow, and the `userland` scenario's counts with them (93
+  packages of the archive). *Done when*: the list has them,
+  `tools/archive/archive.sha256` names the new archive, `modetest` is in
+  `all_scenarios` and CI's "others" of ReleaseSafe passes with it.
 - [ ] **DESK-4 The seat and the devices found**: `seatd` and `libudev-zero`,
   unmodified, the devices given to the compositor through its profile,
   and devices coming and going announced as Linux does (a
@@ -2522,7 +2540,7 @@ them, and a graphical terminal runs.
     comes after the first desktop): the compositor is started as user 0
     with no profile, and is given its devices through one when there
     are profiles.
-  - *Needs* DESK-32. *Done when*: `seatd` runs, a
+  - *Needs* PROG-46. *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.

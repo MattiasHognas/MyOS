@@ -4928,15 +4928,18 @@ fn addressFromDhcp(tries: usize, ms: u64) bool {
 /// `userland=none` on its command line, as the installed disk's second
 /// boot entry has it: the link names a tree not marked, and still none is
 /// laid over the root, so the shell is MyOS's own, from where the tree
-/// can be removed. `init` starts the shell once, and its status ends the
-/// run.
-const SeedBoot = enum { first, plain, linked, apt, install, installed, alone };
+/// can be removed. "modetest" is "apt" with the test kernel's call about
+/// the screen answered (`drm_cases`), by which the session there has a
+/// panic forced while Debian's `modetest` shows its pattern (the
+/// scenario `modetest`). `init` starts the shell once, and its status
+/// ends the run.
+const SeedBoot = enum { first, plain, linked, apt, install, installed, alone, modetest };
 
 fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
     const sysdisk = root.kernel.fs.sysdisk;
     const cmdline = switch (boot) {
-        .first, .apt => root.commandLine(),
+        .first, .apt, .modetest => root.commandLine(),
         .plain, .install, .installed => "state=LABEL=state",
         .linked => "state=LABEL=state -- seed",
         .alone => "state=LABEL=state userland=none",
@@ -4955,7 +4958,8 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
     serial.puts(std.fmt.bufPrint(&line, "MYOS_SEED_HELD before={d}\n", .{@intFromBool(seed.held())}) catch unreachable);
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
     _ = helpers.setOthersParked(false);
-    if (boot == .apt or boot == .install or boot == .installed) {
+    if (boot == .modetest) drm_cases.setScreenCall(true);
+    if (boot == .apt or boot == .install or boot == .installed or boot == .modetest) {
         // The network: apt fetches from the archive. What it came to is
         // said, and the host's checks say what is wrong without one.
         _ = addressFromDhcp(5, 4000);
@@ -5381,6 +5385,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "seed_plain")) scenarioSeed(.plain);
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);
     if (std.mem.eql(u8, scenario, "apt")) scenarioSeed(.apt);
+    if (std.mem.eql(u8, scenario, "modetest")) scenarioSeed(.modetest);
     if (std.mem.eql(u8, scenario, "userland_install")) scenarioSeed(.install);
     if (std.mem.eql(u8, scenario, "userland_installed")) scenarioSeed(.installed);
     if (std.mem.eql(u8, scenario, "userland_alone")) scenarioSeed(.alone);

@@ -83,6 +83,14 @@ pub fn initInput(to: *const fn (u8) void) void {
     outb(COM1 + 1, 0x01); // interrupt on received data
 }
 
+/// A character the UART has received, taken without its interrupt, or
+/// null if none is waiting (the test kernel, its interrupts off at its
+/// end: `power.halt`).
+pub fn pollByte() ?u8 {
+    if (inb(COM1 + 5) & 0x01 == 0) return null;
+    return inb(COM1);
+}
+
 /// The handler to register for IRQ 4.
 pub fn irqHandler() void {
     onIrq();

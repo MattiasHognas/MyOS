@@ -25,7 +25,10 @@ var asked: u64 = 0;
 /// it is there and the rest of the picture too (and the picture shown
 /// again after); 4 the screen's size, width in the low half; 5 an
 /// FNV-1a hash of the screen's row (second); 6 a hash of the whole screen
-/// (every fourth row of it).
+/// (every fourth row of it); 7 a panic, here and now, with the end held
+/// for the host to take a picture of the screen (`power.hold_before_exit`:
+/// the scenario `modetest` asks for it from Debian's `perl`, while
+/// `modetest` shows its pattern).
 fn screenHook(f: *arch_syscall.Frame) void {
     if (f.rax != SYS_SCREEN) return before.?(f);
     _ = @atomicRmw(u64, &asked, .Add, 1, .monotonic);
@@ -43,6 +46,10 @@ fn screenHook(f: *arch_syscall.Frame) void {
         },
         5 => rowHash(@truncate(f.rsi)),
         6 => screenHash(),
+        7 => {
+            kernel_root.firmware.power.hold_before_exit = true;
+            kernel_root.kernel.debug.panic.panicFmt("forced while DRM shows a picture: {d} DRM files open", .{drm.counts().files});
+        },
         else => abi.err(.INVAL),
     };
 }

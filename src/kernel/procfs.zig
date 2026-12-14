@@ -154,7 +154,8 @@ pub const File = enum {
     input_a,
     input_b,
     input_c,
-    /// A file of `/sys/class/drm`: the argument says which (`drm.sysText`).
+    /// A file of the display card's in `/sys`: the argument says which
+    /// (`kms.SysFile`, `drm.sysText`).
     drm_sys,
 };
 
@@ -252,17 +253,14 @@ pub const sys_tree = [_]SysEntry{
     .{ .path = "/sys/fs/cgroup/memory.current", .file = .cg_memory_current },
     .{ .path = "/sys/fs/cgroup/memory.max", .file = .cg_memory_max },
     .{ .path = "/sys/fs/cgroup/memory.stat", .file = .cg_memory_stat },
-    // The display (`drm/drm.zig`): what libdrm and udev read of it.
+    // The display (`drm/drm.zig`): the card's directories, its files
+    // and the links to them are below these (`kms.sysFind`).
     .{ .path = "/sys/class/drm" },
-    .{ .path = "/sys/class/drm/version", .file = .drm_sys, .arg = 0 },
-    .{ .path = "/sys/class/drm/card0" },
-    .{ .path = "/sys/class/drm/card0/dev", .file = .drm_sys, .arg = 1 },
-    .{ .path = "/sys/class/drm/card0/uevent", .file = .drm_sys, .arg = 2 },
-    .{ .path = "/sys/class/drm/card0-Unknown-1" },
-    .{ .path = "/sys/class/drm/card0-Unknown-1/status", .file = .drm_sys, .arg = 3 },
-    .{ .path = "/sys/class/drm/card0-Unknown-1/enabled", .file = .drm_sys, .arg = 4 },
-    .{ .path = "/sys/class/drm/card0-Unknown-1/dpms", .file = .drm_sys, .arg = 5 },
-    .{ .path = "/sys/class/drm/card0-Unknown-1/modes", .file = .drm_sys, .arg = 6 },
+    .{ .path = "/sys/devices/platform" },
+    .{ .path = "/sys/bus" },
+    .{ .path = "/sys/bus/platform" },
+    .{ .path = "/sys/bus/platform/devices" },
+    .{ .path = "/sys/bus/platform/drivers" },
 };
 
 /// What the absolute `path` names below `/sys`: a directory, one of the

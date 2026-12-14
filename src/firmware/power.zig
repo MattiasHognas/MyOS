@@ -69,6 +69,24 @@ pub fn powerOff() noreturn {
     halt();
 }
 
+/// The test kernel: whether `halt` waits for the host before it ends
+/// QEMU, so that the host can take a picture of the screen as the end
+/// left it (the scenario `modetest`, a panic drawn over a program's
+/// picture). Set by the test that asks for that end.
+pub var hold_before_exit = false;
+
+/// Say so on the serial line and wait for a character from the host on
+/// it, polled with interrupts off, or for some 50 million polls (each a
+/// trip out of the virtual machine: a minute or so).
+fn holdForHost() void {
+    serial.puts("MYOS_HALT_HELD\n");
+    var polls: u64 = 0;
+    while (polls < 50_000_000) : (polls += 1) {
+        if (serial.pollByte() != null) return;
+        std.atomic.spinLoopHint();
+    }
+}
+
 /// Stop the CPU for good: disable interrupts and halt forever. In the
 /// test kernel, exit QEMU with a failure status instead, so a halted test
 /// run ends immediately rather than timing out. (`main.halt` is this, for
@@ -76,6 +94,7 @@ pub fn powerOff() noreturn {
 pub fn halt() noreturn {
     if (comptime build_options.is_test) {
         serial.puts("MYOS_HALT\n");
+        if (hold_before_exit) holdForHost();
         @import("qemu_exit").exit(1);
     }
     while (true) asm volatile ("cli; hlt");

@@ -501,7 +501,7 @@ pub fn main() noreturn {
     const locks = slurp("/proc/lockstat");
     expect(std.mem.startsWith(u8, locks, "# class contended wait_ns\n") and std.mem.indexOf(u8, locks, "\nscheduler ") != null, 35);
     const sys_dir = lib.open("/sys");
-    expect(std.mem.eql(u8, listing(sys_dir), ". .. devices block class dev fs"), 18);
+    expect(std.mem.eql(u8, listing(sys_dir), ". .. devices block class dev fs bus"), 18);
     _ = lib.close(sys_dir);
 
     // /dev/null and /dev/urandom.
