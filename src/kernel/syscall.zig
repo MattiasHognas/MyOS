@@ -214,7 +214,10 @@ const Path = struct {
     /// `plainFromUser`), and where the walk starts (`from`): at the
     /// directory, if the path stays in it and the directory has a place
     /// to start at, with none of the names above it looked at; else at
-    /// the root.
+    /// the root. A start at the directory takes along what the object
+    /// keeps of the directory's permission bits (`vfs.From.of`), read
+    /// here, while the caller has the object: the walk is made after
+    /// the caller let it go, and reads nothing of it.
     ///
     /// A path that stays in a directory that was removed names nothing
     /// (`error.NotFound`, as Linux's `ENOENT` there), but the directory
@@ -533,7 +536,7 @@ const Path = struct {
         var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
         if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
         if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
-        w.reach.deinit();
+        w.over();
         // A path from a held directory, with a directory renamed or
         // removed beside its walk: made and walked again (`again`). A
         // path from the root reads nothing of a held directory.
@@ -564,7 +567,7 @@ const Path = struct {
         var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
         if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
         if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
-        w.reach.deinit();
+        w.over();
         if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen)) fail = again(&w, p, ptr, follow_last);
         if (fail != 0) {
             if (w.object) |d| vfs.dirs.release(d);
@@ -675,13 +678,48 @@ const Path = struct {
             return w.storage[2 * abi.PATH_MAX ..][0 .. abi.PATH_MAX - 1];
         }
 
+        /// The walk is over, or was not made: what said where it may
+        /// reach is given back, and what the walk asked of the held
+        /// directory it started at is kept with that directory
+        /// (`keepStart`).
+        fn over(w: *Walking) void {
+            w.reach.deinit();
+            if (w.from.fresh) w.keepStart();
+        }
+
+        /// A checked walk asked the filesystem for the permission bits
+        /// of the held directory it started at, and has them in its
+        /// start (`vfs.From.fresh`): they are kept in the directory's
+        /// object, for the next walk from it. The walk had no hold of
+        /// the object (the path is made while the caller has the
+        /// directory, and walked after), so it is taken again here, as
+        /// the path was made from it: the working directory under the
+        /// process's lock, a descriptor's by its open file. That may be
+        /// another object by now (the working directory was changed,
+        /// the descriptor closed and its number given again), and the
+        /// bits are kept only where it is one of the same directory
+        /// (`vfs.From.keep`). Seldom: once for a directory, and again
+        /// after a `chmod` or `chown` of any.
+        noinline fn keepStart(w: *Walking) void {
+            const p = thread.current().process orelse return;
+            if (w.dirfd == CWD) {
+                const held = p.files_lock.acquire();
+                defer p.files_lock.release(held);
+                w.from.keep(proc.cwdSlot(p).*.?);
+                return;
+            }
+            const of = getFile(w.dirfd) orelse return;
+            defer putFile(of);
+            if (of.kind == .directory) w.from.keep(of.dir.?);
+        }
+
         /// The steps, one after another; 0, the system call's error, or
         /// `AGAIN`.
         fn all(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             var fail = w.prepare(p, ptr);
             if (fail == 0) fail = if (w.as_given) w.walkGiven() else w.walk();
             if (fail == 0) fail = w.finish();
-            w.reach.deinit();
+            w.over();
             return fail;
         }
 

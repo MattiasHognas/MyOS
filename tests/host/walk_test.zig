@@ -286,7 +286,7 @@ test "path walk: from a held directory, each name asked of its directory by the 
     try expect(b.place.id != 0 and b.place.handle == 3);
 
     var w: vfs.Walked = undefined;
-    const from: vfs.From = .of(b, "/a/b".len, vfs.dirs.seen());
+    var from: vfs.From = .of(b, "/a/b".len, vfs.dirs.seen());
     // With no name kept: the one name asked of the directory it is in
     // by the directory's handle, none by its path.
     u.cache.clear();
@@ -1867,7 +1867,7 @@ test "a rename races unlinkat, openat and truncate through a held directory, eac
             var full: [128]u8 = undefined;
             const c = vfs.dirs.copy(held, &text) orelse return error.TestUnexpectedResult;
             const path = try std.fmt.bufPrint(&full, "{s}/{s}", .{ c.text, name });
-            const from: vfs.From = .of(held, c.text.len, c.seen);
+            var from: vfs.From = .of(held, c.text.len, c.seen);
             var w: vfs.Walked = undefined;
             const walked = vfs.walk(&out, &scratch, path, false, null, &w, false, &from) catch |e| {
                 if (!vfs.dirs.steady(c.seen)) return false;
@@ -2110,6 +2110,7 @@ fn walkHeld(d: *const vfs.Dir, rest: []const u8, w: *vfs.Walked) !?[]const u8 {
     const text = vfs.dirs.textOf(d);
     const plain = try vfs.normalize(&plain_buf, text, rest);
     var from: vfs.From = .of(d, text.len, s);
+    defer from.keep(d);
     if (vfs.Above.of(d, text, vfs.dirs.handlesOf(d), rest, s)) |up| {
         if (up.gone) return null;
         from = up.from;
@@ -2706,7 +2707,10 @@ test "a held directory of a filesystem that does not answer by handles is never 
 
 /// `path` walked from the held directory `d`, whose path is `text`.
 fn walkFrom(d: *const vfs.Dir, text: []const u8, path: []const u8, w: *vfs.Walked) ![]const u8 {
-    const from: vfs.From = .of(d, text.len, vfs.dirs.seen());
+    var from: vfs.From = .of(d, text.len, vfs.dirs.seen());
+    // (As the system call layer: what the walk asked of `d` is kept
+    // with the object once it is over.)
+    defer from.keep(d);
     return vfs.walk(&held_out, &held_scratch, path, true, null, w, false, &from);
 }
 
@@ -2795,6 +2799,216 @@ test "directories' bits kept: a checked walk asks no filesystem for a directory 
     try expectError(error.AccessDenied, walkOf("/d/f", true, &w));
 }
 
+/// The memory of the held directories' objects, for a test that looks
+/// at what becomes of one after its last holder let go: the object
+/// watched is not handed back when it is freed but kept as it then is,
+/// filled with what other memory could be (a byte that is no part of
+/// it), and its cell of permission bits (`dirs.Dir.attrs`) made to look
+/// like one nobody is writing: empty, or, with `says`, as if it kept
+/// those bits for everyone, read just now. What is read of it from then
+/// on is so what the object never said, and what is written to it is
+/// seen (`untouched`).
+const Freed = struct {
+    under: std.mem.Allocator,
+    watched: ?*vfs.Dir = null,
+    says: ?u16 = null,
+    block: ?[]u8 = null,
+    alignment: std.mem.Alignment = .@"1",
+    as_freed: [@sizeOf(vfs.Dir)]u8 = undefined,
+
+    fn allocator(self: *Freed) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn of(ctx: *anyopaque) *Freed {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        return of(ctx).under.rawAlloc(len, alignment, ret);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        return of(ctx).under.rawResize(memory, alignment, new_len, ret);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        return of(ctx).under.rawRemap(memory, alignment, new_len, ret);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const self = of(ctx);
+        const d = self.watched orelse return self.under.rawFree(memory, alignment, ret);
+        if (@intFromPtr(memory.ptr) != @intFromPtr(d) or self.block != null) return self.under.rawFree(memory, alignment, ret);
+        @memset(memory, 0xa4);
+        d.attrs = .{};
+        if (self.says) |mode| {
+            d.attrs.w.store(vfs.dirattrs.word(mode, vfs.dirattrs.genNow()), .seq_cst);
+            d.attrs.o.store(vfs.dirattrs.owners(0, 0), .seq_cst);
+        }
+        self.block = memory;
+        self.alignment = alignment;
+        @memcpy(&self.as_freed, memory);
+    }
+
+    fn freed(self: *const Freed) bool {
+        return self.block != null;
+    }
+
+    /// Nothing was written to the object since it was freed.
+    fn untouched(self: *const Freed) bool {
+        return std.mem.eql(u8, self.block.?, &self.as_freed);
+    }
+
+    fn done(self: *Freed) void {
+        if (self.block) |b| self.under.rawFree(b, self.alignment, @returnAddress());
+        self.block = null;
+        self.watched = null;
+    }
+};
+
+test "held directories: a walk by the text reads and writes nothing of the object it started from, which its last holder may let go of beside it" {
+    // `d` closed to user 2, with the freed object's cell saying it open
+    // (a read of it would let the walk through); then `d` open, with the
+    // freed cell empty (a walk that kept there what it asked would write
+    // to it).
+    for ([_]?u16{ 0o777, null }) |says| {
+        var u: Using = undefined;
+        try u.start();
+        defer u.done();
+        defer vfs.useChecks(null);
+        var mem: Freed = .{ .under = std.testing.allocator, .says = says };
+        defer mem.done();
+        vfs.dirs.use(.{ .gpa = mem.allocator() });
+        defer vfs.dirs.use(null);
+        var gate: Gate = .{};
+        vfs.mountRoot(gate.fs());
+        if (says != null) try vfs.setMode("/d", 0o700);
+        var w: vfs.Walked = undefined;
+        Searching.as(2);
+
+        const d = try vfs.holdDir("/d", null, true);
+        try expect(d.place.id != 0);
+        mem.watched = d;
+        // The path is made, as a system call makes one from the working
+        // directory or a descriptor's, while the caller has the object:
+        // where the walk starts, with what the object keeps of the
+        // directory's bits (nothing yet).
+        var from: vfs.From = .of(d, "/d".len, vfs.dirs.seen());
+        try expect(from.cell and from.w == 0);
+        // Its last holder lets go before the walk (another thread
+        // changes the working directory, or closes the descriptor): the
+        // object is freed.
+        vfs.dirs.release(d);
+        try expect(mem.freed());
+
+        const asked = gate.asked();
+        const found = vfs.walk(&held_out, &held_scratch, "/d/f", true, null, &w, false, &from);
+        if (says != null) {
+            try expectError(error.AccessDenied, found);
+        } else try expectEqualStrings("/d/f", try found);
+        // The filesystem was asked of `d`: what the freed memory says
+        // was not read. What it said is with the start, and nothing was
+        // written to the freed object.
+        try expectEqual(asked + 1, gate.asked());
+        try expect(from.fresh);
+        try expect(mem.untouched());
+
+        // The caller has the directory again, by another object of it:
+        // what the walk asked is kept there, and the next walk from it
+        // asks nothing.
+        const again = try vfs.holdDir("/d", null, true);
+        defer vfs.dirs.release(again);
+        try expect(again.attrs.read() == null);
+        from.keep(again);
+        try expect(!from.fresh);
+        try expect(again.attrs.read() != null);
+        var next: vfs.From = .of(again, "/d".len, vfs.dirs.seen());
+        try expect(next.w != 0);
+        const second = vfs.walk(&held_out, &held_scratch, "/d/f", true, null, &w, false, &next);
+        if (says != null) {
+            try expectError(error.AccessDenied, second);
+        } else try expectEqualStrings("/d/f", try second);
+        try expectEqual(asked + 1, gate.asked());
+        try expect(!next.fresh);
+        try expect(mem.untouched());
+    }
+}
+
+test "held directories: what a walk asked of the directory it started at is kept only in an object of that directory, as it is now" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var gate: Gate = .{};
+    vfs.mountRoot(gate.fs());
+    var w: vfs.Walked = undefined;
+    Searching.as(2);
+
+    const d = try vfs.holdDir("/d", null, true);
+    defer vfs.dirs.release(d);
+    const top = try vfs.holdDir("/", null, true);
+    defer vfs.dirs.release(top);
+
+    // A walk from `d` that asked, and the working directory another by
+    // the time it is over: nothing is kept there, nor anywhere.
+    var from: vfs.From = .of(d, "/d".len, vfs.dirs.seen());
+    try expectEqualStrings("/d/f", try vfs.walk(&held_out, &held_scratch, "/d/f", true, null, &w, false, &from));
+    try expect(from.fresh);
+    from.keep(top);
+    try expect(!from.fresh);
+    try expect(top.attrs.read() == null and d.attrs.read() == null);
+    // (Once: a second keeping has nothing to keep.)
+    from.keep(d);
+    try expect(d.attrs.read() == null);
+
+    // A directory was removed since the start was made: the handle the
+    // walk asked by may be another directory's by now, and nothing is
+    // kept, though the object is at the place the start was made of.
+    from = .of(d, "/d".len, vfs.dirs.seen());
+    try expectEqualStrings("/d/f", try vfs.walk(&held_out, &held_scratch, "/d/f", true, null, &w, false, &from));
+    try expect(from.fresh);
+    vfs.dirs.removed("/elsewhere");
+    from.keep(d);
+    try expect(d.attrs.read() == null);
+
+    // With nothing beside it, it is kept; and a walk from the object
+    // takes it along, and asks nothing.
+    from = .of(d, "/d".len, vfs.dirs.seen());
+    try expectEqualStrings("/d/f", try vfs.walk(&held_out, &held_scratch, "/d/f", true, null, &w, false, &from));
+    from.keep(d);
+    try expect(d.attrs.read() != null);
+    const asked = gate.asked();
+    from = .of(d, "/d".len, vfs.dirs.seen());
+    try expectEqualStrings("/d/f", try vfs.walk(&held_out, &held_scratch, "/d/f", true, null, &w, false, &from));
+    try expectEqual(asked, gate.asked());
+    try expect(!from.fresh);
+
+    // A `chmod` between the start and the walk: the words the start
+    // took along are not right any more, the filesystem is asked, and
+    // the walk is decided by what the directory has.
+    from = .of(d, "/d".len, vfs.dirs.seen());
+    try vfs.setMode("/d", 0o700);
+    try expectError(error.AccessDenied, vfs.walk(&held_out, &held_scratch, "/d/f", true, null, &w, false, &from));
+    try expectEqual(asked + 1, gate.asked());
+    from.keep(d);
+    try expectEqual(@as(u16, 0o700), d.attrs.read().?.mode);
+
+    // The object of a directory that was removed keeps nothing more,
+    // whatever is at its place by now.
+    try vfs.setMode("/d", 0o755);
+    try expect(d.attrs.read() == null);
+    d.gone.store(true, .seq_cst);
+    var late: vfs.From = .of(d, "/d".len, vfs.dirs.seen());
+    late.w = vfs.dirattrs.word(0o755, vfs.dirattrs.genNow());
+    late.under = vfs.dirattrs.owners(0, 0);
+    late.fresh = true;
+    late.keep(d);
+    try expect(d.attrs.read() == null);
+}
+
 test "directories' bits kept: a filesystem that says them by the path alone is asked once too, for a held directory while no directory moved" {
     var u: Using = undefined;
     try u.start();
@@ -2874,7 +3088,7 @@ const BitsFs = struct {
 fn givenAbove(d: *const vfs.Dir, ups: []const u8, after: []const u8, w: *vfs.Walked) ![]const u8 {
     const s = vfs.dirs.seen();
     const text = vfs.dirs.textOf(d);
-    const up = vfs.Above.of(d, text, vfs.dirs.handlesOf(d), ups, s).?;
+    var up = vfs.Above.of(d, text, vfs.dirs.handlesOf(d), ups, s).?;
     return givenAt(text[0..up.from.len], &up.from, after, true, null, w);
 }
 
@@ -3435,12 +3649,15 @@ test "directories' bits kept: walks beside chmod and chown from several threads,
             var w: vfs.Walked = undefined;
             while (!sh.stop.load(.acquire)) {
                 const before = sh.phase.load(.seq_cst);
-                const from: vfs.From = .of(dir, "/g/d".len, vfs.dirs.seen());
+                var from: vfs.From = .of(dir, "/g/d".len, vfs.dirs.seen());
                 const got = switch (way) {
                     .entry => vfs.walk(&out, &scratch, "/g/d/f", true, null, &w, false, null),
                     .root => vfs.walk(&out, &scratch, "/g/f", true, null, &w, false, null),
                     .held => vfs.walk(&out, &scratch, "/g/d/f", true, null, &w, false, &from),
                 };
+                // (What a walk from the held directory asked is kept with
+                // its object, as the system call layer keeps it.)
+                from.keep(dir);
                 const after = sh.phase.load(.seq_cst);
                 const open = if (got) |_| true else |e| if (e == error.AccessDenied) false else {
                     _ = sh.wrong.fetchAdd(1, .monotonic);
@@ -4418,7 +4635,7 @@ const GIVEN_MOST = 255;
 /// path, which a path that begins with a slash does not look at), as the
 /// system call layer does: the text copied once, the directory's path
 /// before it.
-fn givenAt(base: []const u8, from: ?*const vfs.From, path: []const u8, follow_last: bool, allowed: ?vfs.Allowed, walked: ?*vfs.Walked) ![]const u8 {
+fn givenAt(base: []const u8, from: ?*vfs.From, path: []const u8, follow_last: bool, allowed: ?vfs.Allowed, walked: ?*vfs.Walked) ![]const u8 {
     @memcpy(given_area[GIVEN_AT..][0..path.len], path);
     var g: vfs.Given = .{ .buf = &given_buf, .split = GIVEN_MOST + 1, .base = GIVEN_AT, .len = 0, .pos = GIVEN_AT, .end = @intCast(GIVEN_AT + path.len) };
     if (path.len == 0 or path[0] != '/') {
@@ -4987,7 +5204,7 @@ test "a path walked as given: from a held directory, and `..` to where the walk 
     _ = try vfs.create(try std.fmt.bufPrint(&name_buf, "{s}/g", .{parent}));
     const deep = try vfs.holdDir(deep_path, null, true);
     defer vfs.dirs.release(deep);
-    const from: vfs.From = .of(deep, deep_path.len, vfs.dirs.seen());
+    var from: vfs.From = .of(deep, deep_path.len, vfs.dirs.seen());
 
     var w: vfs.Walked = undefined;
     // With no name kept: one name asked of the filesystem, the

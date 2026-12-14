@@ -7,7 +7,11 @@
 //! (`vfs.zig`'s `root_attrs`) and a held one (`dirs.Dir.attrs`). (A third
 //! it comes to by no name, the directory a `..` from a held one leads
 //! to, has its entry in the cache of names, and the walk looks there:
-//! `vfs.aboveWords`.)
+//! `vfs.aboveWords`.) A held directory's cell is not read by the walk
+//! itself, which is made when the object may be gone: the walk's start
+//! has its two words, read while the caller had the object (`Cell.raw`),
+//! and the caller writes what the walk asked once it has the directory
+//! again (`vfs.From`).
 //!
 //! **Two words.** The bits and when they were read are one word (`word`:
 //! the 12 bits, and above them the stamp), the owner and group another
@@ -157,6 +161,19 @@ pub const Cell = struct {
         const o = c.o.load(.acquire);
         if (c.seq.load(.acquire) != s) return null;
         return if (current(w, o) != null) .{ .w = w, .o = o } else null;
+    }
+
+    /// The words kept, whether or not they are right now, as one writer
+    /// left them; none (zeros) while one is writing. For a reader that
+    /// takes them along and looks at the count when it uses them
+    /// (`current`): the words first, the count after, as `words`.
+    pub fn raw(c: *const Cell) Words {
+        const s = c.seq.load(.acquire);
+        if (s & 1 != 0) return .{ .w = 0, .o = 0 };
+        const w = c.w.load(.acquire);
+        const o = c.o.load(.acquire);
+        if (c.seq.load(.acquire) != s) return .{ .w = 0, .o = 0 };
+        return .{ .w = w, .o = o };
     }
 
     /// Keep the words `w` and `o`, unless another is writing or what is

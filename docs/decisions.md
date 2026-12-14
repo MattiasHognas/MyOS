@@ -685,6 +685,36 @@ A decision that is changed is changed here too, with the date and why.
     (`vfs.From.under`) and is no larger for it (its length is 32 bits).
     Where the entry has left the cache the filesystem is asked, as
     before (FS-157).
+  - A walk has no pointer to a held directory's cell (2026-12-14). It
+    had one: the path is made while its caller has the directory (the
+    process's lock for the working directory, the open file for a
+    descriptor's) and walked after, and a thread that changed the
+    working directory or closed the descriptor beside the walk freed
+    the object, whose cell the walk then read (another directory's
+    bits, once the memory was one's again) and wrote. Now the walk's
+    start has the cell's two words, read while the caller has the
+    object (`vfs.From.of`), and is no larger for it: a start is a held
+    directory or the directory a `..` led to, and the second word lies
+    where the other keeps the id of the directory above. The words are
+    right or not by the count, which the walk reads when it uses them,
+    as it did. What a walk asked of the directory goes back with the
+    start, and its caller writes it to the cell once it has the
+    directory again (`From.keep`, `syscall.Path.Walking.keepStart`).
+    That may be another object by then, so the words are kept only if
+    it is at the place the start was made of, is not removed, and no
+    directory was renamed or removed since the start was made: a
+    handle is another directory's only after a removal, so the object
+    is then one of the directory that was asked.
+    - The other ways, measured ([development](development.md)). The
+      walk holds the directory, as the walk by the object does by its
+      open file: a count up and down in the object for every relative
+      path, 15 ns for one thread and a quarter more time with four
+      (`stat` from the working directory 317 → 396 ns), since every
+      thread and every process with that working directory then
+      writes one line. The directory's own entry in the cache of
+      names, as for `..`: a look in the cache for every relative path
+      of a checked caller (17 ns), and nothing kept for a directory
+      the tree of held directories does not know.
   - What is kept is a read of memory without a lock, so it is written
     so that a reader takes the two words as one writer left them, and
     the count is read after them: a walk beside a change is decided by
