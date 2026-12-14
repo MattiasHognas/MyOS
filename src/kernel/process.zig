@@ -102,6 +102,9 @@ const pmm = @import("pmm.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 const thread = @import("thread.zig");
+const cputime = @import("cputime.zig");
+const kclock = @import("clock.zig");
+const percpu = @import("../arch/x86_64/percpu.zig");
 const open_file = @import("open_file.zig");
 const vfs = @import("vfs.zig");
 const kview = @import("view.zig");
@@ -431,8 +434,32 @@ pub const Process = struct {
     /// of those children had (pages). For `getrusage`. Under the tree lock.
     dead_run_cycles: u64 = 0,
     dead_slices: u64 = 0,
-    children_run_cycles: u64 = 0,
+    /// The samples of user and system time of its threads that have
+    /// ended (`cputime.zig`), and the user and system time told of it
+    /// last. Under the tree lock.
+    dead_sampled: cputime.Split = .{},
+    cpu_told: cputime.Split = .{},
+    /// The user and system time (cycles) of its children that were
+    /// waited for, theirs included.
+    children_cpu: cputime.Split = .{},
     children_slices: u64 = 0,
+    /// Whether its CPU time has timers or a limit on it (`ITIMER_VIRTUAL`,
+    /// `ITIMER_PROF`, `RLIMIT_CPU`): then the time its threads run is
+    /// counted into `watch_prof` (all of it) and `watch_virt` (the user
+    /// time), at every tick and switch, and the tick that finds one at
+    /// or past `next_prof` or `next_virt` looks at them
+    /// (`cpuTimersDue`). Cycles; `watch_prof` is the process's whole
+    /// time, as `RLIMIT_CPU` is measured against it.
+    cpu_watch: std.atomic.Value(bool) = .init(false),
+    watch_prof: std.atomic.Value(u64) = .init(0),
+    watch_virt: std.atomic.Value(u64) = .init(0),
+    next_prof: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    next_virt: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
+    /// `ITIMER_VIRTUAL` and `ITIMER_PROF`, in cycles of `watch_virt` and
+    /// `watch_prof`. Under the tree lock. Kept across `execve`, not given
+    /// to a child.
+    itimer_virt: cputime.Timer = .{},
+    itimer_prof: cputime.Timer = .{},
     children_max_pages: u64 = 0,
     /// The most pages it has had (`getrusage`'s `ru_maxrss`), kept at
     /// least as high as `pages` when it is looked at and when it ends.
@@ -481,8 +508,8 @@ pub const Process = struct {
     /// The limits `Limits` does not hold, by number: kept as the program
     /// sets them and reported; some are asked where they apply
     /// (`RLIMIT_FSIZE` by the writes to files, `RLIMIT_MEMLOCK`,
-    /// `RLIMIT_NICE`, `RLIMIT_RTPRIO`, `RLIMIT_SIGPENDING`), others not at
-    /// all (`RLIMIT_CORE`, `RLIMIT_CPU`, ...). Inherited like `limits`.
+    /// `RLIMIT_NICE`, `RLIMIT_RTPRIO`, `RLIMIT_SIGPENDING`, `RLIMIT_CPU` by
+    /// the timer tick), others not at all (`RLIMIT_CORE`, ...). Inherited like `limits`.
     /// The stack is reserved at 8 MiB whatever `RLIMIT_STACK` says; only
     /// what `execve`'s arguments may take goes by it (`syscall.argLimit`).
     other_limits: [abi.RLIMIT.COUNT]abi.RLimit = default_other_limits,
@@ -565,23 +592,221 @@ pub fn describe(p: *Process) struct { state: u8, ppid: u64, pgid: u64, sid: u64,
     };
 }
 
-/// What `/proc/<pid>/schedstat` says of `p`: time running and ready but
-/// waiting, in TSC cycles, and time slices, over all its threads alive
-/// now.
 /// What `getrusage` reports for `p` itself (`children`: for its children
-/// that were waited for): CPU time in TSC cycles, time slices, and the
-/// most pages it (or one of them) had.
-pub fn usage(p: *Process, children: bool) struct { run_cycles: u64, slices: u64, max_pages: u64 } {
-    if (!children) {
-        const t = schedTotals(p);
-        const held = tree_lock.acquire();
-        defer tree_lock.release(held);
-        p.max_pages = @max(p.max_pages, p.pages);
-        return .{ .run_cycles = t.run + p.dead_run_cycles, .slices = t.slices + p.dead_slices, .max_pages = p.max_pages };
-    }
+/// that were waited for): user and system time in TSC cycles, time
+/// slices, and the most pages it (or one of them) had.
+pub fn usage(p: *Process, children: bool) struct { cpu: cputime.Split, slices: u64, max_pages: u64 } {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
-    return .{ .run_cycles = p.children_run_cycles, .slices = p.children_slices, .max_pages = p.children_max_pages };
+    if (!children) {
+        p.max_pages = @max(p.max_pages, p.pages);
+        var slices = p.dead_slices;
+        var t = p.thread_list;
+        while (t) |one| : (t = one.proc_next) slices +|= @atomicLoad(u64, &one.slices, .monotonic);
+        return .{ .cpu = cpuTimesLocked(p), .slices = slices, .max_pages = p.max_pages };
+    }
+    return .{ .cpu = p.children_cpu, .slices = p.children_slices, .max_pages = p.children_max_pages };
+}
+
+/// The whole run time of `p` (cycles: its threads alive now, their
+/// slices under way included, and those that ended) and the samples of
+/// how it divides. Tree lock held.
+fn cpuSumsLocked(p: *Process) struct { total: u64, sampled: cputime.Split } {
+    var total = p.dead_run_cycles;
+    var sampled = p.dead_sampled;
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        total +|= thread.runTime(one);
+        sampled.user +|= @atomicLoad(u64, &one.user_sampled, .monotonic);
+        sampled.sys +|= @atomicLoad(u64, &one.sys_sampled, .monotonic);
+    }
+    return .{ .total = total, .sampled = sampled };
+}
+
+/// The user and system time of `p` (cycles). Tree lock held.
+fn cpuTimesLocked(p: *Process) cputime.Split {
+    const s = cpuSumsLocked(p);
+    return cputime.adjust(&p.cpu_told, s.total, s.sampled);
+}
+
+/// The whole CPU time of `p` (cycles), as exactly as it is counted: what
+/// `CLOCK_PROCESS_CPUTIME_ID` tells.
+pub fn cpuTotal(p: *Process) u64 {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    return cpuSumsLocked(p).total;
+}
+
+/// What a CPU-time clock of `p` (`clock_gettime`) tells, in cycles: the
+/// whole (`sched`), user and system time (`prof`, a moment behind the
+/// whole) or user time (`virt`). Of its thread `tid` alone if that is
+/// not null: null if `p` has no such thread.
+pub fn cpuClock(p: *Process, tid: ?u64, which: cputime.Which) ?u64 {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    const split: cputime.Split = if (tid) |id| blk: {
+        var t = p.thread_list;
+        while (t) |one| : (t = one.proc_next) {
+            if (one.id != id) continue;
+            const run = thread.runTime(one);
+            if (which == .sched) return run;
+            const sampled: cputime.Split = .{ .user = @atomicLoad(u64, &one.user_sampled, .monotonic), .sys = @atomicLoad(u64, &one.sys_sampled, .monotonic) };
+            break :blk cputime.adjust(&one.cpu_told, run, sampled);
+        }
+        return null;
+    } else blk: {
+        const s = cpuSumsLocked(p);
+        if (which == .sched) return s.total;
+        break :blk cputime.adjust(&p.cpu_told, s.total, s.sampled);
+    };
+    return if (which == .virt) split.user else split.user + split.sys;
+}
+
+/// The user and system time of the thread `tid` of `p` (cycles), null if
+/// there is no such thread (`RUSAGE_THREAD`, `/proc/<pid>/task/<tid>/stat`).
+pub fn threadCpuTimes(p: *Process, tid: u64) ?cputime.Split {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        if (one.id != tid) continue;
+        const sampled: cputime.Split = .{ .user = @atomicLoad(u64, &one.user_sampled, .monotonic), .sys = @atomicLoad(u64, &one.sys_sampled, .monotonic) };
+        return cputime.adjust(&one.cpu_told, thread.runTime(one), sampled);
+    }
+    return null;
+}
+
+/// Cycles of CPU time as nanoseconds.
+pub fn cpuNs(cycles: u64) u64 {
+    return cputime.cyclesToNs(cycles, kclock.cycleHz());
+}
+
+/// `d` cycles that a thread of `p` ran, in its program if `user`, as the
+/// timer found it (`thread.sampleCpuTime`): counted for the CPU-time
+/// timers and limit of `p`, which are looked at if one is due. From the
+/// timer interrupt.
+pub fn chargeAtTick(p: *Process, d: u64, user: bool) void {
+    const prof = p.watch_prof.fetchAdd(d, .monotonic) +| d;
+    const virt = if (user) p.watch_virt.fetchAdd(d, .monotonic) +| d else p.watch_virt.load(.monotonic);
+    if (prof >= p.next_prof.load(.monotonic) or virt >= p.next_virt.load(.monotonic)) cpuTimersDue(p);
+}
+
+/// `d` cycles that `t` of `p` ran since its last sample, counted when it
+/// leaves its CPU: all of them for `ITIMER_PROF` and `RLIMIT_CPU`, and
+/// for `ITIMER_VIRTUAL` the part its samples say was user time. The next
+/// tick looks at them. Under the scheduler lock: no other lock is taken.
+pub fn chargeAtSwitch(p: *Process, t: *const thread.Thread, d: u64) void {
+    _ = p.watch_prof.fetchAdd(d, .monotonic);
+    const u = t.user_sampled;
+    const s = t.sys_sampled;
+    const user: u64 = if (s == 0) d else if (u == 0) 0 else @intCast(@as(u128, d) * u / (@as(u128, u) + s));
+    _ = p.watch_virt.fetchAdd(user, .monotonic);
+}
+
+/// A CPU-time timer of `p` is due or its CPU time has reached
+/// `RLIMIT_CPU`: send what is due (`SIGPROF`, `SIGVTALRM`, `SIGXCPU`
+/// raising the soft limit a second, or `SIGKILL` at the hard limit, as
+/// Linux) and set when to look next. From the timer interrupt.
+fn cpuTimersDue(p: *Process) void {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    const prof = p.watch_prof.load(.monotonic);
+    const virt = p.watch_virt.load(.monotonic);
+    if (p.itimer_prof.due(prof)) signal.sendProcessLocked(p, signal.SIG.PROF);
+    if (p.itimer_virt.due(virt)) signal.sendProcessLocked(p, signal.SIG.VTALRM);
+    const limit = &p.other_limits[abi.RLIMIT.CPU];
+    switch (cputime.checkLimit(cpuNs(prof), limit.cur, limit.max, abi.RLIM_INFINITY)) {
+        .none => {},
+        .kill => signal.sendProcessLocked(p, signal.SIG.KILL),
+        .xcpu => |soft| {
+            @atomicStore(u64, &limit.cur, soft, .monotonic);
+            signal.sendProcessLocked(p, signal.SIG.XCPU);
+        },
+    }
+    rearmCpuTimersLocked(p);
+}
+
+/// Set when the CPU-time timers and limit of `p` are looked at next, and
+/// whether its time is watched at all. Begun anew, the count of its
+/// whole time starts from what it has had (`RLIMIT_CPU` goes by that).
+/// Tree lock held.
+fn rearmCpuTimersLocked(p: *Process) void {
+    const limit = p.other_limits[abi.RLIMIT.CPU];
+    const at_ns = cputime.limitAt(limit.cur, limit.max, abi.RLIM_INFINITY);
+    const limit_at = if (at_ns == std.math.maxInt(u64)) at_ns else cputime.nsToCycles(at_ns, kclock.cycleHz());
+    const prof_at = if (p.itimer_prof.expires != 0) p.itimer_prof.expires else std.math.maxInt(u64);
+    const virt_at = if (p.itimer_virt.expires != 0) p.itimer_virt.expires else std.math.maxInt(u64);
+    p.next_prof.store(@min(limit_at, prof_at), .monotonic);
+    p.next_virt.store(virt_at, .monotonic);
+    p.cpu_watch.store(p.next_prof.load(.monotonic) != std.math.maxInt(u64) or virt_at != std.math.maxInt(u64), .monotonic);
+}
+
+/// Start counting the time of `p` for its CPU-time timers and limit, if
+/// that is not done already: from its whole time so far. Tree lock held.
+fn watchCpuLocked(p: *Process) void {
+    if (p.cpu_watch.load(.monotonic)) return;
+    p.watch_prof.store(cpuSumsLocked(p).total, .monotonic);
+    p.watch_virt.store(0, .monotonic);
+}
+
+/// Make every CPU that runs a thread of `p` take its ticks again, now
+/// that its CPU time is watched (one that ran it alone took none).
+/// Tree lock held, interrupts off.
+fn kickCpuTimersLocked(p: *Process) void {
+    if (!p.cpu_watch.load(.monotonic)) return;
+    const me = percpu.currentIfReady();
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        if (!@atomicLoad(bool, &one.on_cpu, .monotonic)) continue;
+        const c = @atomicLoad(?*percpu.PerCpu, &one.cpu, .monotonic) orelse continue;
+        if (!@atomicLoad(bool, &c.tickless, .seq_cst)) continue;
+        if (me != null and me.? == c) timer.arm(.running) else ipi.wake(c);
+    }
+}
+
+/// Which CPU-time interval timer (`ITIMER_VIRTUAL` or `ITIMER_PROF`).
+pub const CpuTimerKind = enum { virt, prof };
+
+/// What is left of a CPU-time interval timer of `p` and its interval, in
+/// nanoseconds (0: not set).
+pub const CpuTimerState = struct { left: u64, interval: u64 };
+
+/// Set the CPU-time interval timer `kind` of `p` to go off when it has
+/// had `new.left` more nanoseconds of the time it counts (0: stop it),
+/// then every `new.interval` (null: only look); returns what it was.
+pub fn setCpuTimer(p: *Process, kind: CpuTimerKind, new: ?CpuTimerState) CpuTimerState {
+    const hz = kclock.cycleHz();
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    const it = switch (kind) {
+        .virt => &p.itimer_virt,
+        .prof => &p.itimer_prof,
+    };
+    const counter = switch (kind) {
+        .virt => &p.watch_virt,
+        .prof => &p.watch_prof,
+    };
+    // Due and not yet sent for: a tick, as Linux tells it.
+    const tick = cputime.nsToCycles(timer.NS_PER_TICK, hz);
+    const before: CpuTimerState = .{
+        .left = cputime.cyclesToNs(it.left(counter.load(.monotonic), tick), hz),
+        .interval = cputime.cyclesToNs(it.interval, hz),
+    };
+    const set = new orelse return before;
+    watchCpuLocked(p);
+    it.set(counter.load(.monotonic), cputime.nsToCycles(set.left, hz), cputime.nsToCycles(set.interval, hz));
+    rearmCpuTimersLocked(p);
+    kickCpuTimersLocked(p);
+    return before;
+}
+
+/// `RLIMIT_CPU` of `p` was set: look at it from now on.
+pub fn cpuLimitChanged(p: *Process) void {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    watchCpuLocked(p);
+    rearmCpuTimersLocked(p);
+    kickCpuTimersLocked(p);
 }
 
 /// The name of the thread `tid` of `p` (its own, or empty for its
@@ -679,12 +904,10 @@ pub fn schedTotals(p: *Process) struct { run: u64, wait: u64, slices: u64 } {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
     var r: @TypeOf(schedTotals(p)) = .{ .run = 0, .wait = 0, .slices = 0 };
-    const now = @import("stats.zig").rdtsc();
     var t = p.thread_list;
     while (t) |one| : (t = one.proc_next) {
         // A thread on a CPU now: its slice so far counts too, as on Linux.
-        // (One that got its CPU after `now` was read has none so far.)
-        r.run +|= @import("stats.zig").runSoFar(@atomicLoad(u64, &one.run_cycles, .monotonic), @atomicLoad(bool, &one.on_cpu, .monotonic), @atomicLoad(u64, &one.run_since, .monotonic), now);
+        r.run +|= thread.runTime(one);
         r.wait +|= @atomicLoad(u64, &one.wait_cycles, .monotonic);
         r.slices +|= @atomicLoad(u64, &one.slices, .monotonic);
     }
@@ -1163,7 +1386,9 @@ fn unlinkThread(p: *Process, t: *thread.Thread) void {
         thread.noteLeaving(t); // under the tree lock, with the count: in one or the other
         // Its time stays the process's (`getrusage`), the slice it is in
         // included.
-        p.dead_run_cycles +|= @import("stats.zig").runSoFar(@atomicLoad(u64, &t.run_cycles, .monotonic), @atomicLoad(bool, &t.on_cpu, .monotonic), @atomicLoad(u64, &t.run_since, .monotonic), @import("stats.zig").rdtsc());
+        p.dead_run_cycles +|= thread.runTime(t);
+        p.dead_sampled.user +|= @atomicLoad(u64, &t.user_sampled, .monotonic);
+        p.dead_sampled.sys +|= @atomicLoad(u64, &t.sys_sampled, .monotonic);
         p.dead_slices +|= @atomicLoad(u64, &t.slices, .monotonic);
         p.max_pages = @max(p.max_pages, p.pages);
         signal.dropThreadQueue(p, t); // signals for it alone go with it
@@ -2017,7 +2242,7 @@ pub const WaitResult = union(enum) {
     /// A child that ended, stopped or was continued: its process ID and
     /// the status `wait4` reports (`(code << 8)`, the signal that ended
     /// it, `(sig << 8) | 0x7f` for a stop, `0xffff` for a continue).
-    exited: struct { pid: usize, status: u32, how: How = .exited, run_cycles: u64 = 0, max_pages: u64 = 0 },
+    exited: struct { pid: usize, status: u32, how: How = .exited, cpu: cputime.Split = .{}, max_pages: u64 = 0 },
     /// Children there are, and none has ended (`WNOHANG`).
     none_yet,
     /// No child matches.
@@ -2035,6 +2260,8 @@ pub const How = enum { exited, killed, stopped, continued };
 /// group; below -1, any in the group `-pid`.
 pub fn waitChild(pid: i64, how: WaitFor) WaitResult {
     const me = thread.current().process.?;
+    // The user and system time of the child collected, its children's included.
+    var used: cputime.Split = .{};
     const found: *Process = blk: {
         const held = tree_lock.acquire();
         defer tree_lock.release(held);
@@ -2059,7 +2286,10 @@ pub fn waitChild(pid: i64, how: WaitFor) WaitResult {
                     child.collected = true;
                     setParentLocked(child, null);
                     // What it used, and what its children did, is ours now.
-                    me.children_run_cycles += child.dead_run_cycles + child.children_run_cycles;
+                    const own = cputime.adjust(&child.cpu_told, child.dead_run_cycles, child.dead_sampled);
+                    used = .{ .user = own.user +| child.children_cpu.user, .sys = own.sys +| child.children_cpu.sys };
+                    me.children_cpu.user +|= used.user;
+                    me.children_cpu.sys +|= used.sys;
                     me.children_slices += child.dead_slices + child.children_slices;
                     me.children_max_pages = @max(me.children_max_pages, @max(child.max_pages, child.children_max_pages));
                     break :blk child;
@@ -2082,10 +2312,9 @@ pub fn waitChild(pid: i64, how: WaitFor) WaitResult {
     const sig = found.term_signal.load(.acquire);
     const status: u32 = if (sig != 0) sig else @as(u32, @intCast(found.exit_code.? & 0xFF)) << 8;
     const child_pid = found.pid;
-    const used = found.dead_run_cycles + found.children_run_cycles;
     const most = @max(found.max_pages, found.children_max_pages);
     release(found); // the list's reference
-    return .{ .exited = .{ .pid = child_pid, .status = status, .how = if (sig != 0) .killed else .exited, .run_cycles = used, .max_pages = most } };
+    return .{ .exited = .{ .pid = child_pid, .status = status, .how = if (sig != 0) .killed else .exited, .cpu = used, .max_pages = most } };
 }
 
 /// The parent's process ID, or 0 for a process with none.
@@ -2293,6 +2522,10 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
         .vfork_pending = vfork,
         .mem = mem.*,
     };
+    // Its `RLIMIT_CPU` is its parent's, against its own time, from none;
+    // the CPU-time interval timers are not given to it, as on Linux.
+    // (Nobody else sees it yet: no lock.)
+    rearmCpuTimersLocked(child);
 }
 
 /// `forkProcess`'s thread for the child: made, not started, with the

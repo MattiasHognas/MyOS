@@ -2309,6 +2309,15 @@ fn itimers() TestError!void {
     try expectProgram("/test/itimer");
 }
 
+/// CPU time counted and told (`/test/cputime`): the two CPU-time clocks
+/// against a busy loop and a sleep, another thread's and a process's
+/// clock by ID, user and system time apart in `getrusage`, `times` and
+/// `/proc/self/stat`, a child's after `wait4`, `ITIMER_VIRTUAL` and
+/// `ITIMER_PROF`, and `RLIMIT_CPU` (`SIGXCPU`, then `SIGKILL`).
+fn cpuTime() TestError!void {
+    try expectProgram("/test/cputime");
+}
+
 /// What real programs found missing, each on its own (`/test/compat_abi`):
 /// descriptor arguments read as `int`s, `/dev/zero`, `close_range`, a
 /// blocked `SIGCHLD` kept for a signalfd with how the child ended.
@@ -6048,6 +6057,7 @@ fn runCases() noreturn {
         .{ .name = "EPOLLEXCLUSIVE wakes one worker per connection and loses none; a change wakes only its waiters (ring 3)", .func = wakeups },
         .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
         .{ .name = "interval timers: alarm, setitimer, getitimer, SIGALRM, kept by execve (ring 3)", .func = itimers },
+        .{ .name = "CPU time: clocks, getrusage, times, /proc stat, CPU-time timers, RLIMIT_CPU (ring 3)", .func = cpuTime },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
         .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello, .fxsave = true },

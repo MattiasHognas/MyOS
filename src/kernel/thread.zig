@@ -111,6 +111,7 @@
 
 const std = @import("std");
 const stats = @import("stats.zig");
+const cputime = @import("cputime.zig");
 const clock = @import("clock.zig");
 const root = @import("root");
 const abi = @import("abi");
@@ -476,7 +477,21 @@ pub const Thread = struct {
     wait_cycles: u64 = 0,
     slices: u64 = 0,
     ready_since: u64 = 0,
+    /// When its slice began; 0 while it is not on a CPU. With
+    /// `run_cycles`, written between `beginRunUpdate` and `endRunUpdate`.
     run_since: u64 = 0,
+    /// Odd while `run_cycles` and `run_since` are being written: a
+    /// reader on another CPU reads again (`runTime`).
+    run_seq: u32 = 0,
+    /// Of its run time, what the timer found it doing (`cputime.zig`):
+    /// cycles given to time in its program and in the kernel, and when
+    /// it was last sampled (TSC). Written only by the CPU it runs on.
+    user_sampled: u64 = 0,
+    sys_sampled: u64 = 0,
+    sample_at: u64 = 0,
+    /// The user and system time told of it last (`cputime.adjust`), that
+    /// the next is never less. Under the tree lock.
+    cpu_told: cputime.Split = .{},
     /// What was left of its slice (ticks) when it was switched away from
     /// while it could run on; 0: its next slice is a whole one
     /// (`switchToNext`). Under the scheduler lock.
@@ -725,6 +740,22 @@ fn idleOnce() void {
     const c = percpu.current();
     assert.check(.thread, queues[c.id].head == null or !c.runs_threads, "halting while thread {d} is ready", .{if (queues[c.id].head) |t| t.id else 0});
     c.idle = true;
+    // The thread whose stack this is waits (or has ended): its CPU time
+    // stops while the CPU idles, and goes on if it runs again from here.
+    const me = current();
+    const paused = me.run_since != 0;
+    if (paused) {
+        const now = stats.rdtsc();
+        beginRunUpdate(me);
+        @atomicStore(u64, &me.run_cycles, me.run_cycles +| stats.cyclesSince(now, me.run_since), .release);
+        @atomicStore(u64, &me.run_since, 0, .release);
+        endRunUpdate(me);
+    }
+    defer if (paused) {
+        beginRunUpdate(me);
+        @atomicStore(u64, &me.run_since, stats.rdtsc(), .release);
+        endRunUpdate(me);
+    };
     c.preempt_requested = false; // under the scheduler lock, as it is set
     // Polling from here on, said under the lock: a waker never finds this
     // CPU idle and not polling while it is about to poll.
@@ -1273,10 +1304,23 @@ fn switchToNext() bool {
     const now = stats.rdtsc();
     // (A thread made ready by another CPU has that CPU's reading in
     // `ready_since`, which may be a moment ahead of this one's.)
-    if (prev.run_since != 0) prev.run_cycles +|= stats.cyclesSince(now, prev.run_since);
+    if (prev.process) |p| {
+        // Its CPU-time timers and limit have the time since its last
+        // sample (`sampleCpuTime`): the tick that looks at them next
+        // finds it there.
+        if (p.cpu_watch.load(.monotonic)) proc.chargeAtSwitch(p, prev, now -| @max(prev.sample_at, prev.run_since));
+    }
+    // Its run time, and that it runs no more: a reader on another CPU
+    // (`runTime`) sees both or neither.
+    beginRunUpdate(prev);
+    if (prev.run_since != 0) @atomicStore(u64, &prev.run_cycles, prev.run_cycles +| stats.cyclesSince(now, prev.run_since), .release);
+    @atomicStore(u64, &prev.run_since, 0, .release);
+    endRunUpdate(prev);
     if (next.ready_since != 0) next.wait_cycles +|= stats.cyclesSince(now, next.ready_since);
     next.ready_since = 0;
-    next.run_since = now;
+    beginRunUpdate(next);
+    @atomicStore(u64, &next.run_since, now, .release);
+    endRunUpdate(next);
     next.slices += 1;
     next.state = .running;
     next.on_cpu = true;
@@ -1347,6 +1391,69 @@ fn finishSwitch() void {
 pub fn retire() noreturn {
     _ = cpu.saveAndDisableInterrupts(); // `block` wants them off; it turns them on to sleep
     while (true) block();
+}
+
+fn beginRunUpdate(t: *Thread) void {
+    @atomicStore(u32, &t.run_seq, t.run_seq +% 1, .release);
+}
+
+fn endRunUpdate(t: *Thread) void {
+    @atomicStore(u32, &t.run_seq, t.run_seq +% 1, .release);
+}
+
+/// What `t` has had of a CPU (TSC cycles) up to now, the slice it is in
+/// included: from any CPU, without a lock. Never less than a reading
+/// before it, as long as `t` is not freed meanwhile (the caller sees to
+/// that: it is the caller, or the tree lock is held).
+pub fn runTime(t: *const Thread) u64 {
+    while (true) {
+        const seq = @atomicLoad(u32, &t.run_seq, .acquire);
+        if (seq & 1 != 0) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        const cycles = @atomicLoad(u64, &t.run_cycles, .acquire);
+        const since = @atomicLoad(u64, &t.run_since, .acquire);
+        const now = stats.rdtsc();
+        if (@atomicLoad(u32, &t.run_seq, .acquire) != seq) continue;
+        return cycles +| (if (since != 0) stats.cyclesSince(now, since) else 0);
+    }
+}
+
+/// The timer interrupted this CPU, in the program if `user`: the time of
+/// the thread here since its last sample is user or system time
+/// (`cputime.zig`), and goes to its process's CPU-time timers and limit,
+/// if it has any. From the timer interrupt, before anything else.
+pub fn sampleCpuTime(user: bool) void {
+    const c = percpu.currentIfReady() orelse return;
+    const t: *Thread = @ptrCast(@alignCast(c.thread orelse return));
+    const p = t.process orelse return;
+    if (t.run_since == 0) return;
+    const now = stats.rdtsc();
+    const d = now -| @max(t.sample_at, t.run_since);
+    @atomicStore(u64, &t.sample_at, now, .monotonic);
+    if (user) {
+        @atomicStore(u64, &t.user_sampled, t.user_sampled +| d, .monotonic);
+    } else {
+        @atomicStore(u64, &t.sys_sampled, t.sys_sampled +| d, .monotonic);
+    }
+    if (p.cpu_watch.load(.monotonic)) proc.chargeAtTick(p, d, user);
+}
+
+/// Whether the thread on `c` has a process whose CPU time is watched
+/// (CPU-time timers, `RLIMIT_CPU`): its CPU then takes every tick, as
+/// they are looked at in it.
+pub fn cpuTimeWatched(c: *const percpu.PerCpu) bool {
+    const t: *const Thread = @ptrCast(@alignCast(c.thread orelse return false));
+    const p = t.process orelse return false;
+    return p.cpu_watch.load(.monotonic);
+}
+
+/// Whether the thread on `c` runs a program (its time is sampled while
+/// it runs alone, `timer.arm`).
+pub fn runsProgram(c: *const percpu.PerCpu) bool {
+    const t: *const Thread = @ptrCast(@alignCast(c.thread orelse return false));
+    return t.process != null;
 }
 
 /// Timer tick: count down the current thread's time slice, and ask for it

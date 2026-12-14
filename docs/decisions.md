@@ -746,6 +746,21 @@ TSC-deadline mode a timer is due at a value of the TSC, as on Linux, so
 no rate measured against another clock comes into it; count mode is the
 fallback (`timer.zig`, `apic.zig`).
 
+A program's thread that runs alone still has its timer every 100 ms,
+for its user and system time to be told apart, and one whose process
+has CPU-time timers or `RLIMIT_CPU` takes every tick, as Linux's
+`nohz_full` keeps the tick for a task with CPU timers.
+
+### CPU time: exact in total, divided by sampling
+
+A thread's run time is counted exactly at each switch; how it divides
+into user and system time is sampled by the timer interrupt and the
+whole divided in the samples' proportion (Linux's tick-based default,
+with its `cputime_adjust`). Counting the division exactly would read
+the TSC at every entry to and exit from the kernel, two readings a
+system call of some 20 cycles each, against a `getppid` of 32 ns;
+not done.
+
 ### An idle CPU polls for up to 50 µs before it halts
 
 As Linux's guest halt polling; a waker skips the interrupt to a CPU

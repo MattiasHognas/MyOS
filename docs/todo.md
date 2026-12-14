@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - `fsync` with four programs, slower than five days ago (IO-26)
-- What a desktop's programs meet: CPU time, `/dev/shm`, timers at their time, POSIX timers (PROG-14, PROG-50, MEM-13, PROG-51)
+- What a desktop's programs meet: `/dev/shm`, timers at their time, POSIX timers (PROG-50, MEM-13, PROG-51)
 - Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
@@ -2361,23 +2361,6 @@ Next free id: PROG-61
     installed to a disk it comes up the same after a restart; its size
     and the memory a live session takes are written down.
 
-- [ ] **PROG-14 CPU time is counted and told**: nothing tells a program
-  what it has run. `CLOCK_PROCESS_CPUTIME_ID` and
-  `CLOCK_THREAD_CPUTIME_ID` answer with the monotonic clock
-  (`syscall.zig`); `/proc/<pid>/stat` has 0 for user and system time
-  after any amount of work; `getrusage` tells all of what the kernel
-  counts (`proc.usage`) as user time and none as system time; `times`
-  is not there; `ITIMER_VIRTUAL` and `ITIMER_PROF` are `EINVAL`; and
-  `RLIMIT_CPU` is kept but ends nothing. A program that waits until
-  it has used some CPU time waits for ever (LTP's `clock_gettime01`),
-  and bash's `time` prints nonsense.
-  - *Done when*: user and system time are counted for each thread
-    where it enters and leaves the kernel, at no cost a benchmark
-    shows (`getppid`, `page_fault`); both clocks, `/proc/<pid>/stat`,
-    `getrusage`, `times` and `clock_getcpuclockid` of another process
-    tell them; a process past `RLIMIT_CPU` gets `SIGXCPU` and then
-    `SIGKILL` as on Linux; the two timers count CPU time; and a ring-3
-    case checks each against a loop of known length.
 - [ ] **PROG-50 `/dev/shm`, `/proc/cmdline` and two files of
   `/proc/sys/kernel`**: in a Debian tree `/dev/shm` is not there, so
   `shm_open` is `ENOENT`; `/proc/cmdline`, `/proc/sys/kernel/pid_max`
@@ -2395,8 +2378,10 @@ Next free id: PROG-61
   there. coreutils' `timeout` asks at every start and falls back to
   `setitimer`; glibc's `timer_create` with `SIGEV_THREAD`, runtimes'
   profilers and Qt and GLib event loops ask without a fallback.
-  - *Needs* PROG-14 for the CPU-time clocks (the others do not).
-    *Done when*: timers on `CLOCK_REALTIME` and `CLOCK_MONOTONIC` with
+  CPU-time clocks sleep by asking at each tick (`clock_nanosleep`), and a
+  thread's clock of another thread is refused there; both become real
+  timers with this.
+  - *Done when*: timers on `CLOCK_REALTIME` and `CLOCK_MONOTONIC` with
     `SIGEV_SIGNAL`, `SIGEV_THREAD_ID` and `SIGEV_NONE` work as Linux's
     in a ring-3 case (one shot, interval, overrun count, delete while
     pending, a limit by `RLIMIT_SIGPENDING`), and `timeout 1 sleep 5`

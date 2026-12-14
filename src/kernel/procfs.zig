@@ -60,6 +60,7 @@ const heap = @import("heap.zig");
 const pmm = @import("pmm.zig");
 const pagecache = @import("pagecache.zig");
 const proc = @import("process.zig");
+const cputime = @import("cputime.zig");
 const cred_mod = @import("cred.zig");
 const user_memory = @import("user_memory.zig");
 const cpuinfo = @import("cpuinfo.zig");
@@ -506,8 +507,9 @@ pub fn generateThread(file: File, p: *proc.Process, tid: u64) error{OutOfMemory}
         .task_status => try statusText(p, tid),
         .task_stat => blk: {
             const info = proc.describe(p);
-            break :blk try std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} {d} {d} 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
-                tid, name, info.state, info.ppid, info.pgid, info.sid, ttyNr(info.tty), tpgid(info.tpgid), info.threads, p.start_ticks, p.pages,
+            const times = cpuTicks(p, tid);
+            break :blk try std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} {d} {d} 0 0 0 0 0 {d} {d} {d} {d} 20 0 {d} 0 {d} 0 {d}\n", .{
+                tid, name, info.state, info.ppid, info.pgid, info.sid, ttyNr(info.tty), tpgid(info.tpgid), times[0], times[1], times[2], times[3], info.threads, p.start_ticks, p.pages,
             });
         },
         else => try generate(file, p),
@@ -685,6 +687,18 @@ fn tpgid(group: u64) i64 {
     return if (group == 0) -1 else @intCast(group);
 }
 
+/// The user, system, children's user and children's system time of `p`
+/// in clock ticks, as `stat` shows them; with `tid`, that thread's own
+/// (and the process's children's, as Linux shows). Not inlined: a frame
+/// of its own.
+noinline fn cpuTicks(p: *proc.Process, tid: ?u64) [4]u64 {
+    const own = if (tid) |id| proc.threadCpuTimes(p, id) orelse cputime.Split{} else proc.usage(p, false).cpu;
+    const children = proc.usage(p, true).cpu;
+    var out: [4]u64 = undefined;
+    for (&out, [4]u64{ own.user, own.sys, children.user, children.sys }) |*o, cycles| o.* = cputime.nsToClockTicks(proc.cpuNs(cycles));
+    return out;
+}
+
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
@@ -694,9 +708,10 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             // fault counts, utime stime cutime cstime, priority nice
             // threads 0, starttime in clock ticks, vsize, rss in pages.
             const info = proc.describe(p);
+            const times = cpuTicks(p, null);
             // (The name is its first thread's: what `prctl(PR_SET_NAME)` set.)
             var name_buf: [16]u8 = undefined;
-            return std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} {d} {d} 0 0 0 0 0 0 0 0 0 20 0 {d} 0 {d} 0 {d}\n", .{
+            return std.fmt.allocPrint(heap.allocator, "{d} ({s}) {c} {d} {d} {d} {d} {d} 0 0 0 0 0 {d} {d} {d} {d} 20 0 {d} 0 {d} 0 {d}\n", .{
                 p.pid,
                 threadComm(p, p.pid, &name_buf),
                 info.state,
@@ -705,6 +720,10 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
                 info.sid,
                 ttyNr(info.tty),
                 tpgid(info.tpgid),
+                times[0],
+                times[1],
+                times[2],
+                times[3],
                 info.threads,
                 p.start_ticks,
                 p.pages,

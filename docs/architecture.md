@@ -377,11 +377,20 @@ callback (the completion core, `src/kernel/io_core.zig`, `io.zig`): a call
 on a pipe, a socket, the terminal, `poll`, `epoll_wait` or the disk hands
 the object a request and waits for it to end ([concurrency and
 locking](locking.md#requests-and-completions)). Each CPU's timer is one-shot: at most
-a tick away while it runs threads, not at all while a thread runs alone
-on it, and at the first kernel timer while it idles (CPU 0 keeps the
-kernel's timers). The clock is the TSC where it is invariant, else the
-HPET; a vDSO lets programs read it without a system call. Read: [concurrency and
-locking](locking.md), `src/kernel/sync/`, `src/kernel/timer.zig`.
+a tick away while it runs threads, every 100 ms while a program's thread
+runs alone on it (not at all for a kernel thread alone), every tick
+again for a program with CPU-time timers or `RLIMIT_CPU`, and at the
+first kernel timer while it idles (CPU 0 keeps the kernel's timers). The
+clock is the TSC where it is invariant, else the HPET; a vDSO lets
+programs read it without a system call. CPU time: a thread's run time
+is exact, added at each switch and read to the moment; how it divides
+into user and system time is sampled by the timer interrupt (what it
+interrupted gets the time since the last sample), as Linux's default
+accounting does, and the whole is divided in the samples' proportion,
+never telling a part smaller than before; the entries to the kernel
+read no clock. The CPU-time interval timers and `RLIMIT_CPU` are looked
+at in each tick. Read: [concurrency and locking](locking.md),
+`src/kernel/sync/`, `src/kernel/timer.zig`, `src/kernel/cputime.zig`.
 
 **Processes.** Who owns what, what is freed when, the process tree, and
 per-process limits. Read: `src/kernel/process.zig`.
