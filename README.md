@@ -66,14 +66,14 @@ the same QEMU and KVM on the same machine, 4 CPUs:
 
 | Operation | MyOS | Linux |
 | --- | --- | --- |
-| Pipe round trip between two processes | 0.91 µs | 1.36 µs |
-| Futex round trip | 568 ns | 981 ns |
-| `mmap`, touch and `munmap` of a page | 0.9 µs | 1.2 µs |
-| Page faults, 8 threads | 0.47 × Linux's time | |
+| Pipe round trip between two processes | 0.48 µs | 1.08 µs |
+| Futex round trip | 615 ns | 1.02 µs |
+| `mmap`, touch and `munmap` of a page | 0.8 µs | 1.1 µs |
+| Page faults, 8 threads on 8 CPUs | 0.51 × Linux's time | |
 | `clock_gettime` | 17 ns | 15 ns |
-| `fork` and `wait4` | 17 µs | 14 µs |
-| An HTTP request to ASP.NET Core, keep-alive | 12.1 µs | 12.0 µs |
-| An HTTP request to Go's `net/http`, keep-alive | 16.8 µs | 14.3 µs |
+| `fork` and `wait4` | 9.7 µs | 13.4 µs |
+| An HTTP request to ASP.NET Core, keep-alive | 8.9 µs | 12.5 µs |
+| An HTTP request to Go's `net/http`, keep-alive | 6.0 µs | 11.1 µs |
 
 Storage has the most left to do: one to four times ext4's time for
 most file operations with one thread, and more with several. Every gap

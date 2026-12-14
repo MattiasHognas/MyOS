@@ -336,8 +336,8 @@ What spread to expect, on the AMD Zen 5 development machine:
   results flags only more than that.
 - The benchmarks read from the disk (`_cold`) move by a third from run
   to run. `native_seq_write` is not comparable at any precision (one
-  boot's five runs lie between 34 and 161 µs), nor `http_go` with one
-  copy (12 to 42 µs).
+  boot's five runs lie between 34 and 161 µs, and two runs' medians on
+  one tree were 79 and 137 µs).
 - `unlink` and `rename` with one copy come out at one of two values
   from boot to boot (`native_unlink` near 2080 or 2720 ns,
   `overlay_unlink` 2330 or 3030, `native_rename` 3300 or 3590), on the
@@ -402,6 +402,7 @@ The benchmarks, each a fixed amount of work per run (reads stop after
 | `create`, `stat`, `unlink` | 2000 files of 1 KiB in one directory |
 | `rename`, `link` | Each of those files renamed in its directory, as `dpkg` puts what it unpacked in place; each given a second name there |
 | `lookup` | `stat` of random names in a directory of 10 000 |
+| `readlink`, `fstat`, `stat_noent` | The parts of that `stat`: `readlinkat` of its random names (the walk, refused with EINVAL), `fstat` of one of its files (the answer without the walk), `stat` of random names not there; every name asked for once beforehand |
 | `tree_walk` | `getdents64` and `stat` of each of the 4368 entries of a tree three deep, each name from its directory's descriptor; per entry |
 | `stat_up` | `stat("../x")` from an open directory of that tree, 4096 times |
 | `stat_cwd` | `stat("x")` of the names in the working directory, a directory of that tree; with 2 and 4 copies the threads share it |
@@ -429,31 +430,38 @@ MyOS ReleaseSafe with every protection on against Linux 7.3.8 with its
 default mitigations, 4 CPUs and 1 GiB under KVM on the AMD Zen 5
 development machine (Ryzen 9 9950X3D). Times are for one operation;
 "÷" is MyOS's time divided by Linux's, so below 1 is faster than Linux.
-A row is a measurement of its date, not a promise about today: run the
-benchmark before relying on one.
+Every figure with 4 CPUs in the tables below is from one full run of both systems
+on one commit, with nothing else measuring on the machine: 2026-12-14,
+commit dac3283 with the three probes `readlink`, `fstat` and
+`stat_noent` added to `bench.zig`, `tools/bench/results/dac3283.csv`.
+A row is a measurement of that run, not a promise about today: run the
+benchmark before relying on one. A second full run on the same tree an
+hour earlier agreed with it to within 10% on most rows; it differed by
+more on `native_seq_write` with one copy (79 against 137 µs), the
+overlay's cold listings (4.36 and 6.32 against 5.62 and 8.70 µs), and
+`mmap_churn` with two copies (5.9 against 11.0 µs).
 
-System calls, processes, memory and the network (all from one run,
-2026-12-09, commit 5b65080, `tools/bench/results/5b65080.csv`):
+System calls, processes, memory and the network:
 
 | Benchmark | MyOS | Linux | ÷ | MyOS, 4 copies | Linux, 4 copies | ÷ |
 | --- | --- | --- | --- | --- | --- | --- |
-| `clock_gettime` (through the vDSO) | 16 ns | 15 ns | 1.07 | | | |
-| `clock_gettime_syscall` | 47 ns | 54 ns | 0.87 | | | |
-| `getppid` | 32 ns | 31 ns | 1.04 | 32 ns | 32 ns | 1.02 |
-| `signal_roundtrip` (a signal to oneself and back) | 514 ns | 507 ns | 1.01 | | | |
-| `futex_pingpong` (two threads kept to one CPU; 2026-12-14, on cf217fa) | 617 ns | 1.02 µs | 0.60 | | | |
-| `pipe_pingpong` (between two processes) | 451 ns | 1.11 µs | 0.41 | | | |
-| `fork_wait` | 9.99 µs | 13.5 µs | 0.74 | | | |
-| `thread_create` (a thread started and joined) | 28.3 µs | 33.3 µs | 0.85 | | | |
-| `page_fault` | 34 ns | 37 ns | 0.90 | 54 ns | 90 ns | 0.60 |
-| `mmap_churn` (`mmap`, touch and `munmap` of a page) | 777 ns | 1.17 µs | 0.67 | 21.4 µs | 31.7 µs | 0.68 |
-| `madv_dontneed` | 34 ns | 36 ns | 0.92 | 54 ns | 54 ns | 0.99 |
-| `tcp_connect` (loopback) | 11.8 µs | 11.1 µs | 1.07 | 34.3 µs | 22.0 µs | 1.56 |
-| `http_go` (one keep-alive connection on loopback, Go `net/http`) | 34.4 µs | 11.2 µs | 3.08 | 11.6 µs | 21.6 µs | 0.53 |
-| `http_aspnet` (the same, ASP.NET Core) | 8.08 µs | 13.3 µs | 0.61 | 14.1 µs | 30.9 µs | 0.46 |
-| `dotnet_alloc` | 2.2 ns | 2.3 ns | 0.96 | 3.7 ns | 3.9 ns | 0.95 |
+| `clock_gettime` (through the vDSO) | 16.5 ns | 15.3 ns | 1.08 | | | |
+| `clock_gettime_syscall` | 47 ns | 54 ns | 0.86 | | | |
+| `getppid` | 33 ns | 30 ns | 1.10 | 33 ns | 31 ns | 1.08 |
+| `signal_roundtrip` (a signal to oneself and back) | 529 ns | 502 ns | 1.05 | | | |
+| `futex_pingpong` (two threads kept to one CPU) | 615 ns | 1.02 µs | 0.60 | | | |
+| `pipe_pingpong` (between two processes) | 483 ns | 1.08 µs | 0.45 | | | |
+| `fork_wait` | 9.74 µs | 13.4 µs | 0.73 | | | |
+| `thread_create` (a thread started and joined) | 29.8 µs | 32.7 µs | 0.91 | | | |
+| `page_fault` | 34 ns | 37 ns | 0.91 | 56 ns | 108 ns | 0.51 |
+| `mmap_churn` (`mmap`, touch and `munmap` of a page) | 813 ns | 1.10 µs | 0.74 | 20.7 µs | 29.3 µs | 0.71 |
+| `madv_dontneed` | 34 ns | 36 ns | 0.92 | 58 ns | 54 ns | 1.09 |
+| `tcp_connect` (loopback) | 5.12 µs | 11.3 µs | 0.45 | 14.8 µs | 21.4 µs | 0.69 |
+| `http_go` (one keep-alive connection on loopback, Go `net/http`) | 6.00 µs | 11.1 µs | 0.54 | 11.8 µs | 21.9 µs | 0.54 |
+| `http_aspnet` (the same, ASP.NET Core) | 8.86 µs | 12.5 µs | 0.71 | 13.4 µs | 30.6 µs | 0.44 |
+| `dotnet_alloc` | 2.2 ns | 2.2 ns | 1.00 | 3.7 ns | 3.7 ns | 1.00 |
 | `dotnet_cpu` | 1.1 ns | 1.1 ns | 1.00 | 1.1 ns | 1.1 ns | 1.00 |
-| `dotnet_threadpool` (a work item) | 60 ns | 71 ns | 0.85 | 213 ns | 248 ns | 0.86 |
+| `dotnet_threadpool` (a work item) | 61 ns | 73 ns | 0.84 | 209 ns | 194 ns | 1.08 |
 
 `futex_pingpong` keeps both threads to one CPU, so that each hand-off
 is a sleep, a wake-up and a switch on both kernels. Left free on two
@@ -477,115 +485,116 @@ ceiling: one copy takes 5.4 µs a connection against Linux's 10.7, eight
 44 µs against 29. `http_go` and `http_aspnet`, each copy on one
 connection kept open, hardly take that lock (under 0.1% of the time);
 what they wait for is the scheduler's lock, 17 to 21% of the CPUs' time
-for `http_go` with four and eight copies. `http_go` with one connection
-takes 6.5 to 7.2 µs on that commit (three boots, 4 CPUs; Linux 11.0),
-not the 34.4 µs of the run above.
+for `http_go` with four and eight copies.
 
-With 8 CPUs and 8 threads (2026-11-30, as MyOS ÷ Linux): `mmap_churn`
-0.45 to 0.47, `page_fault` 0.47 to 0.49, `madv_dontneed` 1.27 to 1.56.
+With 8 CPUs and 8 copies (the same tree, the run after it,
+`tools/bench/results/dac3283-8cpus.csv`):
 
-Reads and writes (the same run, 2026-12-09, commit 5b65080, but for
-`native_fsync_append`):
+| Benchmark | MyOS, 8 copies | Linux, 8 copies | ÷ |
+| --- | --- | --- | --- |
+| `getppid` | 34 ns | 32 ns | 1.06 |
+| `page_fault` | 81 ns | 157 ns | 0.51 |
+| `mmap_churn` | 30.4 µs | 62.7 µs | 0.49 |
+| `madv_dontneed` | 81 ns | 67 ns | 1.22 |
+| `tcp_connect` | 32.8 µs | 25.7 µs | 1.27 |
+| `http_go` | 17.3 µs | 23.6 µs | 0.73 |
+| `http_aspnet` | 17.3 µs | 32.1 µs | 0.54 |
+
+Reads and writes:
 
 | Benchmark | MyOS | Linux | ÷ | MyOS, 4 copies | Linux, 4 copies | ÷ |
 | --- | --- | --- | --- | --- | --- | --- |
-| `native_seq_read` | 1.34 µs | 928 ns | 1.45 | 1.58 µs | 916 ns | 1.72 |
-| `native_seq_read_cold` | 38.9 µs | 16.0 µs | 2.43 | 63.0 µs | 24.2 µs | 2.60 |
-| `native_rand_read` | 210 ns | 181 ns | 1.16 | 453 ns | 259 ns | 1.75 |
-| `native_rand_read_cold` | 79.6 µs | 68.4 µs | 1.16 | 95.0 µs | 66.6 µs | 1.43 |
-| `native_seq_write` | 56.9 µs | 10.6 µs | 5.35 | 153.7 µs | 30.8 µs | 5.00 |
-| `native_rand_write` | 5.08 µs | 5.29 µs | 0.96 | 27.1 µs | 21.9 µs | 1.23 |
-| `native_rand_write_cold` | 21.2 µs | 8.87 µs | 2.39 | | | |
-| `native_fsync_append` (2026-12-09, on c2719cf with the superblock written with Force Unit Access) | 725 µs | 699 µs | 1.04 | 789 µs | 1.34 ms | 0.59 |
-| `erofs_seq_read` | 1.24 µs | 1.03 µs | 1.20 | 1.42 µs | 950 ns | 1.50 |
-| `erofs_seq_read_cold` | 27.3 µs | 9.83 µs | 2.77 | 76.9 µs | 22.2 µs | 3.46 |
-| `erofs_rand_read` | 203 ns | 155 ns | 1.31 | 431 ns | 275 ns | 1.57 |
-| `erofs_rand_read_cold` | 87.7 µs | 66.5 µs | 1.32 | 92.3 µs | 61.9 µs | 1.49 |
-| `vfat_seq_read` | 1.16 µs | 1.23 µs | 0.94 | 2.19 µs | 1.25 µs | 1.76 |
-| `vfat_seq_read_cold` | 36.3 µs | 26.3 µs | 1.38 | 99.6 µs | 78.8 µs | 1.26 |
-| `vfat_rand_read` | 234 ns | 188 ns | 1.24 | 1.20 µs | 283 ns | 4.26 |
-| `vfat_rand_read_cold` | 79.5 µs | 90.5 µs | 0.88 | 332.5 µs | 66.9 µs | 4.97 |
-| `vfat_seq_write` | 25.1 µs | 36.6 µs | 0.69 | 93.8 µs | 1.05 ms | 0.09 |
-| `vfat_rand_write` | 12.2 µs | 6.00 µs | 2.03 | 33.5 µs | 21.8 µs | 1.54 |
-| `vfat_rand_write_cold` | 14.4 µs | 12.6 µs | 1.14 | | | |
-| `vfat_fsync_append` | 1.21 ms | 692 µs | 1.76 | 3.36 ms | 2.38 ms | 1.41 |
+| `native_seq_read` | 1.39 µs | 926 ns | 1.50 | 1.57 µs | 930 ns | 1.69 |
+| `native_seq_read_cold` | 37.4 µs | 15.8 µs | 2.37 | 59.3 µs | 23.2 µs | 2.55 |
+| `native_rand_read` | 210 ns | 172 ns | 1.22 | 430 ns | 262 ns | 1.64 |
+| `native_rand_read_cold` | 76.3 µs | 66.5 µs | 1.15 | 94.4 µs | 60.7 µs | 1.55 |
+| `native_seq_write` | 137 µs | 12.2 µs | 11.21 | 156 µs | 29.8 µs | 5.22 |
+| `native_rand_write` | 4.91 µs | 5.17 µs | 0.95 | 28.7 µs | 20.5 µs | 1.40 |
+| `native_rand_write_cold` | 19.7 µs | 8.61 µs | 2.29 | | | |
+| `native_fsync_append` | 707 µs | 661 µs | 1.07 | 3.06 ms | 1.22 ms | 2.51 |
+| `erofs_seq_read` | 1.24 µs | 1.01 µs | 1.23 | 1.41 µs | 931 ns | 1.52 |
+| `erofs_seq_read_cold` | 27.6 µs | 9.91 µs | 2.78 | 56.0 µs | 22.3 µs | 2.51 |
+| `erofs_rand_read` | 206 ns | 184 ns | 1.12 | 413 ns | 248 ns | 1.66 |
+| `erofs_rand_read_cold` | 73.3 µs | 66.1 µs | 1.11 | 82.7 µs | 60.1 µs | 1.38 |
+| `vfat_seq_read` | 1.26 µs | 1.20 µs | 1.05 | 1.75 µs | 1.23 µs | 1.42 |
+| `vfat_seq_read_cold` | 35.2 µs | 25.3 µs | 1.39 | 143 µs | 66.1 µs | 2.17 |
+| `vfat_rand_read` | 236 ns | 184 ns | 1.28 | 501 ns | 283 ns | 1.77 |
+| `vfat_rand_read_cold` | 74.7 µs | 70.5 µs | 1.06 | 291 µs | 64.7 µs | 4.49 |
+| `vfat_seq_write` | 25.9 µs | 36.3 µs | 0.71 | 88.8 µs | 526 µs | 0.17 |
+| `vfat_rand_write` | 8.35 µs | 5.57 µs | 1.50 | 28.3 µs | 20.3 µs | 1.39 |
+| `vfat_rand_write_cold` | 14.3 µs | 12.0 µs | 1.19 | | | |
+| `vfat_fsync_append` | 1.05 ms | 665 µs | 1.59 | 3.32 ms | 2.35 ms | 1.41 |
 
-Names, in ns. MyOS's and Linux's figures of a row are from different
-runs where the last column names two; the letters are explained under
-the table.
+Names, in ns:
 
-| Benchmark | MyOS | MyOS, 4 copies | Linux | Linux, 4 copies | From (MyOS; Linux) |
-| --- | --- | --- | --- | --- | --- |
-| `native_stat` | 360 | 442 | 212 | 209 | A; B |
-| `native_stat_up` | 296 | | | | A |
-| `native_stat_cwd` | 258 | 538 | | | A |
-| `native_lookup` | 393 | 424 | 226 | 215 | A; B |
-| `native_lookup_cold` | 82 218 | | 18 567 | | A; F |
-| `native_tree_walk` | 330 | | 261 | | A; B |
-| `native_tree_walk_cold` | 7524 | | 6618 | | A; F |
-| `native_create` | 5240 | 37 295 | 2943 | 3441 | A; B |
-| `native_unlink` | 2212 | 19 314 | 2534 | 3145 | A; B |
-| `native_rename` | 3470 | 20 316 | 4765 | 4920 | A; D |
-| `native_link` | 2542 | 16 792 | 1825 | 1876 | A; D |
-| `overlay_stat` | 370 | 465 | 287 | 295 | A; F |
-| `overlay_stat_cwd` | 278 | 1562 | | | A |
-| `overlay_lookup` | 963 | 3638 | 452 | 300 | A; B |
-| `overlay_tree_walk` | 425 | | 285 | | A; B |
-| `overlay_create` | 5498 | 48 726 | 5555 | 5833 | A; C |
-| `overlay_unlink` | 2974 | 19 292 | 3034 | 3870 | A; C |
-| `overlay_rename` | 3676 | 21 213 | 5747 | 5498 | A; C |
-| `overlay_link` | 2716 | 17 181 | 3293 | 3419 | A; C |
-| `overlay_ls_bin` | 346 | 634 | 343 to 347 | 229 to 233 | A; E |
-| `overlay_ls_lib` | 542 | 943 | 385 to 390 | 281 to 290 | A; E |
-| `overlay_ls_bin_cold` | 4361 | | 2952 to 4250 | | A; E |
-| `overlay_ls_lib_cold` | 6756 | | 3776 to 5775 | | A; E |
-| `erofs_lookup` | 819 to 826 | 1781 to 1817 | 363 | 214 | H, I; F |
-| `erofs_lookup_cold` | 16 030 | | 13 753 | | F |
-| `erofs_tree_walk` | 447 to 448 | | 199 | | H; B |
-| `erofs_tree_walk_cold` | 1770 | | 1284 | | F |
-| `erofs_stat_up` | 416 | | | | K |
-| `erofs_stat_cwd` | 278 | 592 | | | L |
-| `vfat_stat` | 497 to 510 | 5030 | 344 | 424 | H, G; F |
-| `vfat_stat_up` | 404 | | | | K |
-| `vfat_stat_cwd` | 433 | 5341 | | | L |
-| `vfat_lookup` | 703 to 706 | 5654 | 356 | 550 | H, B; B |
-| `vfat_lookup_cold` | 2785 | | 436 449 | | G; F |
-| `vfat_tree_walk` | 675 to 686 | | 418 | | H; F |
-| `vfat_tree_walk_cold` | 1226 | | 13 512 | | G; F |
-| `vfat_create` | 12 920 | 94 670 | 118 247 | 464 227 | G; F |
-| `vfat_unlink` | 4030 | 30 000 | 8122 | 27 823 | G; F |
-
-Where the figures are from:
-
-| | Date | Commit | The run |
-| --- | --- | --- | --- |
-| A | 2026-12-14 | f3d17f7 | MyOS alone, `--only native_` and `--only overlay_`, six boots, the median of the boots' medians |
-| B | 2026-12-14 | 3fc1ddd | MyOS three boots, Linux one run of the same build |
-| C | 2026-12-14 | 6f53a74 | Linux's overlayfs over ext4, one run |
-| D | 2026-12-13 | a1014e6 | Linux's ext4, one run |
-| E | 2026-12-14 | 6334a24 | Linux in four runs of `--only overlay_ls` |
-| F | 2026-12-09 | 5b65080 | One full run of both, `tools/bench/results/5b65080.csv` |
-| G | 2026-12-14 | 6afd13f | MyOS alone, two runs, the disk image on a tmpfs |
-| H | 2026-12-14 | 1613333 | MyOS alone, three boots, their range |
-| I | 2026-12-14 | a48b236 | MyOS alone, two boots, their range |
-| K | 2026-12-14 | 6653e2f | MyOS alone, five boots |
-| L | 2026-12-14 | 21914c2 | MyOS alone, eight boots |
+| Benchmark | MyOS | Linux | ÷ | MyOS, 4 copies | Linux, 4 copies | ÷ |
+| --- | --- | --- | --- | --- | --- | --- |
+| `native_stat` | 360 | 213 | 1.70 | 402 | 207 | 1.94 |
+| `native_stat_up` | 295 | 167 | 1.77 | | | |
+| `native_stat_cwd` | 261 | 152 | 1.72 | 321 | 162 | 1.98 |
+| `native_lookup` | 392 | 230 | 1.70 | 393 | 213 | 1.84 |
+| `native_lookup_cold` | 79 163 | 14 595 | 5.42 | | | |
+| `native_readlink` | 276 | 184 | 1.50 | | | |
+| `native_fstat` | 141 | 91 | 1.55 | | | |
+| `native_stat_noent` | 338 | 169 | 2.00 | | | |
+| `native_tree_walk` | 329 | 267 | 1.23 | | | |
+| `native_tree_walk_cold` | 7422 | 5033 | 1.47 | | | |
+| `native_create` | 3725 | 2826 | 1.32 | 20 332 | 3191 | 6.37 |
+| `native_unlink` | 2018 | 2521 | 0.80 | 11 390 | 3190 | 3.57 |
+| `native_rename` | 3270 | 4092 | 0.80 | 13 047 | 3779 | 3.45 |
+| `native_link` | 2478 | 1881 | 1.32 | 10 038 | 1934 | 5.19 |
+| `overlay_stat` | 368 | 286 | 1.28 | 423 | 286 | 1.48 |
+| `overlay_stat_cwd` | 280 | 184 | 1.52 | 487 | 198 | 2.47 |
+| `overlay_lookup` | 967 | 617 | 1.57 | 1825 | 303 | 6.02 |
+| `overlay_readlink` | 277 | 220 | 1.26 | | | |
+| `overlay_fstat` | 116 | 113 | 1.03 | | | |
+| `overlay_stat_noent` | 343 | 206 | 1.67 | | | |
+| `overlay_tree_walk` | 425 | 296 | 1.44 | | | |
+| `overlay_create` | 3791 | 5183 | 0.73 | 28 040 | 5510 | 5.09 |
+| `overlay_unlink` | 2392 | 3020 | 0.79 | 12 712 | 3812 | 3.33 |
+| `overlay_rename` | 3788 | 5542 | 0.68 | 14 692 | 5250 | 2.80 |
+| `overlay_link` | 2843 | 3245 | 0.88 | 11 534 | 3325 | 3.47 |
+| `overlay_ls_bin` | 341 | 354 | 0.96 | 420 | 230 | 1.82 |
+| `overlay_ls_lib` | 535 | 398 | 1.34 | 668 | 288 | 2.32 |
+| `overlay_ls_bin_cold` | 5619 | 4534 | 1.24 | | | |
+| `overlay_ls_lib_cold` | 8696 | 6962 | 1.25 | | | |
+| `erofs_lookup` | 960 | 372 | 2.58 | 1843 | 215 | 8.59 |
+| `erofs_lookup_cold` | 17 819 | 13 199 | 1.35 | | | |
+| `erofs_readlink` | 367 | 184 | 2.00 | | | |
+| `erofs_fstat` | 101 | 89 | 1.13 | | | |
+| `erofs_stat_noent` | 404 | 170 | 2.37 | | | |
+| `erofs_tree_walk` | 457 | 206 | 2.22 | | | |
+| `erofs_tree_walk_cold` | 1109 | 1312 | 0.85 | | | |
+| `erofs_stat_up` | 421 | 167 | 2.52 | | | |
+| `erofs_stat_cwd` | 281 | 152 | 1.84 | 597 | 161 | 3.71 |
+| `vfat_stat` | 507 | 343 | 1.48 | 5237 | 420 | 12.48 |
+| `vfat_stat_up` | 403 | 219 | 1.83 | | | |
+| `vfat_stat_cwd` | 441 | 193 | 2.29 | 5358 | 223 | 24.04 |
+| `vfat_lookup` | 739 | 359 | 2.06 | 5796 | 539 | 10.76 |
+| `vfat_lookup_cold` | 3375 | 432 336 | 0.01 | | | |
+| `vfat_readlink` | 291 | 319 | 0.91 | | | |
+| `vfat_fstat` | 137 | 90 | 1.53 | | | |
+| `vfat_stat_noent` | 352 | 816 586 | 0.00 | | | |
+| `vfat_tree_walk` | 714 | 415 | 1.72 | | | |
+| `vfat_tree_walk_cold` | 1303 | 12 060 | 0.11 | | | |
+| `vfat_create` | 12 817 | 116 281 | 0.11 | 93 778 | 455 616 | 0.21 |
+| `vfat_unlink` | 10 952 | 7976 | 1.37 | 64 348 | 27 254 | 2.36 |
 
 Notes on the names' table:
 
-- The runs of A were made on four cores of their own while other work
-  ran on the rest of the machine. The changes of names (`create`,
-  `unlink`, `rename`, `link`) and the lines with four copies came out
-  higher in it than in quieter runs of the same day: `native_create`
-  3775 (20 370 with four copies), `native_stat` with four copies 388,
-  `overlay_create` 3675 (26 009 with four), `overlay_lookup` with four
-  1836.
+- `readlink`, `fstat` and `stat_noent` take apart a `stat` of the
+  large directory: `readlinkat` of its names at random, which walks the
+  path and is refused with EINVAL (the walk alone); `fstat` of one open
+  file (the answer alone, without a walk); and `stat` of names at
+  random that are not there. Every one of those names was asked for
+  once, untimed, before them.
 - With several copies the changes of names take turns at myfs's change
   lock, and lookups on EROFS and FAT32 at the volume's mutex; that is
   what the four-copy columns show ([locking](locking.md)).
 - `overlay_lookup` with one copy has two values in a boot, near 530
   and near 950.
-- No Linux figure is recorded for `stat_up` and `stat_cwd`.
+- Linux's FAT takes some 0.8 ms for each name that is not in the
+  directory of 10,000, as much the hundredth time as the first.
 
 Where a `stat` of a cached name spends its time, in ns, one copy, as
 user 0: `newfstatat` of `/mnt/bench/c0/C0000000` and the 1999 files
