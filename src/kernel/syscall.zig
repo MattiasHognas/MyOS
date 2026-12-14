@@ -122,11 +122,14 @@ fn fdArg(v: u64) u64 {
     return @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(v))))));
 }
 
-/// A path a program gave, made absolute and plain (`vfs.normalize`):
-/// relative to the process's working directory, or to the directory a
-/// descriptor is open on, unless it starts with a slash. It lives in heap
-/// memory, two buffers of `PATH_MAX` bytes being too much for a kernel
-/// stack: `deinit` when done.
+/// A path a program gave, walked: absolute and plain, relative to the
+/// process's working directory, or to the directory a descriptor is open
+/// on, unless it starts with a slash. The text is copied from the
+/// program once and walked where it lies (`vfs.walkGiven`,
+/// `Walking.prepareGiven`); in a view that moves it is made plain first
+/// (`vfs.normalize`) and walked from a copy. It lives in heap memory,
+/// three buffers of `PATH_MAX` bytes being too much for a kernel stack:
+/// `deinit` when done.
 const Path = struct {
     storage: []u8,
     text: []const u8,
@@ -155,6 +158,9 @@ const Path = struct {
     /// (`.` there), for a caller that acts on the object
     /// (`fromObjects`; `walked.object` is set): held here.
     object: ?*vfs.Dir = null,
+    /// The walk went through a link: `named` and `plain_name` are of the
+    /// path it came to, until `namedAgain` (`execve` alone asks).
+    linked: bool = false,
 
     fn deinit(self: *Path) void {
         if (self.object) |d| vfs.dirs.release(d);
@@ -349,6 +355,154 @@ const Path = struct {
         return 0;
     }
 
+    /// `plainOf` for a view that does not move: nothing is made plain.
+    /// The path as the program gave it, `len` bytes copied to where the
+    /// walk reads it (`Walking.area`, at `Walking.GIVEN_AT`), is set up to be
+    /// walked as it is (`vfs.walkGiven`): from the root if it begins with
+    /// a slash, else from the working directory or the directory
+    /// `w.dirfd`, whose path is copied in front of it (`heldGiven`). 0,
+    /// the system call's error, or `AGAIN`, as `plainFromUser`.
+    noinline fn givenOf(p: *proc.Process, w: *Walking, len: usize) u64 {
+        if (len == 0) return err(.NOENT);
+        const raw = w.area()[Walking.GIVEN_AT..][0..len];
+        w.directory_wanted = raw[len - 1] == '/';
+        w.g = .{ .buf = w.storage, .split = abi.PATH_MAX, .base = Walking.GIVEN_AT, .len = 0, .pos = Walking.GIVEN_AT, .end = @intCast(Walking.GIVEN_AT + len) };
+        if (raw[0] == '/') return 0;
+        if (vfs.dirs.isMoving()) return AGAIN;
+        const result = held: {
+            if (w.dirfd == CWD) {
+                const held = p.files_lock.acquire();
+                defer p.files_lock.release(held);
+                break :held heldGiven(p.cwd.?, w, raw);
+            }
+            w.relative_to_dir = true;
+            var rights: proc.Rights = undefined;
+            const of = getFileRights(w.dirfd, &rights) orelse return err(.BADF);
+            defer putFile(of);
+            if (!rights.lookup) return err(.PERM);
+            if (of.kind != .directory) return err(.NOTDIR);
+            break :held heldGiven(of.dir.?, w, raw);
+        };
+        result catch |e| return vfsError(e);
+        return 0;
+    }
+
+    /// `fromHeld` for a path walked as it was given: the path of the
+    /// held directory `d`, as it is now, copied in front of the relative
+    /// path `raw` (which is at `Walking.GIVEN_AT` of `w.area()`), a byte left
+    /// between the two for the slash, and where the walk starts
+    /// (`w.from`, `w.g`): at the directory. The path is not read here
+    /// beyond the `.` and `..` it begins with: what comes after is the
+    /// walk's.
+    ///
+    /// A path that begins with `..` starts at the directory above that
+    /// those lead to, where the tree of held directories knows it
+    /// (`vfs.Above`): the parent of a held directory is its parent
+    /// wherever it is now, and is walked from its object; where the tree
+    /// does not know it, at the path the directory's has above it, from
+    /// the root. In a directory that was removed nothing is found
+    /// (`error.NotFound`), but the directory itself (a path of `.` alone)
+    /// for a caller that acts on the object, and what `..` leads to.
+    /// The rest as `fromHeld`.
+    fn heldGiven(d: *vfs.Dir, w: *Walking, raw: []const u8) vfs.Error!void {
+        var lead: usize = 0;
+        var ups: usize = 0;
+        while (lead < raw.len) {
+            if (raw[lead] == '/') {
+                lead += 1;
+            } else if (raw[lead] != '.') {
+                break;
+            } else if (lead + 1 == raw.len or raw[lead + 1] == '/') {
+                lead += 1;
+            } else if (raw[lead + 1] == '.' and (lead + 2 == raw.len or raw[lead + 2] == '/')) {
+                lead += 2;
+                ups += 1;
+            } else break;
+        }
+        const itself = ups == 0 and lead == raw.len;
+        const area = w.area();
+        while (true) {
+            const s = vfs.dirs.seen();
+            const text = vfs.dirs.textOf(d);
+            const up: ?vfs.Above = if (ups != 0) vfs.Above.of(d, text, vfs.dirs.handlesOf(d), raw[0..lead], s) else null;
+            const outside = vfs.dirs.isOutside(d);
+            const gone = vfs.dirs.isGone(d) or outside;
+            var start: vfs.From = .of(d, text.len, s);
+            var len = text.len;
+            if (up) |a| {
+                start = a.from;
+                len = @min(a.from.len, text.len);
+            } else if (ups != 0) {
+                // Not known to the tree: by the path, from the root.
+                start.id = 0;
+                for (0..ups) |_| len = @max(std.mem.lastIndexOfScalar(u8, text[0..len], '/') orelse 0, 1);
+                start.len = len;
+            }
+            // (The root's path is the slash every path walked begins
+            // with: none of it is copied.)
+            const kept = if (len <= 1) 0 else len;
+            const fits = kept < abi.PATH_MAX;
+            if (fits) @memcpy(area[Walking.GIVEN_AT - 1 - kept ..][0..kept], text[0..kept]);
+            if (!vfs.dirs.still(s)) continue;
+            if (!fits) return error.NameTooLong;
+            w.relative = true;
+            w.seen = s;
+            w.from = start;
+            w.g.base = @intCast(Walking.GIVEN_AT - 1 - kept);
+            w.g.len = @intCast(kept);
+            if (ups != 0) w.g.pos = @intCast(Walking.GIVEN_AT + lead);
+            if (up) |a| if (!outside) {
+                if (a.gone) return error.NotFound;
+                return;
+            };
+            if (ups != 0 or gone) w.from.id = 0;
+            // (One outside its mount's reach has no path to go by: its
+            // text is where it was last seen through the mount.)
+            if (gone and (ups == 0 or outside)) {
+                if (!(w.objects and itself)) return error.NotFound;
+                w.object = vfs.dirs.retain(d);
+            }
+            return;
+        }
+    }
+
+    /// For `execve` of a path that went through a link (`linked`): the
+    /// path as the program named it, absolute and plain with no link
+    /// followed (`named`, `plain_name`), which the walk does not make:
+    /// read from the program again and made plain, in the buffer the
+    /// walk read links' targets into. Left as the path the walk came to
+    /// where the path has a `..` in it (after a link that is the
+    /// directory above what the link leads to, which the text does not
+    /// say), and where it cannot be read or made now.
+    noinline fn namedAgain(self: *Path, dirfd_arg: u64, ptr: u64) void {
+        const p = thread.current().process orelse return;
+        const raw_buf = heap.allocator.alloc(u8, abi.PATH_MAX) catch return;
+        defer heap.allocator.free(raw_buf);
+        const len = uaccess.copyStringFromUser(raw_buf, ptr) catch return;
+        const raw = raw_buf[0..len];
+        if (len == 0) return;
+        var parts = std.mem.splitScalar(u8, raw, '/');
+        while (parts.next()) |part| {
+            if (std.mem.eql(u8, part, "..")) return;
+        }
+        const out = self.storage[0 .. abi.PATH_MAX - 1];
+        var plain: []const u8 = undefined;
+        if (raw[0] == '/') {
+            plain = vfs.normalize(out, "/", raw) catch return;
+        } else {
+            const dirfd = fdArg(dirfd_arg);
+            const base = (if (dirfd == CWD) cwd: {
+                const d = cwdHeld(p);
+                defer vfs.dirs.release(d);
+                break :cwd DirText.of(d);
+            } else dirTextOf(dirfd)) orelse return;
+            defer base.deinit();
+            plain = vfs.normalize(out, base.text, raw) catch return;
+        }
+        self.named = plain;
+        self.plain_name = if (std.mem.lastIndexOfScalar(u8, plain, '/')) |i| plain[i + 1 ..] else plain;
+    }
+
     /// (Its frame, and `Walking.walk`'s, are on the stack under the walk,
     /// which goes deep, through links, an overlay and a filesystem on a
     /// disk: what comes before and after the walk is done in functions of
@@ -377,7 +531,7 @@ const Path = struct {
         // they were when nothing else made them: `again` makes them too,
         // and a function made in two places is not inlined by itself.)
         var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
-        if (fail == 0) fail = @call(hot_call, Walking.walk, .{&w});
+        if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
         if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
         w.reach.deinit();
         // A path from a held directory, with a directory renamed or
@@ -389,7 +543,7 @@ const Path = struct {
             putPathBuffer(storage);
             return .{ .fail = fail };
         }
-        return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object } };
+        return .{ .path = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object, .linked = w.as_given and w.g.linked } };
     }
 
     /// `fromObjects`, the path made in `out` and the system call's error
@@ -408,7 +562,7 @@ const Path = struct {
         const storage = getPathBuffer() orelse return err(.NOMEM);
         var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects };
         var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
-        if (fail == 0) fail = @call(hot_call, Walking.walk, .{&w});
+        if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
         if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
         w.reach.deinit();
         if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen)) fail = again(&w, p, ptr, follow_last);
@@ -417,7 +571,7 @@ const Path = struct {
             putPathBuffer(storage);
             return fail;
         }
-        out.* = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object };
+        out.* = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object, .linked = w.as_given and w.g.linked };
         return 0;
     }
 
@@ -493,6 +647,23 @@ const Path = struct {
         /// the user address (`fromGiven`): a `sockaddr_un`'s, which need
         /// not end in a NUL.
         given: ?[]const u8 = null,
+        /// The path is walked as it was given (`prepareGiven`, in a view
+        /// that does not move): where it and the directory it starts at
+        /// are, and whether the walk went through a link (`vfs.Given`).
+        as_given: bool = false,
+        g: vfs.Given = undefined,
+
+        /// Where a path walked as it was given is copied to in `area`:
+        /// the program's text from here on, the path of the directory a
+        /// relative one starts at in front of it.
+        const GIVEN_AT = abi.PATH_MAX;
+
+        /// For a path walked as it was given: where it is walked, the
+        /// second and third of the `Path`'s buffers as one. The first is
+        /// where a link's target is read.
+        fn area(w: *const Walking) []u8 {
+            return w.storage[abi.PATH_MAX..];
+        }
 
         fn rawBuf(w: *const Walking) []u8 {
             return w.storage[0..abi.PATH_MAX];
@@ -508,7 +679,7 @@ const Path = struct {
         /// `AGAIN`.
         fn all(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             var fail = w.prepare(p, ptr);
-            if (fail == 0) fail = w.walk();
+            if (fail == 0) fail = if (w.as_given) w.walkGiven() else w.walk();
             if (fail == 0) fail = w.finish();
             w.reach.deinit();
             return fail;
@@ -519,6 +690,9 @@ const Path = struct {
         fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             const out = w.storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
             const v = @atomicLoad(?*kview.View, &p.view, .acquire);
+            // Only a view that moves has its paths made plain before the
+            // walk: any other path is walked as it was given.
+            if (!kview.isMoving(v)) return w.prepareGiven(p, v, ptr);
             // (`plainFromUser`'s two steps, each from this frame: the copy,
             // which can fault, has nothing more under it.)
             var len: usize = 0;
@@ -542,6 +716,23 @@ const Path = struct {
             return 0;
         }
 
+        /// `prepare` for a path walked as it was given: copied once, to
+        /// where it is walked (`givenOf`), with no pass over it.
+        fn prepareGiven(w: *Walking, p: *proc.Process, v: ?*kview.View, ptr: u64) u64 {
+            w.as_given = true;
+            var len: usize = 0;
+            var failed = rawFromUser(w, ptr, w.area()[GIVEN_AT..], &len);
+            if (failed != 0) return failed;
+            failed = givenOf(p, w, len);
+            if (failed != 0) return failed;
+            // (The view is asked of each path the walk reaches, and of
+            // the one it comes to.)
+            w.reach = .{ .view = v, .beneath = if (w.relative_to_dir and v != null) dirTextOf(w.dirfd) else null };
+            w.allowed = w.reach.check();
+            w.follow = w.follow or w.directory_wanted;
+            return 0;
+        }
+
         /// The one walk of the path this call makes: its links followed,
         /// and what it names found on the way. What the program gave is
         /// no longer needed: its buffer is space to work in. From a frame
@@ -557,8 +748,33 @@ const Path = struct {
             return 0;
         }
 
+        /// `walk` for a path walked as it was given (`as_given`,
+        /// `vfs.walkGiven`), which its callers make in its place.
+        ///
+        /// (Its frame is under the whole walk: the removed directory
+        /// itself, which is not walked, is seen to in a function of its
+        /// own.)
+        fn walkGiven(w: *Walking) u64 {
+            if (w.object != null) return w.objectGiven();
+            w.text = vfs.walkGiven(&w.g, w.follow, w.allowed, &w.walked, w.objects, if (w.from.id != 0) &w.from else null) catch |e| return walkErrno(e);
+            return 0;
+        }
+
+        fn objectGiven(w: *Walking) u64 {
+            if (w.g.len == 0) w.area()[w.g.base] = '/';
+            w.text = w.area()[w.g.base..][0..@max(w.g.len, 1)];
+            w.walked = .{ .object = true };
+            return 0;
+        }
+
         fn finish(w: *Walking) u64 {
             if (w.object == null and !w.reach.allows(w.text)) return err(.NOENT);
+            // (Walked as given: the path named is the one the walk came
+            // to, but through a link, `Path.namedAgain`.)
+            if (w.as_given) {
+                w.named = w.text;
+                w.plain = w.text;
+            }
             w.plain_name = if (std.mem.lastIndexOfScalar(u8, w.plain, '/')) |i| w.plain[i + 1 ..] else w.plain;
             return 0;
         }
@@ -1403,6 +1619,7 @@ fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
     const failed = Path.fromWalkInto(&given, dirfd, ptr, true, false);
     if (failed != 0) return failed;
     defer given.deinit();
+    if (given.linked) given.namedAgain(dirfd, ptr);
     return execGiven(f, &given, argv, envp);
 }
 

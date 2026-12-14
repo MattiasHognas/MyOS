@@ -429,12 +429,21 @@ same (`Node.ino`) and reads that can fail (`Ops.read_checked`, `EIO`).
 Each mount is a device of its own to `stat` (an anonymous number by its
 slot, `vfs.devOfSlot`, which the VFS writes into the nodes it hands
 out), and `/proc/mounts` is made from the table (`vfs.eachMount`).
-A path is walked once a system call, a name after another from the root
-(`vfs.walk`, with where the walk is kept as Linux's `nameidata` keeps it:
-the mount, the directory, what the last name is): into the mount at each
-mount point, a link replaced by its target and the walk begun again, and
-what the path came to handed to the call (`vfs.Walked`), which asks
-nothing twice. A call that changes a name (`unlink`, `rename`, `mkdir`,
+A path is walked once a system call, a name after another as the program
+gave it (`vfs.walkGiven`, with where the walk is kept as Linux's
+`nameidata` keeps it: the mount, the directory, what the last name is):
+into the mount at each mount point, `.` passed over and `..` taking the
+last name off the path walked so far, a link's target walked from the
+directory the link is in, and what the path came to handed to the call
+(`vfs.Walked`), which asks nothing twice. The text is copied from the
+program once, into the middle of a block of three times `PATH_MAX` kept
+for each CPU, and walked where it lies: the names walked are put behind
+the path walked so far, which is the absolute, plain path the calls
+after and `getcwd` use, and a path with nothing to take out moves no
+byte. (A view that moves, the files `execve` loads and the kernel's own
+calls by a path still make the path plain first and walk it with
+`vfs.walk`, which begins again from the root after a link:
+[todo](todo.md), FS-138.) A call that changes a name (`unlink`, `rename`, `mkdir`,
 `link`, `symlink`, `chmod`, `truncate` and the rest) gets from the walk
 the directory the last name is in as well (Linux's `LOOKUP_PARENT`), and
 acts in the walk's mount on what the walk found: once its change has

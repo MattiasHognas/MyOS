@@ -1706,6 +1706,38 @@ fn myfsPermissions() TestError!void {
     try check(code == 0);
 }
 
+/// What a path a program gives comes to, from ring 3, at `/tmp`
+/// (`vfs.walkGiven`): `.`, `..` and doubled slashes, `..` after a link
+/// and across a mount point, a path that ends in `/.` after a link, the
+/// errors of path_resolution(7), a view not left by `..`, and the path
+/// of a file and of a working directory told plain; two copies at once;
+/// nothing left behind.
+fn pathsAsGiven() TestError!void {
+    _ = helpers.runProgram("/test/paths"); // warm up: the heap may grow
+    _ = helpers.runPair("/test/paths");
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/paths") orelse return error.Failed;
+    if (code != 0) report("/test/paths failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/paths"));
+    try check(helpers.tmpBlocksUsed() == 0);
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    try expectFootprint(memory);
+}
+
+/// `/test/paths` on the myfs partition mounted at /mnt: the same paths
+/// through a filesystem on a disk.
+fn myfsPathsAsGiven() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const code = helpers.runProgramArgs("/test/paths", &.{ "/test/paths", "/mnt" }, &.{}) orelse 255;
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (code != 0) report("/test/paths /mnt failed check", code);
+    try check(code == 0);
+}
+
 /// Identities bound to views from ring 3, two copies at once; nothing
 /// left behind.
 fn viewIdentities() TestError!void {
@@ -5733,6 +5765,7 @@ fn runCases() noreturn {
         .{ .name = "myfs, FAT32: a file in pieces is read ahead by its extents or its chain, as far as the file goes", .func = myfsReadAhead },
         .{ .name = "myfs: /test/tmp, the body every writable filesystem runs, on the volume at /mnt (ring 3)", .func = myfsTmpProgram },
         .{ .name = "myfs: permissions as Linux's where owners and bits are kept on a disk, the volume at /mnt (ring 3)", .func = myfsPermissions },
+        .{ .name = "myfs: a path as a program gives it, the volume at /mnt (ring 3)", .func = myfsPathsAsGiven },
         .{ .name = "myfs: flock and record locks know a file by two opens of it, from a chroot too (ring 3)", .func = myfsLockProgram },
         .{ .name = "overlay: flock and record locks know a file by two opens of it through the overlay, from a chroot too (ring 3)", .func = overlayLockProgram },
         .{ .name = "file mappings: a mapped file larger than the page cache may be, its pages taken back out of the mapping (ring 3)", .func = mappedReclaim },
@@ -5817,6 +5850,7 @@ fn runCases() noreturn {
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
         .{ .name = "a view narrowed by another thread while execve takes a set-user-ID program's IDs: the program built again without them if the view leaves them out by then, with them if it lists them (ring 3)", .func = setidRacedNarrowing },
         .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
+        .{ .name = "a path as a program gives it: dots, doubled slashes, .. after a link and across a mount point, a link followed before /., the errors of path_resolution(7), a view not left, paths told plain (ring 3)", .func = pathsAsGiven },
         .{ .name = "what only an owner may do and Debian's protections: O_NOATIME, protected hard links and links, /proc/<pid> owners and maps by the ptrace rule, interpreters refused by permission, at /tmp and on myfs (ring 3)", .func = protections },
         .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },

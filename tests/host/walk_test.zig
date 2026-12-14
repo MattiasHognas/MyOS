@@ -3634,3 +3634,684 @@ test "pivot_root: Linux's rules; the old root and its mounts at put_old until de
     try expect(kindAt("/vol/f") == .file and kindAt("/new/in") == .file);
     try expectEqual(@as(usize, 0), vfs.heldIn("/new"));
 }
+
+// A path walked as it was given (`vfs.walkGiven`): each name taken from
+// the program's text as the walk comes to it
+
+/// Where a link's target is read, and after it the area a path is walked
+/// in (`vfs.Given`).
+var given_buf: [GIVEN_MOST + 1 + 1024]u8 = undefined;
+const given_area = given_buf[GIVEN_MOST + 1 ..];
+var given_linked: bool = false;
+/// Where the text is copied to in `given_area`, a directory's path
+/// before it.
+const GIVEN_AT = 512;
+const GIVEN_MOST = 255;
+
+/// `path` as a program gave it walked from the directory at `base` (its
+/// path, which a path that begins with a slash does not look at), as the
+/// system call layer does: the text copied once, the directory's path
+/// before it.
+fn givenAt(base: []const u8, from: ?*const vfs.From, path: []const u8, follow_last: bool, allowed: ?vfs.Allowed, walked: ?*vfs.Walked) ![]const u8 {
+    @memcpy(given_area[GIVEN_AT..][0..path.len], path);
+    var g: vfs.Given = .{ .buf = &given_buf, .split = GIVEN_MOST + 1, .base = GIVEN_AT, .len = 0, .pos = GIVEN_AT, .end = @intCast(GIVEN_AT + path.len) };
+    if (path.len == 0 or path[0] != '/') {
+        g.len = if (base.len == 1) 0 else @intCast(base.len);
+        g.base = GIVEN_AT - 1 - g.len;
+        @memcpy(given_area[g.base..][0..g.len], base[0..g.len]);
+    }
+    given_linked = false;
+    const text = try vfs.walkGiven(&g, follow_last, allowed, walked, false, from);
+    given_linked = g.linked;
+    return text;
+}
+
+fn given(path: []const u8, follow_last: bool, walked: ?*vfs.Walked) ![]const u8 {
+    return givenAt("/", null, path, follow_last, null, walked);
+}
+
+/// What a path as given comes to by the rules of path_resolution(7),
+/// from what the VFS says of each path on the way (`vfs.kindOf`,
+/// `vfs.readLink`: no walk of the kind tested): a name looked for in
+/// the directory the path so far names, `.` and `..` of a directory
+/// only (`..` its parent, the root its own), a link's target walked
+/// from the directory the link is in. As the walk, it goes on through
+/// names below what is not there (the caller's error), but not through
+/// `.` and `..` there.
+fn modelWalk(out: []u8, start: []const u8, path: []const u8, follow_last: bool) ![]const u8 {
+    var text: [1024]u8 = undefined;
+    var from: usize = text.len - path.len;
+    @memcpy(text[from..], path);
+    var len: usize = 0;
+    if (path.len == 0 or path[0] != '/') {
+        if (start.len > 1) {
+            @memcpy(out[0..start.len], start);
+            len = start.len;
+        }
+    }
+    var state: enum { directory, nothing, not_directory } = .directory;
+    var hops: usize = 0;
+    var target: [256]u8 = undefined;
+    while (true) {
+        while (from < text.len and text[from] == '/') from += 1;
+        if (from == text.len) break;
+        const end = std.mem.indexOfScalarPos(u8, &text, from, '/') orelse text.len;
+        const name = text[from..end];
+        from = end;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) {
+            switch (state) {
+                .directory => {},
+                .nothing => return error.NotFound,
+                .not_directory => return error.NotDirectory,
+            }
+            if (name.len == 2 and len != 0) {
+                len = std.mem.lastIndexOfScalar(u8, out[0..len], '/') orelse 0;
+                // (The tests mount at paths their root does not have.)
+                state = if (len == 0) .directory else switch (vfs.kindOf(out[0..len]).kind) {
+                    .directory => .directory,
+                    .none => .nothing,
+                    else => .not_directory,
+                };
+            }
+            continue;
+        }
+        if (name.len > vfs.NAME_MAX) return switch (state) {
+            .directory => error.NameTooLong,
+            .nothing => error.NotFound,
+            .not_directory => error.NotDirectory,
+        };
+        if (len + 1 + name.len > GIVEN_MOST) return error.NameTooLong;
+        const before = len;
+        out[len] = '/';
+        @memcpy(out[len + 1 ..][0..name.len], name);
+        len += 1 + name.len;
+        if (state != .directory) {
+            // (But for a mount point.)
+            if (vfs.kindOf(out[0..len]).kind == .directory) state = .directory;
+            continue;
+        }
+        var last = true;
+        for (text[from..]) |c| {
+            if (c != '/') last = false;
+        }
+        switch (vfs.kindOf(out[0..len]).kind) {
+            .directory => {},
+            .none => state = .nothing,
+            .symlink => {
+                if (last and !follow_last) break;
+                hops += 1;
+                if (hops > vfs.MAX_LINKS) return error.Loop;
+                const n = vfs.readLink(out[0..len], &target).?;
+                if (n == 0) return error.NotFound;
+                if (n > text.len - (text.len - from) or n > target.len) return error.NameTooLong;
+                from -= n;
+                @memcpy(text[from..][0..n], target[0..n]);
+                len = if (target[0] == '/') 0 else before;
+            },
+            else => state = .not_directory,
+        }
+    }
+    if (len == 0) {
+        out[0] = '/';
+        len = 1;
+    }
+    return out[0..len];
+}
+
+const given_parts = [_][]const u8{ "a", "b", "c", "l", "m", "f", "k", "a", "b", "l", ".", "..", "" };
+
+/// A path as a program might give it: names of the vocabulary, `.`,
+/// `..`, doubled slashes, and a slash at its end at times.
+fn randomGiven(r: std.Random, buf: []u8, most: usize, dots: bool) []const u8 {
+    var len: usize = 0;
+    const parts = 1 + r.uintLessThan(usize, most);
+    for (0..parts) |_| {
+        buf[len] = '/';
+        len += 1;
+        const name = given_parts[r.uintLessThan(usize, if (dots) given_parts.len else given_parts.len - 3)];
+        @memcpy(buf[len..][0..name.len], name);
+        len += name.len;
+    }
+    if (r.uintLessThan(u8, 6) == 0) {
+        buf[len] = '/';
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+fn populateGiven(r: std.Random, dots: bool) void {
+    var path_buf: [64]u8 = undefined;
+    var target_buf: [64]u8 = undefined;
+    for (0..160) |_| {
+        const path = randomPath(r, &path_buf, 4, false);
+        switch (r.uintLessThan(u8, 8)) {
+            0...3 => vfs.mkdir(path) catch {},
+            4, 5 => if (vfs.create(path)) |node| vfs.release(&node) else |_| {},
+            else => {
+                // A link's target: relative or from the root, with `.`
+                // and `..` in it where the tree has them.
+                const whole = randomGiven(r, &target_buf, 3, dots);
+                const target = if (r.boolean()) whole else whole[1..];
+                if (target.len != 0) vfs.symlink(path, target) catch {};
+            },
+        }
+    }
+}
+
+/// Every random path walked as given and by the model: the same path or
+/// the same error (`sure`: the walk knows what every name on the way is;
+/// else one it did not ask about may have been a file, where it says
+/// that nothing is there), what the walk says the path names is what the
+/// VFS says of it, and a path with no `..` anywhere comes to what it
+/// came to made plain first and walked from the root after each link.
+fn compareGiven(r: std.Random, dots: bool, sure: bool) !void {
+    var path_buf: [96]u8 = undefined;
+    var model_out: [512]u8 = undefined;
+    var plain_buf: [256]u8 = undefined;
+    for (0..1500) |_| {
+        const path = randomGiven(r, &path_buf, 7, dots);
+        for ([_]bool{ true, false }) |follow_last| {
+            var w: vfs.Walked = undefined;
+            const follow = follow_last or path[path.len - 1] == '/';
+            const model = modelWalk(&model_out, "/", path, follow);
+            const new = given(path, follow, &w);
+            if (model) |model_text| {
+                const new_text = new catch |e| {
+                    std.debug.print("{s}: {s} by the model, {} walked\n", .{ path, model_text, e });
+                    return error.TestUnexpectedResult;
+                };
+                try expectEqualStrings(model_text, new_text);
+                try expectEqualStrings(model_text, try given(path, follow, null));
+                const by_path = vfs.kindOf(model_text);
+                const by_walk = vfs.kindOfWalked(model_text, &w);
+                if (by_path.kind != by_walk.kind or by_path.fifo != by_walk.fifo or by_path.mount_below != by_walk.mount_below) {
+                    std.debug.print("{s} -> {s}: {} by its path, {} by its walk\n", .{ path, model_text, by_path.kind, by_walk.kind });
+                    return error.TestUnexpectedResult;
+                }
+                const a = vfs.lookup(model_text);
+                const b = vfs.lookupWalked(model_text, &w);
+                try expectEqual(a == null, b == null);
+                if (a) |node| try expectEqual(node.ctx, b.?.ctx);
+                // The walk it replaced, where the two mean the same: no
+                // `..` anywhere, and no `.` at the end of a path whose
+                // last link is left alone.
+                if (!dots) {
+                    const plain = try vfs.normalize(&plain_buf, "/", path);
+                    try expectEqualStrings(model_text, try walkOf(plain, follow, null));
+                }
+            } else |model_err| {
+                if (new) |new_text| {
+                    std.debug.print("{s}: {} by the model, {s} walked\n", .{ path, model_err, new_text });
+                    return error.TestUnexpectedResult;
+                } else |e| {
+                    if (e != model_err and (sure or model_err != error.NotDirectory or e != error.NotFound)) {
+                        std.debug.print("{s}: {} by the model, {} walked\n", .{ path, model_err, e });
+                        return error.TestUnexpectedResult;
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a path walked as given: the same paths and errors as path_resolution(7) says, and as the walk of a path made plain where they mean the same" {
+    for ([_]bool{ true, false }) |dots| {
+        for ([_]bool{ true, false }) |cached| {
+            for ([_]bool{ true, false }) |with_what| {
+                for (0..6) |seed| {
+                    var u: Using = undefined;
+                    try u.start();
+                    defer u.done();
+                    if (!cached) vfs.useNames(null);
+                    var root = CountFs.init();
+                    defer root.deinit();
+                    var one = CountFs.init();
+                    defer one.deinit();
+                    var two = CountFs.init();
+                    defer two.deinit();
+                    var prng = std.Random.DefaultPrng.init(1000 + seed * 8 + @as(u64, @intFromBool(cached)) * 4 + @as(u64, @intFromBool(with_what)) * 2 + @intFromBool(dots));
+                    const r = prng.random();
+                    vfs.mountRoot(root.fs(with_what));
+                    try vfs.mount("/m", one.fs(with_what));
+                    try vfs.mount("/a/m", two.fs(with_what));
+                    try vfs.mount("/m/k/m", two.fs(with_what));
+                    populateGiven(r, dots);
+                    try compareGiven(r, dots, cached and with_what);
+                    try compareGiven(r, dots, cached and with_what);
+                }
+            }
+        }
+    }
+}
+
+test "a path walked as given: `.`, `..`, doubled slashes and links, each rule of path_resolution(7)" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    Counted.use(&u);
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/b");
+    _ = try vfs.create("/a/f");
+    _ = try vfs.create("/a/b/f");
+    try vfs.symlink("/a/l", "b");
+    try vfs.symlink("/abs", "/a/b");
+    try vfs.symlink("/dots", "a/./b/..//b");
+    try vfs.symlink("/loop", "loop");
+    try vfs.symlink("/slash", "/");
+    try vfs.mkdir("/mnt");
+    try other.ram.mkdir("/in");
+    try other.ram.symlink("/in/up", "../../a");
+    other.ram.release(try other.ram.create("/in/file"));
+    try vfs.mount("/mnt", other.fs(true));
+    // Forty links one after another, and forty-one.
+    var name_buf: [32]u8 = undefined;
+    var target_buf: [32]u8 = undefined;
+    for (0..41) |i| {
+        const link = try std.fmt.bufPrint(&name_buf, "/c{d}", .{i});
+        try vfs.symlink(link, if (i == 0) "a" else try std.fmt.bufPrint(&target_buf, "c{d}", .{i - 1}));
+    }
+
+    var w: vfs.Walked = undefined;
+    // Cold and warm, with the cache of names and without.
+    for (0..3) |round| {
+        if (round == 2) vfs.useNames(null);
+        // `.` and empty names are passed over.
+        try expectEqualStrings("/a/b/f", try given("/a//b/./f", true, &w));
+        try expect(w.kind == .file and !given_linked);
+        try expectEqualStrings("/a/b", try given("//a/./b/.//", true, &w));
+        try expect(w.kind == .directory);
+        try expectEqualStrings("/", try given("/", true, &w));
+        try expect(w.kind == .directory);
+        try expectEqualStrings("/", try given("//./", true, &w));
+        // `..` is the directory above; the root's is the root.
+        try expectEqualStrings("/a/f", try given("/a/b/../f", true, &w));
+        try expect(w.kind == .file);
+        try expectEqualStrings("/", try given("/..", true, &w));
+        try expectEqualStrings("/", try given("/../..", true, &w));
+        try expectEqualStrings("/a", try given("/../a/b/..", true, &w));
+        try expect(w.kind == .directory);
+        try expectEqualStrings("/a/b/f", try given("/a/b/../../a/b/f", true, &w));
+        // After a link, the directory above what the link leads to (made
+        // plain first, `/abs/..` was the root).
+        try expectEqualStrings("/a", try given("/abs/..", true, &w));
+        try expect(w.kind == .directory and given_linked);
+        try expectEqualStrings("/a/f", try given("/abs/../f", true, &w));
+        try expect(w.kind == .file);
+        // A link's target is walked from the directory the link is in,
+        // its own `.` and `..` as any.
+        try expectEqualStrings("/a/b/f", try given("/a/l/f", true, &w));
+        try expectEqualStrings("/a/b/f", try given("/dots/f", true, &w));
+        try expectEqualStrings("/a/b", try given("/mnt/in/up/b", true, &w));
+        try expectEqualStrings("/a", try given("/slash/a", true, &w));
+        try expectEqualStrings("/", try given("/slash", true, &w));
+        try expect(w.kind == .directory);
+        // The last name's link is left alone when asked; but a path that
+        // ends in `/.` names the directory the link leads to.
+        try expectEqualStrings("/abs", try given("/abs", false, &w));
+        try expect(w.kind == .symlink and !given_linked);
+        try expectEqualStrings("/a/b", try given("/abs/.", false, &w));
+        try expect(w.kind == .directory);
+        try expectEqualStrings("/a/b", try given("/a/l/./", false, &w));
+        try expect(w.kind == .directory);
+        try expectEqualStrings("/a", try given("/abs/..", false, &w));
+        // What the walk found is of the path it came to: the calls after
+        // it find the same.
+        _ = try given("/abs/.", false, &w);
+        try expect(vfs.kindOfWalked("/a/b", &w).kind == .directory);
+        // `.` and `..` are of a directory.
+        try expectError(error.NotDirectory, given("/a/f/.", true, &w));
+        try expectError(error.NotDirectory, given("/a/f/..", true, &w));
+        try expectError(error.NotDirectory, given("/a/f/../f", true, &w));
+        try expectError(error.NotFound, given("/a/none/.", true, &w));
+        try expectError(error.NotFound, given("/a/none/..", true, &w));
+        try expectError(error.NotFound, given("/a/none/../f", true, &w));
+        // A name below what is not there is the caller's to say.
+        try expectEqualStrings("/a/none/x", try given("/a/none/x", true, &w));
+        try expect(w.kind == .none and !w.notdir);
+        try expectEqualStrings("/a/f/x", try given("/a/f/x", true, &w));
+        try expect(w.kind == .none and (w.notdir or round == 2));
+        // Across a mount point, either way.
+        try expectEqualStrings("/mnt/in/file", try given("/mnt/./in//file", true, &w));
+        try expect(w.kind == .file);
+        try expectEqualStrings("/", try given("/mnt/..", true, &w));
+        try expectEqualStrings("/a/f", try given("/mnt/in/../../a/f", true, &w));
+        try expect(w.kind == .file);
+        try expectEqualStrings("/mnt/in", try given("/a/../mnt/in/.", true, &w));
+        try expect(w.kind == .directory);
+        // Forty links; one more is a loop, as one that leads to itself.
+        try expectEqualStrings("/a/b/f", try given("/c39/b/f", true, &w));
+        try expectError(error.Loop, given("/c40", true, &w));
+        try expectError(error.Loop, given("/loop", true, &w));
+        try expectError(error.Loop, given("/loop/x", false, &w));
+        try expectEqualStrings("/loop", try given("/loop", false, &w));
+    }
+}
+
+test "a path walked as given: names and paths too long, where Linux says so" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/a");
+    _ = try vfs.create("/a/f");
+    var w: vfs.Walked = undefined;
+    var buf: [600]u8 = undefined;
+    // A name of 255 bytes is one; one of 256 is too long, in a directory
+    // that is there. (The test's walks come to 255 bytes at most, so the
+    // name is given by the directory `a`, and the path walked is the
+    // root's.)
+    @memset(&buf, 'n');
+    @memcpy(buf[0..3], "/a/");
+    @memcpy(buf[3..7], "../.");
+    buf[7] = '/';
+    const from_root = buf[7..];
+    try expectError(error.NameTooLong, given(buf[0 .. 8 + vfs.NAME_MAX + 1], true, &w));
+    try expectError(error.NameTooLong, given(from_root[0 .. 1 + vfs.NAME_MAX + 1], true, &w));
+    // Below what is not there, nothing is; below a file, no directory.
+    @memcpy(buf[0..6], "/none/");
+    try expectError(error.NotFound, given(buf[0 .. 6 + vfs.NAME_MAX + 1], true, &w));
+    @memcpy(buf[0..5], "/a/f/");
+    try expectError(error.NotDirectory, given(buf[0 .. 5 + vfs.NAME_MAX + 1], true, &w));
+    // The path walked may be as long as the caller says, and no longer;
+    // the text it is given by may be longer than that.
+    @memset(&buf, 'n');
+    buf[0] = '/';
+    buf[100] = '/';
+    buf[200] = '/';
+    try expectEqual(@as(usize, GIVEN_MOST), (try given(buf[0..GIVEN_MOST], true, &w)).len);
+    try expect(w.kind == .none);
+    try expectError(error.NameTooLong, given(buf[0 .. GIVEN_MOST + 1], true, &w));
+    var len: usize = 0;
+    while (len + 2 < 400) : (len += 2) @memcpy(buf[len..][0..2], "/.");
+    @memcpy(buf[len..][0..4], "/a/f");
+    try expectEqualStrings("/a/f", try given(buf[0 .. len + 4], true, &w));
+    try expect(w.kind == .file);
+}
+
+test "a path walked as given: no byte of a plain path moves, a link is walked on from its directory, `..` goes through the names again" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    Counted.use(&u);
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/a");
+    try vfs.mkdir("/a/b");
+    try vfs.mkdir("/a/b/c");
+    _ = try vfs.create("/a/b/c/f");
+    try vfs.symlink("/a/b/l", "c");
+    var w: vfs.Walked = undefined;
+
+    // A plain path is walked where it was copied to: what the walk
+    // gives back is the text it was given.
+    const text = try given("/a/b/c/f", true, &w);
+    try expect(text.ptr == given_area[GIVEN_AT..].ptr);
+    try expectEqualStrings("/a/b/c/f", given_area[GIVEN_AT..][0..8]);
+    // One look a name.
+    Counted.finds = 0;
+    _ = try given("/a/b/c/f", true, &w);
+    try expectEqual(@as(usize, 4), Counted.finds);
+    // Through a link: the link and what it leads to, and no name before
+    // it again (the walk of a path made plain starts again at the root:
+    // seven looks).
+    Counted.finds = 0;
+    try expectEqualStrings("/a/b/c/f", try given("/a/b/l/f", true, &w));
+    try expectEqual(@as(usize, 5), Counted.finds);
+    try expect(given_linked);
+    Counted.finds = 0;
+    _ = try walkOf("/a/b/l/f", true, &w);
+    try expectEqual(@as(usize, 7), Counted.finds);
+    // `..`: the names up to the directory above, again.
+    Counted.finds = 0;
+    try expectEqualStrings("/a/b/c/f", try given("/a/b/c/../c/f", true, &w));
+    try expectEqual(@as(usize, 3 + 2 + 2), Counted.finds);
+    // What the walk says of the last name's directory is right after
+    // each: a change by it acts on the name.
+    _ = try given("/a/b/c/../c/f", true, &w);
+    try vfs.unlinkWalked("/a/b/c/f", &w);
+    try expect(vfs.kindOf("/a/b/c/f").kind == .none);
+    _ = try vfs.create("/a/b/c/f");
+    _ = try given("/a/b/l/./f", true, &w);
+    try vfs.unlinkWalked("/a/b/c/f", &w);
+    try expect(vfs.kindOf("/a/b/c/f").kind == .none);
+    // A directory named with `.` or `..` at its end, removed by what the
+    // walk found.
+    try vfs.mkdir("/a/b/c/d");
+    try expectEqualStrings("/a/b/c/d", try given("/a/b/c/d/.", true, &w));
+    try vfs.rmdirWalked("/a/b/c/d", &w);
+    try expect(vfs.kindOf("/a/b/c/d").kind == .none);
+    // After `..`, the directory above, with what it is: a file made in
+    // it by what the walk found of the name.
+    try vfs.mkdir("/a/b/c/d");
+    try vfs.mkdir("/a/b/c/d/e");
+    try expectEqualStrings("/a/b/c/d", try given("/a/b/c/d/e/..", true, &w));
+    try expect(w.kind == .directory and vfs.kindOfWalked("/a/b/c/d", &w).kind == .directory);
+    try expectEqualStrings("/a/b/c/d/new", try given("/a/b/c/d/e/../new", true, &w));
+    try expect(w.kind == .none);
+    _ = try vfs.createWalked("/a/b/c/d/new", &w);
+    try expect(vfs.kindOf("/a/b/c/d/new").kind == .file);
+}
+
+test "a path walked as given: a view is asked of every directory the walk stands in, the one `..` leads to as well" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/open");
+    try vfs.mkdir("/open/sub");
+    try vfs.mkdir("/hidden");
+    _ = try vfs.create("/hidden/secret");
+    _ = try vfs.create("/open/file");
+    try vfs.symlink("/open/way", "../hidden");
+    try vfs.symlink("/open/back", "sub/../file");
+
+    const View = struct {
+        var asked: usize = 0;
+        fn allows(_: *const anyopaque, path: []const u8) bool {
+            asked += 1;
+            return std.mem.startsWith(u8, path, "/open") or std.mem.eql(u8, path, "/");
+        }
+    };
+    const view: vfs.Allowed = .{ .ctx = &u, .allows = View.allows };
+    var w: vfs.Walked = undefined;
+    for (0..2) |_| {
+        try expectEqualStrings("/open/file", try givenAt("/", null, "/open/sub/../file", true, view, &w));
+        try expect(w.kind == .file);
+        try expectEqualStrings("/open/file", try givenAt("/", null, "/open/back", true, view, &w));
+        // Out of what the view shows, by `..`, by a link, and on the way
+        // to what it shows.
+        try expectError(error.NotFound, givenAt("/", null, "/open/../hidden/secret", true, view, &w));
+        try expectEqual(@as(u64, 0), w.instance);
+        try expectError(error.NotFound, givenAt("/", null, "/open/way/secret", true, view, &w));
+        try expectError(error.NotFound, givenAt("/", null, "/hidden/../open/file", true, view, &w));
+        try expectError(error.NotFound, givenAt("/", null, "/hidden", true, view, &w));
+        // The root is the view's: `..` there stays.
+        try expectEqualStrings("/open/file", try givenAt("/", null, "/../open/file", true, view, &w));
+    }
+}
+
+test "a path walked as given: `.` and `..` are looked for in a directory the caller may search" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    Searching.root_mode = 0o755;
+    Searching.mounted = null;
+    vfs.mountRoot(ModesFs.fs(&root));
+    try root.ram.mkdir("/open");
+    root.ram.release(try root.ram.create("/open/f"));
+    try root.ram.mkdir("/closed");
+    try root.ram.setMode("/closed", 0o700);
+    try root.ram.setOwner("/closed", 1, 1, false);
+    try root.ram.mkdir("/closed/sub");
+    try root.ram.setMode("/closed/sub", 0o777);
+    try root.ram.mkdir("/tmp");
+    try root.ram.setMode("/tmp", 0o1777);
+    try root.ram.symlinkWith("/tmp/mine", "/open/f", 1, 1);
+    try root.ram.symlinkWith("/tmp/dir", "/open", 1, 1);
+
+    var w: vfs.Walked = undefined;
+    for (0..2) |_| {
+        Searching.as(2);
+        try expectEqualStrings("/open/f", try given("/open/./f", true, &w));
+        try expectEqualStrings("/open/f", try given("/open/../open/f", true, &w));
+        // The directory itself is reached; `.` and `..` in it are names
+        // looked for in it, as Linux's `may_lookup` has it.
+        try expectEqualStrings("/closed", try given("/closed", true, &w));
+        try expectEqualStrings("/closed", try given("/closed/", true, &w));
+        try expectError(error.AccessDenied, given("/closed/.", true, &w));
+        try expectError(error.AccessDenied, given("/closed/..", true, &w));
+        try expectError(error.AccessDenied, given("/closed/sub", true, &w));
+        try expectError(error.AccessDenied, given("/closed/../open/f", true, &w));
+        // Its owner's.
+        Searching.as(1);
+        try expectEqualStrings("/closed", try given("/closed/.", true, &w));
+        try expectEqualStrings("/open/f", try given("/closed/sub/../../open/f", true, &w));
+        // A link at the end of a path, in a sticky directory others
+        // write: followed by its owner only; on the way, by anyone.
+        Searching.as(2);
+        try expectError(error.AccessDenied, given("/tmp/mine", true, &w));
+        try expectEqual(@as(usize, 1), Searching.follows);
+        try expectEqualStrings("/tmp/mine", try given("/tmp/mine", false, &w));
+        try expect(w.kind == .symlink);
+        try expectEqualStrings("/open/f", try given("/tmp/dir/f", true, &w));
+        try expectEqualStrings("/open", try given("/tmp/dir/.", true, &w));
+        try expectError(error.AccessDenied, given("/tmp/./dir", true, &w));
+        Searching.as(1);
+        try expectEqualStrings("/open/f", try given("/tmp/mine", true, &w));
+        vfs.useChecks(null);
+        vfs.useNames(null);
+    }
+}
+
+test "a path walked as given: from a held directory, and `..` to where the walk began and above it" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    for (0..8) |i| {
+        len += (try std.fmt.bufPrint(buf[len..], "/d{d}", .{i})).len;
+        try vfs.mkdir(buf[0..len]);
+    }
+    const deep_path = buf[0..len];
+    var name_buf: [512]u8 = undefined;
+    _ = try vfs.create(try std.fmt.bufPrint(&name_buf, "{s}/f", .{deep_path}));
+    try vfs.mkdir(try std.fmt.bufPrint(&name_buf, "{s}/sub", .{deep_path}));
+    const parent = deep_path[0..std.mem.lastIndexOfScalar(u8, deep_path, '/').?];
+    _ = try vfs.create(try std.fmt.bufPrint(&name_buf, "{s}/g", .{parent}));
+    const deep = try vfs.holdDir(deep_path, null, true);
+    defer vfs.dirs.release(deep);
+    const from: vfs.From = .of(deep, deep_path.len, vfs.dirs.seen());
+
+    var w: vfs.Walked = undefined;
+    // With no name kept: one name asked of the filesystem, the
+    // directories above the held one not looked at.
+    u.cache.clear();
+    var asked = root.whats;
+    var expected = try std.fmt.bufPrint(&name_buf, "{s}/f", .{deep_path});
+    try expectEqualStrings(expected, try givenAt(deep_path, &from, "f", true, null, &w));
+    try expect(w.kind == .file);
+    try expectEqual(@as(usize, 1), root.whats - asked);
+    try expectEqualStrings(expected, try givenAt(deep_path, &from, ".//f", true, null, &w));
+    // The directory itself.
+    try expectEqualStrings(deep_path, try givenAt(deep_path, &from, ".", true, null, &w));
+    try expect(w.kind == .directory and w.handle == deep.place.handle);
+    // Down and up again: the walk stands at the held directory again,
+    // and asks for the names below it alone.
+    u.cache.clear();
+    asked = root.whats;
+    try expectEqualStrings(expected, try givenAt(deep_path, &from, "sub/../f", true, null, &w));
+    try expect(w.kind == .file);
+    try expectEqual(@as(usize, 2), root.whats - asked);
+    // Above where it began: by the path, from the root.
+    expected = try std.fmt.bufPrint(&name_buf, "{s}/g", .{parent});
+    try expectEqualStrings(expected, try givenAt(deep_path, &from, "../g", true, null, &w));
+    try expect(w.kind == .file);
+    try expectEqualStrings(expected, try givenAt(deep_path, &from, "sub/../../g", true, null, &w));
+    try expect(w.kind == .file);
+    // And down into it again by its name: not taken for the held one's
+    // place unless it is that path.
+    expected = try std.fmt.bufPrint(&name_buf, "{s}/f", .{deep_path});
+    try expectEqualStrings(expected, try givenAt(deep_path, &from, "../d7/f", true, null, &w));
+    try expect(w.kind == .file);
+    try expectEqualStrings("/d0", try givenAt(deep_path, &from, "../../../../../../..", true, null, &w));
+    try expectEqualStrings("/", try givenAt(deep_path, &from, "../../../../../../../../../..", true, null, &w));
+    // A path from the root does not look at the directory.
+    try expectEqualStrings("/d0/d1", try givenAt(deep_path, &from, "/d0/./d1", true, null, &w));
+    try expect(w.kind == .directory);
+}
+
+test "a path walked as given: `..` at a bind and at a mount point leads to the directory the mount is in, not to the one bound" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    const gpa = std.testing.allocator;
+    vfs.dirs.use(.{ .gpa = gpa });
+    defer vfs.dirs.use(null);
+    binds_table = vfs.machineTable();
+    vfs.useTables(bindsTable);
+    defer vfs.useTables(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    for ([_][]const u8{ "/src", "/src/d", "/src/d/e", "/at", "/at/mnt", "/at/other" }) |p| try vfs.mkdir(p);
+    _ = try vfs.create("/src/d/f");
+    _ = try vfs.create("/src/up");
+    _ = try vfs.create("/at/here");
+
+    var a: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &a));
+    binds_table = &a;
+    defer {
+        binds_table = vfs.machineTable();
+        vfs.dropTable(&a);
+        while (vfs.reapGone() != 0) {}
+    }
+    try vfs.bind(gpa, "/src/d", "/at/mnt", false);
+
+    var w: vfs.Walked = .{};
+    // Inside the bind, `..` is the bind's own directory, by either path.
+    try expectEqualStrings("/at/mnt", try given("/at/mnt/e/..", true, &w));
+    try expect(w.kind == .directory);
+    try expectEqualStrings("/at/mnt/f", try given("/at/mnt/e/../f", true, &w));
+    try expect(w.kind == .file);
+    // At the bind, `..` is where the mount is: `/at`, not `/src`.
+    try expectEqualStrings("/at", try given("/at/mnt/..", true, &w));
+    try expectEqualStrings("/at/here", try given("/at/mnt/../here", true, &w));
+    try expect(w.kind == .file);
+    try expectEqualStrings("/at/up", try given("/at/mnt/../up", true, &w));
+    try expect(w.kind == .none);
+    try expectEqualStrings("/at/here", try given("/at/mnt/e/../../here", true, &w));
+    try expectEqualStrings("/at/mnt/e", try given("/at/other/../mnt/./e/", true, &w));
+    try expect(w.kind == .directory);
+    // From the bind as the directory a relative path starts at.
+    try expectEqualStrings("/at/here", try givenAt("/at/mnt", null, "../here", true, null, &w));
+    try expectEqualStrings("/at/mnt/f", try givenAt("/at/mnt/e", null, "../f", true, null, &w));
+    try expect(w.kind == .file);
+    // The same in a table without the bind: an empty directory there.
+    binds_table = vfs.machineTable();
+    try expectError(error.NotFound, given("/at/mnt/e/..", true, &w));
+    try expectEqualStrings("/at", try given("/at/mnt/..", true, &w));
+}

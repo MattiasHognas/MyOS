@@ -1967,6 +1967,113 @@ I read it as where the kernel's data came to lie, as the 2% the other
 way; I have not found which data. The rest is within what the runs of
 one tree differ by.
 
+A path copied once (2026-12-14): a path is walked as the program gave
+it (`vfs.walkGiven`), copied once where it was copied three times with
+a pass that made it plain between ([decisions](decisions.md)). The
+three buffers were and are one block of 12 KiB from the heap, kept for
+each CPU between calls (`syscall.getPathBuffer`), never the kernel
+stack: the copy saved is time, not stack. Counted for a `stat` of an
+absolute path: before, the text copied from the program
+(`Path.rawFromUser`), read and written by `vfs.normalize`, and copied
+again by `Walker.begin`; now copied from the program and walked there.
+A `rename` made that twice and makes two copies now; a relative path
+also had the working directory's text copied twice and searched for
+`..`, and has it copied once.
+
+The profile, of `native_stat` looped 300 times in a local build of
+`bench.zig` (as FS-55 was profiled; some 3900 samples, as root and as
+user 1000 in turn): before, `vfs.normalize` 2.7%, `Path.plainOf` 1.2%,
+`memcpy` 2.9%, `user_copy` 3.3%, `vfs.walk` 6.6%; after, no
+`normalize` and no `plainOf`, `memcpy` 2.0%, `user_copy` 2.5%,
+`vfs.walkGiven` 7.8% with `afterName` 1.0% and `prepareGiven` 1.8%.
+Two things cost more than the copies saved until they were found:
+
+- The first build was slower than before as root (348 → 354 ns) for
+  one line: it stored the slash before each name it walked, which is
+  already there in a plain path, and the hashes of the path
+  (`mountpoints.keyOf`) and of the name read the words around that byte
+  a moment later, a read the processor holds until the store is done
+  (`mountAt` 4.7% → 6.4%, `hashOf` 1.4% → 1.9%). Written only where it
+  is missing.
+- `GivenWalker.next` in three functions (the name taken, the name made
+  ready, a link taken), which made its Debug frame 240 bytes of 1256,
+  was 2% slower than before as root in a release build, called or made
+  part of it (`always_inline`) alike: what the parts hand each other
+  went through the walker's fields. Only what is seldom gone through
+  is a function of its own now (a link taken, a name too long, the
+  names gone through again after `..`), which leaves the frame at 1056,
+  what `Walker.next`'s is.
+
+One boot's numbers are not another's: the same build's `native_stat`
+was 356 ns in one boot and 376 in the next (where the kernel and its
+data come to lie), so a difference of 2% is read from several boots.
+`tools/bench/run.sh --myos-only --only native_stat` in a local build
+of `bench.zig` that runs each benchmark as root and with
+`setfsuid(1000)`, six boots of each tree taken in turn, two runs a
+boot, one copy, median ns (lowest) of the twelve, before (55cc7b9) →
+after: as root 351.8 (347.1) → 346.2 (344.4), as user 1000 411.8
+(407.3) → 403.0 (399.5).
+
+The stock benchmarks the same way, three boots of each tree taken in
+turn; median ns of the six medians, with the lowest and highest of
+them, and Linux's median from one run of the same build after. The
+host was a busy development machine (load 3 to 4 of 32, another
+benchmark running at times).
+
+| Benchmark | Copies | User | Before | After | Change | Linux |
+|---|---|---|---|---|---|---|
+| `erofs_tree_walk` | 1 | 0 | 442 (437–515) | 433 (430–438) | -1.9% | 199 |
+| `erofs_tree_walk` | 1 | 1000 | 463 (459–500) | 454 (451–460) | -2.0% | 199 |
+| `native_create` | 1 | 0 | 3840 (3787–3860) | 3837 (3830–3980) | -0.1% | 2943 |
+| `native_create` | 1 | 1000 | 3968 (3931–3986) | 3952 (3938–4892) | -0.4% | 2937 |
+| `native_create` | 2 | 0 | 9743 (9548–9875) | 9856 (9747–10473) | +1.2% | 3165 |
+| `native_create` | 2 | 1000 | 10030 (9792–10440) | 10125 (9854–10479) | +0.9% | 3139 |
+| `native_create` | 4 | 0 | 20479 (20276–20609) | 20442 (20290–20483) | -0.2% | 3441 |
+| `native_create` | 4 | 1000 | 21753 (21503–21803) | 21688 (21532–21863) | -0.3% | 3398 |
+| `native_lookup` | 1 | 0 | 386 (383–390) | 380 (373–773) | -1.6% | 226 |
+| `native_lookup` | 1 | 1000 | 444 (443–445) | 431 (429–829) | -2.9% | 224 |
+| `native_lookup` | 2 | 0 | 381 (378–382) | 371 (369–511) | -2.5% | 215 |
+| `native_lookup` | 2 | 1000 | 441 (440–442) | 426 (423–428) | -3.4% | 213 |
+| `native_lookup` | 4 | 0 | 393 (391–395) | 384 (382–482) | -2.2% | 215 |
+| `native_lookup` | 4 | 1000 | 454 (452–455) | 441 (438–571) | -3.0% | 215 |
+| `native_stat` | 1 | 0 | 352 (345–353) | 350 (347–356) | -0.6% | 212 |
+| `native_stat` | 1 | 1000 | 414 (407–416) | 406 (403–411) | -1.9% | 213 |
+| `native_stat` | 2 | 0 | 371 (369–375) | 367 (364–372) | -1.0% | 205 |
+| `native_stat` | 2 | 1000 | 430 (428–432) | 420 (418–424) | -2.4% | 207 |
+| `native_stat` | 4 | 0 | 397 (394–399) | 391 (389–397) | -1.7% | 209 |
+| `native_stat` | 4 | 1000 | 458 (457–459) | 448 (445–450) | -2.2% | 209 |
+| `native_tree_walk` | 1 | 0 | 432 (430–435) | 430 (428–433) | -0.4% | 261 |
+| `native_tree_walk` | 1 | 1000 | 456 (455–458) | 452 (448–502) | -0.9% | 262 |
+| `native_unlink` | 1 | 0 | 1824 (1818–1829) | 1820 (1806–1892) | -0.2% | 2534 |
+| `native_unlink` | 1 | 1000 | 1909 (1901–1914) | 1925 (1910–2026) | +0.8% | 2537 |
+| `native_unlink` | 2 | 0 | 4361 (4330–4417) | 4320 (4289–4387) | -0.9% | 2751 |
+| `native_unlink` | 2 | 1000 | 4187 (4133–4304) | 4183 (4113–4216) | -0.1% | 2752 |
+| `native_unlink` | 4 | 0 | 11120 (11104–11154) | 11105 (11053–12109) | -0.1% | 3145 |
+| `native_unlink` | 4 | 1000 | 12577 (12405–12628) | 12550 (12420–16976) | -0.2% | 3143 |
+| `overlay_lookup` | 1 | 0 | 750 (550–983) | 736 (535–945) | -1.8% | 452 |
+| `overlay_lookup` | 1 | 1000 | 624 (603–646) | 604 (584–626) | -3.2% | 350 |
+| `overlay_lookup` | 2 | 0 | 635 (629–642) | 617 (616–619) | -2.9% | 302 |
+| `overlay_lookup` | 2 | 1000 | 686 (682–694) | 670 (669–674) | -2.3% | 330 |
+| `overlay_lookup` | 4 | 0 | 1854 (1766–2032) | 1845 (1823–1869) | -0.5% | 300 |
+| `overlay_lookup` | 4 | 1000 | 1790 (1711–1842) | 1779 (1768–1802) | -0.6% | 330 |
+| `overlay_tree_walk` | 1 | 0 | 495 (490–503) | 481 (479–484) | -2.7% | 285 |
+| `overlay_tree_walk` | 1 | 1000 | 527 (524–539) | 515 (511–516) | -2.3% | 297 |
+| `vfat_lookup` | 1 | 0 | 704 (669–745) | 694 (655–747) | -1.4% | 356 |
+| `vfat_lookup` | 1 | 1000 | 726 (718–736) | 717 (704–727) | -1.2% | 354 |
+| `vfat_lookup` | 2 | 0 | 1560 (1523–1616) | 1504 (1476–1514) | -3.6% | 419 |
+| `vfat_lookup` | 2 | 1000 | 1526 (1450–1618) | 1475 (1442–1548) | -3.3% | 418 |
+| `vfat_lookup` | 4 | 0 | 5425 (5301–5707) | 5654 (5449–5852) | +4.2% | 550 |
+| `vfat_lookup` | 4 | 1000 | 5259 (5253–5703) | 5662 (5366–5812) | +7.7% | 550 |
+
+Faster by 1 to 3% where a path is most of the call (`native_lookup` 2
+to 3%, `native_stat` 1 to 2%, the tree walks up to 3%, the lookups
+through the overlay 2 to 3% with one and two copies), and nothing
+slower beyond what the boots of one build differ by. The line that
+looks it, `vfat_lookup` with four copies (the copies take turns at
+FAT32's lock, ten times Linux's time; its runs overlap), run alone
+over six boots of each tree: as root 5574 → 5545, as user 1000 5546 →
+5464.
+
 ## The framebuffer, write-combining
 
 Since 2026-12-13 the kernel maps the framebuffer write-combining through

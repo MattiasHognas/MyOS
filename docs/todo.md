@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-56, FS-57, FS-130)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-57, FS-130)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -248,8 +248,8 @@ Next free id: FS-146
     one walk and a change on another is a race. Reasons and what others
     met: [decisions](decisions.md#after-010).
   - It takes in what stood here as FS-30 (the other calls on the walk's
-    answer). FS-29 (`..` walked) and FS-47 (the overlay's record) are
-    looked at again when it is done.
+    answer). FS-47 (the overlay's record) is looked at again when it
+    is done.
   - In steps, each a pull request of its own that leaves every test
     passing (2026-12-08), the names' benchmarks run after each. Done:
     the calls that change a name act on the walk's answer, and a
@@ -393,19 +393,6 @@ Next free id: FS-146
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-56 A path copied once**: a path a program gives is copied
-  into the first of three buffers of `PATH_MAX` (`syscall.zig`,
-  `Path.fromFollowing`), made absolute and plain into the second
-  (`vfs.normalize`), and written again into the third as the walk
-  follows links. The walk taking each name from the program's text as
-  it goes (`.` passed over, `..` going up by the directory's parent, a
-  link's target walked from where the link is: FS-29), with one copy
-  and no pass before it.
-  - Found 2026-12-08 (FS-55; FS-103 was done without it, 2026-12-10).
-    *Needs* FS-52. *Done when*: a
-    `stat` makes one copy of its path, the profile of `native_stat` no
-    longer shows `normalize`, and the benchmark is measured before and
-    after.
 - [ ] **FS-57 What `stat` says, kept with the name**: the cache of names
   keeps what kind a name is, and a directory's permission bits and
   owner for the walk (2026-12-14, below); size, times, a file's owner
@@ -482,16 +469,6 @@ Next free id: FS-146
   tests of FS-57's directories' half hold), and `native_lookup` as user
   1000 beside a loop of `chmod` on another volume is measured before
   and after.
-- [ ] **FS-129 A path that ends in `/.` after a link**: `lstat` of
-  `link/.` gives the link itself, as if the path were `link`: the path
-  is made plain before the walk, and the `.` with it, so the link is
-  its last part and not followed. Linux follows it (only the last part
-  is left as it is) and gives the directory: `ls -la` of
-  `/sys/dev/char/226:0/` lists its `.` as a link (2026-12-14). A path
-  that ends in `/` is already walked so.
-  - *Done when*: `lstat`, `stat` and `open(O_NOFOLLOW)` of `link/.`
-    for a link to a directory are the directory's, from ring 3.
-
 - [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
   parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times
   Linux's (3.5/9.8/20.6 µs against 2.9/3.2/3.6) and `native_unlink`
@@ -963,16 +940,39 @@ Next free id: FS-146
   with 2 and 4 (2026-12-02), where myfs's, whose open file holds its
   object (`myfsfs.objectThrough`), is 1.2–1.9. The object held by the
   node once found, as myfs does.
-- [ ] **FS-29 A walk that goes on after a link, and `..` walked.** `vfs.walk`
-  puts a link's target into the path and starts again from the root, so
-  a path through k links looks the names before each of them up again
-  (each a hit in the cache of names), and `..` is taken out of the path
-  before the walk (`normalize`: `a/link/..` is `a`, not the parent of
-  what the link points to, which is what Linux says). Going on from the
-  link's directory needs the walk to keep its place across the splice;
-  `..` walked needs a directory's parent in the cache of names. When a
-  program depends on Linux's `..`, or paths with many links are measured
-  slow.
+- [ ] **FS-138 The walk of a path made plain, gone**: a path is walked
+  as the program gave it (`vfs.walkGiven`: one copy, `.` and `..`
+  walked, a link walked on from its directory), but not in a view that
+  moves (`chroot`, `pivot_root`, `myos_view_move`), whose paths are
+  made the paths they are before each pass (`viewmoves.moveIn`), nor
+  for the interpreter and the libraries `execve` loads
+  (`process.zig`, `Following`), nor in the kernel's own calls by a path
+  (`vfs.followLinks`): those are made plain first (`vfs.normalize`) and
+  walked by `vfs.walk`, which starts again from the root after a link
+  and has `a/link/..` as `a`. So a `chroot`ed program still gets `..`
+  after a link wrong, and there are two walks to keep alike. With the
+  mount table taking over what `viewmoves.zig` does (VIEW-28), when a
+  root is a mount and no path is rewritten. *Done when*: `vfs.walk`,
+  `Walker`, `spliceTarget` and `Path.plainOf` are gone, `/test/paths`
+  passes inside a `chroot`, and the names' benchmarks are measured
+  before and after.
+- [ ] **FS-139 `..` by the directory's parent, not by the names again**:
+  the walk of a path as given takes `..` by cutting the last name off
+  the path walked so far and going through the names left again from
+  the root or the held directory it began at (each a hit in the cache
+  of names: `GivenWalker.stand`), so a path with k `..` after n names
+  looks at some k times n names. A directory's parent kept with its
+  entry in the cache of names (Linux's `d_parent`) makes it one step,
+  and lets a path of a held directory with `..` in it go without the
+  directory's text. When a program's paths with `..` are measured slow
+  (a build's `../../include/...`).
+- [ ] **FS-140 Linux's errors for a path that ends in `.` or `..`**:
+  the last name of `rmdir("a/.")` is `.` on Linux (`EINVAL`), of
+  `rmdir("a/..")` `..` (`ENOTEMPTY`), and a `rename` to or from either
+  is `EBUSY`; here the walk comes to the directory the path names and
+  the call acts on it by that name (`rmdir("a/.")` removes `a`,
+  `rename("a/.", "b")` renames it). When a program is found to count on the error
+  (`rm -r .` is refused by `rm` itself).
 - [ ] **FS-71 `sync_file_range` on the range, and write-back started**:
   the call is there for dpkg, which asks for write-back to start on
   each file it unpacks (`SYNC_FILE_RANGE_WRITE`) and later waits

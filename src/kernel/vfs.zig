@@ -7,20 +7,34 @@
 //! paths here are absolute and normalized (`normalize`): no "." or "..",
 //! no doubled or trailing slashes.
 //!
-//! **A path is walked once a system call** (`walk`; Linux's `path_walk`
-//! with its `nameidata`). The path a program gave, made plain, is gone
-//! through a name after another from the root, with where the walk is
+//! **A path is walked once a system call** (`walkGiven`; Linux's
+//! `path_walk` with its `nameidata`). The path a program gave is gone
+//! through a name after another, as it was given, with where the walk is
 //! kept in a `Walk`: the mount it is in (held once, for as long as the
 //! walk is in it), the directory it stands in (its entry in the cache of
 //! names) and what the name it last looked at is. Each name is asked of
 //! the caller's view first (`Allowed`), then looked for among the mount
 //! points (the walk goes into the mount there), then in the cache, in
-//! the directory the walk stands in: one look a name. A symbolic link is
-//! replaced by its target in the path, and the walk starts again from the
-//! root (at most `MAX_LINKS` times). In a view with a root of its own
-//! (`chroot`, `pivot_root`), the path given is from that root, made the
-//! path it is before each pass, and a link's target is read from that
-//! root (`Allowed.root`). What the walk came to (the path with
+//! the directory the walk stands in: one look a name. The text is where
+//! the system call copied it to, once (`Given`): a name walked is put
+//! behind the path walked so far, in the same memory, so the path the
+//! walk comes to is absolute and plain with no pass that makes it so,
+//! and a path with no `.`, `..` or doubled slash in it moves no byte.
+//! `.` is passed over and `..` takes the last name off the path walked
+//! so far, both only in a directory the caller may search; a symbolic
+//! link's target is put before the text not yet read and walked from the
+//! directory the link is in (at most `MAX_LINKS` times), so `..` after a
+//! link goes up from where the link led, as `path_resolution(7)` says.
+//!
+//! The walk of a path made plain first (`walk`, with `normalize`) is
+//! the older one, kept for a view with a root of its own, for the files
+//! `execve` loads and for the kernel's own calls by a path: a link is
+//! replaced by its target in the path and the walk starts again from the
+//! root, and `..` is taken out of the text before anything is looked up.
+//! In a view with a root of its own (`chroot`, `pivot_root`), the path
+//! given is from that root, made the path it is before each pass, and a
+//! link's target is read from that root (`Allowed.root`). What a walk
+//! came to (the path with
 //! no link left in it, and what its last name is: `Walked`) is the
 //! caller's for the rest of the call: `kindOfWalked`, `statFile` and
 //! `lookupWalked` take it and walk nothing.
@@ -5768,6 +5782,412 @@ const Walker = struct {
         return wk.out[0..wk.len];
     }
 };
+/// A path as a program gave it, for `walkGiven`: the text not yet walked
+/// and the path walked so far, in one piece of memory.
+///
+/// The memory is `buf`: its first `split` bytes are where a link's
+/// target is read (so a target, and the path the walk comes to, are at
+/// most `split` - 1 bytes: `PATH_MAX` less its NUL), and the rest is
+/// the area the path is walked in, which the other numbers count from.
+///
+/// The path walked so far is `base..base + len` of the area (`len` 0:
+/// the root), absolute and plain: where the walk starts, which is the
+/// root for a path that begins with a slash, else the directory the path
+/// is relative to. The program's text is `pos..end` of the area, with at
+/// least one byte between the two for a relative path (`base + len <
+/// pos`), which the caller sees to by where it copies them (the
+/// directory's path ending a byte before the text); for a path that
+/// begins with a slash, `base` is `pos`. A name walked is put after the
+/// path walked so far, which is never further on than where the name
+/// was read: a path with no `.`, `..` or doubled slash in it is walked
+/// where it was copied to, and no byte of it moves.
+///
+/// (Small: a caller keeps one of these in a frame that is under the
+/// whole walk.)
+pub const Given = struct {
+    buf: []u8,
+    split: u32,
+    base: u32,
+    len: u32,
+    pos: u32,
+    end: u32,
+    /// Said by the walk: it went through a link.
+    linked: bool = false,
+
+    /// The area the path is walked in.
+    pub fn area(g: *const Given) []u8 {
+        return g.buf[g.split..];
+    }
+};
+
+/// The one walk of a path a system call makes, of the path as the
+/// program gave it (`g`): each name is taken from the program's text as
+/// the walk comes to it, with no pass over the text before. What the
+/// path comes to, absolute and plain with no link left in it, is
+/// returned (in `g.area()`), and what it names is in `walked` (if given),
+/// as `walk`'s.
+///
+/// A name is looked for in the directory the walk stands in (`Walk`: one
+/// look in the cache of names), after the view allowed it (`allowed`)
+/// and the directory was searched by permission (`searchable`). `.`
+/// stays where the walk is, `..` goes to the directory above (the root
+/// stays the root), and both ask what any name asks of the directory
+/// they are in: that it is one (`error.NotDirectory`, or
+/// `error.NotFound` where nothing is there) and may be searched. So a
+/// path that ends in `/.` names the directory, through a link too, as
+/// Linux's does. A link's target is put before the text not yet walked,
+/// and the walk goes on from the directory the link is in, or from the
+/// root for a target that begins with a slash: `..` after a link is the
+/// directory above what the link leads to. At most `MAX_LINKS` links
+/// (`error.Loop`); `error.NameTooLong` for a name longer than
+/// `NAME_MAX`, where the directory it would be in is there, and for a
+/// path walked that comes to `g.split` bytes or more.
+///
+/// `..` is taken by the text: the last name of the path walked so far is
+/// taken off (that path has no link in it, so the directory above is the
+/// one it names), and the walk stands there by going through its names
+/// again, each a look in the cache: from the held directory it began at
+/// while the path is at or below it, else from the root.
+///
+/// `follow_last`, `objects`, `from` and the errors: as `walk`. A view
+/// that moves is not walked here (`Allowed.moves` is not looked at): its
+/// paths are made plain first, and walked by `walk`.
+pub fn walkGiven(g: *Given, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool, from: ?*const From) (Error || error{Loop})![]const u8 {
+    var st: Walk = .{};
+    defer st.leave();
+    var wk: GivenWalker = undefined;
+    wk.begin(&st, g, follow_last, allowed, walked, objects, from);
+    while (try wk.next()) wk.found = st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
+    g.linked = wk.hops != 0;
+    return wk.done();
+}
+
+/// Where a walk of a path as it was given (`walkGiven`) is, and what it
+/// found last. As `Walker`, which walks a path made plain.
+const GivenWalker = struct {
+    area: []u8,
+    scratch: []u8,
+    most: usize,
+    base: usize,
+    /// The path walked so far: `area[base..][0..len]`.
+    len: usize,
+    /// The text is read from here on, up to `end`.
+    r: usize,
+    end: usize,
+    /// The names of the path walked so far are gone through again, up to
+    /// `again_to` (`stand`); the text is read on from `text_at` after.
+    again: bool = false,
+    again_to: usize = 0,
+    text_at: usize = 0,
+    follow_last: bool,
+    allowed: ?Allowed,
+    walked: ?*Walked,
+    st: *Walk,
+    /// The name looked at: a link there is followed; nothing but slashes
+    /// comes after it; the path walked had `name_at` bytes before it.
+    follow: bool = false,
+    last: bool = false,
+    name_at: usize = 0,
+    hops: usize = 0,
+    /// As `Walker`'s.
+    rest: []const u8 = &.{},
+    name: []const u8 = &.{},
+    target: []u8 = &.{},
+    whole: bool = false,
+    stepped: bool = false,
+    found: ?usize = null,
+    objects: bool = false,
+    at_object: bool = false,
+    /// As `walkGiven`'s `from`, for what a checked walk keeps of that
+    /// directory's bits (`searchable`); and where the walk can stand
+    /// again after a `..` (`start`), while the path walked is at or below
+    /// that directory.
+    from: ?*const From = null,
+    start: ?*const From = null,
+    dir_moves: u64 = 0,
+    checked: bool = false,
+    /// Where the walk stood before it looked at the name: where it goes
+    /// on from if the name is a link.
+    in_kind: names_core.Kind = .unknown,
+    in_handle: u64 = 0,
+    in_parent: u64 = 0,
+    in_dir: u64 = 0,
+
+    fn begin(wk: *GivenWalker, st: *Walk, g: *const Given, follow_last: bool, allowed: ?Allowed, walked: ?*Walked, objects: bool, from: ?*const From) void {
+        if (walked) |w| w.* = .{};
+        wk.* = .{ .area = g.area(), .scratch = g.buf[0..g.split], .most = g.split - 1, .base = g.base, .len = g.len, .r = g.pos, .end = g.end, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .objects = objects, .from = from, .start = from, .dir_moves = if (walked != null) dirs.noteMoves() else 0 };
+        wk.checked = walkChecked();
+        st.checked = wk.checked;
+        if (wk.len == 0) wk.area[wk.base] = '/';
+        wk.stand();
+    }
+
+    /// The path walked so far ("/" for the root).
+    fn text(wk: *const GivenWalker) []const u8 {
+        return wk.area[wk.base..][0..@max(wk.len, 1)];
+    }
+
+    /// The walk stands in the directory the path walked so far names: at
+    /// the held directory it began at (`start`), if the path is that
+    /// one's or below it, else at the root, and the names after are gone
+    /// through again before the text is read on.
+    fn stand(wk: *GivenWalker) void {
+        const whole = wk.len;
+        const at = if (wk.start) |f| Walker.startAt(wk.st, f, wk.text(), wk.allowed) else 0;
+        if (at == 0) {
+            wk.st.begin("/");
+            wk.len = 0;
+        } else if (at <= whole) {
+            wk.len = at - 1;
+        }
+        if (wk.len == whole) return;
+        wk.again = true;
+        wk.again_to = wk.base + whole;
+        wk.text_at = wk.r;
+        wk.r = wk.base + wk.len;
+    }
+
+    /// Everything the walk does between two looks into a filesystem, as
+    /// `Walker.next`: what the last look found taken (a link's target put
+    /// before the text not yet walked), and the next name made ready for
+    /// `Walk.stepIn`. False once the walk is done (`done`).
+    ///
+    /// (Its frame is under a filesystem's when a directory's bits are
+    /// asked for, `searchable` and `linkAllowed`. What is seldom gone
+    /// through is in functions of its own for that; the rest is one
+    /// function: cut into its steps it was 2% of a `stat` slower in a
+    /// release build, the steps inlined or not.)
+    fn next(wk: *GivenWalker) (Error || error{Loop})!bool {
+        if (wk.stepped) {
+            wk.stepped = false;
+            if (wk.found) |target_len| {
+                if (!wk.follow) return false;
+                if (wk.objects and wk.last and wk.st.w.magic) {
+                    wk.at_object = true;
+                    return false;
+                }
+                if (wk.last and !linkAllowed(wk.st, wk.text())) return error.AccessDenied;
+                try wk.linkTaken(target_len);
+            }
+        }
+        while (true) {
+            const limit = if (wk.again) wk.again_to else wk.end;
+            while (wk.r < limit and wk.area[wk.r] == '/') wk.r += 1;
+            if (wk.r >= limit) {
+                if (!wk.again) return false;
+                wk.again = false;
+                wk.r = wk.text_at;
+                continue;
+            }
+            const start = wk.r;
+            wk.r = nameEnd(wk.area[0..limit], start);
+            const n = wk.r - start;
+            const dir = wk.area[wk.base..][0..wk.len];
+            if (wk.area[start] == '.' and (n == 1 or (n == 2 and wk.area[start + 1] == '.'))) {
+                // `.` and `..`: of a directory, searched as for any name.
+                if (wk.st.notdir) return error.NotDirectory;
+                if (wk.st.mode == .nothing) return error.NotFound;
+                if (wk.checked and wk.st.w.kind == .directory and !searchable(wk.st, dir, wk.from)) return error.AccessDenied;
+                if (n == 2 and wk.len != 0) try wk.up();
+                continue;
+            }
+            if (!wk.again) {
+                if (n > NAME_MAX or wk.len + 1 + n > wk.most) return wk.tooLong(n);
+                const to = wk.base + wk.len + 1;
+                // (Written only where it is not there: a byte stored
+                // just before the words around it are read, by the
+                // hashes of the path and of the name, holds those reads
+                // up, 2% of a `stat`.)
+                if (wk.area[to - 1] != '/') wk.area[to - 1] = '/';
+                if (to != start) std.mem.copyForwards(u8, wk.area[to..][0..n], wk.area[start..][0..n]);
+            }
+            wk.name_at = wk.len;
+            wk.len += 1 + n;
+            // What comes after the name: nothing (it is the last), only
+            // `.` (the last that names something), or more.
+            const after: After = if (wk.again) wk.afterAgain(limit) else afterName(wk.area[wk.r..wk.end]);
+            wk.last = after == .last;
+            const final = wk.last or after == .dots;
+            if (wk.allowed) |a| if (!a.allows(a.ctx, wk.text())) return error.NotFound;
+            if (wk.checked and wk.st.w.kind == .directory and !searchable(wk.st, dir, wk.from)) return error.AccessDenied;
+            wk.follow = !wk.last or wk.follow_last;
+            if (!wk.follow and wk.walked == null) return false;
+            wk.in_kind = wk.st.w.kind;
+            wk.in_handle = wk.st.w.handle;
+            wk.in_parent = wk.st.last_parent;
+            wk.in_dir = wk.st.last_dir;
+            const crossed = wk.st.crossed(wk.text());
+            // (A mount's own directory is one, whatever its path went by.)
+            if (crossed) wk.st.notdir = false;
+            if (final) {
+                const known = !crossed and wk.st.mode == .cached;
+                wk.st.last_parent = if (known) wk.st.parent else 0;
+                wk.st.last_dir = if (known) wk.st.w.handle else 0;
+            }
+            if (!crossed) {
+                wk.rest = wk.area[wk.base + wk.st.skipped .. wk.base + wk.len];
+                wk.name = wk.area[wk.base + wk.name_at + 1 .. wk.base + wk.len];
+                wk.target = if (wk.follow) wk.scratch else wk.scratch[0..0];
+                // (Before `.` and `..`, what the name is is wanted too:
+                // they are of a directory.)
+                wk.whole = (final and wk.walked != null) or after == .dot;
+                wk.stepped = true;
+                return true;
+            }
+        }
+    }
+
+    /// For `next`: the error of a name of `n` bytes that is too long, or
+    /// makes the path so.
+    ///
+    /// (Linux's filesystems say so when the name is looked for: in a
+    /// directory that is not there, nothing is.)
+    noinline fn tooLong(wk: *const GivenWalker, n: usize) Error {
+        if (n <= NAME_MAX) return error.NameTooLong;
+        return if (wk.st.notdir) error.NotDirectory else if (wk.st.mode == .nothing) error.NotFound else error.NameTooLong;
+    }
+
+    /// For `next`: what comes after a name gone through again (`stand`),
+    /// the names up to `limit` and then the text not yet read. Never
+    /// the path's last: it is followed by the `..` that led back, at
+    /// least.
+    noinline fn afterAgain(wk: *const GivenWalker, limit: usize) After {
+        if (wk.r < limit) return .name;
+        return switch (afterName(wk.area[wk.text_at..wk.end])) {
+            .last, .dots => .dots,
+            else => |a| a,
+        };
+    }
+
+    /// For `next`: the link just found (its target the first
+    /// `target_len` bytes of `scratch`) taken, and the walk standing
+    /// where its target is walked from. (A function of its own: seldom
+    /// gone through, and its frame not under what `next` asks a
+    /// filesystem.)
+    noinline fn linkTaken(wk: *GivenWalker, target_len: usize) (Error || error{Loop})!void {
+        wk.hops += 1;
+        if (wk.hops > MAX_LINKS) return error.Loop;
+        // A link where the walk went through a directory a moment ago:
+        // its names changed beside the walk.
+        if (wk.again) return error.NotFound;
+        const put = try putTarget(wk.area, wk.scratch, wk.base, wk.name_at, wk.r, wk.end, target_len);
+        wk.r = put.r;
+        wk.end = put.end;
+        wk.len = put.len;
+        if (put.absolute) {
+            wk.start = null;
+            wk.st.begin("/");
+        } else {
+            // (A directory: its kind and its handle are all the walk
+            // looks at.)
+            wk.st.w = .{ .kind = wk.in_kind, .handle = wk.in_handle };
+            wk.st.last_parent = wk.in_parent;
+            wk.st.last_dir = wk.in_dir;
+        }
+    }
+
+    /// `..`: the last name of the path walked so far taken off, and the
+    /// walk standing in the directory above (`stand`).
+    fn up(wk: *GivenWalker) Error!void {
+        wk.len = std.mem.lastIndexOfScalar(u8, wk.area[wk.base..][0..wk.len], '/') orelse 0;
+        if (wk.allowed) |a| if (!a.allows(a.ctx, wk.text())) return error.NotFound;
+        // (No longer at or below the directory the walk began at.)
+        if (wk.start) |f| if (f.len != 1 and wk.len < f.len) {
+            wk.start = null;
+        };
+        wk.stand();
+    }
+
+    fn done(wk: *GivenWalker) []const u8 {
+        if (wk.walked) |w| {
+            wk.st.tell(w);
+            w.object = wk.at_object;
+            w.moves = wk.dir_moves;
+        }
+        return wk.text();
+    }
+};
+
+/// For `walkGiven`: what comes after a name in the text `rest`.
+const After = enum(u8) {
+    /// Nothing, or slashes: the name is the path's last.
+    last,
+    /// Only `.`: the name is the last that names something.
+    dots,
+    /// `.` or `..`, and more after.
+    dot,
+    /// A name.
+    name,
+};
+
+/// (A function of its own, and a plain loop: mostly a slash and the
+/// first byte of the next name are all it reads.)
+noinline fn afterName(rest: []const u8) After {
+    var i: usize = 0;
+    var dots = false;
+    while (true) {
+        while (i < rest.len and rest[i] == '/') i += 1;
+        if (i == rest.len) return if (dots) .dots else .last;
+        if (rest[i] != '.') return if (dots) .dot else .name;
+        const end = nameEnd(rest, i);
+        if (end - i > 2 or (end - i == 2 and rest[i + 1] != '.')) return if (dots) .dot else .name;
+        if (end - i == 2) return .dot;
+        dots = true;
+        i = end;
+    }
+}
+
+/// What `putTarget` made of the path: where the text is read on, where
+/// it ends, and how long the path walked so far is.
+const Put = struct { r: usize, end: usize, len: usize, absolute: bool };
+
+/// For `walkGiven`: the target of the link just found (the first
+/// `target_len` bytes of `scratch`) put before the text not yet walked
+/// (`area[r..end]`), which is moved up if the target does not fit in
+/// what was read already; the path walked so far is the directory the
+/// link is in (`dir_len` bytes), or the root for a target that begins
+/// with a slash. Its own function, not inlined, as `spliceTarget`.
+noinline fn putTarget(area: []u8, scratch: []const u8, base: usize, dir_len: usize, r: usize, end: usize, target_len: usize) Error!Put {
+    // (A link to nothing leads nowhere, as Linux's.)
+    if (target_len == 0) return error.NotFound;
+    if (target_len > scratch.len) return error.NameTooLong;
+    const absolute = scratch[0] == '/';
+    const len = if (absolute) 0 else dir_len;
+    // The first place its bytes can be: after the path walked so far
+    // and the slash its first name is written behind.
+    const least = base + len + @intFromBool(!absolute);
+    var at = least;
+    var new_end = end;
+    if (r >= least + target_len) {
+        at = r - target_len;
+    } else {
+        const by = least + target_len - r;
+        if (end + by > area.len) return error.NameTooLong;
+        std.mem.copyBackwards(u8, area[r + by .. end + by], area[r..end]);
+        new_end = end + by;
+    }
+    @memcpy(area[at..][0..target_len], scratch[0..target_len]);
+    return .{ .r = at, .end = new_end, .len = len, .absolute = absolute };
+}
+
+/// For `walkGiven`, as `followable` for `walk`: whether the link at
+/// `at`, the path walked so far, which is the last name of the path,
+/// may be followed (`Checks.may_follow`).
+noinline fn linkAllowed(st: *const Walk, at: []const u8) bool {
+    if (checks == null) return true;
+    const s = st.slot orelse return true;
+    const cut = std.mem.lastIndexOfScalar(u8, at, '/') orelse 0;
+    const start = @min(st.skipped, cut);
+    const dir = attrsIn(&s.mount.fs, st.last_dir, if (start == cut) "/" else at[start..cut], true);
+    if (dir.mode & 0o1002 != 0o1002) return true;
+    return linkOwnerAllowed(st, at, dir);
+}
+
+/// For `linkAllowed`: by the link's owner.
+noinline fn linkOwnerAllowed(st: *const Walk, at: []const u8, dir: Attrs) bool {
+    const s = st.slot orelse return true;
+    return checks.?.may_follow(dir, attrsIn(&s.mount.fs, 0, at[@min(st.skipped, at.len)..], false).uid);
+}
 
 /// For `walk`: the link that is `out[0..end]` of the path
 /// `out[0..len]` replaced by its target (the first `target_len` bytes of
