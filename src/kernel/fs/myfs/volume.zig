@@ -293,6 +293,10 @@ pub const Volume = struct {
     /// ahead (`readBlockOfFile`'s `quiet`): the same blocks, by a way the
     /// device's look for sequences does not see. Null: `dev`.
     quiet_dev: ?block.Device = null,
+    /// A short link's target goes into the tree (`symlink`). Off: every
+    /// target goes to a block, as on a volume made before the feature
+    /// (the tests make such a volume so).
+    links_in_tree: bool = true,
 
     // Making, opening, closing
 
@@ -498,6 +502,7 @@ pub const Volume = struct {
         v.shared_readers = false;
         v.inode_hook = null;
         v.quiet_dev = null;
+        v.links_in_tree = true;
         v.buf = bufs[0];
         v.buf2 = bufs[1];
         v.sb_buf = bufs[2];
@@ -1018,8 +1023,30 @@ pub const Volume = struct {
         try v.getInode(ino, &i);
         if (i.fileType() != .symlink) return error.Invalid;
         const n: usize = @intCast(i.size);
+        if (linkInTree(&i)) {
+            // Beside its inode in the tree: nothing more is read where
+            // the inode's leaf was.
+            const t = (try v.tree.get(linkKey(ino))) orelse return error.Corrupt;
+            if (t.len != n) return error.Corrupt;
+            const part = @min(buf.len, n);
+            @memcpy(buf[0..part], t[0..part]);
+            return n;
+        }
         _ = try v.readData(ino, &i, 0, buf[0..@min(buf.len, n)]);
         return n;
+    }
+
+    /// The key of the item that holds link `ino`'s target, where it is
+    /// kept in the tree.
+    fn linkKey(ino: u64) Key {
+        return .{ .ino = ino, .kind = @backingInt(Kind.link_target), .off = 0 };
+    }
+
+    /// Whether the link `i` has its target in the tree (an item of kind
+    /// `link_target`) and not in a block: a link holds no blocks only
+    /// then, since a target is never empty.
+    fn linkInTree(i: *const Inode) bool {
+        return i.fileType() == .symlink and i.blocks == 0;
     }
 
     /// The inode `path` names (absolute, normalized, within the volume:
@@ -1161,13 +1188,26 @@ pub const Volume = struct {
     }
 
     /// A symbolic link `name` in `dir` to `target`, stored as given (it
-    /// may name nothing). Its target is its data.
+    /// may name nothing). A target of up to `INLINE_LINK_MAX` bytes is
+    /// kept in the tree, after the link's inode (and the volume has the
+    /// feature for it from then on); a longer one is the link's data, in
+    /// a block.
     pub fn symlink(v: *Volume, dir: u64, name: []const u8, target: []const u8, uid: u32, gid: u32) Error!u64 {
         if (target.len > format.SYMLINK_MAX) return error.NameTooLong;
         if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return error.InvalidName;
         var d: Inode = undefined;
         const over = try v.checkNew(dir, name, &d);
         if (v.next_ino > format.MAX_INO) return error.NoSpace;
+        if (v.links_in_tree and target.len <= format.INLINE_LINK_MAX) {
+            try v.reserve(4, 0, false);
+            const pos = try v.newPos(dir, name, over);
+            const ino = v.next_ino;
+            var i = v.newInode(.symlink, 0o777, uid, gid);
+            i.size = target.len;
+            v.addNew(dir, &d, pos, over != null, ino, &i, name) catch |e| return v.fail(e);
+            v.putLinkTarget(ino, target) catch |e| return v.fail(e);
+            return ino;
+        }
         const nblocks = format.blocksFor(target.len);
         try v.reserve(3 + 4 * nblocks, nblocks, false);
         const pos = try v.newPos(dir, name, over);
@@ -1183,6 +1223,14 @@ pub const Volume = struct {
         i.size = target.len;
         v.putInode(ino, &i) catch |e| return v.fail(e);
         return ino;
+    }
+
+    /// The target of link `ino` put into the tree, and the feature for it.
+    noinline fn putLinkTarget(v: *Volume, ino: u64, target: []const u8) Error!void {
+        v.sb.incompat |= format.INCOMPAT_INLINE_LINKS;
+        v.touched.add(ino);
+        try v.tree.put(linkKey(ino), target);
+        v.changed = true;
     }
 
     /// A second name `name` in `dir` for `ino`, which is not a directory
@@ -1216,9 +1264,10 @@ pub const Volume = struct {
     // Removing
 
     /// Blocks removing the last name of a file can cost beyond its inode:
-    /// its extents' (`Tree.removalCost`).
+    /// its extents', or the item of a link's target (`Tree.removalCost`).
     noinline fn removalBlocks(v: *Volume, ino: u64, i: *const Inode) Error!u64 {
         if (!i.fileType().hasData() or i.nlink > 1) return 0;
+        if (linkInTree(i)) return v.tree.removalCost(linkKey(ino), linkKey(ino));
         return v.tree.removalCost(extentKey(ino, 0), extentKey(ino, std.math.maxInt(u64)));
     }
 
@@ -1276,7 +1325,9 @@ pub const Volume = struct {
 
     /// Remove the inode `ino` (`i`) and its data.
     fn removeInode(v: *Volume, ino: u64, i: *Inode) Error!void {
-        if (i.fileType().hasData()) try v.dropBlocksFrom(ino, i, 0);
+        if (linkInTree(i)) {
+            try v.deleteItem(linkKey(ino));
+        } else if (i.fileType().hasData()) try v.dropBlocksFrom(ino, i, 0);
         try v.deleteInode(ino);
         v.inodes -= 1;
     }

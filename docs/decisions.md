@@ -1031,6 +1031,46 @@ A decision that is changed is changed here too, with the date and why.
     collisions (a hash set of inode numbers), which grows with the
     changes between two commits, where a fixed size is bounded and its
     collisions cost only commits.
+- **A short link's target is kept in myfs's tree: a change of the
+  format, under a feature flag, and volumes from before it are read and
+  written as they are** (2026-12-14, FS-127). A link's target was its
+  data, in a block of its own, so every link read from the disk was a
+  read of the disk beyond its inode's. Now a target of up to 255 bytes
+  is an item of the tree (kind 5, keyed by the link's inode number, so
+  it sorts right after the inode and is in the leaf the inode was read
+  with), and the link holds no block; a longer target stays in a block.
+  - The version stays 1. The change is the incompatible feature
+    `INCOMPAT_INLINE_LINKS` (bit 1), set in the commit that writes the
+    first such link and never on a volume made, as the whiteouts'
+    feature is: code from before it refuses a volume that has such a
+    link (it would find a link without its data) and still opens one
+    that has none. (Until the commit after the one that first sets
+    it, such code finds the superblock before it and opens the volume
+    as it was then: so for the whiteouts' feature too, FS-134.)
+  - A volume written before the change has every target in a block and
+    the feature off. It opens, reads, checks clean and takes changes
+    as it is; nothing is converted. Its links stay in their blocks for
+    as long as they live (a link's target never changes: a new target
+    is a new link), and the two kinds are told apart by the inode's
+    block count, 0 only for a link in the tree. The first link of up to
+    255 bytes made on it sets the feature, and from then on code from
+    before the change no longer opens it: there is no way back but to
+    remove those links with new code, which does not clear the flag.
+    I took that over a mount option to keep a volume in the old form,
+    since nothing of mine runs old code against a volume new code
+    wrote.
+  - An item of its own, not bytes after the inode in the inode's item:
+    every change of an inode (a link count, a time, an owner) writes
+    the inode's item again, and would have to carry the target along;
+    the inode cache holds inodes of one size; and the format had named
+    this way ("a new item kind, under an incompatible flag"). The cost
+    is a second search of the tree in memory for `readlink`, and 21
+    bytes of item header a link.
+  - 255 bytes and not ext4's 59 (what fits in its inode) nor all that
+    the tree could take (995, a quarter of a node): the item is then no
+    larger than the largest directory entry (265 bytes), so a leaf
+    holds no fewer items than it could before. Small files stay out of the tree: a file
+    changes, and its pages are the cache's.
 
 ## Network
 

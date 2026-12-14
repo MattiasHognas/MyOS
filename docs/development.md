@@ -1516,7 +1516,8 @@ cold runs move by a third from run to run here), and `ls_lib` 5.9 times,
 not moved. Timed call by call in a build of the benchmark for it (one
 run, MyOS only), of a listing's 14.6 million TSC cycles 11.6 million
 were its 38 `readlink`s, some 75 µs each: one read of the disk each, for
-the link's target, which myfs keeps in a block of its own (FS-127). In
+the link's target, which myfs kept in a block of its own (in the tree
+since 2026-12-14: the next entry). In
 a run of `overlay_ls_lib_cold` alone (its tree the first thing made on
 the volume) it was 9.8 µs an entry, `readlink` 13 000 cycles each.
 
@@ -1529,6 +1530,49 @@ The rest of the overlay's benchmarks, before → after, one run each
 moved `overlay_unlink`, 14302 → 13226. (In that run the listings were made after the other
 benchmarks' files, on a fuller volume: `ls_bin` 488 → 401, `ls_lib` 825
 → 560; from the disk `ls_bin` 7817 → 8575, `ls_lib` 29077 → 30672.)
+
+**A link's target in myfs's tree: `ls -l` of a directory of links from
+the disk** (2026-12-14, FS-127; `overlay_ls_*`, MyOS and Linux in one
+run by `tools/bench/run.sh --only overlay_ls`, two runs of each build
+in turn (main at a1014e6, then with the change), each vCPU on a core of
+its own; the host had other work on it, load average about 2 of 32
+threads, and other QEMUs now and then). A target of up to 255 bytes is
+an item of the tree beside its link's inode
+([filesystem](filesystem.md#file-data)), where it was a block of its
+own: one read of the disk a `readlink`, some 75 µs each of the 38 of a
+listing of `ls_lib`. ns an entry, medians, before → after, Linux's
+(ext4 under overlayfs) in the same runs:
+
+| | Before | After | Linux, the four runs |
+| --- | --- | --- | --- |
+| `ls_lib_cold` | 32388, 32199 | 4425, 4289 | 3776, 5490, 5775, 5532 |
+| `ls_bin_cold` | 3754, 3138 | 4011, 2697 | 2952, 4066, 4250, 4189 |
+| `ls_lib`, 1/2/4 copies | 533 / 569 / 656, 533 / 573 / 652 | 533 / 567 / 685, 537 / 573 / 655 | 385 – 390 / 271 – 275 / 281 – 290 |
+| `ls_bin`, 1/2/4 copies | 393 / 421 / 454, 393 / 420 / 454 | 394 / 418 / 452, 396 / 418 / 452 | 343 – 347 / 225 – 230 / 229 – 233 |
+
+`ls_lib` from the disk: 5.6 and 8.6 times Linux's in the two runs
+before, 0.81 and 0.78 after (against all four of Linux's runs, 0.74 to
+1.17: Linux's own moves by half between runs, and MyOS's by a few
+percent). `ls_bin` from the disk (20 links of 257 names) is within its
+spread from run to run, which is a third. The listings from memory are
+not moved (most likely the cache of names keeps a link's target with
+its name, so no `readlink` after the first comes to myfs: not looked
+at). What a
+listing from the disk still costs, 4.3 µs an entry or half a
+millisecond for the 113 of `ls_lib`, was not taken apart: it is at
+Linux's.
+
+The rest of the native benchmarks (`--only native_`, one run of each
+build): every one within 3% of before but these. `native_seq_write`
+with one copy 69.7 → 131.4 µs: its five runs lie between 34 and 161 µs
+in both builds (38.7 – 135.0 before, 34.1 – 161.2 after), and run
+again alone twice each in turn its median was 148.2 and 86.2 before,
+88.0 and 94.8 after: the benchmark's own spread, and it writes no
+link. `native_seq_read` with 2 and 4 copies 1588 → 1409 and 1731 →
+1511, `native_fsync_append` with 4 copies 3.80 → 3.09 ms, and
+`native_rand_write` with 2 copies 13.4 → 14.6 µs: one run each, and
+nothing in them reads or makes a link either. `native_lookup_cold` is
+5.9 times ext4's in both (82 µs a name).
 
 **Many small files made at once: a commit that lets changes in, a file
 made with its mode, and locks that spin** (2026-12-10, FS-2; `native_create`

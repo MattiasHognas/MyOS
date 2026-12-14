@@ -14,7 +14,9 @@
 //! a whiteout naming no inode, and only under its feature, as an opaque
 //! directory is);
 //! extents (ordered, not overlapping, within the size, the inode's block
-//! count, each data block's checksum, zeroes past the end of the last).
+//! count, each data block's checksum, zeroes past the end of the last);
+//! links (a target in a block or in the tree, never both or neither, and
+//! one in the tree only under its feature).
 //! Each kind of damage is a `Problem` with a message of its own.
 //!
 //! Memory: a bit per block of the volume twice, and a little per inode.
@@ -80,6 +82,8 @@ pub const Problem = enum {
     orphan_missing,
     orphan_feature,
     whiteout_feature,
+    link_target_bad,
+    link_target_feature,
 
     /// What the damage is, in words.
     pub fn message(p: Problem) []const u8 {
@@ -133,6 +137,8 @@ pub const Problem = enum {
             .orphan_missing => "a file with no names is not on the orphan list (its blocks would never be freed)",
             .orphan_feature => "the volume has an orphan list but not the feature flag for one",
             .whiteout_feature => "the volume has a whiteout or an opaque directory but not the feature flag for them",
+            .link_target_bad => "a link's target kept in the tree is not valid (not a link's, not its size, too long, a NUL, or blocks beside it)",
+            .link_target_feature => "the volume has a link's target in the tree but not the feature flag for it",
         };
     }
 };
@@ -160,6 +166,8 @@ pub const Report = struct {
     /// Whiteouts, and opaque directories.
     whiteouts: u64 = 0,
     opaque_dirs: u64 = 0,
+    /// Links whose targets are kept in the tree.
+    tree_links: u64 = 0,
 
     /// Whether nothing was found.
     pub fn ok(r: *const Report) bool {
@@ -224,6 +232,8 @@ const Checker = struct {
     cur_blocks: u64 = 0,
     cur_end: u64 = 0,
     cur_stored_blocks: u64 = 0,
+    /// It has an item of a link's target.
+    cur_target: bool = false,
     /// Names of the directory whose entries are being read, by hash slot
     /// (to find a name twice).
     names: std.ArrayList([]u8) = .empty,
@@ -377,7 +387,7 @@ const Checker = struct {
     }
 
     // Items, in key order: an inode's own item, then its entries, then
-    // its extents.
+    // its extents, then a link's target.
 
     fn item(c: *Checker, key: Key, value: []const u8) void {
         if (key.ino == format.ORPHAN_LIST_INO) return c.orphanItem(key, value);
@@ -386,6 +396,7 @@ const Checker = struct {
             @backingInt(Kind.inode) => c.inodeItem(key, value),
             @backingInt(Kind.dirent) => c.direntItem(key, value),
             @backingInt(Kind.extent) => c.extentItem(key, value),
+            @backingInt(Kind.link_target) => c.targetItem(key, value),
             else => c.r.add(.item_kind, "key {d}/{d}/{d}", .{ key.ino, key.kind, key.off }),
         }
     }
@@ -423,7 +434,26 @@ const Checker = struct {
         c.cur_blocks = 0;
         c.cur_end = 0;
         c.cur_stored_blocks = i.blocks;
+        c.cur_target = false;
         c.r.inodes += 1;
+    }
+
+    /// A link's target kept in the tree: its link's only data.
+    fn targetItem(c: *Checker, key: Key, value: []const u8) void {
+        const info = c.curInode(key) orelse return;
+        c.cur_target = true;
+        c.r.tree_links += 1;
+        if (c.sb.incompat & format.INCOMPAT_INLINE_LINKS == 0) c.r.add(.link_target_feature, "link {d}", .{key.ino});
+        if (info.type != .symlink or key.off != 0) {
+            c.r.add(.link_target_bad, "key {d}/{d}/{d}", .{ key.ino, key.kind, key.off });
+            return;
+        }
+        if (value.len != info.size or value.len > format.INLINE_LINK_MAX) {
+            c.r.add(.link_target_bad, "link {d}: {d} bytes, its size {d}", .{ key.ino, value.len, info.size });
+        } else if (c.cur_stored_blocks != 0 or c.cur_blocks != 0) {
+            c.r.add(.link_target_bad, "link {d}: blocks beside it", .{key.ino});
+        }
+        if (std.mem.indexOfScalar(u8, value, 0) != null) c.r.add(.symlink_target, "inode {d}", .{key.ino});
     }
 
     fn direntItem(c: *Checker, key: Key, value: []const u8) void {
@@ -524,7 +554,8 @@ const Checker = struct {
         };
         if (info.type.hasData()) {
             if (c.cur_blocks != c.cur_stored_blocks) c.r.add(.inode_blocks, "inode {d}: {d}, extents hold {d}", .{ ino, c.cur_stored_blocks, c.cur_blocks });
-            if (info.type == .symlink and c.cur_blocks != format.blocksFor(info.size))
+            // A link's target is in the tree or in its blocks, all of it.
+            if (info.type == .symlink and !c.cur_target and c.cur_blocks != format.blocksFor(info.size))
                 c.r.add(.inode_blocks, "link {d}: its target is not all there", .{ino});
         }
         c.inodes.put(c.gpa, ino, info) catch {};

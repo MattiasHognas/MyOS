@@ -1059,7 +1059,7 @@ const event_files = [_]struct { []const u8, Attr }{
 
 /// The number after `prefix` in `name` ("input3": 3), below `count`.
 fn indexIn(name: []const u8, prefix: []const u8, count: usize) ?u8 {
-    if (!std.mem.startsWith(u8, name, prefix)) return null;
+    if (!begins(name, prefix)) return null;
     const digits = name[prefix.len..];
     if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
     const n = std.fmt.parseInt(u8, digits, 10) catch return null;
@@ -1072,7 +1072,7 @@ fn isEvent(name: []const u8, index: u8, count: usize) bool {
 }
 
 fn findIn(table: anytype, name: []const u8) ?Attr {
-    for (table) |e| if (std.mem.eql(u8, e[0], name)) return e[1];
+    for (table) |e| if (same(e[0], name)) return e[1];
     return null;
 }
 
@@ -1081,40 +1081,40 @@ fn findIn(table: anytype, name: []const u8) ?Attr {
 /// elsewhere), `error.NotFound` if it is and names nothing. A link's
 /// target is written into `buf`.
 pub fn sysFind(path: []const u8, count: usize, buf: []u8) error{NotFound}!?SysNode {
-    if (std.mem.startsWith(u8, path, CLASS ++ "/")) {
+    if (begins(path, CLASS ++ "/")) {
         const name = path[CLASS.len + 1 ..];
         if (indexIn(name, "input", count)) |i| return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}", .{i}) };
         if (indexIn(name, "event", count)) |i| return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}/event{d}", .{ i, i }) };
         return error.NotFound;
     }
-    if (std.mem.startsWith(u8, path, DEV_CHAR ++ "/")) {
+    if (begins(path, DEV_CHAR ++ "/")) {
         const name = path[DEV_CHAR.len + 1 ..];
         const colon = std.mem.indexOfScalar(u8, name, ':') orelse return error.NotFound;
-        if (!std.mem.eql(u8, name[0..colon], "13")) return error.NotFound;
+        if (!same(name[0..colon], "13")) return error.NotFound;
         const minor = std.fmt.parseInt(u32, name[colon + 1 ..], 10) catch return error.NotFound;
         if (minor < MINOR_BASE or minor - MINOR_BASE >= count) return error.NotFound;
         const i = minor - MINOR_BASE;
         return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}/event{d}", .{ i, i }) };
     }
-    if (!std.mem.startsWith(u8, path, DEVICES ++ "/")) return null;
+    if (!begins(path, DEVICES ++ "/")) return null;
     var parts = std.mem.splitScalar(u8, path[DEVICES.len + 1 ..], '/');
     const index = indexIn(parts.first(), "input", count) orelse return error.NotFound;
     const second = parts.next() orelse return .directory;
     const third = parts.next();
     if (parts.next() != null) return error.NotFound;
     if (third) |leaf| {
-        if (std.mem.eql(u8, second, "id")) return .{ .file = .{ .attr = findIn(id_files, leaf) orelse return error.NotFound, .index = index } };
-        if (std.mem.eql(u8, second, "capabilities")) return .{ .file = .{ .attr = findIn(cap_files, leaf) orelse return error.NotFound, .index = index } };
+        if (same(second, "id")) return .{ .file = .{ .attr = findIn(id_files, leaf) orelse return error.NotFound, .index = index } };
+        if (same(second, "capabilities")) return .{ .file = .{ .attr = findIn(cap_files, leaf) orelse return error.NotFound, .index = index } };
         if (isEvent(second, index, count)) {
             if (findIn(event_files, leaf)) |a| return .{ .file = .{ .attr = a, .index = index } };
-            if (std.mem.eql(u8, leaf, "device")) return .{ .link = try fmtLink(buf, "../../input{d}", .{index}) };
-            if (std.mem.eql(u8, leaf, "subsystem")) return .{ .link = try fmtLink(buf, "../../../../../class/input", .{}) };
+            if (same(leaf, "device")) return .{ .link = try fmtLink(buf, "../../input{d}", .{index}) };
+            if (same(leaf, "subsystem")) return .{ .link = try fmtLink(buf, "../../../../../class/input", .{}) };
         }
         return error.NotFound;
     }
-    if (std.mem.eql(u8, second, "id") or std.mem.eql(u8, second, "capabilities")) return .directory;
+    if (same(second, "id") or same(second, "capabilities")) return .directory;
     if (isEvent(second, index, count)) return .directory;
-    if (std.mem.eql(u8, second, "subsystem")) return .{ .link = try fmtLink(buf, "../../../../class/input", .{}) };
+    if (same(second, "subsystem")) return .{ .link = try fmtLink(buf, "../../../../class/input", .{}) };
     if (findIn(top_files, second)) |a| return .{ .file = .{ .attr = a, .index = index } };
     return error.NotFound;
 }
@@ -1135,24 +1135,24 @@ pub const SysEntry = struct {
 /// `/sys/devices/virtual/input` and what is below it). The name is
 /// written into `name_buf`.
 pub fn sysNext(dir: []const u8, at: *u64, count: usize, name_buf: []u8) ?SysEntry {
-    if (std.mem.eql(u8, dir, CLASS)) {
+    if (same(dir, CLASS)) {
         if (at.* >= 2 * count) return null;
         defer at.* += 1;
         const i = at.* / 2;
         const name = (if (at.* % 2 == 0) std.fmt.bufPrint(name_buf, "event{d}", .{i}) else std.fmt.bufPrint(name_buf, "input{d}", .{i})) catch return null;
         return .{ .name = name, .kind = .link };
     }
-    if (std.mem.eql(u8, dir, DEV_CHAR)) {
+    if (same(dir, DEV_CHAR)) {
         if (at.* >= count) return null;
         defer at.* += 1;
         return .{ .name = std.fmt.bufPrint(name_buf, "{d}:{d}", .{ MAJOR, MINOR_BASE + at.* }) catch return null, .kind = .link };
     }
-    if (std.mem.eql(u8, dir, DEVICES)) {
+    if (same(dir, DEVICES)) {
         if (at.* >= count) return null;
         defer at.* += 1;
         return .{ .name = std.fmt.bufPrint(name_buf, "input{d}", .{at.*}) catch return null, .kind = .directory };
     }
-    if (!std.mem.startsWith(u8, dir, DEVICES ++ "/")) return null;
+    if (!begins(dir, DEVICES ++ "/")) return null;
     var parts = std.mem.splitScalar(u8, dir[DEVICES.len + 1 ..], '/');
     const index = indexIn(parts.first(), "input", count) orelse return null;
     const second = parts.next();
@@ -1160,9 +1160,9 @@ pub fn sysNext(dir: []const u8, at: *u64, count: usize, name_buf: []u8) ?SysEntr
     const pos = at.*;
     at.* += 1;
     if (second) |sub| {
-        const table: []const struct { []const u8, Attr } = if (std.mem.eql(u8, sub, "id"))
+        const table: []const struct { []const u8, Attr } = if (same(sub, "id"))
             &id_files
-        else if (std.mem.eql(u8, sub, "capabilities"))
+        else if (same(sub, "capabilities"))
             &cap_files
         else if (isEvent(sub, index, count)) {
             if (pos < event_files.len) return copyName(name_buf, event_files[@intCast(pos)][0], .file);
@@ -1206,4 +1206,20 @@ pub fn attrOf(group: u2, arg: u8) ?struct { attr: Attr, index: u8 } {
     const attr = std.enums.fromInt(Attr, @as(u5, @truncate(a))) orelse return null;
     if (a > 31) return null;
     return .{ .attr = attr, .index = arg & 31 };
+}
+
+/// Whether `a` and `b` are the same bytes. A loop of its own, not
+/// `std.mem.eql`: these names are compared at the bottom of the deepest
+/// path the kernel has (a directory of `/sys` opened: the walk, the
+/// listing, each entry asked what it is), and a Debug build's
+/// `std.mem.eql` takes over a kilobyte of stack there.
+fn same(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+/// Whether `text` begins with `prefix` (`same`).
+fn begins(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and same(text[0..prefix.len], prefix);
 }

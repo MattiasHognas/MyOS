@@ -327,6 +327,88 @@ fn manyListed() u32 {
     return 0;
 }
 
+/// A link's target is kept in the volume's tree where it is short
+/// enough (`myfs.format.INLINE_LINK_MAX`), and in a block where it is
+/// not: links of 1, 255 and 256 bytes made, the volume mounted again,
+/// and each read with nothing of the volume in memory but what a look
+/// at a file beside them brought: the short ones ask the disk for
+/// nothing, the long one for its block. Then the shortest and the
+/// longest changed for each other by `unlink` and `symlink`, and the
+/// same of them after another mount. Then the kernel's memory as
+/// before.
+pub fn linkTargets() u32 {
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    const r = linkTargetsMounted();
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+/// The longest target kept in the tree (myfs's `format.INLINE_LINK_MAX`).
+const LINK_EDGE = 255;
+var link_long: [LINK_EDGE + 1]u8 = undefined;
+var link_back: [LINK_EDGE + 2]u8 = undefined;
+
+/// (In steps with the mounts between them, as `cachedReadsMounted`.)
+fn linkTargetsMounted() u32 {
+    if (!mountMnt()) return 2;
+    if (!linksMake()) return 3;
+    if (!unmountOk()) return 4;
+    if (!mountMnt()) return 5;
+    const first = linksRead("/mnt/s", "/mnt/l");
+    if (first != 0) return 10 + first;
+    if (!linksSwap()) return 6;
+    if (!unmountOk()) return 7;
+    if (!mountMnt()) return 8;
+    const second = linksRead("/mnt/l", "/mnt/s");
+    return if (second != 0) 20 + second else 0;
+}
+
+noinline fn linksMake() bool {
+    for (&link_long, 0..) |*b, i| b.* = 'a' + @as(u8, @intCast(i % 26));
+    if (!put("/mnt/f", "x")) return false;
+    // A file of 400 KiB, on the volume before the links are made: the
+    // long link's block then lies past what the device reads ahead of
+    // the mount's first reads (the superblocks and the maps, one after
+    // the other), and just before the tree's leaf, not after it.
+    if (!put("/mnt/pad", &big)) return false;
+    vfs.syncAt("/mnt") catch return false;
+    vfs.symlink("/mnt/s", "f") catch return false;
+    vfs.symlink("/mnt/m", link_long[0..LINK_EDGE]) catch return false;
+    vfs.symlink("/mnt/l", &link_long) catch return false;
+    return true;
+}
+
+noinline fn linksSwap() bool {
+    vfs.unlink("/mnt/s") catch return false;
+    vfs.unlink("/mnt/l") catch return false;
+    vfs.symlink("/mnt/s", &link_long) catch return false;
+    vfs.symlink("/mnt/l", "f") catch return false;
+    return true;
+}
+
+/// The links read from a volume just mounted: `short` (to "f") and
+/// "/mnt/m" (255 bytes) without a read of the disk, `long` (256 bytes)
+/// with one. 0, or the check that failed.
+noinline fn linksRead(short: []const u8, long: []const u8) u32 {
+    // The file beside them looked at: the leaf of the tree with their
+    // inodes is in memory from here on (the volume is a few items).
+    const node = vfs.lookup("/mnt/f") orelse return 1;
+    defer vfs.release(&node);
+    const obj = myfsfs.deviceObjectOfNode(&node);
+    const asked = pagecache.askedOf(obj);
+    if (vfs.readLink(short, &link_back) != 1 or link_back[0] != 'f') return 2;
+    if (vfs.readLink("/mnt/m", &link_back) != LINK_EDGE) return 3;
+    if (!std.mem.eql(u8, link_back[0..LINK_EDGE], link_long[0..LINK_EDGE])) return 4;
+    if (pagecache.askedOf(obj) != asked) return 5;
+    if (vfs.readLink(long, &link_back) != LINK_EDGE + 1) return 6;
+    if (!std.mem.eql(u8, link_back[0 .. LINK_EDGE + 1], &link_long)) return 7;
+    if (pagecache.askedOf(obj) == asked) return 8;
+    return 0;
+}
+
 /// A file that is read has its pages in the cache, as the file's own
 /// (`filemap.zig`, "Files that are only read"): the first read fills
 /// them from the volume, once each, and the volume's blocks they came

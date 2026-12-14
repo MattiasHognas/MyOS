@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-127, FS-56, FS-57, FS-130)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-56, FS-57, FS-130)
 - Linux's credentials, whole and enforced (VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-12, VIEW-28, VIEW-31, VIEW-13)
 - The desktop's groundwork (DESK-32, DESK-29)
@@ -226,7 +226,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-132
+Next free id: FS-135
 
 *Planned*
 
@@ -408,25 +408,6 @@ Next free id: FS-132
     when*: a QEMU case updates a running system, restarts into the new
     image, and after an update cut short or an image that does not boot
     comes up in the old one.
-- [ ] **FS-127 A link's target kept in myfs's tree**: a symbolic link's
-  target is its data, in a block of its own ([filesystem](filesystem.md#file-data)),
-  so a link read from the disk is one read of the disk for its target
-  besides its inode's. `ls -l` from the disk of a directory with many
-  links waits for one a link where their blocks are not side by side:
-  `overlay_ls_lib_cold` (Debian's `/usr/lib/x86_64-linux-gnu`, 38 links
-  of 105 names) 32.8 µs an entry against Linux's 5.6, and of that some
-  75 µs each `readlink` (timed one by one, 2026-12-13: 11.6 of the 14.6
-  million cycles of a listing); 9.8 µs an entry where its tree was the
-  first thing made on the volume (most likely its targets' blocks one
-  after the other, read ahead together: not looked at). ext4 keeps a
-  target shorter than 60 bytes in its inode. myfs's format leaves room
-  for it (inline data: an item kind of its own under an incompatible flag, [filesystem](filesystem.md#versions-and-features)).
-  Where: `fs/myfs` (`symlink`, `readlink`, the format and `fsck-myfs`).
-  - Found 2026-12-13 (FS-54). *Done when*: a short link's target is read
-    with its inode, an older volume still opens, and
-    `overlay_ls_lib_cold` is within twice Linux's (what was left of FS-54:
-    cached, and `/usr/bin` from the disk, were within it on 2026-12-13),
-    with it and `native_*` measured before and after.
 - [ ] **FS-56 A path copied once**: a path a program gives is copied
   into the first of three buffers of `PATH_MAX` (`syscall.zig`,
   `Path.fromFollowing`), made absolute and plain into the second
@@ -1059,6 +1040,28 @@ Next free id: FS-132
   of a busy mount hides nothing. A state of its own for "being
   unmounted", which walks see as mounted and wait out or take as busy,
   when a program is seen to meet it.
+- [ ] **FS-134 A superblock with a feature the code does not know is
+  passed over for the older one.** Opening takes the valid superblock
+  with the higher generation, and one of an unknown version, block size
+  or incompatible feature counts as not valid, like a damaged one
+  (`Volume.newestSuperblockInto`; the host test "each field of the
+  newest superblock damaged: the older one is used" has the three
+  among its cases, their checksums made right). The commit that sets an
+  incompatible feature for the first time (`INCOMPAT_WHITEOUTS`,
+  `INCOMPAT_INLINE_LINKS`) leaves the superblock before it without the
+  feature, so until the commit after it, code that does not know the
+  feature opens the volume as it was one commit earlier, and writes
+  from there over blocks the newer commit uses. Seen 2026-12-14
+  (FS-127): `fsck-myfs` built before targets went into the tree, on an
+  image `mkfs-myfs` made after, says "generation 1 ... 1 inodes ...
+  clean" of a volume whose generation 2 has seven inodes. Nothing of
+  mine runs older code on a newer volume today. Two halves, and which
+  of them is mine to decide: a superblock whose checksum is right but
+  which this code may not open, newer than the one it can, refuses the
+  volume (that changes what the test above asks for); and the commit
+  that first sets a feature is followed by a second, so that both
+  superblocks have it (which helps code already written). When a
+  volume is first moved between versions of MyOS.
 
 ## Networking
 

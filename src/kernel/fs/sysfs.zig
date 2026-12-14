@@ -100,8 +100,8 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
 /// Whether the path `full` (as `/sys` has it) is of the mount of `i`: the
 /// control groups' are not sysfs's, and only they are theirs.
 fn within(i: *const Instance, full: []const u8) bool {
-    if (i == &sys) return !std.mem.startsWith(u8, full, "/sys/fs/cgroup/");
-    return std.mem.eql(u8, full, i.prefix) or (std.mem.startsWith(u8, full, i.prefix) and full[i.prefix.len] == '/');
+    if (i == &sys) return !begins(full, "/sys/fs/cgroup/");
+    return same(full, i.prefix) or (begins(full, i.prefix) and full[i.prefix.len] == '/');
 }
 
 /// The path as `/sys` has it, of `path` inside the mount of `i`, into
@@ -319,7 +319,7 @@ fn nextFull(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8) 
         const e = procfs.sys_tree[@intCast(cookie.*)];
         cookie.* += 1;
         const slash = std.mem.lastIndexOfScalar(u8, e.path, '/') orelse continue;
-        if (!std.mem.eql(u8, e.path[0..slash], full)) continue;
+        if (!same(e.path[0..slash], full)) continue;
         if (!within(i, e.path)) continue;
         const name = e.path[slash + 1 ..];
         if (name.len > name_buf.len) return null;
@@ -351,4 +351,20 @@ fn nextFull(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8) 
     @memcpy(name_buf[0..e.name.len], e.name);
     const ino = if (e.file) |f| core.fixedHandle(i.file_kind, @intCast(@backingInt(f)), e.arg, path) else core.fixedHandle(i.dir_kind, 0, 0, path);
     return .{ .name = name_buf[0..e.name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
+}
+
+/// Whether `a` and `b` are the same bytes. A loop of its own, not
+/// `std.mem.eql`: these names are compared at the bottom of the deepest
+/// path the kernel has (a directory of `/sys` opened: the walk, the
+/// listing, each entry asked what it is), and a Debug build's
+/// `std.mem.eql` takes over a kilobyte of stack there.
+fn same(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+/// Whether `text` begins with `prefix` (`same`).
+fn begins(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and same(text[0..prefix.len], prefix);
 }
