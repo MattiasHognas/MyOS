@@ -2234,6 +2234,7 @@ slower beyond what the boots of one build differ by. The line that
 looks it, `vfat_lookup` with four copies (the copies take turns at
 FAT32's lock, ten times Linux's time; its runs overlap), run alone
 over six boots of each tree: as root 5574 → 5545, as user 1000 5546 →
+5464.
 
 The changes of 2026-12-14 taken together (measured the same day): five
 of them each measured a line or two some 2% slower that ran nothing of
@@ -2276,7 +2277,6 @@ where the kernel's code came to lie from one build to the next. A
 difference of 2% on one line between two builds says little by itself;
 what a change costs is seen over several changes, or with a third
 build that differs only in code not run.
-5464.
 
 ## The framebuffer, write-combining
 
