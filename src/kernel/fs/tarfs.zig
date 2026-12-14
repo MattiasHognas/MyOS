@@ -124,6 +124,46 @@ pub fn use(image: []const u8) vfs.Fs {
     return fsOf(&other);
 }
 
+/// An indexed archive's own directory's handle (`what`); every other
+/// directory's is its place in the index, above it.
+const ROOT_HANDLE: u64 = 1;
+
+/// `vfs.Fs.what` of an indexed archive: what the VFS finds asking the
+/// other calls in turn (`vfs.whatIn`), in one look in the index, with a
+/// directory's handle (`ROOT_HANDLE`, or its name's place in the index
+/// after it), which is the same for as long as the archive is mounted
+/// (`vfs.Fs.dirs_last`): an overlay over the archive (the test kernel's
+/// own cases) keeps its directories by it. A file has none: it is found
+/// by its path.
+fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
+    const x = &of(ctx).index.?;
+    out.* = .{ .kind = .none };
+    const want = tar.normalize(path);
+    if (want.len == 0) {
+        out.* = .{ .kind = .directory, .handle = ROOT_HANDLE };
+        return;
+    }
+    const n = x.get(want) orelse return;
+    if (x.linkTarget(want)) |t| {
+        const k = @min(t.len, target.len);
+        @memcpy(target[0..k], t[0..k]);
+        out.* = .{ .kind = .symlink, .target_len = t.len };
+        return;
+    }
+    if (n.file != 0) {
+        out.kind = .file;
+        return;
+    }
+    if (n.flags & (tar.Index.Name.BELOW | tar.Index.Name.DIR_ENTRY) != 0) {
+        out.* = .{ .kind = .directory, .handle = ROOT_HANDLE + 1 + x.indexOf(n) };
+    }
+}
+
 fn fsOf(a: *Archive) vfs.Fs {
-    return .{ .ctx = a, .lookup = lookup, .is_dir = isDirectory, .next = nextEntry, .readlink = readLink, .kind = "tarfs" };
+    var fs: vfs.Fs = .{ .ctx = a, .lookup = lookup, .is_dir = isDirectory, .next = nextEntry, .readlink = readLink, .kind = "tarfs" };
+    if (a.index != null) {
+        fs.what = what;
+        fs.dirs_last = true;
+    }
+    return fs;
 }

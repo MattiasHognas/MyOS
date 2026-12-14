@@ -128,7 +128,9 @@ fn freeAt(path: []const u8) ?u64 {
 /// removed, with long names found in any case; what FAT cannot hold
 /// refused (`EPERM`); the read-only attribute by `chmod`; a file removed
 /// and one replaced while held, which read on and give their room back
-/// when let go; a directory large enough to be indexed; `statfs`; then unmounted, mounted again read-only with
+/// when let go; a directory large enough to be indexed; changes by the
+/// directory their walk found (`byNumbers`); `statfs`; then unmounted,
+/// mounted again read-only with
 /// everything there and nothing to be changed; the kernel's memory as
 /// before.
 pub fn memory() u32 {
@@ -181,6 +183,8 @@ fn memoryMounted() u32 {
     if (heldFiles() != 0) return heldFiles();
     const large = largeDirectory();
     if (large != 0) return large;
+    const numbered = byNumbers();
+    if (numbered != 0) return numbered;
     if (vfs.rmdir("/mnt/A Directory") != error.NotEmpty) return 40;
     vfs.unlink("/mnt/A Directory/back.txt") catch return 41;
     vfs.rmdir("/mnt/A Directory") catch return 42;
@@ -199,6 +203,73 @@ fn memoryMounted() u32 {
     defer vfs.release(&f);
     if (vfs.write(&f, 0, "x") != error.ReadOnly) return 51;
     if (!vfs.spaceAt("/mnt", &sp) or !sp.read_only) return 52;
+    return 0;
+}
+
+/// `/test/dirobj` on FAT32 (`onFat`: directories held while they are
+/// renamed and removed), on a disk in memory mounted at /mnt. 0, 1 to 3
+/// for the disk, or 1000 and the program's failing check.
+pub fn dirObjects() u32 {
+    if (!openDisk()) return 1;
+    defer closeDisk();
+    fatfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const code = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", "/mnt", "fat" }, &.{}) orelse 255;
+    fatfs.unmount("/mnt") catch return 3;
+    return if (code == 0) 0 else 1000 + @as(u32, @truncate(code));
+}
+
+var walk_out: [256]u8 = undefined;
+var walk_scratch: [256]u8 = undefined;
+
+/// `path` walked, what it found into `w` (the directory the last name is
+/// in by its number, `fatfs.DirNumbers`).
+fn walked(path: []const u8, w: *vfs.Walked) bool {
+    _ = vfs.walk(&walk_out, &walk_scratch, path, false, null, w, false, null) catch return false;
+    return w.dir != 0;
+}
+
+/// A change is given the directory its walk found by the volume's number
+/// of it: made in it where it is after a rename of it and of the one
+/// above it; nothing made in one removed, though another directory has
+/// its first cluster since, or its path; a file's handle, the place of
+/// its entry, not another's once that is taken by a file made after; a
+/// directory replaced by a rename is no more.
+fn byNumbers() u32 {
+    var w: vfs.Walked = undefined;
+    var w2: vfs.Walked = undefined;
+    vfs.mkdir("/mnt/a") catch return 150;
+    vfs.mkdir("/mnt/a/b") catch return 150;
+    if (!walked("/mnt/a/b/x", &w) or w.kind != .none) return 151;
+    vfs.rename("/mnt/a", "/mnt/c") catch return 152;
+    vfs.mkdirWalked("/mnt/a/b/x", &w, 0o755, 0, 0) catch return 153;
+    if (!vfs.isDirectory("/mnt/c/b/x") or vfs.isDirectory("/mnt/a/b/x")) return 154;
+    vfs.rmdir("/mnt/c/b/x") catch return 155;
+    // Removed: a directory made after it has its first cluster (the first
+    // free one), another its path; nothing is made through the old one.
+    if (!walked("/mnt/c/b/y", &w) or w.kind != .none) return 156;
+    vfs.rmdir("/mnt/c/b") catch return 157;
+    vfs.mkdir("/mnt/c/reused") catch return 158;
+    vfs.mkdir("/mnt/c/b") catch return 158;
+    if (vfs.mkdirWalked("/mnt/c/b/y", &w, 0o755, 0, 0) != error.NotFound) return 159;
+    if (vfs.isDirectory("/mnt/c/b/y") or vfs.isDirectory("/mnt/c/reused/y")) return 160;
+    // A file's place taken by a file made after it was removed: the old
+    // handle is not the new file's.
+    if (!put("/mnt/c/b/f", "first")) return 161;
+    if (!walked("/mnt/c/b/f", &w) or w.kind != .file) return 162;
+    vfs.unlink("/mnt/c/b/f") catch return 163;
+    if (!put("/mnt/c/b/f", "second")) return 164;
+    if (vfs.unlinkWalked("/mnt/c/b/f", &w) != error.Stale) return 165;
+    if (!has("/mnt/c/b/f", "second")) return 165;
+    // A directory renamed over an empty one: that one is no more.
+    if (!walked("/mnt/c/reused/z", &w) or !walked("/mnt/c/b/z", &w2)) return 166;
+    vfs.unlink("/mnt/c/b/f") catch return 167;
+    vfs.rename("/mnt/c/reused", "/mnt/c/b") catch return 167;
+    if (vfs.mkdirWalked("/mnt/c/b/z", &w2, 0o755, 0, 0) != error.NotFound) return 168;
+    vfs.mkdirWalked("/mnt/c/reused/z", &w, 0o755, 0, 0) catch return 169;
+    if (!vfs.isDirectory("/mnt/c/b/z")) return 169;
+    vfs.rmdir("/mnt/c/b/z") catch return 170;
+    vfs.rmdir("/mnt/c/b") catch return 170;
+    vfs.rmdir("/mnt/c") catch return 170;
     return 0;
 }
 

@@ -19,10 +19,10 @@
 //! `sync`, `statfs`, `file_meta`, `create_unnamed`) is passed on as it
 //! is, and so are handles: they are the inner filesystem's own. A call
 //! that changes a name is given the directory's handle and the name
-//! (`vfs.Name`): both are passed on, with the path joined for an inner
-//! filesystem that needs it, and this filesystem's root (`vfs.Fs.root`)
-//! is the inner one's handle of the directory, taken when it is made (0
-//! if the inner one goes by the path).
+//! (`vfs.Name`): both are passed on as they are, no path made, and this
+//! filesystem's root (`vfs.Fs.root`) is the inner one's handle of the
+//! directory, taken when it is made (0 if the inner one cannot be
+//! changed).
 //!
 //! A directory that may be renamed while it is mounted so (a bind mount,
 //! `vfs.bind`) is followed: whoever made the tree says where the
@@ -201,38 +201,21 @@ fn drop(s: *Subtree, joined: []u8) void {
     s.gpa.free(joined);
 }
 
-/// The error for a path `join` did not make: one not plain names
-/// nothing, and nothing is in a followed directory that was removed;
-/// else there was no memory.
-fn failed(s: *const Subtree, path: []const u8) vfs.Error {
-    return if (plain(path) and s.where == null) error.NoSpace else error.NotFound;
-}
+// Each call by a path: the path joined, the inner call, the path given
+// back. A call that changes a name is given the inner filesystem's
+// handles (`vfs.Name`) and passes them on as they are: this tree's own
+// directory is given by its handle (`Name.was`), as the inner one's is.
+// A name that is not one name in its directory ("." or "..", or one with
+// a slash) is refused as a path that is not plain is (`inTree`): ".." in
+// the tree's own directory would be above it.
 
-/// The name `at` as the inner filesystem is given it, into `out`: the
-/// directory's handle and what was found there as they are (they are the
-/// inner filesystem's own; this tree's own directory is given by its
-/// handle, `Name.was`), and the path joined, which is returned to be
-/// given back with `drop`. For an inner filesystem that goes by the path,
-/// the name is the joined path's. A name that is not the last part of
-/// its path is refused as a path that is not plain is.
-fn inside(s: *Subtree, at: *const vfs.Name, out: *vfs.Name) vfs.ChangeError![]u8 {
-    const p = join(s, at.path) orelse return failed(s, at.path);
-    if (s.inner.root == 0) {
-        out.* = .of(p);
-        out.was = at.was;
-        return p;
-    }
-    const last = if (at.path.len == 1) "" else at.path[std.mem.lastIndexOfScalar(u8, at.path, '/').? + 1 ..];
-    if (!std.mem.eql(u8, at.name, last)) {
-        drop(s, p);
-        return error.NotFound;
-    }
-    out.* = at.*;
-    out.path = p;
-    return p;
+/// `at` names something in the tree: its name is one name in its
+/// directory, or none (the tree's own directory).
+fn inTree(at: *const vfs.Name) vfs.ChangeError!void {
+    const n = at.name;
+    if (n.len == 0) return;
+    if (std.mem.eql(u8, n, ".") or std.mem.eql(u8, n, "..") or std.mem.indexOfScalar(u8, n, '/') != null) return error.NotFound;
 }
-
-// Each call: the path joined, the inner call, the path given back.
 
 fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     const s = of(ctx);
@@ -272,52 +255,39 @@ fn readLink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
 
 fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.create.?(s.inner.ctx, &in);
+    try inTree(at);
+    return s.inner.create.?(s.inner.ctx, at);
 }
 
 fn createAs(ctx: *anyopaque, at: *const vfs.Name, as: *const vfs.Made) vfs.ChangeError!vfs.Node {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.create_as.?(s.inner.ctx, &in, as);
+    try inTree(at);
+    return s.inner.create_as.?(s.inner.ctx, at, as);
 }
 
 fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.mkdir.?(s.inner.ctx, &in, mode, uid, gid);
+    try inTree(at);
+    return s.inner.mkdir.?(s.inner.ctx, at, mode, uid, gid);
 }
 
 fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.unlink.?(s.inner.ctx, &in);
+    try inTree(at);
+    return s.inner.unlink.?(s.inner.ctx, at);
 }
 
 fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.rmdir.?(s.inner.ctx, &in);
+    try inTree(at);
+    return s.inner.rmdir.?(s.inner.ctx, at);
 }
 
 fn rename(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: [2]vfs.Name = undefined;
-    const o = try inside(s, old, &in[0]);
-    defer drop(s, o);
-    const n = try inside(s, new, &in[1]);
-    defer drop(s, n);
-    return s.inner.rename.?(s.inner.ctx, &in[0], &in[1]);
+    try inTree(old);
+    try inTree(new);
+    return s.inner.rename.?(s.inner.ctx, old, new);
 }
 
 fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
@@ -329,18 +299,14 @@ fn fifoAt(ctx: *anyopaque, path: []const u8) ?u64 {
 
 fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.mkfifo.?(s.inner.ctx, &in, id, mode, uid, gid);
+    try inTree(at);
+    return s.inner.mkfifo.?(s.inner.ctx, at, id, mode, uid, gid);
 }
 
 fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.symlink.?(s.inner.ctx, &in, target, uid, gid);
+    try inTree(at);
+    return s.inner.symlink.?(s.inner.ctx, at, target, uid, gid);
 }
 
 fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
@@ -352,10 +318,8 @@ fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
 
 fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.set_mode.?(s.inner.ctx, &in, mode);
+    try inTree(at);
+    return s.inner.set_mode.?(s.inner.ctx, at, mode);
 }
 
 fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
@@ -380,20 +344,15 @@ fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
 
 fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.set_owner.?(s.inner.ctx, &in, uid, gid, clear_setid);
+    try inTree(at);
+    return s.inner.set_owner.?(s.inner.ctx, at, uid, gid, clear_setid);
 }
 
 fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: [2]vfs.Name = undefined;
-    const o = try inside(s, old, &in[0]);
-    defer drop(s, o);
-    const n = try inside(s, new, &in[1]);
-    defer drop(s, n);
-    return s.inner.link.?(s.inner.ctx, &in[0], &in[1]);
+    try inTree(old);
+    try inTree(new);
+    return s.inner.link.?(s.inner.ctx, old, new);
 }
 
 fn busy(ctx: *anyopaque) bool {
@@ -447,36 +406,27 @@ fn fileMeta(ctx: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {
 
 fn whiteout(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.whiteout.?(s.inner.ctx, &in);
+    try inTree(at);
+    return s.inner.whiteout.?(s.inner.ctx, at);
 }
 
 fn renameWhiteout(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: [2]vfs.Name = undefined;
-    const o = try inside(s, old, &in[0]);
-    defer drop(s, o);
-    const n = try inside(s, new, &in[1]);
-    defer drop(s, n);
-    return s.inner.rename_whiteout.?(s.inner.ctx, &in[0], &in[1]);
+    try inTree(old);
+    try inTree(new);
+    return s.inner.rename_whiteout.?(s.inner.ctx, old, new);
 }
 
 fn rmdirWhiteout(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.rmdir_whiteout.?(s.inner.ctx, &in);
+    try inTree(at);
+    return s.inner.rmdir_whiteout.?(s.inner.ctx, at);
 }
 
 fn mkdirOpaque(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.mkdir_opaque.?(s.inner.ctx, &in, mode, uid, gid);
+    try inTree(at);
+    return s.inner.mkdir_opaque.?(s.inner.ctx, at, mode, uid, gid);
 }
 
 fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.Node {
@@ -486,12 +436,9 @@ fn createUnnamed(ctx: *anyopaque, mode: u16, uid: u32, gid: u32) vfs.Error!vfs.N
 
 fn linkUnnamed(ctx: *anyopaque, node: *const vfs.Node, at: *const vfs.Name, whiteout_at: ?*const vfs.Name) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: [2]vfs.Name = undefined;
-    const p = try inside(s, at, &in[0]);
-    defer drop(s, p);
-    const w = if (whiteout_at) |other| try inside(s, other, &in[1]) else null;
-    defer if (w) |joined| drop(s, joined);
-    return s.inner.link_unnamed.?(s.inner.ctx, node, &in[0], if (w != null) &in[1] else null);
+    try inTree(at);
+    if (whiteout_at) |w| try inTree(w);
+    return s.inner.link_unnamed.?(s.inner.ctx, node, at, whiteout_at);
 }
 
 fn linkOf(ctx: *anyopaque, handle: u64, buf: []u8) ?usize {
@@ -501,32 +448,24 @@ fn linkOf(ctx: *anyopaque, handle: u64, buf: []u8) ?usize {
 
 fn mkdirAs(ctx: *anyopaque, at: *const vfs.Name, copy: *const vfs.CopyOf) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.mkdir_as.?(s.inner.ctx, &in, copy);
+    try inTree(at);
+    return s.inner.mkdir_as.?(s.inner.ctx, at, copy);
 }
 
 fn symlinkAs(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, copy: *const vfs.CopyOf) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.symlink_as.?(s.inner.ctx, &in, target, copy);
+    try inTree(at);
+    return s.inner.symlink_as.?(s.inner.ctx, at, target, copy);
 }
 
 fn copyUp(ctx: *anyopaque, at: *const vfs.Name, keep_data: bool) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.copy_up.?(s.inner.ctx, &in, keep_data);
+    try inTree(at);
+    return s.inner.copy_up.?(s.inner.ctx, at, keep_data);
 }
 
 fn setTimes(ctx: *anyopaque, at: *const vfs.Name, atime: ?i64, mtime: ?i64) vfs.ChangeError!void {
     const s = of(ctx);
-    var in: vfs.Name = undefined;
-    const p = try inside(s, at, &in);
-    defer drop(s, p);
-    return s.inner.set_times.?(s.inner.ctx, &in, atime, mtime);
+    try inTree(at);
+    return s.inner.set_times.?(s.inner.ctx, at, atime, mtime);
 }

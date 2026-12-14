@@ -1029,11 +1029,15 @@ test "a change acts on what its walk found: the parent and the last name, and St
     _ = try walkOf("/e/b", false, &nw);
     try vfs.renameWalked("/d/b", &w, "/e/b", &nw);
     try expect(!exists("/d/b") and exists("/e/b"));
-    // And the new name: Stale if something came to be there between.
+    // And the new name: what came to be there between is replaced, as
+    // Linux's `rename` replaces what it finds there (the filesystem is
+    // given the directory and the name, and expects nothing there).
     _ = try walkOf("/e/b", false, &w);
     _ = try walkOf("/e/c", false, &nw);
     _ = try vfs.create("/e/c");
-    try expectError(error.Stale, vfs.renameWalked("/e/b", &w, "/e/c", &nw));
+    try vfs.renameWalked("/e/b", &w, "/e/c", &nw);
+    try expect(!exists("/e/b") and exists("/e/c"));
+    try vfs.rename("/e/c", "/e/b");
     // A link: done by the walks' answers.
     _ = try walkOf("/e/b", false, &w);
     _ = try walkOf("/e/n", false, &nw);
@@ -1044,7 +1048,7 @@ test "a change acts on what its walk found: the parent and the last name, and St
     try expectError(error.IsDirectory, vfs.unlinkWalked("/d/sub", &w));
     _ = try walkOf("/d/none", false, &w);
     try expectError(error.NotFound, vfs.unlinkWalked("/d/none", &w));
-    try expectEqual(stale_before + 3, vfs.stale_count.load(.monotonic));
+    try expectEqual(stale_before + 2, vfs.stale_count.load(.monotonic));
 }
 
 /// The node `path` names now, or null; given back at once (only which
@@ -1234,7 +1238,8 @@ const LockedFs = struct {
     }
 
     fn fs(self: *LockedFs) vfs.Fs {
-        return .{ .ctx = self, .lookup = lookup, .what = what, .node_of = nodeOf, .create = create, .mkdir = mkdir, .unlink = unlink };
+        // (By the inner filesystem's directories: its handles.)
+        return .{ .ctx = self, .lookup = lookup, .what = what, .node_of = nodeOf, .create = create, .mkdir = mkdir, .unlink = unlink, .root = self.inner.root, .dirs_last = self.inner.dirs_last };
     }
 };
 
@@ -1361,6 +1366,12 @@ const DirFs = struct {
         std.testing.allocator.free(path);
     }
 
+    /// `at` as the counting filesystem under it is given it: by the same
+    /// directory and name, what is there looked at already (`pathOf`).
+    fn inner(at: *const vfs.Name) vfs.Name {
+        return .{ .dir = at.dir, .name = at.name };
+    }
+
     fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
         const self = of(ctx);
         self.whats += 1;
@@ -1389,28 +1400,28 @@ const DirFs = struct {
         const self = of(ctx);
         const path = try self.pathOf(at);
         defer done(path);
-        return self.by_path.create.?(self.by_path.ctx, &vfs.Name.of(path));
+        return self.by_path.create.?(self.by_path.ctx, &inner(at));
     }
 
     fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
         const self = of(ctx);
         const path = try self.pathOf(at);
         defer done(path);
-        return self.by_path.mkdir.?(self.by_path.ctx, &vfs.Name.of(path), mode, uid, gid);
+        return self.by_path.mkdir.?(self.by_path.ctx, &inner(at), mode, uid, gid);
     }
 
     fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
         const self = of(ctx);
         const path = try self.pathOf(at);
         defer done(path);
-        return self.by_path.unlink.?(self.by_path.ctx, &vfs.Name.of(path));
+        return self.by_path.unlink.?(self.by_path.ctx, &inner(at));
     }
 
     fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
         const self = of(ctx);
         const path = try self.pathOf(at);
         defer done(path);
-        return self.by_path.rmdir.?(self.by_path.ctx, &vfs.Name.of(path));
+        return self.by_path.rmdir.?(self.by_path.ctx, &inner(at));
     }
 
     fn rename(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
@@ -1419,7 +1430,7 @@ const DirFs = struct {
         defer done(from);
         const to = try self.pathOf(new);
         defer done(to);
-        return self.by_path.rename.?(self.by_path.ctx, &vfs.Name.of(from), &vfs.Name.of(to));
+        return self.by_path.rename.?(self.by_path.ctx, &inner(old), &inner(new));
     }
 
     fn link(ctx: *anyopaque, old: *const vfs.Name, new: *const vfs.Name) vfs.ChangeError!void {
@@ -1428,7 +1439,7 @@ const DirFs = struct {
         defer done(from);
         const to = try self.pathOf(new);
         defer done(to);
-        return self.by_path.link.?(self.by_path.ctx, &vfs.Name.of(from), &vfs.Name.of(to));
+        return self.by_path.link.?(self.by_path.ctx, &inner(old), &inner(new));
     }
 
     fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
@@ -1527,6 +1538,8 @@ test "a filesystem is given the directory and the last name: a directory above r
     var root: DirFs = undefined;
     root.init();
     defer root.deinit();
+    // (Its directories' names kept by their handles, as myfs's.)
+    root.count.lasting = true;
     vfs.mountRoot(root.fs());
     try vfs.mkdir("/a");
     try vfs.mkdir("/a/d");
@@ -1552,15 +1565,18 @@ test "a filesystem is given the directory and the last name: a directory above r
     try expectEqual(@as(?u16, 0o600), vfs.modeOf("/a/d/f"));
 
     // The directory above renamed after the walk, before the change
-    // began: the path names nothing now, and the change is not made of
-    // the file where it went. Walked again, there is no such file.
+    // began: the change is made of the file the walk found, in the
+    // directory it found, where it is now, as Linux acts in the directory
+    // its walk holds; nothing is looked up by the path again. Walked
+    // again, there is no such file.
     _ = try walkOf("/a/d/f", false, &w);
     try vfs.rename("/a", "/b");
-    try expectError(error.Stale, vfs.unlinkWalked("/a/d/f", &w));
-    try expect(exists("/b/d/f"));
-    try expectEqual(stale_before + 1, vfs.stale_count.load(.monotonic));
+    try vfs.unlinkWalked("/a/d/f", &w);
+    try expect(!exists("/b/d/f"));
+    try expectEqual(stale_before, vfs.stale_count.load(.monotonic));
     _ = try walkOf("/a/d/f", false, &w);
     try expectError(error.NotFound, vfs.unlinkWalked("/a/d/f", &w));
+    _ = try vfs.create("/b/d/f");
 
     // Another tree put where the old one was, with a file of the same
     // name: the walk's answer is of the file that moved, and the one the
@@ -1570,9 +1586,8 @@ test "a filesystem is given the directory and the last name: a directory above r
     try vfs.mkdir("/b");
     try vfs.mkdir("/b/d");
     _ = try vfs.create("/b/d/f");
-    try expectError(error.Stale, vfs.unlinkWalked("/b/d/f", &w));
-    try expect(exists("/b/d/f") and exists("/c/d/f"));
-    try vfs.unlink("/c/d/f");
+    try vfs.unlinkWalked("/b/d/f", &w);
+    try expect(exists("/b/d/f") and !exists("/c/d/f"));
     try vfs.rmdir("/c/d");
     try vfs.rmdir("/c");
 
@@ -1596,6 +1611,25 @@ test "a filesystem is given the directory and the last name: a directory above r
     try vfs.rmdir("/c/d/n");
     try expectError(error.NotFound, vfs.mkdirWalked("/c/d/n/x", &w, 0o755, 0, 0));
     try expect(!exists("/c/d/n") and !vfs.isDirectory("/c/d/n"));
+
+    // Renamed before the change began, the name kept as nothing by the
+    // walk under the directory's handle: once made, it is found where the
+    // directory is.
+    _ = try walkOf("/c/d/y", false, &w);
+    try expect(w.kind == .none and !vfs.isDirectory("/c/d/y"));
+    try vfs.rename("/c", "/e");
+    try vfs.mkdirWalked("/c/d/y", &w, 0o755, 0, 0);
+    try expect(vfs.isDirectory("/e/d/y"));
+    // And the name's entry goes by the directory's handle alone: nothing
+    // is asked of the filesystem by the path for it (the path's
+    // directories are not in the cache after the rename).
+    _ = try walkOf("/e/d/z", false, &w);
+    try expect(w.kind == .none);
+    try vfs.rename("/e", "/g");
+    const asked = root.whats;
+    try vfs.mkdirWalked("/e/d/z", &w, 0o755, 0, 0);
+    try expectEqual(asked, root.whats);
+    try expect(vfs.isDirectory("/g/d/z"));
 }
 
 test "a filesystem is given the directory and the last name: another directory put where the walk's was is never taken for it" {
@@ -1612,16 +1646,18 @@ test "a filesystem is given the directory and the last name: another directory p
 
     // A name to be made: the directory the walk found its place in is
     // renamed and another made at its path before the change begins.
-    // Refused, and nothing is made in either.
+    // Made in the walk's directory, where it is now (as Linux makes it in
+    // the directory its walk holds), and nothing in the other.
     var w: vfs.Walked = undefined;
     _ = try walkOf("/a/b/f", false, &w);
     try expect(w.kind == .none);
     try expectEqual(root.handle("/a/b"), w.dir);
     try vfs.rename("/a/b", "/a/c");
     try vfs.mkdir("/a/b");
-    try expectError(error.Stale, vfs.createWalked("/a/b/f", &w));
-    try expectError(error.Stale, vfs.mkdirWalked("/a/b/f", &w, 0o755, 0, 0));
-    try expect(!exists("/a/b/f") and !exists("/a/c/f"));
+    _ = try vfs.createWalked("/a/b/f", &w);
+    try expect(!exists("/a/b/f") and exists("/a/c/f"));
+    try expectError(error.Exists, vfs.mkdirWalked("/a/b/f", &w, 0o755, 0, 0));
+    try vfs.unlink("/a/c/f");
     // Walked again, it is made where the path names now.
     _ = try walkOf("/a/b/f", false, &w);
     _ = try vfs.createWalked("/a/b/f", &w);
@@ -2268,15 +2304,17 @@ const ModesFs = struct {
         return of(ctx).ram.ownerOf(path);
     }
 
-    /// `chmod`, by the path (`vfs.Fs.root` is 0): the root's of the
-    /// mount `Searching.mounted` too.
+    /// `chmod`, by the directory's handle and the name: the root's of
+    /// the mount `Searching.mounted` too.
     fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
-        if (at.path.len == 1) {
+        if (at.name.len == 0) {
             if (ctx != Searching.mounted) return error.Invalid;
             Searching.root_mode = mode;
             return;
         }
-        of(ctx).ram.setMode(at.path, mode) catch return error.Invalid;
+        const path = try of(ctx).pathOf(at);
+        defer CountFs.done(path);
+        of(ctx).ram.setMode(path, mode) catch return error.Invalid;
     }
 
     fn fs(c: *CountFs) vfs.Fs {

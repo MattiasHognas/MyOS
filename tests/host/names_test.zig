@@ -396,8 +396,10 @@ pub const CountFs = struct {
     handles: [64]?*Ram.File = @splat(null),
     /// A handle's file gone (its name unlinked): never given again.
     gone: [64]bool = @splat(false),
-    /// Directories have handles that last (`vfs.Fs.dirs_last`): set
-    /// before `fs`.
+    /// The VFS is told that directories have handles that last
+    /// (`vfs.Fs.dirs_last`): set before `fs`. (They do: a directory's is
+    /// its entry's number, which a rename keeps, and a change is given
+    /// it.)
     lasting: bool = false,
     /// A file's node has its handle as its inode number
     /// (`vfs.Fs.ino_handles`): set before `fs`.
@@ -436,7 +438,7 @@ pub const CountFs = struct {
         switch (info.kind) {
             .file => out.* = .{ .kind = .file, .handle = self.handleOf(self.ram.fileAt(path).?) },
             // (Its entry's number, which a rename keeps: `lasting`.)
-            .directory => out.* = .{ .kind = .directory, .handle = if (self.lasting) self.ram.handleAt(path) else 0 },
+            .directory => out.* = .{ .kind = .directory, .handle = self.ram.handleAt(path) },
             .fifo => out.* = .{ .kind = .fifo, .fifo = self.ram.fifoAt(path).? },
             .symlink => {
                 const t = self.ram.readlink(path).?;
@@ -494,13 +496,43 @@ pub const CountFs = struct {
             error.NoSpace => error.NoSpace,
             error.Invalid => error.Invalid,
             error.TooLarge => error.TooLarge,
-            error.Stale => error.NotFound, // (`pathIn`'s, not used here)
+            error.Stale => error.NotFound, // (`pathOf` says it)
         };
     }
 
+    /// The handle `what` gives what is at `path` now (0: none).
+    fn handleNow(self: *CountFs, path: []const u8) u64 {
+        const info = self.ram.info(path) orelse return 0;
+        return switch (info.kind) {
+            .file => self.handleOf(self.ram.fileAt(path).?),
+            .directory => self.ram.handleAt(path),
+            else => 0,
+        };
+    }
+
+    /// The path of `at` (by its directory's handle and the name, as a
+    /// filesystem that can be changed is given a name), in memory of its
+    /// own (`done`): `error.Stale` if what is there is not what the
+    /// caller found (`vfs.Name.was`).
+    pub fn pathOf(self: *CountFs, at: *const vfs.Name) vfs.ChangeError![]u8 {
+        const gpa = std.testing.allocator;
+        if (at.name.len == 0) return gpa.dupe(u8, "/") catch error.NoSpace;
+        const path = self.ram.pathIn(at.dir, at.name, 0) catch |e| return toVfs(e);
+        if (at.was != 0 and self.handleNow(path) != at.was) {
+            gpa.free(path);
+            return error.Stale;
+        }
+        return path;
+    }
+
+    pub fn done(path: []u8) void {
+        std.testing.allocator.free(path);
+    }
+
     fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
-        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
         const self = of(ctx);
+        const path = try self.pathOf(at);
+        defer done(path);
         const f = self.ram.create(path) catch |e| return toVfs(e);
         self.ram.release(f); // (its name holds it)
         var node = nodeOf(f);
@@ -509,13 +541,15 @@ pub const CountFs = struct {
     }
 
     fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
-        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
+        const path = try of(ctx).pathOf(at);
+        defer done(path);
         of(ctx).ram.mkdirWith(path, mode, uid, gid) catch |e| return toVfs(e);
     }
 
     fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
-        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
         const self = of(ctx);
+        const path = try self.pathOf(at);
+        defer done(path);
         if (self.ram.fileAt(path)) |f| {
             for (self.handles, 0..) |h, i| if (h == f) {
                 self.gone[i] = true;
@@ -525,14 +559,17 @@ pub const CountFs = struct {
     }
 
     fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
-        const path = at.path; // (by the path: `vfs.Fs.root` is 0)
+        const path = try of(ctx).pathOf(at);
+        defer done(path);
         of(ctx).ram.rmdir(path) catch |e| return toVfs(e);
     }
 
     fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
-        const old = old_at.path;
-        const new = new_at.path;
         const self = of(ctx);
+        const old = try self.pathOf(old_at);
+        defer done(old);
+        const new = try self.pathOf(new_at);
+        defer done(new);
         if (self.ram.fileAt(new)) |f| {
             for (self.handles, 0..) |h, i| if (h == f) {
                 self.gone[i] = true;
@@ -542,18 +579,22 @@ pub const CountFs = struct {
     }
 
     fn symlink(ctx: *anyopaque, at: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
-        const path = at.path;
+        const path = try of(ctx).pathOf(at);
+        defer done(path);
         of(ctx).ram.symlinkWith(path, target, uid, gid) catch |e| return toVfs(e);
     }
 
     fn mkfifo(ctx: *anyopaque, at: *const vfs.Name, id: u64, mode: u16, uid: u32, gid: u32) vfs.ChangeError!void {
-        const path = at.path;
+        const path = try of(ctx).pathOf(at);
+        defer done(path);
         of(ctx).ram.mkfifoWith(path, id, mode, uid, gid) catch |e| return toVfs(e);
     }
 
     fn link(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
-        const old = old_at.path;
-        const new = new_at.path;
+        const old = try of(ctx).pathOf(old_at);
+        defer done(old);
+        const new = try of(ctx).pathOf(new_at);
+        defer done(new);
         _ = of(ctx).ram.link(old, new) catch |e| return toVfs(e);
     }
 
@@ -576,6 +617,9 @@ pub const CountFs = struct {
             .node_of = if (with_what) nodeOfHandle else null,
             .dirs_last = self.lasting,
             .ino_handles = self.ino_handles,
+            // Changed by a directory's handle and a name: so only with
+            // `what`, which gives the handles.
+            .root = if (with_what) ramfs.ROOT else 0,
         };
     }
 
@@ -765,9 +809,12 @@ test "names in the VFS: a filesystem without `what` is asked by its other calls"
     var root = CountFs.init();
     defer root.deinit();
     vfs.mountRoot(root.fs(false));
-    try vfs.mkdir("/a");
-    try vfs.symlink("/a/l", "/target");
-    _ = try vfs.create("/a/f");
+    // (Made in it as it is: without `what`, no handles, and so nothing
+    // the VFS could change it by.)
+    try root.ram.mkdir("/a");
+    try root.ram.symlink("/a/l", "/target");
+    root.ram.release(try root.ram.create("/a/f"));
+    try std.testing.expectError(error.ReadOnly, vfs.mkdir("/b"));
     var buf: [16]u8 = undefined;
     try expectEqual(@as(?usize, 7), vfs.readLink("/a/l", &buf));
     try expect(exists("/a/f"));
