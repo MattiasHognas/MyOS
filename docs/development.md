@@ -2234,6 +2234,48 @@ slower beyond what the boots of one build differ by. The line that
 looks it, `vfat_lookup` with four copies (the copies take turns at
 FAT32's lock, ten times Linux's time; its runs overlap), run alone
 over six boots of each tree: as root 5574 → 5545, as user 1000 5546 →
+
+The changes of 2026-12-14 taken together (measured the same day): five
+of them each measured a line or two some 2% slower that ran nothing of
+the change (`native_lookup`, `native_stat`, `overlay_lookup`,
+`native_create` with four copies), and a build that differed only in
+code no benchmark reaches moved the same lines as much each time. To
+see whether those add up, the tree before them (81f8cf3) and the tree
+after the last (07744f1's content) were booted in turn,
+`tools/bench/run.sh --myos-only --only native_` and `--only overlay_`,
+five boots a side, the first of each left out; median ns of four
+(lowest–highest), before → after:
+
+| Benchmark | Copies | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| `native_stat` | 1 | 366 (362–372) | 348 (346–352) | -4.7% |
+| `native_stat` | 2 | 382 (381–391) | 364 (362–365) | -4.9% |
+| `native_stat` | 4 | 407 (407–415) | 388 (387–389) | -4.9% |
+| `native_lookup` | 1 | 401 (399–409) | 390 (384–421) | -2.7% |
+| `native_lookup` | 2 | 390 (390–399) | 378 (376–380) | -3.1% |
+| `native_lookup` | 4 | 401 (400–410) | 390 (388–390) | -2.8% |
+| `native_tree_walk` | 1 | 416 (412–424) | 405 (401–409) | -2.6% |
+| `native_create` | 1 | 3990 (3953–3999) | 3740 (3707–3754) | -6.3% |
+| `native_create` | 4 | 20342 (20265–20387) | 20370 (20207–20385) | +0.1% |
+| `native_unlink` | 1 | 2009 (1975–2053) | 1985 (1967–1994) | -1.2% |
+| `native_rename` | 1 | 3304 (3237–3313) | 3272 (3265–3288) | -1.0% |
+| `overlay_stat` | 1 | 372 (370–373) | 359 (357–367) | -3.4% |
+| `overlay_stat` | 4 | 417 (417–418) | 400 (398–403) | -4.2% |
+| `overlay_lookup` | 1 | 944 (936–954) | 949 (948–956) | +0.5% |
+| `overlay_lookup` | 4 | 1838 (1803–1865) | 1836 (1812–1857) | -0.1% |
+| `overlay_tree_walk` | 1 | 496 (492–497) | 496 (493–504) | 0.0% |
+| `overlay_create` | 1 | 5597 (5559–5621) | 3675 (3648–3694) | -34.3% |
+| `overlay_create` | 4 | 31650 (31293–32289) | 26009 (25531–26432) | -17.8% |
+| `overlay_unlink` | 1 | 2616 (2612–2630) | 2112 (2110–2129) | -19.3% |
+| `overlay_rename` | 1 | 4920 (4893–4952) | 3647 (3636–3685) | -25.9% |
+| `overlay_link` | 1 | 4141 (4098–4173) | 2716 (2701–2737) | -34.4% |
+| `overlay_ls_bin` | 1 | 399 (398–408) | 401 (396–409) | +0.6% |
+
+Nothing is slower than it was: the 2% lines did not add up, which fits
+where the kernel's code came to lie from one build to the next. A
+difference of 2% on one line between two builds says little by itself;
+what a change costs is seen over several changes, or with a third
+build that differs only in code not run.
 5464.
 
 ## The framebuffer, write-combining
