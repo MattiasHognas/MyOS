@@ -38,7 +38,19 @@
 //! are gone through by that path. Under a directory of the top alone no
 //! lower layer applies: what is there is asked of the top by the
 //! directory's handle (`vfs.Fs.what_in`), and changed by it, wherever
-//! the directory has been renamed to.
+//! the directory has been renamed to. With one lower layer the top is
+//! asked and changed by a handle in the directories both have too, once
+//! the top's handle of its copy is known (`Spot.top`, `KeptDir.top`:
+//! from `what` of the directory, or from its copy-up, `copyKnown`), and
+//! only the lower layer by the path.
+//!
+//! **A walk asks by the directory too** (`whatAt`, the overlay's own
+//! `vfs.Fs.what_in`): a name in a directory of the top alone is the
+//! top's answer by that handle and nothing else, and one in a directory
+//! both have the top's by the handle of its copy and the lower layer's
+//! by the path (`topFirst`). So the top is not walked from its root for
+//! each name of a path, which was most of what a name not yet in the
+//! VFS's cache cost in a tree of the top alone (a Debian userland's).
 //!
 //! **Changes** go to the top layer, one at a time (`Overlay.lock`): each
 //! decides from what the layers hold, then makes one operation of the
@@ -485,6 +497,9 @@ noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
         .root = handleOf(0, o.layers[0].root),
         .dirs_last = true,
     };
+    // A name asked by its directory's handle, where the top can be: a
+    // directory of the top alone is known by the top's handle only.
+    if (o.layers[0].what_in != null) out.what_in = whatAt;
     // Changed only if the top can be.
     if (o.layers[0].create == null) return;
     out.create = create;
@@ -801,6 +816,97 @@ noinline fn told(o: *const Overlay, path: []const u8, f: *Found, out: *vfs.What)
     out.handle = handle;
 }
 
+/// `vfs.Fs.what_in`: `what` of `name` in the directory `what` gave the
+/// handle `dir`, as a walk asks about a name its cache does not have. In
+/// a directory of the top alone no lower layer applies (`Spot`): the top
+/// says what is there, asked by the directory's handle, and no layer is
+/// asked by a path. A directory a lower layer has a part of, and the
+/// overlay's own, has its path kept (`Kept`), and the answer is `what`'s
+/// of that path and the name (`whatKept`).
+fn whatAt(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    const o = of(ctx);
+    const top = topFs(o);
+    if (dir >> HANDLE_SHIFT != 0 or dir == handleOf(0, top.root)) return whatKept(o, dir, name, out, target);
+    top.what_in.?(top.ctx, dir, name, out, target);
+    if (out.kind == .unknown) return;
+    if (out.whiteout or out.kind == .none) {
+        out.* = .{ .kind = .none };
+        return;
+    }
+    // (As `told` says what the top alone has: a directory here is the
+    // top's alone too, known by the top's handle.)
+    out.handle = handleOf(0, out.handle);
+    out.lower = false;
+}
+
+/// `whatAt` in a directory a lower layer has a part of, or the overlay's
+/// own: `what` of its path and the name, the path made in memory of the
+/// heap for the call (`keptPath`, in a frame of its own: the layers are
+/// asked under this one). With one lower layer, the top is asked by its
+/// own handle of the directory where that is known (the overlay's own
+/// directory, and a kept one whose copy on the top `told` or `copyDir`
+/// found), not walked to from its root: the lower layer applies under
+/// such a directory (it is the one whose handle it has), so it is asked
+/// next if the top has nothing there, with no walk of the layers above
+/// (`topFirst`).
+noinline fn whatKept(o: *const Overlay, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    var on_top: u64 = 0;
+    const path = keptPath(o, dir, name, &on_top, out) orelse return;
+    defer o.gpa.free(path);
+    var f: Found = undefined;
+    if (o.count == 2 and on_top != 0) {
+        topFirst(o, on_top, name, path, target, false, &f);
+    } else find(o, path, target, false, &f);
+    told(o, path, &f, out);
+}
+
+/// For `whatKept`: the path of `name` in the kept directory `dir` (or
+/// the overlay's own), in memory of the heap that is the caller's to
+/// free (as long as the two, not `PATH_MAX`), and the top's handle of
+/// the directory into `on_top` (0: not known). Null with the answer in
+/// `out`: nothing for a directory taken away, or a path too long.
+noinline fn keptPath(o: *const Overlay, dir: u64, name: []const u8, on_top: *u64, out: *vfs.What) ?[]u8 {
+    var at: []const u8 = "";
+    on_top.* = topFs(o).root;
+    if (dir >> HANDLE_SHIFT != 0) {
+        // (`told` gave none it did not keep.)
+        const d = keptOf(o, dir) orelse {
+            out.* = .{ .kind = .unknown };
+            return null;
+        };
+        on_top.* = d.top.load(.acquire);
+        at = d.path;
+    }
+    if (on_top.* == GONE or at.len + 1 + name.len > PATH_MAX) {
+        out.* = .{ .kind = .none };
+        return null;
+    }
+    const path = o.gpa.alloc(u8, at.len + 1 + name.len) catch {
+        out.* = .{ .kind = .unknown };
+        return null;
+    };
+    @memcpy(path[0..at.len], at);
+    path[at.len] = '/';
+    @memcpy(path[at.len + 1 ..], name);
+    return path;
+}
+
+/// `find` of `path`, whose last name is `name`, where the top's handle
+/// of its directory is `on_top` and every layer applies under it: the
+/// top asked by that handle, the layers below by the path, and no walk
+/// of the layers above (`reach`).
+noinline fn topFirst(o: *const Overlay, on_top: u64, name: []const u8, path: []const u8, target: []u8, whole: bool, out: *Found) void {
+    const top = topFs(o);
+    out.* = .{};
+    var w: vfs.What = undefined;
+    top.what_in.?(top.ctx, on_top, name, &w, target);
+    if (w.kind == .unknown) {
+        out.w.kind = .unknown;
+        return;
+    }
+    gather(o, path, target, whole, bit(o.count) - 1, &w, out);
+}
+
 /// What `lasting` says where a layer could not say.
 const UNKNOWN: u64 = std.math.maxInt(u64);
 
@@ -997,7 +1103,7 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     const t = f.top orelse return false;
     // (Of the lowest layer: nothing below it to be merged with, and the
     // layers are not asked again.)
-    if (f.w.kind == .directory and t + 1 < o.count) return dirMeta(o, path, out);
+    if (f.w.kind == .directory and t + 1 < o.count) return dirMeta(o, path, &f, out);
     return metaIn(o, t, path, out);
 }
 
@@ -1010,16 +1116,18 @@ fn metaIn(o: *const Overlay, i: usize, path: []const u8, out: *vfs.Meta) bool {
     return true;
 }
 
-/// `metaOf` of the directory `path`, over all the layers, as overlayfs
-/// says it: the topmost layer's, but for a directory merged with a lower
-/// layer's, a link count of 1 (its subdirectories are not counted over
-/// the layers) and the inode number of the topmost lower layer's (the
-/// image's), so that a directory keeps its number when it is copied up.
-noinline fn dirMeta(o: *const Overlay, path: []const u8, out: *vfs.Meta) bool {
-    var f: Found = undefined;
-    find(o, path, &.{}, true, &f);
+/// `metaOf` of the directory `path`, which `f` says the layers have
+/// (`find` without `whole`; written over), over all the layers, as
+/// overlayfs says it: the topmost layer's, but for a directory merged
+/// with a lower layer's, a link count of 1 (its subdirectories are not
+/// counted over the layers) and the inode number of the topmost lower
+/// layer's (the image's), so that a directory keeps its number when it is
+/// copied up. The top's own is asked by the handle `f` has of it where
+/// the top says it so (`vfs.Fs.meta_at`), not walked to again.
+noinline fn dirMeta(o: *const Overlay, path: []const u8, f: *Found, out: *vfs.Meta) bool {
+    mergedOf(o, path, f);
     const t = f.top orelse return false;
-    if (!metaIn(o, t, path, out)) return false;
+    if (!(t == 0 and topMeta(o, f.w.handle, out)) and !metaIn(o, t, path, out)) return false;
     if (f.merged == 0) return true;
     out.nlink = 1;
     if (t != 0) return true;
@@ -1028,13 +1136,60 @@ noinline fn dirMeta(o: *const Overlay, path: []const u8, out: *vfs.Meta) bool {
     return true;
 }
 
+/// For `dirMeta`: what the top keeps of its directory `handle`, asked by
+/// the handle; false where the top does not say it so.
+fn topMeta(o: *const Overlay, handle: u64, out: *vfs.Meta) bool {
+    const l = o.layers[0];
+    const m = l.meta_at orelse return false;
+    return handle != 0 and m(l.ctx, handle, out);
+}
+
+/// What `find` with `whole` says of the layers the directory at `path`
+/// is merged over (`Found.top` and `Found.merged`; not `Found.under`),
+/// made of what `find` without it said (`f`, a directory). With one lower
+/// layer and the directory the top's, the top is not walked to again,
+/// and no walk of the layers above is made (`reach`) unless the lower
+/// layer has a directory at the path: whether the top's is merged with
+/// that one is what its handle says (`Kept`, `lasting`).
+noinline fn mergedOf(o: *const Overlay, path: []const u8, f: *Found) void {
+    const t = f.top orelse return;
+    // (The lowest layer's: nothing below to be merged with.)
+    if (t + 1 == o.count) return;
+    if (o.count != 2) return find(o, path, &.{}, true, f);
+    // The overlay's own directory is every layer's.
+    if (path.len == 1) {
+        f.merged = bit(1);
+        return;
+    }
+    if (f.w.opaque_dir) return;
+    var handle = handleOf(0, f.w.handle);
+    if (keptByTop(o, handle)) |d| {
+        handle = d.handle;
+    } else {
+        var w = f.w;
+        handle = lasting(o, path, &w);
+    }
+    if (handle == UNKNOWN) {
+        f.* = .{ .w = .{ .kind = .unknown } };
+        return;
+    }
+    if (handle >> HANDLE_SHIFT != 0) f.merged = bit(1);
+}
+
+/// `find` of a directory to be listed: `Found.top` and `Found.merged` as
+/// with `whole` (`mergedOf`); what is no directory as `find` says it.
+noinline fn findDir(o: *const Overlay, path: []const u8, f: *Found) void {
+    find(o, path, &.{}, false, f);
+    if (f.isDir()) mergedOf(o, path, f);
+}
+
 /// `vfs.Fs.next`: the top layer's entries, then each lower one's that no
 /// layer above has (the file's top comment). The position: the top's
 /// own, or `LOWER` with the layer and its own (`NUMBER_SHIFT`).
 fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
     const o = of(ctx);
     var f: Found = undefined;
-    find(o, dir, &.{}, true, &f);
+    findDir(o, dir, &f);
     if (!f.isDir()) return null;
     const layers = bit(f.top.?) | f.merged;
     const path: []u8 = if (@popCount(layers) > 1) (o.gpa.alloc(u8, PATH_MAX) catch return null) else &.{};
@@ -1054,7 +1209,7 @@ fn list(ctx: *anyopaque, dir: []const u8, cookie: *u64, to: *vfs.List) void {
     // At the end already (the call after the last batch): no layer asked.
     if (cookie.* & LOWER != 0 and (cookie.* >> NUMBER_SHIFT) & 0x3f >= o.count) return;
     var f: Found = undefined;
-    find(o, dir, &.{}, true, &f);
+    findDir(o, dir, &f);
     if (!f.isDir()) return;
     listLayers(o, dir, bit(f.top.?) | f.merged, cookie, to);
 }
@@ -1143,7 +1298,9 @@ noinline fn numberEntry(o: *const Overlay, dir: []const u8, layers: u8, cookie: 
         e.ino = inoIn(i, e.ino);
         return;
     };
-    e.ino = if (dirMeta(o, p, &m)) m.ino else 0;
+    var f: Found = undefined;
+    find(o, p, &.{}, false, &f);
+    e.ino = if (f.isDir() and dirMeta(o, p, &f, &m)) m.ino else 0;
 }
 
 /// `next` over the layers in `layers` (a bit each), into `out`; false at
@@ -1263,17 +1420,36 @@ fn dirEnds(o: *const Overlay, was: u64, a: []const u8, b: ?[]const u8) void {
 // directory of the top alone (its handle the top's: `lasting`) no lower
 // layer applies, whatever its path is: a name there is what the top has,
 // asked of the top by its directory's handle (`vfs.Fs.what_in`, `findAt`),
-// and the top is changed by that directory and name as they are.
+// and the top is changed by that directory and name as they are. So is a
+// name in a directory a lower layer has a part of once the top's handle
+// of its copy is known (`Spot.top`: with one lower layer, which applies
+// under it): the top is asked and changed by that handle, the lower layer
+// asked by the path, and the directory, kept and not taken away, is the
+// one at its path with nothing asked.
 
 /// A name a change is of, as the overlay goes through it: the caller's
 /// (`vfs.Name`), with its path in the overlay if its directory is one a
 /// lower layer has a part of, or the overlay's own; with no path ("") in
-/// a directory of the top alone.
+/// a directory of the top alone. Where the name has a path and the top
+/// is known to have its directory, with every layer applying under it
+/// (the overlay's own, and with one lower layer a kept one whose copy on
+/// the top is known, `KeptDir.top`), `dir` is the top's own handle of the
+/// directory, not the overlay's (`Spot.top`): the top is asked and
+/// changed by it. (No field for it: a `Spot` is in the frames a change
+/// of the top is made under.)
 const Spot = struct {
     dir: u64,
     name: []const u8,
     was: u64,
     path: []const u8,
+
+    /// The top's own handle of the directory of a name with a path, if
+    /// `spotOf` knew it; 0: not known, and the top is asked by the path.
+    /// (The overlay's handle of a directory with a path is a lower
+    /// layer's, marked with its layer.)
+    fn top(at: *const Spot) u64 {
+        return if (at.path.len > 1 and at.dir >> HANDLE_SHIFT == 0) at.dir else 0;
+    }
 };
 
 /// `at` as a `Spot` (into `out`), its path made in the overlay's buffer
@@ -1286,12 +1462,14 @@ noinline fn spotOf(o: *const Overlay, at: *const vfs.Name, k: u1, out: *Spot) vf
         return;
     }
     var dir: []const u8 = "";
+    var on_top = topFs(o).root;
     if (at.dir != topFs(o).root) {
         // The top's alone.
         if (at.dir >> HANDLE_SHIFT == 0) return;
         // (`told` gave none it did not keep.)
         const d = keptOf(o, at.dir) orelse return error.Io;
-        if (d.top.load(.acquire) == GONE) return error.NotFound;
+        on_top = d.top.load(.acquire);
+        if (on_top == GONE) return error.NotFound;
         dir = d.path;
     }
     if (dir.len + 1 + at.name.len > PATH_MAX) return error.NameTooLong;
@@ -1300,11 +1478,15 @@ noinline fn spotOf(o: *const Overlay, at: *const vfs.Name, k: u1, out: *Spot) vf
     buf[dir.len] = '/';
     @memcpy(buf[dir.len + 1 ..][0..at.name.len], at.name);
     out.path = buf[0 .. dir.len + 1 + at.name.len];
+    // (Under the overlay's own directory every layer applies, however
+    // many there are; `out.dir` is the top's handle of it already.)
+    if (o.count == 2 and on_top != 0) out.dir = on_top;
 }
 
 /// What the layers have at `at` (`find`); in a directory of the top
 /// alone, what the top has there, asked by the directory's handle.
 fn findAt(o: *const Overlay, at: *const Spot, whole: bool, out: *Found) void {
+    if (at.top() != 0) return topFirst(o, at.top(), at.name, at.path, &.{}, whole, out);
     if (at.path.len != 0) return find(o, at.path, &.{}, whole, out);
     out.* = .{};
     topWhat(o, at, &out.w);
@@ -1318,15 +1500,15 @@ fn findAt(o: *const Overlay, at: *const Spot, whole: bool, out: *Found) void {
 
 /// What the top layer alone has at `at`.
 fn topWhat(o: *const Overlay, at: *const Spot, w: *vfs.What) void {
-    if (at.path.len != 0) return whatIn(o, 0, at.path, w, &.{});
     const top = topFs(o);
+    if (at.top() == 0 and at.path.len != 0) return whatIn(o, 0, at.path, w, &.{});
     top.what_in.?(top.ctx, at.dir, at.name, w, &.{});
 }
 
 /// `at` as the top layer is given it, into `out` (`topAt`), with `was`
 /// for the top to find there.
 noinline fn topName(o: *const Overlay, at: *const Spot, was: u64, out: *vfs.Name) vfs.ChangeError!void {
-    if (at.path.len != 0) return topAt(o, at.path, was, out);
+    if (at.top() == 0 and at.path.len != 0) return topAt(o, at.path, was, out);
     out.* = .{ .dir = at.dir, .name = at.name, .was = was };
 }
 
@@ -1376,10 +1558,12 @@ fn topWas(f: *const Found) u64 {
 /// handle, before it is copied up and after): one a lower layer had a
 /// part of may have been taken away, and another made there. `error.Stale`
 /// if it is another, or none. Nothing is looked at in a directory of the
-/// top alone (the top finds it by its handle) or for the overlay's own
-/// directory itself (no directory: `at.dir` 0).
+/// top alone (the top finds it by its handle), in one whose copy on the
+/// top is known (`Spot.top`: `spotOf` found it kept and not taken away,
+/// and such a one is at its path for as long as it is there) or for the
+/// overlay's own directory itself (no directory: `at.dir` 0).
 noinline fn sameDir(o: *const Overlay, at: *const Spot) vfs.ChangeError!void {
-    if (at.dir == 0 or at.path.len == 0) return;
+    if (at.dir == 0 or at.path.len == 0 or at.top() != 0) return;
     const dir = parentOf(at.path);
     if (dir.len == 1) return if (at.dir == topFs(o).root) {} else error.Stale;
     var f: Found = undefined;
@@ -1390,7 +1574,7 @@ noinline fn sameDir(o: *const Overlay, at: *const Spot) vfs.ChangeError!void {
 /// `sameDir` with what the layers have at the directory found already
 /// (`d`, by `find`): for a change that looks at the directory itself too.
 fn sameDirAs(o: *const Overlay, at: *const Spot, d: *const Found) vfs.ChangeError!void {
-    if (at.dir == 0 or at.path.len == 0) return;
+    if (at.dir == 0 or at.path.len == 0 or at.top() != 0) return;
     const dir = parentOf(at.path);
     if (dir.len == 1) return if (at.dir == topFs(o).root) {} else error.Stale;
     if (d.w.kind == .unknown) return error.Io;
@@ -1468,7 +1652,22 @@ noinline fn copyDir(o: *const Overlay, path: []const u8) vfs.ChangeError!void {
     const c = copyOf(o, t, path, true);
     const was = dirBegins(o);
     defer dirEnds(o, was, path, null);
-    return makeDir(o, path, &c);
+    try makeDir(o, path, &c);
+    copyKnown(o, path, handleOf(t, f.w.handle));
+}
+
+/// For `copyDir`: the copy just made at `path` of the directory the
+/// overlay knows by `handle` (the lower layer's, as `told` gives it) is
+/// kept with it (`KeptDir.top`), so that a name in it is asked of the top
+/// by the copy's handle from now on (`whatKept`, `spotOf`), as it is of a
+/// directory whose copy `told` found. Where the top cannot say its
+/// handle, or without memory, the directory goes by its path as before.
+noinline fn copyKnown(o: *const Overlay, path: []const u8, handle: u64) void {
+    if (handle == 0) return;
+    var w: vfs.What = undefined;
+    whatIn(o, 0, path, &w, &.{});
+    if (w.kind != .directory or w.handle == 0 or w.opaque_dir) return;
+    _ = keep(o, handle, path, w.handle);
 }
 
 /// A directory on the top layer made as `c` says.
@@ -1575,6 +1774,8 @@ fn copyData(o: *const Overlay, from: *const vfs.Node, to: *const vfs.Node) vfs.C
 /// what is there, itself.
 noinline fn roomFor(o: *const Overlay, at: *const Spot) vfs.ChangeError!void {
     if (at.path.len == 0) return;
+    // The directory is there, and on the top (`Spot.top`).
+    if (at.top() != 0) return nothingAt(o, at);
     const dir = parentOf(at.path);
     var d: Found = undefined;
     find(o, dir, &.{}, false, &d);
@@ -1730,7 +1931,7 @@ noinline fn takeAway(o: *const Overlay, at: *const Spot, t: u8, under: u8, was: 
         return f(top.ctx, &n);
     }
     const wh = top.whiteout orelse return error.ReadOnly;
-    if (t != 0) try topDir(o, parentOf(at.path));
+    if (t != 0 and at.top() == 0) try topDir(o, parentOf(at.path));
     try topName(o, at, was, &n);
     return wh(top.ctx, &n);
 }
@@ -1755,7 +1956,7 @@ fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
     if (!try emptyDir(o, path, &f)) return error.NotEmpty;
     // (Its directory on the top before the step: a copy-up is a step of
     // its own, `copyDir`.)
-    if (t != 0) try topDir(o, parentOf(path));
+    if (t != 0 and s.top() == 0) try topDir(o, parentOf(path));
     // One a lower layer has a part of: its handle names nothing from now
     // on (`spotOf`), nor its copy's on the top (`lasting`).
     const gone = if (t != 0 or f.merged != 0) handleAt(o, path, &f) else 0;
@@ -1890,7 +2091,8 @@ fn nothingOnTop(o: *const Overlay, at: *const Spot) bool {
 /// the top. The directory is asked of the layers once.
 noinline fn roomForRename(o: *const Overlay, new_at: *const Spot, moving_dir: bool) vfs.ChangeError!void {
     var d: Found = .{};
-    if (new_at.path.len == 0) return replaceable(o, new_at, moving_dir, &d);
+    // (Or its directory is there, and on the top: `Spot.top`.)
+    if (new_at.path.len == 0 or new_at.top() != 0) return replaceable(o, new_at, moving_dir, &d);
     const dir = parentOf(new_at.path);
     find(o, dir, &.{}, false, &d);
     try replaceable(o, new_at, moving_dir, &d);
@@ -1918,15 +2120,15 @@ noinline fn replaceable(o: *const Overlay, new_at: *const Spot, moving_dir: bool
         // A directory over one a lower layer has a part of.
         if (moving_dir and (t != 0 or f.merged != 0)) return error.CrossDevice;
     }
-    if (moving_dir and (f.under != 0 or coversLower(o, new))) return error.CrossDevice;
+    if (moving_dir and (f.under != 0 or coversLower(o, new_at))) return error.CrossDevice;
 }
 
-/// Whether the top has a whiteout at `path`: a name a lower layer had,
+/// Whether the top has a whiteout at `at`: a name a lower layer had,
 /// taken away. A directory renamed there would have to be opaque. (None
 /// in a directory of the top alone.)
-fn coversLower(o: *const Overlay, path: []const u8) bool {
+fn coversLower(o: *const Overlay, at: *const Spot) bool {
     var w: vfs.What = undefined;
-    whatIn(o, 0, path, &w, &.{});
+    topWhat(o, at, &w);
     return w.whiteout;
 }
 

@@ -260,6 +260,28 @@ fn listing(fd: u64) []const u8 {
 
 var fd_paths: [4][48:0]u8 = undefined;
 
+/// The inode numbers `getdents64` of the directory `fd` gives for "."
+/// and "..", read from its start; null if either is not listed.
+fn dotNumbers(fd: u64) ?[2]u64 {
+    _ = lib.syscall(Sys.lseek, fd, 0, 0);
+    var found: [2]?u64 = .{ null, null };
+    while (true) {
+        const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&dents), dents.len);
+        if (lib.isError(n)) return null;
+        if (n == 0) break;
+        var pos: usize = 0;
+        while (pos < n) {
+            const reclen = std.mem.readInt(u16, dents[pos + 16 ..][0..2], .little);
+            const name = std.mem.sliceTo(dents[pos + 19 .. pos + reclen], 0);
+            const ino = std.mem.readInt(u64, dents[pos..][0..8], .little);
+            if (std.mem.eql(u8, name, ".")) found[0] = ino;
+            if (std.mem.eql(u8, name, "..")) found[1] = ino;
+            pos += reclen;
+        }
+    }
+    return .{ found[0] orelse return null, found[1] orelse return null };
+}
+
 /// `/proc/self/fd/<fd><rest>` (or under `/dev/fd`).
 fn fdPath(slot: usize, comptime dir: []const u8, fd: u64, rest: []const u8) [*:0]const u8 {
     return (std.fmt.bufPrintSentinel(&fd_paths[slot], dir ++ "/{d}{s}", .{ fd, rest }, 0) catch unreachable).ptr;
@@ -688,6 +710,11 @@ pub fn main() noreturn {
     expect(stat(at(0, "/a/d")) == null and statErr(at(0, "/a/d/f")) == lib.err(.NOENT), 19);
     expect((fstat(dfd) orelse fail(20)).mode & S.IFMT == S.IFDIR, 20);
     expect((fstat(dfd) orelse fail(20)).ino == (stat(at(0, "/a/e")) orelse fail(20)).ino, 20);
+    // Its listing's "." and ".." are the directory where it is now and
+    // the one above it, as `stat` says them.
+    const dots = dotNumbers(dfd) orelse fail(24);
+    expect(dots[0] == (stat(at(0, "/a/e")) orelse fail(24)).ino and dots[1] == (stat(at(0, "/a")) orelse fail(24)).ino, 24);
+    expect(dots[0] == (statAt(dfd, ".", 0) orelse fail(25)).ino and dots[1] == (statAt(dfd, "..", 0) orelse fail(25)).ino, 25);
     // What is made through them is made in the directory where it is now.
     const made = openAt(dfd, "made", O.WRONLY | O.CREAT);
     expect(!lib.isError(made), 22);
@@ -719,6 +746,9 @@ pub fn main() noreturn {
     expect(std.mem.eql(u8, contents(dfd, "f"), "data") and std.mem.eql(u8, contents(CWD, "sub/../f"), "data"), 35);
     expect(std.mem.eql(u8, listing(dfd), "f sub "), 36);
     expect(std.mem.eql(u8, readlink(fdPath(0, "/proc/self/fd", dfd, "")), text(0, "/b/e")), 37);
+    // And with the directory above renamed.
+    const dots_after = dotNumbers(dfd) orelse fail(39);
+    expect((fstat(dfd) orelse fail(39)).ino == dots_after[0] and (stat(at(0, "/b")) orelse fail(39)).ino == dots_after[1], 39);
     // `fchdir` to the descriptor: the same directory.
     expect(chdir("/") == 0 and lib.syscall(Sys.fchdir, dfd, 0, 0) == 0, 38);
     expect(std.mem.eql(u8, getcwd(), text(0, "/b/e")), 38);

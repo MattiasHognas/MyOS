@@ -2251,6 +2251,29 @@ A decision that is changed is changed here too, with the date and why.
     by a name through the VFS: the by-path branches left for it in the
     VFS are for what is changed of a file by its node (FS-124).
 
+- **The overlay answers a walk by the directory, and trusts what it
+  keeps of a directory both layers have** (2026-12-14; FS-105). A name
+  not in the cache of names was asked of the overlay by its path, and
+  the overlay walked its top from the top's root for it: most of what
+  the walks of an install of Debian cost
+  ([development](development.md)). The overlay has `Fs.what_in` now
+  (`whatAt`): a name in a directory of the top alone is the top's
+  answer by that directory's handle, and one in a directory a lower
+  layer has too is the top's by the handle of its copy and the lower
+  layer's by the kept path. A change in such a directory goes the same
+  way (`Spot.top`), and no longer looks at the directory again under
+  its lock: a directory the overlay keeps (`Kept`) is never renamed,
+  and is marked when it is taken away (`GONE`), so one that is kept and
+  not gone is the one at its path, with nothing asked. Only with one
+  lower layer, where the layer applies under every directory whose
+  handle is its own; with more, a middle layer's whiteout or opaque
+  directory above could hide the lowest, and the path is walked as
+  before. Chosen over keeping the by-path questions warm (a memo of
+  paths in the top, filled by the walk): that is a second cache of what
+  the cache of names holds, and it goes cold in a tree of tens of
+  thousands of names. What the by-path questions that are left cost is
+  FS-146 and FS-147.
+
 - **A directory over a whiteout is made with its mode and owner**
   (2026-12-13). `mkdir` through the overlay where a lower layer's name
   was taken away made the opaque directory on the top 0755 and root's,

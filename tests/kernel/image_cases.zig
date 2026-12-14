@@ -958,6 +958,16 @@ noinline fn firstNames() ?u32 {
     vfs.setOwner("/link-to-readme", 5, 6) catch return 23;
     const owner = vfs.ownerOf("/link-to-readme") orelse return 24;
     if (owner[0] != 5 or owner[1] != 6 or !linksTo("/link-to-readme", "README.txt")) return 25;
+    // More in `/etc`, whose copy on the state the overlay knows by now
+    // (it asks and changes the state by the copy's handle): files made,
+    // one renamed over the other and taken away, with the names beside
+    // them as they were.
+    if (!put("/etc/extra", "1\n") or !put("/etc/extra.new", "2\n")) return 26;
+    vfs.rename("/etc/extra.new", "/etc/extra") catch return 27;
+    if (!holds("/etc/extra", "2\n") or !gone("/etc/extra.new") or listed("/etc", "extra") != 1) return 28;
+    vfs.unlink("/etc/extra") catch return 29;
+    if (!gone("/etc/extra") or listed("/etc", "extra") != 0) return 29;
+    if (!holds("/etc/motd", MOTD) or !holds("/etc/os-release", "NAME=Changed\n") or listed("/etc", "secret") != 1) return 29;
     return null;
 }
 

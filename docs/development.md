@@ -1475,6 +1475,168 @@ task is to be judged by (no seed on this machine); and a directory merged
 with the image's (one of the image's that the state has a copy of) is
 asked by the path as before.
 
+**An install of Debian: the walk asks the overlay by the directory, and
+a change in a directory the image has too asks the top by its handle**
+(2026-12-14, FS-105; all of it under KVM, 2 CPUs and 1 GiB for the
+install). The install measured as on 2026-12-10: a ReleaseSafe test
+kernel with every call timed for the run (a build not kept),
+`/proc/syscalls` read before `userland install debian` and after, TSC
+cycles (4.29 a nanosecond), the tree before and the tree after in turn,
+three boots each, the host's load average 1.2 to 2.3. (Three boots a
+side earlier the same day, on a host busy with other builds, gave the
+same picture with a wider spread.)
+
+Where the time was, counted in a build for it: not in the changes. The
+install runs chrooted in the userland's tree, which is the state's
+alone, so a change there asked the top by its handle already (one of
+22 703 names a change was given had a path). What cost was around them:
+- the walk. A name the cache of names did not have was asked of the
+  overlay by its path (`what`: 19 120 calls, 14.5 k cycles each, 277 M
+  in all), and the overlay asked its top by the path, walked from the
+  top's root each time (34 386 questions, 7.4 k each). The VFS asks a
+  filesystem by the directory's handle and the name where it can
+  (`Fs.what_in`), and the overlay could not. It can now (`whatAt`): in a
+  directory of the state alone the state's own answer by that handle, in
+  one the image has too the state by the handle of its copy and the
+  image by the path. The same 19 k questions: 2.8 to 3.0 k cycles each.
+- the group and mode of the directory a file is made in, read by the
+  directory's path for every file, directory and link made
+  (`syscall.parentAttrs`: the overlay's `meta_of` 7308 times at some
+  19 k cycles, three walks of the top each). By the handle the walk
+  found the directory by now (`vfs.parentAttrs`).
+- once the walk no longer went by the path, what was still asked by a
+  path found nothing warm (myfs's memo of paths, the overlay's of which
+  layers apply): `fstat` went from 3.0 k to 4.2–5.2 k a call in between,
+  and `getdents64` from 20 k to 23–24 k. So what `stat` says of a
+  directory of the top is asked of the top by its handle after one look
+  for it (`dirMeta`, `mergedOf`: which layers it is merged over is known
+  from its handle, not asked), and `fstat` of an open directory and the
+  numbers of "." and ".." in its listing are asked by the handles the
+  tree of held directories has (`syscall.heldStat`; `fstat` of a
+  directory 15.7 k → 2.4 k cycles).
+
+Cycles a call, before → after, the three boots each:
+- `rename` 44.2 k, 45.2 k, 42.8 k → 37.0 k, 33.8 k, 33.7 k;
+- `rmdir` 14.5 k, 14.4 k, 14.6 k → 6.8 k, 6.3 k, 6.4 k;
+- `mkdir` 42.6 k, 37.0 k, 41.3 k → 24.8 k, 28.5 k, 22.8 k; `mkdirat`
+  26.6 k, 24.9 k, 34.2 k → 10.3 k, 13.3 k, 15.5 k; `symlink` 25.5 k,
+  24.9 k, 25.3 k → 18.7 k, 19.0 k, 18.1 k;
+- `openat` 22.1 k, 23.0 k, 22.6 k → 16.8 k, 16.7 k, 16.7 k;
+  `newfstatat` 6.95 k, 6.93 k, 6.92 k → 5.64 k, 5.32 k, 5.37 k; `fstat`
+  2.84 k, 2.89 k, 2.82 k → 1.33 k, 1.27 k, 1.26 k;
+- not moved: `link` 29.0 k, 29.6 k, 28.5 k → 30.0 k, 28.5 k, 29.1 k;
+  `unlink` 18.4 k, 17.9 k, 17.8 k → 19.1 k, 18.2 k, 16.8 k; `statx` 2.8
+  to 2.9 k → 2.7 to 3.0 k; `access` 8.4 to 8.9 k → 8.5 to 8.7 k; `execve`
+  112 k → 112 to 120 k; `getdents64` 20.1 k, 20.4 k, 20.3 k → 20.4 k,
+  19.2 k, 19.5 k (each batch still finds its directory by the path,
+  9.4 k cycles of it, FS-146; with "." and ".." by their paths too it
+  was 24.3 k, 23.0 k, 22.6 k); `fsync` 1.4 to 1.5 M on both sides (3411
+  calls, some 1.2 s of the install: not the overlay's).
+- every call that names a file or changes one, together: 1126, 1142,
+  1135 M cycles → 927, 890, 891 M, some 55 ms of the install.
+- dpkg's part of the install: 2.89, 2.88, 2.85 s → 2.90, 2.83, 2.76 s,
+  which is within its spread (Linux's 2.50–2.54 s of 2026-12-09, not
+  measured again: 1.1 times). The changes are a small part of it:
+  `rename`, `link`, `unlink`, `rmdir` and `mkdir` together were some
+  75 ms of it before.
+
+A directory the image has too (the system's `/etc`, in a boot after one
+that made a file in it: 150 files made by the shell and removed, the
+two trees in turn, three boots each): with the walk alone by the handle
+a change there was slower than before (`unlinkat` 54.5 k and 54.7 k
+cycles against 45 to 52 k in the same rounds: it asked the top by the
+path several times, and the walk had not left the path warm), so the
+change is given the top's handle of the directory's copy too
+(`Spot.top`: from `what` of the directory, and kept when a copy-up
+makes it, `copyKnown`), asks and changes the top by it and the image
+alone by the path, and does not look at the directory again (it is
+kept, and not taken away, so it is the one at its path): `unlinkat`
+45.4 k, 44.3 k, 44.0 k → 40.3 k, 38.7 k, 36.4 k (38.2 k, 41.8 k, 43.7 k →
+30.8 k, 32.8 k, 32.3 k in the earlier rounds); `openat` (most of them
+making a file) 63.4 k, 56.3 k, 60.0 k → 56.8 k, 62.6 k, 57.7 k, which is
+within its spread.
+
+The benchmark's overlay (`--only overlay --myos-only`, a ReleaseSafe
+`-Dbench` kernel with its timing as it ships, 4 CPUs, the two trees in
+turn, three runs each; ns a call, the runs' medians), whose files are in
+a directory of the state alone, so what moved is the walk before each
+change and the directory's group and mode:
+- `overlay_create` 5346, 5419, 5458 → 3870, 3930, 3856 with one copy
+  (0.72); 12639, 11994, 12201 → 10966, 11230, 10793 with 2; 32313,
+  31999, 32038 → 28072, 27938, 27910 with 4;
+- `overlay_link` 3885, 3869, 3805 → 2707, 2728, 2771 (0.71); 12998,
+  12929, 12945 → 11168, 11297, 11155 with 4;
+- `overlay_rename` 4796, 4800, 4768 → 3800, 3725, 3685 (0.78); 15570,
+  16302, 15556 → 14397, 14467, 14425 with 4;
+- `overlay_unlink` 2556, 2580, 2593 → 2137, 2145, 2134 (0.83); 13122,
+  13913, 13076 → 12566, 12494, 12428 with 4;
+- not moved: `overlay_stat` 363–382 → 367–372, `overlay_lookup` 943–966
+  → 968–1071 (its first run after was beside Linux's, the others 975
+  and 968), `overlay_tree_walk` 501–504 → 503–519, `overlay_ls_bin`
+  411–414 → 408–429, `overlay_ls_lib` 556–578 → 549–568, and the cold
+  listings within their spread (`overlay_ls_bin_cold` 4427–5843 →
+  3871–5292, `overlay_ls_lib_cold` 5859–8829 → 5618–8297).
+
+(Those runs were of the change before its last form, which asks the
+same questions from smaller frames; one run of the code as it is:
+`overlay_create` 3931, `overlay_link` 2717, `overlay_rename` 3649,
+`overlay_unlink` 2126, `overlay_lookup` 951, `overlay_ls_bin` 409.)
+
+The same on myfs alone (`--only native_ --myos-only`, in turn, three
+runs each, 1 and 4 copies), where only the directory's group and mode
+by the walk's handle applies: `native_create` 3980, 3999, 3984 → 5432,
+3737, 3727 (0.94 without the first run after, which stands alone);
+20644, 20634, 20202 → 20398, 20598, 20800 with 4 (not moved). Not
+moved: `native_unlink` 1982–2025 → 1989–2058, `native_rename`
+3280–3327 → 3280–3317, `native_link` 2470–2495 → 2480–2531,
+`native_stat` 365–367 → 356–368, `native_tree_walk` 414–429 → 408–413.
+`native_lookup` is 2% slower in every run, 394–399 → 403–405 (396 →
+404–406 with 4), on a path the change does not touch (`stat` of a name
+in the cache of names) and not found through the overlay
+(`overlay_lookup` above); I have not found why.
+
+Against Linux's overlayfs over ext4 in the first of those runs (1/2/4
+copies): `overlay_create` 3871/10966/28072 against 5555/5441/5833
+(0.70/2.02/4.81 times; 1.07/2.40/5.95 on 2026-12-13), `overlay_rename`
+3800/7556/14397 against 5747/5212/5498 (0.66/1.45/2.62), `overlay_link`
+2707/5527/11168 against 3293/3361/3419 (0.82/1.64/3.27),
+`overlay_unlink` 2138/4858/12567 against 3034/3291/3870
+(0.70/1.48/3.25).
+
+The task's measure, a change in the install against the benchmark's
+loops: `overlay_create`'s loop is 16.6 k cycles now and
+`overlay_unlink`'s 9.2 k (22.9 k and 11.0 k before), so `rename` in the
+install is 2.0 to 2.2 times a create's loop (1.9 to 2.0 before: the loop
+came down more than the call in the install), `link` 1.7 to 1.8 times
+(1.2 to 1.3) and `unlink` 1.8 to 2.1 times an unlink's (1.6 to 1.7).
+Against the loops as they were when the aim was set (22 k and 14 k) all
+three are within twice; against the loops as they are, `rename` is at
+the line and `unlink` in one boot of three over it. What a `rename` in
+the install is made of, counted before the change (49.4 k cycles in
+that build): its two walks 26.6 k (the old name 10.2 k, the new
+16.6 k), the checks 0.9 k, and the change 19.8 k, of which myfs's own
+12.8 k (a directory of thousands of names) and the overlay's 4 k (its
+lock, the two names looked at, the top given them). The walks are what
+came down here; what is left is the walks' (FS-56, FS-57), myfs's
+(FS-2) and the overlay's 4 k (FS-148), none of it a layer asked by a
+path.
+
+The kernel stack (the in-kernel suite under KVM, a Debug test kernel):
+`MYOS_STACK_PEAK` 11320 before and after,
+`MYOS_STACK_PEAK_GROWING` 11896 before and after (11392 and 11968 in
+two runs of an earlier form of the change, with the by-handle
+question and the held directory's `stat` in larger frames). No frame
+a change of the top is made under grew (`overlay.create`, `link`,
+`rename`, `mkdir`, `rmdir` as they were: the top's handle of a
+directory is in the `Spot`'s own field for the directory, not a new
+one). With
+`-Dstack-probe` the deepest path of both trees is the same `open` that
+makes a file on FAT32, and how deep it gets differs by what its last
+calls meet (a read of the allocation table, or a write of it that
+waits for a lock: 11752 and 12008 bytes in the two runs). The boots
+of the `userland` scenario, with the seed and the archive: 11584 at
+the highest of its six.
+
 **`ls -l` of a userland's `/usr/bin` and `/usr/lib/x86_64-linux-gnu`
 through the overlay** (2026-12-13, FS-54; `overlay_ls_bin`,
 `overlay_ls_lib`, new: above, "Storage"). `tools/bench/run.sh --only

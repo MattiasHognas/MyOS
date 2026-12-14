@@ -2136,7 +2136,7 @@ fn mkdirTry(dirfd: u64, path_ptr: u64, mode: u64) u64 {
     if (makeRefused(given.text, &given.walked)) |e| return e;
     // The directory is made with its mode and owner in the same change,
     // as Linux does; no separate `setMode` and owner call follows.
-    const made = madeBy(given.text, mode, true, 0o755);
+    const made = madeBy(given.text, &given.walked, mode, true, 0o755);
     vfs.mkdirWalked(given.text, &given.walked, made.mode, made.uid, made.gid) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, true);
     return 0;
@@ -2555,27 +2555,23 @@ fn sysUmask(mask: u64) u64 {
 /// user, and its filesystem group or, in a set-group-ID directory, that
 /// directory's group (a directory its set-group-ID bit too). A kernel
 /// thread's gets `fallback`.
-fn madeBy(path: []const u8, mode: u64, dir: bool, fallback: u16) vfs.Made {
+fn madeBy(path: []const u8, walked: *const vfs.Walked, mode: u64, dir: bool, fallback: u16) vfs.Made {
     const me = thread.current();
     const fs_uid = me.cred.uid[proc.Cred.FS];
     const p = me.process orelse return .{ .mode = fallback, .uid = fs_uid, .gid = me.cred.gid[proc.Cred.FS] };
     const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
-    const m = kcred.made(&me.cred, groups, parentAttrs(path), @truncate(mode & 0o7777), p.umask.load(.monotonic), dir);
+    const m = kcred.made(&me.cred, groups, parentAttrs(path, walked), @truncate(mode & 0o7777), p.umask.load(.monotonic), dir);
     return .{ .mode = @intCast(m.mode), .uid = fs_uid, .gid = m.gid };
 }
 
-/// The mode and group of the directory `path` is to be made in, where
-/// its filesystem keeps them; null elsewhere. (Read by its path just
-/// before the file is made: a rename of the directory between the two
-/// gives the file the group the directory had.)
-fn parentAttrs(path: []const u8) ?kcred.Parent {
-    const cut = std.mem.lastIndexOfScalar(u8, path, '/') orelse return null;
-    const dir = if (cut == 0) "/" else path[0..cut];
-    var m: vfs.Meta = undefined;
-    if (vfs.metaAt(dir, &m)) return .{ .mode = m.mode, .gid = m.gid };
-    const mode = vfs.modeOf(dir) orelse return null;
-    const owner = vfs.ownerOf(dir) orelse return .{ .mode = mode, .gid = 0 };
-    return .{ .mode = mode, .gid = owner[1] };
+/// The mode and group of the directory `path` is to be made in (a walk's
+/// answer, `walked` its walk's): by the handle the walk found the
+/// directory by, where its filesystem says them of one
+/// (`vfs.parentAttrs`), so no path is walked for them again; else by its
+/// path. Null if its mount is gone.
+fn parentAttrs(path: []const u8, walked: *const vfs.Walked) ?kcred.Parent {
+    const a = vfs.parentAttrs(path, walked) orelse return null;
+    return .{ .mode = a.mode, .gid = a.gid };
 }
 
 /// A write to a thread's `comm` in `/proc`: its new name, the first 15
@@ -3761,7 +3757,7 @@ noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64,
     if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
     const access = flags & abi.O.ACCMODE;
     var made = true;
-    if (vfs.createAs(path, walked, madeBy(path, mode, false, 0o644))) |node| opened.node = node else |e| {
+    if (vfs.createAs(path, walked, madeBy(path, walked, mode, false, 0o644))) |node| opened.node = node else |e| {
         if (notCreated(e, path, flags, sure, opened)) |failed| return failed;
         made = false;
     }
@@ -5068,7 +5064,7 @@ fn symlinkTry(target: []const u8, dirfd: u64, path_ptr: u64) u64 {
     // Its owner the caller's filesystem user and group (a set-group-ID
     // directory's group), as Linux's: whose it is decides who follows it
     // in a sticky directory (`fs.protected_symlinks`).
-    const made = madeBy(given.text, 0o777, false, 0o777);
+    const made = madeBy(given.text, &given.walked, 0o777, false, 0o777);
     vfs.symlinkWalked(given.text, &given.walked, target, made.uid, made.gid) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
@@ -5459,7 +5455,7 @@ fn mknodTry(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
         // A regular file, as `open` with `O_CREAT | O_EXCL` makes one.
         0, 0o100000 => {
             const node = if (thread.current().process != null)
-                vfs.createAs(given.text, &given.walked, madeBy(given.text, mode, false, 0o644)) catch |e| return changeError(e)
+                vfs.createAs(given.text, &given.walked, madeBy(given.text, &given.walked, mode, false, 0o644)) catch |e| return changeError(e)
             else
                 vfs.createWalked(given.text, &given.walked) catch |e| return changeError(e);
             vfs.release(&node);
@@ -5476,7 +5472,7 @@ fn mknodTry(dirfd: u64, path_ptr: u64, mode: u64, dev: u64) u64 {
         },
         else => return err(.INVAL),
     };
-    const made = madeBy(given.text, mode, false, 0o644);
+    const made = madeBy(given.text, &given.walked, mode, false, 0o644);
     vfs.makeFifoWalked(given.text, &given.walked, special.word, made.mode, made.uid, made.gid) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
@@ -5762,7 +5758,7 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     // (And so is a process's directory in `/proc` once the process has
     // ended: `vfs.heldLost`.)
     if (now.gone or vfs.heldLost(of.dir.?)) return err(.NOENT);
-    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child };
+    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child, .held = of.dir.?, .seen = now.seen };
     var position = open_file.getOffset(of);
     var done: u64 = 0;
     // A batch at a time (`Records`): the filesystem fills the records
@@ -5841,6 +5837,10 @@ const Records = struct {
     /// The caller's view, and room for an entry's path to ask it with.
     view: ?*kview.View,
     child: []u8,
+    /// The open directory, and the count its path was read at
+    /// (`vfs.dirs.seen`): for the numbers of "." and ".." (`entryIno`).
+    held: ?*const vfs.Dir = null,
+    seen: u64 = 0,
     /// A record of the batch waits for its type (`DT_LATER`).
     special: bool = false,
 
@@ -5859,7 +5859,7 @@ const Records = struct {
                 position.* = LIST_BASE;
                 break;
             };
-            if (!r.add(e.name, e.type, entryIno(r.dir, e.name), position.* + 1)) return true;
+            if (!r.add(e.name, e.type, entryIno(r.dir, e.name, r.held, r.seen), position.* + 1)) return true;
             position.* += 1;
         }
         var cookie = position.* - LIST_BASE;
@@ -5930,15 +5930,18 @@ const Records = struct {
 
 /// The inode number of the entry `name` of the directory `dir` that its
 /// filesystem numbers not: as `stat` gives it (`pathIno`; for "." and
-/// "..", the directories' own, `directoryStat`). A function of its own:
-/// `directoryStat`'s `Stat` is not in `sysGetdents64`'s frame.
-noinline fn entryIno(dir: []const u8, name: []const u8) u64 {
-    if (std.mem.eql(u8, name, ".")) return directoryStat(dir, null).ino;
-    if (std.mem.eql(u8, name, "..")) {
-        const cut = std.mem.lastIndexOfScalar(u8, dir, '/') orelse 0;
-        return directoryStat(if (cut == 0) "/" else dir[0..cut], null).ino;
-    }
-    return pathIno(dir, name);
+/// "..", the directories' own, `directoryStat`, asked by the handles of
+/// the held directory `held` and of the one above it where its
+/// filesystem has them, `heldStat`, and by their paths else). A function
+/// of its own: `directoryStat`'s `Stat` is not in `sysGetdents64`'s frame.
+noinline fn entryIno(dir: []const u8, name: []const u8, held: ?*const vfs.Dir, seen: u64) u64 {
+    const own = std.mem.eql(u8, name, ".");
+    if (!own and !std.mem.eql(u8, name, "..")) return pathIno(dir, name);
+    const cut = std.mem.lastIndexOfScalar(u8, dir, '/') orelse 0;
+    const path = if (own) dir else if (cut == 0) "/" else dir[0..cut];
+    var st: abi.Stat = undefined;
+    if (held) |d| if (heldStat(d, seen, !own, path, &st)) return st.ino;
+    return directoryStat(path, null).ino;
 }
 
 /// One entry this file lists of a directory itself (`extraEntries`).
@@ -6081,14 +6084,38 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
     return null;
 }
 
+/// `directoryStat` of the held directory `d`, or with `above` of the
+/// directory above it, at `path`, by the handle its filesystem knows it
+/// by, where the tree of held directories has it (`vfs.dirs.handlesOf`:
+/// a filesystem whose handles of directories last), in the mount `d` is
+/// held through: no path is walked for it. False where there is none to
+/// ask by (the one above the root of its mount is another mount's), or a
+/// directory was renamed or removed since the path was read (at the
+/// count `seen`, `vfs.dirs.seen`): the caller asks by the path. In a
+/// frame of its own, so that nothing of it is in the frame the path is
+/// asked from.
+noinline fn heldStat(d: *const vfs.Dir, seen: u64, above: bool, path: []const u8, st: *abi.Stat) bool {
+    if (d.node == null) return false;
+    const handles = vfs.dirs.handlesOf(d);
+    const back: usize = if (above) 2 else 1;
+    if (handles.len < back) return false;
+    const handle = handles[handles.len - back];
+    if (handle == 0 or handle == vfs.dirs.GONE or !vfs.dirs.still(seen)) return false;
+    const found: vfs.Walked = .{ .instance = d.place.instance, .slot = d.place.slot, .kind = .directory, .handle = handle };
+    st.* = directoryStat(path, &found);
+    return true;
+}
+
 /// `statOpen` of an open directory: what `stat` says of it where it is
 /// now. One that was removed is a directory with no name left (no links,
 /// as Linux's), on the device and with the number its last path gives:
 /// its filesystem is not asked by a path that may be another's by now.
 ///
-/// Its filesystem is asked by the path it has now, with no rename of a
-/// directory and no `rmdir` beside the asking: one in progress is waited
-/// for, and one that began meanwhile has it asked again (`vfs.dirs`).
+/// Its filesystem is asked by its handle of the directory where that
+/// lasts (`heldStat`), else by the path it has now, with no rename of
+/// a directory and no `rmdir` beside the asking: one in progress is
+/// waited for, and one that began meanwhile has it asked again
+/// (`vfs.dirs`).
 noinline fn statHeldDir(d: *const vfs.Dir, st: *abi.Stat) ?u64 {
     var tries: u8 = 0;
     var locked = false;
@@ -6106,7 +6133,7 @@ noinline fn statHeldDir(d: *const vfs.Dir, st: *abi.Stat) ?u64 {
             statGoneDir(d, now.text, st);
             return null;
         }
-        st.* = directoryStat(now.text, null);
+        if (!heldStat(d, now.seen, false, now.text, st)) st.* = directoryStat(now.text, null);
         if (locked or vfs.dirs.steady(now.seen)) return null;
     }
 }
@@ -7394,7 +7421,7 @@ fn bindPathTry(u: *kunix.Unix, name: *const kunix.Name) u64 {
     // `unix_bind_bsd` makes it with `vfs_mknod`).
     if (makeRefused(given.text, &given.walked)) |e| return e;
     const id = Special.socket(kunix.newId()).word;
-    const made = madeBy(given.text, 0o777, false, 0o777);
+    const made = madeBy(given.text, &given.walked, 0o777, false, 0o777);
     vfs.makeFifoWalked(given.text, &given.walked, id, made.mode, made.uid, made.gid) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     kunix.bind(u, name.*, id, null) catch {
