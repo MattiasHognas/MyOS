@@ -2380,6 +2380,99 @@ kept its name's hash, and a lookup among 10,000 names of one directory
 compared the bytes of the other names of its chain; 16 bits of the
 hash are kept again.
 
+The directory a name is made or removed in, checked by what the walk
+read of it (2026-12-14; [decisions](decisions.md#storage)). Until
+then `open` with `O_CREAT` as user 1000 asked the filesystem twice for
+the bits of the directory the name is in (who may make a name there,
+and the new file's group), `unlink` once, and user 0 once a file made
+(the group). The walk hands the two words out and the check reads
+them: counted in a host test, user 1000's two calls ask nothing after
+the walk (`walk_test.zig`, "the directory a name is made or removed
+in"). User 0's walk reads nothing kept, and its one asking is as it
+was (FS-152).
+
+Measured with a local build of `bench.zig` (not kept) that runs each
+storage benchmark as user 0 and with `setfsuid(1000)` in turn, twice a
+boot, the benchmark's directories made 0777: the tree before (e02bbd0)
+and the change, built beside each other, six boots of each taken in
+turn (`run.sh --myos-only`, 4 CPUs under KVM, pinned; other work on
+the machine's other cores, load 2.5 to 3.3). Median ns of the twelve
+medians, with the lowest and highest:
+
+| Benchmark | Copies | User | Before | After | Change |
+|---|---|---|---|---|---|
+| `native_create` | 1 | 0 | 3572 (3549–3591) | 3572 (3538–3657) | 0.0% |
+| `native_create` | 1 | 1000 | 3688 (3662–3720) | 3571 (3540–3632) | -3.2% |
+| `native_create` | 2 | 0 | 9370 (9078–10208) | 9507 (9186–9793) | +1.5% |
+| `native_create` | 2 | 1000 | 9540 (9374–9943) | 9787 (9448–10152) | +2.6% |
+| `native_create` | 4 | 0 | 20072 (19708–20268) | 20163 (20025–20432) | +0.5% |
+| `native_create` | 4 | 1000 | 21262 (20996–21504) | 21808 (21580–22043) | +2.6% |
+| `native_unlink` | 1 | 0 | 1814 (1804–1818) | 1808 (1799–1820) | -0.3% |
+| `native_unlink` | 1 | 1000 | 1905 (1892–1912) | 1864 (1858–1874) | -2.1% |
+| `native_unlink` | 2 | 0 | 4296 (4259–4333) | 4292 (4273–4357) | -0.1% |
+| `native_unlink` | 2 | 1000 | 4192 (4160–4275) | 4153 (4088–4200) | -0.9% |
+| `native_unlink` | 4 | 0 | 11076 (10994–11176) | 11096 (11040–11160) | +0.2% |
+| `native_unlink` | 4 | 1000 | 12482 (12395–12658) | 12569 (12433–12648) | +0.7% |
+| `native_stat` | 1 | 0 | 361 (358–373) | 353 (350–356) | -2.2% |
+| `native_stat` | 1 | 1000 | 419 (415–428) | 414 (412–418) | -1.2% |
+| `native_stat` | 4 | 0 | 407 (403–418) | 399 (393–400) | -2.1% |
+| `native_stat` | 4 | 1000 | 465 (462–474) | 459 (457–460) | -1.3% |
+| `native_lookup` | 1 | 0 | 390 (384–400) | 384 (379–390) | -1.5% |
+| `native_lookup` | 1 | 1000 | 442 (440–454) | 441 (434–444) | -0.2% |
+| `native_lookup` | 4 | 0 | 397 (396–404) | 390 (389–391) | -1.8% |
+| `native_lookup` | 4 | 1000 | 453 (450–463) | 449 (447–450) | -0.9% |
+| `overlay_create` | 1 | 0 | 3948 (3910–4007) | 3959 (3930–4031) | +0.3% |
+| `overlay_create` | 1 | 1000 | 6522 (6471–6572) | 6371 (6320–6444) | -2.3% |
+| `overlay_create` | 2 | 0 | 10828 (10260–11421) | 10799 (10409–11246) | -0.3% |
+| `overlay_create` | 2 | 1000 | 14747 (14516–14931) | 14645 (14295–14799) | -0.7% |
+| `overlay_create` | 4 | 0 | 28204 (28001–28552) | 28069 (27612–28556) | -0.5% |
+| `overlay_create` | 4 | 1000 | 39441 (39110–40770) | 39423 (39031–39900) | 0.0% |
+
+With one copy user 1000 makes a file in what user 0 takes (117 ns
+less, the two askings) and removes one 41 ns sooner; user 0 is where
+it was, and `stat` and the lookups are not slower (1 to 2% faster, the
+walk's own code being the same but for where it lies: `next` hands the
+last name's directory to a function of the walk's).
+
+One line is worse, and I have not found why: `native_create` as user
+1000 with 4 copies, 2.6% (all twelve medians of the change above all
+twelve of the tree before), and with 2 copies by as much within the
+boots' spread. What was tried: a wait of the askings' length put where
+they were (200 cycles in `parentRead`, a third tree) gives one copy
+back its 3687 ns and leaves 4 copies at 21750, so it is not that a
+copy now comes to myfs's lock sooner; the same source with user 1000
+measured before user 0 in each pair gives 21400 to 22600 over three
+boots (a busier machine), so it is not what user 0's run leaves
+behind; and a third build in which only user 0's path differs (its
+one asking left out) measured user 1000 with 4 copies at 20977 to
+21266 over three boots, with the change's own tree at 21547 to 21777
+in the same turns: the number moves by as much between two builds
+that run the same instructions for user 1000. So it is not what that
+path does; whether it is where the code lies or how four copies take
+turns at myfs's change lock (20 µs a file against 3.6 alone: the
+copies wait for one another), I cannot say. The locks'
+counts of the two trees, `native_create` alone, three boots each:
+`cached_pages` contended 461 to 466 thousand times before and 484 to
+496 thousand after, the condition's lock 1.92 to 2.00 million and 1.81
+to 1.90 million.
+
+`overlay_create` as user 1000 stays 1.6 times user 0's, and the
+askings were 150 ns of that: the rest is the new file's owner, given
+by its path in a second change that also counts as a change of a
+directory's bits (FS-153).
+
+Stack, Debug frames against the tree before: `GivenWalker.next` and
+`Walker.next` 32 bytes less (1056 to 1024, 1040 to 1008), `Walk.keep`
+56 less, `linkAllowed` and `linkDir` 16 more, `Walk.enter` 24 and
+`cellSays` 48 more (neither is under a filesystem), `parentAttrs` 32
+more (352 to 384: under the filesystem when it asks, a chain that
+is, by its frames, some 1400 bytes shorter than the walk's to the same
+call). `walk`,
+`walkGiven` and every caller's frame are as they were: `Walk` and
+`Walked` did not grow. The in-kernel suite's peaks are unchanged
+(11320, 11896 while growing); the highest of the boots that install
+Debian is 11584.
+
 The filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`) with
 handles that last, a name found by the directory's handle, and `/dev`
 asked by handle as `/tmp` is (2026-12-13). Measured against a6413cd,
