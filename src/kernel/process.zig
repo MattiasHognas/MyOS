@@ -1820,6 +1820,9 @@ pub fn exitThread(code: u64) noreturn {
         const last = p.thread_count == 1;
         if (!last and !p.killed.load(.acquire)) {
             unlinkThread(p, me);
+            // An `execve` or an `exit` of another thread may wait for this
+            // one to be gone, and it goes by itself here.
+            _ = p.threads_gone.wakeAll();
             tree_lock.drop();
             thread.exit();
         }
