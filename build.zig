@@ -255,7 +255,7 @@ pub fn build(b: *std.Build) void {
         "select",     "setid",       "subreaper",    "pidfd",          "timerfd",
         "shm",        "evdev",       "perms",        "drm",            "viewmounts",
         "drm_atomic", "protect",     "binds",        "paths",          "threadfs",
-        "opath",
+        "opath",      "pivots",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);

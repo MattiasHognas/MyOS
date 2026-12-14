@@ -2321,6 +2321,49 @@ in-kernel suite's deepest stack is 11304 bytes (11880 while growing),
 16 less than before: `/proc/self/mountinfo`'s text is on that path, and
 holds its view in the structure it had.
 
+`pivot_root` for every process of the mount table (2026-12-14;
+[decisions](decisions.md#after-010)): a pivot gives the other processes
+of its table their views, so a walk that began with the old root can
+come out with nothing once the old root's mounts have left, and is made
+again. That is asked where a walk failed, and where a walk in a view
+ended in no mount (`syscall.zig`'s `Reach.atEnd`, in the place of the
+last look at the view's paths); a process with no view, as the
+benchmark is, is asked nothing. The tree before (e7468e0) and the
+change booted in turn, `tools/bench/run.sh --myos-only --only native_`,
+nine boots a side, the first of each left out, the vCPUs on four cores
+of their own (8 to 11) and QEMU's other threads on a fifth; median ns of
+eight (lowest–highest), before → after:
+
+| Benchmark | Copies | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| `native_stat` | 1 | 352 (349–362) | 345 (336–459) | -2.1% |
+| `native_stat` | 2 | 371 (366–384) | 363 (361–371) | -2.3% |
+| `native_stat` | 4 | 396 (390–407) | 388 (387–405) | -2.1% |
+| `native_lookup` | 1 | 399 (392–430) | 396 (387–412) | -0.6% |
+| `native_lookup` | 2 | 383 (379–400) | 378 (375–383) | -1.4% |
+| `native_lookup` | 4 | 397 (390–434) | 387 (384–393) | -2.6% |
+| `native_tree_walk` | 1 | 322 (320–459) | 322 (320–327) | +0.1% |
+| `native_stat_up` | 1 | 299 (295–456) | 298 (296–301) | -0.3% |
+| `native_create` | 1 | 3800 (3767–3910) | 3775 (3734–4185) | -0.7% |
+| `native_unlink` | 1 | 2036 (1971–2091) | 2042 (1974–2378) | +0.3% |
+| `native_rename` | 1 | 3223 (3189–3300) | 3236 (3214–3690) | +0.4% |
+
+Nothing is slower; the 2% the other way I read as where the code came
+to lie (a walk of a process without a view runs one call less, the
+look at no view's paths, a few instructions). The
+first form of the change asked every walk on its way out, one test of
+where it had ended (`fromWalk`, `fromWalkInto`: a compare and a branch
+never taken in the benchmark, shown so by a build that panics there):
+the same nine boots a side gave `native_stat` 351 → 361, 369 → 379, 390
+→ 404 (+2.7%, +2.7%, +3.6%) and `native_stat_up` 296 → 307 (+3.5%),
+`native_lookup` and `native_tree_walk` within 1%; with what it calls out
+of line 352 → 357, 367 → 375, 391 → 400 and 295 → 307; with it asked
+of a failed walk only, five boots of `--only native_stat` a side,
+351 → 345 and 302 → 301. So it was that test, in that function, and
+it is not there now. No field was added to a thread's or a process's
+structure; a view has two flags more. The in-kernel suite's deepest
+stack is 11304 bytes (11880 while growing), as it was.
+
 ## The framebuffer, write-combining
 
 Since 2026-12-13 the kernel maps the framebuffer write-combining through

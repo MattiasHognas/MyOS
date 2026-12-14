@@ -47,6 +47,21 @@
 //! (`parent`), so that a thread still looking at the old one in the
 //! middle of a system call is safe without a lock (and so is a table an
 //! ancestor owns): views go when the process does.
+//!
+//! So a root is never changed in a view either: `pivot_root`, which on
+//! Linux gives every process of the mount namespace the new root, changes
+//! the caller's table where it is (a table that is a view's own; the
+//! machine's is never pivoted: the caller gets a copy first) and gives
+//! each process and thread that sees that table, and had the old root, a
+//! view made from its own with the new one (`pivoted`,
+//! `process.pivotBegin`). Such a view is in the table as the one it was
+//! made from was (`View.member`): what its processes mount later is the
+//! table's, seen by the others.
+//!
+//! What gives a process a view made from the one it had, and what copies
+//! a table, is one at a time with a `pivot_root` (`gate`): a pivot makes
+//! the views of all the table's processes first, then changes the table,
+//! then puts them in, and nothing it has not seen may come between.
 
 const std = @import("std");
 
@@ -54,6 +69,16 @@ const heap = @import("heap.zig");
 const vfs = @import("vfs.zig");
 const mounttable = vfs.mounttable;
 const viewids = @import("viewids.zig");
+const Mutex = @import("sync/mutex.zig").Mutex;
+
+/// Held by a `pivot_root` from before it looks at the views of its
+/// table's processes until each has its new one, and by whatever would
+/// change what it looked at: a process given a view made from the one it
+/// had (a narrowing, `chroot`: `process.swapView`, `process.narrowAll`),
+/// and a table copied (`unshared`, `ownTable`). May be slept on: taken
+/// with no other lock held, before the process tree's.
+pub var gate: Mutex = .{};
+
 /// A pair of `myos_view_move`: a path shown, and the path it is.
 pub const Move = struct {
     shown: []const u8,
@@ -75,12 +100,22 @@ pub const View = struct {
     /// `parent` or its own (`root_storage`).
     root: []const u8 = "",
     root_storage: []u8 = &.{},
-    /// The root a `pivot_root` took the place of is still mounted on
-    /// top of this one, at the same place (`pivot_root(".", ".")`),
-    /// until an `umount2` takes it away (`takeStacked`). Nothing is
-    /// seen of it: a walk from the root does not go into what is
-    /// mounted on the root itself, as on Linux.
+    /// Of the view whose table it is (`owner`): the root a `pivot_root`
+    /// of the table took the place of is still mounted on top of the
+    /// new one, at the same place (`pivot_root(".", ".")`), until an
+    /// `umount2` by one of the table's processes that got that root
+    /// (`under_old`) takes it away (`takeStacked`). Nothing is seen of
+    /// it: a walk from the root does not go into what is mounted on the
+    /// root itself, as on Linux.
     stacked: std.atomic.Value(bool) = .init(false),
+    /// Its root is one a `pivot_root(".", ".")` of the table it sees
+    /// gave it (`pivoted`): the root `stacked` is about.
+    under_old: bool = false,
+    /// It is in the table it sees as the view it was made from was, which
+    /// was the table's own or in it so (`pivoted`): what its processes
+    /// mount, unmount and pivot changes that table, with no copy made
+    /// (`ownTable`).
+    member: bool = false,
     /// The view it narrowed, kept while this one is (see the top).
     parent: ?*View = null,
     /// What `prefixes` is kept in; empty for a view that has its
@@ -286,11 +321,21 @@ pub fn narrowIds(old: ?*View, users: []const u32, groups: []const u32, now: view
 /// with `strict`, `error.Wider` if `old` does not reach all of the root
 /// (`myos_view_move`; `chroot` and `pivot_root` keep what they can). A
 /// view of its own, narrowed from `old` (for `reaches`), and keeps
-/// `old`. With `own_table`, its mount table is its own from the start, a
-/// copy of the one `old` saw (`pivot_root`, which changed that one for
-/// it); with `stacked`, the root it took the place of is still on top
-/// of it (`View.stacked`).
-pub fn rooted(old: ?*View, root: []const u8, strict: bool, own_table: bool, stacked: bool) Error!*View {
+/// `old`. It sees the table `old` saw.
+pub fn rooted(old: ?*View, root: []const u8, strict: bool) Error!*View {
+    return rootedAs(old, root, strict, false, false);
+}
+
+/// The view a process with the view `old` gets when the table `old` sees
+/// is pivoted to `root` and its root was the old one (`pivot_root`):
+/// `rooted`, in the table as `old` was (`View.member`); with `stacked`
+/// (`pivot_root(".", ".")`), the root it took the place of is still on
+/// top of it (`View.under_old`).
+pub fn pivoted(old: *View, root: []const u8, stacked: bool) Error!*View {
+    return rootedAs(old, root, false, inOwn(old), stacked);
+}
+
+fn rootedAs(old: ?*View, root: []const u8, strict: bool, member: bool, under_old: bool) Error!*View {
     if (strict and !covers(old, root)) return error.Wider;
     const old_paths: []const []const u8 = if (old) |o| o.prefixes else &everything;
     // What it reaches, as slices of `old`'s paths and the root first.
@@ -323,10 +368,10 @@ pub fn rooted(old: ?*View, root: []const u8, strict: bool, own_table: bool, stac
         .root = root_storage,
         .root_storage = root_storage,
         .nosuid = noSuid(old),
+        .under_old = under_old,
+        .member = member,
     };
-    v.stacked = .init(stacked);
     v.owner = .init(ownerOf(old));
-    if (own_table) ownTable(v);
     return v;
 }
 
@@ -397,29 +442,42 @@ pub fn realOf(v: ?*const View, shown: []const u8, out: []u8) ?[]const u8 {
 }
 
 /// Whether the root `v` took the place of is still mounted on top of it
-/// (`View.stacked`).
+/// (`View.stacked`, of the table `v` sees).
 pub fn isStacked(v: ?*const View) bool {
     const view = v orelse return false;
-    return view.stacked.load(.acquire);
+    if (!view.under_old) return false;
+    const o = view.owner.load(.acquire) orelse return false;
+    return o.stacked.load(.acquire);
 }
 
-/// That root taken away (`umount2`): false if another took it first, or
-/// there is none.
+/// That root taken away (`umount2`), for every process of the table:
+/// false if another took it first, or there is none.
 pub fn takeStacked(v: ?*View) bool {
     const view = v orelse return false;
-    return view.stacked.swap(false, .acq_rel);
+    if (!view.under_old) return false;
+    const o = view.owner.load(.acquire) orelse return false;
+    return o.stacked.swap(false, .acq_rel);
 }
 
-/// `v` was left by a process for a view made from it with a table of its
-/// own (`pivot_root`): if no process and no other view has `v` any more
-/// (only the new view keeps it, as the one it was made from), its own
-/// table is given up now, so that a mount only it still held goes when
-/// the new view lets go of it, not when the new view ends.
-pub fn leftFor(v: ?*View, new: *const View) void {
-    const view = v orelse return;
-    if (new.parent != view or view.owner.load(.acquire) != view) return;
-    if (view.refs.load(.acquire) != 1) return;
-    if (view.table.counted) vfs.dropTable(&view.table);
+/// The table of `table` (`tableViewOf`) was pivoted: whether the old
+/// root is on top of the new one (`View.stacked`).
+pub fn setStacked(table: *View, stacked: bool) void {
+    table.stacked.store(stacked, .release);
+}
+
+/// Whether `v` changes the table it sees where it is: the table is its
+/// own, or it is in a view's as that view is (`View.member`). False for
+/// one that sees the machine's table, and for one made from the table's
+/// view otherwise (a narrowing, `chroot`), which gets a copy at its
+/// first change (`ownTable`).
+pub fn inOwn(v: *const View) bool {
+    const o = v.owner.load(.acquire) orelse return false;
+    return o == v or v.member;
+}
+
+/// The view whose table `v` sees (null: the machine's).
+pub fn tableViewOf(v: *const View) ?*View {
+    return v.owner.load(.acquire);
 }
 
 /// Whether set-user-ID and set-group-ID bits count for nothing in a
@@ -496,15 +554,32 @@ pub fn unshared(old: ?*View) error{OutOfMemory}!*View {
     if (old) |o| retain(o);
     v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old), .plain = true };
     v.owner = .init(ownerOf(old));
-    ownTable(v);
+    // (Not beside a `pivot_root` of the table copied: before it or
+    // after, and after it whoever gives the view to a process finds that
+    // `old` is that process's no more, and makes it again.)
+    gate.lock();
+    defer gate.unlock();
+    copyTable(v);
     return v;
 }
 
 /// Give `v` a mount table of its own, a copy of the one it sees now, if
-/// it has none: before a process in it mounts or unmounts, so that what
-/// it changes is seen in `v` alone (and in views made from `v` after).
+/// it has none and is not in a view's as that view is (`inOwn`): before
+/// a process in it mounts or unmounts, so that what it changes is seen in
+/// `v` alone (and in views made from `v` after).
 pub fn ownTable(v: *View) void {
-    if (v.owner.load(.acquire) == v) return;
+    if (inOwn(v)) return;
+    gate.lock();
+    defer gate.unlock();
+    copyTable(v);
+}
+
+/// `ownTable`'s copy, with `gate` held.
+fn copyTable(v: *View) void {
+    const from = v.owner.load(.acquire);
+    if (from == v) return;
+    // (The old root on top of its root is on top of it in the copy.)
+    if (from) |o| v.stacked.store(v.under_old and o.stacked.load(.acquire), .release);
     _ = vfs.copyTable(tableOf(v), &v.table);
     v.owner.store(v, .release);
 }

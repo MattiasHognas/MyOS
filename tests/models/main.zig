@@ -1,6 +1,6 @@
 //! Model checks of the kernel's blocking protocols for several CPUs.
 //!
-//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`, `names_grace.zig`, `mount_pin.zig`, `attrs_kept.zig`) describes a
+//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`, `names_grace.zig`, `mount_pin.zig`, `attrs_kept.zig`, `pivot.zig`) describes a
 //! protocol as `docs/locking.md` says it works, and is checked here in
 //! every order its steps can happen (`tools/modelcheck`). Each rule the
 //! protocol depends on can be switched off, and for each there is a test
@@ -21,6 +21,7 @@ const rwlock = @import("rwlock.zig");
 const names_grace = @import("names_grace.zig");
 const mount_pin = @import("mount_pin.zig");
 const attrs_kept = @import("attrs_kept.zig");
+const pivot = @import("pivot.zig");
 
 /// More than any model here needs; reaching it means a model grew by mistake.
 const max_states = 2_000_000;
@@ -199,4 +200,25 @@ test "directories' bits kept: a change made before the count goes up is not seen
 
 test "directories' bits kept: writers that do not take turns leave one walk's bits with another's owner" {
     try expectOutcome(attrs_kept.Model(.{ .writers_take_turns = false }), .invariant);
+}
+
+test "pivot_root for a table's processes: every process and a child made meanwhile get the new root, and no walk finds nothing" {
+    try expectOutcome(pivot.Model(.{}), null);
+}
+
+test "pivot_root for a table's processes: a narrowing that does not wait for the pivot leaves its process the old root" {
+    // (Its walks find nothing either, the shorter way to see it.)
+    try expectOutcome(pivot.Model(.{ .narrowing_gated = false }), .invariant);
+}
+
+test "pivot_root for a table's processes: a child given the view read when its fork began keeps the old root" {
+    try expectViolation(pivot.Model(.{ .fork_looks_again = false }), "a child made beside the pivot kept the old root");
+}
+
+test "pivot_root for a table's processes: a walk by the old root that is not made again finds nothing once its mounts left" {
+    try expectViolation(pivot.Model(.{ .walk_again = false }), "a walk found nothing where both roots have the name");
+}
+
+test "pivot_root for a table's processes: the old root's mounts taken out before the processes have their views, a walk finds nothing" {
+    try expectViolation(pivot.Model(.{ .leave_last = false }), "a walk found nothing where both roots have the name");
 }

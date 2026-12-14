@@ -718,7 +718,8 @@ each descriptor carries what may be done with it, and a socket carries
 its network grant. Denials are errors, never a signal. A view also has
 a root and a mount table: `chroot` makes a directory the root, as
 Linux's (the process's root, no mount), `pivot_root` makes a mount the
-root and puts the old root's mounts below it, with Linux's rules, and
+root and puts the old root's mounts below it, with Linux's rules and
+for every process of the table that had the old root, and
 what is seen elsewhere than where it is is a mount in the view's table
 (`mount` with `MS_BIND`, a `tmpfs` of its own). Paths are made plain and
 links read from the root, the kernel keeps the paths they are, and what

@@ -4534,14 +4534,14 @@ test "pivot_root: Linux's rules; the old root and its mounts at put_old until de
     binds_table = &a;
 
     // A new root in the mount the root is in: busy, mount point or not.
-    try expectError(error.Busy, vfs.pivot(gpa, "/", "/plain", "/plain/old"));
+    try expectError(error.Busy, vfs.pivot(gpa, "/", "/plain", "/plain/old", false));
     try vfs.bind(gpa, "/new", "/new", false);
     // `put_old` in the root's mount; a new root that is no mount point; a
     // root now that is none; a `put_old` that is not below the new root.
-    try expectError(error.Busy, vfs.pivot(gpa, "/", "/new", "/other"));
-    try expectError(error.Invalid, vfs.pivot(gpa, "/", "/new/sub", "/new/sub"));
-    try expectError(error.Invalid, vfs.pivot(gpa, "/plain", "/new", "/new/old"));
-    try expectError(error.Invalid, vfs.pivot(gpa, "/", "/new", "/vol"));
+    try expectError(error.Busy, vfs.pivot(gpa, "/", "/new", "/other", false));
+    try expectError(error.Invalid, vfs.pivot(gpa, "/", "/new/sub", "/new/sub", false));
+    try expectError(error.Invalid, vfs.pivot(gpa, "/plain", "/new", "/new/old", false));
+    try expectError(error.Invalid, vfs.pivot(gpa, "/", "/new", "/vol", false));
     // (None of them changed anything.)
     {
         const roots = try rootsOf(&a);
@@ -4551,7 +4551,7 @@ test "pivot_root: Linux's rules; the old root and its mounts at put_old until de
 
     // The old root, with the volume mounted in it, is at `put_old`; the
     // root's own mount and the volume's are out of the table.
-    try vfs.pivot(gpa, "/", "/new", "/new/old");
+    try vfs.pivot(gpa, "/", "/new", "/new/old", false);
     try expect(kindAt("/new/in") == .file and kindAt("/new/old/outside") == .file and kindAt("/new/old/vol/f") == .file);
     try expect(kindAt("/new/old/new/in") == .file); // what is under the new root's mount, through the old root
     try expect(kindAt("/outside") != .file and kindAt("/vol/f") != .file and vfs.lookup("/outside") == null);
@@ -4599,7 +4599,7 @@ test "pivot_root: Linux's rules; the old root and its mounts at put_old until de
     try expect(vfs.copyTable(vfs.machineTable(), &b));
     binds_table = &b;
     try vfs.bind(gpa, "/new", "/new", false);
-    try vfs.pivot(gpa, "/", "/new", "/new");
+    try vfs.pivot(gpa, "/", "/new", "/new", false);
     {
         const roots = try rootsOf(&b);
         defer gpa.free(roots);
@@ -4607,11 +4607,34 @@ test "pivot_root: Linux's rules; the old root and its mounts at put_old until de
     }
     try expectEqual(before + 2, vfs.slotsInUse());
 
+    // A root that is a directory below another process's root (a mount
+    // at `/new`, pivoted to one at `/new/sub`): with a process of the
+    // table outside it, the mounts that are not the old root's stay; with
+    // none, they leave as the old root's do.
+    var c: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &c));
+    var d: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &d));
+    for ([_]*vfs.mounttable.Table{ &c, &d }) |t| {
+        binds_table = t;
+        try vfs.bind(gpa, "/new", "/new", false);
+        try vfs.bind(gpa, "/new/sub", "/new/sub", false);
+        try vfs.pivot(gpa, "/new", "/new/sub", "/new/sub/t", t == &c);
+        try expect(kindAt("/new/sub/t/in") == .file);
+        try expect((kindAt("/outside") == .file) == (t == &c));
+        try expect((kindAt("/vol/f") == .file) == (t == &c));
+        const roots = try rootsOf(t);
+        defer gpa.free(roots);
+        try expectEqualStrings(if (t == &c) "/=/;/vol=/;/new/sub=/new/sub;/new/sub/t=/new;" else "/new/sub=/new/sub;/new/sub/t=/new;", roots);
+    }
+
     // The tables gone: nothing of theirs is left, and the machine's is
     // as it was.
     binds_table = vfs.machineTable();
     vfs.dropTable(&a);
     vfs.dropTable(&b);
+    vfs.dropTable(&c);
+    vfs.dropTable(&d);
     while (vfs.reapGone() != 0) {}
     try expectEqual(before, vfs.slotsInUse());
     try expect(kindAt("/vol/f") == .file and kindAt("/new/in") == .file);

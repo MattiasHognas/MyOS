@@ -2111,7 +2111,7 @@ fn setParentLocked(child: *Process, parent: ?*Process) void {
 /// `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID`
 /// work as for threads. `exit_signal` goes to this process when the
 /// child ends. Returns the child's process ID.
-pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signal: u32) error{ OutOfMemory, Fault, BadAddress, TooManyProcesses, Interrupted }!usize {
+pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signal: u32) error{ OutOfMemory, Fault, BadAddress, TooManyProcesses, Interrupted, ViewChanged }!usize {
     const me = thread.current();
     const parent = me.process.?;
     if (args.flags & CLONE.SETTLS != 0 and args.tls >= vmm.USER_END) return error.BadAddress;
@@ -2133,7 +2133,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     const fds = try copyDescriptors(parent, args.pidfd_file);
     const files = fds.files;
     const cloexec = fds.cloexec;
-    const cwd = fds.cwd;
+    var cwd = fds.cwd; // (another, if the parent's is by the time the child is one of the processes)
     errdefer vfs.dirs.release(cwd);
     errdefer heap.allocator.free(cloexec);
     errdefer heap.allocator.free(files);
@@ -2141,6 +2141,11 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     errdefer if (!files_given) for (files) |slot| if (slot) |of| open_file.unref(of);
 
     initChild(child, parent, root, name, pages, exit_signal, args.flags & CLONE.VFORK != 0, &mem);
+    // What it holds of its parent's, given back if it is not to be.
+    errdefer {
+        if (child.view) |v| kview.release(v);
+        if (child.net) |g| releaseNetGrant(g);
+    }
     // A view made for it in place of its parent's (`CLONE_NEWNS`).
     if (args.view) |own| {
         if (child.view) |v| kview.release(v);
@@ -2191,9 +2196,17 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
         return error.OutOfMemory;
     };
 
+    var stale: StaleFs = .{};
+    var view_changed = false;
     const charged = blk: {
         const held = tree_lock.acquire();
         defer tree_lock.release(held);
+        // From here it is one of the processes a `pivot_root` of its
+        // table finds: with what its parent sees the filesystem by now.
+        if (!forkFsStands(parent, me, child, args.view, &stale)) {
+            view_changed = true;
+            break :blk false;
+        }
         chargeDescendant(parent) catch break :blk false;
         linkChild(child);
         registerLocked(child);
@@ -2216,12 +2229,17 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
         thread.start(t);
         break :blk true;
     };
+    if (stale.view) |v| kview.release(v);
+    if (stale.cwd) |d| {
+        vfs.dirs.release(d);
+        cwd = child.cwd.?;
+    }
     if (!charged) {
         // Freed outside the tree lock; the rest goes with the errdefers.
         filemap.forgetProcess(child);
         heap.allocator.destroy(start_frame);
         thread.discard(t);
-        return error.TooManyProcesses;
+        return if (view_changed) error.ViewChanged else error.TooManyProcesses;
     }
 
     if (child.vfork_pending) waitForVfork(child);
@@ -2475,8 +2493,16 @@ fn closeFiles(p: *Process) void {
     p.files = &.{};
     heap.allocator.free(p.fd_info);
     p.fd_info = &.{};
-    if (p.cwd) |d| vfs.dirs.release(d);
-    p.cwd = null;
+    // (Taken out under the lock: a `pivot_root` of its table, and
+    // `/proc`, look at another process's.)
+    const cwd = blk: {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        const d = p.cwd;
+        p.cwd = null;
+        break :blk d;
+    };
+    if (cwd) |d| vfs.dirs.release(d);
 }
 
 /// Make the descriptor table of `p` at least `slots` long (at most
@@ -2741,6 +2767,40 @@ fn fsStands(p: *Process, me: *const thread.Thread, o: *const ThreadFs, args: *co
     return from == viewSlot(p, me).*;
 }
 
+/// What `forkFsStands` took out of a child, to be let go of with no lock
+/// held.
+const StaleFs = struct { view: ?*kview.View = null, cwd: ?*vfs.Dir = null };
+
+/// `forkProcess`'s look, as `child` becomes one of the processes, at what
+/// it was given to see the filesystem by: the view and the working
+/// directory of the forking thread `me` as they were when it began. If
+/// they are others now (a `pivot_root` of the table gave every process
+/// of it a new root meanwhile, and did not find the child; or another
+/// thread narrowed the view), the child gets those, as if it had been
+/// made after. A view made for it (`made`: `CLONE_NEWNS`, a copy of the
+/// table) cannot be put right so: false if the view it was made from is
+/// not its parent's any more, and the caller makes it again. Tree lock
+/// held, so nothing falls between this and its being found.
+noinline fn forkFsStands(parent: *Process, me: *const thread.Thread, child: *Process, made: ?*kview.View, stale: *StaleFs) bool {
+    const held = parent.files_lock.acquire();
+    defer parent.files_lock.release(held);
+    const now = viewSlot(parent, me).*;
+    if (made) |m| {
+        if (m.parent != now) return false;
+    } else if (child.view != now) {
+        stale.view = child.view;
+        if (now) |v| kview.retain(v);
+        child.view = now;
+    }
+    // (Its directory with its view: a pivot changes both at once.)
+    const cwd = cwdSlot(parent).*.?;
+    if (child.cwd != cwd) {
+        stale.cwd = child.cwd;
+        child.cwd = vfs.dirs.retain(cwd);
+    }
+    return true;
+}
+
 /// `unshare` with `CLONE_FS`, and with `table` `CLONE_NEWNS` (which
 /// implies it, as on Linux): the calling thread, of `p`, sees the
 /// filesystem by a view, a working directory and a mask no other thread
@@ -2891,8 +2951,11 @@ fn commitOwn(p: *Process) void {
 }
 
 /// Narrow the view of `p` and each view a thread of it has for itself
-/// with `make`, all of them or, on an error, none.
+/// with `make`, all of them or, on an error, none. Not beside a
+/// `pivot_root` (`view.gate`).
 fn narrowAll(p: *Process, ctx: anytype, comptime E: type, comptime make: fn (@TypeOf(ctx), ?*kview.View) E!*kview.View) E!void {
+    kview.gate.lock();
+    defer kview.gate.unlock();
     const tree = tree_lock.acquire();
     defer tree_lock.release(tree);
     const held = p.files_lock.acquire();
@@ -3058,6 +3121,8 @@ pub fn viewAllowsOwner(uid: ?u32, gid: ?u32) bool {
 pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32, nosuid: bool) kview.IdsError!void {
     const racing = build_options.is_test and execRaceNarrowing(p);
     defer if (racing) force_exec_race.store(3, .release);
+    kview.gate.lock(); // as `narrowAll`
+    defer kview.gate.unlock();
     const tree = tree_lock.acquire();
     defer tree_lock.release(tree);
     const held = p.files_lock.acquire();
@@ -3138,10 +3203,13 @@ pub fn setView(p: *Process, paths: []const []const u8, nosuid: bool) kview.Error
 /// filesystem as it does (all of them, unless it has its own: `ThreadFs`),
 /// the view `new`, made from `old` (`view.rooted`, `view.unshared`), if
 /// `old` is still its view; false, and `new` let go of, if another thread
-/// changed it meanwhile (the caller makes it again from the one there
-/// now).
+/// changed it meanwhile, or a `pivot_root` of its table did (the caller
+/// makes it again from the one there now). Not beside a `pivot_root`
+/// (`view.gate`).
 pub fn swapView(p: *Process, old: ?*kview.View, new: *kview.View) bool {
     const swapped = blk: {
+        kview.gate.lock();
+        defer kview.gate.unlock();
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
         // (Its own, where the caller is a thread of `p` that has one.)
@@ -3158,6 +3226,206 @@ pub fn swapView(p: *Process, old: ?*kview.View, new: *kview.View) bool {
     }
     if (old) |o| kview.release(o);
     return true;
+}
+
+/// A `pivot_root` of a table, from before it is changed until every
+/// process of it has its root (`pivotBegin`, `pivotEnd`).
+pub const Pivot = struct {
+    /// The view whose table it is.
+    table: *kview.View,
+    /// The root the caller had, and the one it gets (the paths they are).
+    top: []const u8,
+    new: []const u8,
+    /// A process of the table has a root that is not at or below `top`
+    /// (`vfs.pivot`'s `outside`).
+    outside: bool = false,
+    /// Each view of the table a process or a thread has whose root is
+    /// `top`, held, and the view made from it with the new root.
+    pairs: []Pair = &.{},
+    len: usize = 0,
+    /// The new root, held: the working directory of whoever worked in
+    /// the old one.
+    cwd: *vfs.Dir,
+    /// Working directories taken out, to be let go of with no lock held.
+    left: [16]*vfs.Dir = undefined,
+    left_len: usize = 0,
+
+    const Pair = struct { old: *kview.View, new: ?*kview.View = null };
+
+    fn find(pv: *const Pivot, v: *const kview.View) ?*kview.View {
+        for (pv.pairs[0..pv.len]) |*one| {
+            if (one.old == v) return one.new;
+        }
+        return null;
+    }
+
+    fn has(pv: *const Pivot, v: *const kview.View) bool {
+        for (pv.pairs[0..pv.len]) |*one| {
+            if (one.old == v) return true;
+        }
+        return false;
+    }
+};
+
+pub const PivotError = error{
+    OutOfMemory,
+    /// The caller's table is not one it changes where it is (the
+    /// machine's, or that of the view its own was made from): it is to
+    /// get its own first (`view.unshared`).
+    NotOwn,
+    /// The caller's root is not `top` any more.
+    Changed,
+};
+
+/// What a thread of a process sees the filesystem by, as `pivotEach`
+/// gives it: where its view and its working directory are kept.
+const FsSlot = struct { view: *?*kview.View, cwd: *?*vfs.Dir };
+
+/// `f` for the process's own of every process and for each thread's own
+/// (`ThreadFs`; one that threads share once for each of them), under the
+/// tree lock and the process's `files_lock`, until it says false; whether
+/// it never did.
+fn pivotEach(pv: *Pivot, comptime f: fn (pv: *Pivot, slot: FsSlot) bool) bool {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        if (!f(pv, .{ .view = &p.view, .cwd = &p.cwd })) return false;
+        var t = p.thread_list;
+        while (t) |one| : (t = one.proc_next) {
+            const o = one.own_fs orelse continue;
+            if (!f(pv, .{ .view = &o.view, .cwd = &o.cwd })) return false;
+        }
+    }
+    return true;
+}
+
+/// The view in `slot`, if it sees the table `pv` pivots.
+fn pivotSees(pv: *const Pivot, slot: FsSlot) ?*kview.View {
+    const v = slot.view.* orelse return null;
+    return if (kview.tableViewOf(v) == pv.table) v else null;
+}
+
+/// `pivotBegin`'s look at one holder: its view among `pv.pairs` if its
+/// root is the old one; false if there is no room for it.
+fn pivotNote(pv: *Pivot, slot: FsSlot) bool {
+    const v = pivotSees(pv, slot) orelse return true;
+    const root = kview.rootOf(v);
+    if (!std.mem.eql(u8, root, pv.top)) {
+        if (!kview.within(root, pv.top)) pv.outside = true;
+        return true;
+    }
+    if (pv.has(v)) return true;
+    if (pv.len == pv.pairs.len) return false;
+    kview.retain(v);
+    pv.pairs[pv.len] = .{ .old = v };
+    pv.len += 1;
+    return true;
+}
+
+/// Whether the working directory `d` is the directory `top`.
+fn dirIs(d: *const vfs.Dir, top: []const u8) bool {
+    while (true) {
+        const s = vfs.dirs.seen();
+        const is = std.mem.eql(u8, vfs.dirs.textOf(d), top) and !vfs.dirs.isGone(d) and !vfs.dirs.isOutside(d);
+        if (vfs.dirs.still(s)) return is;
+    }
+}
+
+/// `pivotEnd`'s change of one holder: the view made for the one it has,
+/// and the new root for a working directory that was the old one (the
+/// two apart, as Linux's `chroot_fs_refs`); false, with nothing changed,
+/// if there is no room to keep the directory it leaves.
+fn pivotPut(pv: *Pivot, slot: FsSlot) bool {
+    const v = pivotSees(pv, slot) orelse return true;
+    if (slot.cwd.*) |d| if (d != pv.cwd and dirIs(d, pv.top)) {
+        if (pv.left_len == pv.left.len) return false;
+        pv.left[pv.left_len] = d;
+        pv.left_len += 1;
+        slot.cwd.* = vfs.dirs.retain(pv.cwd);
+    };
+    const new = pv.find(v) orelse return true;
+    kview.retain(new);
+    // As `setView`: the old one stays, kept by the new.
+    @atomicStore(?*kview.View, slot.view, new, .release);
+    kview.release(v);
+    return true;
+}
+
+/// The first half of `pivot_root` by a thread of `p`, whose root is
+/// `top`, to the mount at `new` (`stacked`: with the old root on top of
+/// it): for every process and thread that sees the caller's table and has
+/// the root `top`, a view with the new root is made from its own
+/// (`view.pivoted`), and the new root is held for those that work in the
+/// old one. Nothing is changed yet: the caller mounts the old root at
+/// `put_old` (`vfs.pivotBind`) and then calls `pivotEnd`, which
+/// puts the views in and takes the old root's mounts out of the table,
+/// or lets the views go if that mount could not be made.
+/// `view.gate` is held from here to there, so no process of the table
+/// gets a view this did not see; processes made and ended meanwhile are
+/// found by `pivotEnd` as they are then (a child has its parent's view,
+/// `forkProcess`).
+pub noinline fn pivotBegin(p: *Process, top: []const u8, new: []const u8, stacked: bool) PivotError!*Pivot {
+    kview.gate.lock();
+    errdefer kview.gate.unlock();
+    const mine = viewOf(p) orelse return error.NotOwn;
+    if (!kview.inOwn(mine)) return error.NotOwn;
+    if (!std.mem.eql(u8, kview.rootOf(mine), top)) return error.Changed;
+    const cwd = vfs.holdDirAt(new) orelse return error.OutOfMemory;
+    errdefer vfs.dirs.release(cwd);
+    const pv = try heap.allocator.create(Pivot);
+    pv.* = .{ .table = kview.tableViewOf(mine).?, .top = top, .new = new, .cwd = cwd };
+    errdefer pivotFree(pv);
+    // (No view of the table comes to be while the gate is held: the
+    // room asked for is found enough the next time round.)
+    while (!pivotEach(pv, pivotNote)) {
+        const more = try heap.allocator.alloc(Pivot.Pair, pv.pairs.len + 8);
+        @memcpy(more[0..pv.len], pv.pairs[0..pv.len]);
+        heap.allocator.free(pv.pairs);
+        pv.pairs = more;
+    }
+    for (pv.pairs[0..pv.len]) |*one| {
+        one.new = kview.pivoted(one.old, new, stacked) catch return error.OutOfMemory;
+    }
+    return pv;
+}
+
+/// The views `pv` holds let go of, and `pv` (not its directory).
+fn pivotFree(pv: *Pivot) void {
+    for (pv.pairs[0..pv.len]) |one| {
+        // (The new one first: it keeps the old.)
+        if (one.new) |n| kview.release(n);
+        kview.release(one.old);
+    }
+    heap.allocator.free(pv.pairs);
+    heap.allocator.destroy(pv);
+}
+
+/// The second half of `pivot_root` (`pivotBegin`). With `done`, the old
+/// root has been mounted at `put_old` (`vfs.pivotBind`): every process
+/// and thread that sees the table and has one of the views `pv` holds
+/// gets the view made from it, and the new root for its working
+/// directory if that was the old root; then the mounts no root reaches
+/// any more leave the table (`vfs.pivotLeave`, on the caller's table).
+/// Without, nothing is changed. Either way `pv` is no more.
+pub noinline fn pivotEnd(pv: *Pivot, done: bool, stacked: bool) void {
+    if (done) {
+        kview.setStacked(pv.table, stacked);
+        while (true) {
+            const all = pivotEach(pv, pivotPut);
+            // The directories left, with no lock held (`dirs.release`
+            // may sleep).
+            for (pv.left[0..pv.left_len]) |d| vfs.dirs.release(d);
+            pv.left_len = 0;
+            if (all) break;
+        }
+        vfs.pivotLeave(pv.top, pv.new, pv.outside);
+    }
+    vfs.dirs.release(pv.cwd);
+    pivotFree(pv);
+    kview.gate.unlock();
 }
 
 /// Narrow `p`'s network grant to `rules`: `error.Wider` if that would

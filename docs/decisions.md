@@ -1452,14 +1452,60 @@ A decision that is changed is changed here too, with the date and why.
     name) is the path it is, and all of them would have had to change
     meaning at a pivot, in every process of the table; and a moved
     mount is a slot more for each of the old root's mounts either way.
-    The cost: the root is the view's, so a pivot acts on the caller
-    alone, as `unshare(CLONE_NEWNS)` before it would make it (VIEW-49).
+    The cost: the root is the view's, and a view is never changed, so
+    a pivot has to give a view to every process it is for (below).
+  - **`pivot_root` is for every process of the table** (2026-12-14;
+    before it the caller alone, in a table of its own): as Linux's
+    `chroot_fs_refs`, every process, and every thread with a view of
+    its own, that sees the caller's table and has the caller's root
+    gets the new root, and the new root for its working directory if
+    that was the old root; one with another root keeps it, one in
+    another table is not looked at. A view is not changed for it: each
+    gets a view made from its own with the new root (`view.pivoted`),
+    which is in the table as the one before it was (`View.member`:
+    what it mounts later is the table's, no copy). In order
+    (`process.pivotBegin`, `vfs.pivotBind`, `process.pivotEnd`): the
+    views are made, for the distinct views the table's holders have;
+    the old root is mounted at `put_old`, which can fail and changes
+    nothing a root sees; every holder gets its view under the
+    process-tree lock; the mounts no root reaches leave.
+    Between the first and the last a walk is right by either root.
+    Chosen over a root kept in the table and read by the walk: every
+    walk would read it, and the view's paths, shown paths and `..`
+    are computed from the view's root in a dozen places with no lock.
+    - **One at a time with what makes a view** (`view.gate`, a mutex
+      taken first): a narrowing, a `chroot`, a table copied. Else a
+      view could come between the pivot's look and its change and be
+      left with the old root. A child made meanwhile takes its
+      parent's view and directory as it joins the list of processes
+      (`forkProcess`), one with a table of its own is made again from
+      the view its parent has then.
+    - **A walk that began with the old root is made again** if it
+      found nothing and the caller's view is another by then
+      (`syscall.Path`): asked where a walk failed, and where it ended
+      in no mount in a view (`Reach.atEnd`): a walk of a process with
+      no view pays nothing for it, one in a view a test of where it
+      ended. (Asked of every walk on its way out at first, as one
+      test of where it ended: `native_stat_up` was 4% slower with
+      it, 12 ns, in every run, though the test was never true
+      there.)
+    - **Only a table that is the view's own is changed where it is**:
+      the machine's is never pivoted, and a view made from the
+      table's by a narrowing or a `chroot` changes a copy, as its
+      first mount would (VIEW-55). There is no `setns`: a process is
+      in a table by the view it has.
+    - Not as Linux: a working directory or a root elsewhere in the
+      old root, of a process other than the caller, is the path it
+      was and names nothing after (VIEW-50); a root above the pivoted
+      one (VIEW-56); `getcwd` and `execve` at the moment of another's
+      pivot (VIEW-57).
   - **`pivot_root(".", ".")` makes no mount**: Linux lays the old root
     over the new one, where no path from the root goes into it, until
     `umount2(".", MNT_DETACH)`. A table holds one mount at a path
     (VIEW-43), so the old root leaves the table at the pivot and the
-    view only keeps that one `umount2` of the root, or of a directory
-    of the old root held open, is to say yes (`view.View.stacked`;
+    table's view only keeps that one `umount2` of the root, or of a
+    directory of the old root held open, by whichever of its
+    processes asks first, is to say yes (`view.View.stacked`;
     VIEW-52).
   - **A path outside the root is "(unreachable)" and the path**, as
     Linux says it (`getcwd`, where C libraries make `ENOENT` of it);

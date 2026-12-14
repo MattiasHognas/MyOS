@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What is left before the stop: `pivot_root` for every process of the table, room on the kernel stack (VIEW-49, MEM-14)
+- What is left before the stop: room on the kernel stack (MEM-14)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
@@ -1528,7 +1528,7 @@ Next free id: MEM-15
 
 ## Views, rights and profiles
 
-Next free id: VIEW-55
+Next free id: VIEW-58
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1732,19 +1732,6 @@ Linux) or the view's (said in one place).
   needs this task.
   - When a program does it (a container runtime that binds its root
     onto itself where that root is a mount point already).
-- [ ] **VIEW-49 `pivot_root` for every process of the mount table**:
-  `pivot_root` gives the caller a view with the new root and a mount
-  table of its own (`syscall.zig`'s `pivotTo`, `vfs.pivot`); a process
-  that shared its table keeps the table as it was, and its own root.
-  Linux moves the mounts of the namespace and changes the root and the
-  working directory of every process in it that had the old root
-  (`chroot_fs_refs`). To do: the table changed in place where it is
-  the caller's own already, and the root kept with the table for the
-  processes whose root was the old one (and the threads that have a
-  view of their own, `process.ThreadFs`: each is a holder of a view as
-  a process is).
-  - When a runtime pivots for a process that is not its child (a helper
-    that joined the namespace with `setns`).
 - [ ] **VIEW-50 A directory held across `pivot_root` reaches its tree**:
   a directory of the old root held open across `pivot_root` (or the
   working directory, by `fchdir`) is said by its path as it was, which
@@ -1754,9 +1741,17 @@ Linux) or the view's (said in one place).
   root's mounts are no more: it names nothing, where Linux reaches
   the old tree through the directory for as long as it is held. The
   same for a directory held across `umount2` with `MNT_DETACH` of a
-  bind. To do: a held directory names its mount, not only its path.
+  bind, and for another process of the pivoted table that worked
+  elsewhere in the old root than at its top, or had a root of its own
+  there outside the new root (`chroot`): the caller's working
+  directory is moved below `put_old` (`syscall.zig`'s `pivotTo`), theirs
+  is the path it was, which names nothing once the old root's mounts
+  left the table, where on Linux each stays where it is, in the old
+  root at `put_old`. To do: a held directory names its mount, not only
+  its path.
   - When a runtime reads from the old root after its pivot (runc,
-    bwrap and systemd-nspawn only change to it and unmount).
+    bwrap and systemd-nspawn only change to it and unmount), or pivots
+    beside a process that works below the old root.
 - [ ] **VIEW-51 `chmod` and `chown` of a filesystem in memory's own
   directory**: the directory a `tmpfs` is mounted with has the bits and
   owner its `mode=`, `uid=` and `gid=` gave (`ramfs.zig`'s `root_mode`),
@@ -1768,10 +1763,10 @@ Linux) or the view's (said in one place).
     mount point).
 - [ ] **VIEW-52 The old root on top of the new one is no mount**: after
   `pivot_root(".", ".")` the old root is not in the table at all (the
-  view keeps that it is to be detached, `view.View.stacked`), so
-  `/proc/self/mountinfo` has one line for `/` where Linux has two until
-  the `umount2`, and the mounts of the old root are taken out of the
-  caller's table at the pivot, not at the `umount2`.
+  table's view keeps that it is to be detached, `view.View.stacked`),
+  so `/proc/self/mountinfo` has one line for `/` where Linux has two
+  until the `umount2`, and the mounts of the old root are taken out of
+  the table at the pivot, not at the `umount2`.
   - When a program looks between the two calls.
 - [ ] **VIEW-44 `MS_REMOUNT` of the filesystem: read-only and back, and
   its options**: `mount` with `MS_REMOUNT` and without `MS_BIND` sets
@@ -1855,6 +1850,44 @@ Linux) or the view's (said in one place).
   thread's own (`process.ThreadFs`).
   - When a program reads them (a container tool written in Go that
     looks at its mounts after `unshare` on a locked thread).
+- [ ] **VIEW-55 `pivot_root` of a table the caller's view does not
+  own**: a pivot changes the table where it is only if the table is the
+  caller's view's own (`unshare(CLONE_NEWNS)`, a first mount) or the
+  view was made by a pivot of it (`view.inOwn`). A caller that sees the
+  machine's table, or one whose view was made from the table's by a
+  narrowing or a `chroot`, pivots a copy (`view.unshared`), as its first
+  `mount` would be in a copy: the other processes of the table keep
+  the table and their root, where Linux changes them all. To do, if
+  wanted at all: the machine's table pivoted (an init that leaves an
+  initramfs does it on Linux; here the kernel mounts the root), and a
+  narrowed view's mounts and pivots in the table it was narrowed in.
+  - When a program pivots for others from such a view (none seen: the
+    container tools take a namespace first).
+- [ ] **VIEW-56 A root above the pivoted one sees the new root in the
+  old one's place**: a process of the table whose root is above the
+  caller's (the caller did `chroot` into a mount, another did not)
+  keeps its root, and the mounts outside the caller's old root stay
+  (`vfs.pivotLeave` with `outside`); the old root's mounts leave, and
+  the new root is seen from above where it was mounted, with the old
+  root below it at `put_old`. On Linux the new root's mount takes the
+  old one's place in its parent, so from above the old root's path
+  shows the new root. To do: the new root's mount bound at the old
+  root's path where a root above is left.
+  - When a program looks from above (a runtime that pivots inside a
+    `chroot` while its parent in the same namespace reads the tree).
+- [ ] **VIEW-57 `getcwd` and `execve` beside a `pivot_root` of another
+  process**: a call that began with the old root and finds nothing is
+  made again by the new one (`syscall.Path`, `Reach.atEnd`), but
+  `getcwd` reads the view and the working directory one after the
+  other, and beside a pivot can say the new directory by the old root
+  ("(unreachable)" and the path, once); and the walk `execve` makes for
+  the program, its interpreter and a script's (`process.zig`'s
+  `Following`) is not made again: `ENOENT` where the name is in both
+  roots. To do: the two read together (`viewHeldOf` with the
+  directory, under the descriptor table's lock), and the retry in
+  `execve`'s walk.
+  - When a program fails by it (it takes another process of the table
+    in a system call at the moment of the pivot).
 - [ ] **VIEW-36 `mprotect` adding `PROT_EXEC` to a file's mapping under
   a `noexec` mount**: `mmap` with `PROT_EXEC` of a file under a mount
   with `MS_NOEXEC` is `EPERM` (since 2026-12-14), but `mprotect` of a
