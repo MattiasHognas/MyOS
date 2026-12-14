@@ -40,9 +40,10 @@ needed*.
 - The desktop ISO (PROG-11)
 - Wi-Fi (HW-3)
 - The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
-- MyOS's own compositor (DESK-20, DESK-21, DESK-22)
 - A and B partitions for the system image (FS-3)
 - Hardening (HARD-6, HARD-1, HARD-2, HARD-3)
+- Decide where programs come from once Debian is gone (PROG-60)
+- MyOS's own compositor, if it is still wanted then (DESK-20, DESK-21, DESK-22)
 
 Beside these, whenever I am at the test machine: the test
 machine's network card, then the first boot on it, then MyOS
@@ -2313,7 +2314,7 @@ Next free id: HARD-8
 
 ## Programs and compatibility
 
-Next free id: PROG-60
+Next free id: PROG-61
 
 *Planned*
 
@@ -2423,6 +2424,20 @@ Next free id: PROG-60
     each tell its own state, name and CPU time, `/proc/<tid>` opens
     without being listed (as on Linux), and a ring-3 case sees a
     thread blocked in `futex` as `S`.
+
+- [ ] **PROG-60 Decide where programs come from once Debian is gone**:
+  a decision of mine, not work yet. What I want is no dependency on
+  another system, and still a place to get programs and desktops from.
+  The ways seen so far: packages as read-only images built in CI and
+  fetched, checked and mounted by `install` (a compositor and its
+  libraries built from source, programs published self-contained taken
+  as their projects ship them); a small fetcher of MyOS's own toward
+  the Nix cache; another system's package manager in a tree of its own,
+  as Debian's is now. With it: where the packages are kept, how they
+  are signed and updated, and whether a shell and a terminal are chosen
+  with `install`.
+  - *Needs* DESK-34. *Done when*: the choice and its reasons are in
+    [decisions](decisions.md), and the tasks it makes are here.
 
 *When needed*
 
