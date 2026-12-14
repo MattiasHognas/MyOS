@@ -577,6 +577,11 @@ pub fn discard(o: *Object) void {
     cache.discard(o);
 }
 
+/// `pagecache_core.Cache.ungroup`.
+pub fn ungroup(o: *Object) void {
+    cache.ungroup(o);
+}
+
 /// Whether a `sync` of `o` would fail now (its sticky error).
 pub fn hasError(o: *const Object) bool {
     const held = cache.env.lock();

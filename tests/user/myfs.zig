@@ -225,6 +225,20 @@ pub fn main() noreturn {
         expect(call1(Sys.unlink, "sparse") == 0, 55);
     }
 
+    // Removed with its pages not yet in the volume: the room they stood
+    // for is back at once, not when the kernel has let the file go.
+    {
+        expect(lib.syscall(Sys.sync, 0, 0, 0) == 0, 111);
+        const free = statfs("/mnt").bfree;
+        const fd = open("unwritten", O.RDWR | O.CREAT);
+        for (&buf, 0..) |*b, i| b.* = @truncate(i *% 17);
+        for (0..50) |_| expect(write(fd, &buf) == buf.len, 112);
+        expect(statfs("/mnt").bfree + 50 < free, 113); // counted while it is there
+        _ = lib.close(fd);
+        expect(call1(Sys.unlink, "unwritten") == 0, 114);
+        expect(statfs("/mnt").bfree + 8 >= free, 115);
+    }
+
     // Renamed over while open: the open file is the old one, until it
     // is closed; removed while open: the same.
     {
