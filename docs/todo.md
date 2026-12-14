@@ -23,17 +23,18 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The benchmark's table from one run of today's main (TEST-30)
-- Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
-- What ordinary programs meet: CPU time, a pipe as large as Linux's, timers at their time, more processes, `/dev/shm`, POSIX timers, threads under `/proc`, and three programs that wait for ever (PROG-14, IO-25, MEM-13, MEM-23, PROG-50, PROG-51, PROG-54, PROG-53, PROG-52)
+- What a desktop's programs meet: CPU time, `/dev/shm`, timers at their time, POSIX timers (PROG-14, PROG-50, MEM-13, PROG-51)
 - Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
+- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
+- **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
+- A second desktop: niri, drawn through Mesa on the CPU (DESK-34)
+- Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
+- What other ordinary programs meet: a pipe as large as Linux's, more processes, threads under `/proc`, and three programs that wait for ever (IO-25, MEM-23, PROG-54, PROG-53, PROG-52)
 - Rights taken back from a running process (VIEW-2)
 - Changes in myfs side by side (FS-106)
 - What the measurements showed: the walk and `stat` cheaper, the image answering `stat` from memory, a connection found without the stack's lock, the scheduler's lock under servers (FS-172, FS-173, NET-1, MEM-6)
 - A file is an object, not its path, for what it makes right, not for speed (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
-- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
-- **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
-- A second desktop: niri, drawn through Mesa on the CPU (DESK-34)
 - The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
 - Drivers as processes: the way of it, the first one, then the rest (HW-16, HW-17, HW-18)
 - The disks people have (HW-8)
