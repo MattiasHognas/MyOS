@@ -14,6 +14,8 @@ pub const Sys = struct {
     pub const write = 1;
     /// `open(path, flags, mode) -> fd`. `path` is NUL-terminated; read-only.
     pub const open = 2;
+    /// `creat(path, mode) -> fd`: `open(path, O_CREAT | O_WRONLY | O_TRUNC, mode)`.
+    pub const creat = 85;
     /// `close(fd) -> 0`.
     pub const close = 3;
     /// `fstat(fd, statbuf) -> 0`.

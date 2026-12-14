@@ -29,8 +29,10 @@
 //!
 //! `mount -t tmpfs` with Linux's options: `size=` and `nr_inodes=` hold
 //! (`ENOSPC`), `mode=`, `uid=` and `gid=` are its own directory's, an
-//! option it does not know is `EINVAL`, `statfs` says its limits, and
-//! two processes that each mount one at the same place see their own.
+//! option it does not know is `EINVAL`, `statfs` says its limits, its
+//! own directory's times, owner and bits change as another's do (by
+//! `.` from inside it too, as `tar` sets them), and two processes that
+//! each mount one at the same place see their own.
 //!
 //! A process with a table of its own is confined by nothing new: user 0
 //! makes a device's node still.
@@ -470,6 +472,17 @@ fn asTmpfs() noreturn {
     // `size=0`: no limit, which `statfs` says with zeroes.
     expect(umount(new, 0) == 0 and mountFs("tmpfs", new, "tmpfs", 0, "size=0,nr_inodes=0") == 0, 147);
     expect(lib.syscall(Sys.statfs, @intFromPtr(new), @intFromPtr(&sf), 0) == 0 and sf.blocks == 0 and sf.files == 0, 148);
+    // Its own directory's times, owner and bits changed as any other's:
+    // as the working directory, by ".", as `tar` (`dpkg-deb -x`) does
+    // after it unpacked into it, and by its path.
+    expect(chdir(new) == 0, 151);
+    const times = [2]abi.TimeSpec{ .{ .sec = 1000, .nsec = 0 }, .{ .sec = 2000, .nsec = 0 } };
+    expect(lib.syscall6(Sys.utimensat, AT_FDCWD, @intFromPtr("."), @intFromPtr(&times), 0, 0, 0) == 0, 152);
+    expect(lib.syscall6(Sys.fchownat, AT_FDCWD, @intFromPtr("."), 1000, 100, 0, 0) == 0, 153);
+    expect(lib.syscall6(Sys.fchmodat, AT_FDCWD, @intFromPtr("."), 0o750, 0, 0, 0) == 0, 154);
+    expect(lib.syscall(Sys.stat, @intFromPtr(new), @intFromPtr(&st), 0) == 0 and st.mode & 0o7777 == 0o750 and st.uid == 1000 and st.gid == 100 and st.mtime.sec == 2000 and st.atime.sec == 1000, 155);
+    expect(lib.syscall6(Sys.fchmodat, AT_FDCWD, @intFromPtr(new), 0o1777, 0, 0, 0) == 0 and lib.syscall6(Sys.fchownat, AT_FDCWD, @intFromPtr(new), 0, 0, 0, 0) == 0, 156);
+    expect(lib.syscall(Sys.stat, @intFromPtr("."), @intFromPtr(&st), 0) == 0 and st.mode & 0o7777 == 0o1777 and st.uid == 0 and st.gid == 0 and chdir("/") == 0, 157);
     // Left mounted, with a file's pages in it: gone with the process.
     const kept = openMode(a, abi.O.CREAT | abi.O.WRONLY, 0o644);
     expect(!lib.isError(kept), 149);

@@ -21,7 +21,6 @@ needed*.
 
 - A file is an object, not its path (FS-52, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-56, FS-57, FS-130)
-- A mount table for each view (VIEW-13)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -225,7 +224,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-135
+Next free id: FS-146
 
 *Planned*
 
@@ -457,6 +456,16 @@ Next free id: FS-135
 
 *When needed*
 
+- [ ] **FS-145 The change time of a directory in memory on `chmod`
+  and `chown`**: a `tmpfs` (and `/tmp`) sets the change time of a
+  file it changes the bits or owner of (`tmpfs.setMode`,
+  `tmpfs.setOwner`), and leaves that of a directory, a link and a
+  FIFO as it was, where Linux sets every inode's (`notify_change`).
+  Seen while its own directory's bits and owner were made changeable
+  (2026-12-14). *When*: a program is seen to go by a directory's
+  `st_ctime` (a backup tool, `make`). *Done when*: `stat` says a new
+  change time after a `chmod` and a `chown` of each kind, the mount's
+  own directory too, in `/test/tmp`.
 - [ ] **FS-131 A count of directories' changed bits for each
   filesystem**: one count for the machine says whether the bits and
   owner kept of a directory are still right (`dirattrs.zig`), so one
@@ -908,7 +917,10 @@ Next free id: FS-135
   asked of it (`tmpfs.lookup`: no handle for `vfs.Fs.node_of`, as a
   file's place in memory may be freed). A table by name, or a handle
   that stays good (a number the file keeps), when a program has many
-  files in `/tmp`.
+  files in `/tmp`. Seen 2026-12-14: `dpkg --root` of the seed's 69
+  packages (2,300 names) into a `tmpfs` took 55.8 s under the emulator
+  in Debug, into a tree on the volume 39.5 s (with KVM 5.6 s and 6.2 s):
+  the scans are what the emulator makes dear.
 - [ ] **FS-17 EROFS: read-ahead by file** (`filemap.Fs.ahead`, as myfs and
   FAT32 have): `erofs_seq_read_cold` is 4.1–4.3 times Linux (63 µs a
   64 KiB call against 15 µs; myfs's is 1.33) with only the device's own
@@ -1393,17 +1405,6 @@ Linux) or the view's (said in one place).
     to, in its children and where it was passed on, and a mapping made
     through it is gone or refused as decided; `EVIOCREVOKE` and the
     drop of DRM master (`drm/drm.zig`) are built on it.
-- [ ] **VIEW-13 `dpkg --root` into a tree shown as `/`**: `dpkg` runs a
-  package's maintainer scripts in the tree it installs into by `chroot`,
-  which is there (a view's root, with `pivot_root` and a `tmpfs` of its own for a tree made in memory); what is left is to see it work, with
-  what the scripts need of `/dev` and `/proc` in such a tree (mountable there since 2026-12-08: `mount -t proc`, `-t devtmpfs`).
-  Seen from the other side 2026-12-09: `userland install debian` enters
-  the tree with `chroot` itself, `/proc`, `/sys`, `/dev` and `/dev/pts`
-  mounted in it, and `dpkg` there runs every script of Debian's
-  smallest tree; `dpkg --root` from outside is what is not tried.
-  - *Needs* PROG-1. *Done when*: `dpkg --root` installs a package with
-    maintainer scripts into a tree of its own in QEMU, and the scripts
-    ran inside it.
 - [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
   0 on both the socket's opener and the sender, and the network grant's
   `CONFIGURE` rule for a process that has a grant. Options: keep both

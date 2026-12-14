@@ -244,8 +244,14 @@ pub fn RamFs(comptime Blocks: type) type {
         /// caller frees it, `self.gpa`). An empty `name` is the directory
         /// itself. `error.NotFound` if the directory has gone. With `was`
         /// not 0, the name must be the entry with that handle:
-        /// `error.Stale` if it is another's or nobody's.
+        /// `error.Stale` if it is another's or nobody's. No directory (0)
+        /// and no name is the root itself, as the VFS names a mount's own
+        /// directory (`vfs.Name`).
         pub fn pathIn(self: *const Self, dir: u64, name: []const u8, was: u64) Error![]u8 {
+            if (dir == 0 and name.len == 0) {
+                if (was != 0 and was != ROOT) return error.Stale;
+                return self.gpa.dupe(u8, "/") catch error.NoSpace;
+            }
             const base: []const u8 = if (dir == ROOT) "" else blk: {
                 const e = self.byHandle(dir) orelse return error.NotFound;
                 if (!e.isDir()) return error.NotDirectory;
@@ -449,8 +455,12 @@ pub fn RamFs(comptime Blocks: type) type {
 
         /// Give what `path` names the permission bits `mode` (`chmod`). A
         /// symbolic link's cannot change (`error.Invalid`), as on Linux.
+        /// The root's are its own (`root_mode`).
         pub fn setMode(self: *Self, path: []const u8, mode: u16) Error!void {
-            if (path.len == 1) return error.Invalid;
+            if (path.len == 1) {
+                self.root_mode = mode & 0o7777;
+                return;
+            }
             const e = &self.entries.items[self.find(path) orelse return error.NotFound];
             if (e.file) |f| {
                 f.mode = mode & 0o7777;
@@ -472,9 +482,14 @@ pub fn RamFs(comptime Blocks: type) type {
         /// unchanged), `chown`. A symbolic link's own (`lchown`) too. With
         /// `clear_setid`, the set-user-ID bit and the set-group-ID bit
         /// (with the group's execute bit) of what is not a directory are
-        /// cleared in the same change, as `chown` does on Linux.
+        /// cleared in the same change, as `chown` does on Linux. The
+        /// root's are its own (`root_uid`, `root_gid`).
         pub fn setOwner(self: *Self, path: []const u8, uid: ?u32, gid: ?u32, clear_setid: bool) Error!void {
-            if (path.len == 1) return error.Invalid;
+            if (path.len == 1) {
+                if (uid) |u| self.root_uid = u;
+                if (gid) |g| self.root_gid = g;
+                return;
+            }
             const e = &self.entries.items[self.find(path) orelse return error.NotFound];
             if (e.file) |f| {
                 if (uid) |u| f.uid = u;

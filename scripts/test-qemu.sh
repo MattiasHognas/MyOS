@@ -114,7 +114,10 @@
 #          `scripts/fetch-seed.sh archive` fetches once one is pinned,
 #          apt also updates from Debian's own signed index there and
 #          installs curl, python3, openssh-server, git and others by
-#          name, which run, and upgrades libc6 under what runs:
+#          name, which run, and upgrades libc6 under what runs, and
+#          Debian's own `dpkg --root` installs the seed's packages
+#          and vim into an empty tree on the volume and on a tmpfs,
+#          and vim through a bind, its scripts run in the tree by `chroot`:
 #          session-userland-apt.txt, and over TLS where the host has
 #          openssl: session-userland-tls.txt; MYOS_USERLAND_APT=0
 #          leaves that out, saying so; MYOS_USERLAND_PCAP_MAXLEN cuts
@@ -2409,6 +2412,39 @@ run_scenario() {
                 expect_line '^libc6-reinstall=0$'
                 expect_line '^sleeper-lives-again$'
                 expect_line '^libc6-audit=0$'
+                # Debian's own `dpkg --root` from outside, into a tree of
+                # its own on the volume and one on a `tmpfs` mounted for
+                # it: the seed's packages and vim-tiny with vim-common
+                # from the archive; then vim again into the first through
+                # a bind of it. Every maintainer script run
+                # by `dpkg` in the tree with `chroot` (the libraries'
+                # trigger made the tree's ld.so.cache, base-passwd its
+                # passwd, vim-tiny's script its alternative, none of it
+                # outside), vi run in the tree, removed (its
+                # configuration kept, the alternative gone by its prerm)
+                # and purged, `dpkg --audit` clean in each, and Debian's
+                # own vi untouched.
+                expect_line "^root-fetched=0 $seed_packages\$"
+                expect_line '^root-vim=0 2$'
+                expect_line '^root-tmpfs-mount=0 tmpfs$'
+                expect_line '^root-bind-mount=0$'
+                local tree
+                for tree in disk tmpfs bind; do
+                    if [[ $tree == bind ]]; then
+                        expect_line "^root-bind-installed=0 /usr/bin/vim\\.tiny\$"
+                    else
+                        expect_line "^root-$tree-installed=0 in [0-9]+ ms\$"
+                    fi
+                    expect_line "^root-$tree audit 0 packages $((seed_packages + 2)) vi /etc/alternatives/vi /usr/bin/vim\\.tiny cache made root 1 null character special file\$"
+                    expect_line "^root-$tree inside root 0 /usr/bin/vim\\.tiny 0\$"
+                    expect_line "^root-$tree removed=0 deinstall ok config-files conf 1 vi gone\$"
+                    expect_line "^root-$tree purged=0 known 0 left 0 audit 0\$"
+                done
+                (($(grep -c '^VIM - Vi IMproved 9\.' "$log") == 3)) || fail "vi did not run in each of the three trees dpkg --root installed: $(grep -c '^VIM - Vi IMproved' "$log") times"
+                expect_line '^root-through-bind /var/tmp/root-disk/usr/bin/dpkg outer-vi /usr/bin/vim\.tiny 0$'
+                expect_line '^root-tar=0 etc/debian_version$'
+                expect_line '^root-umount=0$'
+                expect_line '^root-cleaned=0 in [0-9]+ ms$'
                 grep -q '^serve: 200 /file/debian-changed/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch the changed InRelease from the host ($serve_log)"
                 grep -q '^serve: 200 /file/debian/dists/trixie/InRelease ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's InRelease from the host ($serve_log)"
                 grep -Eq '^serve: 200 /file/debian/dists/trixie/main/binary-amd64/by-hash/SHA256/[0-9a-f]{64} ' "$serve_log" 2>/dev/null || fail "apt did not fetch Debian's index by its checksum from the host ($serve_log)"

@@ -2892,6 +2892,60 @@ userland: Debian is removed. /root, /home and MyOS's own files are as they were;
   it (what is left are the directories the volume keeps and the three
   small files of the test).
 
+### `dpkg --root` into a tree of its own
+
+Debian's own `dpkg`, run from outside a tree with `--root=<tree>` (as
+`debootstrap` and `mmdebstrap` run it, and a chroot builder), works on
+MyOS as it is. What it does differs from `userland install debian`,
+which enters the tree with `chroot` itself and runs `dpkg` there with
+`/proc`, `/sys`, `/dev` and `/dev/pts` mounted in it:
+
+- `dpkg` is the outer system's, its database the tree's
+  (`<tree>/var/lib/dpkg`, its locks there too), and it unpacks every
+  file by its path from the outer root (`<tree>/usr/...`): through
+  whatever the path crosses, a bind or a `tmpfs` mounted for the tree.
+- Each maintainer script is a child of its own (`fork`) that calls
+  `chroot(<tree>)` with the path as it was given, then `chdir("/")`,
+  then `execve` of `/var/lib/dpkg/info/<package>.<script>` as the tree
+  names it, so `#!/bin/sh` is the tree's shell. Its environment is
+  `dpkg`'s with `DPKG_ROOT` empty, `DPKG_ADMINDIR=/var/lib/dpkg`, and
+  `DPKG_MAINTSCRIPT_PACKAGE`, `_PACKAGE_REFCOUNT`, `_ARCH`, `_NAME`,
+  `_DEBUG` and `DPKG_RUNNING_VERSION` (`maint_script_pre_exec` and
+  `maintscript_exec`, `src/main/script.c`). No `chroot` with a relative
+  path, no `fchdir` back out: the parent never leaves the outer root.
+  With `--force-script-chrootless` there is no `chroot`, and the script
+  is run from the outer root with `DPKG_ROOT=<tree>` (only for packages
+  that say they can be).
+- Nothing is mounted in the tree by `dpkg`: a script sees `/proc`,
+  `/sys` and `/dev` only if the caller put them there. `debootstrap`
+  makes the device nodes itself (`mknod`), which the scenario does too;
+  the seed's scripts and vim's need neither `/proc` nor `/sys`.
+
+The scenario `userland` does it in its boot into Debian with the
+archive ([testing](testing.md), `tests/shell/session-userland-apt.txt`):
+`debootstrap`'s first stage by hand (the links of merged `/usr`, each
+package's files with `dpkg-deb -x`, the device nodes, `dpkg`'s empty
+database with `dpkg` written in), then `dpkg --root` installing the
+seed's 69 packages in `debootstrap`'s order, then `vim-common` and
+`vim-tiny` from the archive (picked for a script that does something
+in the tree: `update-alternatives` for `vi`, `ex`, `view` and the
+rest, and a `prerm` that takes them away again), removed and purged:
+into a tree on the volume and into one on a `tmpfs` mounted for it,
+and then `vim` alone again into the first through a bind of it.
+
+What it found on MyOS and was mended: `utimensat`, `fchownat` and `fchmodat` of a `tmpfs`'s own directory (`.` as the
+working directory: GNU `tar` under `dpkg-deb -x` sets each directory's
+times, owner and mode last) were `ENOENT`; and glibc's `creat` (the
+`creat` call, 85, which GNU `tar` uses for the archive it writes) was
+`ENOSYS`.
+
+Measured 2026-12-14 in Debug with two CPUs, on the 1 GiB volume: the
+69 packages and vim took 6.2 s into the tree on the volume and 5.6 s
+into the `tmpfs` with KVM, and the whole of it (the fetch from the
+host, both trees, vim through the bind, the checks) 13.5 s; under the
+emulator 39.5 s, 55.8 s and 103 s (the `tmpfs` looks through all of
+its names for each, FS-16).
+
 ### .NET on the installed Debian
 
 The .NET programs of the tests run in the test image, against the
