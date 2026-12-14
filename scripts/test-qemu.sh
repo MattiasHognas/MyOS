@@ -2851,7 +2851,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

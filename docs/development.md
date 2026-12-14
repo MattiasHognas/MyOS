@@ -3106,7 +3106,7 @@ holds it.
   `debian-later/` (since 2026-12-13) the same of trixie at a later
   snapshot, `20261121T093758Z`, with the `.deb` files of
   `tools/archive/updates.list`: the newer `libc6` and `libc-bin` the
-  scenario upgrades to. 91 packages, 51.8 MiB, and two indexes. The
+  scenario upgrades to. 95 packages, 51.9 MiB, and two indexes. The
   seed's own 69 packages are not in it: the scenario installs those
   from `.deb` files `tools/seed-debs` makes again ([below](#debian-from-the-prompt)).
 - **The whole index, not a part of it.** `InRelease` is signed and names
@@ -3122,7 +3122,10 @@ holds it.
   `dbus-daemon`, `dbus-tests` and `libglib2.0-0t64`, which the
   `userland` scenario runs `sudo` and D-Bus's own tests with, and since
   2026-12-13 `openssh-server`, a package with a service, which brings
-  `systemd`, and `git`, one with many files), and `tools/archive/packages.list` is
+  `systemd`, and `git`, one with many files, and since 2026-12-14
+  `libdrm-tests`, libdrm's own `modetest` and `drmdevice`, which the
+  scenario `modetest` runs on the display, with `libdrm2`,
+  `libdrm-amdgpu1` and `libdrm-common` it needs), and `tools/archive/packages.list` is
   what those need beyond the seed's packages, themselves included: made,
   never edited, by `tools/userland-list --needed-by`, which follows
   `Depends` and `Pre-Depends` through the index (not `Recommends`: the
@@ -3189,10 +3192,10 @@ holds it.
   asks for: start "Seed" by hand on `main`. `MYOS_ARCHIVE=<tar>` names
   another, and `tools/archive/make.sh zig-out/archive` makes the real
   one on any host.
-- **Its size** (2026-12-13): `archive.tar` is 70.6 MiB (74,076,160
-  bytes), 91 packages and two indexes, its SHA-256 `387c7217a8c6...`
-  each time it was made here (32.5 MiB and 64 packages before, 25.9 MiB and 48 before
-  that).
+- **Its size** (2026-12-14): `archive.tar` is 70.8 MiB (74,199,040
+  bytes), 95 packages and two indexes, its SHA-256 `96a5963160af...`
+  each time it was made here (70.6 MiB and 91 packages before, 32.5 MiB and 64 before that,
+  25.9 MiB and 48 before that).
 
 ### Debian from the prompt
 
