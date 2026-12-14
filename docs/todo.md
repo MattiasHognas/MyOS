@@ -22,13 +22,14 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once (TEST-28, NET-27)
+- The benchmark's table from one run of today's main (TEST-30)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What ordinary programs meet: CPU time, a pipe as large as Linux's, timers at their time, more processes, `/dev/shm`, POSIX timers, threads under `/proc`, and three programs that wait for ever (PROG-14, IO-25, MEM-13, MEM-23, PROG-50, PROG-51, PROG-54, PROG-53, PROG-52)
 - Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
 - Changes in myfs side by side (FS-106)
-- What the measurements decided: a file as an object, and connection tables for each core, each only if its measurement asks for it (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113, NET-1)
+- What the measurements showed: the walk and `stat` cheaper, the image answering `stat` from memory, a connection found without the stack's lock, the scheduler's lock under servers (FS-172, FS-173, NET-1, MEM-6)
+- A file is an object, not its path, for what it makes right, not for speed (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
@@ -291,10 +292,47 @@ Next free id: IO-26
 
 ## Storage and filesystems
 
-Next free id: FS-172
+Next free id: FS-174
 
 *Planned*
 
+- [ ] **FS-172 The walk and `stat` cheaper, as measured against
+  Linux's**: a `stat` of a cached name on myfs is 320 ns against
+  ext4's 182 ([development](development.md#where-things-stand) has
+  the parts). The name cache stays one of names
+  ([decisions](decisions.md#the-vfs-keeps-names-not-inodes)); these
+  are what the parts showed, each with what it should give:
+  1. `stat`'s question keeps the walk's hold of the mount, where it
+     lets it go and holds it again by comparing the path (21 ns now;
+     15 to 20).
+  2. A name's entry says that a mount sits on it, so the walk does not
+     hash the path so far for every name to ask (`mountAt`, `holds`,
+     `sees`, `crossed` are 9% of the call; 15 to 25 on a path of four
+     names). A name costs 28 ns where Linux's costs 10.
+  3. The walk's start, 35 ns where Linux's whole fixed part is about
+     29 (10 to 15).
+  4. myfs answers from an inode kept decoded (`Inode.decodeInto` shows
+     in the profile; about 10), and why `fstat` on myfs is 120 ns
+     against 82 on EROFS.
+  5. A name that is not there costs 278 ns against Linux's 119, and 50
+     to 60 more than the walk alone: find where.
+  - *Done when*: each step is measured alone (`native_stat`,
+    `native_lookup`, the walk alone, `fstat`, a missing name), what it
+    gave is in [development](development.md#where-things-stand), and
+    `native_stat` is within 1.4 times ext4's.
+- [ ] **FS-173 EROFS answers `stat` from memory**: for an inode not
+  asked in order the answer is 185 ns of a 506 ns `stat` (Linux's
+  whole call: 192): it is read from the volume's cached pages under
+  the volume's mutex each time. The image is what every program's
+  files are looked up in, through the overlay's lower layer too, where
+  a lookup at random is 509 ns against 283 and a `stat` of a directory
+  455 to 520 against 157 to 205. An inode's attributes kept in memory
+  by the filesystem (its own cache, as myfs has one, no larger than
+  myfs's rule gives), read without the mutex.
+  - *Done when*: `erofs_lookup` and `overlay_lookup` at random are
+    within 1.5 times Linux's, a `stat` of a directory through the
+    overlay is measured before and after, and the cache gives its
+    memory back under pressure.
 - [ ] **FS-52 A file is an object, not its path**: the walk hands out
   what it came to as an object (the mount and the filesystem's handle,
   as the cache of names keeps them), and every call acts on that.
@@ -1377,22 +1415,6 @@ Next free id: NET-29
 
 *Planned*
 
-- [ ] **NET-27 Where a connection's time goes with several programs at
-  once**: `tcp_connect` over loopback with four copies is 1.56 times
-  Linux's (34.3 µs against 22.0), and `http_go` with one connection
-  3.08 times (34.4 µs against 11.2) though with four it is 0.53
-  ([development](development.md#where-things-stand)). The stack has one
-  connection table under one lock, and a table for each core is the
-  target (NET-1); whether that lock is where the time goes is not
-  known. Measured, nothing changed: `/proc/lockstat` and the profile
-  around `tcp_connect` and the two HTTP benchmarks with 1, 4 and 8
-  copies, and for `http_go` with one connection where its 23 µs more
-  than Linux's are (a wake-up, a timer, a delayed acknowledgement).
-  - *Done when*: the measurement is in
-    [development](development.md#where-things-stand) with what it
-    shows, and NET-1 is either the next network task with its reason in
-    numbers or stays for when it is needed; what `http_go` with one
-    connection waits for is a task of its own if it is not the lock.
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
   ([decisions](decisions.md#a-tcp-stack-of-myoss-own-in-the-kernel)). Needs a virtio-net
@@ -1401,7 +1423,21 @@ Next free id: NET-29
   `SO_REUSEPORT` group chosen by the CPU a connection comes in on (Linux's
   `SO_INCOMING_CPU`), and the table split by CPU. Over loopback a
   connection's segments are already taken in on the CPU that sent them.
-  - *Done when*: a connection's segments from the card are taken in on
+  Measured (2026-12-14): making connections, the stack's one lock is
+  the cost. Eight programs connecting over loopback spend 69% of all
+  CPU time waiting for it, and MyOS makes about 200,000 connections a
+  second however many programs there are (Linux: 277,000 with eight);
+  a connection with eight copies is 44 µs against 29. Every segment
+  looks its connection up under that lock (`tcpIn`, `findConn`), and
+  `tcpOpen` chooses the port and takes a slot under it. First, and
+  measured alone: a segment's connection found without the stack's
+  lock (a lock for each chain of the hash, or a read with none), and
+  how long the lock is held at each place it is taken, which
+  `/proc/lockstat` does not say. Then the tables for each core, if the
+  first leaves a ceiling.
+  - *Done when*: `tcp_connect` with 8 copies is within 1.2 times
+    Linux's and no slower with one, measured after each step; for the
+    tables for each core, a connection's segments from the card are taken in on
     the CPU its program runs on (counted in a QEMU case with several
     queues), and the HTTP benchmarks with 4 and 8 CPUs are measured
     before and after.
@@ -1535,6 +1571,23 @@ Next free id: MEM-25
 
 *Planned*
 
+- [ ] **MEM-6 The scheduler's lock under servers that wake threads**:
+  one lock covers every CPU's ready queue
+  ([decisions](decisions.md#a-ready-queue-for-each-cpu-under-one-scheduler-lock)).
+  Measured 2026-11-28 on 8 CPUs it was 0.03% of the CPU time waited;
+  measured 2026-12-14 with Go's `net/http` serving 4 and 8 copies it
+  is 17 to 21% (ASP.NET, which spins in its own code and hardly wakes
+  threads through `futex`, 8.5 s of 120 with 8 copies). Go makes about
+  four times the `futex` and `nanosleep` calls for a request that it
+  makes on Linux; a sleep of under 2 ms gives the CPU away and comes
+  back, which is where they come from. First a clean measurement
+  (nothing else running on the machine) of where the lock is waited
+  for and by which calls; then a lock for each queue, with wake-ups
+  and stealing taking two in a fixed order, if that is what it shows.
+  - *Done when*: the measurement is in
+    [development](development.md#where-things-stand), and with what
+    it led to `http_go` with 4 and 8 copies waits under 5% of the CPU
+    time for the lock, with one copy no slower.
 - [ ] **MEM-23 More than 1024 processes below `init`**: a `fork` is
   refused with `EAGAIN` when any ancestor has 1024 descendants
   (`Limits.max_descendants`, `process.zig`), `init` too, and only
@@ -1632,10 +1685,6 @@ Next free id: MEM-25
   AMD's INVLPGB where the CPU has it ([research](research.md)).
 - [ ] **MEM-5 2 MiB pages shared copy-on-write by `fork`** (copied as 512 small
   pages now).
-- [ ] **MEM-6 The scheduler lock split per CPU** if a benchmark with more than
-  8 CPUs shows it (measured 2026-11-28 on 8: 0.03 % of the CPU time
-  waited): a lock for each queue, with wake-ups and stealing taking
-  two in a fixed order.
 - [ ] **MEM-7 Profile and remove the hot spots the benchmarks show.** A sampling
   profiler is in kernels built with `-Dbench` (`profile.zig`,
   `/proc/profile`; `tools/bench/run.sh --only NAME --myos-only` profiles
@@ -2903,29 +2952,23 @@ Next free id: HW-19
 
 ## Testing, CI and observability
 
-Next free id: TEST-30
+Next free id: TEST-31
 
 *Planned*
 
-- [ ] **TEST-28 Where a `stat` spends its time against Linux's**: a
-  `stat` of a cached name is 360 ns against ext4's 212, a lookup 393
-  against 226 ([development](development.md#where-things-stand)). The
-  VFS keeps names and no inodes
-  ([decisions](decisions.md#the-vfs-keeps-names-not-inodes)), so what
-  `stat` says is asked of the filesystem each time; Linux reads it from
-  the inode its cache holds. Whether that is where the 150 ns go
-  decides whether the cache is to hold a file's object (FS-52 and the
-  tasks with it). Measured, nothing changed: the profile of
-  `native_stat` and `native_lookup` by function, with the time in the
-  system call's entry and exit, the copy of the path, the walk, the
-  filesystem's answer (myfs's tree and its cache of inodes) and the
-  copy out, each set against Linux's `perf` of the same benchmark; the
-  same for the overlay and for EROFS.
-  - *Done when*: the table is in
-    [development](development.md#where-things-stand), and it says in
-    numbers how much of the gap an object held by the cache would
-    close and how much is elsewhere; the decision on names and inodes
-    is then mine to take.
+- [ ] **TEST-30 The benchmark's table from one run of today's main**:
+  the rows of [development](development.md#where-things-stand) are
+  from runs of several days and commits, and some no longer hold:
+  `http_go` with one connection is 6.5 to 7.2 µs, not 34.4, and
+  `tcp_connect` with one copy measured 5.4 µs in a loop against the
+  table's 11.8. One full run of both systems on one commit, with
+  nothing else measuring on the machine, kept in
+  `tools/bench/results/`, and every row from it.
+  With it, three probes added to `tools/bench/bench.zig` so their gaps
+  are followed: the walk alone (`readlinkat` of a file), `fstat`, and
+  `stat` of a name that is not there.
+  - *Done when*: every row of the tables names that one run, and the
+    three probes are rows.
 - [ ] **TEST-17 "I/O stress" stopped by the watchdog, once**: in CI
   (2026-12-13, the four-CPU suite under UEFI, Debug) the case's second
   run on the FAT32 volume, which takes under a second, was not done

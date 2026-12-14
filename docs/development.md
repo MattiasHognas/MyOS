@@ -465,6 +465,22 @@ the time from the word's change to the waiter running again is 177 ns
 on MyOS and 500 ns on Linux, whose CPU leaves its polling idle task
 through the scheduler.
 
+Where the network's time goes with several copies (2026-12-14, commit
+cf217fa, 8 CPUs, each case a loop of 15 s with `/proc/lockstat` and
+`/proc/profile` read before and after): `tcp_connect` spends its time
+spinning for the stack's one lock. That wait is 3% of the CPUs' busy
+time with one copy, 57% with four and 69% with eight, and MyOS makes
+about 180,000 to 220,000 connections a second however many copies
+there are (Linux: 94,000 with one, 211,000 with four, 277,000 with
+eight). The work done under that lock, some 5 µs a connection, is the
+ceiling: one copy takes 5.4 µs a connection against Linux's 10.7, eight
+44 µs against 29. `http_go` and `http_aspnet`, each copy on one
+connection kept open, hardly take that lock (under 0.1% of the time);
+what they wait for is the scheduler's lock, 17 to 21% of the CPUs' time
+for `http_go` with four and eight copies. `http_go` with one connection
+takes 6.5 to 7.2 µs on that commit (three boots, 4 CPUs; Linux 11.0),
+not the 34.4 µs of the run above.
+
 With 8 CPUs and 8 threads (2026-11-30, as MyOS ÷ Linux): `mmap_churn`
 0.45 to 0.47, `page_fault` 0.47 to 0.49, `madv_dontneed` 1.27 to 1.56.
 
@@ -570,6 +586,69 @@ Notes on the names' table:
 - `overlay_lookup` with one copy has two values in a boot, near 530
   and near 950.
 - No Linux figure is recorded for `stat_up` and `stat_cwd`.
+
+Where a `stat` of a cached name spends its time, in ns, one copy, as
+user 0: `newfstatat` of `/mnt/bench/c0/C0000000` and the 1999 files
+beside it in turn, a path of four names with a mount at the first, myfs
+against ext4 (2026-12-14, commit cf217fa, the median of three boots and
+their range). The loop measured has its paths made beforehand and reads
+no clock, so its call is 25 to 40 ns under `native_stat`'s in the table
+above, on both systems alike.
+
+| Part of the call | MyOS | Linux |
+| --- | --- | --- |
+| Into the kernel and out again (what `getppid` takes) | 33 | 32 |
+| The path copied in | 31 | 24 |
+| The walk: its start, the four names, its end | 146 | 77 |
+| What the walk held let go | 1 | 9 |
+| The attributes asked for, filled in and copied out | 104 | 49 |
+| The whole call | 320 (320 to 389) | 182 (178 to 184) |
+
+- MyOS's walk is its start, 35 (the root's mount held, whether the
+  caller is checked), and the names, 111: 28 a name, 24 by the
+  difference between a path of four names and a path of one, where
+  Linux's is 10.
+- MyOS's attributes are: what the walk found made a kind 12, the mount
+  held again for the question 21, myfs's answer by the inode's number
+  40 (49 for 10,000 names at random), the checks after it and the
+  structure filled in 21, the copy out 9. Linux's are ext4's answer
+  18, two structures cleared 21, the fill and the copy out 10.
+- MyOS's parts are from the time-stamp counter read at each part's end
+  in a local build, looped 48 million times (18 reads a call, 51 ns
+  together, taken out again: a part is right to about 5 ns). Linux's
+  are from `perf` in the guest (`cpu-clock` at 5 kHz with call chains,
+  49,000 samples of the same loop, its shares times the loop's 188 ns),
+  and agree to 10 ns with differences between calls timed without it:
+  `getppid`, `readlinkat` of the same files (which walks the path and
+  then refuses) and the same `stat` from the files' own directory.
+
+What an object held with the name, saying the file's attributes, would
+take out of MyOS's call: the filesystem's answer, 35 of its 40 ns, for
+certain, and with it the second hold of the mount and the checks after
+the answer, 60 at most: a quarter to under a half of the 139 ns between
+the two systems. The walk, 69 ns of them, is not shortened by it.
+
+The same loops on the other volumes, and the calls beside them, MyOS
+before Linux in each cell:
+
+| Call | myfs; ext4 | The overlay | EROFS |
+| --- | --- | --- | --- |
+| `stat`, 2000 files in turn (the overlay's are of its upper layer) | 320; 182 | 332; 263 | 324; 178 |
+| `stat` of 10,000 names at random, the path made each time | 367; 194 | 509; 283 | 506; 192 |
+| The walk alone (`readlinkat` of the files in turn) | 227; 134 | 226; 175 | 229; 135 |
+| `fstat` | 120; 71 | 121; 89 | 82; 69 |
+| `stat` of a name that is not there | 278; 119 | 290; 154 | 287; 119 |
+
+- On the overlay Linux pays for its two layers in the walk and in the
+  attributes, and MyOS's walk costs what it costs on myfs: the 70 ns
+  between the two for a file of the upper layer are in the walk and in
+  myfs's answer (50 there).
+- On EROFS a `stat` of files in turn is as on myfs, but the answer for
+  an inode at random is 185 ns of the 506: it is read from the volume's
+  cached pages under the volume's mutex each time. There the object
+  would take out some 200 of the 314 ns between the two.
+- A name that is not there costs MyOS 50 to 60 ns more than the walk
+  alone; on Linux it costs less than the walk of a name that is there.
 
 Other things measured:
 

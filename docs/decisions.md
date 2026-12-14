@@ -697,8 +697,9 @@ the ABI decides.
 ### A ready queue for each CPU under one scheduler lock
 
 `thread.zig`. Splitting the lock by CPU was measured on 8 CPUs
-(2026-11-28: 0.03 % of the CPU time waited) and not done; to be
-measured again with more CPUs. A woken thread takes a CPU from a busy
+(2026-11-28: 0.03 % of the CPU time waited) and not done. Under Go's
+HTTP server with 4 and 8 copies it is 17 to 21 % (2026-12-14), which
+is a task in the [roadmap](todo.md). A woken thread takes a CPU from a busy
 thread at once unless that thread has not had a tick yet, so threads
 waking each other cannot starve a third.
 
@@ -1017,6 +1018,14 @@ Lookups take no lock (read sections and a grace period).
 
 What `stat` says beyond the kind stays the filesystem's: an inode cache
 is the filesystems' own business.
+
+Kept after it was measured against Linux (2026-12-14): of the 139 ns
+between a `stat` on myfs and on ext4, an object with the file's
+attributes held by the cache would take out 35 for certain and 60 at
+most, and half of the gap is in the walk of the names, which it does
+not shorten ([development](development.md#where-things-stand)). What
+the parts showed is done where it is, and a filesystem that answers
+slowly keeps its inodes' attributes itself.
 
 - **The hash is keyed with a secret of the boot** (2026-12-10;
   `name_hash.zig`), as Linux salts its dentry hash. Without it a
