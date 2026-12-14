@@ -6,12 +6,15 @@
 //! `net` (`procfs.findProc`), then a directory for every process by its
 //! ID. `self` is a link to the caller's (`<pid>`), as on Linux. A
 //! process's directory has its files (`procfs.find`), `task` with a
-//! directory for each thread (`comm`, `stat`), and in the caller's own
-//! also `maps`, `exe`, `fd` (a link for each open descriptor: its path
-//! as the caller's view shows it, where one is kept, with ` (deleted)`
-//! after a removed directory's; else Linux's `pipe:[0]`, `socket:[0]` or
-//! `anon_inode:[...]`), `cwd` (the working directory, said the same way)
-//! and `root` (`/`: the view's root is what the caller calls so).
+//! directory for each thread (`comm`, `stat`), `maps` (read only by who
+//! may trace the process: `cred.mayTraceRead`, asked at `open`), and in
+//! the caller's own also `exe`, `fd` (a link for each open descriptor:
+//! its path as the caller's view shows it, where one is kept, with
+//! ` (deleted)` after a removed directory's; else Linux's `pipe:[0]`,
+//! `socket:[0]` or `anon_inode:[...]`), `cwd` (the working directory,
+//! said the same way) and `root` (`/`: the view's root is what the caller
+//! calls so). Everything of a process is owned by its effective user and
+//! group, or user 0's while it is not dumpable (`metaOf`).
 //!
 //! The links of `fd` and `cwd` lead to an object (Linux's "magic links":
 //! `What.magic`): `readlink` gives the text, and a walk that asks for
@@ -55,6 +58,7 @@ const thread = @import("../thread.zig");
 const kview = @import("../view.zig");
 const open_file = @import("../open_file.zig");
 const sysfs = @import("sysfs.zig");
+const permission = @import("../permission.zig");
 
 /// The device number `stat` gives everything of it, wherever it is
 /// mounted: the one `/proc` always had here.
@@ -290,8 +294,9 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
                 if (own) out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .root_link, .pid = pid }).encode().?, .target_len = copyTarget("/", target) };
                 return;
             }
+            // (Another's `maps` is there, and read only by who may trace
+            // it: `syscall.openGenerated`.)
             const f = procfs.find(name, true) orelse return;
-            if (f == .maps and !own) return;
             out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .pid_file, .file = @intCast(@backingInt(f)), .pid = pid }).encode().? };
         },
         .task => out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .task_dir, .pid = pid }).encode().? },
@@ -411,7 +416,15 @@ fn readlink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
 
 /// What `stat` says besides the type: the handle as the inode number;
 /// a process's things owned by its user, the rest by root's; files 0444
-/// (`comm` 0644), directories 0555, links 0777.
+/// (`comm` 0644), directories 0555 (`fd` 0500), links 0777, as Linux's
+/// (`fs/proc/base.c`). These are also the bits the walk and `open` ask
+/// of who comes (`permission.zig`).
+///
+/// A process's own `fd` is its own to search and list, whoever owns it
+/// (Linux's `proc_fd_permission`: one that is not dumpable, and so user
+/// 0's, lists its descriptors all the same): it is said to be the
+/// caller's (its filesystem user and group) to the process itself. Only
+/// the process itself sees its `fd`.
 fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     var w: vfs.What = .{};
     var none: [0]u8 = .{};
@@ -422,6 +435,13 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
         .directory => {
             out.mode = 0o555;
             out.nlink = 2;
+            if (h.kind == .fd_dir) {
+                out.mode = 0o500;
+                const c = permission.credNow();
+                out.uid = c.uid[proc.Cred.FS];
+                out.gid = c.gid[proc.Cred.FS];
+                return true;
+            }
         },
         .symlink => out.mode = 0o777,
         .file => if (h.kind == .exe) {

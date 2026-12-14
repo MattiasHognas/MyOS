@@ -1009,7 +1009,7 @@ test "a change acts on what its walk found: the parent and the last name, and St
     _ = try walkOf("/d/sub", false, &w);
     try expectError(error.Exists, vfs.mkdirWalked("/d/sub", &w, 0o755, 0, 0));
     _ = try walkOf("/d/l", false, &w);
-    try vfs.symlinkWalked("/d/l", &w, "sub");
+    try vfs.symlinkWalked("/d/l", &w, "sub", 0, 0);
     var buf: [8]u8 = undefined;
     _ = try walkOf("/d/l", false, &w);
     try expectEqual(@as(?usize, 3), vfs.readLinkWalked("/d/l", &w, &buf));
@@ -2219,11 +2219,20 @@ pub const Searching = struct {
         return cred.permission(.{ .cred = &who, .groups = &.{} }, .{ .mode = a.mode, .uid = a.uid, .gid = a.gid }, cred.MAY_EXEC, true);
     }
 
+    /// How often a link's owner was asked (`may_follow`).
+    var follows: usize = 0;
+
+    fn mayFollow(dir: vfs.Attrs, link_owner: u32) bool {
+        follows += 1;
+        return cred.mayFollowLink(&who, .{ .mode = dir.mode, .uid = dir.uid, .gid = dir.gid }, link_owner);
+    }
+
     /// Checked as user `uid` (group `uid` too), with no capabilities.
     pub fn as(uid: u32) void {
         who = .{ .uid = @splat(uid), .gid = @splat(uid), .permitted = 0, .effective = 0, .bounding = 0 };
         asked = 0;
-        vfs.useChecks(.{ .needed = needed, .may_search = maySearch });
+        follows = 0;
+        vfs.useChecks(.{ .needed = needed, .may_search = maySearch, .may_follow = mayFollow });
     }
 
     fn maySearchUncounted(a: vfs.Attrs) bool {
@@ -2233,7 +2242,7 @@ pub const Searching = struct {
     /// `as`, for walks from several threads: nothing counted.
     pub fn asUncounted(uid: u32) void {
         who = .{ .uid = @splat(uid), .gid = @splat(uid), .permitted = 0, .effective = 0, .bounding = 0 };
-        vfs.useChecks(.{ .needed = needed, .may_search = maySearchUncounted });
+        vfs.useChecks(.{ .needed = needed, .may_search = maySearchUncounted, .may_follow = mayFollow });
     }
 
     /// The root of the mount of `ModesFs` whose context is `mounted`: its
@@ -3106,4 +3115,66 @@ test "held directories of a filesystem the kernel makes up: `/dev/pts`, its root
     // `..`: the directory its mount point is in.
     try expectEqualStrings("/dev/null", (try walkHeld(d, "../null", &w)).?);
     try expect(w.kind == .file);
+}
+
+test "path walk: a link at the end of a path in a sticky directory others write is followed by its owner or the directory's, as fs.protected_symlinks (proc(5))" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    Searching.root_mode = 0o755;
+    Searching.mounted = null;
+    vfs.mountRoot(ModesFs.fs(&root));
+    try root.ram.mkdir("/open");
+    root.ram.release(try root.ram.create("/open/f"));
+    // As `/tmp`: user 0's, sticky, anyone writes it.
+    try root.ram.mkdir("/tmp");
+    try root.ram.setMode("/tmp", 0o1777);
+    try root.ram.symlinkWith("/tmp/mine", "/open/f", 1, 1); // user 1's
+    try root.ram.symlinkWith("/tmp/roots", "/open/f", 0, 0); // the directory's owner's
+    try root.ram.symlinkWith("/tmp/dir", "/open", 1, 1);
+    // Sticky but not written by others, and written by others but not
+    // sticky: any link followed.
+    try root.ram.mkdir("/sticky");
+    try root.ram.setMode("/sticky", 0o1775);
+    try root.ram.symlinkWith("/sticky/l", "/open/f", 1, 1);
+    try root.ram.mkdir("/shared");
+    try root.ram.setMode("/shared", 0o777);
+    try root.ram.symlinkWith("/shared/l", "/open/f", 1, 1);
+
+    var w: vfs.Walked = undefined;
+    for (0..2) |_| {
+        // Another user: not followed; the link itself still reached.
+        Searching.as(2);
+        try expectError(error.AccessDenied, walkOf("/tmp/mine", true, &w));
+        try expectEqual(@as(usize, 1), Searching.follows);
+        try expectEqualStrings("/tmp/mine", try walkOf("/tmp/mine", false, &w));
+        try expect(w.kind == .symlink);
+        // The directory's owner's link: anyone's to follow.
+        try expectEqualStrings("/open/f", try walkOf("/tmp/roots", true, &w));
+        // Only the last name: a link on the way is followed.
+        try expectEqualStrings("/open/f", try walkOf("/tmp/dir/f", true, &w));
+        try expectError(error.AccessDenied, walkOf("/tmp/dir", true, &w));
+        // Elsewhere, any link, and no owner asked.
+        Searching.follows = 0;
+        try expectEqualStrings("/open/f", try walkOf("/sticky/l", true, &w));
+        try expectEqualStrings("/open/f", try walkOf("/shared/l", true, &w));
+        try expectEqual(@as(usize, 0), Searching.follows);
+        // Its owner follows it.
+        Searching.as(1);
+        try expectEqualStrings("/open/f", try walkOf("/tmp/mine", true, &w));
+        // User 0 with every capability, whose walks are not checked
+        // otherwise, is refused another's link as well (Linux asks no
+        // capability here).
+        Searching.as(0);
+        Searching.who = .{};
+        try expectError(error.AccessDenied, walkOf("/tmp/mine", true, &w));
+        try expectEqual(@as(usize, 0), Searching.asked);
+        // No checks given: the kernel's own walks follow any.
+        vfs.useChecks(null);
+        try expectEqualStrings("/open/f", try walkOf("/tmp/mine", true, &w));
+        vfs.useNames(null);
+    }
 }

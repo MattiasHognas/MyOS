@@ -153,7 +153,7 @@ pub fn parse(path: []const u8) Shape {
 }
 
 /// The entries of a process's directory, in the order a listing gives
-/// them; `fd`, `exe`, `maps`, `cwd` and `root` only in the caller's own
+/// them; `fd`, `exe`, `cwd` and `root` only in the caller's own
 /// (`own`).
 pub const pid_entries = [_]struct { name: []const u8, kind: enum { file, dir, link } }{
     .{ .name = "stat", .kind = .file },
@@ -166,15 +166,16 @@ pub const pid_entries = [_]struct { name: []const u8, kind: enum { file, dir, li
     .{ .name = "statm", .kind = .file },
     .{ .name = "mounts", .kind = .file },
     .{ .name = "task", .kind = .dir },
-    .{ .name = "exe", .kind = .link },
     .{ .name = "maps", .kind = .file },
+    .{ .name = "exe", .kind = .link },
     .{ .name = "fd", .kind = .dir },
     .{ .name = "cwd", .kind = .link },
     .{ .name = "root", .kind = .link },
 };
 
-/// How many of `pid_entries` another process's directory has.
-pub const OTHERS_ENTRIES = 10;
+/// How many of `pid_entries` another process's directory has (its `maps`
+/// read only by who may trace it: `fs/proc.zig`).
+pub const OTHERS_ENTRIES = 11;
 
 /// The entries of `/proc` itself before the processes', in a listing's
 /// order (`self` a link, `sys` and `net` directories, the rest files).

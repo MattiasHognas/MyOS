@@ -2607,3 +2607,120 @@ pub fn format(disk: Disk, o: FormatOptions, scratch: *[MAX_SECTOR]u8) FormatErro
     try out.sector(reserved + fat_sectors, b);
     if (disk.flush) |f| try f(disk.ctx);
 }
+
+// Owners and modes
+
+/// Who owns what is on a volume, and its permission bits, as Linux's
+/// `vfat` shows them (FAT keeps neither): the owner and group the mount
+/// gives (`uid=`, `gid=`), and every file's bits `0777` without the
+/// write bits where it has the read-only attribute, every directory's
+/// `0777` (its read-only attribute means nothing: no `rodir`), without
+/// the bits of the mount's masks (`fmask=` for files, `dmask=` for
+/// directories, `umask=` both) (mount(8), "Mount options for fat";
+/// Linux's `fat_make_mode`). By default user 0's, and the masks the
+/// mounter's umask (Linux's `current_umask()` when the volume is
+/// mounted).
+pub const Owners = struct {
+    uid: u32 = 0,
+    gid: u32 = 0,
+    fmask: u16 = 0o022,
+    dmask: u16 = 0o022,
+
+    /// The mount's options `text` (`mount(2)`'s data: comma-separated, as
+    /// `mount -o` gives them), over `defaults` for what they do not give
+    /// (Linux's: the mounter's real user and group, its umask for both
+    /// masks: `defaultsFor`); `error.Invalid` (`EINVAL`) for an option Linux's
+    /// `vfat` does not know, a value that is not a number (decimal for the
+    /// IDs, octal for the masks), or the ID -1. Linux's other options are
+    /// taken and change nothing here (`utf8`, `iocharset=`,
+    /// `shortname=`, ...: the names are always kept as Linux's `utf8`
+    /// keeps them).
+    pub fn parse(text: []const u8, defaults: Owners) error{Invalid}!Owners {
+        var o = defaults;
+        var it = std.mem.splitScalar(u8, text, ',');
+        while (it.next()) |option| {
+            if (option.len == 0) continue;
+            const eq = std.mem.indexOfScalar(u8, option, '=');
+            const key = if (eq) |i| option[0..i] else option;
+            const value = if (eq) |i| option[i + 1 ..] else "";
+            if (std.mem.eql(u8, key, "uid")) {
+                o.uid = try id(value, eq != null);
+            } else if (std.mem.eql(u8, key, "gid")) {
+                o.gid = try id(value, eq != null);
+            } else if (std.mem.eql(u8, key, "umask")) {
+                o.fmask = try mask(value, eq != null);
+                o.dmask = o.fmask;
+            } else if (std.mem.eql(u8, key, "fmask")) {
+                o.fmask = try mask(value, eq != null);
+            } else if (std.mem.eql(u8, key, "dmask")) {
+                o.dmask = try mask(value, eq != null);
+            } else if (!known(key)) return error.Invalid;
+        }
+        return o;
+    }
+
+    /// What a mount without options has: owned by `uid` and `gid`, both
+    /// masks `umask` (Linux's `fat_parse_param` defaults:
+    /// `current_uid()`, `current_gid()`, `current_umask()`).
+    pub fn defaultsFor(uid: u32, gid: u32, umask: u16) Owners {
+        return .{ .uid = uid, .gid = gid, .fmask = umask & 0o777, .dmask = umask & 0o777 };
+    }
+
+    fn id(value: []const u8, given: bool) error{Invalid}!u32 {
+        if (!given) return error.Invalid;
+        const n = std.fmt.parseInt(u32, value, 10) catch return error.Invalid;
+        return if (n == 0xFFFF_FFFF) error.Invalid else n;
+    }
+
+    fn mask(value: []const u8, given: bool) error{Invalid}!u16 {
+        if (!given) return error.Invalid;
+        const n = std.fmt.parseInt(u32, value, 8) catch return error.Invalid;
+        return @intCast(n & 0o777);
+    }
+
+    /// Linux's other `vfat` options (`fs/fat/inode.c`, `fat_param_spec`
+    /// and `vfat_param_spec`), taken and not acted on.
+    fn known(key: []const u8) bool {
+        const names = [_][]const u8{
+            "allow_utime", "check",    "codepage",  "debug",         "discard",     "dos1xfloppy",
+            "errors",      "flush",    "iocharset", "nfs",           "nonumtail",   "quiet",
+            "rodir",       "showexec", "shortname", "sys_immutable", "time_offset", "tz",
+            "uni_xlate",   "usefree",  "utf8",      "posix",         "numtail",     "nocase",
+        };
+        for (names) |n| if (std.mem.eql(u8, key, n)) return true;
+        return false;
+    }
+
+    /// The permission bits of an entry with `attributes`.
+    pub fn modeOf(o: Owners, attributes: u8) u16 {
+        if (attributes & ATTR.DIRECTORY != 0) return 0o777 & ~o.dmask;
+        const all: u16 = if (attributes & ATTR.READ_ONLY != 0) 0o555 else 0o777;
+        return all & ~o.fmask;
+    }
+
+    /// The attributes a `chmod` to `mode` gives an entry of `attributes`:
+    /// the read and execute bits must be those shown, and the write bits
+    /// all those the mask leaves (the read-only attribute cleared) or, for
+    /// a file, none (set); a mask that leaves no write bit changes
+    /// nothing. Anything else is `error.NotPermitted` (Linux's
+    /// `fat_sanitize_mode_change`, which leaves the mode as it was then;
+    /// MyOS says `EPERM`).
+    pub fn attributesFor(o: Owners, attributes: u8, mode: u16) error{NotPermitted}!u8 {
+        const dir = attributes & ATTR.DIRECTORY != 0;
+        const m = if (dir) o.dmask else o.fmask;
+        const perm = mode & 0o777 & ~m;
+        if (perm & 0o555 != 0o555 & ~m) return error.NotPermitted;
+        const writes: u16 = 0o222 & ~m;
+        if (writes == 0) return attributes;
+        if (perm & 0o222 == writes) return attributes & ~@as(u8, ATTR.READ_ONLY);
+        if (perm & 0o222 != 0 or dir) return error.NotPermitted;
+        return attributes | ATTR.READ_ONLY;
+    }
+
+    /// Whether a `chown` to `uid` and `gid` (null: as it is) changes
+    /// nothing: the only owner and group there are are the mount's
+    /// (Linux's `fat_setattr`: `EPERM` otherwise).
+    pub fn ownerKept(o: Owners, uid: ?u32, gid: ?u32) bool {
+        return (uid orelse o.uid) == o.uid and (gid orelse o.gid) == o.gid;
+    }
+};

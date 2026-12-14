@@ -1516,6 +1516,54 @@ A decision that is changed is changed here too, with the date and why.
   - A relative path that cannot start at the directory it is relative
     to is walked from the root, and the directories above that one are
     searched too: stricter than Linux, which never looks at them.
+  - The calls that do not walk are checked as the ones that do
+    (2026-12-14): `fchdir` searches; a descriptor opened again by its
+    link (`/proc/self/fd/<n>`, `/dev/fd/<n>`) is any `open` of the
+    file, directory or device it is open on, by who asks now; `bind` of
+    a Unix-domain socket makes its name as `mknod` does (`EADDRINUSE`,
+    `EROFS`, then `EACCES`), and `connect` and `sendto` write what the
+    path names before they ask whether it is a socket (unix(7), Linux's
+    `unix_find_bsd`); an `open` with `O_CREAT` that finds the file made
+    by another as it makes it opens that file with what any open of it
+    asks.
+  - What only the owner may do, and Debian's protections (2026-12-14).
+    `O_NOATIME` is the owner's or `CAP_FOWNER`'s (`EPERM`, after the
+    bits: open(2), Linux's `may_open`), at `open` and `F_SETFL`.
+    Debian turns on `fs.protected_hardlinks` and `protected_symlinks`,
+    and MyOS has them always, with no sysctl to turn them off: a hard
+    link to another's file only with read and write permission on it,
+    and never to a set-user-ID program or a set-group-ID one its group
+    runs (`EPERM`, proc(5) and Linux's `may_linkat`, which says the
+    set-ID part); a link at a path's end in a sticky directory others
+    may write is followed only by its owner, or by anyone when the
+    directory's owner owns it (`EACCES`, proc(5) and `may_follow_link`).
+    Linux asks no capability for the second, and neither does MyOS: user
+    0 is refused another's link in `/tmp` too, and its walks pay for
+    it, one look at the link's directory's bits for each link at a
+    path's end. A link's owner is its maker's filesystem user, given to
+    the filesystem as it makes it (`Fs.symlink`), never set after.
+  - `/proc/<pid>` is owned as Linux's (2026-12-14): everything of a
+    process is its effective user's and group's, user 0's while it is
+    not dumpable (`task_dump_owner`), with Linux's bits (files 0444,
+    `comm` 0644, directories 0555, `fd` 0500), which `open` asks as any
+    file's. Another process's `maps` is listed and read only by who may
+    trace it (ptrace(2)'s access mode check with the filesystem IDs,
+    `cred.mayTraceRead`: `EACCES`, as `mm_access`). A process's own
+    `fd` is its own to list even while it is not dumpable, as Linux's
+    `proc_fd_permission` allows: MyOS says it is the caller's to the
+    process itself, so `stat` of one's own `fd` in that state says the
+    caller's user where Linux says user 0's.
+  - A FAT32 volume's owner, group and modes are its mount's options,
+    as Linux's `vfat` (2026-12-14): `uid=`, `gid=`, `umask=`, `fmask=`
+    and `dmask=`, and the mounter's real user and group and umask for
+    what they do not give (mount(8), `fat_parse_param`); a file shows
+    rwx for all under the file mask, without the write bits when it is
+    read-only, a directory rwx under the directory mask. Linux's other
+    `vfat` options are taken; `showexec` and `quiet` change nothing
+    here. An option `vfat` does not know is `EINVAL`.
+  - An interpreter, a script's or a program's, is opened as Linux's
+    `open_exec`: one the caller may not run or not reach is `EACCES`,
+    one that is not there `ENOENT` (execve(2)).
 - **Who is at the other end of a Unix-domain socket, as Linux tells it**
   (2026-12-10; NET-19). `SO_PEERCRED` and `SO_PEERGROUPS` give the
   process, effective user and group, and supplementary groups as they

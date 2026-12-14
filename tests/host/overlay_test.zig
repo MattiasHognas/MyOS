@@ -683,11 +683,11 @@ const State = struct {
         s.vol.link(ino, to.dir, to.name) catch |e| return err(e);
     }
 
-    fn symlink(ctx: *anyopaque, path: *const vfs.Name, target: []const u8) vfs.ChangeError!void {
+    fn symlink(ctx: *anyopaque, path: *const vfs.Name, target: []const u8, uid: u32, gid: u32) vfs.ChangeError!void {
         const s = of(ctx);
         const at = try s.place(path);
         s.stamp();
-        _ = s.vol.symlink(at.dir, at.name, target, 0, 0) catch |e| return err(e);
+        _ = s.vol.symlink(at.dir, at.name, target, uid, gid) catch |e| return err(e);
     }
 
     fn modeOf(ctx: *anyopaque, path: []const u8) ?u16 {
@@ -1394,7 +1394,7 @@ test "what stat says of a link and a directory of the top, by the handle: the to
     const k = try Stack.make();
     defer k.deinit();
     const ov = &k.fs;
-    try ov.symlink.?(ov.ctx, &vfs.Name.of("/usr/bin/ll"), "ls");
+    try ov.symlink.?(ov.ctx, &vfs.Name.of("/usr/bin/ll"), "ls", 0, 0);
     try ov.mkdir.?(ov.ctx, &vfs.Name.of("/mine"), 0o700, 5, 6);
     try ov.mkdir.?(ov.ctx, &vfs.Name.of("/usr/bin/sub"), 0o750, 0, 0);
     // The image's directory taken away and made again: opaque, the top's.
@@ -1961,7 +1961,7 @@ test "which layers apply under a directory is kept across files made, renamed, l
     try fs.link.?(fs.ctx, &vfs.Name.of("/usr/lib/c"), &vfs.Name.of("/usr/lib/d"));
     try fs.unlink.?(fs.ctx, &vfs.Name.of("/usr/lib/c"));
     try fs.rename.?(fs.ctx, &vfs.Name.of("/usr/lib/libc.so"), &vfs.Name.of("/usr/lib/libc.so.6"));
-    try fs.symlink.?(fs.ctx, &vfs.Name.of("/usr/lib/libc.so"), "libc.so.6");
+    try fs.symlink.?(fs.ctx, &vfs.Name.of("/usr/lib/libc.so"), "libc.so.6", 0, 0);
     try fs.rename.?(fs.ctx, &vfs.Name.of("/usr/lib/d"), &vfs.Name.of("/usr/lib/libc.so"));
     try fs.unlink.?(fs.ctx, &vfs.Name.of("/usr/lib/a"));
     try expect(h.kind("/usr/lib/libc.so.6") == .file);
@@ -3459,7 +3459,7 @@ fn step(k: *Stack, m: *Model, r: std.Random, one: []const u8, other: []const u8,
     switch (op) {
         0 => try agreeAs(op, m.create(one, data), putAt(k, nameFor(k, one), data)),
         1 => try agreeAs(op, m.mkdir(one), ov.mkdir.?(ov.ctx, &nameFor(k, one), 0o755, 0, 0)),
-        2 => try agreeAs(op, m.symlink(one, other), ov.symlink.?(ov.ctx, &nameFor(k, one), other)),
+        2 => try agreeAs(op, m.symlink(one, other), ov.symlink.?(ov.ctx, &nameFor(k, one), other, 0, 0)),
         3 => {
             const n = m.get(one) orelse return;
             if (n.kind != .file) return;
@@ -3771,8 +3771,8 @@ test "a path given to a subtree does not reach above it" {
     try expect(kindIn(&u.state.fs, "/var/lib/myos/outside") == .file);
     // A link out of the tree is kept as it was written: the VFS walks
     // it from the root it sees, and the filesystem follows no link.
-    try t.symlink.?(t.ctx, &vfs.Name.of("/up"), "../../../../..");
-    try t.symlink.?(t.ctx, &vfs.Name.of("/abs"), "/var/lib/myos/outside");
+    try t.symlink.?(t.ctx, &vfs.Name.of("/up"), "../../../../..", 0, 0);
+    try t.symlink.?(t.ctx, &vfs.Name.of("/abs"), "/var/lib/myos/outside", 0, 0);
     var buf: [64]u8 = undefined;
     try expectEqualStrings("../../../../..", buf[0..t.readlink.?(t.ctx, "/up", &buf).?]);
     try expectEqualStrings("/var/lib/myos/outside", buf[0..t.readlink.?(t.ctx, "/abs", &buf).?]);

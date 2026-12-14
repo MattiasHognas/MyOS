@@ -1392,3 +1392,71 @@ fn rep(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
         return &final;
     }
 }
+
+test "vfat's owner and masks from the mount's options, over the mounter's (mount(8), fs/fat/inode.c)" {
+    const Owners = fat32.Owners;
+    const mounter = Owners.defaultsFor(1000, 100, 0o022);
+    // Nothing given: the mounter's real user and group, its umask.
+    const none = try Owners.parse("", mounter);
+    try expectEqual(mounter, none);
+    try expectEqual(@as(u32, 1000), none.uid);
+    try expectEqual(@as(u16, 0o022), none.dmask);
+    const o = try Owners.parse("uid=0,gid=5,umask=077", mounter);
+    try expectEqual(Owners{ .uid = 0, .gid = 5, .fmask = 0o077, .dmask = 0o077 }, o);
+    // fmask and dmask alone; the later of umask and either wins.
+    try expectEqual(Owners{ .uid = 1000, .gid = 100, .fmask = 0o133, .dmask = 0o022 }, try Owners.parse("fmask=133", mounter));
+    try expectEqual(Owners{ .uid = 1000, .gid = 100, .fmask = 0o007, .dmask = 0o027 }, try Owners.parse("umask=007,dmask=027", mounter));
+    try expectEqual(Owners{ .uid = 1000, .gid = 100, .fmask = 0o007, .dmask = 0o007 }, try Owners.parse("dmask=027,umask=007", mounter));
+    // Linux's other options taken, empty ones skipped.
+    _ = try Owners.parse("utf8,shortname=mixed,iocharset=utf8,errors=remount-ro,,flush", mounter);
+    // What vfat does not take.
+    for ([_][]const u8{ "nosuch", "uid", "uid=", "uid=-1", "uid=4294967295", "gid=x", "umask=8", "umask=", "fmask", "uid=1 " }) |bad| {
+        try std.testing.expectError(error.Invalid, Owners.parse(bad, mounter));
+    }
+}
+
+test "vfat's modes: the masks over rwx for all, a read-only file without its write bits" {
+    const A = fat32.ATTR;
+    const o: fat32.Owners = .{ .uid = 1, .gid = 2, .fmask = 0o137, .dmask = 0o027 };
+    try expectEqual(@as(u16, 0o640), o.modeOf(A.ARCHIVE));
+    try expectEqual(@as(u16, 0o440), o.modeOf(A.ARCHIVE | A.READ_ONLY));
+    try expectEqual(@as(u16, 0o750), o.modeOf(A.DIRECTORY));
+    try expectEqual(@as(u16, 0o750), o.modeOf(A.DIRECTORY | A.READ_ONLY)); // a directory keeps its
+    const default: fat32.Owners = .{};
+    try expectEqual(@as(u16, 0o755), default.modeOf(0));
+    try expectEqual(@as(u16, 0o555), default.modeOf(A.READ_ONLY));
+}
+
+test "vfat's chmod: the read and execute bits as shown, the write bits all or (for a file) none (fat_sanitize_mode_change), exhaustive" {
+    const A = fat32.ATTR;
+    for ([_]u16{ 0o022, 0o002, 0o000, 0o077, 0o222, 0o137, 0o777 }) |m| for ([_]u8{ 0, A.READ_ONLY, A.DIRECTORY }) |attrs| for (0..0o1000) |mode_n| {
+        const o: fat32.Owners = .{ .fmask = m, .dmask = m };
+        const mode: u16 = @intCast(mode_n);
+        const dir = attrs & A.DIRECTORY != 0;
+        const shown = o.modeOf(attrs);
+        // The model, from Linux's `fat_sanitize_mode_change`.
+        const perm = mode & ~m;
+        const rx_ok = perm & 0o555 == shown & 0o555;
+        const writes: u16 = 0o222 & ~m;
+        const w = perm & 0o222;
+        const ok = rx_ok and (if (dir) w == writes else (w == 0 or w == writes));
+        const got = o.attributesFor(attrs, mode);
+        if (!ok) {
+            try std.testing.expectError(error.NotPermitted, got);
+            continue;
+        }
+        const now = try got;
+        // What it shows after is what was asked, under the mask.
+        if (writes != 0) try expectEqual(perm, o.modeOf(now));
+        try expectEqual(attrs & A.DIRECTORY, now & A.DIRECTORY);
+    };
+}
+
+test "vfat's chown: only to the mount's owner and group" {
+    const o: fat32.Owners = .{ .uid = 1000, .gid = 100 };
+    try expect(o.ownerKept(null, null));
+    try expect(o.ownerKept(1000, 100));
+    try expect(o.ownerKept(null, 100));
+    try expect(!o.ownerKept(0, null));
+    try expect(!o.ownerKept(null, 0));
+}

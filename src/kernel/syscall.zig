@@ -75,6 +75,7 @@ const kcred = @import("cred.zig");
 const perm = @import("permission.zig");
 const uts = @import("uts.zig");
 const fatfs = @import("fs/fatfs.zig");
+const fat32 = @import("fs/fat32.zig");
 const power = @import("../firmware/power.zig");
 const erofsfs = @import("fs/erofsfs.zig");
 const myfsfs = @import("fs/myfsfs.zig");
@@ -2912,8 +2913,19 @@ pub var force_locked_opens: std.atomic.Value(u32) = .init(0);
 
 /// One of `force_locked_opens` taken, if any is left.
 fn lockedOpenForced() bool {
-    var left = force_locked_opens.load(.monotonic);
-    while (left != 0) left = force_locked_opens.cmpxchgWeak(left, left - 1, .monotonic, .monotonic) orelse return true;
+    return takeForced(&force_locked_opens);
+}
+
+/// In the test kernel: how many of the next `open` calls with `O_CREAT`
+/// (not `O_EXCL`) of a file that is there take it to be made by another
+/// between their look and their making (`openCreated`'s `error.Exists`),
+/// so that the open of what the other made is seen (set by tests).
+pub var force_lost_creates: std.atomic.Value(u32) = .init(0);
+
+/// One of `counter`'s left taken, if any is.
+fn takeForced(counter: *std.atomic.Value(u32)) bool {
+    var left = counter.load(.monotonic);
+    while (left != 0) left = counter.cmpxchgWeak(left, left - 1, .monotonic, .monotonic) orelse return true;
     return false;
 }
 
@@ -3011,9 +3023,9 @@ noinline fn openObject(given: *const Path, flags: u64) u64 {
     var opened: OpenFile = .{};
     var path: []const u8 = "";
     const failed: ?u64 = switch (obj) {
-        .dir => |d| openHeldDir(d, access, &opened),
+        .dir => |d| heldDirRefused(d, flags) orelse openHeldDir(d, access, &opened),
         .file => |f| if (f.of.kind == .directory)
-            (if (lacks(f.fd, "lookup")) err(.PERM) else openHeldDir(f.of.dir.?, access, &opened))
+            (if (lacks(f.fd, "lookup")) err(.PERM) else heldDirRefused(f.of.dir.?, flags) orelse openHeldDir(f.of.dir.?, access, &opened))
         else if (directory_wanted) err(.NOTDIR) else blk: {
             path = f.of.path;
             break :blk reopen(f.of, f.fd, flags, &opened);
@@ -3021,6 +3033,46 @@ noinline fn openObject(given: *const Path, flags: u64) u64 {
     };
     if (failed) |e| return e;
     return installOpened(p, path, flags, &opened);
+}
+
+/// `openObject`'s permission for the held directory `d`, opened with
+/// `flags` through a link to it: read, as any `open` of a directory reads
+/// it (`EACCES`), with `O_NOATIME` only by its owner (`EPERM`); null to go
+/// on. One opened for writing is left to `openHeldDir` (`EISDIR`, which
+/// Linux says first).
+fn heldDirRefused(d: *const vfs.Dir, flags: u64) ?u64 {
+    if (flags & abi.O.ACCMODE != abi.O.RDONLY) return null;
+    const noatime = flags & abi.O.NOATIME != 0 and !perm.ownerAnyway();
+    if (perm.mayAnyway(perm.MAY_READ, true) and !noatime) return null;
+    const a = heldDirAttrs(d) orelse return null;
+    if (!perm.mayAnyway(perm.MAY_READ, true) and !perm.may(a, perm.MAY_READ, true)) return err(.ACCES);
+    if (noatime and !perm.mayNoatime(a.uid)) return err(.PERM);
+    return null;
+}
+
+/// `openObject`'s permission for the open file `of` (no directory),
+/// opened again with `flags` through a link to it, as any `open` of the
+/// file it is open on (Linux's `may_open` of the inode the link leads
+/// to): a file's or a device node's bits for reading and writing as
+/// asked (`O_TRUNC` writes) (`EACCES`), `O_NOATIME` only by its owner
+/// (`EPERM`). What has no bits of a filesystem (a pipe, a text of
+/// `/proc`) asks nothing here. Null to go on.
+fn reopenRefused(of: *OpenFile, flags: u64) ?u64 {
+    const access = flags & abi.O.ACCMODE;
+    var mask: u32 = 0;
+    if (access != abi.O.WRONLY) mask |= perm.MAY_READ;
+    if (access != abi.O.RDONLY or flags & abi.O.TRUNC != 0) mask |= perm.MAY_WRITE;
+    const noatime = flags & abi.O.NOATIME != 0 and !perm.ownerAnyway();
+    if (perm.mayAnyway(mask, false) and !noatime) return null;
+    const a: vfs.Attrs = if (of.device.rdev != 0)
+        .{ .mode = @truncate(of.device.mode & 0o7777), .uid = of.device.uid, .gid = of.device.gid }
+    else if (of.kind == .file and of.generated == null)
+        vfs.attrsOfNode(&of.node)
+    else
+        return null;
+    if (!perm.mayAnyway(mask, false) and !perm.may(a, mask, false)) return err(.ACCES);
+    if (noatime and !perm.mayNoatime(a.uid)) return err(.PERM);
+    return null;
 }
 
 /// `openObject` of a held directory: an open file of its own on the same
@@ -3039,6 +3091,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
     const reads = access != abi.O.WRONLY;
     const writes = access != abi.O.RDONLY;
     if (reads and lacks(fd, "read") or writes and lacks(fd, "write")) return err(.PERM);
+    if (reopenRefused(of, flags)) |e| return e;
     // A device opened by its node: the device of its number again, with
     // what its driver asks of whoever opens it.
     if (of.device.rdev != 0) {
@@ -3116,7 +3169,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
 /// the directory it is in written and searched (`EROFS` first where
 /// nothing can be made there). A file `O_CREAT` makes is opened however
 /// its bits are, as on Linux. `EACCES`, or null to go on. (The kernel's
-/// texts in `/proc` and `/sys` keep their own rules, `openGenerated`.)
+/// texts in `/proc` and `/sys` are asked by theirs: `generatedRefused`.)
 noinline fn openRefused(given: *const Path, what: *const Named, flags: u64) ?u64 {
     const path = given.text;
     const walked = &given.walked;
@@ -3152,6 +3205,37 @@ fn openMountRefused(given: *const Path, what: *const Named, flags: u64) ?u64 {
         else => {},
     }
     return null;
+}
+
+/// `open` with `O_NOATIME` of what the walk of `given` came to (`what`),
+/// once its bits allowed the open (Linux's `may_open`): only by its owner
+/// or with `CAP_FOWNER` (`EPERM`, open(2)). A file `O_CREAT` makes is the
+/// caller's own. Null to go on.
+noinline fn noatimeRefused(given: *const Path, what: *const Named, flags: u64) ?u64 {
+    if (flags & abi.O.NOATIME == 0 or perm.ownerAnyway()) return null;
+    const path = given.text;
+    const walked = &given.walked;
+    const owner: u32 = switch (what.*) {
+        .file => blk: {
+            var fm: vfs.FileMeta = undefined;
+            switch (vfs.statFile(path, walked, &fm)) {
+                .none, .stale => return null,
+                .meta => break :blk fm.meta.uid,
+                .node => |node| {
+                    defer vfs.release(&node);
+                    break :blk vfs.attrsOfNode(&node).uid;
+                },
+            }
+        },
+        .directory => (vfs.attrsWalked(path, walked, true) orelse return null).uid,
+        .node, .fifo => (vfs.attrsWalked(path, walked, false) orelse return null).uid,
+        .generated => blk: {
+            var m: vfs.Meta = undefined;
+            break :blk if (vfs.metaAt(path, &m)) m.uid else 0;
+        },
+        else => return null,
+    };
+    return if (perm.mayNoatime(owner)) null else err(.PERM);
 }
 
 /// Whether the calling thread may do `mask` to the file at `path`, which
@@ -3290,6 +3374,9 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
     // filesystem has none (`named`) gives way to a real one: `O_CREAT`
     // makes the file, as if nothing were there.
     if (flags & abi.O.CREAT != 0 and what == .generated and what.generated.file == .resolv_conf) what = .none;
+    if (comptime build_options.is_test) if (what == .file and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT and takeForced(&force_lost_creates)) {
+        what = .none;
+    };
     const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
     var opened: OpenFile = .{};
     const access = flags & abi.O.ACCMODE;
@@ -3297,6 +3384,7 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
     if (openMountRefused(given, &what, flags)) |e| return e;
     if (openRefused(given, &what, flags)) |e| return e;
+    if (noatimeRefused(given, &what, flags)) |e| return e;
     const failed: ?u64 = switch (what) {
         .symlink => err(.LOOP),
         .none => openCreated(path, &given.walked, flags, mode, directory_wanted, sure, &opened),
@@ -3324,8 +3412,11 @@ noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64,
     var made = true;
     opened.node = vfs.createAs(path, walked, madeBy(path, mode, false, 0o644)) catch |e| switch (e) {
         // Another thread made it between the look and now: opened as it
-        // is, its mode and owner the other's (as on Linux).
+        // is, its mode and owner the other's, with what any open of it
+        // asks (as on Linux, whose `O_CREAT` that finds a file opens it
+        // by `may_open`).
         error.Exists => if (flags & abi.O.EXCL != 0) return err(.EXIST) else blk: {
+            if (lostCreateRefused(path, flags)) |refused| return refused;
             if (access != abi.O.RDONLY) vfs.prepareWrite(path, null, flags & abi.O.TRUNC == 0) catch |e2| return byPathError(e2);
             made = false;
             break :blk vfs.lookup(path) orelse return err(.NOENT);
@@ -3340,6 +3431,24 @@ noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64,
     opened.append = flags & abi.O.APPEND != 0;
     if (opened.writable) if (startWriting(opened)) |e| return e;
     if (made) kinotify.notify(path, kinotify.IN.CREATE, 0, false);
+    return null;
+}
+
+/// `openCreated`'s permission for the file at `path` another made first,
+/// opened with `flags`: its bits read and written as asked (`O_TRUNC`
+/// writes) (`EACCES`), `O_NOATIME` only by its owner (`EPERM`), as for
+/// any file that was there. Null to go on.
+noinline fn lostCreateRefused(path: []const u8, flags: u64) ?u64 {
+    const access = flags & abi.O.ACCMODE;
+    var mask: u32 = 0;
+    if (access != abi.O.WRONLY) mask |= perm.MAY_READ;
+    if (access != abi.O.RDONLY or flags & abi.O.TRUNC != 0) mask |= perm.MAY_WRITE;
+    const noatime = flags & abi.O.NOATIME != 0 and !perm.ownerAnyway();
+    if (perm.mayAnyway(mask, false) and !noatime) return null;
+    const node = vfs.lookup(path) orelse return null; // (the caller finds that out)
+    defer vfs.release(&node);
+    if (!perm.mayFile(&node, mask)) return err(.ACCES);
+    if (noatime and !perm.mayNoatime(vfs.attrsOfNode(&node).uid)) return err(.PERM);
     return null;
 }
 
@@ -3533,6 +3642,7 @@ noinline fn openFifo(id: u64, flags: u64, opened: *OpenFile) ?u64 {
 /// (`generatedStat`).
 noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8, access: u64, opened: *OpenFile) ?u64 {
     const g = what.generated;
+    if (generatedRefused(p, &g, path, access)) |e| return e;
     // A thread's name can be written (`pthread_setname_np` does it so):
     // the caller's own threads only.
     const comm_file = g.file == .comm or g.file == .task_comm;
@@ -3556,6 +3666,29 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
     opened.generated = text;
     opened.node = open_file.memoryNode(text, if (g.ino != 0) g.ino else pathIno(path, ""));
     opened.node.dev = if (g.dev != 0) g.dev else vfs.devAt(path);
+    return null;
+}
+
+/// `openGenerated`'s permission, for the caller `p`, of the text `g` at
+/// `path` opened as `access` asks: its bits and owner as `stat` says them
+/// (`generatedStat`), read and written by them as any file's
+/// (`EACCES`); and another process's `maps` only for who may trace it
+/// (`perm.mayTraceRead`, `EACCES` as Linux's `mm_access`). Null to go on
+/// (what may be written at all is `openGenerated`'s).
+noinline fn generatedRefused(p: *proc.Process, g: *const Generated, path: []const u8, access: u64) ?u64 {
+    var mask: u32 = 0;
+    if (access != abi.O.WRONLY) mask |= perm.MAY_READ;
+    if (access != abi.O.RDONLY) mask |= perm.MAY_WRITE;
+    if (!perm.mayAnyway(mask, false)) {
+        var m: vfs.Meta = undefined;
+        if (g.dev != 0 and vfs.metaAt(path, &m) and !perm.may(.{ .mode = m.mode & 0o7777, .uid = m.uid, .gid = m.gid }, mask, false)) return err(.ACCES);
+    }
+    if (g.file == .maps and g.pid != 0 and g.pid != p.pid) {
+        const other = proc.findRetained(g.pid) orelse return err(.NOENT);
+        defer proc.release(other);
+        const c = proc.credOf(other);
+        if (!perm.mayTraceRead(&c, false, other.dumpable.load(.acquire) == 1)) return err(.ACCES);
+    }
     return null;
 }
 
@@ -4106,6 +4239,14 @@ fn generatedStat(g: *const Generated, path: []const u8) abi.Stat {
     st.dev = if (g.dev != 0) g.dev else vfs.devAt(path);
     st.ino = if (g.ino != 0) g.ino else pathIno(path, "");
     st.nlink = 1;
+    // Its bits and owner as its filesystem says them (a process's files
+    // its effective user's: `proc_fs.metaOf`).
+    var m: vfs.Meta = undefined;
+    if (g.dev != 0 and vfs.metaAt(path, &m)) {
+        st.mode = abi.S.IFREG | @as(u32, m.mode & 0o7777);
+        st.uid = m.uid;
+        st.gid = m.gid;
+    }
     return st;
 }
 
@@ -4554,7 +4695,11 @@ fn symlinkTry(target: []const u8, dirfd: u64, path_ptr: u64) u64 {
     defer given.deinit();
     if (nameTaken(namedWalked(&given))) return err(.EXIST);
     if (makeRefused(given.text, &given.walked)) |e| return e;
-    vfs.symlinkWalked(given.text, &given.walked, target) catch |e| return changeError(e);
+    // Its owner the caller's filesystem user and group (a set-group-ID
+    // directory's group), as Linux's: whose it is decides who follows it
+    // in a sticky directory (`fs.protected_symlinks`).
+    const made = madeBy(given.text, 0o777, false, 0o777);
+    vfs.symlinkWalked(given.text, &given.walked, target, made.uid, made.gid) catch |e| return changeError(e);
     kinotify.notify(given.text, kinotify.IN.CREATE, 0, false);
     return 0;
 }
@@ -4591,6 +4736,9 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
         else => return err(.XDEV), // what the kernel itself provides
     }
     if (nameTaken(namedTry(&new, by_path))) return err(.EXIST);
+    // Debian's `fs.protected_hardlinks` (`perm.mayLink`), asked before the
+    // directory is (Linux's `may_linkat`, then `vfs_link`).
+    if (linkRefused(old.text, answerOf(&old, by_path))) |e| return e;
     if (makeRefused(new.text, answerOf(&new, by_path))) |e| return e;
     vfs.linkWalked(old.text, answerOf(&old, by_path), new.text, answerOf(&new, by_path)) catch |e| return switch (e) {
         error.Invalid => err(.PERM),
@@ -4599,6 +4747,17 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
     kinotify.notify(new.text, kinotify.IN.CREATE, 0, false);
     kinotify.notify(old.text, kinotify.IN.ATTRIB, 0, false); // one more name
     return 0;
+}
+
+/// For `link`: a hard link to the file at `path` (a walk's answer,
+/// `walked` its walk's; null: by the path) only by its owner, a caller
+/// with `CAP_FOWNER`, or one that may read and write it, and it neither
+/// set-user-ID nor set-group-ID and runnable by the group (`EPERM`,
+/// `perm.mayLink`). Null to go on.
+fn linkRefused(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
+    if (perm.ownerAnyway()) return null;
+    const a = vfs.attrsWalked(path, walked, false) orelse return null;
+    return if (perm.mayLink(a)) null else err(.PERM);
 }
 
 /// `utimensat` (and `futimens`, which is it with a null path): set a
@@ -5119,8 +5278,9 @@ fn sysGetcwd(buf: u64, size: u64) u64 {
 
 /// `chdir` and `fchdir`: make the directory at a path, or the one a
 /// descriptor is open on, the process's working directory, which relative
-/// paths start from. `ENOENT`, `ENOTDIR`; `EBADF` for a descriptor that is
-/// not open; `ENOMEM`.
+/// paths start from. `ENOENT`, `ENOTDIR`; `EACCES` for a directory the
+/// caller may not search, whether named or open; `EBADF` for a descriptor
+/// that is not open; `ENOMEM`.
 fn sysChdir(path_ptr: u64) u64 {
     var tries: u8 = 0;
     while (tries < Path.AGAIN_TRIES) : (tries += 1) {
@@ -5153,6 +5313,8 @@ fn sysFchdir(fd: u64) u64 {
     const of = getFile(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .directory) return err(.NOTDIR);
+    // Searched, as `chdir` searches it (Linux's `fchdir`, `MAY_EXEC`).
+    if (!heldDirMay(of.dir.?, perm.MAY_EXEC)) return err(.ACCES);
     // The directory the descriptor is of, itself: wherever it is by now,
     // and a removed one too, as Linux's.
     setCwdTo(vfs.dirs.retain(of.dir.?));
@@ -5567,6 +5729,24 @@ noinline fn statHeldDir(d: *const vfs.Dir, st: *abi.Stat) ?u64 {
     }
 }
 
+/// Whether the calling thread may do `mask` to the held directory `d`,
+/// by its bits and owner as `fstat` says them (`statHeldDir`): `fchdir`
+/// searches it, and an `open` of it through a link to it reads it. Nothing
+/// is read of it for a caller whose capabilities allow it anyway.
+fn heldDirMay(d: *const vfs.Dir, mask: u32) bool {
+    if (perm.mayAnyway(mask, true)) return true;
+    const a = heldDirAttrs(d) orelse return true; // (the call finds that out itself)
+    return perm.may(a, mask, true);
+}
+
+/// The bits, owner and group of the held directory `d`, as `fstat` says
+/// them (`statHeldDir`); null if they cannot be said.
+fn heldDirAttrs(d: *const vfs.Dir) ?vfs.Attrs {
+    var st: abi.Stat = undefined;
+    if (statHeldDir(d, &st) != null) return null;
+    return .{ .mode = @truncate(st.mode & 0o7777), .uid = st.uid, .gid = st.gid };
+}
+
 /// `statHeldDir` of a directory that was removed: what `stat` said of it
 /// just before (kept by whoever removed it, `lastStat`), with no link
 /// left, as Linux's. One nobody noted (removed by the kernel itself) is
@@ -5696,6 +5876,9 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
             return access | if (nonblocking(of)) @as(u64, abi.O.NONBLOCK) else 0;
         },
         4 => { // F_SETFL: only O_NONBLOCK can change
+            // `O_NOATIME` asked only by the owner, as `open` asks it
+            // (Linux's `setfl`); nothing is kept of it.
+            if (arg & abi.O.NOATIME != 0) if (setflNoatimeRefused(of)) |e| return e;
             open_file.setNonblocking(of, arg & abi.O.NONBLOCK != 0);
             return 0;
         },
@@ -5715,6 +5898,20 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         else => return err(.INVAL),
     }
+}
+
+/// `fcntl`'s `F_SETFL` with `O_NOATIME` of the open file `of`: only by
+/// the owner of what it is open on, or with `CAP_FOWNER` (`EPERM`); what
+/// has no owner of a filesystem's (a pipe, a socket) asks nothing. Null
+/// to go on.
+fn setflNoatimeRefused(of: *OpenFile) ?u64 {
+    if (perm.ownerAnyway()) return null;
+    const owner: u32 = if (of.device.rdev != 0) of.device.uid else switch (of.kind) {
+        .file => if (of.generated == null) vfs.attrsOfNode(&of.node).uid else return null,
+        .directory => (heldDirAttrs(of.dir.?) orelse return null).uid,
+        else => return null,
+    };
+    return if (perm.mayNoatime(owner)) null else err(.PERM);
 }
 
 /// `struct flock`, of the record-lock commands of `fcntl`.
@@ -6811,6 +7008,9 @@ fn bindPathTry(u: *kunix.Unix, name: *const kunix.Name) u64 {
     const parent = if (slash == 0) "/" else given.text[0..slash];
     if (named(parent) != .directory) return err(.NOENT);
     if (!vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS);
+    // Made as any name is: its directory written and searched (Linux's
+    // `unix_bind_bsd` makes it with `vfs_mknod`).
+    if (makeRefused(given.text, &given.walked)) |e| return e;
     const id = Special.socket(kunix.newId()).word;
     const made = madeBy(given.text, 0o777, false, 0o777);
     vfs.makeFifoWalked(given.text, &given.walked, id, made.mode, made.uid, made.gid) catch |e| return changeError(e);
@@ -6838,13 +7038,29 @@ fn unixTarget(addr: u64, len: u64) union(enum) { target: kunix.Target, err: u64 
                 .fail => |e| return .{ .err = e },
             };
             defer given.deinit();
-            return switch (namedWalked(&given)) {
+            const what = namedWalked(&given);
+            if (what != .none) if (unixPathRefused(given.text, &given.walked, what)) |e| return .{ .err = e };
+            return switch (what) {
                 .socket => |id| .{ .target = .{ .fs_id = id } },
                 .none => .{ .err = err(.NOENT) },
                 else => .{ .err = err(.CONNREFUSED) },
             };
         },
     }
+}
+
+/// For `connect` and `sendto` to a Unix-domain socket's path: what it
+/// names written by the caller (Linux's `unix_find_bsd`, which asks it
+/// before whether that is a socket at all: `EACCES`). Null to go on.
+fn unixPathRefused(path: []const u8, walked: *const vfs.Walked, what: Named) ?u64 {
+    const dir = what == .directory;
+    if (perm.mayAnyway(perm.MAY_WRITE, dir)) return null;
+    const allowed = switch (what) {
+        .file => fileMay(path, walked, perm.MAY_WRITE),
+        .directory, .socket, .fifo, .node => perm.may(vfs.attrsWalked(path, walked, dir) orelse return null, perm.MAY_WRITE, dir),
+        else => true,
+    };
+    return if (allowed) null else err(.ACCES);
 }
 
 /// `sendto` with an address on a datagram socket of the Unix domain.
@@ -9815,8 +10031,9 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// device nodes do not open, `EACCES`; its programs do not run, `EACCES`,
 /// nor are its files mapped to be run, `EPERM`; `/proc/mounts` and
 /// `statfs` say them), and a flag beyond those that ask for no more than that is
-/// `EINVAL` (no remount, bind or move); `data` (the options) is not
-/// looked at. Only with `CAP_SYS_ADMIN` (as Linux; `EPERM`). The mount is
+/// `EINVAL` (no remount, bind or move); `data` (the options) is looked
+/// at for "vfat" alone, whose owner, group and masks it gives
+/// (`vfatOwners`), and not for the others. Only with `CAP_SYS_ADMIN` (as Linux; `EPERM`). The mount is
 /// in the caller's table (`vfs.mountOwned`): a process in a view mounts
 /// into a table of the view's own, made a copy of the one it saw at its
 /// first mount or unmount (`view.ownTable`), so what it mounts is seen in
@@ -9832,7 +10049,6 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// `ENOSPC` when the mount table is full; `ENOTDIR` and the path errors
 /// for `target`.
 fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
-    _ = data;
     if (mayMount()) |e| return e;
     var text: [64]u8 = undefined;
     const type_len = uaccess.copyStringFromUser(&text, type_ptr) catch |e| return switch (e) {
@@ -9846,6 +10062,9 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
     const read_only = bits & abi.MS.RDONLY != 0;
     if (!read_only and kind == .erofs) return err(.ROFS);
+    // A FAT volume's owner, group and masks, from its options.
+    var owners: fat32.Owners = .{};
+    if (kind == .vfat) if (vfatOwners(data, &owners)) |e| return e;
     // The device, by the block device node the source names (the kernel's
     // own filesystems have none: their source is not looked at).
     var device: ?*const blk_device.Device = null;
@@ -9867,7 +10086,7 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     // the mount (`vfs.MountFlags`); the other flags taken change nothing.
     const mount_flags: vfs.MountFlags = .{ .read_only = read_only, .nosuid = bits & abi.MS.NOSUID != 0, .nodev = bits & abi.MS.NODEV != 0, .noexec = bits & abi.MS.NOEXEC != 0 };
     ownCallerTable();
-    if (device) |d| return mountAs(kind, d.name, target.text, read_only, mount_flags);
+    if (device) |d| return mountAs(kind, d.name, target.text, read_only, mount_flags, owners);
     devtmpfs.mountAt(target.text, kernelFs(kind), mount_flags) catch |e| return switch (e) {
         error.OutOfMemory => err(.NOMEM),
         error.TooManyMounts => err(.NOSPC),
@@ -9877,6 +10096,30 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
 }
 
 const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts, proc, sysfs, cgroup2 };
+
+/// A FAT volume's owner, group and masks, from `mount`'s options at
+/// `data` (a string, at most a page as Linux copies; 0: none), over what
+/// a mount without them has (the caller's real user and group, its umask
+/// for both masks), into `out` (`fat32.Owners.parse`, Linux's `vfat`): an
+/// error number, or null. `EINVAL` for an option `vfat` does not know or
+/// a value it does not take, `EFAULT`.
+noinline fn vfatOwners(data: u64, out: *fat32.Owners) ?u64 {
+    const c = &thread.current().cred;
+    const umask: u16 = if (thread.current().process) |p| @truncate(p.umask.load(.monotonic)) else 0o022;
+    const defaults = fat32.Owners.defaultsFor(c.uid[kcred.REAL], c.gid[kcred.REAL], umask);
+    if (data == 0) {
+        out.* = defaults;
+        return null;
+    }
+    const text = heap.allocator.alloc(u8, 4096) catch return err(.NOMEM);
+    defer heap.allocator.free(text);
+    const len = uaccess.copyStringFromUser(text, data) catch |e| return switch (e) {
+        error.Fault => err(.FAULT),
+        error.TooLong => err(.INVAL),
+    };
+    out.* = fat32.Owners.parse(text[0..len], defaults) catch return err(.INVAL);
+    return null;
+}
 
 /// The kernel's own filesystem of type `kind`, which has no device.
 fn kernelFs(kind: MountType) vfs.Fs {
@@ -9912,9 +10155,9 @@ noinline fn mountSource(source_ptr: u64, out: *?*const blk_device.Device) ?u64 {
 /// The rest of `mount`: the filesystem's own. Not inlined: the volume is
 /// read below it, deep on the kernel stack, and `sysMount`'s frame holds
 /// the path and the names.
-noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, read_only: bool, flags: vfs.MountFlags) u64 {
+noinline fn mountAs(kind: MountType, device: []const u8, target: []const u8, read_only: bool, flags: vfs.MountFlags, owners: fat32.Owners) u64 {
     const mounted = switch (kind) {
-        .vfat => fatfs.mountWith(device, target, read_only, flags),
+        .vfat => fatfs.mountWith(device, target, read_only, flags, owners),
         .erofs => erofsfs.mountWith(device, target, flags),
         .myfs => myfsfs.mountWith(device, target, read_only, flags),
         .devtmpfs, .devpts, .proc, .sysfs, .cgroup2 => unreachable, // (`devtmpfs.mountAt`)

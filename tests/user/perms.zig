@@ -29,6 +29,14 @@
 //! - User 0 without `CAP_DAC_OVERRIDE` and `CAP_DAC_READ_SEARCH` is
 //!   anyone; with `CAP_DAC_READ_SEARCH` alone it reads and searches but
 //!   does not write.
+//! - `fchdir` searches the directory, as `chdir` does.
+//! - A descriptor opened again by its link (`/proc/self/fd/<n>`,
+//!   `/dev/fd/<n>`) is any `open` of what it is open on, by who asks now.
+//! - A Unix-domain socket's path: `bind` makes a name as any call does,
+//!   `connect` writes what the path names.
+//!
+//! What only an owner may do, and what Debian's protections add, are
+//! `/test/protect`'s, which shares these helpers.
 //!
 //! Everything it makes is under a directory named after its process and
 //! is removed again. Exits with 0, or with the number of the first
@@ -45,9 +53,9 @@ const abi = lib.abi;
 const Sys = lib.Sys;
 const O = abi.O;
 
-const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
-const EACCES = lib.err(.ACCES);
-const EPERM = lib.err(.PERM);
+pub const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
+pub const EACCES = lib.err(.ACCES);
+pub const EPERM = lib.err(.PERM);
 const AT_EACCESS = 0x200;
 const R_OK = 4;
 const W_OK = 2;
@@ -55,20 +63,23 @@ const X_OK = 1;
 const CAP_DAC_OVERRIDE = 1;
 const CAP_DAC_READ_SEARCH = 2;
 
-fn expect(ok: bool, check: u64) void {
+pub fn expect(ok: bool, check: u64) void {
     if (!ok) lib.exit(check);
 }
 
+/// The program's name, in what `is` says.
+pub var program: []const u8 = "perms";
+
 /// A call's result `got` is `want` (0, or an error); else what it was is
 /// said, and the program ends with `check`.
-fn is(got: u64, want: u64, check: u64) void {
+pub fn is(got: u64, want: u64, check: u64) void {
     if (got == want) return;
     const e: i64 = @bitCast(got);
-    lib.print("perms: check {d}: {d}, not {d}\n", .{ check, e, @as(i64, @bitCast(want)) });
+    lib.print("{s}: check {d}: {d}, not {d}\n", .{ program, check, e, @as(i64, @bitCast(want)) });
     lib.exit(check);
 }
 
-fn wait(pid: u64) i32 {
+pub fn wait(pid: u64) i32 {
     var status: i32 = -1;
     _ = lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, 0, 0, 0);
     return status;
@@ -76,7 +87,7 @@ fn wait(pid: u64) i32 {
 
 /// Wait for `child`; its failing check is this program's, and `check`
 /// if it was killed.
-fn waitOk(child: u64, check: u64) void {
+pub fn waitOk(child: u64, check: u64) void {
     const status = wait(child);
     if (status & 0x7F != 0) lib.exit(check);
     const code: u64 = @intCast((status >> 8) & 0xFF);
@@ -84,11 +95,11 @@ fn waitOk(child: u64, check: u64) void {
 }
 
 /// The first failing check of a part (`run`), or 0.
-var failed: u64 = 0;
+pub var failed: u64 = 0;
 
 /// Run `part` in a child; its failing check is this program's (the parts
 /// after it run all the same, and what they made is removed).
-fn run(part: *const fn () noreturn) void {
+pub fn run(part: *const fn () noreturn) void {
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     if (child == 0) part();
     const status = wait(child);
@@ -97,11 +108,11 @@ fn run(part: *const fn () noreturn) void {
 }
 
 /// Whether there is a disk, `/dev/nvme0n1`, as user 0 sees it.
-var disk = false;
+pub var disk = false;
 
 /// The paths, made of the directory the test works in.
-var base_buf: [128:0]u8 = @splat(0);
-var base_len: usize = 0;
+pub var base_buf: [128:0]u8 = @splat(0);
+pub var base_len: usize = 0;
 
 /// The buffers `at` makes paths in, used in turn: a path stays as it is
 /// until seven more were made.
@@ -109,7 +120,7 @@ var at_bufs: [8][192:0]u8 = @splat(@splat(0));
 var at_next: usize = 0;
 
 /// `name` under the test's directory.
-fn at(name: []const u8) [*:0]const u8 {
+pub fn at(name: []const u8) [*:0]const u8 {
     const buf = &at_bufs[at_next];
     at_next = (at_next + 1) % at_bufs.len;
     const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/{s}", .{ base_buf[0..base_len], name }) catch lib.exit(190);
@@ -117,35 +128,35 @@ fn at(name: []const u8) [*:0]const u8 {
     return @ptrCast(buf);
 }
 
-fn open(path: [*:0]const u8, flags: u64) u64 {
+pub fn open(path: [*:0]const u8, flags: u64) u64 {
     return lib.syscall(Sys.open, @intFromPtr(path), flags, 0o644);
 }
 
 /// `open`'s result, the descriptor closed: 0 or the error.
-fn tryOpen(path: [*:0]const u8, flags: u64) u64 {
+pub fn tryOpen(path: [*:0]const u8, flags: u64) u64 {
     const fd = open(path, flags);
     if (lib.isError(fd)) return fd;
     _ = lib.close(fd);
     return 0;
 }
 
-fn mkdir(path: [*:0]const u8, mode: u64) u64 {
+pub fn mkdir(path: [*:0]const u8, mode: u64) u64 {
     return lib.syscall(Sys.mkdir, @intFromPtr(path), mode, 0);
 }
 
-fn chmod(path: [*:0]const u8, mode: u64) u64 {
+pub fn chmod(path: [*:0]const u8, mode: u64) u64 {
     return lib.syscall(Sys.chmod, @intFromPtr(path), mode, 0);
 }
 
-fn chown(path: [*:0]const u8, uid: u64, gid: u64) u64 {
+pub fn chown(path: [*:0]const u8, uid: u64, gid: u64) u64 {
     return lib.syscall(Sys.chown, @intFromPtr(path), uid, gid);
 }
 
-fn unlink(path: [*:0]const u8) u64 {
+pub fn unlink(path: [*:0]const u8) u64 {
     return lib.syscall(Sys.unlink, @intFromPtr(path), 0, 0);
 }
 
-fn rmdir(path: [*:0]const u8) u64 {
+pub fn rmdir(path: [*:0]const u8) u64 {
     return lib.syscall(Sys.rmdir, @intFromPtr(path), 0, 0);
 }
 
@@ -161,13 +172,13 @@ fn eaccess(path: [*:0]const u8, mode: u64) u64 {
     return lib.syscall6(Sys.faccessat2, CWD, @intFromPtr(path), mode, AT_EACCESS, 0, 0);
 }
 
-fn statOf(path: [*:0]const u8) u64 {
+pub fn statOf(path: [*:0]const u8) u64 {
     var st: abi.Stat = undefined;
     return lib.syscall(Sys.stat, @intFromPtr(path), @intFromPtr(&st), 0);
 }
 
 /// A file at `path` holding "text", owned by `uid` and `gid`, of `mode`.
-fn file(path: [*:0]const u8, uid: u64, gid: u64, mode: u64, check: u64) void {
+pub fn file(path: [*:0]const u8, uid: u64, gid: u64, mode: u64, check: u64) void {
     const fd = open(path, O.WRONLY | O.CREAT | O.TRUNC);
     expect(!lib.isError(fd), check);
     expect(lib.syscall(Sys.write, fd, @intFromPtr("text"), 4) == 4, check);
@@ -176,13 +187,13 @@ fn file(path: [*:0]const u8, uid: u64, gid: u64, mode: u64, check: u64) void {
 }
 
 /// A directory at `path`, owned by `uid` and `gid`, of `mode`.
-fn dir(path: [*:0]const u8, uid: u64, gid: u64, mode: u64, check: u64) void {
+pub fn dir(path: [*:0]const u8, uid: u64, gid: u64, mode: u64, check: u64) void {
     expect(mkdir(path, 0o700) == 0, check);
     expect(chown(path, uid, gid) == 0 and chmod(path, mode) == 0, check);
 }
 
 /// Copy this program to `to`, owned by user 0, of `mode`.
-fn copySelf(to: [*:0]const u8, mode: u64, check: u64) void {
+pub fn copySelf(to: [*:0]const u8, mode: u64, check: u64) void {
     const in = lib.open(lib.argv()[0]);
     expect(!lib.isError(in), check);
     defer _ = lib.close(in);
@@ -199,7 +210,7 @@ fn copySelf(to: [*:0]const u8, mode: u64, check: u64) void {
 
 /// Down to `uid` and `gid` (real, effective and saved), with the
 /// supplementary groups `groups`.
-fn become(uid: u64, gid: u64, groups: []const u32) void {
+pub fn become(uid: u64, gid: u64, groups: []const u32) void {
     is(lib.syscall(Sys.setgroups, groups.len, @intFromPtr(groups.ptr), 0), 0, 180);
     is(lib.syscall(Sys.setresgid, gid, gid, gid), 0, 181);
     is(lib.syscall(Sys.setresuid, uid, uid, uid), 0, 182);
@@ -207,7 +218,7 @@ fn become(uid: u64, gid: u64, groups: []const u32) void {
 
 /// The calling thread's effective capabilities made `effective` (within
 /// the permitted ones, which stay).
-fn setEffective(effective: u64) void {
+pub fn setEffective(effective: u64) void {
     var h: abi.CapHeader = .{ .version = abi.CAP_VERSION.V3, .pid = 0 };
     var d: [2]abi.CapData = undefined;
     is(lib.syscall(Sys.capget, @intFromPtr(&h), @intFromPtr(&d), 0), 0, 183);
@@ -218,7 +229,7 @@ fn setEffective(effective: u64) void {
 
 /// `execve` of `path` in a child, which exits with 0 if it runs (this
 /// program, asked to say nothing more): 0, or the error `execve` gave.
-fn runs(path: [*:0]const u8) u64 {
+pub fn runs(path: [*:0]const u8) u64 {
     var fds: [2]i32 = undefined;
     is(lib.syscall(Sys.pipe, @intFromPtr(&fds), 0, 0), 0, 185);
     const child = lib.syscall(Sys.fork, 0, 0, 0);
@@ -281,6 +292,9 @@ pub fn main() noreturn {
     run(accessRealIds);
     run(effectiveRoot);
     run(capabilities);
+    run(fchdirSearch);
+    run(reopenChecked);
+    run(unixPaths);
 
     // Everything goes again, whatever a part left (user 0 searches and
     // removes anywhere): the cases after this one start with nothing of
@@ -294,7 +308,7 @@ pub fn main() noreturn {
 
 /// What is in the directory `parent`, removed, directories with what is in
 /// them (`depth` deep already); false if something could not be.
-fn removeIn(parent: u64, depth: usize) bool {
+pub fn removeIn(parent: u64, depth: usize) bool {
     if (depth > 4) return false;
     var block: [1024]u8 align(8) = undefined;
     var ok = true;
@@ -733,4 +747,111 @@ fn capabilities() noreturn {
     setEffective(all);
     is(tryOpen(at("mine"), O.RDWR), 0, 170);
     lib.exit(0);
+}
+
+/// `fchdir` searches the directory it is given, as `chdir` does
+/// (`EACCES`): one opened for reading by whoever may read it is not
+/// entered by one who may not search it.
+fn fchdirSearch() noreturn {
+    become(1001, 101, &.{});
+    const fd = open(at("listable"), O.RDONLY | O.DIRECTORY);
+    expect(!lib.isError(fd), 25);
+    is(lib.syscall(Sys.fchdir, fd, 0, 0), EACCES, 26);
+    _ = lib.close(fd);
+    const own = open(at("shared"), O.RDONLY | O.DIRECTORY);
+    expect(!lib.isError(own), 27);
+    is(lib.syscall(Sys.fchdir, own, 0, 0), 0, 28);
+    lib.exit(0);
+}
+
+/// `/proc/self/fd/<n>` and `/dev/fd/<n>`: opening a descriptor again by
+/// its link is any `open` of what it is open on, by the caller's
+/// credentials now: user 0 opened them, user 1000 opens them again.
+fn reopenChecked() noreturn {
+    const readable = open(at("readable"), O.RDONLY);
+    const root_only = open(at("root-only"), O.RDONLY);
+    const private = open(at("private"), O.RDONLY | O.DIRECTORY);
+    const disk_fd = if (disk) open("/dev/nvme0n1", O.RDONLY) else 0;
+    expect(!lib.isError(readable) and !lib.isError(root_only) and !lib.isError(private) and !lib.isError(disk_fd), 201);
+    become(1001, 101, &.{});
+    var buf: [64:0]u8 = @splat(0);
+    is(tryOpen(fdPath(&buf, "/proc/self/fd", readable), O.RDONLY), 0, 202);
+    is(tryOpen(fdPath(&buf, "/proc/self/fd", readable), O.RDWR), EACCES, 203);
+    is(tryOpen(fdPath(&buf, "/dev/fd", readable), O.WRONLY), EACCES, 204);
+    is(tryOpen(fdPath(&buf, "/dev/fd", readable), O.RDONLY | O.TRUNC), EACCES, 205);
+    is(tryOpen(fdPath(&buf, "/proc/self/fd", root_only), O.RDONLY), EACCES, 206);
+    // A directory by its read bit (user 1000's, 0700).
+    is(tryOpen(fdPath(&buf, "/proc/self/fd", private), O.RDONLY | O.DIRECTORY), EACCES, 207);
+    // `O_NOATIME` by the owner only, after the bits (`EPERM`).
+    is(tryOpen(fdPath(&buf, "/dev/fd", readable), O.RDONLY | O.NOATIME), EPERM, 208);
+    // A device by its node's bits.
+    if (disk) is(tryOpen(fdPath(&buf, "/proc/self/fd", disk_fd), O.RDONLY), EACCES, 209);
+    // What it holds stays as it was opened.
+    var b: [4]u8 = undefined;
+    expect(lib.read(root_only, &b) == 4, 210);
+    lib.exit(0);
+}
+
+/// `<dir>/<fd>` in `buf`.
+pub fn fdPath(buf: *[64:0]u8, dir_path: []const u8, fd: u64) [*:0]const u8 {
+    const s = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}/{d}", .{ dir_path, fd }) catch lib.exit(192);
+    buf[s.len] = 0;
+    return @ptrCast(buf);
+}
+
+/// A Unix-domain socket's path: `bind` makes it as any name is made
+/// (its directory written and searched, `EACCES`; a name there already
+/// is `EADDRINUSE` first); `connect` writes what the path names, asked
+/// before whether it is a socket at all (unix(7), `EACCES`).
+fn unixPaths() noreturn {
+    const binder = lib.syscall(Sys.fork, 0, 0, 0);
+    if (binder == 0) {
+        become(1000, 100, &.{});
+        is(bindTo(at("locked/sock")), EACCES, 211);
+        is(bindTo(at("locked/f")), lib.err(.ADDRINUSE), 212);
+        is(bindTo(at("shared/sock")), 0, 213);
+        is(chmod(at("shared/sock"), 0o700), 0, 214);
+        lib.exit(0);
+    }
+    waitOk(binder, 215);
+    const other = lib.syscall(Sys.fork, 0, 0, 0);
+    if (other == 0) {
+        become(1001, 101, &.{});
+        is(connectTo(at("shared/sock")), EACCES, 216);
+        is(connectTo(at("readable")), EACCES, 217);
+        // Written, but no socket, or none listening: refused.
+        is(connectTo(at("everyones")), lib.err(.CONNREFUSED), 218);
+        is(chmod(at("shared/sock"), 0o777), EPERM, 219);
+        lib.exit(0);
+    }
+    waitOk(other, 220);
+    is(chmod(at("shared/sock"), 0o777), 0, 221);
+    become(1001, 101, &.{});
+    is(connectTo(at("shared/sock")), lib.err(.CONNREFUSED), 222);
+    lib.exit(0);
+}
+
+fn unixAddr(path: [*:0]const u8) abi.SockaddrUn {
+    var a: abi.SockaddrUn = .{};
+    const s = std.mem.span(path);
+    @memcpy(a.path[0..s.len], s);
+    return a;
+}
+
+/// `bind` of a new stream socket to `path`: 0 or the error.
+fn bindTo(path: [*:0]const u8) u64 {
+    const fd = lib.syscall(Sys.socket, abi.AF.UNIX, abi.SOCK.STREAM, 0);
+    expect(!lib.isError(fd), 193);
+    defer _ = lib.close(fd);
+    const a = unixAddr(path);
+    return lib.syscall(Sys.bind, fd, @intFromPtr(&a), @sizeOf(abi.SockaddrUn));
+}
+
+/// `connect` of a new stream socket to `path`: 0 or the error.
+fn connectTo(path: [*:0]const u8) u64 {
+    const fd = lib.syscall(Sys.socket, abi.AF.UNIX, abi.SOCK.STREAM, 0);
+    expect(!lib.isError(fd), 194);
+    defer _ = lib.close(fd);
+    const a = unixAddr(path);
+    return lib.syscall(Sys.connect, fd, @intFromPtr(&a), @sizeOf(abi.SockaddrUn));
 }

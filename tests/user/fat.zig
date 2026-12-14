@@ -6,7 +6,11 @@
 //! below one of its directories, a private mapping, `EROFS` for every change of a
 //! read-only mount (`/test/fatwrite` writes one), and `EBUSY`
 //! while a file of it is open; then `umount2`, after which the directory
-//! is empty again; and `EPERM` for a process that is not user 0.
+//! is empty again; owners and modes from the options `uid=`, `gid=`,
+//! `umask=`, `fmask=` and `dmask=` (the mounter's real IDs and umask for
+//! what they do not give), checked as on any filesystem, and `EINVAL` for
+//! an option `vfat` does not take; and `EPERM` for a process that is not
+//! user 0.
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -37,6 +41,44 @@ fn mount(source: [*:0]const u8, target: [*:0]const u8, fstype: [*:0]const u8, fl
 
 fn umount(target: [*:0]const u8) u64 {
     return lib.syscall(Sys.umount2, @intFromPtr(target), 0, 0);
+}
+
+/// `mount` with the options `data`.
+fn mountWith(source: [*:0]const u8, target: [*:0]const u8, flags: u64, data: [*:0]const u8) u64 {
+    return lib.syscall6(Sys.mount, @intFromPtr(source), @intFromPtr(target), @intFromPtr("vfat"), flags, @intFromPtr(data), 0);
+}
+
+/// Whether `stat` of `path` says the owner `uid`, the group `gid` and
+/// the mode `mode`.
+fn owned(path: [*:0]const u8, uid: u32, gid: u32, mode: u32) bool {
+    const st = stat(path) orelse return false;
+    if (st.uid == uid and st.gid == gid and st.mode == mode) return true;
+    lib.print("fat: {s}: {d}:{d} {o}\n", .{ path, st.uid, st.gid, st.mode });
+    return false;
+}
+
+/// `open` of `path` for reading in a child that became user `uid` and
+/// group `gid`: 0, or the error.
+fn opensAs(uid: u64, gid: u64, path: [*:0]const u8) u64 {
+    var fds: [2]i32 = undefined;
+    if (lib.syscall(Sys.pipe, @intFromPtr(&fds), 0, 0) != 0) return lib.err(.NOMEM);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        _ = lib.syscall(Sys.setgroups, 0, 0, 0);
+        _ = lib.syscall(Sys.setresgid, gid, gid, gid);
+        _ = lib.syscall(Sys.setresuid, uid, uid, uid);
+        const fd = open(path, O.RDONLY);
+        const r: u64 = if (lib.isError(fd)) fd else 0;
+        _ = lib.syscall(Sys.write, @intCast(fds[1]), @intFromPtr(&r), 8);
+        lib.exit(0);
+    }
+    _ = lib.close(@intCast(fds[1]));
+    var status: i32 = 0;
+    _ = lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0);
+    var r: u64 = lib.err(.NOMEM);
+    _ = lib.read(@intCast(fds[0]), std.mem.asBytes(&r));
+    _ = lib.close(@intCast(fds[0]));
+    return r;
 }
 
 fn open(path: [*:0]const u8, flags: u64) u64 {
@@ -293,6 +335,35 @@ pub fn main() noreturn {
     expect(mount("/dev/nvme0n1p2", "/mnt", "vfat", RO | abi.MS.NOATIME) == 0, 75);
     expect(std.mem.eql(u8, contents("/mnt/docs/../README.TXT"), "Hello from a FAT32 volume.\n"), 76);
     expect(umount("/mnt") == 0, 77);
+
+    // Owners and modes from the options, as mount(8) gives vfat's: uid=,
+    // gid=, umask=, fmask=, dmask=, decided by them as on any
+    // filesystem; Linux's other options taken.
+    expect(mountWith("/dev/nvme0n1p2", "/mnt", RO, "uid=1000,gid=100,fmask=0137,dmask=027,utf8,shortname=mixed") == 0, 110);
+    expect(owned("/mnt/README.TXT", 1000, 100, S.IFREG | 0o640), 111);
+    expect(owned("/mnt/docs", 1000, 100, S.IFDIR | 0o750), 112);
+    expect(owned("/mnt", 1000, 100, S.IFDIR | 0o750), 113);
+    expect(opensAs(1000, 100, "/mnt/README.TXT") == 0, 114);
+    expect(opensAs(2000, 100, "/mnt/README.TXT") == 0, 115); // the group reads
+    expect(opensAs(2000, 100, "/mnt/docs/../README.TXT") == 0, 116);
+    expect(opensAs(1001, 101, "/mnt/README.TXT") == lib.err(.ACCES), 117); // not searched
+    expect(umount("/mnt") == 0, 118);
+    // A mask the options do not give is the mounter's umask; the owner
+    // the mounter's real user and group.
+    const old = lib.syscall(Sys.umask, 0o077, 0, 0);
+    expect(mountWith("/dev/nvme0n1p2", "/mnt", RO, "gid=5") == 0, 119);
+    _ = lib.syscall(Sys.umask, old, 0, 0);
+    expect(owned("/mnt/README.TXT", 0, 5, S.IFREG | 0o700), 120);
+    expect(owned("/mnt/docs", 0, 5, S.IFDIR | 0o700), 121);
+    expect(umount("/mnt") == 0, 122);
+    expect(mountWith("/dev/nvme0n1p2", "/mnt", RO, "umask=002") == 0, 123);
+    expect(owned("/mnt/README.TXT", 0, 0, S.IFREG | 0o775), 124);
+    expect(umount("/mnt") == 0, 125);
+    // What vfat does not take: `EINVAL`, nothing mounted.
+    for ([_][*:0]const u8{ "uid=1000,nosuchoption", "uid=-1", "uid", "umask=9", "gid=x" }) |bad| {
+        expect(mountWith("/dev/nvme0n1p2", "/mnt", RO, bad) == lib.err(.INVAL), 126);
+    }
+    expect(umount("/mnt") == lib.err(.INVAL), 127);
 
     // Only user 0 may mount.
     expect(lib.syscall(Sys.setuid, 1000, 0, 0) == 0, 80);

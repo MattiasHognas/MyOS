@@ -4374,6 +4374,58 @@ fn openLockedTry() TestError!void {
     try check(vfs.kindOf("/tmp/locked/g").kind == .file);
 }
 
+/// What only an owner may do and Debian's protections, from ring 3
+/// (`/test/protect`): `O_NOATIME`, hard links and links in sticky
+/// directories, `/proc/<pid>`'s owners and `maps`, interpreters refused
+/// by permission; at `/tmp` and on the myfs partition at /mnt; nothing
+/// left behind.
+fn protections() TestError!void {
+    _ = helpers.runProgram("/test/protect"); // warm up: the heap may grow
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/protect") orelse return error.Failed;
+    if (code != 0) report("/test/protect failed check", code);
+    try check(code == 0);
+    try check(helpers.tmpBlocksUsed() == 0);
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    try expectFootprint(memory);
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try check(myfs_cases.onThread(myfs_cases.mountNvme) == 0);
+    const on_disk = helpers.runProgramArgs("/test/protect", &.{ "/test/protect", "/mnt" }, &.{}) orelse 255;
+    try check(myfs_cases.onThread(myfs_cases.unmountMnt) == 0);
+    if (on_disk != 0) report("/test/protect /mnt failed check", on_disk);
+    try check(on_disk == 0);
+}
+
+/// An `open` with `O_CREAT` that finds the file made by another between
+/// its look and its making (`syscall.force_lost_creates`) opens it with
+/// what any open of it asks: its bits for user 1000 (`EACCES`), and
+/// `O_NOATIME` only for its owner (`EPERM`) (`/test/protect race`).
+fn lostCreateChecked() TestError!void {
+    const vfs = helpers.Vfs;
+    const sys = root.kernel.syscall;
+    vfs.mkdir("/tmp/race") catch return error.Failed;
+    defer vfs.rmdir("/tmp/race") catch {};
+    vfs.setMode("/tmp/race", 0o777) catch return error.Failed;
+    for ([_]struct { []const u8, u16 }{ .{ "/tmp/race/readable", 0o644 }, .{ "/tmp/race/everyones", 0o666 } }) |made| {
+        const f = vfs.create(made[0]) catch return error.Failed;
+        vfs.release(&f);
+        vfs.setMode(made[0], made[1]) catch return error.Failed;
+    }
+    defer vfs.unlink("/tmp/race/readable") catch {};
+    defer vfs.unlink("/tmp/race/everyones") catch {};
+    sys.force_lost_creates.store(3, .monotonic);
+    defer sys.force_lost_creates.store(0, .monotonic);
+    const code = helpers.runProgramArgs("/test/protect", &.{ "/test/protect", "race", "/tmp/race" }, &.{}) orelse return error.Failed;
+    if (code != 0) report("/test/protect race failed check", code);
+    try check(code == 0);
+    try check(sys.force_lost_creates.load(.monotonic) == 0);
+    // Still user 0's, as made.
+    const owner = vfs.ownerOf("/tmp/race/everyones") orelse return error.Failed;
+    try check(owner[0] == 0);
+}
+
 /// The mount table filled beside the boot's mounts, walked and emptied
 /// again (`walk_cases.fullTable`); the kernel's memory is as it was.
 fn mountTableFull() TestError!void {
@@ -5665,6 +5717,7 @@ fn runCases() noreturn {
         .{ .name = "a directory is an object: a descriptor and a working directory follow renames, a removed one is ENOENT, .. is right; /proc/self/fd and cwd open the object (ring 3)", .func = directoryObjects },
         .{ .name = "/proc: a process that has ended and was waited for is not shown while its record is still held", .func = endedProcessNotShown },
         .{ .name = "openat's last try, with no move of a directory beside it, opens and makes what it is to (ring 3)", .func = openLockedTry },
+        .{ .name = "open with O_CREAT that finds the file made by another opens it with what any open of it asks (ring 3)", .func = lostCreateChecked },
         .{ .name = "mounts: the table full beside the boot's, one more refused, each walked into, unmounted in another order, memory as before", .func = mountTableFull },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
         .{ .name = "views that move: chroot, pivot_root and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },
@@ -5676,6 +5729,7 @@ fn runCases() noreturn {
         .{ .name = "capabilities as Linux's: capget and capset, KEEPCAPS, the bounding and ambient sets, no_new_privs, the secure bits, privileges by capability (ring 3)", .func = capabilities },
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
         .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
+        .{ .name = "what only an owner may do and Debian's protections: O_NOATIME, protected hard links and links, /proc/<pid> owners and maps by the ptrace rule, interpreters refused by permission, at /tmp and on myfs (ring 3)", .func = protections },
         .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },
