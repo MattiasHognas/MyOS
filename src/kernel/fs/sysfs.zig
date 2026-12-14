@@ -363,7 +363,41 @@ fn dynamicEntry(i: *const Instance, full: []const u8, name: []const u8, kind: @F
 }
 
 /// `next` of the directory `full`, as `/sys` has it.
+///
+/// (An entry the kernel adds is numbered by `dynamicEntry`, which asks
+/// what it is, from this frame, with the entry alone in it: the listing
+/// that found it, `nextListed`, has returned by then. `search` goes
+/// through here under a walk, deep in the kernel's stack.)
 fn nextFull(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8) ?vfs.DirEntry {
+    var out: ?vfs.DirEntry = null;
+    var added: Added = undefined;
+    if (!nextListed(i, full, cookie, name_buf, &out, &added)) return out;
+    return dynamicEntry(i, full, added.name, added.kind);
+}
+
+/// An entry the kernel adds to a directory, for `nextFull` to number.
+const Added = struct { name: []const u8, kind: @FieldType(vfs.DirEntry, "kind") };
+
+/// For `nextFull`: the next entry of `full`. False: it is in `out`,
+/// whole (null: no more). True: it is one the kernel adds (an input
+/// device's, the card's), in `added`, not yet numbered.
+fn nextListed(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8, out: *?vfs.DirEntry, added: *Added) bool {
+    if (nextFixed(i, full, cookie, name_buf, out)) return false;
+    if (i != &sys) return false;
+    const at = cookie.* - procfs.sys_tree.len;
+    if (at < CARD_COOKIE) {
+        // The input devices' and the block registry's are in directories
+        // of their own, which have none of the card's but `/sys/dev/char`.
+        if (nextInput(full, at, cookie, name_buf, added)) return true;
+        if (nextBlock(i, full, at, cookie, name_buf, out)) return false;
+    }
+    return nextCard(full, at, cookie, name_buf, added);
+}
+
+/// For `nextListed`: the next entry of `full` among the files `/sys`
+/// always has, into `out`. True: that is the answer (an entry, or none
+/// for a name that does not fit); false: the fixed ones are at their end.
+fn nextFixed(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8, out: *?vfs.DirEntry) bool {
     while (cookie.* < procfs.sys_tree.len) {
         const e = procfs.sys_tree[@intCast(cookie.*)];
         cookie.* += 1;
@@ -371,47 +405,60 @@ fn nextFull(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8) 
         if (!same(e.path[0..slash], full)) continue;
         if (!within(i, e.path)) continue;
         const name = e.path[slash + 1 ..];
-        if (name.len > name_buf.len) return null;
+        if (name.len > name_buf.len) return true;
         @memcpy(name_buf[0..name.len], name);
         const ino = if (e.file) |f| core.fixedHandle(i.file_kind, @intCast(@backingInt(f)), e.arg, e.path) else core.fixedHandle(i.dir_kind, 0, 0, e.path);
-        return .{ .name = name_buf[0..name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
+        out.* = .{ .name = name_buf[0..name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
+        return true;
     }
-    if (i != &sys) return null;
-    const at = cookie.* - procfs.sys_tree.len;
-    if (at < CARD_COOKIE) {
-        // The input devices' and the block registry's are in directories
-        // of their own, which have none of the card's but `/sys/dev/char`.
-        var input_at = at;
-        if (evdev.sysNext(full, &input_at, name_buf)) |e| {
-            cookie.* = procfs.sys_tree.len + input_at;
-            return dynamicEntry(i, full, e.name, switch (e.kind) {
-                .directory => .directory,
-                .file => .file,
-                .link => .symlink,
-            });
-        }
-        var block_at = at;
-        if (procfs.nextSysBlock(full, &block_at)) |e| {
-            cookie.* = procfs.sys_tree.len + block_at;
-            // Its number is its handle's, as `what` makes it: from its whole path.
-            var path_buf: [160]u8 = undefined;
-            const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ full, e.name }) catch return null;
-            if (e.name.len > name_buf.len) return null;
-            @memcpy(name_buf[0..e.name.len], e.name);
-            const ino = if (e.file) |f| core.fixedHandle(i.file_kind, @intCast(@backingInt(f)), e.arg, path) else core.fixedHandle(i.dir_kind, 0, 0, path);
-            return .{ .name = name_buf[0..e.name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
-        }
-    }
-    var card_at = at -| CARD_COOKIE;
-    const e = drm.sysNext(full, &card_at) orelse return null;
-    cookie.* = procfs.sys_tree.len + CARD_COOKIE + card_at;
-    if (e.name.len > name_buf.len) return null;
-    @memcpy(name_buf[0..e.name.len], e.name);
-    return dynamicEntry(i, full, name_buf[0..e.name.len], switch (e.kind) {
+    return false;
+}
+
+/// For `nextListed`: the next entry of `full` among the input devices',
+/// into `added`; false if it has none.
+fn nextInput(full: []const u8, at: u64, cookie: *u64, name_buf: []u8, added: *Added) bool {
+    var input_at = at;
+    const e = evdev.sysNext(full, &input_at, name_buf) orelse return false;
+    cookie.* = procfs.sys_tree.len + input_at;
+    added.* = .{ .name = e.name, .kind = switch (e.kind) {
         .directory => .directory,
         .file => .file,
         .link => .symlink,
-    });
+    } };
+    return true;
+}
+
+/// For `nextListed`: the next entry of `full` among the block registry's,
+/// into `out`. True: that is the answer (an entry, or none for a name
+/// that does not fit); false: the registry has no more there.
+fn nextBlock(i: *const Instance, full: []const u8, at: u64, cookie: *u64, name_buf: []u8, out: *?vfs.DirEntry) bool {
+    var block_at = at;
+    const e = procfs.nextSysBlock(full, &block_at) orelse return false;
+    cookie.* = procfs.sys_tree.len + block_at;
+    // Its number is its handle's, as `what` makes it: from its whole path.
+    var path_buf: [160]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ full, e.name }) catch return true;
+    if (e.name.len > name_buf.len) return true;
+    @memcpy(name_buf[0..e.name.len], e.name);
+    const ino = if (e.file) |f| core.fixedHandle(i.file_kind, @intCast(@backingInt(f)), e.arg, path) else core.fixedHandle(i.dir_kind, 0, 0, path);
+    out.* = .{ .name = name_buf[0..e.name.len], .kind = if (e.file == null) .directory else .file, .ino = ino };
+    return true;
+}
+
+/// For `nextListed`: the next entry of `full` among the card's, into
+/// `added`; false at the end, and for a name that does not fit.
+fn nextCard(full: []const u8, at: u64, cookie: *u64, name_buf: []u8, added: *Added) bool {
+    var card_at = at -| CARD_COOKIE;
+    const e = drm.sysNext(full, &card_at) orelse return false;
+    cookie.* = procfs.sys_tree.len + CARD_COOKIE + card_at;
+    if (e.name.len > name_buf.len) return false;
+    @memcpy(name_buf[0..e.name.len], e.name);
+    added.* = .{ .name = name_buf[0..e.name.len], .kind = switch (e.kind) {
+        .directory => .directory,
+        .file => .file,
+        .link => .symlink,
+    } };
+    return true;
 }
 
 /// Whether `a` and `b` are the same bytes. A loop of its own, not

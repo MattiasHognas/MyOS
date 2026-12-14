@@ -151,7 +151,18 @@ pub fn memory() u32 {
     return if (memoryBack(before)) 0 else 99;
 }
 
+/// (In steps, each a function of its own: the directory of many names
+/// goes deep into the volume's tree, and is not made under what the
+/// other steps keep.)
 fn memoryMounted() u32 {
+    const first = memoryFirst();
+    if (first != 0) return first;
+    const many = manyListed();
+    if (many != 0) return 300 + many;
+    return memoryRest();
+}
+
+fn memoryFirst() u32 {
     myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
     if (myfsfs.mountDevice(&dev, "/media", false) != error.Busy) return 3;
     if (!std.mem.eql(u8, helpers.vfsListing("/mnt", &names), "")) return 4;
@@ -214,8 +225,10 @@ fn memoryMounted() u32 {
         }
         if (found != 3) return 34;
     }
-    const many = manyListed();
-    if (many != 0) return 300 + many;
+    return 0;
+}
+
+fn memoryRest() u32 {
     if (orphan() != 0) return orphan();
     // Paths looked up before follow what changes (`myfsfs.resolveCached`).
     const followed = helpers.namesFollowChanges();

@@ -847,22 +847,34 @@ pub const Gathered = struct {
 
     /// Each entry kept handed to `to` in order, `cookie` moved past each
     /// one taken; false when `to` took no more (`List.full`).
+    ///
+    /// (An entry is read out of the stage by `entryAt`, which has returned
+    /// when it is handed on: an overlay asks its other layers about each
+    /// one from under this frame.)
     pub fn handOver(g: *const Gathered, to: *List, cookie: *u64) bool {
         var at: usize = 0;
         while (at < g.used) {
-            const r = g.buf[at..];
-            const len = r[17];
-            const e: DirEntry = .{
-                .name = r[HEADER..][0..len],
-                .kind = @fromBackingInt(@intCast(r[16])),
-                .ino = std.mem.readInt(u64, r[8..16], .little),
-            };
-            const after = std.mem.readInt(u64, r[0..8], .little);
+            var e: DirEntry = undefined;
+            var after: u64 = undefined;
+            at = g.entryAt(at, &e, &after);
             if (!to.put(&e, after)) return false;
             cookie.* = after;
-            at += HEADER + len;
         }
         return true;
+    }
+
+    /// For `handOver`: the entry kept at `at` into `e`, the cookie after
+    /// it into `after`; where the next one is.
+    fn entryAt(g: *const Gathered, at: usize, e: *DirEntry, after: *u64) usize {
+        const r = g.buf[at..];
+        const len = r[17];
+        e.* = .{
+            .name = r[HEADER..][0..len],
+            .kind = @fromBackingInt(@intCast(r[16])),
+            .ino = std.mem.readInt(u64, r[8..16], .little),
+        };
+        after.* = std.mem.readInt(u64, r[0..8], .little);
+        return at + HEADER + len;
     }
 };
 
@@ -4855,7 +4867,9 @@ pub fn create(path: []const u8) Error!Node {
 /// `create` where the walk of `path` found nothing, as `symlinkWalked`.
 pub fn createWalked(path: []const u8, walked: ?*const Walked) ChangeError!Node {
     var as_given = false;
-    return settle(createOnce, .{ path, walked, null, &as_given }, walked == null);
+    var node: Node = undefined;
+    try settle(createOnce, .{ path, walked, null, &as_given, &node }, walked == null);
+    return node;
 }
 
 /// The mode and owner a new file is made with (`createAs`).
@@ -4872,12 +4886,18 @@ pub const Made = struct {
 /// a new file). Never applied to a file that was there already
 /// (`error.Exists`). `error.Stale` as `createWalked`.
 pub fn createAs(path: []const u8, walked: ?*const Walked, as: Made) ChangeError!Node {
+    var node: Node = undefined;
+    try createAsInto(path, walked, &as, &node);
+    return node;
+}
+
+/// `createAs`, the new file's node into `out`: the node is written once,
+/// where it is kept, and is in no frame on the way that is on the stack
+/// while the filesystem makes the file (`open` with `O_CREAT`).
+pub fn createAsInto(path: []const u8, walked: ?*const Walked, as: *const Made, out: *Node) ChangeError!void {
     var as_given = false;
-    // (The answer is kept as the one value it is returned as: this frame
-    // is on the stack while the filesystem makes the file.)
-    const made = settle(createOnce, .{ path, walked, &as, &as_given }, walked == null);
-    if (!as_given) if (made) |*node| madeAs(node, &as) else |_| {};
-    return made;
+    try settle(createOnce, .{ path, walked, as, &as_given, out }, walked == null);
+    if (!as_given) madeAs(out, as);
 }
 
 /// For `createAs`: the new file `node` given its mode and owner after it
@@ -4894,7 +4914,7 @@ noinline fn madeAs(node: *const Node, as: *const Made) void {
 /// One try of `createWalked` or `createAs`: with `as`, and the
 /// filesystem's `create_as`, the file is made with them
 /// (`as_given.*` true).
-fn createOnce(path: []const u8, walked: ?*const Walked, as: ?*const Made, as_given: *bool) ChangeError!Node {
+fn createOnce(path: []const u8, walked: ?*const Walked, as: ?*const Made, as_given: *bool, out: *Node) ChangeError!void {
     var w = walked;
     const at = atFor(path, &w) orelse return error.NotFound;
     defer at.done();
@@ -4906,11 +4926,10 @@ fn createOnce(path: []const u8, walked: ?*const Walked, as: ?*const Made, as_giv
     var n: Name = undefined;
     try namedNew(&at, w, &n);
     const with = if (as != null) at.fs().create_as else null;
-    var node = if (with) |g| try g(at.fs().ctx, &n, as.?) else try f(at.fs().ctx, &n);
+    out.* = if (with) |g| try g(at.fs().ctx, &n, as.?) else try f(at.fs().ctx, &n);
     as_given.* = with != null;
-    node.dev = at.dev();
-    if (at.fs().ino_handles and node.ino != 0) made = node.ino;
-    return node;
+    out.dev = at.dev();
+    if (at.fs().ino_handles and out.ino != 0) made = out.ino;
 }
 
 /// `endChangeOf` of a `create`, which made the file of handle `made`
@@ -5696,25 +5715,10 @@ pub fn holdDir(path: []const u8, walked: ?*const Walked, sure: bool) HoldError!*
     var answered = false;
     const at = heldFor(path, walked, &a, &answered) orelse return error.NotFound;
     defer at.done();
-    if (!answered) whatAt(&at, &.{}, &a);
     const s = at.slot;
-    // Its filesystem cannot rename: a path in it is one directory's for
-    // as long as it is mounted.
-    // (And the mount's own directory is renamed by nobody.)
-    const fixed = s.mount.fs.rename == null or at.rest.len == 1;
-    var seen = a.seen;
-    if (seen == null and !sure and !fixed) seen = try seenNow(&at, &a.w);
-    const instance = s.instance.load(.monotonic);
-    var place: dirs.Place = .{ .slot = @intCast(slotIndex(s)), .instance = instance };
-    if (at.rest.len == 1) {
-        // The mount's own directory: its names are kept under its id.
-        place.id = instance;
-        place.handle = s.mount.fs.root;
-    } else if (a.w.kind == .directory) {
-        place.id = dirId(s, instance, a.w.handle);
-        place.handle = a.w.handle;
-    }
-    const check: dirs.Check = .{ .gen = &s.gen, .changing = &s.changing, .seen = seen orelse 0 };
+    var place: dirs.Place = undefined;
+    var check: dirs.Check = undefined;
+    const fixed = try holdPlace(&at, &a, answered, sure, &place, &check);
     const checked: ?*const dirs.Check = if (sure or fixed) null else &check;
     // Counted before it is on the list, with the mount held: `unmount`
     // sees the hold or the count.
@@ -5729,6 +5733,34 @@ pub fn holdDir(path: []const u8, walked: ?*const Walked, sure: bool) HoldError!*
         if (try holdInTree(&at, place, if (answered) walked else null, checked, moves)) |d| return d;
     }
     return dirs.holdAt(path, place, fs.fold_case, checked);
+}
+
+/// For `holdDir`: the place in its filesystem of the directory at `at`,
+/// which the walk answered with `a` (asked here if not `answered`), into
+/// `place`, and what a hold of it is checked against into `check`.
+/// Whether its filesystem cannot rename it: a path in it is then one
+/// directory's for as long as it is mounted (and the mount's own
+/// directory is renamed by nobody). A frame of its own, which has
+/// returned when the directory is held: what it asks and works out is
+/// not on the stack under the tree's walk.
+fn holdPlace(at: *const At, a: *Answer, answered: bool, sure: bool, place: *dirs.Place, check: *dirs.Check) HoldError!bool {
+    if (!answered) whatAt(at, &.{}, a);
+    const s = at.slot;
+    const fixed = s.mount.fs.rename == null or at.rest.len == 1;
+    var seen = a.seen;
+    if (seen == null and !sure and !fixed) seen = try seenNow(at, &a.w);
+    const instance = s.instance.load(.monotonic);
+    place.* = .{ .slot = @intCast(slotIndex(s)), .instance = instance };
+    if (at.rest.len == 1) {
+        // The mount's own directory: its names are kept under its id.
+        place.id = instance;
+        place.handle = s.mount.fs.root;
+    } else if (a.w.kind == .directory) {
+        place.id = dirId(s, instance, a.w.handle);
+        place.handle = a.w.handle;
+    }
+    check.* = .{ .gen = &s.gen, .changing = &s.changing, .seen = seen orelse 0 };
+    return fixed;
 }
 
 /// For `holdDir`, where the walk could not say when it looked (no cache
@@ -6190,7 +6222,12 @@ pub fn walk(out: []u8, scratch: []u8, path: []const u8, follow_last: bool, allow
     var wk: Walker = undefined;
     try wk.begin(&st, out, scratch, path, follow_last, allowed, walked, objects);
     wk.from = from;
-    while (try wk.next()) wk.found = st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
+    while (try wk.next()) {
+        wk.found = st.stepIn(wk.rest, wk.name, wk.target, wk.whole);
+        // (A link found is taken from this frame, not from `next`'s: a
+        // filesystem is asked whether it may be followed.)
+        if (!try wk.linkFound()) break;
+    }
     return wk.done();
 }
 
@@ -6280,24 +6317,10 @@ const Walker = struct {
     /// and reads a link's target into the start of `scratch`. False once
     /// the walk is done (`done`).
     fn next(wk: *Walker) (Error || error{Loop})!bool {
+        // (A link the last look found was taken by `linkFound`.)
         if (wk.stepped) {
             wk.stepped = false;
-            if (wk.found) |target_len| {
-                if (!wk.follow) return false;
-                // A link to an object, at the path's end, for a caller
-                // that acts on the object: not followed by its text.
-                if (wk.objects and wk.end == wk.len and wk.st.w.magic) {
-                    wk.at_object = true;
-                    return false;
-                }
-                // The last name of the path, in a sticky directory others
-                // may write: followed only as `Checks.may_follow` says.
-                if (!followable(wk)) return error.AccessDenied;
-                wk.hops += 1;
-                if (wk.hops > MAX_LINKS) return error.Loop;
-                wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, target_len, wk.root().len);
-                wk.fresh = true;
-            } else wk.end += 1;
+            if (wk.found == null) wk.end += 1;
         }
         // Each pass looks at the parts of the path from the first on, and
         // starts again after replacing a link with its target.
@@ -6345,6 +6368,30 @@ const Walker = struct {
             }
             wk.end += 1;
         }
+    }
+
+    /// The look `next` made ready found a link, its target the first
+    /// `found` bytes of `scratch`: replaced by its target, and the
+    /// next pass begins (true); false where the walk ends at the link.
+    /// Called by `walk` itself: its frame, not `next`'s, is under the
+    /// filesystem asked whether the link may be followed.
+    fn linkFound(wk: *Walker) (Error || error{Loop})!bool {
+        if (wk.found == null) return true;
+        if (!wk.follow) return false;
+        // A link to an object, at the path's end, for a caller that acts
+        // on the object: not followed by its text.
+        if (wk.objects and wk.end == wk.len and wk.st.w.magic) {
+            wk.at_object = true;
+            return false;
+        }
+        // The last name of the path, in a sticky directory others may
+        // write: followed only as `Checks.may_follow` says.
+        if (!followable(wk)) return error.AccessDenied;
+        wk.hops += 1;
+        if (wk.hops > MAX_LINKS) return error.Loop;
+        wk.len = try spliceTarget(wk.out, wk.scratch, wk.end, wk.len, wk.found.?, wk.root().len);
+        wk.fresh = true;
+        return true;
     }
 
     /// The path the walk came to, and what it names in `walked`.
@@ -6905,18 +6952,35 @@ pub fn eachMount(ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutO
 }
 
 /// `eachMount` of the table `table` (a process's, for its
-/// `/proc/<pid>/mounts`).
+/// `/proc/<pid>/mounts`). What `f` is called under is this frame alone,
+/// with the set and a line in it: the mounts are held, each line made and
+/// the mounts let go by functions that are not on the stack by then.
 pub fn eachMountIn(table: *const mounttable.Table, ctx: anytype, f: fn (@TypeOf(ctx), *const MountLine) error{OutOfMemory}!void) error{OutOfMemory}!void {
-    // The mounts held: a bit each, and the count each hold is on (small:
-    // the frame is the same whatever the table's size brings).
-    var held: u32 = 0;
-    var stripes: [MAX_MOUNTS]u8 = undefined;
-    defer {
-        var left = held;
-        while (left != 0) : (left &= left - 1) unpin(&slots[@ctz(left)], stripes[@ctz(left)]);
+    var set: MountSet = .{};
+    holdMounts(table, &set);
+    defer unholdMounts(&set);
+    for (set.order[0..set.n]) |at| {
+        // (A bind's own directory, in memory given back after the call.)
+        const room = rootRoom(at);
+        defer if (room) |r| dirs.allocator().?.free(r);
+        var line: MountLine = undefined;
+        mountLine(at, set.held, room, &line);
+        try f(ctx, &line);
     }
-    var order: [MAX_MOUNTS]u8 = undefined;
-    var n: usize = 0;
+}
+
+/// The mounts `eachMountIn` holds: a bit each, the count each hold is on,
+/// and their places in order of depth (small: the frame is the same
+/// whatever the table's size brings).
+const MountSet = struct {
+    held: u32 = 0,
+    stripes: [MAX_MOUNTS]u8 = undefined,
+    order: [MAX_MOUNTS]u8 = undefined,
+    n: usize = 0,
+};
+
+/// The mounts of `table` held, into `set`.
+noinline fn holdMounts(table: *const mounttable.Table, set: *MountSet) void {
     var live: LiveSlots = .{ .left = points.live() & table.members.load(.acquire) };
     while (live.next()) |s| {
         const p = pin(s) orelse continue;
@@ -6926,42 +6990,55 @@ pub fn eachMountIn(table: *const mounttable.Table, ctx: anytype, f: fn (@TypeOf(
             p.done();
             continue;
         }
-        held |= @as(u32, 1) << @intCast(i);
-        stripes[i] = @intCast(p.stripe);
+        set.held |= @as(u32, 1) << @intCast(i);
+        set.stripes[i] = @intCast(p.stripe);
         // In order of depth: a mount point is deeper than the one it is in
         // (the root's, "/", the least deep).
         const d = if (s.mount.path.len == 1) 0 else depth(s.mount.path);
-        var j = n;
-        while (j > 0 and depth(slots[order[j - 1]].mount.path) > d) : (j -= 1) order[j] = order[j - 1];
-        order[j] = @intCast(i);
-        n += 1;
+        var j = set.n;
+        while (j > 0 and depth(slots[set.order[j - 1]].mount.path) > d) : (j -= 1) set.order[j] = set.order[j - 1];
+        set.order[j] = @intCast(i);
+        set.n += 1;
     }
-    for (order[0..n]) |at| {
-        const i: usize = at;
-        const m = &slots[i].mount;
-        // The mount it is in: the one at the longest path it is within.
-        var parent: u32 = 0;
-        var parent_len: usize = 0;
-        var others = held;
-        while (others != 0) : (others &= others - 1) {
-            const k: usize = @ctz(others);
-            const other = &slots[k].mount;
-            if (k == i or !within(m.path, other.path) or other.path.len > m.path.len) continue;
-            if (std.mem.eql(u8, other.path, m.path)) continue;
-            if (parent == 0 or other.path.len > parent_len) {
-                parent = @intCast(k + 1);
-                parent_len = other.path.len;
-            }
+}
+
+/// The mounts of `set` let go.
+noinline fn unholdMounts(set: *const MountSet) void {
+    var left = set.held;
+    while (left != 0) : (left &= left - 1) unpin(&slots[@ctz(left)], set.stripes[@ctz(left)]);
+}
+
+/// Memory for the own directory of the mount in slot `i`, if it is a
+/// bind's (null for any other, and without memory): the caller's to free
+/// (`dirs.allocator`).
+noinline fn rootRoom(i: usize) ?[]u8 {
+    if (boundOf(i) == null) return null;
+    const gpa = dirs.allocator() orelse return null;
+    return gpa.alloc(u8, ROOT_MAX) catch null;
+}
+
+/// What is said of the mount in slot `i`, one of the held ones (`held`),
+/// into `line`; its own directory in `room`, if there is any.
+noinline fn mountLine(i: usize, held: u32, room: ?[]u8, line: *MountLine) void {
+    const m = &slots[i].mount;
+    // The mount it is in: the one at the longest path it is within.
+    var parent: u32 = 0;
+    var parent_len: usize = 0;
+    var others = held;
+    while (others != 0) : (others &= others - 1) {
+        const k: usize = @ctz(others);
+        const other = &slots[k].mount;
+        if (k == i or !within(m.path, other.path) or other.path.len > m.path.len) continue;
+        if (std.mem.eql(u8, other.path, m.path)) continue;
+        if (parent == 0 or other.path.len > parent_len) {
+            parent = @intCast(k + 1);
+            parent_len = other.path.len;
         }
-        const fs_read_only = m.fs.create == null and m.fs.mkdir == null;
-        const flags = flagsOfSlot(&slots[i]);
-        // (A bind's own directory, in memory given back after the call.)
-        const gpa = if (boundOf(i) != null) dirs.allocator() else null;
-        const room: ?[]u8 = if (gpa) |g| g.alloc(u8, ROOT_MAX) catch null else null;
-        defer if (room) |r| gpa.?.free(r);
-        const root = if (room) |r| rootIn(i, r) orelse "/" else "/";
-        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = fs_read_only or flags.read_only, .fs_read_only = fs_read_only, .flags = flags, .root = root });
     }
+    const fs_read_only = m.fs.create == null and m.fs.mkdir == null;
+    const flags = flagsOfSlot(&slots[i]);
+    const root = if (room) |r| rootIn(i, r) orelse "/" else "/";
+    line.* = .{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = fs_read_only or flags.read_only, .fs_read_only = fs_read_only, .flags = flags, .root = root };
 }
 
 /// The filesystem mounted at `path` itself, for a caller that knows it

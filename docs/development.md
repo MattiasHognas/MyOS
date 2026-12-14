@@ -2364,6 +2364,559 @@ it is not there now. No field was added to a thread's or a process's
 structure; a view has two flags more. The in-kernel suite's deepest
 stack is 11304 bytes (11880 while growing), as it was.
 
+Room on the kernel stack (2026-12-14). The in-kernel suite's deepest
+path took 11304 bytes of the 16 KiB stack on my machine and 11880 had
+its deepest allocation grown the heap, CI's emulator measures some 500
+more, and the tests allow 12288: an ordinary change could fail the
+check. The frames on the deepest paths were made smaller, in a Debug
+build, where every value a function works out has a place of its own in
+its frame: what is done before or after the deep call moved into a
+function that has returned by then, results through out-pointers, and
+two leaves of the standard library that are large only in Debug
+replaced there alone (below). No limit moved, no check dropped, no
+structure grew (a thread's and a process's are as they were), no
+buffer went to a thread or a CPU. A whole run under KVM
+(281 cases): `MYOS_STACK_PEAK` 11304 → 10352, `MYOS_STACK_PEAK_GROWING`
+11880 → 10928. The boots of the `userland` scenario, with the seed and
+the archive: the boot into Debian (`userland_debian`) 11536 → 10840,
+and the others that measure 10056 (`userland_dpkg`, `userland_alone`,
+`userland_removed`) and 10688 (`userland_restart`, `userland_again`).
+With `pivot_root` for every process of the table under it (282 cases)
+the same three are 10384, 10960 and 10872.
+
+The chains were found with the probe (`zig build test-kernel
+-Dstack-probe=true`, then `scripts/test-qemu.sh tests_kvm`, and the
+`userland` scenario for the boots into Debian: `MYOS_STACK_PROBE` at
+the end of each boot's output; the probe's frames are a little larger
+than a plain build's, and a peak with it some 850 bytes higher). The
+deepest five of the suite before, each frame from the deepest up, with
+how deep the stack is at it and the frame's own size, bytes:
+
+```
+11672 bytes: open
+ 11672    24  arch.x86_64.cpu.restoreInterrupts
+ 11648   112  kernel.heap.ListHooks.counted
+ 11536   240  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkIn
+ 11296    80  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkPoison
+ 11216    48  kernel.heap.checkPoison
+ 11168   304  kernel.heap.allocSmall
+ 10864   176  kernel.heap.alloc
+ 10688   544  Io.Writer.Allocating.ensureTotalCapacityPrecise
+ 10144    64  Io.Writer.Allocating.ensureTotalCapacity
+ 10080    96  Io.Writer.Allocating.ensureUnusedCapacity
+  9984   624  Io.Writer.Allocating.drain
+  9360   240  Io.Writer.write
+  9120   176  Io.Writer.writeAll
+  8944   240  Io.Writer.alignBuffer
+  8704   192  Io.Writer.alignBufferOptions
+  8512   176  Io.Writer.printValue
+  8336   320  Io.Writer.print
+  8016   256  array_list.Aligned(u8,null).print
+  7760   816  kernel.procfs.mountsText.Out.mount
+  6944  1328  kernel.vfs.eachMountIn
+  5616   176  kernel.procfs.mountsText
+  5440  1936  kernel.procfs.smallText
+  3504   416  kernel.procfs.generateArg
+  3088   976  kernel.syscall.openGenerated
+  2112  1088  kernel.syscall.openNamed
+  1024   352  kernel.syscall.openAtOnce
+   672   144  kernel.syscall.openAtByText
+   528    96  kernel.syscall.dispatchOne
+   432    48  kernel.syscall.dispatchCall
+   384   112  kernel.syscall.dispatch
+   272    96  syscall_handler_c
+   176   176  syscall_entry
+11224 bytes: (a kernel thread)
+ 11224   264  kernel.heap.ListHooks.overlaps
+ 10960   672  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).insertRaw
+ 10288   352  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).take
+  9936   192  kernel.heap.takeChunk
+  9744   128  kernel.heap.allocLarge
+  9616   176  kernel.heap.alloc
+  9440   224  mem.Allocator.allocBytesAligned
+  9216   160  mem.Allocator.allocWithSizeAndAlignment
+  9056   240  mem.Allocator.alignedAlloc
+  8816   368  array_list.Aligned(tree.Item,null).ensureTotalCapacityPrecise
+  8448    80  array_list.Aligned(tree.Item,null).ensureTotalCapacity
+  8368    96  array_list.Aligned(tree.Item,null).ensureUnusedCapacity
+  8272   128  array_list.Aligned(tree.Item,null).appendSlice
+  8144   480  tree.Tree.splitNode
+  7664   688  tree.Tree.splitUp
+  6976   448  tree.Tree.putIn
+  6528   272  tree.Tree.put
+  6256   576  volume.Volume.putEntry
+  5680   432  volume.Volume.addNew
+  5248   608  volume.Volume.create
+  4640   336  kernel.fs.myfsfs.createWith
+  4304   112  kernel.fs.myfsfs.create
+  4192   960  kernel.vfs.createOnce
+  3232   352  kernel.vfs.createWalked
+  2880   272  kernel.vfs.create
+  2608   400  myfs_cases.manyListed
+  2208  1984  myfs_cases.memoryMounted
+   224    96  myfs_cases.memory
+   128    48  myfs_cases.runner
+    80    64  kernel.thread.firstRun
+    16    16  thread_trampoline
+11096 bytes: getdents64
+ 11096    56  fmt.charToDigit
+ 11040   400  fmt.parseIntWithSign
+ 10640   208  fmt.parseIntWithGenericCharacter
+ 10432    80  fmt.parseInt
+ 10352   272  kernel.input.evdev_core.indexIn
+ 10080    96  kernel.input.evdev_core.isEvent
+  9984  1088  kernel.input.evdev_core.sysFind
+  8896   176  kernel.input.evdev.sysFind
+  8720   528  kernel.fs.sysfs.whatFull
+  8192   656  kernel.fs.sysfs.dynamicEntry
+  7536  1520  kernel.fs.sysfs.nextFull
+  6016   640  kernel.fs.sysfs.search
+  5376   480  kernel.fs.sysfs.dirPath
+  4896   320  kernel.fs.sysfs.metaAt
+  4576   288  kernel.vfs.metaAtFound
+  4288   272  kernel.vfs.metaAtWalked
+  4016   448  kernel.syscall.directoryStat
+  3568   496  kernel.syscall.heldStat
+  3072   752  kernel.syscall.entryIno
+  2320   384  kernel.syscall.Records.batch
+  1936  1168  kernel.syscall.sysGetdents64
+   768    96  kernel.syscall.dispatchOne
+   672    48  kernel.syscall.dispatchCall
+   624   112  kernel.syscall.dispatch
+   512   240  drm_cases.screenHook
+   272    96  syscall_handler_c
+   176   176  syscall_entry
+10872 bytes: openat
+ 10872    24  __zig_is_named_enum_value_kernel.sync.lock_order.Rank
+ 10848    96  kernel.sync.lock_order.Stack.innermost
+ 10752    80  kernel.sync.lock_order.Stack.pop
+ 10672    96  kernel.sync.spinlock.SpinLock.noteDroppedAs
+ 10576    48  kernel.sync.spinlock.SpinLock.drop
+ 10528   272  kernel.pmm.takeCached
+ 10256   224  kernel.pmm.take
+ 10032   272  kernel.pmm.alloc
+  9760    64  kernel.pagecache.Env.allocPage
+  9696   352  kernel.pagecache_core.Cache(kernel.pagecache.Env).claimRead
+  9344   256  kernel.pagecache_core.Cache(kernel.pagecache.Env).readRun
+  9088   320  kernel.pagecache_core.Cache(kernel.pagecache.Env).getPage
+  8768   144  kernel.pagecache_core.Cache(kernel.pagecache.Env).pinMissing
+  8624   464  kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+  8160   336  kernel.fs.blockfs.Cached.devRead
+  7824   256  volume.Volume.storeRead
+  7568   464  tree.Tree.load
+  7104   400  tree.Tree.walkDirty
+  6704   272  tree.Tree.put
+  6432   432  volume.Volume.putInode
+  6000   432  volume.Volume.addNew
+  5568   608  volume.Volume.create
+  4960   336  kernel.fs.myfsfs.createWith
+  4624   160  kernel.fs.myfsfs.createAs
+  4464   208  kernel.fs.subtree.createAs
+  4256   256  kernel.fs.overlay.createAs
+  4000   960  kernel.vfs.createOnce
+  3040   496  kernel.vfs.createAs
+  2544   432  kernel.syscall.openCreated
+  2112  1088  kernel.syscall.openNamed
+  1024   352  kernel.syscall.openAtOnce
+   672   144  kernel.syscall.openAtByText
+   528    96  kernel.syscall.dispatchOne
+   432    48  kernel.syscall.dispatchCall
+   384   112  kernel.syscall.dispatch
+   272    96  syscall_handler_c
+   176   176  syscall_entry
+10872 bytes: faccessat
+ 10872    24  __zig_is_named_enum_value_kernel.sync.lock_order.Rank
+ 10848    96  kernel.sync.lock_order.Stack.innermost
+ 10752    80  kernel.sync.lock_order.Stack.pop
+ 10672    96  kernel.sync.spinlock.SpinLock.noteDroppedAs
+ 10576    48  kernel.sync.spinlock.SpinLock.drop
+ 10528   272  kernel.pmm.takeCached
+ 10256   224  kernel.pmm.take
+ 10032   272  kernel.pmm.alloc
+  9760    64  kernel.pagecache.Env.allocPage
+  9696   352  kernel.pagecache_core.Cache(kernel.pagecache.Env).claimRead
+  9344   256  kernel.pagecache_core.Cache(kernel.pagecache.Env).readRun
+  9088   320  kernel.pagecache_core.Cache(kernel.pagecache.Env).getPage
+  8768   144  kernel.pagecache_core.Cache(kernel.pagecache.Env).pinMissing
+  8624   464  kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+  8160   336  kernel.fs.blockfs.Cached.devRead
+  7824   256  volume.Volume.storeRead
+  7568   464  tree.Tree.load
+  7104   416  tree.Tree.leafFor
+  6688   272  tree.Tree.findInto
+  6416   384  volume.Volume.findExtent
+  6032   416  volume.Volume.readFileBlock
+  5616   240  volume.Volume.readBlockOfFile
+  5376   656  kernel.fs.myfsfs.objectRead
+  4720   112  kernel.filemap.readPage
+  4608   176  kernel.pagecache_core.Cache(kernel.pagecache.Env).readMade
+  4432   192  kernel.pagecache_core.Cache(kernel.pagecache.Env).fill
+  4240    48  kernel.pagecache.fill
+  4192    96  kernel.filemap.fill
+  4096    64  kernel.user_memory.fillObject
+  4032   304  kernel.user_memory.handleFault
+  3728   112  arch.x86_64.idt.userPageFault
+  3616    96  arch.x86_64.idt.exception
+  3520    64  interruptHandler
+  3456   256  isr_common_fence
+  3200    80  kernel.uaccess.copyFromUser
+  3120   320  kernel.uaccess.copyStringFromUser
+  2800   272  kernel.syscall.Path.rawFromUser
+  2528   288  kernel.syscall.Path.Walking.prepareGiven
+  2240   400  kernel.syscall.Path.Walking.prepare
+  1840   816  kernel.syscall.Path.fromWalkInto
+  1024   416  kernel.syscall.accessChecked
+   608    80  kernel.syscall.sysAccess
+   528    96  kernel.syscall.dispatchOne
+   432    48  kernel.syscall.dispatchCall
+   384   112  kernel.syscall.dispatch
+   272    96  syscall_handler_c
+   176   176  syscall_entry
+```
+
+And after:
+
+```
+10744 bytes: faccessat
+ 10744    24  __zig_is_named_enum_value_kernel.sync.lock_order.Rank
+ 10720    96  kernel.sync.lock_order.Stack.innermost
+ 10624    80  kernel.sync.lock_order.Stack.pop
+ 10544    96  kernel.sync.spinlock.SpinLock.noteDroppedAs
+ 10448    48  kernel.sync.spinlock.SpinLock.drop
+ 10400   272  kernel.pmm.takeCached
+ 10128   224  kernel.pmm.take
+  9904   272  kernel.pmm.alloc
+  9632    64  kernel.pagecache.Env.allocPage
+  9568   336  kernel.pagecache_core.Cache(kernel.pagecache.Env).claimRead
+  9232   272  kernel.pagecache_core.Cache(kernel.pagecache.Env).readRun
+  8960   320  kernel.pagecache_core.Cache(kernel.pagecache.Env).getPage
+  8640   144  kernel.pagecache_core.Cache(kernel.pagecache.Env).pinMissing
+  8496   464  kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+  8032   336  kernel.fs.blockfs.Cached.devRead
+  7696   256  volume.Volume.storeRead
+  7440   464  tree.Tree.load
+  6976   416  tree.Tree.leafFor
+  6560   272  tree.Tree.findInto
+  6288   384  volume.Volume.findExtent
+  5904   416  volume.Volume.readFileBlock
+  5488   240  volume.Volume.readBlockOfFile
+  5248   576  kernel.fs.myfsfs.objectRead
+  4672   112  kernel.filemap.readPage
+  4560   176  kernel.pagecache_core.Cache(kernel.pagecache.Env).readMade
+  4384   192  kernel.pagecache_core.Cache(kernel.pagecache.Env).fill
+  4192    48  kernel.pagecache.fill
+  4144    96  kernel.filemap.fill
+  4048    64  kernel.user_memory.fillObject
+  3984   304  kernel.user_memory.handleFault
+  3680   112  arch.x86_64.idt.userPageFault
+  3568    96  arch.x86_64.idt.exception
+  3472    64  interruptHandler
+  3408   256  isr_common_fence
+  3152    80  kernel.uaccess.copyFromUser
+  3072   320  kernel.uaccess.copyStringFromUser
+  2752   272  kernel.syscall.Path.rawFromUser
+  2480   288  kernel.syscall.Path.Walking.prepareGiven
+  2192   400  kernel.syscall.Path.Walking.prepare
+  1792   752  kernel.syscall.Path.fromWalkInto
+  1040   432  kernel.syscall.accessChecked
+   608    80  kernel.syscall.sysAccess
+   528    96  kernel.syscall.dispatchOne
+   432    48  kernel.syscall.dispatchCall
+   384   112  kernel.syscall.dispatch
+   272    96  syscall_handler_c
+   176   176  syscall_entry
+10568 bytes: open
+ 10568    24  arch.x86_64.cpu.restoreInterrupts
+ 10544   112  kernel.heap.ListHooks.counted
+ 10432   240  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkIn
+ 10192   256  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkWindow
+  9936   176  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkTaken
+  9760   352  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).take
+  9408   192  kernel.heap.takeChunk
+  9216   128  kernel.heap.allocLarge
+  9088   176  kernel.heap.alloc
+  8912   544  Io.Writer.Allocating.ensureTotalCapacityPrecise
+  8368    64  Io.Writer.Allocating.ensureTotalCapacity
+  8304    96  Io.Writer.Allocating.ensureUnusedCapacity
+  8208   624  Io.Writer.Allocating.drain
+  7584   240  Io.Writer.write
+  7344   176  Io.Writer.writeAll
+  7168   240  Io.Writer.alignBuffer
+  6928   192  Io.Writer.alignBufferOptions
+  6736   176  Io.Writer.printValue
+  6560   768  Io.Writer.print
+  5792   288  mem.Allocator.print
+  5504   112  fmt.allocPrint
+  5392  2064  kernel.procfs.statusText
+  3328   464  kernel.procfs.generateArg
+  2864   976  kernel.syscall.openGenerated
+  1888   560  kernel.syscall.openAs
+  1328   288  kernel.syscall.openNamed
+  1040   368  kernel.syscall.openAtOnce
+   672   144  kernel.syscall.openAtByText
+   528    96  kernel.syscall.dispatchOne
+   432    48  kernel.syscall.dispatchCall
+   384   112  kernel.syscall.dispatch
+   272    96  syscall_handler_c
+   176   176  syscall_entry
+10440 bytes: EROFS: the test disk's volume mounted at /mnt and read through the VFS
+ 10440    24  __zig_is_named_enum_value_kernel.sync.lock_order.Rank
+ 10416    96  kernel.sync.lock_order.Stack.innermost
+ 10320    80  kernel.sync.lock_order.Stack.pop
+ 10240    96  kernel.sync.spinlock.SpinLock.noteDroppedAs
+ 10144    48  kernel.sync.spinlock.SpinLock.drop
+ 10096   272  kernel.pmm.takeCached
+  9824   224  kernel.pmm.take
+  9600   272  kernel.pmm.alloc
+  9328    64  kernel.pagecache.Env.allocPage
+  9264   336  kernel.pagecache_core.Cache(kernel.pagecache.Env).claimRead
+  8928   272  kernel.pagecache_core.Cache(kernel.pagecache.Env).readRun
+  8656   320  kernel.pagecache_core.Cache(kernel.pagecache.Env).getPage
+  8336   144  kernel.pagecache_core.Cache(kernel.pagecache.Env).pinMissing
+  8192   464  kernel.pagecache_core.Cache(kernel.pagecache.Env).readPlain
+  7728   336  kernel.fs.blockfs.Cached.devRead
+  7392   208  kernel.fs.blockfs.diskRead
+  7184   144  kernel.fs.erofs.Volume.readBlocks
+  7040   240  kernel.fs.erofs.Volume.block
+  6800   288  kernel.fs.erofs.Volume.bytesAt
+  6512   656  kernel.fs.erofs.Volume.inode
+  5856   128  kernel.fs.erofs.Volume.find
+  5728   272  kernel.fs.erofsfs.whatInLocked
+  5456   192  kernel.fs.erofsfs.whatIn
+  5264   368  kernel.vfs.Walk.stepIn
+  4896   560  kernel.vfs.whatAt
+  4336   544  kernel.vfs.lookupFile
+  3792   224  kernel.vfs.lookup
+  3568   400  helpers.vfsContents
+  3168  2608  main.erofsVolume
+   560    80  main.runCase
+   480   432  main.runCases
+    48    16  main.run
+    32    16  main.kmainOnStack
+    16    16  arch.x86_64.context.runOnStack
+10424 bytes: (a kernel thread)
+ 10424    24  arch.x86_64.cpu.restoreInterrupts
+ 10400   112  kernel.heap.ListHooks.counted
+ 10288   240  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkIn
+ 10048   256  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkWindow
+  9792   176  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).checkTaken
+  9616   352  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).take
+  9264   192  kernel.heap.takeChunk
+  9072   128  kernel.heap.allocLarge
+  8944   176  kernel.heap.alloc
+  8768   224  mem.Allocator.allocBytesAligned
+  8544   160  mem.Allocator.allocWithSizeAndAlignment
+  8384   240  mem.Allocator.alignedAlloc
+  8144   368  array_list.Aligned(tree.Item,null).ensureTotalCapacityPrecise
+  7776    80  array_list.Aligned(tree.Item,null).ensureTotalCapacity
+  7696    96  array_list.Aligned(tree.Item,null).ensureUnusedCapacity
+  7600   128  array_list.Aligned(tree.Item,null).appendSlice
+  7472   480  tree.Tree.splitNode
+  6992   688  tree.Tree.splitUp
+  6304   448  tree.Tree.putIn
+  5856   272  tree.Tree.put
+  5584   448  volume.Volume.putExtent
+  5136   768  volume.Volume.joinBlock
+  4368   160  volume.Volume.mapBlock
+  4208   368  volume.Volume.writeBlockOf
+  3840   800  volume.Volume.writeData
+  3040   272  volume.Volume.writeBlocks
+  2768   576  kernel.fs.myfsfs.objectWritePages
+  2192   320  kernel.filemap.writePages
+  1872   352  kernel.pagecache_core.Cache(kernel.pagecache.Env).writePages
+  1520   576  kernel.pagecache_core.Cache(kernel.pagecache.Env).performUpTo
+   944   128  kernel.pagecache_core.Cache(kernel.pagecache.Env).startRun
+   816   192  kernel.pagecache_core.Cache(kernel.pagecache.Env).batchWriteFua
+   624   384  kernel.pagecache_core.Cache(kernel.pagecache.Env).syncWith
+   240    64  kernel.pagecache_core.Cache(kernel.pagecache.Env).sync
+   176    96  kernel.pagecache.syncer
+    80    64  kernel.thread.firstRun
+    16    16  thread_trampoline
+10328 bytes: (a call of MyOS's own)
+ 10328   632  name_hash.hashOf
+  9696    96  kernel.names_core.hashOf
+  9600   640  kernel.names_core.Cache(kernel.names.Env).find
+  8960   256  kernel.names_core.Cache(kernel.names.Env).findOpaque
+  8704   640  kernel.vfs.Walk.kept
+  8064   256  kernel.vfs.Walk.beforeAsking
+  7808   368  kernel.vfs.Walk.stepIn
+  7440   560  kernel.vfs.whatAt
+  6880   384  kernel.vfs.holdPlace
+  6496   848  kernel.vfs.holdDir
+  5648   144  kernel.vfs.holdDirAt
+  5504  1408  kernel.vfs.newBound
+  4096   864  kernel.vfs.bindAt
+  3232   336  kernel.vfs.bind
+  2896   176  kernel.syscall.bindShown
+  2720   800  kernel.syscall.viewMoved
+  1920  1392  kernel.syscall.sysViewMove
+   528    96  kernel.syscall.dispatchOne
+   432    48  kernel.syscall.dispatchCall
+   384   112  kernel.syscall.dispatch
+   272    96  syscall_handler_c
+   176   176  syscall_entry
+```
+
+The deepest now is one the cuts of 2026-12-10 and 2026-12-14 had made
+as small as they could without changing a hot path's shape
+([testing](testing.md#stack-frame-check)): a page of a file read from
+myfs under a path's copy from user memory. The others by system call,
+with the probe, before → after: `open` 11672 → 10568 (the text of
+`/proc/mounts` then, of `/proc/<pid>/status` now), `getdents64` 11096 →
+9608, `openat` 10872 → 10296, a view's move 10808 → 10328, `mount`
+10648 → 9960, `stat` 10456 → 9416, `unlinkat` 10168 → 9224, `sendmsg`
+9928 → 9128, `readlink` 9864 → 9128, the deepest kernel thread 11224 →
+10424 (a test's own frame under a file made on myfs then, the page
+cache's syncer writing a file's pages now). In the boot into Debian
+with the probe before: `getdents64` through the overlay 12200 (a page
+dropped to make room under a read of myfs's tree, for an entry's
+number), `execve`
+11768, `connect` to a socket by its path 11688, `openat` that makes a
+file 11544, `rmdir` 11256, `write` 11160, `newfstatat` 11016.
+
+What was done, each function that was there before with its frame in
+a plain Debug build, bytes before → after:
+
+- The text of `/proc/mounts` and `mountinfo` is made by
+  `procfs.generateArg` itself, not under `smallText` (1896 → 1848;
+  `generateArg` 400 → 448), each line's room taken once before it is
+  written (`mountsText.Out.mount` 744 → 680), and `vfs.eachMountIn`
+  holds the mounts, makes a line and lets them go in functions of their
+  own (1272 → 464).
+- A directory of `/sys`: the listing that finds an entry has returned
+  when the entry is asked what it is (`sysfs.nextFull` 1472 → 272, in
+  parts), and the input devices' names are found and written in parts
+  (`evdev_core.sysFind` 1056 → 320, `sysNext` 1024 → 216).
+- `getdents64`: its setup in a frame of its own (`sysGetdents64` 1152 →
+  736), and an entry read out of the stage before it is handed on
+  (`vfs.Gathered.handOver` 512 → 96: an overlay asks its other layers
+  about each one from under it).
+- `open`: the checks, the empty file and the opening itself apart
+  (`openNamed` 1072 → 272); a file made has its node written once,
+  where it is kept (`vfs.createAsInto`: `openCreated` 416 → 336,
+  `createAs` 448 → 272, `createOnce` 928 → 672, `createWalked` 320 →
+  288).
+- The walk: a link found is taken from `vfs.walk`'s frame, not from
+  `Walker.next`'s, so the filesystem asked whether it may be followed
+  is not under `next` (1008 → 832; `walk` 656 → 688, the one frame on
+  a hot path that grew), and a path is made in its `Path` after the
+  walk (`Path.fromWalkInto` 800 → 720; its callers 16 bytes more each
+  for an argument: `accessChecked`, `statPath`, `openAtOnce`,
+  `openPathOnce`, `sysReadlink`, `renameTry`).
+- `unlink` and `rmdir` by `pathInto`, what the name is looked at in a
+  function of its own (`unlinkTry` 1024 → 368); a socket's address made
+  a target through an out-pointer and in parts (`unixTarget` 1168 →
+  512, `sysConnect` 608 → 576, `sendMsgDatagram` 1264 → 1232,
+  `sendWithParcel` 1392 → 1360, `unixSendTo` 752 → 736); `mount`'s
+  arguments but the target checked before the target is walked, and a
+  kernel filesystem's table not in its frame (`sysMount` 1600 → 880).
+- A directory held: its place worked out in a frame that has returned
+  when it is held (`vfs.holdDir` 992 → 832).
+- myfs: what an inode is, taken before a link's target is read
+  (`myfsfs.whatOf` 432 → 256), the target kept in the tree found
+  through an out-pointer (`Volume.readlink` 736 → 528), the extent hint
+  of a page's read chosen in a function of its own (`objectRead` 624 →
+  544).
+- FAT32: what is known of a name and what is kept of it in frames of
+  their own (`fatfs.lookupCached` 672 → 96).
+- The page cache: room for the first page of a read is made by
+  `readRun`, not by `claimRead` under it (the same order of steps; a
+  page dropped goes as deep as one taken: `claimRead` 336 → 320,
+  `readRun` 224 → 240, `readAhead` 208 → 192).
+- The heap's free list: a block put back finds its place, joins its
+  neighbours and is linked in functions of their own
+  (`heap_free.insertRaw` 656 → 80, under every large allocation that
+  splits a block).
+- Leaves of the standard library that are large in a Debug build only,
+  replaced in a Debug build only, a release build compiling what it
+  did: `std.mem.eql` (1040 bytes: its vectors kept in memory) by a loop
+  where the cache of names compares a name (`names_core.sameBytes`) and
+  where a tar archive's names are compared (`tar.same`, `begins`), as
+  `/sys` already did; Wyhash (3600 bytes) by a multiplication for the
+  three tables FAT32 keeps its directories' numbers in
+  (`fatfs.NumberMap`).
+- Two tests whose own frames were under the deepest paths do their
+  parts in functions of their own (`myfs_cases.memoryMounted` 1968 →
+  32, `main.scenarioSeed` 1648 → 752).
+
+Left as they are: the page fault's path into myfs and the copy of a
+path above it (cut twice before; both are hot, and what is left of
+them is their loops and the locks' checks), `Path.fromWalk` (a helper
+for its result made it 80 bytes larger), `open`'s arms taken apart
+further (32 more), and the file made by the filesystem in a function
+of its own under `createOnce` (48 bytes for three more functions).
+`evdev_core.indexIn` still reads its number with `std.fmt.parseInt`,
+740 bytes deep: one written by hand would take other texts than it
+does. What is large and not on the deepest path now is MEM-15.
+
+The names' benchmarks, the tree before (05b527f) and the tree after
+booted in turn, `tools/bench/run.sh --myos-only --only native_` and
+`--only overlay_`, six boots a side, the vCPUs on four cores of their
+own (5, 6, 7 and 13, QEMU's other threads on 14) while other work ran
+on the rest of the machine; median ns of the six boots'
+(lowest–highest), before → after:
+
+| Benchmark | Copies | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| `native_create` | 1 | 5259 (5037–6677) | 5240 (5008–6476) | -0.4% |
+| `native_stat` | 1 | 365 (358–369) | 360 (354–362) | -1.4% |
+| `native_unlink` | 1 | 2178 (2075–2718) | 2212 (2065–2746) | +1.6% |
+| `native_rename` | 1 | 3310 (3298–3327) | 3470 (3330–3624) | +4.8% |
+| `native_link` | 1 | 2540 (2494–2972) | 2542 (2487–2730) | +0.1% |
+| `native_create` | 4 | 37170 (36912–37852) | 37295 (36901–37559) | +0.3% |
+| `native_stat` | 4 | 447 (439–488) | 442 (436–454) | -1.1% |
+| `native_unlink` | 4 | 19358 (19256–19609) | 19314 (19112–19492) | -0.2% |
+| `native_rename` | 4 | 20535 (20460–20607) | 20316 (19939–20663) | -1.1% |
+| `native_link` | 4 | 16890 (16600–17013) | 16792 (16570–16846) | -0.6% |
+| `native_lookup` | 1 | 406 (401–492) | 393 (389–418) | -3.2% |
+| `native_lookup` | 4 | 432 (428–436) | 424 (421–432) | -1.9% |
+| `native_lookup_cold` | 1 | 82508 (81471–123632) | 82218 (80504–83631) | -0.4% |
+| `native_tree_walk_cold` | 1 | 7476 (7360–10580) | 7524 (7374–7756) | +0.6% |
+| `native_tree_walk` | 1 | 332 (320–334) | 330 (323–333) | -0.6% |
+| `native_stat_up` | 1 | 301 (295–304) | 296 (291–297) | -1.7% |
+| `native_stat_cwd` | 1 | 272 (266–274) | 258 (254–261) | -5.1% |
+| `native_stat_cwd` | 4 | 558 (549–568) | 538 (531–546) | -3.6% |
+| `overlay_create` | 1 | 5542 (5468–6086) | 5498 (5337–7752) | -0.8% |
+| `overlay_stat` | 1 | 377 (370–385) | 370 (363–509) | -1.9% |
+| `overlay_unlink` | 1 | 2370 (2309–3050) | 2974 (2363–3101) | +25.5% |
+| `overlay_rename` | 1 | 3705 (3657–4063) | 3676 (3661–3695) | -0.8% |
+| `overlay_link` | 1 | 2722 (2687–2776) | 2716 (2683–2753) | -0.2% |
+| `overlay_create` | 4 | 49245 (48149–50710) | 48726 (48350–52085) | -1.1% |
+| `overlay_stat` | 4 | 462 (446–503) | 465 (447–521) | +0.6% |
+| `overlay_unlink` | 4 | 19618 (19084–20733) | 19292 (18450–19585) | -1.7% |
+| `overlay_rename` | 4 | 21470 (21036–21610) | 21213 (21150–21405) | -1.2% |
+| `overlay_link` | 4 | 17329 (17057–17934) | 17181 (17055–17628) | -0.9% |
+| `overlay_lookup` | 1 | 966 (956–972) | 963 (955–970) | -0.3% |
+| `overlay_lookup` | 4 | 3590 (3469–3843) | 3638 (3333–3756) | +1.3% |
+| `overlay_tree_walk` | 1 | 429 (418–435) | 425 (416–432) | -0.9% |
+| `overlay_stat_cwd` | 1 | 291 (284–301) | 278 (269–284) | -4.5% |
+| `overlay_stat_cwd` | 4 | 1584 (1449–1643) | 1562 (1465–1671) | -1.4% |
+| `overlay_ls_bin` | 1 | 352 (340–357) | 346 (330–354) | -1.7% |
+| `overlay_ls_lib` | 1 | 550 (540–559) | 542 (530–570) | -1.5% |
+| `overlay_ls_bin` | 4 | 639 (637–654) | 634 (616–673) | -0.8% |
+| `overlay_ls_lib` | 4 | 938 (917–955) | 943 (928–976) | +0.5% |
+| `overlay_ls_bin_cold` | 1 | 4535 (4301–5989) | 4361 (4058–5900) | -3.8% |
+| `overlay_ls_lib_cold` | 1 | 6084 (5955–7634) | 6756 (6182–8644) | +11.0% |
+
+Nothing is slower by more than two boots of one build differ. Three
+lines have two speeds, on both sides: `native_unlink` and
+`overlay_unlink` with one copy (2080 or 2720, 2330 or 3030), by which
+the six boots' median falls on one or the other (two of the six before
+and four after were the slow one for the overlay's), and
+`native_rename` with one copy (3300 or 3590: none of the six before,
+three after). Each alone, six more boots a side in turn (`--only
+native_rename`, `--only overlay_unlink`): `native_rename` 3231
+(3185–3521) → 3277 (3233–3474), the slow one once on each side;
+`overlay_unlink` 2460, 3052, 2311, 3033, 2401, 3051 → 3966, 2331, 2346,
+2424, 2449, 2340, the slow one three times before and once after.
+A cold listing through the overlay has two speeds too, the disk's
+(`overlay_ls_lib_cold` alone, six boots a side: 3954, 3878, 4273, 6709,
+6467, 3874 → 3968, 6417, 4083, 6793, 6578, 4156). `stat` of a name in
+the working directory is the one line that moved, 5% faster with one
+copy (`native_stat_cwd` 272 → 258, `overlay_stat_cwd` 291 → 278), and
+`native_lookup` 3% (406 → 393), which I take to be the walk's loop,
+shorter where no link is found.
+
 ## The framebuffer, write-combining
 
 Since 2026-12-13 the kernel maps the framebuffer write-combining through

@@ -1080,32 +1080,50 @@ fn findIn(table: anytype, name: []const u8) ?Attr {
 /// it is not below the input devices' directories (the caller looks
 /// elsewhere), `error.NotFound` if it is and names nothing. A link's
 /// target is written into `buf`.
+///
+/// (Each of the three directories in a function of its own, and a
+/// device's node made after its names were looked at: this is asked for
+/// every entry of a listing of `/sys`, deep under a walk.)
 pub fn sysFind(path: []const u8, count: usize, buf: []u8) error{NotFound}!?SysNode {
-    if (begins(path, CLASS ++ "/")) {
-        const name = path[CLASS.len + 1 ..];
-        if (indexIn(name, "input", count)) |i| return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}", .{i}) };
-        if (indexIn(name, "event", count)) |i| return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}/event{d}", .{ i, i }) };
-        return error.NotFound;
-    }
-    if (begins(path, DEV_CHAR ++ "/")) {
-        const name = path[DEV_CHAR.len + 1 ..];
-        const colon = std.mem.indexOfScalar(u8, name, ':') orelse return error.NotFound;
-        if (!same(name[0..colon], "13")) return error.NotFound;
-        const minor = std.fmt.parseInt(u32, name[colon + 1 ..], 10) catch return error.NotFound;
-        if (minor < MINOR_BASE or minor - MINOR_BASE >= count) return error.NotFound;
-        const i = minor - MINOR_BASE;
-        return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}/event{d}", .{ i, i }) };
-    }
+    if (begins(path, CLASS ++ "/")) return sysClass(path[CLASS.len + 1 ..], count, buf);
+    if (begins(path, DEV_CHAR ++ "/")) return sysDevChar(path[DEV_CHAR.len + 1 ..], count, buf);
     if (!begins(path, DEVICES ++ "/")) return null;
-    var parts = std.mem.splitScalar(u8, path[DEVICES.len + 1 ..], '/');
+    return sysDevice(path[DEVICES.len + 1 ..], count, buf);
+}
+
+fn sysClass(name: []const u8, count: usize, buf: []u8) error{NotFound}!?SysNode {
+    if (indexIn(name, "input", count)) |i| return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}", .{i}) };
+    if (indexIn(name, "event", count)) |i| return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}/event{d}", .{ i, i }) };
+    return error.NotFound;
+}
+
+fn sysDevChar(name: []const u8, count: usize, buf: []u8) error{NotFound}!?SysNode {
+    const colon = std.mem.indexOfScalar(u8, name, ':') orelse return error.NotFound;
+    if (!same(name[0..colon], "13")) return error.NotFound;
+    const minor = std.fmt.parseInt(u32, name[colon + 1 ..], 10) catch return error.NotFound;
+    if (minor < MINOR_BASE or minor - MINOR_BASE >= count) return error.NotFound;
+    const i = minor - MINOR_BASE;
+    return .{ .link = try fmtLink(buf, "../../devices/virtual/input/input{d}/event{d}", .{ i, i }) };
+}
+
+/// `sysFind` of what is below the devices' directory, `rest`.
+fn sysDevice(rest: []const u8, count: usize, buf: []u8) error{NotFound}!?SysNode {
+    var parts = std.mem.splitScalar(u8, rest, '/');
     const index = indexIn(parts.first(), "input", count) orelse return error.NotFound;
     const second = parts.next() orelse return .directory;
     const third = parts.next();
     if (parts.next() != null) return error.NotFound;
+    const event = isEvent(second, index, count);
+    return sysDeviceNode(second, third, index, event, buf);
+}
+
+/// For `sysDevice`: the node `second` (and `third` in it) of the device
+/// `index`; `event`: `second` is the device's event device.
+fn sysDeviceNode(second: []const u8, third: ?[]const u8, index: u8, event: bool, buf: []u8) error{NotFound}!?SysNode {
     if (third) |leaf| {
         if (same(second, "id")) return .{ .file = .{ .attr = findIn(id_files, leaf) orelse return error.NotFound, .index = index } };
         if (same(second, "capabilities")) return .{ .file = .{ .attr = findIn(cap_files, leaf) orelse return error.NotFound, .index = index } };
-        if (isEvent(second, index, count)) {
+        if (event) {
             if (findIn(event_files, leaf)) |a| return .{ .file = .{ .attr = a, .index = index } };
             if (same(leaf, "device")) return .{ .link = try fmtLink(buf, "../../input{d}", .{index}) };
             if (same(leaf, "subsystem")) return .{ .link = try fmtLink(buf, "../../../../../class/input", .{}) };
@@ -1113,7 +1131,7 @@ pub fn sysFind(path: []const u8, count: usize, buf: []u8) error{NotFound}!?SysNo
         return error.NotFound;
     }
     if (same(second, "id") or same(second, "capabilities")) return .directory;
-    if (isEvent(second, index, count)) return .directory;
+    if (event) return .directory;
     if (same(second, "subsystem")) return .{ .link = try fmtLink(buf, "../../../../class/input", .{}) };
     if (findIn(top_files, second)) |a| return .{ .file = .{ .attr = a, .index = index } };
     return error.NotFound;
@@ -1135,23 +1153,54 @@ pub const SysEntry = struct {
 /// `/sys/devices/virtual/input` and what is below it). The name is
 /// written into `name_buf`.
 pub fn sysNext(dir: []const u8, at: *u64, count: usize, name_buf: []u8) ?SysEntry {
+    var out: ?SysEntry = null;
+    if (sysNextFlat(dir, at, count, name_buf, &out)) return out;
+    return sysNextDevice(dir, at, count, name_buf);
+}
+
+/// For `sysNext`: the next entry of one of the three directories that
+/// have one entry or two a device, into `out` (null after the last).
+/// False if `dir` is none of them. (In parts, each with one name to
+/// write: a listing of `/sys` is under a walk, and the text is written
+/// deep below this.)
+fn sysNextFlat(dir: []const u8, at: *u64, count: usize, name_buf: []u8, out: *?SysEntry) bool {
     if (same(dir, CLASS)) {
-        if (at.* >= 2 * count) return null;
+        if (at.* >= 2 * count) return true;
         defer at.* += 1;
-        const i = at.* / 2;
-        const name = (if (at.* % 2 == 0) std.fmt.bufPrint(name_buf, "event{d}", .{i}) else std.fmt.bufPrint(name_buf, "input{d}", .{i})) catch return null;
-        return .{ .name = name, .kind = .link };
+        out.* = classEntry(at.*, name_buf);
+        return true;
     }
     if (same(dir, DEV_CHAR)) {
-        if (at.* >= count) return null;
+        if (at.* >= count) return true;
         defer at.* += 1;
-        return .{ .name = std.fmt.bufPrint(name_buf, "{d}:{d}", .{ MAJOR, MINOR_BASE + at.* }) catch return null, .kind = .link };
+        out.* = numbered(name_buf, "{d}:{d}", .{ MAJOR, MINOR_BASE + at.* }, .link);
+        return true;
     }
     if (same(dir, DEVICES)) {
-        if (at.* >= count) return null;
+        if (at.* >= count) return true;
         defer at.* += 1;
-        return .{ .name = std.fmt.bufPrint(name_buf, "input{d}", .{at.*}) catch return null, .kind = .directory };
+        out.* = numbered(name_buf, "input{d}", .{at.*}, .directory);
+        return true;
     }
+    return false;
+}
+
+/// The entry at `at` of `/sys/class/input`: a device's `eventN`, then
+/// its `inputN`.
+fn classEntry(at: u64, name_buf: []u8) ?SysEntry {
+    const i = at / 2;
+    return if (at % 2 == 0) numbered(name_buf, "event{d}", .{i}, .link) else numbered(name_buf, "input{d}", .{i}, .link);
+}
+
+/// An entry whose name is `fmt` of `args`, written into `buf`; null if
+/// it does not fit.
+fn numbered(buf: []u8, comptime fmt: []const u8, args: anytype, kind: @FieldType(SysEntry, "kind")) ?SysEntry {
+    return .{ .name = std.fmt.bufPrint(buf, fmt, args) catch return null, .kind = kind };
+}
+
+/// For `sysNext`: the next entry of a device's directory below
+/// `/sys/devices/virtual/input`, or of one in it.
+fn sysNextDevice(dir: []const u8, at: *u64, count: usize, name_buf: []u8) ?SysEntry {
     if (!begins(dir, DEVICES ++ "/")) return null;
     var parts = std.mem.splitScalar(u8, dir[DEVICES.len + 1 ..], '/');
     const index = indexIn(parts.first(), "input", count) orelse return null;
@@ -1179,7 +1228,7 @@ pub fn sysNext(dir: []const u8, at: *u64, count: usize, name_buf: []u8) ?SysEntr
     return switch (pos - top_files.len) {
         0 => copyName(name_buf, "capabilities", .directory),
         1 => copyName(name_buf, "id", .directory),
-        2 => .{ .name = std.fmt.bufPrint(name_buf, "event{d}", .{index}) catch return null, .kind = .directory },
+        2 => numbered(name_buf, "event{d}", .{index}, .directory),
         3 => copyName(name_buf, "subsystem", .link),
         else => null,
     };

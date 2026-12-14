@@ -555,15 +555,15 @@ const Path = struct {
     /// (the deepest the test suite goes): a `Result` taken apart there
     /// is the path twice in that frame. The same steps as `fromWalk`.
     inline fn fromObjectsInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool) u64 {
-        return fromWalkInto(out, dirfd_arg, ptr, follow_last, true);
+        return fromWalkInto(out, dirfd_arg, ptr, follow_last, true, null);
     }
 
     /// `fromWalk`, the path made in `out` (`fromObjectsInto`; `pathInto`
     /// of a path not followed at its end).
-    fn fromWalkInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool, objects: bool) u64 {
+    fn fromWalkInto(out: *Path, dirfd_arg: u64, ptr: u64, follow_last: bool, objects: bool, given: ?[]const u8) u64 {
         const p = thread.current().process orelse return err(.NOSYS);
         const storage = getPathBuffer() orelse return err(.NOMEM);
-        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects };
+        var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects, .given = given };
         var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
         if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
         if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
@@ -574,7 +574,7 @@ const Path = struct {
             putPathBuffer(storage);
             return fail;
         }
-        out.* = .{ .storage = storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object, .linked = w.as_given and w.g.linked };
+        w.pathInto(out);
         return 0;
     }
 
@@ -822,6 +822,13 @@ const Path = struct {
             w.text = w.area()[w.g.base..][0..@max(w.g.len, 1)];
             w.walked = .{ .object = true };
             return 0;
+        }
+
+        /// The path of a walk that came to one, into `out`. (Made here,
+        /// after the walk: the frame the walk is under holds no path of
+        /// its own.)
+        fn pathInto(w: *const Walking, out: *Path) void {
+            out.* = .{ .storage = w.storage, .text = w.text, .plain_name = w.plain_name, .named = w.named, .directory_wanted = w.directory_wanted, .walked = w.walked, .relative = w.relative, .seen = w.seen, .object = w.object, .linked = w.as_given and w.g.linked };
         }
 
         fn finish(w: *Walking) u64 {
@@ -1698,7 +1705,7 @@ fn sysExecve(f: *arch.Frame, dirfd: u64, ptr: u64, argv: u64, envp: u64) u64 {
     // run, whose interpreter is looked up with each link on the way
     // checked, the deepest a Debian boot goes.)
     var given: Path = undefined;
-    const failed = Path.fromWalkInto(&given, dirfd, ptr, true, false);
+    const failed = Path.fromWalkInto(&given, dirfd, ptr, true, false, null);
     if (failed != 0) return failed;
     defer given.deinit();
     if (given.linked) given.namedAgain(dirfd, ptr);
@@ -2235,20 +2242,33 @@ fn sysUnlink(dirfd: u64, path_ptr: u64, flags: u64) u64 {
 
 fn unlinkTry(dirfd: u64, path_ptr: u64, flags: u64, by_path: bool) u64 {
     if (flags & ~@as(u64, abi.AT_REMOVEDIR) != 0) return err(.INVAL);
-    var given = switch (Path.fromNoFollow(dirfd, path_ptr)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
+    // (The path through `pathInto` and what it names looked at in
+    // `unlinkKind`: this frame is on the stack under the walk and under
+    // the filesystem's removal, each read cold from a disk.)
+    var given: Path = undefined;
+    const failed = pathInto(dirfd, path_ptr, &given);
+    if (failed != 0) return failed;
     defer given.deinit();
     const directory = flags & abi.AT_REMOVEDIR != 0;
-    const what = namedTry(&given, by_path);
+    const refused = unlinkKind(&given, by_path, directory);
+    if (refused != 0) return refused;
+    const w = answerOf(&given, by_path);
+    (if (directory) vfs.rmdirWalked(given.text, w) else vfs.unlinkWalked(given.text, w)) catch |e| return changeError(e);
+    kinotify.notify(given.text, kinotify.IN.DELETE, 0, directory);
+    return 0;
+}
+
+/// For `unlinkTry`: 0 if what `given` names may be removed by the caller
+/// and is of the kind asked for (`directory`: `rmdir`), or the error.
+fn unlinkKind(given: *const Path, by_path: bool, directory: bool) u64 {
+    const what = namedTry(given, by_path);
     // The directory's permission first, then what the name is, as Linux's
     // `may_delete`.
     if (what == .file or what == .directory or what == .symlink or what == .fifo or what == .socket or what == .node) {
-        if (removeRefused(given.text, answerOf(&given, by_path), what == .directory)) |e| return e;
+        if (removeRefused(given.text, answerOf(given, by_path), what == .directory)) |e| return e;
     }
     switch (what) {
-        .none => return missing(given.text, answerOf(&given, by_path)),
+        .none => return missing(given.text, answerOf(given, by_path)),
         .file => if (directory or given.directory_wanted) return err(.NOTDIR),
         .directory => if (!directory) return err(.ISDIR),
         .symlink => if (directory) return err(.NOTDIR), // the link goes, not what it points to
@@ -2262,9 +2282,6 @@ fn unlinkTry(dirfd: u64, path_ptr: u64, flags: u64, by_path: bool) u64 {
         // What this kernel itself puts into /proc stays.
         else => return err(.PERM),
     }
-    const w = answerOf(&given, by_path);
-    (if (directory) vfs.rmdirWalked(given.text, w) else vfs.unlinkWalked(given.text, w)) catch |e| return changeError(e);
-    kinotify.notify(given.text, kinotify.IN.DELETE, 0, directory);
     return 0;
 }
 
@@ -2302,7 +2319,7 @@ fn renameTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: 
 
 /// `Path.fromNoFollow` into `out`: 0, or the error to return.
 inline fn pathInto(dirfd: u64, ptr: u64, out: *Path) u64 {
-    return Path.fromWalkInto(out, dirfd, ptr, false, false);
+    return Path.fromWalkInto(out, dirfd, ptr, false, false, null);
 }
 
 /// For `renameTry`: whether what `old` names is a directory, into
@@ -4382,11 +4399,30 @@ fn sameDir(a: []const u8, b: []const u8) bool {
 /// directory above has left. Let go here for anything else (opening a
 /// FIFO waits for its other end).
 noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) u64 {
-    const path = given.text;
     const p = thread.current().process orelse return err(.BADF);
-    var what = namedWalked(given);
     const sure = locked.*;
-    if (sure and what != .directory and what != .file and what != .none) {
+    // (What the path names, and whether it may be opened so, by
+    // `openWhat`; each kind opened from `openAs`: what the checks take is
+    // in no frame that is on the stack under the opening.)
+    var what: Named = undefined;
+    if (openWhat(given, flags, locked, &what)) |e| return e;
+    // The open file is made on the heap before what it opens is (as
+    // Linux's `alloc_empty_file`), not in this frame, which is under the
+    // deepest of them (a file made in a filesystem on a disk).
+    const opened = emptyOpenFile() orelse return err(.NOMEM);
+    if (openAs(p, given, &what, flags, mode, sure, opened)) |e| {
+        heap.allocator.destroy(opened);
+        return e;
+    }
+    return installMade(p, given.text, flags, opened);
+}
+
+/// For `openNamed`: what `given` names, into `what`, and the moves let go
+/// (`locked`) for what is not opened under them; null, or the error of an
+/// open that is refused before anything is opened.
+fn openWhat(given: *const Path, flags: u64, locked: *bool, out: *Named) ?u64 {
+    var what = namedWalked(given);
+    if (locked.* and what != .directory and what != .file and what != .none) {
         vfs.dirs.movesUnlock();
         locked.* = false;
     }
@@ -4397,35 +4433,41 @@ noinline fn openNamed(given: *const Path, flags: u64, mode: u64, locked: *bool) 
     if (comptime build_options.is_test) if (what == .file and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT and takeForced(&force_lost_creates)) {
         what = .none;
     };
-    const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
     const access = flags & abi.O.ACCMODE;
     if (access == abi.O.ACCMODE) return err(.INVAL);
     if (what != .none and flags & (abi.O.CREAT | abi.O.EXCL) == abi.O.CREAT | abi.O.EXCL) return err(.EXIST);
     if (openMountRefused(given, &what, flags)) |e| return e;
     if (openRefused(given, &what, flags)) |e| return e;
     if (noatimeRefused(given, &what, flags)) |e| return e;
-    // The open file is made on the heap before what it opens is (as
-    // Linux's `alloc_empty_file`), not in this frame, which is under the
-    // deepest of them (a file made in a filesystem on a disk).
-    const opened = heap.allocator.create(OpenFile) catch return err(.NOMEM);
-    opened.* = .{};
-    const failed: ?u64 = switch (what) {
+    out.* = what;
+    return null;
+}
+
+/// For `openNamed`: `what`, which `given` names, opened into `opened` by
+/// its kind's function; null, or the error.
+fn openAs(p: *proc.Process, given: *const Path, what: *const Named, flags: u64, mode: u64, sure: bool, opened: *OpenFile) ?u64 {
+    const path = given.text;
+    const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
+    return switch (what.*) {
         .symlink => err(.LOOP),
         .none => openCreated(path, &given.walked, flags, mode, directory_wanted, sure, opened),
-        .directory => openDirectory(path, &given.walked, access, sure, opened),
+        .directory => openDirectory(path, &given.walked, flags & abi.O.ACCMODE, sure, opened),
         .node => |n| if (directory_wanted) err(.NOTDIR) else openNode(path, n, flags, opened),
         // A socket's name is not opened: it is connected to (Linux's error).
         .socket => err(.NXIO),
         .fifo => |id| if (directory_wanted) err(.NOTDIR) else openFifo(id, flags, opened),
-        .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, &what, path, access, opened),
+        .generated => if (directory_wanted) err(.NOTDIR) else openGenerated(p, what, path, flags & abi.O.ACCMODE, opened),
         .file => if (directory_wanted) err(.NOTDIR) else openFile(path, &given.walked, flags, sure, opened),
         .exe_link => if (directory_wanted) err(.NOTDIR) else openFile(path, null, flags, sure, opened),
     };
-    if (failed) |e| {
-        heap.allocator.destroy(opened);
-        return e;
-    }
-    return installMade(p, path, flags, opened);
+}
+
+/// An open file with nothing in it yet, on the heap; null without
+/// memory. (Its first state is made in this frame, not in `openNamed`'s.)
+fn emptyOpenFile() ?*OpenFile {
+    const opened = heap.allocator.create(OpenFile) catch return null;
+    opened.* = .{};
+    return opened;
 }
 
 /// `openNamed` of a path that names nothing: made with `O_CREAT`. `AGAIN`
@@ -4437,10 +4479,11 @@ noinline fn openCreated(path: []const u8, walked: *const vfs.Walked, flags: u64,
     if (directory_wanted) return err(.ISDIR); // Linux's answer to creating "name/"
     const access = flags & abi.O.ACCMODE;
     var made = true;
-    if (vfs.createAs(path, walked, madeBy(path, walked, mode, false, 0o644))) |node| opened.node = node else |e| {
+    const as = madeBy(path, walked, mode, false, 0o644);
+    vfs.createAsInto(path, walked, &as, &opened.node) catch |e| {
         if (notCreated(e, path, flags, sure, opened)) |failed| return failed;
         made = false;
-    }
+    };
     opened.mount = vfs.mountRefWalked(path, walked);
     opened.readable = access != abi.O.WRONLY;
     opened.writable = access != abi.O.RDONLY;
@@ -6505,29 +6548,20 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     // from here: none of it is on the stack).
     const storage = getPathBuffer() orelse return err(.NOMEM);
     defer putPathBuffer(storage);
-    const room = ListRoom.of(storage);
-    // In a view: what it hides is not listed (`view.zig`).
-    const v: ?*kview.View = viewNow();
-    // The directory as it is named now (the listing goes by its path,
-    // and a call takes one path for all it lists); a removed one has
-    // nothing, not "." either (Linux's `ENOENT`). A path longer than
-    // `PATH_MAX` (a directory renamed into a deep tree) from the heap.
-    const now: DirText = if (vfs.dirs.copy(of.dir.?, room.text)) |c|
-        .{ .storage = &.{}, .text = c.text, .gone = c.gone, .seen = c.seen }
-    else
-        DirText.of(of.dir.?) orelse return err(.NOMEM);
+    // (Set up by a function of its own, `listBegin`: what that takes is
+    // not in this frame, which is under the whole listing.)
+    var now: DirText = undefined;
+    var r: Records = undefined;
+    if (listBegin(of, storage, len, &now, &r)) |e| return e;
     defer now.deinit();
-    // (And so is a process's directory in `/proc` once the process has
-    // ended: `vfs.heldLost`.)
-    if (now.gone or vfs.heldLost(of.dir.?)) return err(.NOENT);
-    var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child, .held = of.dir.?, .seen = now.seen };
+    const name_buf = storage[0..ListRoom.NAME];
     var position = open_file.getOffset(of);
     var done: u64 = 0;
     // A batch at a time (`Records`): the filesystem fills the records
     // with what fits, which are then copied out at once.
     while (true) {
         r.used = 0;
-        const more = r.batch(&position, room.name);
+        const more = r.batch(&position, name_buf);
         if (r.used == 0) {
             if (more and done == 0) return err(.INVAL); // not one entry fits
             break;
@@ -6540,6 +6574,32 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     }
     open_file.setOffset(of, position);
     return done;
+}
+
+/// For `sysGetdents64` of the open directory `of`, with `len` bytes of
+/// room and a path's buffer `storage`: the directory's path as it is now
+/// into `now` (the caller's to `deinit`) and the records set up in `r`.
+/// Null, or the call's error with nothing to give back.
+noinline fn listBegin(of: *OpenFile, storage: []u8, len: u64, now: *DirText, r: *Records) ?u64 {
+    const room = ListRoom.of(storage);
+    // In a view: what it hides is not listed (`view.zig`).
+    const v: ?*kview.View = viewNow();
+    // The directory as it is named now (the listing goes by its path,
+    // and a call takes one path for all it lists); a removed one has
+    // nothing, not "." either (Linux's `ENOENT`). A path longer than
+    // `PATH_MAX` (a directory renamed into a deep tree) from the heap.
+    now.* = if (vfs.dirs.copy(of.dir.?, room.text)) |c|
+        .{ .storage = &.{}, .text = c.text, .gone = c.gone, .seen = c.seen }
+    else
+        DirText.of(of.dir.?) orelse return err(.NOMEM);
+    // (And so is a process's directory in `/proc` once the process has
+    // ended: `vfs.heldLost`.)
+    if (now.gone or vfs.heldLost(of.dir.?)) {
+        now.deinit();
+        return err(.NOENT);
+    }
+    r.* = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child, .held = of.dir.?, .seen = now.seen };
+    return null;
 }
 
 /// What `getdents64` cuts a path's buffer (`PATH_BUFFER`) into: room for
@@ -8214,30 +8274,50 @@ fn bindPathTry(u: *kunix.Unix, name: *const kunix.Name) u64 {
     return 0;
 }
 
-/// Where a `connect` or a `sendto` of the Unix domain is to go: the
-/// socket bound to the abstract name if the process's view reaches it
-/// (`ECONNREFUSED` otherwise, as for a name nobody has: `unix.zig`), or
-/// to the path (looked up as any path is: `ENOENT` for none,
-/// `ECONNREFUSED` for what is no socket).
-fn unixTarget(addr: u64, len: u64) union(enum) { target: kunix.Target, err: u64 } {
-    switch (unixAddress(addr, len)) {
-        .err => |e| return .{ .err = e },
-        .unnamed => return .{ .err = err(.INVAL) },
-        .abstract => |name| return .{ .target = .{ .abstract = .{ .name = name, .from = viewNow() } } },
-        .path => |name| {
-            var given = switch (Path.fromGiven(CWD, name.slice(), true)) {
-                .path => |p| p,
-                .fail => |e| return .{ .err = e },
-            };
-            defer given.deinit();
-            const what = namedWalked(&given);
-            if (what != .none) if (unixPathRefused(given.text, &given.walked, what)) |e| return .{ .err = e };
-            return switch (what) {
-                .socket => |id| .{ .target = .{ .fs_id = id } },
-                .none => .{ .err = err(.NOENT) },
-                else => .{ .err = err(.CONNREFUSED) },
-            };
+/// Where a `connect` or a `sendto` of the Unix domain is to go, into
+/// `out`: the socket bound to the abstract name if the process's view
+/// reaches it (`ECONNREFUSED` otherwise, as for a name nobody has:
+/// `unix.zig`), or to the path (looked up as any path is: `ENOENT` for
+/// none, `ECONNREFUSED` for what is no socket). 0, or the call's error.
+///
+/// (Through a pointer, and the path's walk from a function of its own
+/// with the path alone in its frame: a name is over a hundred bytes, and
+/// a walk goes deep.)
+fn unixTarget(addr: u64, len: u64, out: *kunix.Target) u64 {
+    const a = unixAddress(addr, len);
+    switch (a) {
+        .err => |e| return e,
+        .unnamed => return err(.INVAL),
+        .abstract => return unixAbstractTarget(&a.abstract, out),
+        .path => return unixPathTarget(&a.path, out),
+    }
+}
+
+fn unixAbstractTarget(name: *const kunix.Name, out: *kunix.Target) u64 {
+    out.* = .{ .abstract = .{ .name = name.*, .from = viewNow() } };
+    return 0;
+}
+
+/// `unixTarget` of a path.
+fn unixPathTarget(name: *const kunix.Name, out: *kunix.Target) u64 {
+    var given: Path = undefined;
+    const failed = Path.fromWalkInto(&given, CWD, 0, true, false, name.slice());
+    if (failed != 0) return failed;
+    defer given.deinit();
+    return unixWalkedTarget(&given, out);
+}
+
+/// `unixPathTarget` of the path once walked.
+fn unixWalkedTarget(given: *const Path, out: *kunix.Target) u64 {
+    const what = namedWalked(given);
+    if (what != .none) if (unixPathRefused(given.text, &given.walked, what)) |e| return e;
+    switch (what) {
+        .socket => |id| {
+            out.* = .{ .fs_id = id };
+            return 0;
         },
+        .none => return err(.NOENT),
+        else => return err(.CONNREFUSED),
     }
 }
 
@@ -8259,10 +8339,12 @@ fn unixPathRefused(path: []const u8, walked: *const vfs.Walked, what: Named) ?u6
 fn unixSendTo(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
     if (count > kunix.DGRAM_MAX) return err(.MSGSIZE);
     // No address: to its peer.
-    const target: ?kunix.Target = if (addr == 0) null else switch (unixTarget(addr, addr_len)) {
-        .target => |t| t,
-        .err => |e| return e,
-    };
+    var to: kunix.Target = undefined;
+    if (addr != 0) {
+        const failed = unixTarget(addr, addr_len, &to);
+        if (failed != 0) return failed;
+    }
+    const target: ?kunix.Target = if (addr == 0) null else to;
     const data = heap.allocator.alloc(u8, @intCast(@max(count, 1))) catch return err(.NOMEM);
     defer heap.allocator.free(data);
     uaccess.copyFromUser(data[0..@intCast(count)], ptr) catch return err(.FAULT);
@@ -8633,10 +8715,9 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
     defer putFile(of);
     if (of.socket.netlink) |n| return netlinkConnect(n, addr, len);
     if (of.socket.unix) |u| {
-        const target = switch (unixTarget(addr, len)) {
-            .target => |t| t,
-            .err => |e| return e,
-        };
+        var target: kunix.Target = undefined;
+        const failed = unixTarget(addr, len, &target);
+        if (failed != 0) return failed;
         // (Waiting for room in the listener's queue: `SO_SNDTIMEO`, then
         // `EAGAIN`, as on Linux.)
         kunix.connect(u, target, nonblocking(of), socketDeadline(of, 0, of.socket.send_timeout_ms)) catch |e| return err(ksocket.unixError(e));
@@ -9073,10 +9154,12 @@ noinline fn sendMsgDatagram(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64, s
     const whole = data[0..at];
     if (of.socket.unix) |u| {
         if (whole.len > kunix.DGRAM_MAX) return err(.MSGSIZE);
-        const target: ?kunix.Target = if (msg.name == 0) null else switch (unixTarget(msg.name, msg.name_len)) {
-            .target => |t| t,
-            .err => |e| return e,
-        };
+        var to_unix: kunix.Target = undefined;
+        if (msg.name != 0) {
+            const failed = unixTarget(msg.name, msg.name_len, &to_unix);
+            if (failed != 0) return failed;
+        }
+        const target: ?kunix.Target = if (msg.name == 0) null else to_unix;
         const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
         return kunix.sendTo(u, target, whole, nonblock) catch |e| return err(ksocket.unixError(e));
     }
@@ -9427,10 +9510,12 @@ fn sendWithParcel(of: *OpenFile, u: *kunix.Unix, msg: abi.MsgHdr, flags: u64, pc
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
     if (u.kind == .dgram) {
         if (whole.len > kunix.DGRAM_MAX) return err(.MSGSIZE);
-        const target: ?kunix.Target = if (msg.name == 0) null else switch (unixTarget(msg.name, msg.name_len)) {
-            .target => |t| t,
-            .err => |e| return e,
-        };
+        var to_unix: kunix.Target = undefined;
+        if (msg.name != 0) {
+            const failed = unixTarget(msg.name, msg.name_len, &to_unix);
+            if (failed != 0) return failed;
+        }
+        const target: ?kunix.Target = if (msg.name == 0) null else to_unix;
         const n = kunix.sendToWith(u, target, whole, nonblock, pc, creds) catch |e| return err(ksocket.unixError(e));
         owned = false;
         return n;
@@ -11280,6 +11365,54 @@ fn sysSetgroups(size_arg: u64, list: u64) u64 {
 /// `ENOSPC` when the mount table is full; `ENOTDIR` and the path errors
 /// for `target`.
 fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
+    var ask: MountAsk = undefined;
+    if (mountAsked(source_ptr, type_ptr, flags, data, &ask)) |e| return e;
+    var target = switch (Path.from(CWD, target_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer target.deinit();
+    switch (namedWalked(&target)) {
+        .directory => {},
+        .none => return missing(target.text, &target.walked),
+        else => return err(.NOTDIR),
+    }
+    ownCallerTable();
+    if (ask.device) |d| return mountAs(ask.kind, d.name, target.text, ask.flags.read_only, ask.flags, ask.owners);
+    if (ask.kind == .tmpfs) return mountTmpfs(target.text, data, ask.flags);
+    return mountKernelFs(target.text, ask.kind, ask.flags);
+}
+
+/// `mount` of one of the kernel's own filesystems at `target`. In a frame
+/// of its own: the filesystem's table, a value, is not in `sysMount`'s,
+/// which is on the stack while a volume is opened.
+noinline fn mountKernelFs(target: []const u8, kind: MountType, flags: vfs.MountFlags) u64 {
+    devtmpfs.mountAt(target, kernelFs(kind), flags) catch |e| return switch (e) {
+        error.OutOfMemory => err(.NOMEM),
+        error.TooManyMounts => err(.NOSPC),
+        error.Busy => err(.BUSY),
+    };
+    return 0;
+}
+
+const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts, proc, sysfs, cgroup2, tmpfs };
+
+/// What a `mount` asks for, beside where.
+const MountAsk = struct {
+    kind: MountType,
+    flags: vfs.MountFlags,
+    /// A FAT volume's owner, group and masks, from its options.
+    owners: fat32.Owners,
+    /// The device, by the block device node the source names (the
+    /// kernel's own filesystems have none: their source is not looked at).
+    device: ?*const blk_device.Device,
+};
+
+/// `sysMount`'s arguments but the target, checked and read into `out`: an
+/// error number, or null. In a frame of its own, which has returned when
+/// the target is walked and the volume opened: the type's text and the
+/// options are not on the stack under those.
+noinline fn mountAsked(source_ptr: u64, type_ptr: u64, flags: u64, data: u64, out: *MountAsk) ?u64 {
     if (mayMount()) |e| return e;
     var text: [64]u8 = undefined;
     const type_len = uaccess.copyStringFromUser(&text, type_ptr) catch |e| return switch (e) {
@@ -11293,41 +11426,21 @@ fn sysMount(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u
     if (bits & ~@as(u64, abi.MS.ACCEPTED) != 0) return err(.INVAL);
     const read_only = bits & abi.MS.RDONLY != 0;
     if (!read_only and kind == .erofs) return err(.ROFS);
-    // A FAT volume's owner, group and masks, from its options.
-    var owners: fat32.Owners = .{};
-    if (kind == .vfat) if (vfatOwners(data, &owners)) |e| return e;
-    // The device, by the block device node the source names (the kernel's
-    // own filesystems have none: their source is not looked at).
-    var device: ?*const blk_device.Device = null;
-    switch (kind) {
-        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2, .tmpfs => {},
-        .vfat, .erofs, .myfs => if (mountSource(source_ptr, &device)) |e| return e,
-    }
-    var target = switch (Path.from(CWD, target_ptr)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
-    defer target.deinit();
-    switch (namedWalked(&target)) {
-        .directory => {},
-        .none => return missing(target.text, &target.walked),
-        else => return err(.NOTDIR),
-    }
     // `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV` and `MS_NOEXEC` are kept with
     // the mount (`vfs.MountFlags`); the other flags taken change nothing.
-    const mount_flags: vfs.MountFlags = .{ .read_only = read_only, .nosuid = bits & abi.MS.NOSUID != 0, .nodev = bits & abi.MS.NODEV != 0, .noexec = bits & abi.MS.NOEXEC != 0 };
-    ownCallerTable();
-    if (device) |d| return mountAs(kind, d.name, target.text, read_only, mount_flags, owners);
-    if (kind == .tmpfs) return mountTmpfs(target.text, data, mount_flags);
-    devtmpfs.mountAt(target.text, kernelFs(kind), mount_flags) catch |e| return switch (e) {
-        error.OutOfMemory => err(.NOMEM),
-        error.TooManyMounts => err(.NOSPC),
-        error.Busy => err(.BUSY),
+    out.* = .{
+        .kind = kind,
+        .flags = .{ .read_only = read_only, .nosuid = bits & abi.MS.NOSUID != 0, .nodev = bits & abi.MS.NODEV != 0, .noexec = bits & abi.MS.NOEXEC != 0 },
+        .owners = .{},
+        .device = null,
     };
-    return 0;
+    if (kind == .vfat) if (vfatOwners(data, &out.owners)) |e| return e;
+    switch (kind) {
+        .devtmpfs, .devpts, .proc, .sysfs, .cgroup2, .tmpfs => {},
+        .vfat, .erofs, .myfs => if (mountSource(source_ptr, &out.device)) |e| return e,
+    }
+    return null;
 }
-
-const MountType = enum { vfat, erofs, myfs, devtmpfs, devpts, proc, sysfs, cgroup2, tmpfs };
 
 /// `mount -t tmpfs` at `target`: a filesystem in memory of its own
 /// (`tmpfs.mountAt`), with the options at `data` (a string, at most a

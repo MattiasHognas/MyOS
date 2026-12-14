@@ -453,6 +453,38 @@ run, by what is cached: the same Debian boot without the change to
 `execve` peaked at 12192 once, its deepest allocation the
 interpreter's lookup at 11104 bytes (10624 with it).
 
+Room was made again on 2026-12-14: the suite's peak had come to 11304
+bytes (11880 had its deepest allocation grown the heap), CI's emulator
+measures some 500 more, and three changes of that day had to cut frames
+of their own before they passed. The deepest chains were taken from the
+probe, in the suite and in the boots into Debian, and cut where bytes
+were cheapest; the chains before and after with every frame, each
+function changed with its frame and the names' benchmarks are in
+[development](development.md) ("Room on the kernel stack"). A whole run
+under KVM: `MYOS_STACK_PEAK` 11304 → 10352, `MYOS_STACK_PEAK_GROWING`
+11880 → 10928; the boot into Debian 11536 → 10840 (with `pivot_root` for every process of the table under it: 10384, 10960 and 10872). The deepest path of
+the suite is the `faccessat` above again (10744 bytes with
+`-Dstack-probe`, 10872 before); the next is an `open` of
+`/proc/<pid>/status`, 10568.
+
+What a Debug build makes large, from that work: a function's frame
+holds every value it works out, each call's result, each
+optional and each error union in a place of its own, so a function
+that does three things one after another has the frames of all three
+under whichever calls deepest, and what is done before or after the
+deep call belongs in a function that has returned by then; a structure
+returned by value, or a union of one taken apart with `switch`, is in
+the frame two or three times (an out-pointer has it once); a
+filesystem's table (`vfs.Fs`, 384 bytes) passed by value likewise; and
+some leaves of the standard library are large only there:
+`std.mem.eql` and `startsWith` 1040 bytes, Wyhash (any
+`std.AutoHashMap`) 3600, `std.fmt.parseInt` 740, `std.fmt.bufPrint` of
+a number 1860 to the last write. Where one of those is at the bottom
+of a deep path a loop stands in its place: in a Debug build alone for
+`names_core.sameBytes`, `tar.same` and `fatfs.NumberMap`, which a
+release build compiles as it did before, and in every build for
+`sysfs.same`.
+
 How deep an allocation goes depends on the heap's state, which depends
 on what ran before: the case "how deep an allocation that grows the heap
 goes" measures a small block served by the CPU's magazine and one that
