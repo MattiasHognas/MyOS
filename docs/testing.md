@@ -334,6 +334,25 @@ the guard without touching it, so `zig build check-frames` (run by
 - A function over the limit that nothing in the disassembly refers to is
   only noted. These are library routines the linker kept in Debug builds
   (compiler-rt's big-integer division); calling one makes the check fail.
+- The functions on the deepest paths (`openNamed`, `Walker.next`,
+  `vfs.walk`, `Path.fromWalkInto`, `createOnce`, `objectRead`,
+  `sysGetdents64`, `sysMount`, `heap_free.insertRaw`, ... thirty of them,
+  `scripts/frame-ceilings.txt`) each have a ceiling of their own: a frame
+  over it fails, naming the function, its frame and its ceiling, and so
+  does a listed function that is no longer in the kernel (renamed or
+  inlined), so the list cannot rot. The ceilings were measured in a plain
+  Debug build, where the cuts of 2026-12-14 were made, at about 10% over
+  the frame then (at least 32 bytes, a multiple of 16), and apply to it
+  alone: each line names its build, Zig's optimize mode with a mark for
+  each kernel option off its default (`Debug`, `Debug+bench`,
+  `ReleaseSafe+bench`, `Debug+stack-probe`: `framesMode` in `build.zig`),
+  so ReleaseSafe, ReleaseFast and the `-Dbench` and `-Dstack-probe`
+  builds read none of them. The kernel and the test kernel are both held
+  to them (their frames are the same). To change a ceiling on purpose:
+  measure the function's frame (`objdump -d` of `zig-out/bin/kernel.elf`,
+  its largest `sub $N,%rsp`), set the ceiling the same way, and say why
+  in the commit; a frame that grew for no good reason is split instead,
+  as below. A function newly on a deepest path gets a line the same way.
 
 If it fails, move the large local to the heap or to static storage, or pass
 large structs by pointer. Typical causes: a buffer declared as a local (the
@@ -346,6 +365,18 @@ time. The test kernel records the high-water mark of every kernel stack
 (`-Dstack-usage`, see [debugging](debugging.md)) and the test scenarios
 fail if any thread used more than 12 of its 16 KiB (`MYOS_STACK_PEAK ...
 limit=12288`; the interrupt stacks the same).
+
+Before the limit, `tests_kvm` prints a note, and does not fail, when its
+`MYOS_STACK_PEAK` is over 11300 bytes (`MYOS_STACK_NOTE_AT` changes
+that): the peak, the threshold, and where the deepest chains are written
+down ([development](development.md), "Room on the kernel stack"). The
+KVM run only, as it is the run made before each pull request and in CI's
+`tests_kvm` jobs alike, and measures the same in both (10384 bytes on
+2026-12-14, 10960 had the deepest allocation grown the heap); the
+emulator's runs (`tests`, `tests_smp`) measure some 500 bytes more and
+vary with the host's CPU, and the boots of the `userland` scenario go
+down other paths (10872 for the boot into Debian), so a threshold there
+would either print on every run or say nothing the KVM run does not.
 
 The peak covers every kernel stack, not only those of threads that
 exited: before it is printed, `kstack.recordAll` looks at each stack in
@@ -551,7 +582,9 @@ in functions of their own, and `Volume.findEntry` looks at what it found
 in one.
 
 `scripts/test-check-frames.sh` tests the script itself against hand-written
-disassembly. The limits can be changed with `MYOS_FRAME_HARD_LIMIT`,
+disassembly, the ceilings too (at, over and under one, a generic instance,
+a listed function that is missing, a list for another build). The
+limits can be changed with `MYOS_FRAME_HARD_LIMIT`,
 `MYOS_FRAME_KERNEL_LIMIT` and `MYOS_FRAME_SOFT_LIMIT`.
 
 ## Model checks

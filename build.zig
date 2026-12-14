@@ -612,7 +612,11 @@ pub fn build(b: *std.Build) void {
     // be installed, without installing them: so that `-Dbench` checks the
     // kernels built to be benchmarked without putting them in place of the
     // others.
-    const run_frames = b.addSystemCommand(&.{ "bash", "scripts/check-frames.sh" });
+    // The functions on the deepest paths are held to ceilings of their own,
+    // measured in one build (`framesMode`).
+    const run_frames = b.addSystemCommand(&.{ "bash", "scripts/check-frames.sh", "--ceilings" });
+    run_frames.addFileArg(b.path("scripts/frame-ceilings.txt"));
+    run_frames.addArgs(&.{ "--mode", framesMode(b, optimize, kopts) });
     run_frames.addArtifactArg(kernel);
     run_frames.addArtifactArg(shipped_test_kernel);
     const frames_step = b.step("check-frames", "Check the stack frame sizes of the kernel and the test kernel");
@@ -811,6 +815,30 @@ const KernelOptions = struct {
     allow_meltdown: bool,
     version: []const u8,
 };
+
+/// The name of the build whose stack frames `check-frames` holds to
+/// `scripts/frame-ceilings.txt`: the optimize mode, and a mark for each
+/// kernel option that is not at its default for that mode. Frames differ
+/// between such builds, so a ceiling applies to the build it was
+/// measured in only.
+fn framesMode(b: *std.Build, optimize: std.builtin.OptimizeMode, kopts: KernelOptions) []const u8 {
+    const debug = optimize == .debug;
+    var name: []const u8 = switch (optimize) {
+        .debug => "Debug",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+        .small => "ReleaseSmall",
+    };
+    if (kopts.log_level != (if (debug) std.log.Level.debug else std.log.Level.info)) name = b.fmt("{s}+log-{s}", .{ name, @tagName(kopts.log_level) });
+    if (!kopts.assertions) name = b.fmt("{s}+no-assertions", .{name});
+    if (kopts.alloc_debug) name = b.fmt("{s}+alloc-debug", .{name});
+    if (kopts.stack_usage != debug) name = b.fmt("{s}+{s}stack-usage", .{ name, if (kopts.stack_usage) "" else "no-" });
+    if (kopts.poison != debug) name = b.fmt("{s}+{s}poison", .{ name, if (kopts.poison) "" else "no-" });
+    if (kopts.bench) name = b.fmt("{s}+bench", .{name});
+    if (kopts.stack_probe) name = b.fmt("{s}+stack-probe", .{name});
+    if (kopts.allow_meltdown) name = b.fmt("{s}+allow-meltdown", .{name});
+    return name;
+}
 
 fn kernelArtifact(
     b: *std.Build,

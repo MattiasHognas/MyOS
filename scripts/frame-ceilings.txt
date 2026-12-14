@@ -1,0 +1,70 @@
+# Stack frame ceilings for the functions on the kernel's deepest paths,
+# read by scripts/check-frames.sh (`zig build check-frames`).
+#
+# The deepest paths of the in-kernel suite and of the boot into Debian
+# were cut to leave room under the tests' 12288-byte limit of a 16 KiB
+# kernel stack (docs/development.md, "Room on the kernel stack"). A frame
+# on such a path that grows back fails the check here, before a run's
+# stack peak creeps up to the limit.
+#
+# Each line: the build it applies to, the ceiling in bytes, the function.
+# A function's frame may be at its ceiling, not over it; generic
+# instances (`name__func_1234`) count as the function. A listed function
+# that is not in a kernel at all (renamed, inlined) fails too: change its
+# line, do not let the list rot.
+#
+# The build is Zig's optimize mode with the kernel options at their
+# defaults (`Debug`); a build with another option set (-Dbench,
+# -Dstack-probe, -Dpoison=false, ...) has a name of its own
+# (`Debug+bench`, ...: build.zig, `framesMode`), and frames differ
+# between them, so these lines, measured in Debug, apply to plain Debug
+# builds only. The kernel and the test kernel are both checked.
+#
+# A ceiling is the frame as measured on 2026-12-14 plus about 10% (at
+# least 32 bytes), rounded up to a multiple of 16. To change one on
+# purpose: measure the function's frame (`objdump -d` of
+# zig-out/bin/kernel.elf, its largest `sub $N,%rsp`), set the ceiling the
+# same way, and say why in the commit; a frame that grew without a reason
+# is split instead (docs/testing.md, "Stack frame check").
+
+# open, and the text of a /proc file under it
+Debug    304  kernel.syscall.openNamed
+Debug    400  kernel.syscall.openAtOnce
+Debug    608  kernel.syscall.openAs
+Debug    384  kernel.syscall.openCreated
+Debug   1024  kernel.syscall.openGenerated
+Debug    496  kernel.procfs.generateArg
+Debug   2048  kernel.procfs.smallText
+Debug    512  kernel.vfs.eachMountIn
+
+# The walk of a path
+Debug    928  kernel.vfs.Walker.next
+Debug    768  kernel.vfs.walk
+Debug    832  kernel.syscall.Path.fromWalkInto
+Debug    464  kernel.syscall.accessChecked
+Debug    928  kernel.vfs.holdDir
+
+# A file made, a file read on myfs
+Debug    752  kernel.vfs.createOnce
+Debug    304  kernel.vfs.createAs
+Debug    608  kernel.fs.myfsfs.objectRead
+Debug    288  kernel.fs.myfsfs.whatOf
+Debug    592  volume.Volume.readlink
+
+# getdents64, a directory of /sys
+Debug    816  kernel.syscall.sysGetdents64
+Debug    800  kernel.syscall.entryIno
+Debug    128  kernel.vfs.Gathered.handOver
+Debug    304  kernel.fs.sysfs.nextFull
+Debug    352  kernel.input.evdev_core.sysFind
+
+# mount, unlink, a socket's address, a view's move
+Debug    976  kernel.syscall.sysMount
+Debug    416  kernel.syscall.unlinkTry
+Debug    576  kernel.syscall.unixTarget
+Debug   1488  kernel.vfs.newBound
+Debug   1520  kernel.syscall.sysViewMove
+
+# Under every allocation: the heap's free list; FAT32's lookup
+Debug    112  kernel.heap_free.FreeList(true,kernel.heap.ListHooks).insertRaw
+Debug    128  kernel.fs.fatfs.lookupCached

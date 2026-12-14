@@ -194,6 +194,10 @@
 # MYOS_SIMULATE_FAILURE=true makes the run fail after all scenarios ran (used
 # by CI to check that the serial logs of a failing run are uploaded).
 #
+# MYOS_STACK_NOTE_AT=N notes `tests_kvm`'s deepest kernel stack use when
+# it is over N bytes (default 11300), without failing the run; the limit
+# that fails it is the kernel's own, 12288.
+#
 # MYOS_TEST_PREBUILT=1 boots the test image as it is (zig-out/test/os.iso,
 # with zig-out/test/initrd beside it) instead of packaging it again first:
 # CI packages it once per build mode and boots it in several jobs. It is
@@ -739,6 +743,21 @@ expect_userland_dpkg() {
 expect_stack_held() {
     if ! grep -q '^\[PASS\] kernel stack usage below the warning level$' "$log"; then
         fail "the kernel stack went over the warning level $1: $(grep -a -m1 '^MYOS_STACK_PEAK' "$log")"
+    fi
+}
+# A note, not a failure, when the KVM suite's deepest kernel stack use
+# comes within a kilobyte of the limit: a change that adds a frame to a
+# deep path is seen while there is still room, before the limit fails
+# it. The KVM run only: it is the one run before each pull request and in
+# CI alike, and measures the same in both; the emulator's runs (`tests`,
+# `tests_smp`) measure some 500 bytes more and differ with the host's CPU,
+# and the userland boots go down other paths (they fail at the limit).
+stack_note_at="${MYOS_STACK_NOTE_AT:-11300}"
+note_stack_peak() {
+    local peak
+    peak="$(grep -aoE -m1 '^MYOS_STACK_PEAK bytes=[0-9]+' "$log" | cut -d= -f2 || true)"
+    if [[ -n "$peak" ]] && ((peak > stack_note_at)); then
+        echo "note: [$scenario] the deepest kernel stack use is $peak bytes, over $stack_note_at (the limit is 12288): the deepest paths and how they were cut are in docs/development.md, \"Room on the kernel stack\""
     fi
 }
 # Leave the current scenario out, saying why.
@@ -1532,6 +1551,7 @@ run_scenario() {
             # The deepest kernel stack use of the run is reported and under the warning level.
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
+            [[ "$scenario" == tests_kvm ]] && note_stack_peak
             # And what it would have been had the allocation at the deepest
             # point been one that needs a new slab or grows the heap (the
             # case that measures the two is in every whole run, so not in
