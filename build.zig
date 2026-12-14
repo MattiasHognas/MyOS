@@ -733,6 +733,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "mkfat", "tools/mkfat/image.zig" },
         .{ "myfs", "src/kernel/fs/myfs/core.zig" },
         .{ "mkfs_myfs", "tools/mkfs-myfs/image.zig" },
+        .{ "fsck_myfs", "tools/fsck-myfs/main.zig" },
+        .{ "image_file", "tools/mkfs-myfs/file.zig" },
         .{ "crash_replay", "tools/crash-replay/replay.zig" },
         .{ "crash_record", "tests/kernel/crash_record.zig" },
         .{ "myfs_persist", "tests/kernel/myfs_persist.zig" },
@@ -785,6 +787,11 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     imports.get("myfs").?.addImport("block", imports.get("block").?);
     imports.get("mkfs_myfs").?.addImport("block", imports.get("block").?);
     imports.get("mkfs_myfs").?.addImport("myfs", imports.get("myfs").?);
+    // `fsck-myfs`, for its exit status.
+    imports.get("image_file").?.addImport("block", imports.get("block").?);
+    imports.get("fsck_myfs").?.addImport("block", imports.get("block").?);
+    imports.get("fsck_myfs").?.addImport("myfs", imports.get("myfs").?);
+    imports.get("fsck_myfs").?.addImport("image_file", imports.get("image_file").?);
     // `tools/mkerofs` writes with the constants of the EROFS reader the
     // tests read its images with.
     imports.get("mkerofs").?.addImport("erofs", imports.get("erofs").?);

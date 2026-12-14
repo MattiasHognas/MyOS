@@ -23,7 +23,8 @@ page and that file differ, the file is right and this page is to be fixed.
   superblock is kept **in what points to it**, not in the block itself.
 - **Two superblocks**, in blocks 0 and 1. The commit of generation `g`
   writes superblock `g % 2`, so they take turns; the valid one with the
-  higher generation is the volume.
+  higher generation is the volume, unless a newer one is of a version or
+  feature this code does not know: then the volume is refused.
 - **One B+tree** holds everything else: inodes, directory entries,
   extents and short links' targets, sorted by key. It is **copied on write**: no block the newest
   commit uses is ever written, so a commit is a new tree whose root the new
@@ -709,7 +710,22 @@ The version is 1, and a different one is refused. Changes come as feature
 flags, three 64-bit words, as ext4 has them: an unknown bit in
 **incompatible** makes the volume one this code must not open; in
 **read-only compatible**, one it may open only to read; in **compatible**,
-one it may ignore. Version 1 defines three:
+one it may ignore.
+
+A superblock whose checksum is right but whose version, block size or
+incompatible features this code does not know refuses the volume if its
+generation is above that of the valid superblock (decided 2026-12-14):
+a newer MyOS wrote it, it is the volume's state, and the one before it
+may already be written over. The kernel's mount then fails with
+`EINVAL` and logs what it does not know (version, block size, the
+feature bits); `fsck-myfs` says the same and exits with 4. Such a
+superblock older than the valid one is passed over, as a damaged one
+is, and one whose checksum is wrong is damage: the other is used. The
+commit that sets an incompatible feature for the first time is followed
+at once by a second commit of the same state, so that both superblocks
+have the feature (in `Volume.commit`, and in the kernel's committer).
+
+Version 1 defines three:
 
 | Kind | Bit | Name | What |
 | --- | --- | --- | --- |
@@ -765,7 +781,7 @@ tree, when it has any.
 ```
 zig build                                    # zig-out/bin/mkfs-myfs, fsck-myfs
 zig-out/bin/mkfs-myfs --size 64M --from rootfs/ disk.img
-zig-out/bin/fsck-myfs disk.img               # 0: clean, 1: damage, 2: usage, 3: cannot read
+zig-out/bin/fsck-myfs disk.img               # 0: clean, 1: damage, 2: usage, 3: cannot read, 4: a newer format
 zig-out/bin/mkfs-myfs --offset 1M --length 16M disk.img    # in a partition
 ```
 
@@ -823,6 +839,13 @@ On the host (`tests/host/myfs_test.zig`, `myfs_damage_test.zig`, in
   directory, 300 directories deep, a file of 1000 extents, sparse files to
   the largest size, failing and read-only devices, unknown features, and
   `mkfs-myfs`'s same bytes for the same command line.
+- **A newer format**: a newest superblock of an unknown version, block
+  size or incompatible feature (in either slot) refuses the volume, for
+  reading too, and the check reports it and is not clean (`fsck-myfs`'s
+  status 4); the same superblock older than the valid one, or with its
+  checksum wrong, is passed over. The commit that first sets each
+  incompatible feature, whole or in two halves, is followed by a second,
+  and both superblocks have it.
 - **The orphan list**: files open when their last name goes (by `unlink`
   and by a `rename` over them) are read and written on, listed on the
   medium and checked clean, freed when closed, kept by a read-only open

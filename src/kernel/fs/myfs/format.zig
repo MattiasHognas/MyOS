@@ -316,6 +316,42 @@ pub const Superblock = struct {
         put(u32, out, SB_CSUM_AT, crc(out[0..SB_CSUM_AT]));
     }
 
+    /// Whether this code may open a superblock with the version, block
+    /// size and incompatible features of `in` (its checksum aside).
+    fn opensHere(in: *const [BLOCK]u8) bool {
+        return get(u32, in, F.version) == VERSION and get(u32, in, F.block_size) == BLOCK and
+            get(u64, in, F.incompat) & ~KNOWN_INCOMPAT == 0;
+    }
+
+    /// What in a superblock keeps this code from opening it.
+    pub const Refusal = struct {
+        generation: u64,
+        version: u32,
+        block_size: u32,
+        /// The incompatible features in it that this code does not know.
+        unknown_incompat: u64,
+
+        /// The refusal in words, into `buf` (cut short if it is short).
+        pub fn describe(r: Refusal, buf: []u8) []const u8 {
+            return std.fmt.bufPrint(buf, "superblock of generation {d}: version {d} (known: {d}), block size {d}, incompatible features 0x{x} not known here", .{ r.generation, r.version, VERSION, r.block_size, r.unknown_incompat }) catch buf;
+        }
+    };
+
+    /// Of the superblock in `in`, if it is one of myfs with a right
+    /// checksum that this code may not open (`error.Unsupported` from
+    /// `decode`): what keeps it from opening. Its generation is read
+    /// where version 1 has it.
+    pub fn refusalOf(in: *const [BLOCK]u8) ?Refusal {
+        if (!std.mem.eql(u8, in[F.magic..][0..8], &MAGIC)) return null;
+        if (get(u32, in, SB_CSUM_AT) != crc(in[0..SB_CSUM_AT]) or opensHere(in)) return null;
+        return .{
+            .generation = get(u64, in, F.generation),
+            .version = get(u32, in, F.version),
+            .block_size = get(u32, in, F.block_size),
+            .unknown_incompat = get(u64, in, F.incompat) & ~KNOWN_INCOMPAT,
+        };
+    }
+
     pub const DecodeError = error{
         /// Not a superblock of this filesystem at all.
         NotMyfs,
@@ -338,10 +374,9 @@ pub const Superblock = struct {
     pub fn decodeInto(in: *const [BLOCK]u8, slot: u1, device_blocks: u64, out: *Superblock) DecodeError!void {
         if (!std.mem.eql(u8, in[F.magic..][0..8], &MAGIC)) return error.NotMyfs;
         if (get(u32, in, SB_CSUM_AT) != crc(in[0..SB_CSUM_AT])) return error.Corrupt;
+        if (!opensHere(in)) return error.Unsupported;
         const version = get(u32, in, F.version);
         const incompat = get(u64, in, F.incompat);
-        if (version != VERSION or incompat & ~KNOWN_INCOMPAT != 0) return error.Unsupported;
-        if (get(u32, in, F.block_size) != BLOCK) return error.Unsupported;
         const blocks = get(u64, in, F.blocks);
         if (blocks > device_blocks) return error.Corrupt;
         const layout = Layout.of(blocks) catch return error.Corrupt;

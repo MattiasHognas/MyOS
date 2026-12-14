@@ -148,6 +148,8 @@ fn checkMyfs(ctx: *anyopaque, state: []const u8, _: []const u8) bool {
     myfs.check.check(gpa, &dev, &r) catch return false;
     if (!r.ok()) {
         if (!c.said) {
+            var text: [160]u8 = undefined;
+            if (r.refused) |rf| say("first refused: {s}", .{rf.describe(&text)});
             for (r.counts, 0..) |n, i| if (n != 0) {
                 const p: myfs.check.Problem = @fromBackingInt(@intCast(i));
                 say("first refused: {s} ({s})", .{ p.message(), r.first(p) });

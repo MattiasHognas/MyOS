@@ -168,9 +168,14 @@ pub const Report = struct {
     opaque_dirs: u64 = 0,
     /// Links whose targets are kept in the tree.
     tree_links: u64 = 0,
+    /// The volume was not checked: its newest superblock is of a version,
+    /// block size or incompatible feature this code does not know (a
+    /// newer MyOS wrote it), and this is what. Not damage, and not clean.
+    refused: ?format.Superblock.Refusal = null,
 
-    /// Whether nothing was found.
+    /// Whether nothing was found, and the volume was checked.
     pub fn ok(r: *const Report) bool {
+        if (r.refused != null) return false;
         for (r.counts) |c| if (c != 0) return false;
         return true;
     }
@@ -636,7 +641,8 @@ pub fn check(gpa: std.mem.Allocator, dev: *const block.Device, r: *Report) error
     const buf = try gpa.create([BLOCK]u8);
     defer gpa.destroy(buf);
     const sb = volume.Volume.newestSuperblock(dev, buf) catch |e| {
-        r.add(.no_superblock, "{s}", .{@errorName(e)});
+        if (e == error.Unsupported) r.refused = volume.Volume.refusal(dev, buf);
+        if (r.refused == null) r.add(.no_superblock, "{s}", .{@errorName(e)});
         return;
     };
     const per = BLOCK / dev.block_size;

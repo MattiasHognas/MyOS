@@ -161,6 +161,8 @@ pub fn report(d: *Disk) !myfs.check.Report {
 }
 
 pub fn printReport(r: *const myfs.check.Report) void {
+    var text: [160]u8 = undefined;
+    if (r.refused) |rf| std.debug.print("fsck: not checked: {s}\n", .{rf.describe(&text)});
     for (r.counts, 0..) |c, i| if (c != 0) {
         const p: myfs.check.Problem = @fromBackingInt(@intCast(i));
         std.debug.print("fsck: {s} ({d}): {s}\n", .{ p.message(), c, r.first(p) });
@@ -1082,6 +1084,8 @@ const Run = struct {
 const Crash = struct {
     prev: u64,
     cur: u64,
+    /// The generation before this commit.
+    gen: u64 = 0,
     /// The device block of the superblock this commit writes.
     sb_lba: u64,
     rng: std.Random.DefaultPrng,
@@ -1165,7 +1169,11 @@ const Crash = struct {
         };
         defer v.close();
         const got = try digest(v);
-        const want = if (whole) c.cur else c.prev;
+        // A commit that sets an incompatible feature for the first time is
+        // followed by a second of the same state: at its flushes the
+        // first one's superblock is on the medium (the generation the
+        // check found: opening may commit, freeing orphans).
+        const want = if (whole or r.generation > c.gen) c.cur else c.prev;
         if (got != want) {
             std.debug.print("crash state ({d} writes, superblock whole: {}) is neither the last commit nor this one ({x} {x} {x}, generation {d})\n", .{ writes.len, whole, got, c.prev, c.cur, v.generation() });
             return error.CrashStateWrong;
@@ -1241,12 +1249,17 @@ fn randomRunOn(seed: u64, size: usize, sector: u32, ops: usize, crash: bool, lay
 fn commitAndCheck(r: *Run, cr: *Crash, crash: bool) !void {
     if (crash) {
         cr.cur = try digest(r.v);
+        cr.gen = r.v.generation();
         cr.sb_lba = fmt.SB_BLOCK[(r.v.generation() + 1) % 2] * (BS / r.d.sector);
     }
     try r.v.commit();
     if (cr.failure) |e| return e;
     try compare(r.v, &r.m);
     cr.prev = try digest(r.v);
+    // Until the next commit (a reopen may commit, freeing orphans):
+    // nothing newer than this one.
+    cr.cur = cr.prev;
+    cr.gen = r.v.generation();
     r.d.recording = false;
     try expectClean(r.d);
     r.d.recording = crash;
@@ -1285,6 +1298,7 @@ fn randomRunFlights(seed: u64, size: usize, sector: u32, ops: usize, crash: bool
         const rand = r.rng.random();
         if (rand.uintLessThan(u8, 5) != 0) continue;
         cr.cur = try digest(r.v);
+        cr.gen = r.v.generation();
         cr.sb_lba = fmt.SB_BLOCK[(r.v.generation() + 1) % 2] * (BS / r.d.sector);
         if (!try r.v.commitBegin(true)) continue;
         try expect(r.v.lettingIn());
@@ -1303,6 +1317,7 @@ fn randomRunFlights(seed: u64, size: usize, sector: u32, ops: usize, crash: bool
         try compare(r.v, &r.m);
         // The medium has the commit as it began.
         cr.prev = cr.cur;
+        cr.gen = r.v.generation();
         r.d.recording = false;
         try expectClean(r.d);
         {

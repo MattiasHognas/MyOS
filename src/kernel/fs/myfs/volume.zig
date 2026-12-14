@@ -19,7 +19,13 @@
 //! nothing it reaches was written over; after it, `g`'s.
 //!
 //! Opening reads both superblocks and takes the valid one with the higher
-//! generation: that is all recovery is.
+//! generation: that is all recovery is. A newer one with a right checksum
+//! that this code may not open (a version, block size or incompatible
+//! feature it does not know) refuses the volume instead
+//! (`newestSuperblockInto`). A commit that sets an incompatible feature
+//! for the first time is followed at once by a second one, so that both
+//! superblocks have it and code that does not know the feature finds no
+//! superblock it may open (`behind`).
 //!
 //! An operation first checks everything that can make it fail (names,
 //! what exists, and room for the worst case of blocks it can need, so that
@@ -274,6 +280,12 @@ pub const Volume = struct {
     flight_open: bool = false,
     flight_touched: Touched = .{},
     flight_sb: format.Superblock = undefined,
+    /// The incompatible features of the newest superblock on the medium.
+    landed_incompat: u64 = 0,
+    /// The last commit set an incompatible feature that the superblock
+    /// before it (the one the next commit writes over) does not have: the
+    /// next commit is to be made at once (`commit` makes it).
+    behind: bool = false,
     sb_buf: *[BLOCK]u8,
     buf: *[BLOCK]u8,
     buf2: *[BLOCK]u8,
@@ -450,15 +462,26 @@ pub const Volume = struct {
     /// `newestSuperblock` into `out`: no superblock is copied in this
     /// frame (a kernel stack has little room). A superblock with a
     /// generation no higher than one already found is not decoded at all.
+    ///
+    /// One with a right checksum that this code may not open (a version,
+    /// block size or incompatible feature it does not know) refuses the
+    /// volume (`error.Unsupported`) if it is newer than the valid one:
+    /// that commit is the volume's state, and opening the one before it
+    /// would write over blocks the newer one uses. One older than the
+    /// valid one is passed over, as a damaged one is. `refusal` says
+    /// what in it this code does not know.
     pub noinline fn newestSuperblockInto(dev: *const block.Device, buf: *[BLOCK]u8, out: *format.Superblock) OpenError!void {
         const per = try perBlock(dev);
         const avail = deviceBlocks(dev, per);
         if (avail < 2) return error.BadSize;
         var found = false;
         var why: OpenError = error.NotMyfs;
+        // The highest generation of one that may not be opened here.
+        var refused: u64 = 0;
         for (format.SB_BLOCK, 0..) |at, slot| {
             dev.read(at * per, per, buf) catch return error.Io;
-            if (found and format.get(u64, buf, format.Superblock.fields.generation) <= out.generation) continue;
+            const gen = format.get(u64, buf, format.Superblock.fields.generation);
+            if (found and gen <= out.generation) continue;
             // `out` is changed only if this one is valid.
             format.Superblock.decodeInto(buf, @intCast(slot), avail, out) catch |e| {
                 // The most telling reason, if neither is good.
@@ -467,11 +490,29 @@ pub const Volume = struct {
                     error.Corrupt => if (why == error.Unsupported) why else error.Corrupt,
                     error.NotMyfs => why,
                 };
+                if (e == error.Unsupported) refused = @max(refused, gen);
                 continue;
             };
             found = true;
         }
         if (!found) return why;
+        if (refused > out.generation) return error.Unsupported;
+    }
+
+    /// Why `newestSuperblock` gave `error.Unsupported` for the volume on
+    /// `dev`: what this code does not know in its newest superblock with
+    /// a right checksum that it may not open. Null if there is none (an
+    /// unknown read-only feature refuses a volume only for writing, in
+    /// `open`).
+    pub noinline fn refusal(dev: *const block.Device, buf: *[BLOCK]u8) ?format.Superblock.Refusal {
+        const per = perBlock(dev) catch return null;
+        var newest: ?format.Superblock.Refusal = null;
+        for (format.SB_BLOCK) |at| {
+            dev.read(at * per, per, buf) catch continue;
+            const r = format.Superblock.refusalOf(buf) orelse continue;
+            if (newest == null or r.generation > newest.?.generation) newest = r;
+        }
+        return newest;
     }
 
     /// Open the volume on `dev` at its newest commit.
@@ -510,6 +551,10 @@ pub const Volume = struct {
         v.flight_open = false;
         v.touched = .{};
         v.flight_touched = .{};
+        // The next commit writes over the older superblock and leaves
+        // this one: both have its features then.
+        v.landed_incompat = v.sb.incompat;
+        v.behind = false;
         try v.openInner(gpa, opts.keep_orphans);
         return v;
     }
@@ -613,11 +658,24 @@ pub const Volume = struct {
     /// the medium (see the top of the file). Nothing to do if nothing
     /// changed. A failure leaves the medium at the last commit and the
     /// volume `Failed`.
+    /// A commit that sets an incompatible feature for the first time is
+    /// followed by a second (`behind`).
     pub fn commit(v: *Volume) Error!void {
-        if (!try v.commitBegin(false)) return;
-        const flushed = v.commitFlush();
-        v.commitEnd();
-        return flushed;
+        while (try v.commitBegin(false)) {
+            const flushed = v.commitFlush();
+            v.commitEnd();
+            try flushed;
+            if (!v.behind) return;
+        }
+    }
+
+    /// The last commit set an incompatible feature for the first time,
+    /// and the superblock before it does not have it: the caller of
+    /// `commitBegin` commits again at once (as `commit` does), so that
+    /// code that does not know the feature, which would take that older
+    /// superblock, finds none it may open.
+    pub fn isBehind(v: *const Volume) bool {
+        return v.behind;
     }
 
     /// The first half of a commit (steps 1 and 2, see the top of the
@@ -730,15 +788,20 @@ pub const Volume = struct {
         v.sb.inodes = sb.inodes;
         v.sb.used_blocks = sb.used_blocks;
         v.sb.index_csums = sb.index_csums;
+        v.behind = sb.incompat & ~v.landed_incompat != 0;
+        v.landed_incompat = sb.incompat;
         if (v.flight_open) {
             v.space.landed(sb.slot);
             v.flight_touched = .{};
-            return;
+        } else {
+            v.space.committed(sb.slot);
+            v.changed = false;
+            v.written = 0;
+            v.touched = .{};
         }
-        v.space.committed(sb.slot);
-        v.changed = false;
-        v.written = 0;
-        v.touched = .{};
+        // Nothing may have changed since: the second commit is made all
+        // the same.
+        if (v.behind) v.changed = true;
     }
 
     // Guards

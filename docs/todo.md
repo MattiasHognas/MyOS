@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What is left before the stop: a use-after-free in the walk from a held directory, a volume this code may not open refused, a thread's own mounts, `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (FS-137, FS-134, VIEW-48, VIEW-49, PROG-46, MEM-14)
+- What is left before the stop: a use-after-free in the walk from a held directory, a thread's own mounts, `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (FS-137, VIEW-48, VIEW-49, PROG-46, MEM-14)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -1270,28 +1270,6 @@ Next free id: FS-159
   of a busy mount hides nothing. A state of its own for "being
   unmounted", which walks see as mounted and wait out or take as busy,
   when a program is seen to meet it.
-- [ ] **FS-134 A superblock with a feature the code does not know is
-  passed over for the older one.** Opening takes the valid superblock
-  with the higher generation, and one of an unknown version, block size
-  or incompatible feature counts as not valid, like a damaged one
-  (`Volume.newestSuperblockInto`; the host test "each field of the
-  newest superblock damaged: the older one is used" has the three
-  among its cases, their checksums made right). The commit that sets an
-  incompatible feature for the first time (`INCOMPAT_WHITEOUTS`,
-  `INCOMPAT_INLINE_LINKS`) leaves the superblock before it without the
-  feature, so until the commit after it, code that does not know the
-  feature opens the volume as it was one commit earlier, and writes
-  from there over blocks the newer commit uses. Seen 2026-12-14
-  (FS-127): `fsck-myfs` built before targets went into the tree, on an
-  image `mkfs-myfs` made after, says "generation 1 ... 1 inodes ...
-  clean" of a volume whose generation 2 has seven inodes. Nothing of
-  mine runs older code on a newer volume today. Two halves, and which
-  of them is mine to decide: a superblock whose checksum is right but
-  which this code may not open, newer than the one it can, refuses the
-  volume (that changes what the test above asks for); and the commit
-  that first sets a feature is followed by a second, so that both
-  superblocks have it (which helps code already written). When a
-  volume is first moved between versions of MyOS.
 
 ## Networking
 

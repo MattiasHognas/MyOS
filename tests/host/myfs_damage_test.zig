@@ -21,6 +21,7 @@ const std = @import("std");
 const block = @import("block");
 const myfs = @import("myfs");
 const mkfs = @import("mkfs_myfs");
+const fsck = @import("fsck_myfs");
 const t = @import("myfs_test.zig");
 const fmt = myfs.format;
 const Volume = myfs.Volume;
@@ -117,8 +118,10 @@ const BIG = 4;
 
 /// A volume with something of everything: directories, files of a few
 /// sizes (one with a hole), links of both kinds, a FIFO, and a directory
-/// of 300 entries, so that the tree has two levels. Committed twice, so
-/// that both superblocks are valid and hold different states.
+/// of 300 entries, so that the tree has two levels. The newest commit
+/// (generation 5, superblock 1) and the one before it (4) are valid and
+/// hold different states: the short link sets a feature, which takes two
+/// commits (3 and 4), and one more before them puts the newest in slot 1.
 fn populated(size: usize) !*Disk {
     const d = try Disk.init(size, 512);
     errdefer d.deinit();
@@ -131,6 +134,7 @@ fn populated(size: usize) !*Disk {
     try expectEqual(ETC, etc);
     try expectEqual(MOTD, motd);
     try expectEqual(BIG, big);
+    try v.commit();
     var data: [3 * BS]u8 = undefined;
     for (&data, 0..) |*x, i| x.* = @truncate(i * 31 + 7);
     _ = try v.write(big, 0, &data);
@@ -178,10 +182,10 @@ test "myfs: a valid image checks clean and opens at its newest commit" {
     try t.expectClean(d);
     const r = try t.report(d);
     try expect(r.other_valid);
-    try expectEqual(3, r.generation);
+    try expectEqual(5, r.generation);
     const v = try t.openOn(d);
     defer v.close();
-    try expectEqual(3, v.generation());
+    try expectEqual(5, v.generation());
     var buf: [32]u8 = undefined;
     try expectEqualStrings("changed", buf[0..try v.read(try v.resolve("/big"), 0, buf[0..7])]);
 }
@@ -190,10 +194,9 @@ test "myfs: each field of the newest superblock damaged: the older one is used" 
     const F = fmt.Superblock.fields;
     const Damage = struct { at: usize, size: u8, value: u64 };
     const cases = [_]Damage{
+        // (A version, block size or incompatible feature not known here
+        // refuses the volume instead: the test after this one.)
         .{ .at = F.magic, .size = 1, .value = 'X' },
-        .{ .at = F.version, .size = 4, .value = 2 },
-        .{ .at = F.block_size, .size = 4, .value = 8192 },
-        .{ .at = F.incompat, .size = 8, .value = 1 << 40 },
         .{ .at = F.blocks, .size = 8, .value = 1 << 40 },
         .{ .at = F.blocks, .size = 8, .value = 4 },
         .{ .at = F.generation, .size = 8, .value = 4 }, // the other slot's parity
@@ -231,7 +234,7 @@ test "myfs: each field of the newest superblock damaged: the older one is used" 
             return e;
         };
         defer v.close();
-        try expectEqual(2, v.generation());
+        try expectEqual(4, v.generation());
         const r = try t.report(d);
         try expect(r.ok());
         try expectEqual(0, r.slot.?);
@@ -243,7 +246,170 @@ test "myfs: each field of the newest superblock damaged: the older one is used" 
     blockOf(d, fmt.SB_BLOCK[1])[fmt.SB_CSUM_AT] ^= 1;
     const v = try t.openOn(d);
     defer v.close();
-    try expectEqual(2, v.generation());
+    try expectEqual(4, v.generation());
+}
+
+/// The ways a superblock with a right checksum is one this code may not
+/// open: a version, a block size, an incompatible feature it does not
+/// know.
+const Unknown = struct { at: usize, size: u8, value: u64 };
+const unknowns = [_]Unknown{
+    .{ .at = fmt.Superblock.fields.version, .size = 4, .value = 2 },
+    .{ .at = fmt.Superblock.fields.block_size, .size = 4, .value = 8192 },
+    .{ .at = fmt.Superblock.fields.incompat, .size = 8, .value = fmt.INCOMPAT_INLINE_LINKS | 1 << 40 },
+};
+
+/// Superblock `slot` of `d` given `u`, its checksum made right.
+fn makeUnknown(d: *Disk, slot: u1, u: Unknown) void {
+    const b = blockOf(d, fmt.SB_BLOCK[slot]);
+    switch (u.size) {
+        4 => fmt.put(u32, b, u.at, @truncate(u.value)),
+        else => fmt.put(u64, b, u.at, u.value),
+    }
+    resealSuper(d, slot);
+}
+
+test "myfs: a newest superblock this code may not open refuses the volume, the check says why and is not clean" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    for (unknowns) |u| {
+        const d = try base.copy();
+        defer d.deinit();
+        makeUnknown(d, 1, u);
+        // Not opened, read-write or read-only: the older superblock is
+        // not taken instead.
+        try expectEqual(@as(?anyerror, error.Unsupported), openError(d));
+        const dev = d.device();
+        try expectError(error.Unsupported, Volume.open(gpa, &dev, .{ .read_only = true }));
+        var buf: [BS]u8 = undefined;
+        try expectError(error.Unsupported, Volume.newestSuperblock(&dev, &buf));
+        // What it does not know, for the message.
+        const why = Volume.refusal(&dev, &buf).?;
+        try expectEqual(5, why.generation);
+        switch (u.at) {
+            fmt.Superblock.fields.version => try expectEqual(2, why.version),
+            fmt.Superblock.fields.block_size => try expectEqual(8192, why.block_size),
+            else => try expectEqual(@as(u64, 1 << 40), why.unknown_incompat),
+        }
+        var text: [160]u8 = undefined;
+        try expect(std.mem.indexOf(u8, why.describe(&text), "generation 5") != null);
+        // The check: not checked, no damage said, not clean; fsck-myfs
+        // exits with 4.
+        const r = try t.report(d);
+        try expect(!r.ok());
+        try expect(r.refused != null);
+        try expectEqual(@as(?u1, null), r.slot);
+        for (r.counts) |c| try expectEqual(0, c);
+        try expectEqual(4, fsck.exitStatus(&r));
+        // The same in slot 0, newer than slot 1.
+        const e = try base.copy();
+        defer e.deinit();
+        const b = blockOf(e, fmt.SB_BLOCK[0]);
+        fmt.put(u64, b, fmt.Superblock.fields.generation, 6);
+        makeUnknown(e, 0, u);
+        try expectEqual(@as(?anyerror, error.Unsupported), openError(e));
+        try expectEqual(4, fsck.exitStatus(&try t.report(e)));
+    }
+    // With its checksum not right, it is damage, not a newer format: the
+    // older one is used, as before.
+    for (unknowns) |u| {
+        const d = try base.copy();
+        defer d.deinit();
+        makeUnknown(d, 1, u);
+        blockOf(d, fmt.SB_BLOCK[1])[fmt.SB_CSUM_AT] ^= 1;
+        const v = try t.openOn(d);
+        defer v.close();
+        try expectEqual(4, v.generation());
+        const dev = d.device();
+        var buf: [BS]u8 = undefined;
+        try expectEqual(null, Volume.refusal(&dev, &buf));
+        const r = try t.report(d);
+        try expect(r.ok());
+        try expectEqual(0, fsck.exitStatus(&r));
+    }
+    // And the volume as it was is clean, for fsck-myfs too.
+    try expectEqual(0, fsck.exitStatus(&try t.report(base)));
+}
+
+test "myfs: an older superblock this code may not open is passed over" {
+    const base = try populated(2 << 20);
+    defer base.deinit();
+    for (unknowns) |u| {
+        const d = try base.copy();
+        defer d.deinit();
+        makeUnknown(d, 0, u);
+        const v = try t.openOn(d);
+        defer v.close();
+        try expectEqual(5, v.generation());
+        const r = try t.report(d);
+        try expect(r.ok());
+        try expect(r.refused == null);
+        try expect(!r.other_valid);
+        try expectEqual(0, fsck.exitStatus(&r));
+        // Its next commit writes over it.
+        _ = try v.create(ROOT, "new", .{});
+        try v.commit();
+        try expectEqual(6, v.generation());
+        try t.expectClean(d);
+        try expect((try t.report(d)).other_valid);
+    }
+}
+
+/// The incompatible features of superblock `slot` of `d`, which must be valid.
+fn incompatIn(d: *Disk, slot: u1) !u64 {
+    return (try fmt.Superblock.decode(blockOf(d, fmt.SB_BLOCK[slot]), slot, d.bytes.len / BS)).incompat;
+}
+
+test "myfs: the commit that first sets an incompatible feature is followed by a second, so both superblocks have it" {
+    const d = try Disk.init(1 << 20, 512);
+    defer d.deinit();
+    {
+        const v = try t.makeOn(d);
+        defer v.close();
+        _ = try v.create(ROOT, "f", .{});
+        try v.commit();
+        try expectEqual(2, v.generation());
+        // A commit with no new feature is one commit.
+        _ = try v.create(ROOT, "g", .{});
+        try v.commit();
+        try expectEqual(3, v.generation());
+        // The whiteouts' feature: two commits, both superblocks with it.
+        try v.whiteout(ROOT, "w");
+        try v.commit();
+        try expectEqual(5, v.generation());
+        try expect(!v.isBehind());
+        try expect(!v.isChanged());
+        for ([_]u1{ 0, 1 }) |s| try expectEqual(fmt.INCOMPAT_WHITEOUTS, try incompatIn(d, s));
+        try t.expectClean(d);
+        // Once both have it, one commit again.
+        try v.whiteout(ROOT, "w2");
+        try v.commit();
+        try expectEqual(6, v.generation());
+        // The inline links' feature, in two halves as the kernel commits:
+        // the first leaves the volume behind and changed, and the next
+        // commit is the second.
+        _ = try v.symlink(ROOT, "l", "f", 0, 0);
+        try expect(try v.commitBegin(true));
+        const flushed = v.commitFlush();
+        v.commitEnd();
+        try flushed;
+        try expectEqual(7, v.generation());
+        try expect(v.isBehind());
+        try expect(v.isChanged());
+        try expectEqual(fmt.INCOMPAT_WHITEOUTS, try incompatIn(d, 0));
+        try v.commit();
+        try expectEqual(8, v.generation());
+        try expect(!v.isBehind());
+        for ([_]u1{ 0, 1 }) |s| try expectEqual(fmt.KNOWN_INCOMPAT, try incompatIn(d, s));
+        try t.expectClean(d);
+    }
+    // Opened again, a volume whose superblocks both have its features
+    // takes one commit.
+    const v = try t.openOn(d);
+    defer v.close();
+    _ = try v.create(ROOT, "h", .{});
+    try v.commit();
+    try expectEqual(9, v.generation());
 }
 
 test "myfs: both superblocks damaged: nothing opens, and the check says so" {

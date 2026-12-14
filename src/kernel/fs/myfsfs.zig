@@ -532,6 +532,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     v.dev = v.cached.device(read_only);
     v.vol = myfs.Volume.open(heap.allocator, &v.dev, .{ .read_only = read_only, .keep_orphans = true }) catch |e| {
         say(name, @errorName(e));
+        if (e == error.Unsupported) sayRefusal(&v.dev, name);
         return switch (e) {
             error.Io => error.Io,
             error.OutOfMemory, error.NoSpace => error.OutOfMemory,
@@ -625,6 +626,17 @@ noinline fn freeNextOrphan(v: *Volume, after: *u64) ?bool {
 /// arguments would be in `open`'s frame, under which the volume is read.
 noinline fn say(name: []const u8, why: []const u8) void {
     log.warn("{s}: not mounted: {s}", .{ name, why });
+}
+
+/// What in the newest superblock on `dev` this kernel does not know,
+/// when that refused the volume (`myfs.Volume.newestSuperblockInto`): a
+/// newer MyOS wrote it.
+noinline fn sayRefusal(dev: *const blk.Device, name: []const u8) void {
+    const buf = heap.allocator.create([myfs.format.BLOCK]u8) catch return;
+    defer heap.allocator.destroy(buf);
+    const r = myfs.Volume.refusal(dev, buf) orelse return;
+    var text: [160]u8 = undefined;
+    log.warn("{s}: {s}: of a newer MyOS", .{ name, r.describe(&text) });
 }
 
 /// `v`, opened, is told of and listed for the committer.
@@ -1099,28 +1111,34 @@ var gate_wait: WaitQueue = .{};
 /// `change` is let go of from the tree written to the superblock on the
 /// medium (`myfs.Volume.commitBegin`), and a change made then is the
 /// next commit's (`docs/filesystem.md`, "Locking in the kernel").
+///
+/// A commit that set an incompatible feature for the first time is
+/// followed by a second before this returns (`myfs.Volume.isBehind`).
 fn commitLocked(v: *Volume, let_in: bool) vfs.Error!void {
     if (v.read_only) return if (v.vol.isFailed()) error.Io else {};
-    {
-        readBegin(v);
-        defer readEnd(v);
-        if (!(v.vol.commitBegin(let_in) catch |e| return failedImpl(v, e))) return;
-    }
-    const let_go = v.vol.lettingIn();
-    if (let_go) {
-        v.room_now.store(v.vol.room(), .release);
-        v.change.unlock();
-        if (flight_hook) |hook| {
-            flight_hook = null;
-            hook();
+    while (true) {
+        {
+            readBegin(v);
+            defer readEnd(v);
+            if (!(v.vol.commitBegin(let_in) catch |e| return failedImpl(v, e))) return;
         }
+        const let_go = v.vol.lettingIn();
+        if (let_go) {
+            v.room_now.store(v.vol.room(), .release);
+            v.change.unlock();
+            if (flight_hook) |hook| {
+                flight_hook = null;
+                hook();
+            }
+        }
+        const flushed = v.vol.commitFlush();
+        if (let_go) v.change.lock();
+        v.vol.commitEnd();
+        v.commits += 1;
+        v.room_now.store(v.vol.room(), .release);
+        flushed catch |e| return failedImpl(v, e);
+        if (!v.vol.isBehind()) return;
     }
-    const flushed = v.vol.commitFlush();
-    if (let_go) v.change.lock();
-    v.vol.commitEnd();
-    v.commits += 1;
-    v.room_now.store(v.vol.room(), .release);
-    flushed catch |e| return failedImpl(v, e);
 }
 
 /// For tests: called once, by the next commit that lets changes in,
