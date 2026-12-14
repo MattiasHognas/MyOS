@@ -172,6 +172,15 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.sync, 0, 0, 0) == 0 and lib.syscall(Sys.syncfs, ro, 0, 0) == 0 and lib.syscall(Sys.syncfs, 999, 0, 0) == lib.err(.BADF), 190);
     expect(lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.SHARED, ro, 0) == lib.err(.ACCES), 117); // writable shared: needs writing
     _ = lib.close(ro);
+    // `creat`, which glibc calls for `creat()` on x86_64 (GNU tar for an
+    // archive it writes): `open` with `O_CREAT | O_WRONLY | O_TRUNC`, a
+    // file there cut to nothing, a new one with the mode given.
+    const crt = lib.syscall(Sys.creat, @intFromPtr("note"), 0o600, 0);
+    expect(!lib.isError(crt) and lib.syscall(Sys.fcntl, crt, 3, 0) == O.WRONLY and stat("note").?.size == 0, 240);
+    expect(write(crt, "hello, file") == 11 and lib.read(crt, buf[0..4]) == lib.err(.BADF) and lib.close(crt) == 0, 241);
+    const fresh = lib.syscall(Sys.creat, @intFromPtr("fresh"), 0o600, 0);
+    expect(!lib.isError(fresh) and lib.close(fresh) == 0 and stat("fresh").?.mode == S.IFREG | 0o600 and call1(Sys.unlink, "fresh") == 0, 242);
+    expect(lib.syscall(Sys.creat, @intFromPtr("no/such"), 0o600, 0) == lib.err(.NOENT), 243);
 
     // Offsets: in the middle, past the end (the gap is zeroes), at a place
     // of the caller's choosing, always at the end.

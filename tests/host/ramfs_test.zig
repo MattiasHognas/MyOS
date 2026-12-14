@@ -456,3 +456,28 @@ test "ramfs: a name found by the directory's handle and the name, with no path w
     found = fs.foundIn(b, "l").?;
     try expect(found.kind == .symlink);
 }
+
+test "ramfs: the root itself, as a mount's own directory is named: its bits and owner change" {
+    var fs = newFs();
+    defer fs.deinit();
+    try fs.mkdir("/a");
+    // No directory and no name: the root, with its handle or none
+    // expected, and not when another's is.
+    for ([_]u64{ 0, ramfs.ROOT }) |was| {
+        const path = try fs.pathIn(0, "", was);
+        defer testing.allocator.free(path);
+        try testing.expectEqualStrings("/", path);
+    }
+    try expectError(error.Stale, fs.pathIn(0, "", fs.handleAt("/a")));
+    try fs.setMode("/", 0o750);
+    try expectEqual(@as(u16, 0o750), fs.root_mode);
+    try fs.setOwner("/", 1000, null, false);
+    try expectEqual(@as(u32, 1000), fs.root_uid);
+    try expectEqual(@as(u32, 0), fs.root_gid);
+    try fs.setOwner("/", null, 100, true);
+    try expectEqual(@as(u32, 1000), fs.root_uid);
+    try expectEqual(@as(u32, 100), fs.root_gid);
+    try expectEqual(@as(u16, 0o750), fs.root_mode);
+    // The rest is not changed by it.
+    try expectEqual(@as(?u16, 0o755), fs.modeOf("/a"));
+}

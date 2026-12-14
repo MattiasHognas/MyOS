@@ -10901,6 +10901,9 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.read => sysRead(f.rdi, f.rsi, f.rdx),
         Sys.write => sysWrite(f.rdi, f.rsi, f.rdx),
         Sys.open => sysOpenAt(CWD, f.rdi, f.rsi, f.rdx),
+        // As Linux, `open` with these flags; glibc calls it for `creat` on
+        // x86_64 (GNU tar for the archive it makes).
+        Sys.creat => sysOpenAt(CWD, f.rdi, abi.O.CREAT | abi.O.WRONLY | abi.O.TRUNC, f.rsi),
         Sys.close => sysClose(f.rdi),
         Sys.sched_yield => sysSchedYield(),
         Sys.fstat => sysFstat(f.rdi, f.rsi),

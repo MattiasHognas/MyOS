@@ -48,6 +48,26 @@
 # of the first fetches that failed is printed (`Debug::pkgAcquire::Worker`): apt
 # tries an address that failed once never again in that run, so its
 # own errors after the first say only "Unable to connect".
+# Last, Debian's own `dpkg --root` from outside a tree, as `debootstrap`
+# does it: the seed's packages (the host's seed.list, fetched with
+# curl) and vim-common and vim-tiny from the archive (as apt fetched
+# them for the install above, from its cache), into an empty tree on
+# the volume and into one on a `tmpfs` mounted for it; then vim alone
+# again into the first through a bind of it (removed and purged there
+# before). The tree is begun as
+# `debootstrap`'s first stage begins it (the links of merged /usr,
+# every package's files with `dpkg-deb -x`,
+# the device nodes it makes with `mknod`, dpkg's empty database with
+# dpkg written in as installed); then `dpkg --root` installs them in
+# `debootstrap`'s order, and vim on top. `dpkg` runs every maintainer
+# script in the tree, entered with `chroot`: base-passwd's makes the
+# tree's /etc/passwd, the libraries' trigger has libc-bin's run
+# `ldconfig` there, vim-tiny's makes its alternatives in the tree's
+# /etc/alternatives. Then vi is run in the tree with `chroot`, a shell
+# there sees none of what is outside, vim-tiny is removed (its prerm
+# takes the alternative away, its configuration stays) and both purged,
+# and Debian's own vi is still there. `tar` writes an archive of what
+# the bind shows (`creat`).
 echo 'deb http://10.0.2.2:@PORT@/file/debian-changed trixie main' >/tmp/changed.list
 echo 'Dir::Etc::sourcelist "/tmp/changed.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-changed.conf
 APT_CONFIG=/tmp/apt-changed.conf apt-get update >/tmp/changed.log 2>&1; echo changed-update=$?
@@ -121,4 +141,18 @@ echo libc6-after $(dpkg-query -W -f '${Version}' libc6) $(dpkg-query -W -f '${Ve
 kill -0 $sleeper && echo sleeper-lives; python3 -c 'print("python on the new libc6", 6 * 7)'
 apt-get install -y -qq --reinstall libc6 >/tmp/libc6-again.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 '^[EW]:' /tmp/libc6-again.log; echo libc6-reinstall=$s
 kill -0 $sleeper && echo sleeper-lives-again; kill $sleeper; dpkg --audit; echo libc6-audit=$?
+t0=$(date +%s%N); mkdir -p /var/tmp/root-debs /var/tmp/root-vim && cd /var/tmp/root-debs && curl -fsS -O http://10.0.2.2:@PORT@/file/seed.list && curl -fsS --remote-name-all $(sed -n 's#^[a-z].* pool/#http://10.0.2.2:@PORT@/file/#p' seed.list); echo root-fetched=$? $(ls | grep -c '[.]deb$')
+cp /var/cache/apt/archives/vim-common_*_all.deb /var/cache/apt/archives/vim-tiny_*_amd64.deb /var/tmp/root-vim/; echo root-vim=$? $(ls /var/tmp/root-vim | grep -c '[.]deb$'); cd /
+rootseed() { mkdir -p $1/usr/bin $1/usr/sbin $1/usr/lib $1/usr/lib64 $1/var/lib/dpkg/info $1/var/lib/dpkg/updates $1/dev && for d in bin sbin lib lib64; do ln -s usr/$d $1/$d || return 1; done && ln -s mawk $1/usr/bin/awk && for f in /var/tmp/root-debs/*.deb; do dpkg-deb -x $f $1 || return 2; done && mknod -m 666 $1/dev/null c 1 3 && mknod -m 666 $1/dev/zero c 1 5 && mknod -m 666 $1/dev/full c 1 7 && mknod -m 666 $1/dev/random c 1 8 && mknod -m 666 $1/dev/urandom c 1 9 && mknod -m 666 $1/dev/tty c 5 0 || return 3; : >$1/var/lib/dpkg/available; { echo Package: dpkg; echo Version: $(dpkg-deb -f /var/tmp/root-debs/dpkg_*.deb Version); echo Maintainer: unknown; echo Status: install ok installed; echo; } >$1/var/lib/dpkg/status; }
+rootdpkg() { for p in base-passwd base-files dpkg libc6 perl-base mawk debconf; do dpkg --root=$1 --force-depends --install /var/tmp/root-debs/${p}_*.deb || return 4; done && dpkg --root=$1 --force-depends --skip-same-version --unpack /var/tmp/root-debs/*.deb && dpkg --root=$1 --configure --pending --force-configure-any --force-depends && dpkg --root=$1 --install /var/tmp/root-vim/*.deb; }
+rootin() { a=$(date +%s%N); rootseed $1 >/var/tmp/$2.log 2>&1 && rootdpkg $1 >>/var/tmp/$2.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /var/tmp/$2.log; echo $2-installed=$s in $(( ($(date +%s%N) - a) / 1000000 )) ms; }
+rootcheck() { echo $2 audit $(dpkg --root=$1 --audit | wc -l) packages $(dpkg --root=$1 -l | grep -c '^ii') vi $(readlink $1/usr/bin/vi $1/etc/alternatives/vi) cache $(test -s $1/etc/ld.so.cache && echo made) root $(grep -c '^root:[^:]*:0:0:' $1/etc/passwd) null $(stat -c %F $1/dev/null); chroot $1 vi --version | head -1; chroot $1 /bin/sh -c "echo $2 inside \$(id -un) \$(dpkg --audit | wc -l) \$(readlink -f /usr/bin/vi) \$(ls -d /var/tmp/root-* 2>/dev/null | wc -l)"; }
+rootremove() { dpkg --root=$1 --remove vim-tiny >/var/tmp/$2-remove.log 2>&1; echo $2 removed=$? $(dpkg-query --root=$1 -W -f '${Status}' vim-tiny) conf $(ls $1/etc/vim/vimrc.tiny | wc -l) vi $(readlink $1/usr/bin/vi || echo gone); dpkg --root=$1 --purge vim-tiny vim-common >>/var/tmp/$2-remove.log 2>&1; echo $2 purged=$? known $(dpkg --root=$1 -l | grep -Ec '^(ii|rc) +vim') left $(ls -d $1/etc/vim $1/usr/bin/vim.tiny $1/etc/alternatives/vi 2>/dev/null | wc -l) audit $(dpkg --root=$1 --audit | wc -l); }
+rootin /var/tmp/root-disk root-disk; rootcheck /var/tmp/root-disk root-disk; rootremove /var/tmp/root-disk root-disk
+mkdir -p /mnt/root-tmpfs && mount -t tmpfs tree /mnt/root-tmpfs; echo root-tmpfs-mount=$? $(stat -f -c %T /mnt/root-tmpfs)
+rootin /mnt/root-tmpfs root-tmpfs; rootcheck /mnt/root-tmpfs root-tmpfs; rootremove /mnt/root-tmpfs root-tmpfs
+mkdir -p /mnt/root-bind && mount --bind /var/tmp/root-disk /mnt/root-bind; echo root-bind-mount=$?
+dpkg --root=/mnt/root-bind --install /var/tmp/root-vim/*.deb >/var/tmp/root-bind.log 2>&1; echo root-bind-installed=$? $(readlink /var/tmp/root-disk/etc/alternatives/vi); rootcheck /mnt/root-bind root-bind; rootremove /mnt/root-bind root-bind
+echo root-through-bind $(ls /var/tmp/root-disk/usr/bin/dpkg) outer-vi $(readlink -f /usr/bin/vi) $(dpkg --audit | wc -l); tar -cf /var/tmp/root-etc.tar -C /mnt/root-bind etc/debian_version; echo root-tar=$? $(tar -tf /var/tmp/root-etc.tar)
+umount /mnt/root-tmpfs /mnt/root-bind; echo root-umount=$?; rm -rf /var/tmp/root-*; echo root-cleaned=$? in $(( ($(date +%s%N) - t0) / 1000000 )) ms
 unset APT_CONFIG
