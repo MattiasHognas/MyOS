@@ -1384,7 +1384,14 @@ fn metaByHandle(k: *Stack, path: []const u8) !bool {
     k.fs.what.?(k.fs.ctx, path, &w, &.{});
     try expect(w.handle != 0);
     var by_handle: vfs.Meta = undefined;
-    if (!k.fs.meta_at.?(k.fs.ctx, w.handle, &by_handle)) return false;
+    // (Counted here: by the path the overlay asks the top by its handle
+    // too, of a directory it found there.)
+    const before = k.state.meta_by_handle;
+    if (!k.fs.meta_at.?(k.fs.ctx, w.handle, &by_handle)) {
+        try expectEqual(before, k.state.meta_by_handle);
+        return false;
+    }
+    try expectEqual(before + 1, k.state.meta_by_handle);
     var by_path: vfs.Meta = undefined;
     try expect(k.fs.meta_of.?(k.fs.ctx, path, &by_path));
     try expectEqual(by_path, by_handle);
@@ -1402,16 +1409,13 @@ test "what stat says of a link and a directory of the top, by the handle: the to
     try ov.unlink.?(ov.ctx, &nameOf(ov, "/usr/share/doc/deep/file"));
     try ov.rmdir.?(ov.ctx, &nameOf(ov, "/usr/share/doc/deep"));
     try ov.mkdir.?(ov.ctx, &nameOf(ov, "/usr/share/doc/deep"), 0o711, 0, 0);
-    const before = k.state.meta_by_handle;
     // The top's alone: a link in a directory merged with the image's, a
     // directory of the top in one and in its own root, an opaque one.
     for ([_][]const u8{ "/usr/bin/ll", "/mine", "/usr/bin/sub", "/usr/share/doc/deep" }) |p| try expect(try metaByHandle(k, p));
-    try expectEqual(before + 4, k.state.meta_by_handle);
     // A directory merged with the image's (copied up: `/usr/bin`, which
     // the link was made in), the root, the image's link and directory:
     // by the path, the top not asked by a handle.
     for ([_][]const u8{ "/usr/bin", "/", "/bin", "/etc", "/usr/sbin/init" }) |p| try expect(!try metaByHandle(k, p));
-    try expectEqual(before + 4, k.state.meta_by_handle);
     try expect(k.untouched());
 }
 
@@ -3024,6 +3028,243 @@ test "a change in a directory of the top alone asks the top by the directory's h
     try expect(k.untouched());
 }
 
+/// What the overlay says of `name` in the directory at `dir`, asked by
+/// the directory's handle (`vfs.Fs.what_in`): the same as by the path.
+fn sameByHandle(k: *Stack, dir: []const u8, name: []const u8) !vfs.What {
+    const ov = &k.fs;
+    const handle = if (dir.len == 1) ov.root else try dirHandle(ov, dir);
+    const path = try join(gpa, dir, name);
+    defer gpa.free(path);
+    var by_path: vfs.What = undefined;
+    var target: [64]u8 = undefined;
+    ov.what.?(ov.ctx, path, &by_path, &target);
+    var by_handle: vfs.What = undefined;
+    var target_in: [64]u8 = undefined;
+    ov.what_in.?(ov.ctx, handle, name, &by_handle, &target_in);
+    errdefer std.debug.print("{s} in {s}\n", .{ name, dir });
+    try expectEqual(by_path, by_handle);
+    if (by_path.kind == .symlink) try expectEqualStrings(target[0..@min(by_path.target_len, target.len)], target_in[0..@min(by_handle.target_len, target_in.len)]);
+    return by_handle;
+}
+
+test "a name asked by its directory's handle is what it is by the path; in a directory of the top alone the top is asked by the handle and no layer by a path, in one the image has too the top by the handle of its copy" {
+    const k = try Stack.make();
+    defer k.deinit();
+    const ov = &k.fs;
+    const layer = overlay.HANDLE_SHIFT;
+    var w: vfs.What = undefined;
+
+    // A directory of the state alone, inside one the image has.
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/etc/own"), 0o755, 0, 0);
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/etc/own/sub"), 0o755, 0, 0);
+    try ov.symlink.?(ov.ctx, &nameFound(k, "/etc/own/l"), "a", 0, 0);
+    try k.put("/etc/own/a", "a\n");
+    const own = try dirHandle(ov, "/etc/own");
+    try expect(own >> layer == 0);
+    for ([_][]const u8{ "a", "sub", "l", "none" }) |name| {
+        const was = askedNow(k);
+        ov.what_in.?(ov.ctx, own, name, &w, &.{});
+        const a = askedFrom(k, was);
+        try expectEqual(@as(usize, 0), a.by_path);
+        try expectEqual(@as(usize, 0), a.image);
+        try expectEqual(@as(usize, 1), a.by_handle);
+        _ = try sameByHandle(k, "/etc/own", name);
+    }
+    try expect((try sameByHandle(k, "/etc/own", "a")).kind == .file);
+    try expect((try sameByHandle(k, "/etc/own", "sub")).kind == .directory);
+    try expect((try sameByHandle(k, "/etc/own", "l")).kind == .symlink);
+    try expect((try sameByHandle(k, "/etc/own", "none")).kind == .none);
+
+    // The image's directory, with its copy on the state (made for the
+    // directory above): the state is asked by the copy's handle, the image
+    // by the path, where the state has nothing there.
+    const etc = try dirHandle(ov, "/etc");
+    try expect(etc >> layer != 0);
+    var was = askedNow(k);
+    ov.what_in.?(ov.ctx, etc, "motd", &w, &.{});
+    var a = askedFrom(k, was);
+    try expect(w.kind == .file and w.lower);
+    try expectEqual(@as(usize, 0), a.by_path);
+    try expectEqual(@as(usize, 1), a.by_handle);
+    try expectEqual(@as(usize, 1), a.image);
+    // What the state has there: the image is not asked.
+    try k.put("/etc/mine", "m\n");
+    was = askedNow(k);
+    ov.what_in.?(ov.ctx, etc, "mine", &w, &.{});
+    a = askedFrom(k, was);
+    try expect(w.kind == .file and !w.lower);
+    try expectEqual(@as(usize, 0), a.by_path);
+    try expectEqual(@as(usize, 1), a.by_handle);
+    try expectEqual(@as(usize, 0), a.image);
+    // A name taken away there: the state's whiteout, the image not asked.
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/etc/passwd"));
+    was = askedNow(k);
+    ov.what_in.?(ov.ctx, etc, "passwd", &w, &.{});
+    a = askedFrom(k, was);
+    try expect(w.kind == .none and !w.whiteout);
+    try expectEqual(@as(usize, 0), a.by_path);
+    try expectEqual(@as(usize, 0), a.image);
+    // The overlay's own directory: the state's root.
+    was = askedNow(k);
+    ov.what_in.?(ov.ctx, ov.root, "README", &w, &.{});
+    a = askedFrom(k, was);
+    try expect(w.kind == .file and w.lower);
+    try expectEqual(@as(usize, 0), a.by_path);
+    try expectEqual(@as(usize, 1), a.by_handle);
+
+    // Every name the same by the handle as by the path: in the root, in
+    // directories both have, in one only the image has, one the state
+    // made opaque, and names that are nowhere.
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/etc/conf.d/a.conf"));
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/etc/conf.d"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/etc/conf.d"), 0o755, 0, 0);
+    for ([_][2][]const u8{
+        .{ "/", "README" },                 .{ "/", "bin" },                    .{ "/", "etc" },              .{ "/", "none" },
+        .{ "/etc", "motd" },                .{ "/etc", "mine" },                .{ "/etc", "passwd" },        .{ "/etc", "own" },
+        .{ "/etc", "conf.d" },              .{ "/etc", "none" },                .{ "/etc/conf.d", "a.conf" }, .{ "/usr", "bin" },
+        .{ "/usr/bin", "sh" },              .{ "/usr/bin", "ls" },              .{ "/usr/sbin", "init" },     .{ "/usr/share/doc", "deep" },
+        .{ "/usr/share/doc/deep", "file" }, .{ "/usr/share/doc/deep", "none" }, .{ "/var", "none" },
+    }) |at| _ = try sameByHandle(k, at[0], at[1]);
+    try expect((try sameByHandle(k, "/etc/conf.d", "a.conf")).kind == .none);
+
+    // A directory of the image taken away: by its handle, nothing; nor in
+    // another made at its path, which has a handle of its own.
+    const deep = try dirHandle(ov, "/usr/share/doc/deep");
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep/file"));
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep"));
+    ov.what_in.?(ov.ctx, deep, "file", &w, &.{});
+    try expect(w.kind == .none);
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep"), 0o755, 0, 0);
+    try k.put("/usr/share/doc/deep/file", "new\n");
+    ov.what_in.?(ov.ctx, deep, "file", &w, &.{});
+    try expect(w.kind == .none);
+    try expect((try sameByHandle(k, "/usr/share/doc/deep", "file")).kind == .file);
+    try expect(overlay.keptAgrees(k.fs));
+    try expect(k.untouched());
+}
+
+test "a change in a directory the image has too, once its copy on the top is known: the top asked and changed by the copy's handle, no path asked of it" {
+    const k = try Stack.make();
+    defer k.deinit();
+    const ov = &k.fs;
+    var buf: [64]u8 = undefined;
+    var w: vfs.What = undefined;
+
+    // The image's directory, not on the state yet: the first file made
+    // in it copies the directory up, by the path.
+    var at = nameFound(k, "/usr/share/doc/one");
+    var was = askedNow(k);
+    const one = try ov.create.?(ov.ctx, &at);
+    vfs.release(&one);
+    try expect(askedFrom(k, was).by_path > 0);
+    // From then on the state is asked by the copy's handle: a file made,
+    // linked, renamed to a new name and over one, given a mode, taken
+    // away; a directory and a link made and taken away.
+    at = nameFound(k, "/usr/share/doc/two");
+    was = askedNow(k);
+    const two = try ov.create.?(ov.ctx, &at);
+    vfs.release(&two);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expect(askedFrom(k, was).by_handle > 0);
+    try expectError(error.Exists, ov.create.?(ov.ctx, &at));
+    try k.rewrite("/usr/share/doc/two", "2\n");
+
+    var from = nameFound(k, "/usr/share/doc/two");
+    at = nameFound(k, "/usr/share/doc/three");
+    was = askedNow(k);
+    try ov.link.?(ov.ctx, &from, &at);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expectEqualStrings("2\n", k.contents("/usr/share/doc/three", &buf).?);
+
+    from = nameFound(k, "/usr/share/doc/three");
+    at = nameFound(k, "/usr/share/doc/four");
+    was = askedNow(k);
+    try ov.rename.?(ov.ctx, &from, &at);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expect(k.kind("/usr/share/doc/three") == .none);
+    from = nameFound(k, "/usr/share/doc/four");
+    at = nameFound(k, "/usr/share/doc/one");
+    was = askedNow(k);
+    try ov.rename.?(ov.ctx, &from, &at);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expectEqualStrings("2\n", k.contents("/usr/share/doc/one", &buf).?);
+    try expect(k.kind("/usr/share/doc/four") == .none);
+    // What was found there is gone: refused.
+    try expectError(error.Stale, ov.unlink.?(ov.ctx, &from));
+
+    at = nameFound(k, "/usr/share/doc/one");
+    was = askedNow(k);
+    try ov.set_mode.?(ov.ctx, &at, 0o600);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expectEqual(@as(u16, 0o600), ov.mode_of.?(ov.ctx, "/usr/share/doc/one").?);
+    was = askedNow(k);
+    try ov.unlink.?(ov.ctx, &at);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expect(k.kind("/usr/share/doc/one") == .none);
+    // No whiteout left: the image has no such name.
+    k.state.fs.what.?(k.state.fs.ctx, "/usr/share/doc/one", &w, &.{});
+    try expect(w.kind == .none and !w.whiteout);
+
+    at = nameFound(k, "/usr/share/doc/dir");
+    was = askedNow(k);
+    try ov.mkdir.?(ov.ctx, &at, 0o750, 1, 2);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expect(k.kind("/usr/share/doc/dir") == .directory);
+    at = nameFound(k, "/usr/share/doc/dir");
+    try ov.rmdir.?(ov.ctx, &at);
+    try expect(k.kind("/usr/share/doc/dir") == .none);
+    at = nameFound(k, "/usr/share/doc/l");
+    was = askedNow(k);
+    try ov.symlink.?(ov.ctx, &at, "two", 0, 0);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expectEqualStrings("two", k.linkTarget("/usr/share/doc/l", &buf).?);
+
+    // The image's own names there, by the same handle of the directory:
+    // a directory of the image is not made over, and what is made over a
+    // name taken away hides what the image has.
+    try expectError(error.Exists, ov.mkdir.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep"), 0o755, 0, 0));
+    try expectError(error.NotEmpty, ov.rmdir.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep")));
+    // In the overlay's own directory: the image's file taken away leaves
+    // the state's whiteout, made by the root's handle, and a file made
+    // over it is the state's.
+    at = nameFound(k, "/README");
+    was = askedNow(k);
+    try ov.unlink.?(ov.ctx, &at);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    k.state.fs.what.?(k.state.fs.ctx, "/README", &w, &.{});
+    try expect(w.whiteout);
+    try expect(k.kind("/README") == .none);
+    at = nameFound(k, "/README");
+    was = askedNow(k);
+    const again = try ov.create.?(ov.ctx, &at);
+    vfs.release(&again);
+    try expectEqual(@as(usize, 0), askedFrom(k, was).by_path);
+    try expectEqualStrings("", k.contents("/README", &buf).?);
+    // A directory renamed over a name the image had is refused, by the
+    // whiteout found by the handle.
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/README"));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/mine"), 0o755, 0, 0);
+    try expectError(error.CrossDevice, ov.rename.?(ov.ctx, &nameFound(k, "/mine"), &nameFound(k, "/README")));
+
+    // The directory taken away: a name found in it before is refused,
+    // and nothing is made in another made at its path.
+    at = nameFound(k, "/usr/share/doc/late");
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/usr/share/doc/two"));
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/usr/share/doc/l"));
+    try ov.unlink.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep/file"));
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/usr/share/doc/deep"));
+    try ov.rmdir.?(ov.ctx, &nameFound(k, "/usr/share/doc"));
+    try expectError(error.NotFound, ov.create.?(ov.ctx, &at));
+    try ov.mkdir.?(ov.ctx, &nameFound(k, "/usr/share/doc"), 0o755, 0, 0);
+    try expectError(error.NotFound, ov.create.?(ov.ctx, &at));
+    try expect(k.kind("/usr/share/doc/late") == .none);
+    try expect(overlay.keptAgrees(k.fs));
+
+    try k.reopen();
+    try expect(k.kind("/README") == .none and k.kind("/usr/share/doc/deep") == .none and k.kind("/mine") == .directory);
+    try expect(k.untouched());
+}
+
 test "inode numbers: none twice over the layers, a listing's as stat's, a directory's kept when copied up" {
     const k = try Stack.make();
     defer k.deinit();
@@ -3343,7 +3584,9 @@ fn within(path: []const u8, dir: []const u8) bool {
 }
 
 /// The overlay and the model the same: every directory's names, every
-/// name's type, mode and owner, every file's bytes, every link's target.
+/// name's type, mode and owner, every file's bytes, every link's target;
+/// and every name what it is by the path when asked by its directory's
+/// handle, as a walk asks (`sameByHandle`).
 fn compare(k: *Stack, m: *Model, path: []const u8, node: *MNode) !void {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(gpa);
@@ -3368,10 +3611,14 @@ fn compare(k: *Stack, m: *Model, path: []const u8, node: *MNode) !void {
         return error.TestUnexpectedResult;
     }
     var buf: [256]u8 = undefined;
+    // A name that is not there, and below every name that is: the same
+    // asked by the directory's handle as by the path.
+    try expect((try sameByHandle(k, path, "no-such-name")).kind == .none);
     for (node.children.keys(), node.children.values()) |name, c| {
         const p = try join(gpa, path, name);
         defer gpa.free(p);
         errdefer std.debug.print("at {s}\n", .{p});
+        _ = try sameByHandle(k, path, name);
         try expectEqual(@as(vfs.names_core.Kind, switch (c.kind) {
             .file => .file,
             .dir => .directory,

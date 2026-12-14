@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-57, FS-130)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105, FS-130)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -224,7 +224,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-146
+Next free id: FS-149
 
 *Planned*
 
@@ -350,32 +350,28 @@ Next free id: FS-146
   call), once the lock is not what it costs.
   - *Done when*: `native_seq_write` is within twice Linux's with one
     copy and with four, measured before and after.
-- [ ] **FS-105 A change through the overlay asks its top layer by
-  handle, not by path**: after FS-104, `rename` in the install of
-  Debian takes some 53 k TSC cycles a call, `link` 68-95 k, `unlink`
-  46 k ([development](development.md)), against 22 k and 14 k for
-  `overlay_create`'s and `overlay_unlink`'s loops (2.4, 3-4 and 3.3
-  times; the aim is 2). Counted in a build for it, the overlay's own
-  part is mostly its top layer's `what` (some 5 k cycles each: the
-  userland's tree, `subtree.zig`, joins the path and myfs walks it from
-  its root) and `vfs.nameIn` for the name the top is given (3 k, the
-  same walk again), several of each a change; the rest is myfs's own
-  change in directories of thousands of names (FS-2's). Ask the top by
-  the handle of the directory the caller found (`vfs.Name.dir`, which
-  is the top's own where the top alone has the directory) and a name in
-  it, and hand that on to the top's change.
-  - 2026-12-13: done for a directory of the top alone (since FS-112,
-    `overlay.spotOf`: what is made, renamed, linked, taken away or given
-    metadata there asks the top by the handle, and no layer by the
-    path), measured in the
-    benchmark ([development](development.md): `overlay_rename`,
-    `overlay_link` and `overlay_unlink` 0.8 times what they were). Left:
-    a directory merged with a lower layer's is asked by the path as
-    before (the top's handle of it could be taken from the one look at
-    its path the change makes, `sameDir`), and the install has not been
-    measured since.
-  - Found 2026-12-10 (FS-104). *Needs* nothing. *Done when*: `rename`,
-    `link` and `unlink` in the install take at most twice what
+- [ ] **FS-105 A change in the install of Debian within twice the
+  benchmark's loop**: `rename`, `link` and `unlink` in the install were
+  2.4, 3-4 and 3.3 times `overlay_create`'s and `overlay_unlink`'s loops
+  (2026-12-10), and the aim is twice. What a layer was asked by a path
+  for is done ([development](development.md), 2026-12-14): a change asks
+  the top by a handle in a directory of the top alone and in one the
+  image has too (`overlay.spotOf`, `Spot.top`), and the walk before it
+  asks the overlay by the directory (`overlay.whatAt`). `link` is 1.7 to
+  1.8 times a create's loop now (28.5 k to 30.0 k cycles against
+  16.6 k), `unlink` 1.8 to 2.1 times an unlink's (16.8 k to 19.1 k
+  against 9.2 k), `rename` 2.0 to 2.2 times (33.7 k to 37.0 k): the
+  loops came down too (22.9 k and 11.0 k before), more than the calls
+  in the install, so by this measure `rename` is at the line and not
+  under it.
+  - Left, none of it the overlay asking a layer by a path: of a `rename`
+    in the install, its two walks (26.6 k cycles of 49.4 k before the
+    walk asked by the directory; FS-57), myfs's own change in a
+    directory of thousands of names (12.8 k; FS-2's), and the overlay's
+    own part of a change in a directory of the top alone (4 k; FS-148).
+    To be measured again after each of those.
+  - Found 2026-12-10 (FS-104). *Needs* FS-57. *Done when*:
+    `rename`, `link` and `unlink` in the install take at most twice what
     `overlay_create`'s and `overlay_unlink`'s loops do, measured before
     and after.
 - [ ] **FS-3 A and B partitions for the system image**: boot from the one
@@ -453,6 +449,52 @@ Next free id: FS-146
   `st_ctime` (a backup tool, `make`). *Done when*: `stat` says a new
   change time after a `chmod` and a `chown` of each kind, the mount's
   own directory too, in `/test/tmp`.
+- [ ] **FS-146 A listing through the overlay finds its directory by
+  its handle**: `getdents64` gives the overlay the directory's path for
+  every batch (`Fs.list`, `overlay.list`: `findDir`), and the overlay
+  asks its top by that path, walked from the top's root, which nothing
+  keeps warm now that walks go by the directory's handle: 9.4 k cycles
+  of the 20 k a `getdents64` takes in the install of Debian (659
+  calls, 2026-12-14, [development](development.md)). The open directory
+  has its handle (`vfs.Dir`, `vfs.dirs.handlesOf`, as `fstat` of it
+  uses): a listing given it asks the top by the copy's handle
+  (`KeptDir.top`) or by the top's own, and the lower layers by the kept
+  path. Where: `Fs.list` and `Fs.next` (`vfs.zig`), `overlay.list`,
+  `sysGetdents64`. *Done when*: a listing of a directory of the top
+  alone asks no layer by a path, in a host test, and `getdents64` in
+  the install and `overlay_ls_bin_cold` are measured before and after.
+- [ ] **FS-147 What the overlay still asks its top by a path**: a
+  change in a directory the image has too asks the top by the handle of
+  the directory's copy only with one lower layer and once that handle
+  is known (`Spot.top`); with more layers (`count > 2`: a userland over
+  the state over the image is not laid so today) and before the copy is
+  known it goes by the path (`findAt`, `topWhat`, `topAt`, `sameDir`,
+  `roomFor`, `roomForRename`). By the path always: a copy-up (`topDir`,
+  `copyDir`, `makeDir`, `copyFile`, `copyLink`, `nameCopy`, `copied`),
+  `rmdir` of a directory the image has a part of (`emptyDir`,
+  `handleAt`), an open file followed to its copy (`stillThere`), and the
+  questions the VFS still asks by a path (`lookup`, `is_dir`,
+  `readlink`, `mode_of`, `owner_of`, `meta_of`). Each is a walk of the
+  top from its root, some 8 to 10 k cycles for a deep path with nothing
+  kept (myfs's memo of paths is filled only by a question by a path).
+  `unlinkat` in the system's `/etc` is 31 to 40 k cycles (a shell's
+  `rm`), `unlink` in a directory of the top alone 17 to 19 k (dpkg's,
+  2026-12-14). To be done where a
+  program is seen to pay for it. *Done when*: the ones a measured
+  workload meets ask by a handle, with host tests counting the
+  questions.
+- [ ] **FS-148 The overlay's own part of a change in a directory of
+  the top alone**: some 4 k cycles of a `rename` in the install of
+  Debian (2026-12-14: the change lock, `spotOf` and `renameFrom` 1.9 k,
+  `roomForRename` 1.1 k, the names given to the top), where the walk
+  found both names just before, the overlay asks the top what is at
+  each again, and myfs looks at each a third time in its own change
+  (`stillNamed`, `replacedBy`). The top's change says `error.Stale` by
+  itself if a name is not what the caller found, so in a directory of
+  the top alone the overlay's looks can go; with FS-128, which takes
+  its lock away there. *Done when*: a change in a directory of the top
+  alone asks the top once a name beyond the change itself, in a host
+  test, and `overlay_rename` is measured before and after.
 - [ ] **FS-131 A count of directories' changed bits for each
   filesystem**: one count for the machine says whether the bits and
   owner kept of a directory are still right (`dirattrs.zig`), so one
