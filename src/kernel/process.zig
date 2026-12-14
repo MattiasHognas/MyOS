@@ -3851,9 +3851,11 @@ fn closeOnExec(p: *Process) void {
 
 /// `p` has closed a descriptor of `of` (`close`, `dup2` over it,
 /// close-on-exec): its POSIX record locks on that file go, as POSIX has
-/// it, whatever other descriptors of it it still has.
+/// it, whatever other descriptors of it it still has. Not with a
+/// descriptor of the file's name only (`O_PATH`), which is none of the
+/// file's, as Linux's `filp_close`.
 pub fn descriptorClosed(p: *Process, of: *open_file.OpenFile) void {
-    if (!p.record_locks.load(.acquire) or of.kind != .file) return;
+    if (!p.record_locks.load(.acquire) or of.kind != .file or of.path_flags != 0) return;
     @import("reclock.zig").releaseOwner(.{ .process = p.pid }, open_file.lockKey(of));
 }
 

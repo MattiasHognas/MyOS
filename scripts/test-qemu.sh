@@ -138,10 +138,11 @@
 #          seconds, 600, and twice that for the boot with the archive)
 #   modetest  libdrm's own `modetest` and `drmdevice` on the display:
 #          one boot of the image with the seed on an empty state volume,
-#          the seed unpacked, then Debian's apt installs libdrm-tests
+#          the seed unpacked, then Debian's apt installs libdrm-tests and udev
 #          from the archive the host serves (zig-out/archive/archive.tar
 #          or MYOS_ARCHIVE, as the userland scenario's), `drmdevice`
-#          lists the card with its bus, `modetest` lists the device and
+#          lists the card with its bus, `udevadm info` shows it as udev
+#          finds it, `modetest` lists the device and
 #          sets the mode with its pattern, and with page flips; then a
 #          panic is forced while it shows the pattern
 #          (session-modetest.txt). QEMU's `screendump` is taken of each
@@ -1598,6 +1599,13 @@ run_scenario() {
             expect_line $'^\\|       \\+-> fullname\tsimple-framebuffer$'
             expect_line '^--- Retrieving device info, for node /dev/dri/card0 ---$'
             expect_line '^drmdevice=0$'
+            # udev's own look at the card: systemd's walk of its path in
+            # /sys, each part opened as a name only (O_PATH) and a link
+            # not followed.
+            expect_line '^P: /devices/platform/simple-framebuffer\.0/drm/card0$'
+            expect_line '^E: DEVNAME=/dev/dri/card0$'
+            expect_line '^E: SUBSYSTEM=drm$'
+            expect_line '^udevadm=0$'
             # modetest lists what the device has, then sets the mode.
             expect_line '^Encoders:$'
             expect_line $'^34\t0\tnone\t0x00000001\t0x00000001$'

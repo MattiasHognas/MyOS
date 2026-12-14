@@ -1519,7 +1519,7 @@ const DirText = struct {
 /// The path now of the directory `dirfd` is open on (`DirText`); null if
 /// it is not an open directory, or without memory.
 fn dirTextOf(dirfd: u64) ?DirText {
-    const of = getFile(dirfd) orelse return null;
+    const of = getFileAny(dirfd) orelse return null;
     defer putFile(of);
     if (of.kind != .directory) return null;
     return DirText.of(of.dir.?);
@@ -2294,10 +2294,13 @@ fn renamed(old: []const u8, new: []const u8, is_dir: bool) void {
 /// file's node, a held directory with no rename of a directory beside
 /// (`vfs.dirs.movesLock`), a terminal's node by its number. A directory
 /// removed since it was opened is changed where it is kept
-/// (`changeGoneDir`), as Linux changes the inode of one.
-fn sysFchmod(fd: u64, mode: u64) u64 {
+/// (`changeGoneDir`), as Linux changes the inode of one. A descriptor
+/// made with `O_PATH` is none here (`EBADF`) but with `any`, for
+/// `fchmodat2` with `AT_EMPTY_PATH`, as Linux's: one that is a name and
+/// nothing else is changed by its name (`chmodName`).
+fn sysFchmod(fd: u64, mode: u64, any: bool) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return err(.BADF);
     defer putFile(of);
     switch (of.kind) {
         .file => {
@@ -2331,8 +2334,25 @@ fn sysFchmod(fd: u64, mode: u64) u64 {
         // here does not keep: every caller is taken for it, so the rule
         // has nothing to refuse.
         .socket => return 0,
+        .path => return if (of.path.len == 0) err(.ROFS) else chmodName(of.path, mode),
         else => return err(.ROFS),
     }
+}
+
+/// `sysFchmod` of a descriptor that is the name `path` and nothing else
+/// (`open_file.Kind.path`): as `chmod` of the name, a link at its end not
+/// followed (`chmodTry`; a link is refused, `EOPNOTSUPP`).
+noinline fn chmodName(path: []const u8, mode_asked: u64) u64 {
+    var mode = mode_asked;
+    switch (named(path)) {
+        .none => return err(.NOENT),
+        .symlink, .exe_link => return if (vfs.mountFlagsAt(path).read_only) err(.ROFS) else err(.OPNOTSUPP),
+        else => {},
+    }
+    if (vfs.mountFlagsAt(path).read_only) return err(.ROFS);
+    vfs.setModeChecked(path, null, chmodDecision(&mode)) catch |e| return byPathError(e);
+    kinotify.notify(path, kinotify.IN.ATTRIB, 0, false);
+    return 0;
 }
 
 /// The mode, owner and group of the file of `node`, which a `chmod` or
@@ -2396,7 +2416,7 @@ fn sysChmod(dirfd: u64, path_ptr: u64, mode: u64, flags: u64) u64 {
     if (flags & abi.AT_EMPTY_PATH != 0) {
         var first: [1]u8 = undefined;
         uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
-        if (first[0] == 0) return sysFchmod(dirfd, mode);
+        if (first[0] == 0) return sysFchmod(dirfd, mode, true);
     }
     return walkedTries(chmodTry, .{ dirfd, path_ptr, mode, flags & abi.AT_SYMLINK_NOFOLLOW != 0 });
 }
@@ -2436,7 +2456,7 @@ fn sysChown(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, flags: u64, follow: b
         // The descriptor itself, if the path is empty.
         var first: [1]u8 = undefined;
         uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
-        if (first[0] == 0) return sysFchown(dirfd, uid, gid);
+        if (first[0] == 0) return sysFchown(dirfd, uid, gid, true);
     }
     const no_follow = !follow or flags & abi.AT_SYMLINK_NOFOLLOW != 0;
     return walkedTries(chownTry, .{ dirfd, path_ptr, uid, gid, no_follow });
@@ -2458,9 +2478,9 @@ fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_p
     return 0;
 }
 
-fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
+fn sysFchown(fd: u64, uid: u64, gid: u64, any: bool) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return err(.BADF);
     defer putFile(of);
     switch (of.kind) {
         .file => {
@@ -2498,8 +2518,22 @@ fn sysFchown(fd: u64, uid: u64, gid: u64) u64 {
             _ = ownerChange(own, uid, gid) orelse return err(.PERM);
             return 0;
         },
+        // (With `AT_EMPTY_PATH` only: a name and nothing else, changed by it.)
+        .path => return if (of.path.len == 0) 0 else chownName(of.path, uid, gid),
         else => return 0,
     }
+}
+
+/// `sysFchown` of a descriptor that is the name `path` and nothing else
+/// (`open_file.Kind.path`): as `lchown` of the name (`chownTry`), the
+/// link's own owner for a link.
+noinline fn chownName(path: []const u8, uid: u64, gid: u64) u64 {
+    if (named(path) == .none) return err(.NOENT);
+    if (!vfs.isWritablePath(path)) return err(.ROFS);
+    const asked = [2]u64{ uid, gid };
+    vfs.setOwnerChecked(path, null, true, chownDecision(&asked)) catch |e| return byPathError(e);
+    kinotify.notify(path, kinotify.IN.ATTRIB, 0, false);
+    return 0;
 }
 
 /// What a `chown` of something owned by `now` (user, group) to `uid` and
@@ -2650,7 +2684,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             },
             .eventfd => return eventFdWrite(of, ptr, count),
             .socket => return socketSend(of, ptr, count, 0),
-            .pipe_read, .directory, .epoll => return err(.BADF),
+            .pipe_read, .directory, .epoll, .path => return err(.BADF),
             .inotify => return err(.INVAL),
             .signalfd, .pidfd, .timerfd => return err(.INVAL),
             .drm => return err(.INVAL), // it has no `write`, as Linux's
@@ -3210,7 +3244,27 @@ fn sysSetTidAddress(ptr: u64) u64 {
 /// reference taken for the caller, who gives it back with `putFile`; null
 /// if `fd` is out of range, not open, or the thread has no process. The
 /// reference keeps the file there while another thread closes the descriptor.
+///
+/// Null too for a descriptor made with `O_PATH`, which is of a name and
+/// has nothing open to read, write or change through (Linux's `fdget`:
+/// `EBADF`); the calls that take one all the same ask `getFileAny`.
 fn getFile(fd_arg: u64) ?*OpenFile {
+    const fd = fdArg(fd_arg);
+    const p = thread.current().process orelse return null;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return null;
+    const of = p.files[nospec.index(fd, p.files.len)] orelse return null;
+    if (of.path_flags != 0) return null;
+    open_file.retain(of);
+    return of;
+}
+
+/// `getFile`, of a descriptor made with `O_PATH` as well (Linux's
+/// `fdget_raw`): for the calls that say what a descriptor is of, copy
+/// it, or start a path at it, and open, read and change nothing through
+/// it.
+fn getFileAny(fd_arg: u64) ?*OpenFile {
     const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return null;
     const held = p.files_lock.acquire();
@@ -3232,7 +3286,7 @@ fn getFileWith(fd_arg: u64, comptime right: []const u8) ?*OpenFile {
     if (fd >= p.files.len) return null;
     const at = nospec.index(fd, p.files.len);
     const of = p.files[at] orelse return null;
-    if (!@field(p.fd_info[at].rights, right)) return null;
+    if (!@field(p.fd_info[at].rights, right) or of.path_flags != 0) return null;
     open_file.retain(of);
     return of;
 }
@@ -3278,6 +3332,8 @@ fn isOpen(fd: u64) bool {
 /// names something else. `ENOENT`, `EMFILE`, `ENOMEM`, and what `Path.from`
 /// says.
 noinline fn sysOpenAt(dirfd: u64, ptr: u64, flags: u64, mode: u64) u64 {
+    // (A descriptor of the name only: nothing of this is its way.)
+    if (flags & abi.O.PATH != 0) return @call(.always_tail, openPathAt, .{ dirfd, ptr, flags, mode });
     // (From a directory, for reading: by its object first. Either way
     // from a frame of its own, with this one gone.)
     if (fdArg(dirfd) != CWD and flags & ~OPEN_HELD_FLAGS == 0) return @call(.always_tail, openFromDir, .{ dirfd, ptr, flags, mode });
@@ -3692,6 +3748,210 @@ noinline fn openAtAgain(dirfd: u64, ptr: u64, flags: u64, mode: u64, forced: boo
     return openAtOnce(dirfd, ptr, flags, mode, true);
 }
 
+// A descriptor of a name only (`O_PATH`)
+//
+// What the path comes to is found as any `open` finds it, in the caller's
+// view and with the directories above searched by the caller, and then
+// kept, not opened (`open_file.zig`): nothing is asked of its own
+// permission, a device's node opens no device (the first open of a
+// display makes nobody its master), a FIFO is not waited for. With
+// `O_NOFOLLOW` a symbolic link at the end is what the descriptor is of.
+// In functions the other opens never enter.
+
+/// The flags an `open` with `O_PATH` keeps: every other is ignored, the
+/// way of reading and writing too, as on Linux (`build_open_how`).
+const OPEN_PATH_FLAGS: u64 = abi.O.PATH | abi.O.CLOEXEC | abi.O.DIRECTORY | abi.O.NOFOLLOW;
+
+/// `sysOpenAt` with `O_PATH`: made again from its walk while a directory
+/// is renamed or removed beside it, the last time with the moves held
+/// off, as any `open` (`openAtOnce`, `openAtAgain`).
+noinline fn openPathAt(dirfd: u64, ptr: u64, flags_given: u64, mode: u64) u64 {
+    _ = mode;
+    const flags = flags_given & OPEN_PATH_FLAGS;
+    var tries: u8 = 0;
+    while (tries < Path.AGAIN_TRIES) : (tries += 1) {
+        const r = openPathOnce(dirfd, ptr, flags, false);
+        if (r != AGAIN) return r;
+        vfs.dirs.awaitMoves();
+    }
+    return openPathOnce(dirfd, ptr, flags, true);
+}
+
+/// `openPathAt`, once; `AGAIN` as `openAtOnce` says it, never with `sure`.
+noinline fn openPathOnce(dirfd: u64, ptr: u64, flags: u64, sure: bool) u64 {
+    if (sure) vfs.dirs.movesLock();
+    defer if (sure) vfs.dirs.movesUnlock();
+    var given: Path = undefined;
+    const failed = Path.fromObjectsInto(&given, dirfd, ptr, flags & abi.O.NOFOLLOW == 0);
+    if (failed != 0) return failed;
+    defer given.deinit();
+    const r = if (given.walked.object) openPathObject(&given, flags) else openPathNamed(&given, flags, sure);
+    if (!sure and (r == err(.NOENT) or r == err(.NOTDIR)) and given.movedSince()) return AGAIN;
+    return r;
+}
+
+/// The rest of `openPathOnce` for what the walk of `given` found in a
+/// filesystem: `ENOENT` for nothing, `ENOTDIR` for `O_DIRECTORY` or a
+/// path ending in a slash that names something else (a link not followed
+/// too, as Linux's).
+noinline fn openPathNamed(given: *const Path, flags: u64, sure: bool) u64 {
+    const p = thread.current().process orelse return err(.BADF);
+    const path = given.text;
+    const what = namedWalked(given);
+    if (what == .none) return missing(path, &given.walked);
+    if (what != .directory and (given.directory_wanted or flags & abi.O.DIRECTORY != 0)) return err(.NOTDIR);
+    const opened = heap.allocator.create(OpenFile) catch return err(.NOMEM);
+    opened.* = .{ .readable = false, .path_flags = @intCast(flags & ~@as(u64, abi.O.CLOEXEC)) };
+    const failed: ?u64 = switch (what) {
+        .none => unreachable,
+        .directory => dir: {
+            opened.kind = .directory;
+            opened.dir = vfs.holdDir(path, &given.walked, sure) catch |e| break :dir heldError(e);
+            break :dir null;
+        },
+        .file => pathFile(path, &given.walked, sure, opened),
+        // The program the process runs, or with `O_NOFOLLOW` the link.
+        .exe_link => if (flags & abi.O.NOFOLLOW == 0) pathFile(path, null, sure, opened) else pathName(path, null, opened),
+        .node => |n| pathName(path, &n, opened),
+        .symlink, .fifo, .socket, .generated => pathName(path, null, opened),
+    };
+    if (failed) |e| {
+        open_file.freeContents(opened);
+        heap.allocator.destroy(opened);
+        return e;
+    }
+    return installPath(p, opened, flags, .all);
+}
+
+/// `openPathNamed` of a file of a filesystem at `path`: its node held,
+/// as an open of it for reading holds it (`openFile`), and nothing
+/// asked of its bits.
+fn pathFile(path: []const u8, walked: ?*const vfs.Walked, sure: bool, opened: *OpenFile) ?u64 {
+    opened.path = heap.allocator.dupe(u8, path) catch return err(.NOMEM);
+    const node = if (walked) |found| (vfs.fileWalked(path, found) catch
+        if (sure) fileAt(path) else return AGAIN) else fileAt(path);
+    opened.node = node orelse return err(.NOENT);
+    opened.mount = vfs.mountRefWalked(path, walked);
+    return null;
+}
+
+/// `openPathNamed` of what is neither a directory nor a file of a
+/// filesystem: the name at `path` and nothing else (`Kind.path`); for a
+/// device's node (`node`) what `stat` says of it now, which `fstat` says.
+fn pathName(path: []const u8, node: ?*const devices.Node, opened: *OpenFile) ?u64 {
+    opened.kind = .path;
+    opened.path = heap.allocator.dupe(u8, path) catch return err(.NOMEM);
+    if (node) |n| pathDevice(path, n, opened);
+    return null;
+}
+
+/// For `pathName`: `opened.device` of the device's node `n` at `path`
+/// (as `openNode` notes it; its `Stat` in this frame alone).
+noinline fn pathDevice(path: []const u8, n: *const devices.Node, opened: *OpenFile) void {
+    var st: abi.Stat = undefined;
+    statNodeInto(path, null, n.*, &st);
+    opened.device = .{ .ino = st.ino, .dev = @intCast(st.dev), .rdev = n.rdev, .mode = st.mode, .uid = st.uid, .gid = st.gid };
+}
+
+/// An open file made with `O_PATH` (`of`, on the heap) in a descriptor
+/// of `p` with `rights`, or freed with what it holds (`EMFILE`).
+fn installPath(p: *proc.Process, of: *OpenFile, flags: u64, rights: proc.Rights) u64 {
+    return installFileWith(p, of, 0, .{ .cloexec = flags & abi.O.CLOEXEC != 0, .rights = rights }) orelse {
+        open_file.destroy(of);
+        return err(.MFILE);
+    };
+}
+
+/// `openPathOnce` of a path that ends at a link to an object, followed
+/// (`/proc/self/fd/<n>`, `/proc/self/cwd`), or is a removed directory
+/// itself: a descriptor of the same object, with no more rights than the
+/// descriptor the link is of has (it is no way around them: what is
+/// opened through the new one is asked by its rights, `reopen`). `ENXIO`
+/// for what has no name and no file to hold (a pipe, a socket), `ENOENT`
+/// if the descriptor was closed meanwhile.
+noinline fn openPathObject(given: *const Path, flags: u64) u64 {
+    const p = thread.current().process orelse return err(.BADF);
+    const obj = objectOf(given) orelse return err(.NOENT);
+    defer obj.deinit();
+    const opened = heap.allocator.create(OpenFile) catch return err(.NOMEM);
+    opened.* = .{ .readable = false, .path_flags = @intCast(flags & ~@as(u64, abi.O.CLOEXEC)) };
+    var rights: proc.Rights = .all;
+    const failed: ?u64 = switch (obj) {
+        .dir => |d| dir: {
+            opened.kind = .directory;
+            opened.dir = vfs.dirs.retain(d);
+            break :dir null;
+        },
+        .file => |f| file: {
+            rights = rightsOf(f.fd);
+            if (f.of.kind != .directory and (given.directory_wanted or flags & abi.O.DIRECTORY != 0)) break :file err(.NOTDIR);
+            break :file pathOfOpen(f.of, opened);
+        },
+    };
+    if (failed) |e| {
+        open_file.freeContents(opened);
+        heap.allocator.destroy(opened);
+        return e;
+    }
+    return installPath(p, opened, flags, rights);
+}
+
+/// For `openPathObject`: `opened` made a descriptor of the name only of
+/// what the open file `of` is open on.
+fn pathOfOpen(of: *OpenFile, opened: *OpenFile) ?u64 {
+    if (of.path.len != 0) opened.path = heap.allocator.dupe(u8, of.path) catch return err(.NOMEM);
+    if (of.dir) |d| {
+        opened.kind = .directory;
+        opened.dir = vfs.dirs.retain(d);
+        return null;
+    }
+    // A device opened by its node, or the name of one: the node again.
+    if (of.device.rdev != 0) {
+        opened.kind = .path;
+        opened.device = of.device;
+        return null;
+    }
+    switch (of.kind) {
+        .path => opened.kind = .path,
+        .file => if (of.generated) |text| {
+            // A text made when it was opened: the same text, a copy.
+            const copy = heap.allocator.dupe(u8, text) catch return err(.NOMEM);
+            opened.generated = copy;
+            opened.node = open_file.memoryNode(copy, of.node.ino);
+            opened.node.dev = of.node.dev;
+        } else {
+            vfs.retain(&of.node);
+            opened.node = of.node;
+            opened.mount = of.mount;
+        },
+        else => return err(.NXIO),
+    }
+    return null;
+}
+
+/// `openObject` of an open file that is a name and nothing else
+/// (`Kind.path`, no device's node); null for any other object, which is
+/// `openObject`'s. What the name names now is opened as `flags` say, as
+/// any `open` of it by that path, the link at its end not followed (a
+/// symbolic link: `ELOOP`, as Linux's; a socket's name: `ENXIO`;
+/// `ENOENT` if nothing has the name any more; `ENOTDIR` if a directory
+/// was asked for). No more than the descriptor's rights allow (`EPERM`).
+noinline fn openPathAgain(obj: *const Object, directory_wanted: bool, flags: u64) ?u64 {
+    if (obj.* != .file) return null;
+    const of = obj.file.of;
+    const fd = obj.file.fd;
+    if (of.kind != .path or of.device.rdev != 0) return null;
+    if (directory_wanted) return err(.NOTDIR);
+    const access = flags & abi.O.ACCMODE;
+    if (access != abi.O.WRONLY and lacks(fd, "read") or access != abi.O.RDONLY and lacks(fd, "write")) return err(.PERM);
+    var given: Path = .{ .storage = &.{}, .text = of.path, .directory_wanted = false };
+    if (given.text.len == 0) return err(.NXIO);
+    // (The link to the program a process runs is a link too.)
+    if (named(given.text) == .exe_link) return err(.LOOP);
+    var locked = false;
+    return openNamed(&given, flags & ~@as(u64, abi.O.CREAT), 0, &locked);
+}
+
 /// What a link that leads to an object led to (`vfs.What.magic`,
 /// `proc_fs.linkedOf`), held for the caller: `deinit`.
 const Object = union(enum) {
@@ -3716,9 +3976,9 @@ fn objectOf(given: *const Path) ?Object {
     // A removed directory itself (`Path.fromHeld`).
     if (given.object) |d| return .{ .dir = vfs.dirs.retain(d) };
     switch (proc_fs.linkedOf(given.walked.handle) orelse return null) {
-        .fd => |fd| return .{ .file = .{ .of = getFile(fd) orelse return null, .fd = fd } },
         // (The process's: its main thread's, as `/proc/self` is.)
         .cwd => return .{ .dir = proc.cwdHeldOf(p) orelse return null },
+        .fd => |fd| return .{ .file = .{ .of = getFileAny(fd) orelse return null, .fd = fd } },
     }
 }
 
@@ -3738,6 +3998,7 @@ noinline fn openObject(given: *const Path, flags: u64) u64 {
     const directory_wanted = given.directory_wanted or flags & abi.O.DIRECTORY != 0;
     const obj = objectOf(given) orelse return err(.NOENT);
     defer obj.deinit();
+    if (openPathAgain(&obj, directory_wanted, flags)) |r| return r;
     var opened: OpenFile = .{};
     var path: []const u8 = "";
     const failed: ?u64 = switch (obj) {
@@ -3875,7 +4136,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
         },
         .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
         // (A directory is the caller's to open: `openObject`.)
-        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input, .drm => return err(.NXIO),
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input, .drm, .path => return err(.NXIO),
     }
     return null;
 }
@@ -4596,7 +4857,7 @@ fn installFileWith(p: *proc.Process, of: *OpenFile, from: usize, info: proc.Fd) 
 fn sysDup(fd: u64, from: u64, cloexec: bool) u64 {
     const p = thread.current().process orelse return err(.BADF);
     if (from >= @min(proc.MAX_FILES, p.limits.max_files)) return err(.INVAL);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileAny(fd) orelse return err(.BADF);
     // The reference from `getFile` becomes the new descriptor's; the
     // rights go with it.
     return installFileWith(p, of, @intCast(from), .{ .cloexec = cloexec, .rights = rightsOf(fd) }) orelse {
@@ -4610,7 +4871,7 @@ fn sysDup(fd: u64, from: u64, cloexec: bool) u64 {
 /// (`dup3`); otherwise it does nothing and returns `new` (`dup2`).
 fn sysDup2(old: u64, new: u64, same_is_error: bool, cloexec: bool) u64 {
     const p = thread.current().process orelse return err(.BADF);
-    const of = getFile(old) orelse return err(.BADF);
+    const of = getFileAny(old) orelse return err(.BADF);
     const rights = rightsOf(old);
     if (new >= @min(proc.MAX_FILES, p.limits.max_files)) {
         putFile(of);
@@ -4729,7 +4990,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .pty_master, .pty_slave => return ptyRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
         .input => return if (of.readable) kevdev.read(of.input, ptr, count, nonblocking(of)) else err(.BADF),
-        .pipe_write => return err(.BADF),
+        .pipe_write, .path => return err(.BADF),
     }
     const start = open_file.getOffset(of);
     const done = readAt(of, start, ptr, @min(count, abi.MAX_RW_COUNT));
@@ -5463,6 +5724,10 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
     // A link to a file by its descriptor alone: for a thread with
     // `CAP_DAC_READ_SEARCH`, as Linux 6.1's `do_linkat` (`ENOENT`).
     if (flags & abi.AT_EMPTY_PATH != 0 and !kcred.capable(&thread.current().cred, .dac_read_search)) return err(.NOENT);
+    if (flags & abi.AT_EMPTY_PATH != 0) {
+        const first = fromUser(u8, old_ptr) orelse return err(.FAULT);
+        if (first == 0) return linkFd(old_dirfd, new_dirfd, new_ptr, by_path);
+    }
     var old = switch (Path.fromFollowing(old_dirfd, old_ptr, flags & abi.AT_SYMLINK_FOLLOW != 0)) {
         .path => |p| p,
         .fail => |e| return e,
@@ -5490,6 +5755,49 @@ fn linkTry(old_dirfd: u64, old_ptr: u64, new_dirfd: u64, new_ptr: u64, flags: u6
     };
     kinotify.notify(new.text, kinotify.IN.CREATE, 0, false);
     kinotify.notify(old.text, kinotify.IN.ATTRIB, 0, false); // one more name
+    return 0;
+}
+
+/// `linkTry` with `AT_EMPTY_PATH` and an empty path: the name `new` for
+/// the file the descriptor `fd` is of. A file of a filesystem whose path
+/// its open file keeps (one made with `O_PATH`, or opened for writing),
+/// while that path still names it: the link is made by the path.
+/// `EPERM` for what no link is made to (as `linkTry`), `EXDEV` for what
+/// is in no filesystem, `ENOENT` for a file whose name is not known or
+/// is another's by now.
+noinline fn linkFd(fd: u64, new_dirfd: u64, new_ptr: u64, by_path: bool) u64 {
+    const of = getFileAny(fd) orelse return err(.BADF);
+    defer putFile(of);
+    if (of.dir != null or of.device.rdev != 0) return err(.PERM);
+    switch (of.kind) {
+        .file => if (of.generated != null) return err(.XDEV),
+        .path => return switch (named(of.path)) {
+            .none => err(.NOENT),
+            .fifo, .socket, .node, .symlink => err(.PERM),
+            else => err(.XDEV),
+        },
+        else => return err(.XDEV),
+    }
+    if (of.path.len == 0) return err(.NOENT);
+    {
+        const now = vfs.lookup(of.path) orelse return err(.NOENT);
+        defer vfs.release(&now);
+        if (now.ino != of.node.ino or now.dev != of.node.dev) return err(.NOENT);
+    }
+    var new = switch (Path.fromNoFollow(new_dirfd, new_ptr)) {
+        .path => |p| p,
+        .fail => |e| return e,
+    };
+    defer new.deinit();
+    if (nameTaken(namedTry(&new, by_path))) return err(.EXIST);
+    if (linkRefused(of.path, null)) |e| return e;
+    if (makeRefused(new.text, answerOf(&new, by_path))) |e| return e;
+    vfs.linkWalked(of.path, null, new.text, answerOf(&new, by_path)) catch |e| return switch (e) {
+        error.Invalid => err(.PERM),
+        else => changeError(e),
+    };
+    kinotify.notify(new.text, kinotify.IN.CREATE, 0, false);
+    kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false); // one more name
     return 0;
 }
 
@@ -5536,11 +5844,11 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
     }
     // A null path, or an empty one with `AT_EMPTY_PATH`: the descriptor
     // itself (`futimens`).
-    if (path_ptr == 0) return futimens(dirfd, atime, mtime, times_named);
+    if (path_ptr == 0) return futimens(dirfd, atime, mtime, times_named, false);
     if (flags & abi.AT_EMPTY_PATH != 0) {
         var first: [1]u8 = undefined;
         uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
-        if (first[0] == 0) return futimens(dirfd, atime, mtime, times_named);
+        if (first[0] == 0) return futimens(dirfd, atime, mtime, times_named, true);
     }
     return walkedTries(utimensTry, .{ dirfd, path_ptr, atime, mtime, flags, times_named });
 }
@@ -5549,8 +5857,8 @@ fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
 /// open directory where it is now, with no rename of a directory beside
 /// (`vfs.dirs.movesLock`), or where it is kept once it was removed
 /// (`changeGoneDir`), as Linux sets the times of the inode.
-fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool, any: bool) u64 {
+    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return err(.BADF);
     defer putFile(of);
     switch (of.kind) {
         .file => {
@@ -5574,8 +5882,23 @@ fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool) u64 {
             kinotify.notify(dir.text, kinotify.IN.ATTRIB, 0, true);
             return 0;
         },
+        // (With `AT_EMPTY_PATH` only.) A name and nothing else: a link's
+        // own times, by its name (`utimensTry`); nothing else of these
+        // has times kept.
+        .path => return timesName(of.path, atime, mtime, times_named),
         else => return err(.ROFS),
     }
+}
+
+/// `futimens` of a descriptor that is the name `path` and nothing else
+/// (`open_file.Kind.path`).
+noinline fn timesName(path: []const u8, atime: ?i64, mtime: ?i64, times_named: bool) u64 {
+    if (path.len == 0 or named(path) != .symlink) return err(.ROFS);
+    if (vfs.mountFlagsAt(path).read_only) return err(.ROFS);
+    if (timesRefusedAt(path, null, .symlink, times_named)) |e| return e;
+    vfs.setTimesWalked(path, null, atime, mtime) catch |e| return byPathError(e);
+    kinotify.notify(path, kinotify.IN.ATTRIB, 0, false);
+    return 0;
 }
 
 fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, times_named: bool, by_path: bool) u64 {
@@ -5963,10 +6286,28 @@ fn sysReadlink(dirfd: u64, path_ptr: u64, buf: u64, size: u64) u64 {
     // the deepest a system call goes.)
     var given: Path = undefined;
     const failed = pathInto(dirfd, path_ptr, &given);
-    if (failed != 0) return failed;
+    if (failed != 0) return readlinkFd(dirfd, path_ptr, buf, size, failed);
     defer given.deinit();
     if (size == 0) return err(.INVAL);
     return readlinkGiven(&given, buf, size);
+}
+
+/// `readlinkat` of a path that was not walked (`failed`). One that came
+/// to `ENOENT` from the descriptor `fd` may be empty: then it is the
+/// link the descriptor is of (one made with `O_PATH` and `O_NOFOLLOW`),
+/// as Linux's; `ENOENT` for an empty path from a descriptor of anything
+/// else. Any other is `failed`.
+noinline fn readlinkFd(fd: u64, path_ptr: u64, buf: u64, size: u64, failed: u64) u64 {
+    if (failed != err(.NOENT) or fdArg(fd) == CWD) return failed;
+    const first = fromUser(u8, path_ptr) orelse return err(.FAULT);
+    if (first != 0) return err(.NOENT);
+    if (size == 0) return err(.INVAL);
+    const of = getFileAny(fd) orelse return err(.BADF);
+    defer putFile(of);
+    if (of.kind != .path or of.device.rdev != 0 or of.path.len == 0) return err(.NOENT);
+    var given: Path = .{ .storage = &.{}, .text = of.path, .directory_wanted = false };
+    const r = readlinkGiven(&given, buf, size);
+    return if (r == err(.INVAL)) err(.NOENT) else r;
 }
 
 /// `readlink` of the path `given`, once walked: the link's target, as
@@ -6067,7 +6408,7 @@ fn chdirOnce(path_ptr: u64, sure: bool) u64 {
 }
 
 fn sysFchdir(fd: u64) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileAny(fd) orelse return err(.BADF);
     defer putFile(of);
     if (of.kind != .directory) return err(.NOTDIR);
     // Searched, as `chdir` searches it (Linux's `fchdir`, `MAY_EXEC`).
@@ -6416,7 +6757,7 @@ fn sysFstat(fd: u64, ptr: u64) u64 {
 /// What `fstat` says about descriptor `fd`, in `st`; an error number, or
 /// null.
 fn statFd(fd: u64, st: *abi.Stat) ?u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileAny(fd) orelse return err(.BADF);
     defer putFile(of);
     return statOpen(of, st);
 }
@@ -6453,6 +6794,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .pty_master => st.* = ptmxStat(),
         .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
         .input => st.mode = abi.S.IFCHR | 0o600, // (opened by a node always: above)
+        .path => return statName(of, st),
         .file => if (devnode.of(&of.node)) |d| {
             st.* = blockStat(d);
         } else {
@@ -6484,6 +6826,19 @@ noinline fn heldStat(d: *const vfs.Dir, seen: u64, above: bool, path: []const u8
     const found: vfs.Walked = .{ .instance = d.place.instance, .slot = d.place.slot, .kind = .directory, .handle = handle };
     st.* = directoryStat(path, &found);
     return true;
+}
+
+/// `statOpen` of a descriptor that is a name and nothing else
+/// (`open_file.Kind.path`; a device's node is said by what was noted of
+/// it when the descriptor was made): what `stat` says of the name now, a
+/// link at its end not followed. `ENOENT` if nothing has the name any
+/// more.
+noinline fn statName(of: *const OpenFile, st: *abi.Stat) ?u64 {
+    if (of.path.len == 0) return err(.NOENT);
+    const given: Path = .{ .storage = &.{}, .text = of.path, .directory_wanted = false };
+    const what = namedWalked(&given);
+    const r = statInto(&what, &given, abi.AT_SYMLINK_NOFOLLOW, st);
+    return if (r == AGAIN) err(.NOENT) else r;
 }
 
 /// `statOpen` of an open directory: what `stat` says of it where it is
@@ -6634,9 +6989,13 @@ fn sysPreadv(fd: u64, iov: u64, count: u64, offset: u64, write: bool) u64 {
 /// changed), record locks (the POSIX and the open-file-description
 /// kinds) and `memfd` seals.
 fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileAny(fd) orelse return err(.BADF);
     defer putFile(of);
     const p = thread.current().process.?;
+    // A descriptor of a name only: its own flags and copies of it, and
+    // what it was made with (Linux's `check_fcntl_cmd`: `EBADF` for the
+    // rest).
+    if (of.path_flags != 0 and command > 3 and command != 1030) return err(.BADF);
     switch (command) {
         0, 1030 => return sysDup(fd, arg, command == 1030), // F_DUPFD, F_DUPFD_CLOEXEC
         1, 2 => { // F_GETFD, F_SETFD: FD_CLOEXEC, the only descriptor flag
@@ -6649,6 +7008,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
             return 0;
         },
         3 => { // F_GETFL
+            if (of.path_flags != 0) return of.path_flags;
             const access: u64 = switch (of.kind) {
                 .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave, .pidfd, .timerfd => abi.O.RDWR,
                 .epoll, .signalfd, .inotify => abi.O.RDONLY,
@@ -6660,6 +7020,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
                 .pipe_write => abi.O.WRONLY,
                 .pipe_both => abi.O.RDWR,
                 .input => if (!of.readable) abi.O.WRONLY else if (of.writable) abi.O.RDWR else abi.O.RDONLY,
+                .path => unreachable, // (made with `O_PATH` always: above)
             };
             return access | if (nonblocking(of)) @as(u64, abi.O.NONBLOCK) else 0;
         },
@@ -7325,6 +7686,8 @@ fn pollState(of: *OpenFile, events: i16) i16 {
         .pidfd => return if (kpidfd.hasExited(of.pidfd)) events & in_bits else 0,
         // Readable while an event waits to be read.
         .drm => return if (kdrm.readable(of.drm)) events & in_bits else 0,
+        // (Never asked: `poll` does not find a descriptor of a name only.)
+        .path => return abi.POLL.NVAL,
     }
 }
 
@@ -8974,7 +9337,7 @@ fn parcelFromUser(control: u64, control_len: u64) union(enum) { parcel: ?*kunix.
             failed = err(.FAULT);
             break;
         };
-        const file = (if (fd < 0) null else getFile(@intCast(fd))) orelse {
+        const file = (if (fd < 0) null else getFileAny(@intCast(fd))) orelse {
             failed = err(.BADF);
             break;
         };
@@ -10627,7 +10990,7 @@ fn sysSysinfo(ptr: u64) u64 {
 /// directory or a file opened for writing by its path, a file of `/proc`
 /// or `/sys` by its device, anything else as in memory.
 fn sysFstatfs(fd: u64, ptr: u64) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFileAny(fd) orelse return err(.BADF);
     defer putFile(of);
     const generated_magic: ?i64 = if (of.generated != null) proc_fs.magicOfDev(of.node.dev) else null;
     const dir: ?DirText = if (of.dir) |d| (DirText.of(d) orelse return err(.NOMEM)) else null;
@@ -11566,7 +11929,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.renameat2 => sysRename(f.rdi, f.rsi, f.rdx, f.r10, f.r8),
         Sys.mknod => sysMknod(CWD, f.rdi, f.rsi, f.rdx),
         Sys.mknodat => sysMknod(f.rdi, f.rsi, f.rdx, f.r10),
-        Sys.fchmod => sysFchmod(f.rdi, f.rsi),
+        Sys.fchmod => sysFchmod(f.rdi, f.rsi, false),
         Sys.chmod => sysChmod(CWD, f.rdi, f.rsi, 0),
         Sys.fchmodat => sysChmod(f.rdi, f.rsi, f.rdx, 0),
         Sys.fchmodat2 => sysChmod(f.rdi, f.rsi, f.rdx, f.r10),
@@ -11574,7 +11937,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.chown => sysChown(CWD, f.rdi, f.rsi, f.rdx, 0, true),
         Sys.lchown => sysChown(CWD, f.rdi, f.rsi, f.rdx, 0, false),
         Sys.fchownat => sysChown(f.rdi, f.rsi, f.rdx, f.r10, f.r8, true),
-        Sys.fchown => sysFchown(f.rdi, f.rsi, f.rdx),
+        Sys.fchown => sysFchown(f.rdi, f.rsi, f.rdx, false),
         Sys.pwrite64 => sysPwrite(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.readv => sysReadv(f.rdi, f.rsi, f.rdx),
         Sys.preadv => sysPreadv(f.rdi, f.rsi, f.rdx, f.r10, false),

@@ -22,6 +22,26 @@
 //!   the descriptors marked close-on-exec and keeps the others; threads
 //!   share one table. A process the kernel starts gets 0, 1 and 2 on the
 //!   terminal and nothing else.
+//!
+//! ## A descriptor of a name only (`O_PATH`)
+//!
+//! An open file made with `O_PATH` (`path_flags`) is of what a path came
+//! to and opens nothing of it: no device's driver hears of it, a FIFO is
+//! not waited for, and nothing is asked of the file's own permission. A
+//! directory is held as any open directory is (`dir`), a file of a
+//! filesystem by its node, and the path it was found by is kept with it
+//! (`path`); what is neither (a symbolic link itself, a device's node, a
+//! FIFO, a socket's name, a text the kernel makes) is of the kind `path`
+//! and is its path, read where a call asks about it: it is whatever has
+//! that name then, and nothing once the name is gone, where Linux still
+//! has the thing itself (nothing in the VFS holds one of those without
+//! opening it). The system calls
+//! that read, write or change through a descriptor do not find such an
+//! open file (`syscall.getFile`: `EBADF`); those that only say what it is
+//! or start a path at it do (`syscall.getFileAny`: `fstat`, `fstatfs`,
+//! `dup`, `fcntl` for the descriptor's flags, `fchdir`, a path from it,
+//! `AT_EMPTY_PATH`, passing it over a socket, and its link in
+//! `/proc/self/fd`, through which an `open` opens the thing itself).
 
 const std = @import("std");
 const heap = @import("heap.zig");
@@ -62,7 +82,8 @@ pub const OpenFile = struct {
     mount: vfs.MountRef = .{},
     /// For a file open for writing: the path it was opened by, absolute
     /// and normalized, in memory of the open file's own (what watchers
-    /// are told changes by: `inotify.zig`).
+    /// are told changes by: `inotify.zig`). For one made with `O_PATH`:
+    /// the path it was found by, which one of the kind `path` is.
     path: []u8 = &.{},
     /// The counter, for an eventfd; the watch list, for an epoll instance.
     eventfd: *epoll.EventFd = undefined,
@@ -90,6 +111,11 @@ pub const OpenFile = struct {
     /// Read and written atomically: descriptors of several processes may
     /// share the open file (after `fork`).
     nonblock: bool = false,
+    /// Not 0 for an open file made with `O_PATH`, which opens nothing
+    /// (above): the flags `fcntl(F_GETFL)` says of it (`O_PATH`, and
+    /// `O_DIRECTORY` and `O_NOFOLLOW` if they were given). Never changed
+    /// once it is made.
+    path_flags: u32 = 0,
     /// A reference for each descriptor, of any process, and one for every
     /// system call that is using the file right now: another thread may
     /// close the descriptor meanwhile. Changed atomically (`retain`,
@@ -217,6 +243,11 @@ pub const Kind = enum {
     /// `/dev/dri/card0`: the display, through Linux's DRM ioctls, readable
     /// when an event is there (`drm/drm.zig`).
     drm,
+    /// A name and nothing opened (`O_PATH` of what is neither a directory
+    /// nor a file of a filesystem: a symbolic link itself, a device's
+    /// node, a FIFO, a socket's name, a text the kernel makes): the path
+    /// in `path`, and for a device's node what `stat` said, in `device`.
+    path,
 };
 
 /// A node for a file that is `text` in memory, numbered `ino` (not where
@@ -266,7 +297,7 @@ pub fn destroy(of: *OpenFile) void {
         .pidfd => @import("pidfd.zig").put(of.pidfd),
         .timerfd => @import("timerfd.zig").destroy(of.timerfd),
         .drm => @import("drm/drm.zig").close(of.drm),
-        .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd => {},
+        .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd, .path => {},
     }
     freeContents(of);
     heap.allocator.destroy(of);

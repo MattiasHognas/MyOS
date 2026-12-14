@@ -1694,6 +1694,24 @@ fn permissions() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Descriptors of a name only (`O_PATH`) from ring 3 (`/test/opath`):
+/// nothing opened by one (a file, a FIFO, a device: the display has no
+/// open file left and none was its master), what works on one and what
+/// is `EBADF`, a link itself with `O_NOFOLLOW`, and no way around a
+/// permission, a right or a view; nothing left behind.
+fn pathDescriptors() TestError!void {
+    _ = helpers.runProgram("/test/opath"); // warm up: the heap may grow
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/opath") orelse return error.Failed;
+    if (code != 0) report("/test/opath failed check", code);
+    try check(code == 0);
+    try check(root.kernel.drm.counts().files == 0);
+    try check(helpers.tmpBlocksUsed() == 0);
+    root.kernel.fs.tmpfs.reserve(256) catch return error.Failed;
+    try expectFootprint(memory);
+}
+
 /// `/test/perms` on the myfs partition mounted at /mnt: the same rules
 /// where the owners and bits are kept on a disk.
 fn myfsPermissions() TestError!void {
@@ -5885,6 +5903,7 @@ fn runCases() noreturn {
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
         .{ .name = "a view narrowed by another thread while execve takes a set-user-ID program's IDs: the program built again without them if the view leaves them out by then, with them if it lists them (ring 3)", .func = setidRacedNarrowing },
         .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
+        .{ .name = "O_PATH: a descriptor of a name opens nothing, what works on one and what is EBADF, a link itself, no way around a permission, a right or a view (ring 3)", .func = pathDescriptors },
         .{ .name = "a path as a program gives it: dots, doubled slashes, .. after a link and across a mount point, a link followed before /., the errors of path_resolution(7), a view not left, paths told plain (ring 3)", .func = pathsAsGiven },
         .{ .name = "what only an owner may do and Debian's protections: O_NOATIME, protected hard links and links, /proc/<pid> owners and maps by the ptrace rule, interpreters refused by permission, at /tmp and on myfs (ring 3)", .func = protections },
         .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },

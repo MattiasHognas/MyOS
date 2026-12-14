@@ -5,7 +5,8 @@
 # the seed's packages, themselves included. openssh-server (a package
 # with a service, which brings systemd) and git (one with many files)
 # since 2026-12-13. libdrm-tests (libdrm's own modetest and drmdevice, the
-# scenario `modetest`) since 2026-12-14.
+# scenario `modetest`) since 2026-12-14. udev (its `udevadm info` of the
+# display's card, in the same scenario) since 2026-12-14.
 curl
 ca-certificates
 man-db
@@ -19,3 +20,4 @@ libglib2.0-0t64
 openssh-server
 git
 libdrm-tests
+udev

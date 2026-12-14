@@ -685,6 +685,8 @@ pub const O = struct {
     /// No access time kept: only for the file's owner or `CAP_FOWNER`.
     pub const NOATIME = 0o1000000;
     pub const CLOEXEC = 0o2000000;
+    /// A descriptor of the name only: nothing is opened (`open_file.zig`).
+    pub const PATH = 0o10000000;
 };
 
 /// The low 8 bits of an exit status are what the parent sees, as on Linux.
