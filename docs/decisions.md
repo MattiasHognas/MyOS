@@ -1081,8 +1081,10 @@ A decision that is changed is changed here too, with the date and why.
     feature is: code from before it refuses a volume that has such a
     link (it would find a link without its data) and still opens one
     that has none. (Until the commit after the one that first sets
-    it, such code finds the superblock before it and opens the volume
-    as it was then: so for the whiteouts' feature too, FS-134.)
+    it, such code found the superblock before it and opened the volume
+    as it was then, and so for the whiteouts' feature: since FS-134 the
+    commit that first sets a feature is followed by a second, and a
+    newer superblock that cannot be opened refuses the volume.)
   - A volume written before the change has every target in a block and
     the feature off. It opens, reads, checks clean and takes changes
     as it is; nothing is converted. Its links stay in their blocks for
@@ -1107,6 +1109,37 @@ A decision that is changed is changed here too, with the date and why.
     larger than the largest directory entry (265 bytes), so a leaf
     holds no fewer items than it could before. Small files stay out of the tree: a file
     changes, and its pages are the cache's.
+- **A superblock this code may not open, newer than the one it can,
+  refuses the volume; and the commit that first sets an incompatible
+  feature is followed by a second** (2026-12-14, FS-134). Opening took
+  the valid superblock with the higher generation, and one of an
+  unknown version, block size or incompatible feature counted as not
+  valid, like a damaged one: so code that did not know a feature opened
+  the volume at the commit before the one that first set it, and would
+  have written from there over blocks the newer commit uses
+  (`fsck-myfs` built before short links went into the tree said
+  "clean" of a volume that had them).
+  - Now a superblock with a right checksum that this code may not open
+    refuses the volume when its generation is above the valid one's
+    (`error.Unsupported`): the kernel's mount fails with `EINVAL`, as
+    ext4's does for an unknown incompatible feature, and logs the
+    generation, version, block size and the feature bits it does not
+    know; `fsck-myfs` says the same, checks nothing and exits with 4
+    (never "clean"); the check's report has it (`Report.refused`) for
+    every tool. One older than the valid one is passed over, as a
+    damaged one is: the next commit writes over it. One whose checksum
+    is not right is damage, not a newer format, and the older
+    superblock is used as before.
+  - And a commit that sets an incompatible feature the superblock before
+    it does not have is followed at once by a second commit of the same
+    state (`Volume.commit`, and the kernel's committer for a commit made
+    in two halves), so that both superblocks have the feature and code
+    written before this decision, which still passes over such a
+    superblock, finds none it may open. A crash between the two leaves
+    one superblock without it, for code from before this decision only.
+  - A refusal over guessing: the commit before is not the volume's
+    state any more, and reading it is reading what may already be
+    written over.
 
 ## Network
 

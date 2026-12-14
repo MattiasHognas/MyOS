@@ -5,7 +5,9 @@
 //! it was found and its first case. Nothing is repaired.
 //!
 //! Exit status: 0 the volume is whole, 1 damage was found, 2 a command
-//! line that is not one, 3 the image cannot be read.
+//! line that is not one, 3 the image cannot be read, 4 the volume's newest
+//! superblock is of a version, block size or incompatible feature this
+//! checker does not know (a newer MyOS wrote it): not checked.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -92,20 +94,30 @@ fn run(image: []const u8, offset: u64, length: ?u64, block_size: u32) u8 {
         say("{s}: no memory for the check", .{image});
         return 3;
     };
+    if (r.refused) |rf| {
+        var text: [160]u8 = undefined;
+        file.out("{s}: not checked: {s}: a newer MyOS wrote it", .{ image, rf.describe(&text) });
+        return exitStatus(&r);
+    }
     if (r.slot) |slot| {
         file.out("{s}: generation {d} (superblock {d}), {d} blocks, {d} used, {d} inodes, {d} tree nodes", .{ image, r.generation, slot, r.blocks, r.used_blocks, r.inodes, r.nodes });
         if (!r.other_valid) file.out("{s}: note: the other superblock is not valid (a crash while it was written leaves it so)", .{image});
         if (r.whiteouts != 0 or r.opaque_dirs != 0) file.out("{s}: {d} whiteouts, {d} opaque directories", .{ image, r.whiteouts, r.opaque_dirs });
         if (r.tree_links != 0) file.out("{s}: {d} links with their targets in the tree", .{ image, r.tree_links });
     }
-    var problems: usize = 0;
     for (r.counts, 0..) |c, n| {
         if (c == 0) continue;
         const p: myfs.check.Problem = @fromBackingInt(@intCast(n));
         file.out("{s}: {s} ({d} found; first: {s})", .{ image, p.message(), c, r.first(p) });
-        problems += 1;
     }
-    if (problems != 0) return 1;
-    file.out("{s}: clean", .{image});
-    return 0;
+    const status = exitStatus(&r);
+    if (status == 0) file.out("{s}: clean", .{image});
+    return status;
+}
+
+/// The exit status for what the check found (see the top of the file):
+/// "clean" only for a volume checked whole that has nothing wrong.
+pub fn exitStatus(r: *const myfs.check.Report) u8 {
+    if (r.refused != null) return 4;
+    return if (r.ok()) 0 else 1;
 }
