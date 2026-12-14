@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105, FS-130)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105, FS-151, FS-153)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -224,7 +224,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-149
+Next free id: FS-154
 
 *Planned*
 
@@ -422,23 +422,79 @@ Next free id: FS-149
     by the change, through every mount the file is seen by. And an
     entry is 64 bytes with no room left: what `stat` says is some 80
     bytes more, beside the entry, for the files that were asked.
-- [ ] **FS-130 The directory a name is made or removed in, checked by
-  what is kept**: making and removing a name (`open` with `O_CREAT`,
-  `mkdir`, `unlink`, `rename`, ...) ask the filesystem for the bits
-  and owner of the directory the last name is in
-  (`vfs.parentAttrs`, by its handle), and so does a walk for the
-  directory a `..` leads to (`vfs.Above`), though the walk that came
-  there had them at hand in the directory's entry (FS-57's
-  directories' half, 2026-12-14). The walk hands them out with what it
-  found (`Walked`), stamped, and the check reads them while the stamp
-  is the count. Found 2026-12-14. *Done when*: `native_create` and
-  `native_unlink` as user 1000 ask no filesystem for the directory's
-  bits (counted in a host test), a `chmod` of the directory between
-  the walk and the check is seen (a test), and the two are measured
-  before and after as user 0 and as user 1000.
+- [ ] **FS-151 The directory a `..` leads to, searched by what is
+  kept**: a path from a held directory that goes up by `..` starts at
+  the directory above it, by that one's handle from the tree of held
+  directories (`vfs.Above`). The walk comes to it by no name, and
+  nothing is kept of its bits and owner for such a start (`From.attrs`
+  is null there: `cellOf` finds no cell, and `keepAttrs` no entry), so a
+  walk that is checked asks its filesystem for them every time, though
+  the directory has an entry in the cache of names with the two words
+  in it. What is left of FS-130, whose other half, the directory a name
+  is made or removed in, is done (2026-12-14,
+  [decisions](decisions.md#storage)). `Above.of` has what finds that
+  entry: the handle of the directory above (`handles[level - 1]`, so
+  its id) and the name (the last of the text it cuts). Either the walk
+  begins a name higher and comes to the directory by a look in the
+  cache, as it comes to any (`Walk.kept` reads the words, and what is
+  asked is kept with the entry), or the directory's node in the tree
+  has a cell (`dirattrs.Cell`), which then must outlive a walk beside a
+  move of the node. Where: `Above.of`, `Walk.beginFrom`, `cellOf`
+  (`vfs.zig`), `dirs.Node`. *Done when*: a second `stat("../x")` from a
+  held directory as a checked user asks no filesystem for a
+  directory's bits (counted in a host test), a `chmod` of that
+  directory is seen by the next such walk, and such a `stat` is
+  measured before and after as user 0 and as user 1000.
+- [ ] **FS-153 A new file's owner, given without a walk and without
+  the count of directories' bits going up**: only myfs makes a file
+  with its mode and owner in one change (`Fs.create_as`). On the
+  others (a filesystem laid over others, a `tmpfs`, `/tmp`) a file made
+  by a user other than 0 is made and then given its owner by its path
+  (`vfs.createAs`: `madeAs` calls `setOwner`), which is a second walk
+  and a second change; and that `chown` has no walk's answer that says
+  the name is a file, so it counts as a change of a directory's bits
+  (`attrsChange`, `dirattrs.changeBegin`). Every file such a user makes
+  in `/tmp` or on a root laid over the image so makes what is kept of
+  every directory's bits wrong, for the whole machine, and each
+  checked walk after it asks every directory of its path once again.
+  Seen 2026-12-14, measuring FS-130: `overlay_create` as user 1000
+  takes 1.6 times what it takes user 0, where `native_create` takes
+  both the same ([development](development.md#permissions)). Either
+  the owner is set through the new file's node, as its mode is
+  (`setNodeOwner` beside `setNodeMode`: nothing walked, nothing
+  counted), or those filesystems make a file with its owner too.
+  Where: `madeAs` (`vfs.zig`), `overlay.create`, `tmpfs.zig`. *Done
+  when*: a file made by user 1000 through the overlay and in a `tmpfs`
+  has the mode and owner asked for and leaves the count
+  (`dirattrs.genNow`) where it was (a host test), and `overlay_create`
+  is measured before and after as user 0 and as user 1000.
 
 *When needed*
 
+- [ ] **FS-152 What a walk that is not checked still asks of a
+  directory**: a new file's group, and whether a new directory is
+  set-group-ID, are the directory's (`syscall.madeBy`, `cred.made`),
+  so every `open` with `O_CREAT`, `mkdir`, `mknod` and `symlink` wants
+  its bits and group whoever calls. A checked walk hands them out
+  (`vfs.Walked.dir_attrs`, FS-130, 2026-12-14); the walk of user 0
+  with its capabilities reads nothing kept, so `vfs.parentAttrs` asks
+  the filesystem for them, by the directory's handle, once a name made
+  (`dpkg` and `apt` run as user 0). And a link followed at a path's end
+  asks for the bits of the directory it is in, for the sticky bit, for
+  every caller (`linkAllowed`, `followable`), though a checked walk
+  has them (`Walk.dir_attrs`). For user 0 the words would have to be
+  read where its walk now reads none (`Walk.kept`), and kept by
+  whoever asks (`parentAttrs` knows the directory's handle and not
+  where its entry is: `Keeper.set_attrs` goes by the directory above
+  and the name); how the walk's check is written moved user 0's
+  `native_lookup` by 2% before, with none of it run
+  ([development](development.md#permissions)). Seen 2026-12-14. *When*:
+  a profile of an install, or `native_create` with 4 copies, shows the
+  asking (some 50 ns alone, more where the filesystem's locks are
+  taken by others). *Done when*: user 0's `open` with `O_CREAT` asks
+  no filesystem for the directory's bits (counted in a host test), a
+  `chmod` between is seen, and `native_create`, `native_stat` and
+  `native_lookup` are measured before and after with 1, 2 and 4 copies.
 - [ ] **FS-145 The change time of a directory in memory on `chmod`
   and `chown`**: a `tmpfs` (and `/tmp`) sets the change time of a
   file it changes the bits or owner of (`tmpfs.setMode`,

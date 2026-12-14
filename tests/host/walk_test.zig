@@ -2765,6 +2765,265 @@ test "directories' bits kept: what a walk asked before a change began is not kep
     try expectEqual(asked + 2, gate.asked());
 }
 
+// The directory a name is made or removed in (`vfs.parentAttrs`): the
+// calls that make and remove a name are checked by what the walk of
+// their path read of that directory where it searched it
+// (`vfs.Walked.dir_attrs`), and ask no filesystem for it again.
+
+/// What `parentAttrs` says by the walk's answer `w` is what the
+/// filesystem says of the directory `path` is in, asked by the path.
+fn expectParentRight(path: []const u8, w: *const vfs.Walked) !void {
+    const by_walk = vfs.parentAttrs(path, w) orelse return error.TestUnexpectedResult;
+    const by_path = vfs.parentAttrs(path, null) orelse return error.TestUnexpectedResult;
+    try expectEqual(by_path.mode, by_walk.mode);
+    try expectEqual(by_path.uid, by_walk.uid);
+    try expectEqual(by_path.gid, by_walk.gid);
+}
+
+test "the directory a name is made or removed in: checked by what the walk read of it, with no filesystem asked" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var gate: Gate = .{};
+    // `d` is another user's and closed to its group: not what the
+    // mount's own directory says.
+    gate.d.store(Gate.pair(0o751, 5), .seq_cst);
+    vfs.mountRoot(gate.fs());
+    var w: vfs.Walked = undefined;
+
+    // User 2 (as user 1000 of a system: checked). Each path as `open`
+    // with `O_CREAT` and `unlink` walk it, by both walks: a name that is
+    // not there and one that is, in `d` and in the mount's own directory.
+    Searching.as(2);
+    const Case = struct { path: []const u8, mode: u16, uid: u32 };
+    const cases = [_]Case{
+        .{ .path = "/d/new", .mode = 0o751, .uid = 5 },
+        .{ .path = "/d/f", .mode = 0o751, .uid = 5 },
+        .{ .path = "/new", .mode = 0o755, .uid = 0 },
+        .{ .path = "/f", .mode = 0o755, .uid = 0 },
+    };
+    for (0..3) |round| {
+        for (cases) |c| {
+            for ([_]bool{ false, true }) |as_given| {
+                const text = if (as_given) try given(c.path, true, &w) else try walkOf(c.path, true, &w);
+                try expectEqualStrings(c.path, text);
+                // The walk asked each directory once, the first time it
+                // went through it, and nothing since.
+                if (round != 0) try expectEqual(@as(usize, 2), gate.asked());
+                const before = gate.asked();
+                // Who may make a name there and what a new file's group
+                // is (`open` with `O_CREAT` asks twice), or who may
+                // remove one (`unlink`, once): by what the walk read.
+                for (0..3) |_| {
+                    const a = vfs.parentAttrs(text, &w) orelse return error.TestUnexpectedResult;
+                    try expectEqual(c.mode, a.mode);
+                    try expectEqual(c.uid, a.uid);
+                }
+                try expectEqual(before, gate.asked());
+            }
+        }
+    }
+    try expectEqual(@as(usize, 2), gate.asked());
+
+    // The same directory by other texts of its path.
+    for ([_][]const u8{ "/d/./new", "//d//new", "/d/../d/new", "/d/new/." }) |path| {
+        const text = given(path, true, &w) catch |e| {
+            // (`new` is not there: `.` in it is nothing.)
+            try expectEqual(error.NotFound, e);
+            continue;
+        };
+        try expectEqualStrings("/d/new", text);
+        try expectEqual(@as(u16, 0o751), vfs.parentAttrs(text, &w).?.mode);
+    }
+    try expectEqual(@as(usize, 2), gate.asked());
+
+    // A caller that is not checked (user 0 with its capabilities) reads
+    // nothing kept on its walk: what it wants of the directory (a new
+    // file's group) is asked of the filesystem, by the directory's
+    // handle, as before.
+    Searching.as(2);
+    Searching.who.effective = @import("cred").bit(.dac_read_search);
+    _ = try given("/d/new", true, &w);
+    try expectEqual(@as(u64, 0), w.dir_attrs);
+    try expectEqual(@as(u16, 0o751), vfs.parentAttrs("/d/new", &w).?.mode);
+    try expectEqual(@as(usize, 3), gate.asked());
+
+    // With no cache of names the walk knows no directory by a handle
+    // below the mount's own, and hands out nothing for one: asked.
+    vfs.useNames(null);
+    Searching.as(2);
+    _ = try given("/d/new", true, &w);
+    const cold = gate.asked();
+    try expectEqual(@as(u16, 0o751), vfs.parentAttrs("/d/new", &w).?.mode);
+    try expectEqual(cold + 1, gate.asked());
+}
+
+test "the directory a name is made or removed in: a chmod or chown of it between the walk and the check is seen" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var gate: Gate = .{};
+    vfs.mountRoot(gate.fs());
+    var w: vfs.Walked = undefined;
+    Searching.as(2);
+
+    for ([_]bool{ false, true }) |as_given| {
+        try vfs.setMode("/d", 0o777);
+        try vfs.setOwner("/d", 0, null);
+        // The walk goes through `d` while anyone may write it, and what
+        // it read says so.
+        for (0..2) |_| _ = if (as_given) try given("/d/new", true, &w) else try walkOf("/d/new", true, &w);
+        var asked = gate.asked();
+        try expectEqual(@as(u16, 0o777), vfs.parentAttrs("/d/new", &w).?.mode);
+        try expectEqual(asked, gate.asked());
+
+        // `chmod 755 d` before the check is made: the check is by the
+        // bits the directory has now, asked of the filesystem, and
+        // user 2 may make no name there.
+        try vfs.setMode("/d", 0o755);
+        asked = gate.asked();
+        var a = vfs.parentAttrs("/d/new", &w).?;
+        try expectEqual(@as(u16, 0o755), a.mode);
+        try expectEqual(@as(u32, 0), a.uid);
+        try expectEqual(asked + 1, gate.asked());
+        // (Nothing the walk read is right again: asked each time.)
+        try expectEqual(@as(u16, 0o755), vfs.parentAttrs("/d/new", &w).?.mode);
+        try expectEqual(asked + 2, gate.asked());
+
+        // And a `chown` between the two: the owner it has now.
+        for (0..2) |_| _ = if (as_given) try given("/d/new", true, &w) else try walkOf("/d/new", true, &w);
+        asked = gate.asked();
+        try expectEqual(@as(u32, 0), vfs.parentAttrs("/d/new", &w).?.uid);
+        try expectEqual(asked, gate.asked());
+        try vfs.setOwner("/d", 2, null);
+        a = vfs.parentAttrs("/d/new", &w).?;
+        try expectEqual(@as(u32, 2), a.uid);
+        try expectEqual(asked + 1, gate.asked());
+
+        // A change of another directory's bits (one count for all): what
+        // the walk read of `d` is not gone by either, and the answer is
+        // the same.
+        for (0..2) |_| _ = if (as_given) try given("/d/new", true, &w) else try walkOf("/d/new", true, &w);
+        try vfs.setMode("/", 0o755);
+        asked = gate.asked();
+        a = vfs.parentAttrs("/d/new", &w).?;
+        try expectEqual(@as(u16, 0o755), a.mode);
+        try expectEqual(@as(u32, 2), a.uid);
+        try expectEqual(asked + 1, gate.asked());
+    }
+
+    // A walk beside a change that has begun and is not made yet hands
+    // out nothing (the change may be made before or after what it
+    // asked): the check after the change asks, and sees it.
+    try vfs.setMode("/d", 0o777);
+    const Beside = struct {
+        var found: vfs.Walked = undefined;
+        var failed: bool = false;
+        fn walkNow() void {
+            var out: [64]u8 = undefined;
+            var scratch: [64]u8 = undefined;
+            _ = vfs.walk(&out, &scratch, "/d/new", true, null, &found, false, null) catch {
+                failed = true;
+            };
+        }
+    };
+    gate.inside = Beside.walkNow;
+    try vfs.setMode("/d", 0o700);
+    try expect(!Beside.failed);
+    try expectEqual(@as(u64, 0), Beside.found.dir_attrs);
+    try expectEqual(@as(u16, 0o700), vfs.parentAttrs("/d/new", &Beside.found).?.mode);
+}
+
+test "the directory a name is made or removed in: through links, dots and mounts it is the directory the path walked names it in" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    var other = CountFs.init();
+    defer other.deinit();
+    Searching.root_mode = 0o751;
+    Searching.mounted = &other;
+    defer Searching.root_mode = 0o755;
+    defer Searching.mounted = null;
+    vfs.mountRoot(ModesFs.fs(&root));
+    // Each directory with bits of its own, so that one taken for
+    // another shows.
+    try root.ram.mkdir("/a");
+    try root.ram.setMode("/a", 0o711);
+    try root.ram.mkdir("/a/b");
+    try root.ram.setMode("/a/b", 0o733);
+    root.ram.release(try root.ram.create("/a/b/f"));
+    try root.ram.symlink("/a/here", ".");
+    try root.ram.symlink("/a/down", "b");
+    try root.ram.symlink("/a/file", "b/f");
+    try root.ram.symlink("/a/b/up", "..");
+    try root.ram.symlink("/a/away", "/mnt/x");
+    try root.ram.mkdir("/mnt");
+    try vfs.mount("/mnt", ModesFs.fs(&other));
+    try other.ram.mkdir("/sub");
+    try other.ram.setMode("/sub", 0o777);
+    other.ram.release(try other.ram.create("/x"));
+
+    const Case = struct { path: []const u8, to: []const u8, mode: u16, plain: bool = true };
+    const cases = [_]Case{
+        .{ .path = "/a/b/f", .to = "/a/b/f", .mode = 0o733 },
+        .{ .path = "/a/b/new", .to = "/a/b/new", .mode = 0o733 },
+        .{ .path = "/a/b", .to = "/a/b", .mode = 0o711 },
+        .{ .path = "/a", .to = "/a", .mode = 0o755 },
+        // A link that is the last name, to the directory it is in, to
+        // one below and above: the directory the name it
+        // leads to is in, not the link's.
+        .{ .path = "/a/here", .to = "/a", .mode = 0o755 },
+        .{ .path = "/a/down", .to = "/a/b", .mode = 0o711 },
+        .{ .path = "/a/file", .to = "/a/b/f", .mode = 0o733 },
+        .{ .path = "/a/b/up", .to = "/a", .mode = 0o755 },
+        .{ .path = "/a/down/new", .to = "/a/b/new", .mode = 0o733 },
+        .{ .path = "/a/b/up/b/new", .to = "/a/b/new", .mode = 0o733 },
+        // A mount point is in the directory of the mount above it; a
+        // name in the mount's own directory, in that one.
+        .{ .path = "/mnt", .to = "/mnt", .mode = 0o755 },
+        .{ .path = "/mnt/x", .to = "/mnt/x", .mode = 0o751 },
+        .{ .path = "/mnt/new", .to = "/mnt/new", .mode = 0o751 },
+        .{ .path = "/mnt/sub/new", .to = "/mnt/sub/new", .mode = 0o777 },
+        .{ .path = "/a/away", .to = "/mnt/x", .mode = 0o751 },
+        // Dots, which only the walk of a path as given takes.
+        .{ .path = "/a/b/.", .to = "/a/b", .mode = 0o711, .plain = false },
+        .{ .path = "/a/b/..", .to = "/a", .mode = 0o755, .plain = false },
+        .{ .path = "/a/b/../b/f", .to = "/a/b/f", .mode = 0o733, .plain = false },
+        .{ .path = "/a/b/../..", .to = "/", .mode = 0o755, .plain = false },
+        .{ .path = "/a/down/.", .to = "/a/b", .mode = 0o711, .plain = false },
+        .{ .path = "/a/down/..", .to = "/a", .mode = 0o755, .plain = false },
+        .{ .path = "/a/here/b/up/here", .to = "/a", .mode = 0o755, .plain = false },
+        .{ .path = "/mnt/sub/..", .to = "/mnt", .mode = 0o755, .plain = false },
+        .{ .path = "/mnt/sub/../x", .to = "/mnt/x", .mode = 0o751, .plain = false },
+    };
+    var w: vfs.Walked = undefined;
+    // User 0, whose walks read nothing, and user 2 (its group and the
+    // others search every one of these); cold, then by what the walks
+    // before kept, then with no cache of names.
+    for (0..3) |round| {
+        if (round == 2) vfs.useNames(null);
+        for ([_]u32{ 0, 2 }) |user| {
+            Searching.as(user);
+            if (user == 0) Searching.who.effective = @import("cred").bit(.dac_read_search);
+            for (cases) |c| {
+                for ([_]bool{ false, true }) |as_given| {
+                    if (!as_given and !c.plain) continue;
+                    const text = if (as_given) try given(c.path, true, &w) else try walkOf(c.path, true, &w);
+                    try expectEqualStrings(c.to, text);
+                    if (text.len == 1) continue; // (the root is in nothing)
+                    try expectEqual(c.mode, vfs.parentAttrs(text, &w).?.mode);
+                    try expectParentRight(text, &w);
+                }
+            }
+        }
+    }
+}
+
 test "directories' bits kept: walks beside chmod and chown from several threads, each decided by the bits and owner before or after" {
     var u: Using = undefined;
     try u.start();

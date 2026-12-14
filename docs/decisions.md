@@ -673,6 +673,21 @@ A decision that is changed is changed here too, with the date and why.
   - Still the filesystems': everything else `stat` says, and a file's
     bits (the last name of a path is asked of its filesystem, as
     before). Nothing is kept of a filesystem whose names are not kept.
+  - A call that makes or removes a name (`open` with `O_CREAT`,
+    `mkdir`, `unlink`, `rename`, ...) is checked by the bits and owner
+    of the directory the name is in, which the walk of its path read a
+    moment before, to search that directory. The walk hands the two
+    words out with what it found, stamp and all (`vfs.Walked.dir_attrs`),
+    and the check reads them if the count is still the stamp
+    (`vfs.parentAttrs`); if not, a directory's bits were changed since,
+    and the filesystem is asked as before. Nothing new is kept and
+    nothing new can be wrong: it is the rule the walk goes by, one step
+    later. A walk that is not checked (user 0 with its capabilities)
+    reads none and hands none out. The walk has room for the words of
+    one directory, the one it stands in, so they go into the answer as
+    the walk comes to the last name; and the walk's state and its
+    answer are no larger for it in a frame (a count that had an
+    optional about it has a value no count comes to, 2026-12-14).
   - The entry stays 64 bytes: of the 32 bits of its name's hash it
     keeps 16, which is enough to pass by another name of its chain
     without reading its bytes (with none kept, a lookup in a directory

@@ -34,6 +34,16 @@
 //! a change is so decided by the bits before it or after it, never by a
 //! mix (`tests/models/attrs_kept.zig`).
 //!
+//! **Handed on with a walk's answer.** A checked walk gives the call it
+//! is made for the two words of the directory the last name of the path
+//! is in, as it read them (`vfs.Walked.dir_attrs`): that call (one that
+//! makes or removes the name) is checked by them if the count is still
+//! their stamp when it looks (`current`), and asks the filesystem if
+//! not. While the count is the stamp no change of any directory's bits
+//! or owner has begun since the words were read, so they are what the
+//! directory has as the check looks: a `chmod` or `chown` of it between
+//! the walk and the check is seen.
+//!
 //! **The words are changed in place**, under what makes their writers
 //! take turns, and read with no lock. In an entry of the cache of names
 //! (writers: the lock of its group) a reader reads the first word, the
@@ -110,8 +120,16 @@ pub const Kept = struct { mode: u16, uid: u32, gid: u32 };
 /// now; null if nothing is kept or a change began since it was.
 pub fn current(w: u64, o: u64) ?Kept {
     if (w == 0 or stampOf(w) != counts.gen.load(.seq_cst)) return null;
+    return of(w, o);
+}
+
+/// What the words `w` and `o` say, whether or not it is still so.
+pub fn of(w: u64, o: u64) Kept {
     return .{ .mode = @intCast(w & 0o7777), .uid = @intCast(o >> 32), .gid = @truncate(o) };
 }
+
+/// Two words as they are kept.
+pub const Words = struct { w: u64, o: u64 };
 
 /// The words of a directory that has no entry in the cache of names to
 /// keep them in (the top of the file).
@@ -123,12 +141,19 @@ pub const Cell = struct {
 
     /// What is kept, if it is right now.
     pub fn read(c: *const Cell) ?Kept {
+        const x = c.words() orelse return null;
+        return of(x.w, x.o);
+    }
+
+    /// The words kept, if they are right now: for a walk that hands
+    /// them on with their stamp (`vfs.Walked.dir_attrs`).
+    pub fn words(c: *const Cell) ?Words {
         const s = c.seq.load(.acquire);
         if (s & 1 != 0) return null;
         const w = c.w.load(.acquire);
         const o = c.o.load(.acquire);
         if (c.seq.load(.acquire) != s) return null;
-        return current(w, o);
+        return if (current(w, o) != null) .{ .w = w, .o = o } else null;
     }
 
     /// Keep the words `w` and `o`, unless another is writing or what is

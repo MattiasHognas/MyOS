@@ -12,8 +12,9 @@
 //!   looked at, made or entered (`EACCES`, from the walk), though it can
 //!   be listed; one without write permission: nothing made in it or
 //!   removed from it (`open`'s `O_CREAT`, `mkdir`, `symlink`, `mknod`,
-//!   `link`, `unlink`, `rmdir`, `rename`); a directory moved to another
-//!   only if it may be written itself.
+//!   `link`, `unlink`, `rmdir`, `rename`), and its write bit taken away
+//!   and given back between two calls is seen by each; a directory moved
+//!   to another only if it may be written itself.
 //! - A sticky directory: another's name not removed or renamed away
 //!   (`EPERM`), one's own is, and the directory's owner removes any.
 //! - A directory's bits and owner changed (`chmod`, `fchmod`, `chown`,
@@ -602,6 +603,21 @@ fn makeAndRemove() noreturn {
     is(chmod(at("shared/e"), 0o755), 0, 87);
     is(rename(at("shared/e"), at("sticky/d")), 0, 88);
     is(rmdir(at("sticky/d")), 0, 89);
+    // The caller's own directory, its write bit taken away and given
+    // back between calls: each name is made or removed by the bits the
+    // directory has when the call is made, whatever the walks before
+    // the change read of it.
+    is(mkdir(at("shared/own"), 0o755), 0, 230);
+    is(tryOpen(at("shared/own/a"), O.WRONLY | O.CREAT), 0, 231);
+    is(chmod(at("shared/own"), 0o555), 0, 232);
+    is(tryOpen(at("shared/own/b"), O.WRONLY | O.CREAT), EACCES, 233);
+    is(unlink(at("shared/own/a")), EACCES, 234);
+    is(mkdir(at("shared/own/d"), 0o755), EACCES, 235);
+    is(chmod(at("shared/own"), 0o755), 0, 236);
+    is(tryOpen(at("shared/own/b"), O.WRONLY | O.CREAT), 0, 237);
+    is(unlink(at("shared/own/a")), 0, 238);
+    is(unlink(at("shared/own/b")), 0, 239);
+    is(rmdir(at("shared/own")), 0, 240);
     lib.exit(0);
 }
 
