@@ -29,6 +29,10 @@
 //! The machine's table is never pivoted: a process that sees it gets a
 //! copy of its own, and one beside it sees what it saw.
 //!
+//! A process that ended has given up its table when its parent is
+//! told, before it is collected: what was a mount point in it is
+//! removed by `rmdir`.
+//!
 //! A race, a bounded number of rounds: a pivot beside two processes of
 //! the table that walk paths without end, one that makes children and
 //! narrows itself, and their ends. Every walk is in the old root or in
@@ -471,6 +475,31 @@ fn onItself() noreturn {
     lib.exit(0);
 }
 
+/// A process that ended has let go of its mount table by the time its
+/// parent is told, before it is collected (as on Linux, where a task
+/// leaves its namespaces before its parent hears): its mounts are in
+/// nobody's way and `/proc/<pid>/mountinfo` has none. By the first
+/// process, in the machine's table.
+fn endedGone() void {
+    const child = fork();
+    if (child == 0) {
+        expect(ownTable() and mountedAt(std.mem.span(proc_at)), 140);
+        lib.exit(0);
+    }
+    // Ended, and still there to be waited for (`WEXITED | WNOWAIT`).
+    var said: [128]u8 align(8) = @splat(0);
+    expect(lib.syscall6(Sys.waitid, 1, child, @intFromPtr(&said), 4 | 0x0100_0000, 0, 0) == 0, 141);
+    var buf: [64]u8 = undefined;
+    const fd = lib.open(z(&buf, "/proc/{d}/mountinfo", .{child}));
+    if (!lib.isError(fd)) {
+        expect(lib.read(fd, &info) == 0, 142);
+        _ = lib.close(fd);
+    }
+    // (A mount point of its table a moment ago: `EBUSY` then.)
+    expect(lib.syscall(Sys.rmdir, @intFromPtr(proc_at), 0, 0) == 0 and mkdir(proc_at), 143);
+    expect(wait(child) == 0, 144);
+}
+
 /// A process that sees the machine's table pivots: a copy of its own.
 fn ofMachine() noreturn {
     ready = Bell.make();
@@ -605,6 +634,7 @@ pub fn main() noreturn {
         // This process, in the machine's table, is where it was.
         expect(there("/test/pivots") and cwdIs("/") and inside(z(&buf, "{s}/etc/motd", .{r})), 6);
     }
+    endedGone();
     for (0..ROUNDS) |round| {
         const child = fork();
         if (child == 0) raced(round);

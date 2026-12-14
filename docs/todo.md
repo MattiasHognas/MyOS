@@ -1528,7 +1528,7 @@ Next free id: MEM-15
 
 ## Views, rights and profiles
 
-Next free id: VIEW-58
+Next free id: VIEW-59
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1888,6 +1888,17 @@ Linux) or the view's (said in one place).
   `execve`'s walk.
   - When a program fails by it (it takes another process of the table
     in a system call at the moment of the pivot).
+- [ ] **VIEW-58 `rmdir` of a directory that is a mount point in
+  another table only**: `rmdir` is `EBUSY` for a directory that is a
+  mount point, or has one below it, in any mount table that lives
+  (`vfs.holdsMount` looks at every mount some table holds), also one
+  the caller does not see.
+  Linux refuses only a mount point of the caller's own namespace and,
+  since 3.18, removes one that is a mount point elsewhere, detaching the
+  mounts there (`detach_mounts`). To do: the caller's table decides, and
+  the mounts of other tables at or below the directory are detached.
+  - When a program removes a directory a container still has mounted
+    (a runtime cleaning up a bundle while a namespace lives).
 - [ ] **VIEW-36 `mprotect` adding `PROT_EXEC` to a file's mapping under
   a `noexec` mount**: `mmap` with `PROT_EXEC` of a file under a mount
   with `MS_NOEXEC` is `EPERM` (since 2026-12-14), but `mprotect` of a

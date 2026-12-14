@@ -1096,6 +1096,7 @@ pub fn exit(code: u64) noreturn {
     setExeObject(p, null); // its program file may be written again
     closeFiles(p); // nothing else uses them now
     leaveOwnFs(p, me);
+    leaveView(p); // its mounts, if only it had them, with it: before anyone is told
     freeAddressSpace(p); // before anyone is told: the memory is back when they hear
     tree_lock.take();
     assert.check(.process, p.exit_code == null, "process '{s}' exits twice", .{p.name});
@@ -2232,7 +2233,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
     if (stale.view) |v| kview.release(v);
     if (stale.cwd) |d| {
         vfs.dirs.release(d);
-        cwd = child.cwd.?;
+        cwd = stale.now.?; // (for the way out of a child that is not to be)
     }
     if (!charged) {
         // Freed outside the tree lock; the rest goes with the errdefers.
@@ -2715,6 +2716,24 @@ fn dropFs(p: *Process, o: *ThreadFs) void {
     if (last) freeFs(o);
 }
 
+/// The process `p`, which is ending and whose last thread calls, gives up
+/// its view, and with the last view of a mount table the table (as
+/// Linux's `exit_task_namespaces`, before the parent is told): once a
+/// `wait` for it returns, no mount that only it saw is in the way of
+/// an `rmdir` or an `umount2` any more. Its structure, which goes when
+/// its thread's does (a moment after the `wait`), has none from here
+/// on: others find it ended (`viewHeldOf`).
+fn leaveView(p: *Process) void {
+    const v = blk: {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        const v = p.view;
+        @atomicStore(?*kview.View, &p.view, null, .release);
+        break :blk v;
+    };
+    if (v) |x| kview.release(x);
+}
+
 /// The calling thread `me`, which is ending, gives up what it saw the
 /// filesystem by if that was not its process's.
 fn leaveOwnFs(p: *Process, me: *thread.Thread) void {
@@ -2768,8 +2787,10 @@ fn fsStands(p: *Process, me: *const thread.Thread, o: *const ThreadFs, args: *co
 }
 
 /// What `forkFsStands` took out of a child, to be let go of with no lock
-/// held.
-const StaleFs = struct { view: ?*kview.View = null, cwd: ?*vfs.Dir = null };
+/// held, and the working directory it gave it instead (`now`: the child
+/// runs once it is one of the processes, and may have ended and given
+/// its own up by the time its parent looks).
+const StaleFs = struct { view: ?*kview.View = null, cwd: ?*vfs.Dir = null, now: ?*vfs.Dir = null };
 
 /// `forkProcess`'s look, as `child` becomes one of the processes, at what
 /// it was given to see the filesystem by: the view and the working
@@ -2797,6 +2818,7 @@ noinline fn forkFsStands(parent: *Process, me: *const thread.Thread, child: *Pro
     if (child.cwd != cwd) {
         stale.cwd = child.cwd;
         child.cwd = vfs.dirs.retain(cwd);
+        stale.now = child.cwd;
     }
     return true;
 }
@@ -2885,12 +2907,17 @@ fn mainOwnLocked(p: *Process) ?*ThreadFs {
 
 /// The view of `p` as others see it (its mounts in `/proc/<pid>/mounts`):
 /// its main thread's, held, which the caller lets go of (`putView`).
-pub fn viewHeldOf(p: *Process) ?*kview.View {
+/// `ended` is told whether `p` has ended and given up what it saw the
+/// filesystem by (`leaveView`; its working directory goes just before):
+/// its view is none then, which is not that of a process without one.
+pub fn viewHeldOf(p: *Process, ended: *bool) ?*kview.View {
     const tree = tree_lock.acquire();
     defer tree_lock.release(tree);
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
-    const v = if (mainOwnLocked(p)) |o| o.view else p.view;
+    const own = mainOwnLocked(p);
+    ended.* = own == null and p.cwd == null;
+    const v = if (own) |o| o.view else p.view;
     if (v) |x| kview.retain(x);
     return v;
 }

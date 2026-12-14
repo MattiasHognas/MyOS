@@ -1499,6 +1499,25 @@ A decision that is changed is changed here too, with the date and why.
       was and names nothing after (VIEW-50); a root above the pivoted
       one (VIEW-56); `getcwd` and `execve` at the moment of another's
       pivot (VIEW-57).
+  - **A process that ends gives up its view before its parent is
+    told** (2026-12-14; `process.leaveView`, in `exit`, as its
+    working directory, its files and a thread's own view go there),
+    as Linux's `exit_task_namespaces` comes before `exit_notify`:
+    with the last view of a mount table the table goes, so once
+    `wait` says a child ended, no mount only it saw is in the way of
+    an `rmdir` or `umount2`. Before, the view went with the
+    process's structure, which goes when its last thread's does, a
+    moment after the `wait` returned: an `rmdir` of what had been a
+    mount point in the child's table said `EBUSY` now and then (one
+    run in four with two CPUs busy). A process that has ended has
+    no mounts in `/proc/<pid>/mountinfo`. (`rmdir` still refuses a
+    mount point of a table that lives, another's too: VIEW-58.)
+    Found with it: `forkProcess` read the child's working directory
+    after the child was started, where a pivot had changed the
+    parent's beside the fork; a child that had ended by then had
+    none, and the kernel stopped (two of five runs of the whole
+    suite as a release build). What the fork gave the child is
+    kept in the fork's own record (`process.StaleFs`).
   - **`pivot_root(".", ".")` makes no mount**: Linux lays the old root
     over the new one, where no path from the root goes into it, until
     `umount2(".", MNT_DETACH)`. A table holds one mount at a path
