@@ -3591,8 +3591,12 @@ seed's 69 packages in `debootstrap`'s order, then `vim-common` and
 `vim-tiny` from the archive (picked for a script that does something
 in the tree: `update-alternatives` for `vi`, `ex`, `view` and the
 rest, and a `prerm` that takes them away again), removed and purged:
-into a tree on the volume and into one on a `tmpfs` mounted for it,
-and then `vim` alone again into the first through a bind of it.
+into a tree on the volume; and, when asked for
+(`MYOS_USERLAND_ROOT=all`, `tests/shell/session-userland-root-more.txt`),
+into one on a `tmpfs` mounted for it, and then `vim` alone again into
+the first through a bind of it. CI has the volume's alone: the other
+two took about a minute and a half of its ReleaseSafe "others" job
+under the emulator.
 
 What it found on MyOS and was mended: `utimensat`, `fchownat` and `fchmodat` of a `tmpfs`'s own directory (`.` as the
 working directory: GNU `tar` under `dpkg-deb -x` sets each directory's
@@ -3606,6 +3610,13 @@ into the `tmpfs` with KVM, and the whole of it (the fetch from the
 host, both trees, vim through the bind, the checks) 13.5 s; under the
 emulator 39.5 s, 55.8 s and 103 s (the `tmpfs` looks through all of
 its names for each, FS-16).
+
+Measured again 2026-12-14 after the `tmpfs` and the bind were made a
+local choice, in Debug with KVM: the 69 packages and vim took 5.6 s
+into the tree on the volume, and the whole (the fetch, the volume's
+tree, its checks and removal) 6.4 s; with `MYOS_USERLAND_ROOT=all` the
+`tmpfs` took 5.3 s and the whole 12.4 s, so the `tmpfs` and the bind
+are 6.0 s of it together.
 
 ### .NET on the installed Debian
 

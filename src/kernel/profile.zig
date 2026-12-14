@@ -18,6 +18,8 @@ const cpu = @import("../arch/x86_64/cpu.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
 const heap = @import("heap.zig");
 const backtrace = @import("debug/backtrace.zig");
+// In place, with no buffer on the stack (`profile_sort.zig`).
+const profile_sort = @import("profile_sort.zig");
 
 pub const enabled = build_options.profile;
 
@@ -74,8 +76,8 @@ pub fn report(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
         }
     }
     const total = names.items.len;
-    std.mem.sort(Name, names.items, {}, struct {
-        fn less(_: void, a: Name, b: Name) bool {
+    profile_sort.sort(Name, names.items, struct {
+        fn less(a: Name, b: Name) bool {
             return a.ptr < b.ptr;
         }
     }.less);
@@ -89,9 +91,10 @@ pub fn report(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
         try counted.append(allocator, .{ .name = names.items[i], .count = j - i });
         i = j;
     }
-    std.mem.sort(Entry, counted.items, {}, struct {
-        fn more(_: void, a: Entry, b: Entry) bool {
-            return a.count > b.count;
+    // Most first; equal counts in the order of their names' addresses.
+    profile_sort.sort(Entry, counted.items, struct {
+        fn more(a: Entry, b: Entry) bool {
+            return a.count > b.count or (a.count == b.count and a.name.ptr < b.name.ptr);
         }
     }.more);
     try out.print(allocator, "# samples {d}\n# count percent function\n", .{total});
@@ -107,7 +110,11 @@ pub fn report(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
         const r: *const Ring = @ptrCast(@alignCast(percpu.get(cpu_index).profile_ring orelse continue));
         for (r.rips[0..@min(r.next, RING)]) |rip| if (rip != 0) try rips.append(allocator, rip);
     }
-    std.mem.sort(u64, rips.items, {}, std.sort.asc(u64));
+    profile_sort.sort(u64, rips.items, struct {
+        fn less(a: u64, b: u64) bool {
+            return a < b;
+        }
+    }.less);
     const Hot = struct { rip: u64, count: usize };
     var hot: std.ArrayList(Hot) = .empty;
     defer hot.deinit(allocator);
@@ -118,9 +125,9 @@ pub fn report(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
         try hot.append(allocator, .{ .rip = rips.items[k], .count = m - k });
         k = m;
     }
-    std.mem.sort(Hot, hot.items, {}, struct {
-        fn more(_: void, a: Hot, b: Hot) bool {
-            return a.count > b.count;
+    profile_sort.sort(Hot, hot.items, struct {
+        fn more(a: Hot, b: Hot) bool {
+            return a.count > b.count or (a.count == b.count and a.rip < b.rip);
         }
     }.more);
     try out.appendSlice(allocator, "# count address\n");

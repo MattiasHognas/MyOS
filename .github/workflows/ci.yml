@@ -387,6 +387,12 @@ jobs:
       - name: Kernel stack frame sizes
         run: zig build check-frames -Doptimize=${{ matrix.optimize }}
 
+      # And of the kernels tools/bench builds (ReleaseSafe, -Dbench), which
+      # the profiler is compiled into; checked as built, not installed.
+      - name: Kernel stack frame sizes (bench kernels)
+        if: matrix.optimize == 'ReleaseSafe'
+        run: zig build check-frames -Doptimize=ReleaseSafe -Dbench=true
+
       - name: Syscall dispatch is direct in the normal kernel
         run: zig build check-dispatch -Doptimize=${{ matrix.optimize }}
 
