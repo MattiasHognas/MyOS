@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What is left before the stop: a use-after-free in the walk from a held directory, `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (FS-137, VIEW-49, PROG-46, MEM-14)
+- What is left before the stop: `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (VIEW-49, PROG-46, MEM-14)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
@@ -301,7 +301,7 @@ Next free id: FS-159
     record of an open file goes by the directory it was found in and its
     name ([decisions](decisions.md), [architecture](architecture.md#subsystems)).
     The rest is split into tasks, each a pull request of its own that
-    leaves every test passing: FS-122, FS-135, FS-136, FS-137, FS-150 and
+    leaves every test passing: FS-122, FS-135, FS-136, FS-150 and
     FS-113.
   - *Done when*: no call asks a filesystem by a path after its walk,
     the names' benchmarks are measured before and after,
@@ -385,26 +385,6 @@ Next free id: FS-159
   (`image_cases.heldObjects`), and `vfat_tree_walk` and
   `erofs_tree_walk`, 1.5% and 4.5% slower since the walk by the object
   for the try that is not made, are no slower than 9729d97's.
-- [ ] **FS-137 A walk's cell of a held directory's bits outlives the
-  hold**: a walk from a held directory takes a pointer to the cell the
-  directory's permission bits are kept in (`vfs.From.attrs`, into the
-  `Dir`), read and written by a checked walk (`cellOf`, `keepAttrs`),
-  but the path is made while the directory is held (the process's
-  `files_lock` for the working directory, the open file for a
-  descriptor's: `syscall.Path.givenOf` with `heldGiven`, and `plainOf`
-  with `fromHeld`, which set `Walking.from`) and walked after the hold is
-  let go: another thread of the process that changes the working
-  directory or closes the descriptor meanwhile frees the `Dir`
-  (`dirs.release`), and the walk reads and writes freed memory. Found
-  by reading, 2026-12-14; the walk by the object holds the directory
-  for as long as it walks (`syscall.heldWalk`). Either the walk by the
-  text holds the directory too (a count up and down for every relative
-  path), or the cell is not the object's. Where: `syscall.zig`
-  (`Path.givenOf`, `heldGiven`, `fromHeld`, `Walking`), `vfs.zig`
-  (`From`, `Above`). *Done when*: a
-  checked walk from a directory whose last holder lets go beside it
-  touches nothing freed, with a host test that frees it between the two
-  (`walk_test.zig`).
 - [ ] **FS-150 An `open` of a whole path costs what it did before the
   walk by the object**: measured against 9729d97's tree (2026-12-14,
   [development](development.md)), `native_lookup` is 2% slower with

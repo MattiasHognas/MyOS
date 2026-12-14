@@ -22,6 +22,10 @@
 //!   path and from it as their working directory: a walk that no change
 //!   ran beside is decided by what the directory has, every walk by what
 //!   it had before a change or has after it.
+//! - The working directory changed, and a directory opened and closed,
+//!   by one thread while threads that are user 1000 walk from them: a
+//!   walk is decided by the bits of the directory it began at, which
+//!   its process may have let go of meanwhile, never by another's.
 //! - `execve` needs an execute bit for the caller, and user 0 one of the
 //!   three; `truncate` writing; `utimensat` the owner for times named and
 //!   writing for the time now.
@@ -288,6 +292,7 @@ pub fn main() noreturn {
     run(byGroups);
     run(search);
     run(searchWhileChanged);
+    run(searchWhileLeft);
     run(makeAndRemove);
     run(sticky);
     run(execute);
@@ -571,6 +576,115 @@ fn searchWhileChanged() noreturn {
     _ = lib.close(fd);
     expect(bad == 0, bad);
     const walked = gate_bad.load(.seq_cst);
+    expect(walked == 0, walked);
+    lib.exit(0);
+}
+
+/// How often the working directory is changed and a directory opened
+/// and closed beside the walks of `searchWhileLeft`.
+const LEFT_ROUNDS = 3000;
+/// The number the directory opened in turn has (the lowest free one,
+/// each time: the walking threads open nothing).
+var left_fd: std.atomic.Value(u64) = .init(0);
+/// How often each walking thread was refused, and found nothing.
+var left_refused: [WALKERS]std.atomic.Value(u64) = @splat(.init(0));
+var left_missing: [WALKERS]std.atomic.Value(u64) = @splat(.init(0));
+var left_bad: std.atomic.Value(u64) = .init(0);
+var left_stop: std.atomic.Value(bool) = .init(false);
+
+fn leavingThread(n: usize) callconv(.c) u32 {
+    if (lib.syscall(Sys.setresgid, 100, 100, 100) != 0 or lib.syscall(Sys.setresuid, 1000, 1000, 1000) != 0) {
+        _ = left_bad.cmpxchgStrong(0, 251, .seq_cst, .seq_cst);
+        return 0;
+    }
+    const ENOENT = lib.err(.NOENT);
+    while (!left_stop.load(.seq_cst)) {
+        // From the working directory, then from the descriptor: `x` is
+        // in the closed directory alone, so it is never found.
+        const by_cwd = statOf("x");
+        const by_fd = lib.syscall6(Sys.faccessat, left_fd.load(.seq_cst), @intFromPtr("x"), 0, 0, 0, 0);
+        if (by_cwd == 0 or by_fd == 0) {
+            _ = left_bad.cmpxchgStrong(0, 252, .seq_cst, .seq_cst);
+            return 0;
+        }
+        if (by_cwd != EACCES and by_cwd != ENOENT) {
+            _ = left_bad.cmpxchgStrong(0, 253, .seq_cst, .seq_cst);
+            return 0;
+        }
+        const count = if (by_cwd == EACCES) &left_refused[n] else &left_missing[n];
+        _ = count.fetchAdd(1, .seq_cst);
+    }
+    return 0;
+}
+
+/// The working directory changed, and a directory opened and closed,
+/// by one thread while threads that are user 1000 walk from them: a
+/// walk begins at a directory its process may have let go of by the
+/// time it searches it, and is decided by that directory's bits all the
+/// same, never by what is kept of another. Of three directories one is
+/// closed to user 1000, and that one alone has the name the threads
+/// ask for.
+fn searchWhileLeft() noreturn {
+    dir(at("left"), 0, 0, 0o755, 254);
+    dir(at("left/closed"), 0, 0, 0o700, 254);
+    file(at("left/closed/x"), 0, 0, 0o644, 254);
+    dir(at("left/b"), 0, 0, 0o755, 254);
+    dir(at("left/c"), 0, 0, 0o755, 254);
+    var names: [3][192:0]u8 = undefined;
+    for ([_][]const u8{ "left/closed", "left/b", "left/c" }, &names) |name, *to| {
+        const whole = std.mem.span(at(name));
+        @memcpy(to[0..whole.len], whole);
+        to[whole.len] = 0;
+    }
+    is(lib.syscall(Sys.chdir, @intFromPtr(&names[0]), 0, 0), 0, 254);
+    const first = open(@ptrCast(&names[0]), O.RDONLY | O.DIRECTORY);
+    expect(!lib.isError(first), 254);
+    left_fd.store(first, .seq_cst);
+
+    var tids: [WALKERS]std.atomic.Value(u32) = @splat(.init(1));
+    for (&tids, 0..) |*tid, n| {
+        const stack = lib.mmap(0, STACK_SIZE, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.STACK);
+        expect(!lib.isError(stack), 254);
+        const top: [*]u64 = @ptrFromInt(stack + STACK_SIZE);
+        (top - 1)[0] = @intFromPtr(&leavingThread);
+        (top - 2)[0] = n;
+        const flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID;
+        expect(!lib.isError(perms_clone_raw(flags, @intFromPtr(top - 2), 0, @intFromPtr(tid), 0)), 254);
+    }
+
+    // Each directory in turn the working directory, and the one after
+    // it open at the descriptor: what the one before was held by is let
+    // go of with every call.
+    var bad: u64 = 0;
+    var fd = first;
+    var round: usize = 0;
+    while (round < LEFT_ROUNDS and bad == 0 and left_bad.load(.seq_cst) == 0) : (round += 1) {
+        if (lib.syscall(Sys.chdir, @intFromPtr(&names[round % 3]), 0, 0) != 0) bad = 254;
+        if (lib.close(fd) != 0) bad = 254;
+        fd = open(@ptrCast(&names[(round + 1) % 3]), O.RDONLY | O.DIRECTORY);
+        if (fd != first) bad = 254;
+    }
+    // Every thread has walked from the closed directory and from an
+    // open one before the end.
+    for ([_]usize{ 0, 1 }) |which| {
+        if (bad != 0 or lib.syscall(Sys.chdir, @intFromPtr(&names[which]), 0, 0) != 0) break;
+        const counts = if (which == 0) &left_refused else &left_missing;
+        var before: [WALKERS]u64 = undefined;
+        for (counts, &before) |*c, *b| b.* = c.load(.seq_cst);
+        while (left_bad.load(.seq_cst) == 0) {
+            var all = true;
+            for (counts, before) |*c, b| all = all and c.load(.seq_cst) > b;
+            if (all) break;
+            lib.yield();
+        }
+    }
+    left_stop.store(true, .seq_cst);
+    for (&tids) |*tid| {
+        while (tid.load(.acquire) != 0) _ = lib.syscall6(Sys.futex, @intFromPtr(tid), abi.FUTEX.WAIT, 1, 0, 0, 0);
+    }
+    if (!lib.isError(fd)) _ = lib.close(fd);
+    expect(bad == 0, bad);
+    const walked = left_bad.load(.seq_cst);
     expect(walked == 0, walked);
     lib.exit(0);
 }

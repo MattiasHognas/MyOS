@@ -917,9 +917,12 @@ over a 32 MiB file, then `fsync`, per write), `fsync_append` (512 bytes
 appended and `fsync`ed, 128 times: a database's log), `create`, `stat` and
 `unlink` (2000 files of 1 KiB in one directory), `lookup` (`stat` of
 random names in a directory of 10 000), `tree_walk` (`getdents64` and
-`stat` of each of the 4368 entries of a tree three deep, per entry) and
+`stat` of each of the 4368 entries of a tree three deep, per entry),
 `stat_up` (`stat("../x")` from an open directory of that tree, 4096
-times: a path that leaves the directory it is given from). The
+times: a path that leaves the directory it is given from) and
+`stat_cwd` (`stat("x")` of the names in the working directory, a
+directory of that tree: a path walked from the working directory; with
+2 and 4 copies the threads share that directory). The
 `_cold` ones are measured after the volume was unmounted and mounted
 again, which drops its cached pages on both kernels (MyOS has no
 `drop_caches`); the others with the files cached. With 2 and 4 copies
@@ -2755,6 +2758,138 @@ under one. `Above.of` (544 to 656), `From.of` (48 to 96) and
 `Path.heldGiven` (1360 to 1376) have returned before the walk begins.
 The in-kernel suite's peaks are unchanged (11320, 11896 while
 growing); the highest of the boots that install Debian is 11280.
+
+A walk that starts at a held directory has nothing of the directory's
+object but values (2026-12-14; [decisions](decisions.md#storage)). The
+walk's start had a pointer to the cell in the object that keeps the
+directory's permission bits, and a path is walked after its caller let
+the directory go: a thread that changed the working directory or
+closed the descriptor beside the walk freed the object under it. A
+host test shows it with an allocator that keeps the freed object as it
+is and puts words in its cell: the tree before lets user 2 into a
+directory of mode 0700 by what the freed memory says, and writes what
+it asked to the freed object (`walk_test.zig`, "a walk by the text
+reads and writes nothing of the object it started from"). The start
+now has the cell's two words, read while the caller has the object,
+and what a walk asked is written to the cell by the caller when the
+walk is over, with the directory taken again, if what it then has is
+an object of the same directory.
+
+It is reached from ring 3: `/test/perms` has one thread change the
+working directory among three directories, and open and close them in
+turn at one descriptor, while three threads that are user 1000 ask for
+a name that is in the one of the three they may not search, from the
+working directory and from the descriptor (3000 rounds a run of the
+program, which the suite runs seven times). On the tree before, of
+three runs of the in-kernel suite under KVM one passed, one ended in
+the heap's panic (`freed memory at ... was written to (0x4 at offset
+64 of a 384-byte block)`: the walk keeping what it asked in a freed
+object) and one with user 1000 finding the name (the bits of another
+directory, read from memory that was the closed one's object). With
+the change three runs passed.
+
+`tools/bench` has `stat_cwd` for it: no line measured a path from the
+working directory (`tree_walk`'s names go by the directory's object,
+which the open file holds, and `stat_up` starts at the directory
+above, which has no cell). Measured with the local build of `bench.zig`
+described above (user 0 and `setfsuid(1000)` in turn, twice a boot):
+the tree before (9773207) and the change, built beside each other,
+eight boots of each taken in turn (`run.sh --myos-only`, these
+benchmarks alone, 4 CPUs under KVM on cores of their own; other work
+on the machine's other cores, load 2 to 3). Median ns of the sixteen
+medians, with the lowest and highest:
+
+| Benchmark | Copies | User | Before | After | Change |
+|---|---|---|---|---|---|
+| `erofs_stat_cwd` | 1 | 0 | 275 (274–276) | 278 (276–279) | +0.9% |
+| `erofs_stat_cwd` | 2 | 0 | 305 (302–306) | 310 (308–314) | +1.5% |
+| `erofs_stat_cwd` | 4 | 0 | 553 (470–723) | 592 (496–724) | +6.9% |
+| `erofs_stat_cwd` | 1 | 1000 | 294 (293–296) | 290 (289–292) | -1.5% |
+| `erofs_stat_cwd` | 2 | 1000 | 323 (321–326) | 321 (319–325) | -0.5% |
+| `erofs_stat_cwd` | 4 | 1000 | 477 (433–531) | 530 (471–686) | +11.1% |
+| `native_lookup` | 1 | 0 | 382 (377–392) | 381 (375–385) | -0.1% |
+| `native_lookup` | 4 | 0 | 388 (387–390) | 388 (386–389) | -0.2% |
+| `native_lookup` | 1 | 1000 | 437 (435–439) | 434 (431–438) | -0.7% |
+| `native_lookup` | 4 | 1000 | 446 (445–448) | 443 (441–445) | -0.8% |
+| `native_stat` | 1 | 0 | 351 (348–356) | 353 (351–356) | +0.5% |
+| `native_stat` | 4 | 0 | 388 (383–393) | 391 (385–394) | +0.7% |
+| `native_stat` | 1 | 1000 | 409 (406–414) | 410 (408–414) | +0.2% |
+| `native_stat` | 4 | 1000 | 448 (443–449) | 445 (443–448) | -0.6% |
+| `native_stat_cwd` | 1 | 0 | 250 (249–252) | 261 (258–263) | +4.5% |
+| `native_stat_cwd` | 2 | 0 | 272 (270–276) | 284 (282–285) | +4.6% |
+| `native_stat_cwd` | 4 | 0 | 316 (315–319) | 325 (324–326) | +2.8% |
+| `native_stat_cwd` | 1 | 1000 | 270 (269–273) | 274 (270–276) | +1.7% |
+| `native_stat_cwd` | 2 | 1000 | 293 (291–295) | 299 (294–301) | +2.2% |
+| `native_stat_cwd` | 4 | 1000 | 331 (330–334) | 334 (333–336) | +0.8% |
+| `native_stat_up` | 1 | 0 | 288 (287–291) | 300 (297–309) | +4.2% |
+| `native_stat_up` | 1 | 1000 | 320 (319–323) | 332 (328–341) | +3.7% |
+| `native_tree_walk` | 1 | 0 | 333 (330–338) | 330 (326–333) | -1.1% |
+| `native_tree_walk` | 1 | 1000 | 373 (369–376) | 370 (367–374) | -1.0% |
+| `overlay_stat_cwd` | 1 | 0 | 282 (277–284) | 285 (282–287) | +1.0% |
+| `overlay_stat_cwd` | 2 | 0 | 312 (309–315) | 316 (313–320) | +1.5% |
+| `overlay_stat_cwd` | 4 | 0 | 495 (470–540) | 544 (497–582) | +10.0% |
+| `overlay_stat_cwd` | 1 | 1000 | 302 (294–303) | 297 (295–299) | -1.6% |
+| `overlay_stat_cwd` | 2 | 1000 | 329 (328–334) | 330 (326–332) | +0.3% |
+| `overlay_stat_cwd` | 4 | 1000 | 454 (435–484) | 489 (454–548) | +7.6% |
+| `overlay_tree_walk` | 1 | 0 | 424 (421–430) | 424 (422–429) | -0.2% |
+| `overlay_tree_walk` | 1 | 1000 | 489 (486–495) | 488 (486–491) | -0.1% |
+| `vfat_stat_cwd` | 1 | 0 | 430 (428–432) | 433 (430–435) | +0.8% |
+| `vfat_stat_cwd` | 2 | 0 | 849 (804–959) | 838 (744–905) | -1.3% |
+| `vfat_stat_cwd` | 4 | 0 | 5326 (5230–5354) | 5341 (5278–5411) | +0.3% |
+| `vfat_stat_cwd` | 1 | 1000 | 448 (446–452) | 454 (452–456) | +1.3% |
+| `vfat_stat_cwd` | 2 | 1000 | 820 (754–917) | 774 (696–886) | -5.6% |
+| `vfat_stat_cwd` | 4 | 1000 | 5329 (5260–5399) | 5341 (5287–5384) | +0.2% |
+
+A `stat` from the working directory on EROFS and through the overlay
+is where it was with one and two copies (3 to 5 ns slower as user 0,
+between 5 ns sooner and 1 slower as user 1000: what the boots differ by); with
+four copies their boots spread by a half in both trees (470 to 724)
+and say nothing. On myfs it is 11 ns slower as user 0 with one and two
+copies and 9 with four, 3 to 6 as user 1000, and `native_stat_up` 12.
+The three run the same instructions of the VFS and the system call
+layer for such a path, and only the one moved, so I take it for where
+the code lies, which these lines have shown twice before (above); I
+cannot show that it is nothing else. A third tree, the change with the
+cell left unread (as user 0 it runs what the change runs, less four
+loads), booted in turn with the two, six boots: `native_stat_cwd` 251
+/ 262 / 262 with one copy (before / the change / that tree), 273 / 285
+/ 285 with two, 316 / 324 / 324 with four, `native_stat_up` 288 / 300
+/ 299, `erofs_stat_cwd` 275 / 276 / 272. That tree as user 1000 is
+what the cell is worth: 270 → 328 on myfs, 295 → 582 on EROFS, 302 →
+459 through the overlay, and 332 → 734 on myfs with four copies.
+
+The first fix I measured held the directory for the walk instead (a
+count up in the object while the path is made, down when the walk is
+over). The same eight boots a tree: `native_stat_cwd` as user 0 251 →
+266 with one copy, 272 → 305 with two and 317 → 396 with four (as
+user 1000 273 → 279, 295 → 317, 333 → 390); `erofs_stat_cwd` 306 →
+338 and `overlay_stat_cwd` 313 → 345 with two. One thread pays a few
+ns; with more, every path from that directory writes one line, and
+so would every process that has the directory as its working
+directory after a `fork`, which until now wrote nothing they share.
+Holding only for a caller whose walk is checked was no better (five
+boots: 260 → 268 as user 0, who then holds nothing, and 280 → 288 as
+user 1000; holding always, in the same boots, 263 and 280): asking
+whether the caller is checked costs what the count does. The other way
+without a pointer, the directory's own entry in the cache of names as
+for `..`, measured for the walk by the text alone (five boots):
+`native_stat_cwd` as user 1000 280 → 297, a look in the cache for
+every relative path, user 0 as before; and a directory the tree of
+held directories does not know keeps nothing at all
+(`erofs_stat_cwd` as user 1000 299 → 576, FS-158).
+
+Stack, Debug frames against the tree before: `From` is 56 bytes still
+(checked when the kernel is built), and `Walk`, `Walked` and the system
+call layer's `Walking` are as they were; so is every frame under a
+walk (`walk`, `walkGiven`, `Walker.next`, `GivenWalker.next`,
+`searchable`, `Path.fromWalk`, `fromWalkInto`, `Walking.walk`,
+`walkGiven`, `Path.heldGiven`, `fromHeld`). `cellSays` is 48 bytes
+more (256 to 304) and `keepAttrs` 16 less (456 to 440), both called
+by `searchable` before and after it asks a filesystem, never under
+one; `From.of` 32 more (96 to 128), returned before the walk begins.
+New: `atHeld` 88, `From.words` 48, `Cell.raw` 208, and after the walk
+`Walking.over` 16, `Walking.keepStart` 144 and `From.keep` 80. The
+in-kernel suite's peaks are unchanged (11320, 11896 while growing).
 
 The filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`) with
 handles that last, a name found by the directory's handle, and `/dev`

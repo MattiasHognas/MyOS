@@ -582,7 +582,7 @@ fn walkFrom(d: *const dirs.Dir, base: []const u8, rest: []const u8, w: *vfs.Walk
 fn walkRead(d: *const dirs.Dir, base: []const u8, seen: u64, rest: []const u8, w: *vfs.Walked) ![]const u8 {
     var buf: [1024]u8 = undefined;
     const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ if (base.len == 1) "" else base, rest });
-    const from: vfs.From = .of(d, base.len, seen);
+    var from: vfs.From = .of(d, base.len, seen);
     return vfs.walk(&walk_out, &walk_scratch, path, true, null, w, false, &from);
 }
 

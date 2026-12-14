@@ -33,6 +33,16 @@
 //! the old block waits with the object until it goes (blocks double, so
 //! they are less than twice the last one together), so a reader that
 //! reads a block just replaced reads memory that is still the object's.
+//! All of this is read while the caller has the object (its process's
+//! lock for a working directory, the open file of a descriptor's), and
+//! nothing of the object is read or written once the caller has let it
+//! go: the path is walked after that, when another thread may have let
+//! go of the directory for the last time. What the walk needs of the
+//! object goes with it as values (`vfs.From`): its place, and the two
+//! words its cell of permission bits holds (`Dir.attrs`); what a walk
+//! asked of the directory's bits is written to the cell by its caller,
+//! once it has the directory again (`vfs.From.keep`). So a relative
+//! path writes nothing to the object but that, once for a directory.
 //!
 //! **A directory's move, announced** (`moveBegin`, `moveEnd`). The text
 //! is rewritten after the filesystem made the change, so between the two
@@ -388,6 +398,9 @@ pub const Dir = struct {
     /// Its permission bits and owner, as a checked walk that began at it
     /// last read them (`dirattrs.zig`: such a walk comes to it by no
     /// name, so no entry of the cache of names keeps them).
+    /// Read into a walk's start while the caller has the object, and
+    /// written by the caller after the walk (`vfs.From.of`, `keep`): a
+    /// walk has no pointer to it.
     attrs: dirattrs.Cell = .{},
     /// Whether a mount lies below it, as the VFS last found out by its
     /// path, with what that answer is good for (`vfs.heldClear`: this

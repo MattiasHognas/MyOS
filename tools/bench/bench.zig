@@ -1481,11 +1481,30 @@ fn opStatUp(_: usize, _: usize) ?u64 {
     return ops;
 }
 
+/// `stat("x")` of the names in the working directory, a directory of
+/// the tree, in turn: a path walked by its text from the working
+/// directory. With several copies the threads have the one working
+/// directory (it is left there: the caller goes back to the root).
+fn opStatCwd(_: usize, _: usize) ?u64 {
+    var dir_buf: [128]u8 = undefined;
+    if (!ok(linux.chdir(fsPath(&dir_buf, "tree/D00/E00", .{})))) return null;
+    var buf: [16]u8 = undefined;
+    var ops: u64 = 0;
+    while (ops < LOOKUP_OPS) : (ops += 1) {
+        const path = (std.mem.printSentinel(&buf, "F{d:0>2}", .{ops % TREE_FAN}, 0) catch unreachable).ptr;
+        const t0 = rdtsc();
+        _ = fsStat(linux.AT.FDCWD, path, null) orelse return null;
+        tailFrom(t0);
+        if (ops % 256 == 255 and pastDeadline()) return ops + 1;
+    }
+    return ops;
+}
+
 /// The names of the storage benchmarks, without the volume's label.
 const fs_names = [_][]const u8{
     "seq_write", "seq_read", "seq_read_cold", "rand_read",   "rand_read_cold", "rand_write",     "rand_write_cold", "fsync_append",
     "create",    "stat",     "unlink",        "lookup",      "lookup_cold",    "tree_walk_cold", "tree_walk",       "rename",
-    "link",      "ls_bin",   "ls_lib",        "ls_bin_cold", "ls_lib_cold",    "stat_up",
+    "link",      "ls_bin",   "ls_lib",        "ls_bin_cold", "ls_lib_cold",    "stat_up",        "stat_cwd",
 };
 
 /// Whether any benchmark of `label` is selected.
@@ -1581,6 +1600,9 @@ fn storageSet(cpus: usize) void {
     fsBench("tree_walk_cold", 1, prepTreeCold, opWalk);
     fsBench("tree_walk", 1, prepTree, opWalk);
     fsBench("stat_up", 1, prepTree, opStatUp);
+    i = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("stat_cwd", c, prepTree, opStatCwd);
+    _ = linux.chdir("/");
 }
 
 // An overlay: a writable filesystem laid over a read-only one.
@@ -1635,6 +1657,9 @@ fn runOverlay(cpus: usize) void {
     i = 0;
     while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("lookup", c, prepBig, opLookup);
     fsBench("tree_walk", 1, prepTree, opWalk);
+    i = 0;
+    while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("stat_cwd", c, prepTree, opStatCwd);
+    _ = linux.chdir("/");
     i = 0;
     while (fsCopies(cpus, i)) |c| : (i += 1) {
         fsBench("ls_bin", c, prepLsBin, opLsBin);
