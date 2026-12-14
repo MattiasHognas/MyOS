@@ -313,6 +313,11 @@ pub const Process = struct {
     refs: u32 = 0,
     /// Exit status, once the process has exited.
     exit_code: ?u64 = null,
+    /// It has ended and was waited for (`wait4`, `waitid`, `reap`): there is
+    /// no such process any more to those that ask by its ID through `/proc`,
+    /// though this is kept until its last reference is given up. Under the
+    /// tree lock.
+    collected: bool = false,
     /// Threads waiting in `wait` for the process to exit.
     exited: WaitQueue = .{},
     /// The process that started this one (or adopted it), if any. Always a
@@ -690,6 +695,23 @@ pub fn findRetained(pid: u64) ?*Process {
     return null;
 }
 
+/// As `findRetained`, for `/proc`: null too for a process that has ended
+/// and was waited for, which is still here while something holds it (a
+/// pidfd, a thread of it on its way out). Linux has no `/proc/<pid>` once
+/// `wait` has returned.
+pub fn findShown(pid: u64) ?*Process {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p.pid != pid) continue;
+        if (p.collected) return null;
+        p.refs += 1;
+        return p;
+    }
+    return null;
+}
+
 /// The process with ID `pid`, or null. Tree lock held.
 pub fn byPidLocked(pid: u64) ?*Process {
     var q = all_processes;
@@ -706,7 +728,7 @@ pub fn pidAfter(prev: u64) ?u64 {
     var best: ?u64 = null;
     var q = all_processes;
     while (q) |p| : (q = p.all_next) {
-        if (p.pid > prev and (best == null or p.pid < best.?)) best = p.pid;
+        if (!p.collected and p.pid > prev and (best == null or p.pid < best.?)) best = p.pid;
     }
     return best;
 }
@@ -1071,6 +1093,7 @@ pub fn exit(code: u64) noreturn {
     var gone = reparentChildren(p);
     releaseDescendant(p.parent);
     p.exit_code = code;
+    if (p.parent == null) p.collected = true; // nobody is to wait for it
     p.vfork_pending = false;
     // The last of the terminal's foreground group: the terminal has none
     // now, until a shell gives it to another.
@@ -1933,6 +1956,7 @@ pub fn reap(child: *Process) void {
         if (child.exit_code == null) break :blk false;
         if (child.parent == null) break :blk false;
         unlinkChild(child);
+        child.collected = true;
         setParentLocked(child, null);
         break :blk true;
     };
@@ -1997,6 +2021,7 @@ pub fn waitChild(pid: i64, how: WaitFor) WaitResult {
                         } };
                     }
                     unlinkChild(child);
+                    child.collected = true;
                     setParentLocked(child, null);
                     // What it used, and what its children did, is ours now.
                     me.children_run_cycles += child.dead_run_cycles + child.children_run_cycles;

@@ -121,7 +121,7 @@ fn caller() ?*proc.Process {
 /// Whether the process `pid` is there (the caller's own always is).
 fn exists(me: *proc.Process, pid: u64) bool {
     if (pid == me.pid) return true;
-    const other = proc.findRetained(pid) orelse return false;
+    const other = proc.findShown(pid) orelse return false;
     proc.release(other);
     return true;
 }
@@ -315,7 +315,7 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
 
 /// Whether the process `pid` has the thread `tid`.
 fn hasThread(me: *proc.Process, pid: u64, tid: u64) bool {
-    const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return false;
+    const p = if (pid == me.pid) me else proc.findShown(pid) orelse return false;
     defer if (p != me) proc.release(p);
     return proc.hasThread(p, tid);
 }
@@ -440,7 +440,7 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
 /// `task_dump_owner` has it.
 fn owner(pid: u64, out: *vfs.Meta) void {
     const me = caller() orelse return;
-    const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return;
+    const p = if (pid == me.pid) me else proc.findShown(pid) orelse return;
     defer if (p != me) proc.release(p);
     if (p.dumpable.load(.acquire) != 1) {
         out.uid = 0;
@@ -484,7 +484,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
                     return entry(ctx, dir, name, name_buf);
                 },
                 .task => {
-                    const t = if (p.pid == me.pid) me else proc.findRetained(p.pid) orelse return null;
+                    const t = if (p.pid == me.pid) me else proc.findShown(p.pid) orelse return null;
                     defer if (t != me) proc.release(t);
                     const tid = proc.tidAfter(t, cookie.*) orelse return null;
                     if (tid > core.MAX_ID) return null;

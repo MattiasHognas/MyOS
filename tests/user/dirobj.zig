@@ -472,11 +472,15 @@ fn procHeld() void {
     expect(statAt(CWD, "comm", 0) != null and statAt(CWD, "../../stat", 0) != null, 238);
     expect(chdir("/") == 0, 238);
 
-    // The child ends and is waited for.
+    // The child ends and is waited for. A pidfd keeps the kernel's own
+    // record of it past that: `/proc` must not show it by that.
+    const held = lib.syscall(Sys.pidfd_open, child, 0, 0);
+    expect(!lib.isError(held), 239);
     _ = lib.close(@intCast(gate[1]));
     expect(waitFor(child) == 0, 239);
     expect(statErrAt(pfd, "stat") == lib.err(.NOENT) and statErrAt(tfd, "comm") == lib.err(.NOENT), 240);
     expect(statErrAt(pfd, "task") == lib.err(.NOENT), 240);
+    expect(statErr(pdir.ptr) == lib.err(.NOENT), 244);
     expect(std.mem.eql(u8, listing(pfd), "<E>") and list_err == lib.err(.NOENT), 241);
     expect(std.mem.eql(u8, listing(tfd), "<E>") and list_err == lib.err(.NOENT), 241);
     // Another process, made after: not the one its directory was of.
@@ -487,6 +491,7 @@ fn procHeld() void {
     expect(waitFor(after) == 0, 242);
     expect((statAt(pfd, "..", 0) orelse fail(243)).ino == proc_ino, 243);
     expect(statAt(pfd, "../self/stat", 0) != null, 243);
+    _ = lib.close(held);
     _ = lib.close(tfd);
     _ = lib.close(pfd);
 }
