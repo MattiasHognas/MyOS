@@ -1189,7 +1189,8 @@ pub const Fs = struct {
     create: ?*const fn (ctx: *anyopaque, at: *const Name) ChangeError!Node = null,
     /// `create` of a file with its mode and owner (`Made`), in the same
     /// change, as Linux makes an inode: setting them after would be one
-    /// or two changes more. Null: `createAs` makes the file, then sets them.
+    /// or two changes more. Null: `createAs` makes the file, then sets them
+    /// through its node.
     create_as: ?*const fn (ctx: *anyopaque, at: *const Name, as: *const Made) ChangeError!Node = null,
     /// A file's handle (`What.handle`) is its inode number (`Node.ino`):
     /// the name `create` made is kept in the cache of names at once, as
@@ -4737,22 +4738,27 @@ pub const Made = struct {
 
 /// `createWalked` of a file made with mode and owner `as`: in one change
 /// where the filesystem can (`create_as`); else made, then given them
-/// (an owner of 0:0 is what every filesystem here gives a new file).
-/// Never applied to a file that was there already (`error.Exists`).
-/// `error.Stale` as `createWalked`.
+/// through its node (an owner of 0:0 is what every filesystem here gives
+/// a new file). Never applied to a file that was there already
+/// (`error.Exists`). `error.Stale` as `createWalked`.
 pub fn createAs(path: []const u8, walked: ?*const Walked, as: Made) ChangeError!Node {
     var as_given = false;
-    var node = try settle(createOnce, .{ path, walked, &as, &as_given }, walked == null);
-    if (!as_given) madeAs(path, &node, &as);
-    return node;
+    // (The answer is kept as the one value it is returned as: this frame
+    // is on the stack while the filesystem makes the file.)
+    const made = settle(createOnce, .{ path, walked, &as, &as_given }, walked == null);
+    if (!as_given) if (made) |*node| madeAs(node, &as) else |_| {};
+    return made;
 }
 
-/// For `createAs`: the new file `node` at `path` given its mode and
-/// owner after it was made. A frame of its own, not on the stack while
-/// the file is made.
-noinline fn madeAs(path: []const u8, node: *Node, as: *const Made) void {
+/// For `createAs`: the new file `node` given its mode and owner after it
+/// was made, both through the node, as `fchmod` and `fchown` give them:
+/// no path is walked a second time, and the change is a file's, so what
+/// is kept of directories' bits stays right (`dirattrs.zig`; by its path
+/// it would count as one that may be a directory's, `attrsChange`). A
+/// frame of its own, not on the stack while the file is made.
+noinline fn madeAs(node: *const Node, as: *const Made) void {
     setNodeMode(node, as.mode) catch {};
-    if (as.uid != 0 or as.gid != 0) setOwner(path, as.uid, as.gid) catch {};
+    if (as.uid != 0 or as.gid != 0) setNodeOwner(node, as.uid, as.gid, false) catch {};
 }
 
 /// One try of `createWalked` or `createAs`: with `as`, and the

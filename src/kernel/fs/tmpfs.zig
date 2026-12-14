@@ -226,6 +226,7 @@ fn fsOf(in: *Instance) vfs.Fs {
         .is_dir = isDirectory,
         .next = next,
         .create = create,
+        .create_as = createAs,
         .mkdir = mkdir,
         .unlink = unlink,
         .rmdir = rmdir,
@@ -380,6 +381,16 @@ fn done(path: []u8) void {
 }
 
 fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
+    return createWith(ctx, at, null);
+}
+
+/// `create` with the mode and owner the file is to have, under the one
+/// hold of the lock (`vfs.Fs.create_as`).
+fn createAs(ctx: *anyopaque, at: *const vfs.Name, as: *const vfs.Made) vfs.ChangeError!vfs.Node {
+    return createWith(ctx, at, as);
+}
+
+inline fn createWith(ctx: *anyopaque, at: *const vfs.Name, as: ?*const vfs.Made) vfs.ChangeError!vfs.Node {
     const in = instance(ctx);
     const held = in.lock.acquire();
     defer in.lock.release(held);
@@ -387,6 +398,11 @@ fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     defer done(path);
     if (!in.room() and in.fs.info(path) == null) return error.NoSpace;
     const f = in.fs.create(path) catch |e| return toVfs(e);
+    if (as) |a| {
+        f.mode = a.mode & 0o7777;
+        f.uid = a.uid;
+        f.gid = a.gid;
+    }
     const t = now();
     f.atime = t;
     f.mtime = t;

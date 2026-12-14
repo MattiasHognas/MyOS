@@ -580,7 +580,14 @@ A decision that is changed is changed here too, with the date and why.
   uses are kept out of the map's hands until it is on the medium
   ([filesystem](filesystem.md#committing-and-recovering)). A file is
   made with its mode and owner in the same change (`vfs.Fs.create_as`),
-  as Linux makes an inode with them. Changes in parallel, and readers of
+  as Linux makes an inode with them; since 2026-12-14 a filesystem laid
+  over it hands the two on, and the filesystem in memory makes a file
+  so too. Where a filesystem cannot (FAT32, `/dev`), they are given
+  through the new file's node, as `fchmod` and `fchown` give them,
+  never by its path: by the path the owner was a second walk, and a
+  change that counted as one of a directory's bits, after which every
+  checked walk on the machine asked each directory again
+  ([development](development.md#permissions)). Changes in parallel, and readers of
   the tree with no lock as Linux's RCU-walk, are a task (FS-106). FAT32
   still holds its volume's lock across a page filled from the disk (a
   task).

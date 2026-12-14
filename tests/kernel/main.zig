@@ -4436,6 +4436,14 @@ fn walkedMeta() TestError!void {
     try expectChecks("walked meta", myfs_cases.onThread(walk_cases.walkedMeta));
 }
 
+/// A file made with its mode and owner in `/tmp` has them, and leaves
+/// what is kept of directories' bits right (`walk_cases.madeOwned`).
+fn madeOwned() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("a file made with its owner", myfs_cases.onThread(walk_cases.madeOwned));
+}
+
 /// An open directory and a working directory as objects, and the links
 /// of `/proc` that lead to one (`/test/dirobj`): on `/tmp`, then on a
 /// myfs volume and on an overlay over it (`image_cases.dirObjects`), on
@@ -5834,6 +5842,7 @@ fn runCases() noreturn {
         .{ .name = "path walk: a filesystem mounted and unmounted under walks on several CPUs is never called once it is unmounted", .func = pathWalkMounts },
         .{ .name = "held directories: renamed and removed under readers on several CPUs, each reads a path it had", .func = heldDirectories },
         .{ .name = "a file is an object: what stat says by the handle a walk found is what the path says, and a rename of a directory's parent does not lose it", .func = walkedMeta },
+        .{ .name = "a file made with its mode and owner in /tmp has them, with no change of a directory's bits counted", .func = madeOwned },
         .{ .name = "a directory is an object: a descriptor and a working directory follow renames, a removed one is ENOENT, .. is right; /proc/self/fd and cwd open the object (ring 3)", .func = directoryObjects },
         .{ .name = "/proc: a process that has ended and was waited for is not shown while its record is still held", .func = endedProcessNotShown },
         .{ .name = "openat's last try, with no move of a directory beside it, opens and makes what it is to (ring 3)", .func = openLockedTry },

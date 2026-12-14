@@ -4224,3 +4224,78 @@ test "a directory's bits and owner changed through the volume, its tree or the o
         try expect(w.kind == .file);
     }
 }
+
+test "a file made with its mode and owner through the overlay: what is kept of directories' bits stays right, and a checked walk after it asks nothing again" {
+    const Searching = @import("walk_test.zig").Searching;
+    const u = try Userland.make();
+    defer u.deinit();
+    var names: @import("names_test.zig").Using = undefined;
+    try names.start();
+    defer names.done();
+    defer vfs.useChecks(null);
+    // A directory anyone writes, made through the overlay (the tree's
+    // alone), and `/var` of the image, opened to all (which makes it in
+    // the tree) with `/var/spool` in it.
+    try u.fs.mkdir.?(u.fs.ctx, &nameOf(u.fs, "/srv"), 0o777, 0, 0);
+    try u.fs.set_mode.?(u.fs.ctx, &nameOf(u.fs, "/var"), 0o777);
+    try u.fs.mkdir.?(u.fs.ctx, &nameOf(u.fs, "/var/spool"), 0o777, 0, 0);
+    vfs.mountRoot(u.fs);
+    var out: [256]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    var w: vfs.Walked = undefined;
+
+    Searching.as(1000);
+    const Case = struct { path: []const u8, mode: u16, uid: u32, gid: u32, walked: bool };
+    const cases = [_]Case{
+        .{ .path = "/srv/mine", .mode = 0o640, .uid = 1000, .gid = 1000, .walked = true },
+        .{ .path = "/srv/by-path", .mode = 0o600, .uid = 1000, .gid = 1000, .walked = false },
+        .{ .path = "/var/spool/job", .mode = 0o4750, .uid = 1000, .gid = 50, .walked = true },
+        // The group alone another's (a directory with its set-group-ID
+        // bit), and user 0's file with a mode of its own.
+        .{ .path = "/var/shared", .mode = 0o664, .uid = 0, .gid = 7, .walked = true },
+        .{ .path = "/srv/roots", .mode = 0o400, .uid = 0, .gid = 0, .walked = true },
+    };
+    for (cases) |c| {
+        // The walk `open` with `O_CREAT` makes: every directory of the
+        // path asked once and kept.
+        for (0..2) |_| _ = try vfs.walk(&out, &scratch, c.path, true, null, &w, false, null);
+        try expect(w.kind == .none);
+        const count = vfs.dirattrs.genNow();
+        const node = try vfs.createAs(c.path, if (c.walked) &w else null, .{ .mode = c.mode, .uid = c.uid, .gid = c.gid });
+        defer vfs.release(&node);
+        // No change of a directory's bits was counted: what every walk
+        // kept is as right as it was.
+        try expectEqual(count, vfs.dirattrs.genNow());
+        const m = vfs.metaOf(&node).?;
+        try expectEqual(c.mode, m.mode & 0o7777);
+        try expectEqual(c.uid, m.uid);
+        try expectEqual(c.gid, m.gid);
+        // By its name too, and in the tree on the volume.
+        var by_name: vfs.Meta = undefined;
+        try expect(vfs.metaAt(c.path, &by_name));
+        try expectEqual(c.mode, by_name.mode & 0o7777);
+        try expectEqual(c.uid, by_name.uid);
+        try expectEqual(c.gid, by_name.gid);
+        var in_tree: vfs.Meta = undefined;
+        var buf: [128]u8 = undefined;
+        const st = &u.state.fs;
+        try expect(st.meta_of.?(st.ctx, try std.fmt.bufPrint(&buf, TREE ++ "{s}", .{c.path}), &in_tree));
+        try expectEqual(c.uid, in_tree.uid);
+        try expectEqual(c.gid, in_tree.gid);
+        try expectEqual(c.mode, in_tree.mode & 0o7777);
+        // The next checked walk goes by what was kept: no directory's
+        // bits asked of a filesystem (`may_search` is asked of each
+        // directory, with the kept bits).
+        _ = try vfs.walk(&out, &scratch, c.path, true, null, &w, false, null);
+        try expect(w.kind == .file);
+        try expectEqual(count, vfs.dirattrs.genNow());
+    }
+    // A name that is there is not made again, and keeps what it has.
+    const count = vfs.dirattrs.genNow();
+    try expectError(error.Exists, vfs.createAs("/srv/mine", null, .{ .mode = 0o777, .uid = 5, .gid = 5 }));
+    try expectEqual(count, vfs.dirattrs.genNow());
+    var kept: vfs.Meta = undefined;
+    try expect(vfs.metaAt("/srv/mine", &kept));
+    try expectEqual(@as(u16, 0o640), kept.mode & 0o7777);
+    try expectEqual(@as(u32, 1000), kept.uid);
+}

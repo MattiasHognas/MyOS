@@ -3217,6 +3217,151 @@ const ProcLike = struct {
     }
 };
 
+/// A `ModesFs` whose files take a mode and an owner through their nodes
+/// and by their paths, and that makes a file with neither
+/// (no `vfs.Fs.create_as`): as FAT32 and `/dev` are, and as a `tmpfs`
+/// and a filesystem laid over others were.
+const OwnedFs = struct {
+    const File = @FieldType(CountFs, "ram").File;
+    /// How often an owner was given by a path, and through a node.
+    var by_path: usize = 0;
+    var by_node: usize = 0;
+
+    fn fileOf(node: *const vfs.Node) *File {
+        return @ptrFromInt(node.ctx);
+    }
+
+    fn readNone(_: *const vfs.Node, _: u64, _: []u8) usize {
+        return 0;
+    }
+
+    fn meta(node: *const vfs.Node) vfs.Meta {
+        const f = fileOf(node);
+        return .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = f.nlink, .mode = f.mode, .uid = f.uid, .gid = f.gid };
+    }
+
+    fn setNodeMode(node: *const vfs.Node, mode: u16) vfs.Error!void {
+        fileOf(node).mode = mode & 0o7777;
+    }
+
+    fn setNodeOwner(node: *const vfs.Node, uid: ?u32, gid: ?u32, _: bool) vfs.Error!void {
+        by_node += 1;
+        const f = fileOf(node);
+        if (uid) |u| f.uid = u;
+        if (gid) |g| f.gid = g;
+    }
+
+    const ops: vfs.Ops = .{ .read = readNone, .meta = meta, .set_mode = setNodeMode, .set_owner = setNodeOwner };
+    /// A file whose node takes a mode alone.
+    const ops_no_owner: vfs.Ops = .{ .read = readNone, .meta = meta, .set_mode = setNodeMode };
+    var owners: bool = true;
+
+    fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
+        const c = ModesFs.of(ctx);
+        const path = try c.pathOf(at);
+        defer CountFs.done(path);
+        const f = c.ram.create(path) catch |e| return switch (e) {
+            error.Exists => error.Exists,
+            error.NotFound => error.NotFound,
+            error.NotDirectory => error.NotDirectory,
+            else => error.NoSpace,
+        };
+        c.ram.release(f); // (its name holds it)
+        return .{ .size = 0, .ctx = @intFromPtr(f), .ops = if (owners) &ops else &ops_no_owner };
+    }
+
+    fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, gid: ?u32, clear_setid: bool) vfs.ChangeError!void {
+        by_path += 1;
+        const c = ModesFs.of(ctx);
+        const path = try c.pathOf(at);
+        defer CountFs.done(path);
+        c.ram.setOwner(path, uid, gid, clear_setid) catch return error.Invalid;
+    }
+
+    fn fs(c: *CountFs) vfs.Fs {
+        var f = ModesFs.fs(c);
+        f.create = create;
+        f.set_owner = setOwner;
+        by_path = 0;
+        by_node = 0;
+        owners = true;
+        return f;
+    }
+};
+
+test "a file made with its mode and owner, on a filesystem that makes a file with neither: given through its node, with no second walk and no change of a directory's bits counted" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    root.lasting = true;
+    vfs.mountRoot(OwnedFs.fs(&root));
+    Searching.mounted = &root;
+    defer Searching.mounted = null;
+    Searching.root_mode = 0o755;
+    try vfs.mkdirWalked("/d", null, 0o777, 0, 0);
+    try vfs.mkdirWalked("/d/e", null, 0o1777, 0, 0);
+    var w: vfs.Walked = undefined;
+
+    Searching.as(1000);
+    const Case = struct { path: []const u8, mode: u16, uid: u32, gid: u32, walked: bool };
+    const cases = [_]Case{
+        .{ .path = "/d/mine", .mode = 0o640, .uid = 1000, .gid = 1000, .walked = true },
+        .{ .path = "/d/e/by-path", .mode = 0o600, .uid = 1000, .gid = 1000, .walked = false },
+        .{ .path = "/d/e/group", .mode = 0o2664, .uid = 0, .gid = 7, .walked = true },
+        .{ .path = "/d/roots", .mode = 0o400, .uid = 0, .gid = 0, .walked = true },
+    };
+    for (cases) |c| {
+        // The walk `open` with `O_CREAT` makes, twice: every directory
+        // of the path asked for its bits by the first, and kept.
+        for (0..2) |_| try expectEqualStrings(c.path, try walkOf(c.path, true, &w));
+        try expect(w.kind == .none);
+        const count = vfs.dirattrs.genNow();
+        const whats = root.whats;
+        const node = try vfs.createAs(c.path, if (c.walked) &w else null, .{ .mode = c.mode, .uid = c.uid, .gid = c.gid });
+        defer vfs.release(&node);
+        try expectEqual(count, vfs.dirattrs.genNow());
+        // With the walk's answer the filesystem is asked for no name: the
+        // file is made in the directory the walk found, and its owner
+        // given to the file made.
+        if (c.walked) try expectEqual(whats, root.whats);
+        const m = vfs.metaOf(&node).?;
+        try expectEqual(c.mode, m.mode);
+        try expectEqual(c.uid, m.uid);
+        try expectEqual(c.gid, m.gid);
+        try expectEqual(c.mode, root.ram.modeOf(c.path).?);
+        try expectEqual([2]u32{ c.uid, c.gid }, root.ram.ownerOf(c.path).?);
+        // The walks after it read what was kept of each directory.
+        try expectEqualStrings(c.path, try walkOf(c.path, true, &w));
+        try expect(w.kind == .file);
+    }
+    // User 0's file with user 0's group is given no owner (it has that
+    // one), the others one each, and none by a path.
+    try expectEqual(@as(usize, 3), OwnedFs.by_node);
+    try expectEqual(@as(usize, 0), OwnedFs.by_path);
+
+    // A `chown` of the file by its path, with no walk's answer that says
+    // it is a file, is counted, as one that may be a directory's: what
+    // making the file did before its owner went through the node.
+    const count = vfs.dirattrs.genNow();
+    try vfs.setOwner("/d/mine", 1000, 5);
+    try expect(vfs.dirattrs.genNow() != count);
+    try expectEqual(@as(usize, 1), OwnedFs.by_path);
+
+    // A file whose node takes no owner is made all the same, with its
+    // mode, and nothing is asked by its path.
+    OwnedFs.owners = false;
+    const again = vfs.dirattrs.genNow();
+    try expectEqualStrings("/d/plain", try walkOf("/d/plain", true, &w));
+    const node = try vfs.createAs("/d/plain", &w, .{ .mode = 0o604, .uid = 1000, .gid = 1000 });
+    defer vfs.release(&node);
+    try expectEqual(again, vfs.dirattrs.genNow());
+    try expectEqual(@as(u16, 0o604), vfs.metaOf(&node).?.mode);
+    try expectEqual(@as(usize, 1), OwnedFs.by_path);
+}
+
 test "held directories of a filesystem the kernel makes up: walked from by the handle, `..` its parent, a process's held past its end" {
     var u: Using = undefined;
     try u.start();

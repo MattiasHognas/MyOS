@@ -2459,7 +2459,7 @@ to 1.90 million.
 `overlay_create` as user 1000 stays 1.6 times user 0's, and the
 askings were 150 ns of that: the rest is the new file's owner, given
 by its path in a second change that also counts as a change of a
-directory's bits (FS-153).
+directory's bits (done since: below).
 
 Stack, Debug frames against the tree before: `GivenWalker.next` and
 `Walker.next` 32 bytes less (1056 to 1024, 1040 to 1008), `Walk.keep`
@@ -2472,6 +2472,103 @@ call). `walk`,
 `Walked` did not grow. The in-kernel suite's peaks are unchanged
 (11320, 11896 while growing); the highest of the boots that install
 Debian is 11584.
+
+A new file's owner, given with the file or through its node, never by
+its path (2026-12-14; [decisions](decisions.md#storage)). Only myfs
+made a file with its mode and owner in one change; through a
+filesystem laid over others and in a filesystem in memory the VFS made
+the file, set its mode through the node, and gave it its owner by its
+path: a second walk and a third change, and a change that counted as
+one of a directory's bits (no walk's answer said the name was a file),
+so each file a user other than 0 made there had every checked walk on
+the machine ask each directory of its path once again. Confirmed by a
+host test before anything was changed: the count went up by one for a
+file made as user 1000 through the overlay (`overlay_test.zig`, "a
+file made with its mode and owner through the overlay"). Now the
+overlay hands the mode and owner on to its top (`vfs.Fs.create_as`:
+one change of myfs), the filesystem in memory sets them under the hold
+of its lock that makes the file, and where a filesystem cannot (FAT32,
+`/dev`) the VFS gives both through the node (`vfs.madeAs`). The count
+stays where it was (host tests for the overlay and for a filesystem
+that makes a file with neither, a kernel case for `/tmp`).
+Directories, links, FIFOs, device nodes and sockets' names were never
+made that way: each is made with its owner in the one call.
+
+Measured as the directory a name is made in was (above: the local
+build of `bench.zig` that runs each storage benchmark as user 0 and
+with `setfsuid(1000)` in turn, twice a boot), the tree before
+(1db1680) and the change built beside each other, six boots of each
+taken in turn (`run.sh --myos-only`, 4 CPUs under KVM, pinned to the
+machine's cores 8 to 11, since another measurement had cores 0 to 3:
+the figures are not to be compared with the table above; load 4.7 to
+6.5). Median ns of the twelve medians, with the lowest and highest:
+
+| Benchmark | Copies | User | Before | After | Change |
+|---|---|---|---|---|---|
+| `overlay_create` | 1 | 0 | 3977 (3918–4332) | 3748 (3708–3859) | -5.8% |
+| `overlay_create` | 1 | 1000 | 6406 (6287–6800) | 3753 (3702–3816) | -41.4% |
+| `overlay_create` | 2 | 0 | 11296 (10591–11643) | 10443 (9932–11091) | -7.6% |
+| `overlay_create` | 2 | 1000 | 15116 (14803–15546) | 10675 (10492–11078) | -29.4% |
+| `overlay_create` | 4 | 0 | 29040 (28452–30222) | 27571 (26989–28614) | -5.1% |
+| `overlay_create` | 4 | 1000 | 40226 (39391–41870) | 31333 (30506–32090) | -22.1% |
+| `native_create` | 1 | 0 | 3578 (3521–3615) | 3566 (3522–3711) | -0.3% |
+| `native_create` | 1 | 1000 | 3592 (3509–3641) | 3585 (3540–3711) | -0.2% |
+| `native_create` | 2 | 0 | 9619 (9178–10020) | 9618 (9307–10302) | 0.0% |
+| `native_create` | 2 | 1000 | 9957 (9720–10218) | 10017 (9773–10333) | +0.6% |
+| `native_create` | 4 | 0 | 20991 (20817–21515) | 21061 (20805–21702) | +0.3% |
+| `native_create` | 4 | 1000 | 22589 (22343–22811) | 22665 (22397–23317) | +0.3% |
+| `native_stat` | 1 | 0 | 349 (345–355) | 350 (345–364) | +0.5% |
+| `native_stat` | 1 | 1000 | 410 (406–418) | 410 (407–427) | 0.0% |
+| `native_stat` | 2 | 0 | 365 (360–369) | 371 (368–380) | +1.5% |
+| `native_stat` | 2 | 1000 | 426 (421–441) | 433 (430–440) | +1.6% |
+| `native_stat` | 4 | 0 | 391 (387–395) | 394 (391–407) | +1.0% |
+| `native_stat` | 4 | 1000 | 451 (450–473) | 459 (453–467) | +1.8% |
+| `overlay_lookup` | 1 | 0 | 752 (530–987) | 780 (545–1452) | +3.8% |
+| `overlay_lookup` | 1 | 1000 | 617 (579–656) | 628 (597–876) | +1.9% |
+| `overlay_lookup` | 2 | 0 | 611 (602–634) | 627 (615–860) | +2.6% |
+| `overlay_lookup` | 2 | 1000 | 664 (653–689) | 678 (666–717) | +2.1% |
+| `overlay_lookup` | 4 | 0 | 1819 (1803–1866) | 1819 (1801–1871) | 0.0% |
+| `overlay_lookup` | 4 | 1000 | 1746 (1716–1786) | 1743 (1716–1790) | -0.2% |
+
+With one copy user 1000 makes a file through the overlay in what user
+0 takes, 2650 ns less than before: two changes of myfs and a walk
+fewer. User 0 gains too (230 ns): its file's mode was a second change
+of myfs, and is now given with the file. With 4 copies user 1000 is
+22% faster and still 14% above user 0, about what it is above it in
+`native_create` (8%), where nothing of this applies: the copies wait
+for one another at myfs's change lock. `native_create` did not move.
+
+`native_stat` and `overlay_lookup` run no instruction of the change
+and are 1 to 2.6% slower in this table with 2 copies (`native_stat`
+with 4 too), which is more than I would let pass unexplained, so a
+third tree was built: the change with the filesystem in memory not
+offering its `create_as` (one line; no benchmark here touches a
+filesystem in memory, so the three run the same instructions for
+these two). Six boots of each of the three in turn, these two
+benchmarks alone, medians: `native_stat` as user 0 with 1, 2 and 4
+copies 347, 360, 383 before, 348, 365, 387 after and 354, 370, 393 for
+the third tree; as user 1000 407, 421, 443, then 410, 424, 447 and
+411, 425, 448; `overlay_lookup` with 2 copies 605 and 655 (user 0,
+user 1000) before, 615 and 667 after, 607 and 659 for the third. Two
+builds that differ in a line neither benchmark comes to are as far
+apart (1.7% in `native_stat` as user 0 with one copy: 348, from 345
+to 351, and 354, from 350 to 359) as the change is from the tree before: it
+is where the code lies, not what it does. (`overlay_lookup` with one
+copy has two values a boot, near 530 and near 950 as user 0, in every
+tree: its median says which of them a boot had more of.)
+
+Stack, Debug frames against the tree before: `vfs.createAs` 128 bytes
+less (576 to 448: the file's node is kept as the one value it is
+returned as), `vfs.madeAs` 32 less; a file made through the overlay
+now goes by `overlay.createAs` (240, where `overlay.create` is 224),
+`subtree.createAs` (192 for 176) and myfs's `createAs` (144 for 96),
+80 bytes more: the frames under myfs while it makes a file through
+the overlay's tree are 48 bytes fewer than before. The filesystem in
+memory's `create` is 32 more (464 to 496; nothing is under it but its
+own table) and its `createAs` 528, under a `vfs.createAs` 128 smaller.
+The in-kernel suite's peaks are unchanged (11320, 11896 while
+growing); the highest of the boots that install Debian is 11280 (the
+tree before gave 11584 in its own run, above; I did not run it again).
 
 The filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`) with
 handles that last, a name found by the directory's handle, and `/dev`

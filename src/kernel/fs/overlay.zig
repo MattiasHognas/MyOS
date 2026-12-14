@@ -503,6 +503,7 @@ noinline fn fill(out: *vfs.Fs, o: *Overlay) void {
     // Changed only if the top can be.
     if (o.layers[0].create == null) return;
     out.create = create;
+    if (o.layers[0].create_as != null) out.create_as = createAs;
     out.mkdir = mkdir;
     out.unlink = unlink;
     out.rmdir = rmdir;
@@ -1800,6 +1801,19 @@ fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
     try createdName(o, at, &n);
     const top = topFs(o);
     return top.create.?(top.ctx, &n);
+}
+
+/// `create` with the mode and owner the file is to have, where the top
+/// makes a file so: one change of the top, not one for the file and one
+/// each for its mode and owner (`vfs.Fs.create_as`).
+fn createAs(ctx: *anyopaque, at: *const vfs.Name, as: *const vfs.Made) vfs.ChangeError!vfs.Node {
+    const o = of(ctx);
+    lockChanges(o);
+    defer unlockChanges(o);
+    var n: vfs.Name = undefined;
+    try createdName(o, at, &n);
+    const top = topFs(o);
+    return top.create_as.?(top.ctx, &n, as);
 }
 
 /// For `create`: the name in the top a file is made at for `at`, into
