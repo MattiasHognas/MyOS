@@ -14,7 +14,12 @@
 # keypad mode to its input where that is one); user 0 becomes `nobody`
 # through Debian's `su` (its user, real user, group and groups), which
 # gets user 0 back neither by `setpriv` nor by the set-user-ID `su`, with
-# no password to give; Debian's
+# no password to give; `/dev/shm` is a `tmpfs` of mode 1777 in which
+# `nobody` makes, reads and removes a file and cannot remove user 0's
+# (the sticky bit), and Debian's C library's `shm_open`, `mmap` and
+# `shm_unlink` share memory there (`/fixtures/glibc-shm-open-dynamic`);
+# `/proc/cmdline`, `pid_max` and `tainted` are
+# there; Debian's
 # `setpriv` shows user 0's capabilities, drops one from the bounding set,
 # sets `no_new_privs`, and gives `nobody` CAP_NET_RAW through the ambient
 # set (and nothing without it); apt fetches from
@@ -47,6 +52,11 @@ grep -E '^(hello from dotnet|GREETING=)' /tmp/dotnet.log
 dpkg -S "$(readlink -f /lib64/ld-linux-x86-64.so.2)"
 su -s /bin/sh -c 'echo su-ids $(id -u) $(id -ru) $(id -g) $(id -G); setpriv --reuid=0 true 2>/dev/null; echo regain=$?; su -c true root </dev/null >/dev/null 2>&1; echo su-back=$?' nobody; echo su=$?
 echo after-su $(id -u)
+echo shm $(stat -c "%a %U %F" /dev/shm) $(grep " /dev/shm " /proc/mounts | cut -d" " -f1,3,4)
+su -s /bin/sh -c "echo shared >/dev/shm/by-nobody && cat /dev/shm/by-nobody && rm /dev/shm/by-nobody; echo shm-made=\$?" nobody
+echo root >/dev/shm/by-root; su -s /bin/sh -c "rm -f /dev/shm/by-root 2>/dev/null; echo sticky=\$?" nobody; rm /dev/shm/by-root; echo root-removed=$?
+/fixtures/glibc-shm-open-dynamic; echo shm-open=$?
+echo proc-files $(wc -l </proc/cmdline) $(cat /proc/sys/kernel/pid_max /proc/sys/kernel/tainted); echo cmdline: $(cat /proc/cmdline)
 setpriv --dump 2>&1 | grep -E '^(setpriv|no_new_privs|Ambient capabilities|Capability bounding set|Securebits|Parent death signal):'
 setpriv --bounding-set -net_raw grep CapBnd /proc/self/status
 setpriv --no-new-privs grep NoNewPrivs /proc/self/status

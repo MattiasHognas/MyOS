@@ -27,7 +27,10 @@
 //!   /proc/sys/net/ipv4/ip_local_port_range
 //!                           the ports given when nobody asked for one
 //!   /proc/sys/kernel/*       what the kernel tells of itself, as `uname`
-//!                           says it (`sysctl` reads them)
+//!                           says it (`sysctl` reads them), its ceiling
+//!                           of IDs (`pid_max`) and `tainted`
+//!   /proc/cmdline            the kernel's command line, as the boot
+//!                           loader gave it
 //!   /proc/net/dev, /proc/net/tcp, /proc/net/tcp6
 //!                           the interfaces and the TCP connections, as
 //!                           `ifconfig` and `netstat` read them
@@ -74,6 +77,7 @@ const devices = @import("devices.zig");
 const block_registry = @import("block/registry.zig");
 const Partition = @import("block/partition.zig").Partition;
 const evdev = @import("input/evdev.zig");
+const core = @import("procfs_core.zig");
 
 /// The files of `/proc` (and the few of `/sys` and `/etc`) the kernel makes.
 pub const File = enum {
@@ -119,6 +123,16 @@ pub const File = enum {
     /// `/proc/sys/kernel/cap_last_cap`: the highest capability there is
     /// (`cred.LAST_CAP`; libcap reads it).
     sys_cap_last_cap,
+    /// `/proc/sys/kernel/pid_max`: the ceiling of process and thread IDs,
+    /// 2^22 (Linux's `PID_MAX_LIMIT`): `/proc` shows none at or above it
+    /// (`procfs_core.MAX_ID`). Read only.
+    sys_pid_max,
+    /// `/proc/sys/kernel/tainted`: 0, as nothing taints the kernel (no
+    /// module of another licence, no forced load, no oops).
+    sys_tainted,
+    /// `/proc/cmdline`: the kernel's command line as the boot loader gave
+    /// it, with a newline (the machine's, the same for every reader).
+    boot_cmdline,
     /// `/proc/sys/net/ipv4/ip_local_port_range`: the ports given when
     /// nobody asked for one (`net/tcp.zig`, `LocalPorts`); read only.
     sys_port_range,
@@ -177,7 +191,7 @@ pub fn find(name: []const u8, per_process: bool) ?File {
     const table = if (per_process)
         &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts } }
     else
-        &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts } };
+        &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts }, .{ "cmdline", .boot_cmdline } };
     for (table) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
@@ -375,6 +389,8 @@ pub const proc_tree = [_]ProcEntry{
     .{ .path = "/proc/sys/kernel/hostname", .file = .sys_hostname },
     .{ .path = "/proc/sys/kernel/domainname", .file = .sys_domainname },
     .{ .path = "/proc/sys/kernel/cap_last_cap", .file = .sys_cap_last_cap },
+    .{ .path = "/proc/sys/kernel/pid_max", .file = .sys_pid_max },
+    .{ .path = "/proc/sys/kernel/tainted", .file = .sys_tainted },
     .{ .path = "/proc/sys/net", .file = null },
     .{ .path = "/proc/sys/net/ipv4", .file = null },
     .{ .path = "/proc/sys/net/ipv4/ip_local_port_range", .file = .sys_port_range },
@@ -764,6 +780,9 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             return std.fmt.allocPrint(heap.allocator, "{s}\n", .{buf[0..n]});
         },
         .sys_cap_last_cap => return std.fmt.allocPrint(heap.allocator, "{d}\n", .{cred_mod.LAST_CAP}),
+        .sys_pid_max => return std.fmt.allocPrint(heap.allocator, "{d}\n", .{core.MAX_ID + 1}),
+        .sys_tainted => return heap.allocator.dupe(u8, "0\n"),
+        .boot_cmdline => return std.fmt.allocPrint(heap.allocator, "{s}\n", .{@import("root").commandLine()}),
         .sys_port_range => {
             const tcp = @import("net/packet.zig").tcp;
             return std.fmt.allocPrint(heap.allocator, "{d}\t{d}\n", .{ tcp.PORT_FIRST, tcp.PORT_LAST });

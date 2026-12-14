@@ -208,7 +208,7 @@ pub fn standardOf(driver: Driver) *const Standard {
 
 /// `/dev` as the kernel makes it, in `fs`: a filesystem in memory
 /// (`ramfs.RamFs`'s calls) that is empty. The standard character devices,
-/// the directory `pts`, the links, the display's `dri/card0` (`ENXIO` to
+/// the directories `pts` and `shm`, the links, the display's `dri/card0` (`ENXIO` to
 /// open where the firmware's framebuffer is not one DRM drives), and a
 /// node for each block device of
 /// `blocks` (name and number). All root's.
@@ -219,6 +219,10 @@ pub fn fill(fs: anytype, blocks: []const struct { []const u8, u32 }) !void {
         try fs.mkfifoWith(path, Special.node(.{ .type = .char, .rdev = s.rdev() }).word, s.mode, 0, 0);
     }
     try fs.mkdir("/pts");
+    // Where the kernel mounts the filesystem in memory of POSIX shared
+    // memory (`shm_open`'s files): root's 0755 below the mount, as no
+    // program is to make files in `/dev` itself through it.
+    try fs.mkdir("/shm");
     for (links) |l| try fs.symlink(pathOf(&buf, l.name), l.target);
     // The display's node, root's alone as Linux's devtmpfs makes it (udev
     // gives it to a group later there).

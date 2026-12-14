@@ -377,8 +377,12 @@ Every other number returns `ENOSYS`.
   since boot; the idle time beside it is 0, not kept), `/proc/loadavg`
   (no average is kept: `0.00` three times, then `1/<processes>` and the
   newest process ID) and `/proc/version`, which `uptime`, `top` and
-  `pstree` read; `/proc/sys/net/ipv4/ip_local_port_range` (below, Local
-  ports). `/proc`, `/sys` and
+  `pstree` read; `/proc/cmdline` (the kernel's command line as the boot
+  loader gave it, and a newline: the machine's, the same in every view);
+  `/proc/sys/kernel/pid_max` (4194304, Linux's `PID_MAX_LIMIT`: the
+  ceiling of the IDs `/proc` shows; read only) and
+  `/proc/sys/kernel/tainted` (`0`);
+  `/proc/sys/net/ipv4/ip_local_port_range` (below, Local ports). `/proc`, `/sys` and
   `/sys/fs/cgroup` are filesystems mounted at boot, listed in
   `/proc/mounts` as `proc`, `sysfs` and `cgroup2`, and can be mounted
   again anywhere (`mount -t proc`), as a tree entered with `chroot`
@@ -397,6 +401,10 @@ Every other number returns `ENOSYS`.
   while the master is open), and `/dev/tty` is the caller's controlling
   pseudo-terminal, or the console for a process that has none
   (`pty.zig`). `/dev/full` reads zeros and refuses writes (`ENOSPC`).
+  `/dev/shm` is a filesystem in memory of its own (`tmpfs`, mode 1777,
+  `nosuid`, `nodev`, at most half of memory as Linux's), mounted at boot
+  in every boot and seen in every view as its other mounts: where
+  `shm_open` makes, `mmap` shares and `shm_unlink` removes its files.
 - **The display, through DRM** (`/dev/dri/card0`, 226:0, mode 0600;
   `drm/drm.zig`). The firmware's framebuffer as Linux's `simpledrm`
   presents it, a driver with atomic commits: one CRTC, one encoder,

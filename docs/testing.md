@@ -796,6 +796,7 @@ Memory:
 | `hugepages` | Anonymous memory given 2 MiB pages, and what holds when part of one is unmapped, protected, given back or moved, and across `fork` |
 | `memfd` | `memfd_create`, shared mappings that see each other's writes (one writable, one executable, as the .NET JIT has them), sealing |
 | `shm` | System V shared memory: `shmget`, `shmat`, `shmctl` and their errors, two processes sharing a segment |
+| `devshm` | `/dev/shm` as `shm_open` uses it: a `tmpfs` of mode 1777, a name made, sized and mapped shared by two processes, removed; the sticky bit; the same in a view with its own mount table; `/proc/cmdline`, `pid_max` and `tainted` |
 | `vmrace` | One address space changed by four threads at once: the address-space lock and the flushes made after it is let go |
 | `filemap`, `mapreclaim` | Mappings of files on the test disk's myfs volume; a mapped file larger than the page cache may be |
 

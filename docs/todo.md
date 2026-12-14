@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - `fsync` with four programs, slower than five days ago (IO-26)
-- What a desktop's programs meet: `/dev/shm`, timers at their time, POSIX timers (PROG-50, MEM-13, PROG-51)
+- What a desktop's programs meet: timers at their time, POSIX timers (MEM-13, PROG-51)
 - Profiles, before the desktop, and the rule they settle (VIEW-1, VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
@@ -634,7 +634,7 @@ Next free id: FS-174
   model (`tests/models/mount_pin.zig`) holds.
 - [ ] **FS-167 More than 32 mounts**: every mount table is a set of the
   one table's 32 slots (`vfs.MAX_MOUNTS`), for the whole machine: the
-  boot takes 9 and a Debian tree 4 more, and a mount beyond the last
+  boot takes 10 and a Debian tree 5 more, and a mount beyond the last
   slot is `ENOSPC`. Linux's limit is 100,000 a namespace. A few
   programs that each `unshare` and mount (containers, `bwrap` around
   every program of a desktop) use them up. What a slot costs today is
@@ -2363,18 +2363,6 @@ Next free id: PROG-61
     installed to a disk it comes up the same after a restart; its size
     and the memory a live session takes are written down.
 
-- [ ] **PROG-50 `/dev/shm`, `/proc/cmdline` and two files of
-  `/proc/sys/kernel`**: in a Debian tree `/dev/shm` is not there, so
-  `shm_open` is `ENOENT`; `/proc/cmdline`, `/proc/sys/kernel/pid_max`
-  and `/proc/sys/kernel/tainted` are missing (79 of LTP's tests stop at
-  the last two before they test anything, and programs read the first
-  to learn how they were started).
-  - *Done when*: `/dev/shm` is a tmpfs of mode 1777 in every boot a
-    program runs in, within a view as its other mounts are;
-    `shm_open`, `mmap` and `shm_unlink` work from Debian's C library;
-    the three files are there with what Linux has in them (`tainted`
-    0, `pid_max` the kernel's own ceiling, the command line as the
-    boot loader gave it).
 - [ ] **PROG-51 POSIX timers**: `timer_create`, `timer_settime`,
   `timer_gettime`, `timer_getoverrun` and `timer_delete` are not
   there. coreutils' `timeout` asks at every start and falls back to

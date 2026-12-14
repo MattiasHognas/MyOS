@@ -1072,6 +1072,7 @@ const TREE_MOUNTS = [_]struct { dir: []const u8, kind: [*:0]const u8 }{
     .{ .dir = "sys", .kind = "sysfs" },
     .{ .dir = "dev", .kind = "devtmpfs" },
     .{ .dir = "dev/pts", .kind = "devpts" },
+    .{ .dir = "dev/shm", .kind = "tmpfs" },
 };
 
 /// The arguments of one `dpkg` run: every package of the largest list

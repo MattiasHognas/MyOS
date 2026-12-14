@@ -3,17 +3,18 @@
 //! A filesystem in memory (`ramfs.zig`, with its own table and lock)
 //! that the kernel fills when it is first mounted (`devices.fill`): a
 //! node for each character device the kernel has (`devices.standard`),
-//! the directory `pts` (where `devpts.zig` is mounted), the links `fd`,
+//! the directories `pts` (where `devpts.zig` is mounted) and `shm` (where
+//! the kernel mounts a `tmpfs` of its own, `tmpfs.initShm`), the links `fd`,
 //! `stdin`, `stdout` and `stderr`, and a node for each block device and
 //! partition of the block layer's registry, and for one it adds later
 //! (`added`), and the input devices' event devices in `input`
 //! (`inputAdded`). Everything in it is root's, with the modes Linux's
 //! devtmpfs gives. Programs change it as any filesystem in memory:
 //! `mknod`, `unlink`, `rename`, `mkdir`, `symlink`, `chmod`, `chown`;
-//! regular files can be made too (not mapped shared: `/dev/shm` is no
-//! part of it). What the kernel makes and what a program makes are alike:
-//! a node opens the device of its number, whatever its name
-//! (`devices.zig`).
+//! regular files can be made too (not mapped shared: `/dev/shm` is the
+//! `tmpfs` mounted over its `shm`, not part of it). What the kernel
+//! makes and what a program makes are alike: a node opens the device of
+//! its number, whatever its name (`devices.zig`).
 //!
 //! It is one filesystem wherever it is mounted (`mount -t devtmpfs`
 //! mounts it again, as Linux's is one superblock), with one device
