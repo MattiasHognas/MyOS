@@ -20,7 +20,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-127, FS-56, FS-57)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-127, FS-56, FS-57, FS-130)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-12, VIEW-28, VIEW-29, VIEW-31, VIEW-32, VIEW-13)
 - The desktop's groundwork (DESK-32, DESK-29)
@@ -226,7 +226,7 @@ Next free id: IO-23
 
 ## Storage and filesystems
 
-Next free id: FS-129
+Next free id: FS-132
 
 *Planned*
 
@@ -441,13 +441,15 @@ Next free id: FS-129
     longer shows `normalize`, and the benchmark is measured before and
     after.
 - [ ] **FS-57 What `stat` says, kept with the name**: the cache of names
-  keeps what kind a name is; size, times, owner, mode and link count
-  are asked of the filesystem at every `stat` (`Fs.file_meta`), which
-  on EROFS takes the volume's mutex (FS-15) and through the overlay
-  asks a layer. Kept beside the entry of the cache, filled by the first
-  `stat` and taken away by whatever changes them (a write, `chmod`,
-  `chown`, `utimensat`, `truncate`, a link made or removed: all go
-  through the VFS), so a `stat` again asks no filesystem.
+  keeps what kind a name is, and a directory's permission bits and
+  owner for the walk (2026-12-14, below); size, times, a file's owner
+  and mode, and the link count are asked of the filesystem at every
+  `stat` (`Fs.file_meta`), which on EROFS takes the volume's mutex
+  (FS-15) and through the overlay asks a layer. Kept beside the entry
+  of the cache, filled by the first `stat` and taken away by whatever
+  changes them (a write, `chmod`, `chown`, `utimensat`, `truncate`, a
+  link made or removed: all go through the VFS), so a `stat` again asks
+  no filesystem.
   - It changes the decision of 2026-12-01 that what `stat` says beyond
     the kind is the filesystems' own
     ([decisions](decisions.md#storage), "The VFS keeps names, not
@@ -459,25 +461,51 @@ Next free id: FS-129
     test), every call that changes an attribute is seen by the next
     `stat` (a test for each), and `native_stat` and `erofs_lookup` are
     measured before and after with 1, 2 and 4 copies.
-  - The walk needs the same of directories since permissions are
-    enforced (VIEW-9, 2026-12-13): a user who is not user 0 has each
-    directory's bits and owner asked of the filesystem, to search it
-    by permission (`vfs.attrsIn`: by its handle, `Fs.meta_at`, else by
-    its path; the filesystem in memory takes its lock for it). Linux
-    reads them from the inode the dentry holds. Kept in the entry, the
-    check is a read of what the walk already has; every `chmod`,
-    `fchmod`, `chown` and clearing of the set-ID bits changes the entry
-    too, on every mount of the filesystem. Measured
-    ([development](development.md#permissions)): `native_lookup` 368 ns
-    as user 0 and 568 as user 1000; `overlay_lookup` with 4 copies 1826
-    and some 10,500, the filesystems' locks shared between the CPUs.
-    *Done when*, besides: `native_lookup`, `native_tree_walk`,
-    `overlay_lookup` and `overlay_tree_walk` as user 1000, with 1 and 4
-    copies, are within a few ns of user 0's, and a ring-3 case changes
-    a directory's mode while others walk through it and each walk is
-    decided by the mode before or after.
+  - Done of it (2026-12-14): the directories' half, which the walk
+    needs since permissions are enforced
+    ([decisions](decisions.md#storage), "A directory's permission bits
+    and owner are kept with its name";
+    [development](development.md#permissions)). What is left differs
+    from it in two ways. A file's attributes change with every write
+    (size, times), so one count for the machine, which is what makes a
+    directory's kept bits wrong, would make every kept `stat` wrong all
+    the time: a file's need a count of their own, or to be taken away
+    by the change, through every mount the file is seen by. And an
+    entry is 64 bytes with no room left: what `stat` says is some 80
+    bytes more, beside the entry, for the files that were asked.
+- [ ] **FS-130 The directory a name is made or removed in, checked by
+  what is kept**: making and removing a name (`open` with `O_CREAT`,
+  `mkdir`, `unlink`, `rename`, ...) ask the filesystem for the bits
+  and owner of the directory the last name is in
+  (`vfs.parentAttrs`, by its handle), and so does a walk for the
+  directory a `..` leads to (`vfs.Above`), though the walk that came
+  there had them at hand in the directory's entry (FS-57's
+  directories' half, 2026-12-14). The walk hands them out with what it
+  found (`Walked`), stamped, and the check reads them while the stamp
+  is the count. Found 2026-12-14. *Done when*: `native_create` and
+  `native_unlink` as user 1000 ask no filesystem for the directory's
+  bits (counted in a host test), a `chmod` of the directory between
+  the walk and the check is seen (a test), and the two are measured
+  before and after as user 0 and as user 1000.
 
 *When needed*
+
+- [ ] **FS-131 A count of directories' changed bits for each
+  filesystem**: one count for the machine says whether the bits and
+  owner kept of a directory are still right (`dirattrs.zig`), so one
+  `chmod` or `chown` of any directory makes every checked walk ask each
+  directory of its path once again. An installer changes the owner and
+  bits of every directory it unpacks; while it runs, the walks of
+  users who are not user 0 are as slow as they were before anything
+  was kept. A count for each filesystem (the overlay putting up those
+  of its layers and its own) would keep a change on one volume from
+  the others. Found 2026-12-14. *When*: a measurement shows walks
+  slowed by changes on another filesystem. *Done when*: a `chmod` of a
+  directory on one volume leaves what is kept of another's (counted in
+  a host test), every mount of the changed volume still sees it (the
+  tests of FS-57's directories' half hold), and `native_lookup` as user
+  1000 beside a loop of `chmod` on another volume is measured before
+  and after.
 
 - [ ] **FS-106 myfs: readers of the tree without a lock, then changes in
   parallel**: with 1/2/4 copies, `native_create` is 1.20/3.11/5.70 times

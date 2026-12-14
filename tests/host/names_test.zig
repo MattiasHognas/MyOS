@@ -89,11 +89,11 @@ test "names: a negative entry, a FIFO's number, a link's target" {
     _ = c.insert(1, "lib", false, &.{ .kind = .symlink, .target = "usr/lib" }, &still, 7).?;
     var buf: [16]u8 = undefined;
     const l = c.find(1, "lib", false, &buf).?;
-    try expectEqual(@as(?usize, 7), l.target_len);
+    try expectEqual(@as(?u16, 7), l.target_len);
     try std.testing.expectEqualStrings("usr/lib", buf[0..7]);
     // A buffer too short gets what fits, and the whole length.
     var short: [3]u8 = undefined;
-    try expectEqual(@as(?usize, 7), c.find(1, "lib", false, &short).?.target_len);
+    try expectEqual(@as(?u16, 7), c.find(1, "lib", false, &short).?.target_len);
     try std.testing.expectEqualStrings("usr", &short);
     // A target too long to keep: the link is kept, its target is not.
     const long: [names.MAX_TARGET + 1]u8 = @splat('x');
@@ -222,7 +222,7 @@ test "names: the same name put in twice is one entry; a different answer replace
     _ = c.insert(1, "l", false, &.{ .kind = .symlink }, &still, 7).?;
     _ = c.insert(1, "l", false, &.{ .kind = .symlink, .target = "/t" }, &still, 7).?;
     var buf: [4]u8 = undefined;
-    try expectEqual(@as(?usize, 2), c.find(1, "l", false, &buf).?.target_len);
+    try expectEqual(@as(?u16, 2), c.find(1, "l", false, &buf).?.target_len);
 }
 
 test "names: bounded, those not used lately go first" {
@@ -596,10 +596,12 @@ pub const Using = struct {
         try u.cache.init(4096);
         vfs.unmountAll();
         vfs.useNames(u.cache.interface());
+        vfs.useKeeper(u.cache.keeper());
     }
 
     pub fn done(u: *Using) void {
         vfs.useNames(null);
+        vfs.useKeeper(null);
         vfs.unmountAll();
         u.cache.deinit();
     }
@@ -804,4 +806,173 @@ test "names in the VFS: links followed through the cache, the view asked of ever
         try std.testing.expectError(error.NotFound, vfs.followLinksChecked(&out, &scratch, "/open/way/secret", true, view));
         try std.testing.expectEqualStrings("/hidden/secret", try vfs.followLinksChecked(&out, &scratch, "/open/way/secret", true, null));
     }
+}
+
+// What is kept of a directory's permission bits and owner
+// (`dirattrs.zig`): with its entry, and in a cell.
+
+const dirattrs = @import("vfs").dirattrs;
+
+test "names: a directory's bits and owner are kept with its entry, in place, and say nothing once a change of any directory's began" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    const id = c.insert(1, "d", false, &.{ .kind = .directory, .handle = 5 }, &still, 7).?;
+    // Nothing kept until a walk asked the filesystem.
+    try expectEqual(@as(u64, 0), c.find(1, "d", false, &.{}).?.attrs);
+    try expect(dirattrs.current(0, 0) == null);
+    const stamp = dirattrs.stampNow();
+    try expect(stamp != 0);
+    c.setAttrs(1, "d", false, 5, dirattrs.word(0o750, stamp), dirattrs.owners(10, 20), &still, 7);
+    var got = c.find(1, "d", false, &.{}).?;
+    try expectEqual(id, got.id);
+    try expectEqual(@as(u64, 0), got.fifo); // (the owner's word is no special file's)
+    var kept = dirattrs.current(got.attrs, got.owners).?;
+    try expectEqual(@as(u16, 0o750), kept.mode);
+    try expectEqual(@as(u32, 10), kept.uid);
+    try expectEqual(@as(u32, 20), kept.gid);
+
+    // Not kept: after a change of a name began in the mount, for another
+    // handle than the entry's, and what was read at an older stamp than
+    // what is there.
+    c.setAttrs(1, "d", false, 5, dirattrs.word(0o777, stamp + 1), dirattrs.owners(1, 1), &still, 6);
+    c.setAttrs(1, "d", false, 6, dirattrs.word(0o777, stamp + 1), dirattrs.owners(1, 1), &still, 7);
+    c.setAttrs(1, "d", false, 5, dirattrs.word(0o777, stamp - 1), dirattrs.owners(1, 1), &still, 7);
+    got = c.find(1, "d", false, &.{}).?;
+    try expectEqual(dirattrs.word(0o750, stamp), got.attrs);
+    try expectEqual(dirattrs.owners(10, 20), got.owners);
+    // The same answer put in again is the same entry, with what it keeps.
+    try expectEqual(id, c.insert(1, "d", false, &.{ .kind = .directory, .handle = 5 }, &still, 7).?);
+    try expectEqual(dirattrs.word(0o750, stamp), c.find(1, "d", false, &.{}).?.attrs);
+
+    // A change of some directory's bits begins: what is kept says
+    // nothing from then on, and nothing asked while it is made is to be
+    // kept.
+    dirattrs.changeBegin();
+    try expect(dirattrs.current(got.attrs, got.owners) == null);
+    try expectEqual(@as(u64, 0), dirattrs.stampNow());
+    dirattrs.changeEnd();
+    try expect(dirattrs.current(got.attrs, got.owners) == null);
+    const later = dirattrs.stampNow();
+    try expect(later > stamp);
+    // Asked again and kept, in the same entry.
+    c.setAttrs(1, "d", false, 5, dirattrs.word(0o700, later), dirattrs.owners(10, 20), &still, 7);
+    got = c.find(1, "d", false, &.{}).?;
+    try expectEqual(id, got.id);
+    kept = dirattrs.current(got.attrs, got.owners).?;
+    try expectEqual(@as(u16, 0o700), kept.mode);
+
+    // Only a directory's: a FIFO's number is its own, a file has none.
+    _ = c.insert(1, "pipe", false, &.{ .kind = .fifo, .fifo = 77, .handle = 8 }, &still, 7).?;
+    c.setAttrs(1, "pipe", false, 8, dirattrs.word(0o700, later), dirattrs.owners(3, 3), &still, 7);
+    try expectEqual(@as(u64, 77), c.find(1, "pipe", false, &.{}).?.fifo);
+    try expectEqual(@as(u64, 0), c.find(1, "pipe", false, &.{}).?.attrs);
+    c.setAttrs(1, "nothing", false, 8, dirattrs.word(0o700, later), 0, &still, 7); // no entry: nothing done
+    // Another directory put at the name is a new entry, with none kept.
+    _ = c.insert(1, "d", false, &.{ .kind = .directory, .handle = 6 }, &still, 7).?;
+    try expectEqual(@as(u64, 0), c.find(1, "d", false, &.{}).?.attrs);
+}
+
+test "names: lookups read a directory's bits and owner as one writer left them, while others write them" {
+    var c: Cache = undefined;
+    try c.init(1024);
+    defer c.deinit();
+    _ = c.insert(1, "d", false, &.{ .kind = .directory, .handle = 5 }, &still, 7).?;
+    // Each write keeps bits and an owner that go together: the owner's
+    // user is the stamp, its group the bits. A reader that got a word of
+    // one write and a word of another would see a pair that does not.
+    const Shared = struct {
+        cache: *Cache,
+        stop: std.atomic.Value(bool) = .init(false),
+        torn: std.atomic.Value(usize) = .init(0),
+        read: std.atomic.Value(usize) = .init(0),
+    };
+    const Reader = struct {
+        fn run(sh: *Shared) void {
+            while (!sh.stop.load(.acquire)) {
+                const got = sh.cache.find(1, "d", false, &.{}) orelse continue;
+                if (got.attrs == 0) continue;
+                _ = sh.read.fetchAdd(1, .monotonic);
+                const stamp: u32 = @truncate(dirattrs.stampOf(got.attrs));
+                const mode: u32 = @truncate(got.attrs & 0o7777);
+                if (got.owners != dirattrs.owners(stamp, mode)) _ = sh.torn.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var sh: Shared = .{ .cache = &c };
+    var readers: [3]std.Thread = undefined;
+    for (&readers) |*t| t.* = try std.Thread.spawn(.{}, Reader.run, .{&sh});
+    var stamp: u32 = 1;
+    while (stamp < 200_000 or sh.read.load(.monotonic) < 1000) : (stamp += 1) {
+        if (stamp > 20_000_000) break;
+        const mode: u16 = @intCast(stamp % 0o7777);
+        c.setAttrs(1, "d", false, 5, dirattrs.word(mode, stamp), dirattrs.owners(stamp, mode), &still, 7);
+    }
+    sh.stop.store(true, .release);
+    for (readers) |t| t.join();
+    try expectEqual(@as(usize, 0), sh.torn.load(.monotonic));
+    try expect(sh.read.load(.monotonic) >= 1000);
+}
+
+test "a cell keeps a directory's bits and owner for the walks that come to it by no name" {
+    var cell: dirattrs.Cell = .{};
+    try expect(cell.read() == null);
+    const stamp = dirattrs.stampNow();
+    cell.write(dirattrs.word(0o711, stamp), dirattrs.owners(4, 5));
+    const kept = cell.read().?;
+    try expectEqual(@as(u16, 0o711), kept.mode);
+    try expectEqual(@as(u32, 4), kept.uid);
+    try expectEqual(@as(u32, 5), kept.gid);
+    // What was read at an older stamp does not replace it.
+    cell.write(dirattrs.word(0o777, stamp - 1), dirattrs.owners(0, 0));
+    try expectEqual(@as(u16, 0o711), cell.read().?.mode);
+    // A change of any directory's bits: nothing is said by it until it
+    // is written again.
+    dirattrs.changeBegin();
+    dirattrs.changeEnd();
+    try expect(cell.read() == null);
+    cell.write(dirattrs.word(0o700, dirattrs.stampNow()), dirattrs.owners(4, 5));
+    try expectEqual(@as(u16, 0o700), cell.read().?.mode);
+    // Another directory's from now (a mount's place filled again).
+    cell.reset();
+    try expect(cell.read() == null);
+
+    // Readers and writers at once: a reader gets one writer's two words.
+    const Shared = struct {
+        cell: *dirattrs.Cell,
+        stop: std.atomic.Value(bool) = .init(false),
+        torn: std.atomic.Value(usize) = .init(0),
+        read: std.atomic.Value(usize) = .init(0),
+        next: std.atomic.Value(u32) = .init(1),
+    };
+    const Run = struct {
+        fn reader(sh: *Shared) void {
+            while (!sh.stop.load(.acquire)) {
+                const s = sh.cell.seq.load(.acquire);
+                const w = sh.cell.w.load(.acquire);
+                const o = sh.cell.o.load(.acquire);
+                if (s & 1 != 0 or sh.cell.seq.load(.acquire) != s or w == 0) continue;
+                _ = sh.read.fetchAdd(1, .monotonic);
+                const at: u32 = @truncate(dirattrs.stampOf(w));
+                if (o != dirattrs.owners(at, @truncate(w & 0o7777))) _ = sh.torn.fetchAdd(1, .monotonic);
+            }
+        }
+        fn writer(sh: *Shared) void {
+            while (!sh.stop.load(.acquire)) {
+                const at = sh.next.fetchAdd(1, .monotonic);
+                const mode: u16 = @intCast(at % 0o7777);
+                sh.cell.write(dirattrs.word(mode, at), dirattrs.owners(at, mode));
+            }
+        }
+    };
+    var sh: Shared = .{ .cell = &cell };
+    var threads: [4]std.Thread = undefined;
+    for (threads[0..2]) |*t| t.* = try std.Thread.spawn(.{}, Run.reader, .{&sh});
+    for (threads[2..]) |*t| t.* = try std.Thread.spawn(.{}, Run.writer, .{&sh});
+    var spins: usize = 0;
+    while (sh.read.load(.monotonic) < 100_000 and spins < 1 << 26) : (spins += 1) std.atomic.spinLoopHint();
+    sh.stop.store(true, .release);
+    for (threads) |t| t.join();
+    try expectEqual(@as(usize, 0), sh.torn.load(.monotonic));
+    try expect(sh.read.load(.monotonic) > 0);
 }

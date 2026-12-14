@@ -1970,8 +1970,55 @@ keeping no modes: each directory of the path asks its filesystem for
 its bits (`Fs.meta_at` by its handle, else `meta_of` by its path),
 some 50 ns a directory alone, and much more with copies on other
 CPUs, where those calls take the filesystem's locks (the overlay asks
-its layers, and with 4 copies is five times what user 0 takes). The
-modes kept in the cache's entries would make it a read (FS-57).
+its layers, and with 4 copies is five times what user 0 takes).
+
+Since 2026-12-14 a directory's bits and owner are kept with its entry
+in the cache of names, and for a mount's own directory and a held one
+in a cell ([decisions](decisions.md#storage), "A directory's permission
+bits and owner are kept with its name"): the walk of a user who is
+checked reads them and asks no filesystem. Measured with the same
+local build of `bench.zig`, which here ran each benchmark as user 0
+and as user 1000 in turn, twice in one boot; the commit before against
+the change, built beside each other and booted in turn, twice each,
+4 CPUs under KVM, pinned; another guest of mine ran tests on the
+machine's other cores during the first pair (load 0.5 to 1.7). Median
+ns, the range over the two boots, before → the change:
+
+| | user 0 | user 1000 |
+| --- | --- | --- |
+| `native_lookup` | 363 to 370 → 364 to 372 | 554 to 567 → 419 to 420 |
+| `native_lookup`, 4 copies | 371 to 373 → 370 to 373 | 748 to 818 → 427 to 428 |
+| `native_stat` | 340 to 342 → 338 to 344 | 534 to 536 → 395 to 398 |
+| `native_stat`, 4 copies | 378 to 381 → 374 to 379 | 758 to 834 → 430 to 434 |
+| `native_tree_walk` | 420 to 427 → 428 to 431 | 485 to 489 → 449 to 452 |
+| `erofs_lookup` | 528 to 530 → 527 to 528 | 820 to 822 → 574 to 576 |
+| `erofs_lookup`, 4 copies | 1813 to 1864 → 1781 to 1817 | 7108 to 7215 → 1736 to 1757 |
+| `overlay_lookup` | 536 to 548 → 532 to 533 | 1409 to 1462 → 582 to 585 |
+| `overlay_lookup`, 4 copies | 1830 to 2069 → 1780 to 1828 | 10557 to 11557 → 1726 to 1762 |
+| `overlay_tree_walk` | 474 to 480 → 480 to 482 | 650 to 653 → 514 to 515 |
+
+(`erofs_lookup` and `overlay_lookup` with one copy: the second pass
+of each boot; the first, 815 to 1170, is the volume read in.)
+
+User 1000 is now 50 to 55 ns from user 0 on a path of four
+directories, the four decisions (`permission.zig`, a call each), and
+with 4 copies no slower than user 0: nothing shared is taken. Through
+the overlay with 4 copies it is a sixth of what it was.
+
+User 0 reads nothing of this and does the same work a name as before.
+`native_lookup` and `native_stat` are where they were (over six boots
+of the commit before: 362 to 370 and 333 to 342); `native_tree_walk`
+is 4 to 6 ns (1%) slower than its 420 to 427, and `overlay_tree_walk`
+2 ns. How the walk's check is written moved user 0 by more than that
+though it runs none of it: with the walk's frame 16 bytes smaller in a
+debug build (one flag less in it) the three on myfs were 8 to 10 ns
+slower, and with the looks at what is kept taken out of the walk
+altogether, slower still (`native_lookup` 376 to 380); so it is where
+the code and the frame come to lie. The first build of the change was
+15 to 25 ns slower for a reason that was work: the entry no longer
+kept its name's hash, and a lookup among 10,000 names of one directory
+compared the bytes of the other names of its chain; 16 bits of the
+hash are kept again.
 
 The filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`) with
 handles that last, a name found by the directory's handle, and `/dev`

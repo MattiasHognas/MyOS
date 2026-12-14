@@ -31,9 +31,19 @@
 //! once a walk (user 0 with its capabilities is not, nor the kernel's
 //! own work), and whether it may search a directory of these bits and
 //! owner (`permission.zig`). A refusal is `error.AccessDenied`. The
-//! cache of names keeps no modes, so a checked walk asks the filesystem
-//! for each directory's (`attrsIn`: by its handle if it has one,
-//! `Fs.meta_at`, else by its path).
+//! bits and owner are read where the walk already is: with the entry of
+//! the cache of names the walk found the directory by (`Walk.kept`
+//! decides there, in the look it makes anyway), or, for a mount's own
+//! directory and for the held one a walk began at, in a cell of its own
+//! (`searchable`). They are right while no directory's bits or owner
+//! were changed since they were read (`dirattrs.zig`: one count for the
+//! machine, put up by `attrsChange` before such a change is asked of a
+//! filesystem, so it reaches every mount the directory is seen
+//! through); where they are not, or none are kept, the walk asks the
+//! filesystem (`attrsIn`: by the directory's handle if it has one,
+//! `Fs.meta_at`, else by its path) and keeps the answer. Nothing is kept
+//! of a filesystem whose names are not kept (`Fs.uncached`), nor for the
+//! directory a `..` leads to (`Above`).
 //!
 //! **A change acts on what the walk found** (Linux's `LOOKUP_PARENT`).
 //! The walk also hands out the directory the last name is in, as the
@@ -142,6 +152,8 @@ pub const mounttable = @import("mounttable.zig");
 /// The directories held (an open one, a working directory): `dirs.zig`.
 pub const dirs = @import("dirs.zig");
 pub const Dir = dirs.Dir;
+/// The permission bits and owners of directories, kept: `dirattrs.zig`.
+pub const dirattrs = @import("dirattrs.zig");
 
 /// What can go wrong with a path or a file. `syscall.zig` gives each its
 /// Linux error number.
@@ -279,6 +291,19 @@ fn heldOf(s: *const Slot) *std.atomic.Value(u32) {
     return &held_dirs[slotIndex(s)].n;
 }
 
+/// For each slot, the permission bits and owner of its mount's own
+/// directory as a checked walk last read them (`dirattrs.zig`: a walk
+/// comes to that directory by no name, so no entry of the cache of names
+/// keeps them). Beside `Slot` as `held_dirs` is, a line each: read by
+/// the checked walks into the mount, written when a change of a
+/// directory's bits made what was kept wrong.
+const RootAttrs = struct { cell: dirattrs.Cell align(64) = .{} };
+var root_attrs: [MAX_MOUNTS]RootAttrs = @splat(.{});
+
+fn rootAttrsOf(s: *const Slot) *dirattrs.Cell {
+    return &root_attrs[slotIndex(s)].cell;
+}
+
 /// The cache's id of the names in the directory with the handle `handle`
 /// in the mount in `s`, whose id is `instance`, for a filesystem whose
 /// directory handles last (`Fs.dirs_last`): made of the two, so it is the
@@ -329,6 +354,17 @@ pub fn useNames(cache: ?names_core.Interface) void {
     names = cache;
 }
 
+/// Where the walks keep directories' permission bits with the entries
+/// of the cache of names (`useKeeper`); null: with none.
+var keeper: ?names_core.Keeper = null;
+
+/// Keep what a checked walk asked of a directory's permission bits with
+/// its entry in the cache of names, by `k` (the cache's, `useNames`;
+/// null: not kept). Set once at boot, and by tests.
+pub fn useKeeper(k: ?names_core.Keeper) void {
+    keeper = k;
+}
+
 /// What a walk asks about the caller's permissions (`useChecks`).
 pub const Checks = struct {
     /// Whether the directories a walk goes through are to be checked
@@ -356,13 +392,32 @@ pub fn useChecks(c: ?Checks) void {
 /// `0o555`, a file `0o644`, or `0o555` where it cannot be written, user
 /// 0's).
 fn attrsIn(fs: *const Fs, handle: u64, rest: []const u8, dir: bool) Attrs {
+    var a: Attrs = undefined;
+    return if (attrsAt(fs, handle, &a)) a else attrsOfPath(fs, rest, dir);
+}
+
+/// `attrsIn` by the path alone.
+noinline fn attrsOfPath(fs: *const Fs, rest: []const u8, dir: bool) Attrs {
     var m: Meta = undefined;
-    if (handle != 0 and fs.dirs_last) if (fs.meta_at) |f| if (f(fs.ctx, handle, &m)) return .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
     if (fs.meta_of) |f| if (f(fs.ctx, rest, &m)) return .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
     const fallback: u16 = if (dir or fs.create == null) 0o555 else 0o644;
     const mode: u16 = if (fs.mode_of) |f| f(fs.ctx, rest) orelse fallback else fallback;
     const owner: [2]u32 = if (fs.owner_of) |f| f(fs.ctx, rest) orelse .{ 0, 0 } else .{ 0, 0 };
     return .{ .mode = mode & 0o7777, .uid = owner[0], .gid = owner[1] };
+}
+
+/// `attrsIn` by the handle alone, into `out`: false where the handle
+/// does not answer (`attrsOfPath` then). What it says is that
+/// directory's, whatever its path names by now. (The two are functions
+/// of their own for `searchable`, whose walk is deep already: one small
+/// frame is under the filesystem's, not that of both ways.)
+noinline fn attrsAt(fs: *const Fs, handle: u64, out: *Attrs) bool {
+    if (handle == 0 or !fs.dirs_last) return false;
+    const f = fs.meta_at orelse return false;
+    var m: Meta = undefined;
+    if (!f(fs.ctx, handle, &m)) return false;
+    out.* = .{ .mode = m.mode, .uid = m.uid, .gid = m.gid };
+    return true;
 }
 
 /// The permission bits, owner and group of what `path` names (a walk's
@@ -1504,7 +1559,26 @@ fn setModeOnce(path: []const u8, walked: ?*const Walked, mode: u16) ChangeError!
     try c.begin(path, walked);
     defer c.end();
     const f = c.at.fs().set_mode orelse return error.ReadOnly;
+    const kept = attrsChange(&c);
+    defer if (kept) dirattrs.changeEnd();
     return f(c.at.fs().ctx, &c.name, mode) catch |e| refused(e);
+}
+
+/// A change of the permission bits or owner of what `c` names is about
+/// to be asked of its filesystem: counted, if that is or may be a
+/// directory, so that what is kept of directories' bits is wrong from now
+/// (`dirattrs.changeBegin`; the caller ends it, `dirattrs.changeEnd`).
+/// Not counted only for what the walk found to be no directory by a
+/// handle its filesystem holds the change to (`Name.was`): a file's bits
+/// are not kept, and its changes (a set-ID bit cleared by a write) leave
+/// the directories' alone.
+fn attrsChange(c: *const OfObject) bool {
+    if (c.at.fs().root != 0) if (c.w) |w| if (w.handle != 0) switch (w.kind) {
+        .file, .symlink, .fifo, .other => return false,
+        .directory, .none, .unknown => {},
+    };
+    dirattrs.changeBegin();
+    return true;
 }
 
 /// A file's permission bits (the type's left out), owner and group, which
@@ -1541,6 +1615,8 @@ fn setModeCheckedOnce(path: []const u8, walked: ?*const Walked, decide: ModeDeci
     defer c.end();
     const f = c.at.fs().set_mode orelse return error.ReadOnly;
     const mode = try decide.f(decide.ctx, seen.attrs);
+    const kept = attrsChange(&c);
+    defer if (kept) dirattrs.changeEnd();
     return f(c.at.fs().ctx, &c.name, mode) catch |e| refused(e);
 }
 
@@ -1557,6 +1633,8 @@ fn setOwnerCheckedOnce(path: []const u8, walked: ?*const Walked, clear_setid: bo
     defer c.end();
     const f = c.at.fs().set_owner orelse return error.ReadOnly;
     const owner = try decide.f(decide.ctx, seen.attrs);
+    const kept = attrsChange(&c);
+    defer if (kept) dirattrs.changeEnd();
     return f(c.at.fs().ctx, &c.name, owner[0], owner[1], clear_setid) catch |e| refused(e);
 }
 
@@ -1880,6 +1958,8 @@ fn setOwnerOnce(path: []const u8, walked: ?*const Walked, uid: ?u32, gid: ?u32, 
     try c.begin(path, walked);
     defer c.end();
     const f = c.at.fs().set_owner orelse return error.ReadOnly;
+    const kept = attrsChange(&c);
+    defer if (kept) dirattrs.changeEnd();
     return f(c.at.fs().ctx, &c.name, uid, gid, clear_setid) catch |e| refused(e);
 }
 
@@ -2227,6 +2307,7 @@ fn fill(s: *Slot, path: []const u8, fs: Fs, flags: MountFlags, release_fn: ?*con
     s.len.store(@intCast(path.len), .release);
     s.mount = .{ .path = path, .fs = fs, .flags = flags, .release = release_fn };
     heldOf(s).store(0, .release);
+    rootAttrsOf(s).reset();
     // The count of held directories is told of a last holder by `dirs`
     // (`dirLeft`): set before any directory of a mount can be held.
     dirs.on_last = dirLeft;
@@ -2636,7 +2717,10 @@ const Walk = struct {
     /// What the name last looked at is.
     w: What = .{ .kind = .none },
     /// The directory the last name of the path was looked for in, as
-    /// `parent` was then (`Walked.parent`); 0: not known.
+    /// `parent` was then (`Walked.parent`); 0: not known. On the way, the
+    /// directory the one the walk stands in was found in (`took`: the
+    /// same thing a name earlier), by which a checked walk keeps what it
+    /// asked of that one's bits (`search`, `keepAttrs`).
     last_parent: u64 = 0,
     /// Its handle, as the filesystem gave it (`Walked.dir`).
     last_dir: u64 = 0,
@@ -2649,6 +2733,18 @@ const Walk = struct {
     /// (so a walk with no cache of names, which does not look at the
     /// names above the last, leaves it false).
     notdir: bool = false,
+    /// The directories the walk goes through are checked for the
+    /// caller's search permission (`Checks`).
+    checked: bool = false,
+    /// Of a checked walk: whether the caller may search the directory the
+    /// walk stands in. Said by what the cache of names keeps of its bits
+    /// and owner, if that is right (`kept`): yes or no, with no
+    /// filesystem asked. Else to be asked (`searchable`), and what the
+    /// filesystem says kept: with the directory's entry, which is under
+    /// `last_parent` (`ask_kept`), or, where the walk came to it by no
+    /// name it found in the cache, in the cell of its mount or of the
+    /// held directory, if it is one of those (`ask`).
+    search: enum(u8) { ask, ask_kept, yes, no } = .ask,
 
     /// Where a walk of `path` starts, and starts again once a link was
     /// replaced by its target: at the root.
@@ -2722,6 +2818,7 @@ const Walk = struct {
         st.mode = if (cached) .cached else .asked;
         st.parent = s.instance.load(.monotonic);
         st.w = .{ .kind = .directory, .handle = s.mount.fs.root };
+        st.search = .ask;
     }
 
     /// Whether a filesystem is mounted at `path`, the path walked so far:
@@ -2783,6 +2880,9 @@ const Walk = struct {
                 .miss => {},
             },
             .asked => if (!whole and (names == null or fs.what == null)) {
+                // Not looked at: the walk stands in no directory it has a
+                // handle of (a checked one asks by the path, `searchable`).
+                st.w.handle = 0;
                 return if (fs.readlink == null) .other else .link_only;
             },
         }
@@ -2813,7 +2913,13 @@ const Walk = struct {
         // again, and kept with it.
         if (info.kind == .symlink and info.target_len == null and target.len != 0) return .miss;
         st.w = .{ .kind = info.kind, .handle = info.handle, .fifo = info.fifo, .lower = info.lower, .target_len = info.target_len orelse 0 };
-        return if (st.took(info.id) != null) .link else .other;
+        if (st.took(info.id) != null) return .link;
+        // A directory whose bits and owner are kept with its entry, and
+        // right: whether a checked walk may search it is said here.
+        if (st.checked and info.kind == .directory) if (dirattrs.current(info.attrs, info.owners)) |a| {
+            st.search = if (checks.?.may_search(.{ .mode = a.mode, .uid = a.uid, .gid = a.gid })) .yes else .no;
+        };
+        return .other;
     }
 
     /// The name looked at is what `st.w` says, and its entry in the cache
@@ -2822,9 +2928,12 @@ const Walk = struct {
         switch (st.w.kind) {
             .symlink => return st.w.target_len,
             .directory => if (id) |i| {
+                st.last_parent = st.parent;
                 st.parent = i;
+                st.search = .ask_kept;
             } else {
                 st.mode = .asked;
+                st.search = .ask;
             },
             // Nothing on the way: nothing at the end.
             .none => st.mode = .nothing,
@@ -2871,15 +2980,86 @@ noinline fn nameEnd(path: []const u8, start: usize) usize {
 }
 
 /// For `walk`: whether the caller may search the directory the walk `st`
-/// stands in, whose path is `dir` (`Checks.may_search`), its permission
-/// bits asked by its handle where they can be (`attrsIn`). A function of
-/// its own: its frame is not in the walk's while a filesystem is asked
-/// about a name.
-noinline fn searchable(st: *const Walk, dir: []const u8) bool {
+/// stands in, whose path is `dir` (`Checks.may_search`): as what the
+/// cache of names keeps of its entry said when the walk found it
+/// (`Walk.search`), and where that did not say: by the
+/// cell of a mount's own directory or of the held one the walk began at
+/// (`from`), if that is right (`cellSays`); else its permission bits
+/// asked by its handle where they can be (`attrsAt`, else
+/// `attrsOfPath`), and kept for the next walk (`keepAttrs`,
+/// `dirattrs.zig`). A function of its own: its frame is not in the
+/// walk's while a filesystem is asked about a name.
+/// (And small: it is under the filesystem's when the bits are asked, so
+/// what comes before and after the asking is in functions of their own.)
+noinline fn searchable(st: *const Walk, dir: []const u8, from: ?*const From) bool {
+    switch (st.search) {
+        .yes => return true,
+        .no => return false,
+        .ask, .ask_kept => {},
+    }
     const s = st.slot orelse return true;
-    const rest = dir[@min(st.skipped, dir.len)..];
-    const a = attrsIn(&s.mount.fs, st.w.handle, if (rest.len == 0) "/" else rest, true);
+    switch (cellSays(st, s, dir, from)) {
+        .yes => return true,
+        .no => return false,
+        .ask => {},
+    }
+    const stamp = dirattrs.stampNow();
+    var a: Attrs = undefined;
+    const by_handle = attrsAt(&s.mount.fs, st.w.handle, &a);
+    if (!by_handle) a = attrsOfPath(&s.mount.fs, restOf(st, dir), true);
+    if (stamp != 0) keepAttrs(st, s, dir, from, &a, stamp, by_handle);
     return checks.?.may_search(a);
+}
+
+/// For `searchable`: the path in its mount of the directory the walk
+/// `st` stands in, whose path is `dir`.
+noinline fn restOf(st: *const Walk, dir: []const u8) []const u8 {
+    const rest = dir[@min(st.skipped, dir.len)..];
+    return if (rest.len == 0) "/" else rest;
+}
+
+/// For `searchable`: the cell that keeps the bits of the directory the
+/// walk `st` stands in, in the mount in `s`, whose path is `dir`: the
+/// mount's, at its own directory; the held directory's the walk began at
+/// (`from`), while it stands there; null for any other. (Nothing is kept
+/// of a filesystem whose names are not kept either.)
+fn cellOf(st: *const Walk, s: *const Slot, dir: []const u8, from: ?*const From) ?*dirattrs.Cell {
+    if (st.search != .ask or s.mount.fs.uncached) return null;
+    if (dir.len <= st.skipped) return rootAttrsOf(s);
+    // (By the mount's id in the directory's and by its handle, which is
+    // no other directory's in that mount: a walk that has gone on with
+    // nothing kept still has the first.)
+    const f = from orelse return null;
+    return if (f.id != 0 and f.id == st.parent and f.handle == st.w.handle) f.attrs else null;
+}
+
+/// For `searchable`: what the directory's cell (`cellOf`) says, if it
+/// has one that is right.
+noinline fn cellSays(st: *const Walk, s: *const Slot, dir: []const u8, from: ?*const From) enum(u8) { ask, yes, no } {
+    const c = cellOf(st, s, dir, from) orelse return .ask;
+    const a = c.read() orelse return .ask;
+    return if (checks.?.may_search(.{ .mode = a.mode, .uid = a.uid, .gid = a.gid })) .yes else .no;
+}
+
+/// For `searchable`: what the filesystem said of the directory the walk
+/// stands in (`a`, asked at the stamp `stamp`) kept: with its entry in
+/// the cache of names, which the walk found under `last_parent` by the
+/// last name of `dir`, if no change of a name began in the mount since
+/// the walk went into it; or in its cell (`cellOf`), a held directory's
+/// only what its handle answered (`by_handle`) or its path while that
+/// was its path: no directory renamed or removed since the path was
+/// read (`From.seen`), and none being so now (`dirs.steady`).
+noinline fn keepAttrs(st: *const Walk, s: *Slot, dir: []const u8, from: ?*const From, a: *const Attrs, stamp: u64, by_handle: bool) void {
+    const w = dirattrs.word(a.mode, stamp);
+    const o = dirattrs.owners(a.uid, a.gid);
+    if (cellOf(st, s, dir, from)) |c| {
+        const own = dir.len <= st.skipped or by_handle or (if (from) |f| dirs.steady(f.seen) else false);
+        if (own) c.write(w, o);
+        return;
+    }
+    if (st.search != .ask_kept or st.mode != .cached) return;
+    const k = keeper orelse return;
+    k.set_attrs(k.ctx, st.last_parent, lastName(dir), s.mount.fs.fold_case, st.w.handle, w, o, &s.gen, st.seen orelse return);
 }
 
 /// For `walk`: whether the caller's walks are checked (`Checks.needed`).
@@ -4074,13 +4254,18 @@ pub const From = struct {
     /// (`dirs.seen`): the walk starts at the directory only if no
     /// directory was renamed or removed since (`Walk.beginFrom`).
     seen: u64,
+    /// Where the directory's permission bits and owner are kept for the
+    /// checked walks that begin at it (`dirs.Dir.attrs`); null: nowhere.
+    attrs: ?*dirattrs.Cell = null,
 
     /// A walk from the held directory `d`, whose path, read at the count
     /// `seen`, is the first `len` bytes of the path walked. (Its place
     /// never changes: read with nothing held but the object.)
     pub fn of(d: *const Dir, len: usize, seen: u64) From {
         const p = &d.place;
-        return .{ .slot = p.slot, .instance = p.instance, .id = p.id, .handle = p.handle, .len = len, .seen = seen };
+        // (The cell is the object's, written by whoever walks from it,
+        // under its own count of writes.)
+        return .{ .slot = p.slot, .instance = p.instance, .id = p.id, .handle = p.handle, .len = len, .seen = seen, .attrs = @constCast(&d.attrs) };
     }
 };
 
@@ -4402,14 +4587,19 @@ const Walker = struct {
     /// As `walk`'s `objects`, and `Walked.object`.
     objects: bool = false,
     at_object: bool = false,
-    /// As `walk`'s `from`, until the first pass has begun.
+    /// As `walk`'s `from`: where the first pass begins (`begun`), and
+    /// where a checked walk keeps what it asked of that directory's bits
+    /// (`searchable`).
     from: ?*const From = null,
     /// `Walked.moves`, noted as the walk begins.
     dir_moves: u64 = 0,
 
     /// Each directory the walk goes through is checked for the caller's
-    /// search permission (`Checks`).
+    /// search permission (`Checks`; `Walk.checked` is the same, for the
+    /// looks into the cache).
     checked: bool = false,
+    /// The first pass has begun: a later one begins at the root.
+    begun: bool = false,
 
     /// The first pass of the walk of `path` begun at the held directory
     /// `f` (`walk`'s `from`): the walk `st` stands in it, past its path;
@@ -4437,6 +4627,7 @@ const Walker = struct {
         @memcpy(out[0..path.len], path);
         wk.* = .{ .out = out, .scratch = scratch, .len = path.len, .follow_last = follow_last, .allowed = allowed, .walked = walked, .st = st, .moved = moved, .objects = objects, .dir_moves = if (walked != null) dirs.noteMoves() else 0 };
         wk.checked = walkChecked();
+        st.checked = wk.checked;
     }
 
     fn moves(wk: *const Walker) []const viewmoves.Move {
@@ -4475,8 +4666,8 @@ const Walker = struct {
                 wk.end = 1;
                 // At the root; the first pass of a path from a held
                 // directory, at that directory.
-                const from = wk.from;
-                wk.from = null;
+                const from = if (wk.begun) null else wk.from;
+                wk.begun = true;
                 const at = if (from) |f| startAt(wk.st, f, wk.out[0..wk.len], wk.allowed) else 0;
                 if (at != 0) wk.end = at else wk.st.begin(wk.out[0..wk.len]);
             }
@@ -4487,8 +4678,10 @@ const Walker = struct {
             const last = wk.end == wk.len;
             if (wk.allowed) |a| if (!a.allows(a.ctx, wk.out[0..wk.end])) return error.NotFound;
             // The directory the name is looked for in, searched (each
-            // one, the mounts' roots too: Linux's `may_lookup`).
-            if (wk.checked and wk.st.w.kind == .directory and !searchable(wk.st, wk.out[0 .. start - 1])) return error.AccessDenied;
+            // one, the mounts' roots too: Linux's `may_lookup`): by what
+            // the cache of names keeps of its bits, said when its entry
+            // was found; else asked (`searchable`, `Walk.search`).
+            if (wk.checked and wk.st.w.kind == .directory and !searchable(wk.st, wk.out[0 .. start - 1], wk.from)) return error.AccessDenied;
             // The last part, if a link is not followed there: looked at
             // only for a caller that wants to know what it is.
             wk.follow = !last or wk.follow_last;
