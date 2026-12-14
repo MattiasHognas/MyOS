@@ -70,6 +70,15 @@ nc -l 7071 < /tmp/answer > /tmp/asked &
 echo 'GET /some/page HTTP/1.0' | nc 127.0.0.1 7071
 fg
 head -n 1 /tmp/asked
+# A client whose input comes late: the listening nc has sent its answer and
+# shut its sending side long before ping's last lines come down the pipe
+# (a second on), and they are still sent: a client goes on after the
+# peer's end until its own input has ended.
+nc -l 7073 < /tmp/answer > /tmp/late &
+#wait 1
+ping -c 2 localhost | nc 127.0.0.1 7073
+fg
+wc -l /tmp/late
 nc 127.0.0.1 7072 < /dev/null
 echo refused-status $?
 nc a..b 80
