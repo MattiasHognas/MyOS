@@ -19,7 +19,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What is left before the stop: room on the kernel stack (MEM-14)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
@@ -1383,32 +1382,23 @@ Next free id: NET-27
 
 ## Memory and scheduling
 
-Next free id: MEM-15
-
-*Planned*
-
-- [ ] **MEM-14 Room on the kernel stack**: the suite's deepest path
-  takes 11320 bytes of the 16 KiB stack on my machine, 11896 had the
-  deepest allocation grown the heap, and CI's emulator measures some
-  500 more, against the 12288 the tests allow: an ordinary change can
-  fail the check (it did once, 2026-12-14, and three of that day's
-  changes had to cut frames of their own first). The stack stays 16 KiB
-  and the limit 12288. To do: the deepest chains found with the probe
-  (`zig build test-kernel -Dstack-probe=true`, then the suite:
-  `MYOS_STACK_PROBE deepest ...` for each system call) in the suite and
-  in the boot into Debian, and cut where they are deepest: a FAT32
-  `open` that makes a file, `open` on myfs that makes one where the
-  tree splits, a directory of `/sys` opened, `getdents64` through the
-  overlay, `execve`'s walk. Frames moved off the path (a callee not
-  inlined, a buffer on the heap or kept for each CPU), never a check
-  dropped. *Done when*: the suite's two peaks are under 10900 and 11300
-  bytes on my machine and the boot into Debian's under 11000, the
-  deepest five chains before and after are in
-  [development](development.md), and the names' benchmarks are
-  measured before and after.
+Next free id: MEM-16
 
 *When needed*
 
+- [ ] **MEM-15 The frames left on the deepest paths**: what the
+  suite's deepest chains still have that is large, after the cut of
+  2026-12-14 ([testing](testing.md#stack-frame-check)), none of it on
+  the deepest one now (a page of a file read from myfs under a path's
+  copy from user memory, 10744 bytes with `-Dstack-probe`). A view's
+  move that binds a directory: `syscall.sysViewMove` 1376 bytes,
+  `viewMoved` 752, `vfs.newBound` 1344, `bindAt` 816, `holdDir` 832.
+  The text of a file of `/proc`: `procfs.statusText` 2008 and
+  `smallText` 1848 under `syscall.openGenerated` 928, with the
+  standard library's formatting below them (some 2.5 KiB to the
+  allocation). A test's own frame under a cold lookup
+  (`main.erofsVolume` 2592). When one of them is the suite's deepest
+  again, or the peak comes within 1 KiB of the 12288 the tests allow.
 - [ ] **MEM-12 `execve`'s arguments copied once, into the new stack**:
   the strings are copied from the caller into the kernel's heap
   (`syscall.copyStringList`, up to 2 MiB with their pointers), then laid

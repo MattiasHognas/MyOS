@@ -155,6 +155,25 @@ const Volume = struct {
 /// directory's names by its handle (`vfs.dirId`).
 pub const ROOT: u64 = 1 << 39;
 
+/// A table from one number to another, as `std.AutoHashMapUnmanaged` is.
+/// In a Debug build with a hash of its own: the standard one's (Wyhash)
+/// takes some 3.6 KiB of stack there, at the bottom of every look for a
+/// directory's number, and the depth of those is what the test runs
+/// measure. A release build hashes as the standard table does.
+fn NumberMap(comptime K: type, comptime V: type) type {
+    const Context = struct {
+        pub fn hash(c: @This(), k: K) u64 {
+            if (comptime @import("builtin").mode != .debug) return std.hash_map.getAutoHashFn(K, @This())(c, k);
+            // (A multiplication spreads the bits upwards; the table takes
+            // its place from the low ones and its mark from the high.)
+            const h = @as(u64, k) *% 0x9E3779B97F4A7C15;
+            return h ^ (h >> 32);
+        }
+        pub const eql = std.hash_map.getAutoEqlFn(K, @This());
+    };
+    return std.HashMapUnmanaged(K, V, Context, std.hash_map.default_max_load_percentage);
+}
+
 /// The numbers a volume's directories are known by to the VFS (their
 /// handles, `vfs.Fs.dirs_last`). A directory's place on the disk is its
 /// first cluster, which a rename keeps, but which another directory or a
@@ -176,10 +195,10 @@ pub const ROOT: u64 = 1 << 39;
 /// handle. Some 24 bytes a place a file was taken away from, no more
 /// places than the volume's directories have. Under the volume's lock.
 const DirNumbers = struct {
-    by_cluster: std.AutoHashMapUnmanaged(u32, u64) = .empty,
-    by_number: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    by_cluster: NumberMap(u32, u64) = .empty,
+    by_number: NumberMap(u64, u32) = .empty,
     next: u64 = ROOT + 1,
-    reused: std.AutoHashMapUnmanaged(u64, u24) = .empty,
+    reused: NumberMap(u64, u24) = .empty,
 
     fn deinit(d: *DirNumbers) void {
         d.by_cluster.deinit(heap.allocator);
@@ -538,6 +557,21 @@ const NAME_KEPT = 64;
 /// directory's names are hashed: `fat32.Index`). The calls that change something
 /// look for themselves. `v` locked.
 noinline fn lookupCached(v: *Volume, path: []const u8, out: *fat32.Entry) fat32.Error!void {
+    // (What is known and what is kept in frames of their own: each is a
+    // name and an entry beside it, and this frame is on the stack while
+    // the volume reads the directory.)
+    if (try lookupKnown(v, path, out)) return;
+    v.vol.lookupInto(path, out) catch |e| {
+        keepMissing(v, path, e);
+        return e;
+    };
+    keepFound(v, path, out);
+}
+
+/// For `lookupCached`: what is known of `path` since the volume last
+/// changed. True: the entry is in `out`; an error: it is known not to be
+/// there; false: nothing is known.
+fn lookupKnown(v: *Volume, path: []const u8, out: *fat32.Entry) fat32.Error!bool {
     switch (v.names.get(path)) {
         .value => |known| switch (known.what) {
             .not_found => return error.NotFound,
@@ -547,18 +581,23 @@ noinline fn lookupCached(v: *Volume, path: []const u8, out: *fat32.Entry) fat32.
                 // Its name where a lookup leaves it: the reader's buffer.
                 @memcpy(v.vol.name_buf[0..known.name_len], known.name[0..known.name_len]);
                 out.name = v.vol.name_buf[0..known.name_len];
-                return;
+                return true;
             },
         },
-        .nothing, .unknown => {},
+        .nothing, .unknown => return false,
     }
-    v.vol.lookupInto(path, out) catch |e| {
-        // (Only what the volume says is not there: a read that failed may
-        // work the next time, and damage is told every time.)
-        if (e == error.NotFound) v.names.put(path, &.{ .what = .not_found });
-        if (e == error.NotDirectory) v.names.put(path, &.{ .what = .not_directory });
-        return e;
-    };
+}
+
+/// For `lookupCached`: `path` kept as not there, if that is what the
+/// volume said (`e`). (Only that: a read that failed may work the next
+/// time, and damage is told every time.)
+fn keepMissing(v: *Volume, path: []const u8, e: fat32.Error) void {
+    if (e == error.NotFound) v.names.put(path, &.{ .what = .not_found });
+    if (e == error.NotDirectory) v.names.put(path, &.{ .what = .not_directory });
+}
+
+/// For `lookupCached`: the entry found at `path` kept, if its name fits.
+fn keepFound(v: *Volume, path: []const u8, out: *const fat32.Entry) void {
     if (out.name.len > NAME_KEPT) return;
     var named: Named = .{ .what = .entry, .e = out.*, .name_len = @intCast(out.name.len) };
     @memcpy(named.name[0..out.name.len], out.name);

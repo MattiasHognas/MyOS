@@ -1080,22 +1080,31 @@ pub const Volume = struct {
 
     /// The target of the symbolic link `ino`, copied into `buf` as far as
     /// it fits; its whole length is returned.
+    ///
+    /// (A target kept in the tree is read by a function of its own: this
+    /// frame is under the tree read cold for the inode, deep below a
+    /// walk.)
     pub fn readlink(v: *Volume, ino: u64, buf: []u8) Error!usize {
         try v.readable();
         var i: Inode = undefined;
         try v.getInode(ino, &i);
         if (i.fileType() != .symlink) return error.Invalid;
         const n: usize = @intCast(i.size);
-        if (linkInTree(&i)) {
-            // Beside its inode in the tree: nothing more is read where
-            // the inode's leaf was.
-            const t = (try v.tree.get(linkKey(ino))) orelse return error.Corrupt;
-            if (t.len != n) return error.Corrupt;
-            const part = @min(buf.len, n);
-            @memcpy(buf[0..part], t[0..part]);
-            return n;
-        }
+        if (linkInTree(&i)) return v.linkFromTree(ino, n, buf);
         _ = try v.readData(ino, &i, 0, buf[0..@min(buf.len, n)]);
+        return n;
+    }
+
+    /// For `readlink`: the target of `n` bytes kept beside the link's
+    /// inode in the tree (nothing more is read where the inode's leaf
+    /// was).
+    fn linkFromTree(v: *Volume, ino: u64, n: usize, buf: []u8) Error!usize {
+        const key = linkKey(ino);
+        var f: tree_mod.Found = undefined;
+        if (!try v.tree.findInto(&key, &f)) return error.Corrupt;
+        if (!f.key.eql(key) or f.value.len != n) return error.Corrupt;
+        const part = @min(buf.len, n);
+        @memcpy(buf[0..part], f.value[0..part]);
         return n;
     }
 

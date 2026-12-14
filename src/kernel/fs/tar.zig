@@ -5,6 +5,22 @@
 
 const std = @import("std");
 
+/// Whether `a` and `b` are the same bytes. In a Debug build a loop of its
+/// own: `std.mem.eql` takes over a kilobyte of stack there, and a name is
+/// compared here at the bottom of a walk, whose depth is what the test
+/// runs measure. A release build compares as the standard library does.
+fn same(a: []const u8, b: []const u8) bool {
+    if (comptime @import("builtin").mode != .debug) return std.mem.eql(u8, a, b);
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
+
+/// Whether `text` begins with `prefix` (`same`).
+fn begins(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and same(text[0..prefix.len], prefix);
+}
+
 /// One archive member: normalized name, ustar type flag and contents. A
 /// name longer than 100 bytes is stored in two parts, `prefix` and `name`,
 /// with a slash between them that is not stored.
@@ -18,22 +34,22 @@ pub const Entry = struct {
 
     /// Whether the entry's full name is `want` (normalized).
     pub fn named(e: Entry, want: []const u8) bool {
-        if (e.prefix.len == 0) return std.mem.eql(u8, e.name, want);
+        if (e.prefix.len == 0) return same(e.name, want);
         return want.len == e.prefix.len + 1 + e.name.len and
-            std.mem.startsWith(u8, want, e.prefix) and want[e.prefix.len] == '/' and
+            begins(want, e.prefix) and want[e.prefix.len] == '/' and
             std.mem.endsWith(u8, want, e.name);
     }
 
     /// Whether the entry is somewhere below the directory `dir`
     /// (normalized, not empty): its full name starts with `dir` and a slash.
     pub fn below(e: Entry, dir: []const u8) bool {
-        if (e.prefix.len == 0) return e.name.len > dir.len and std.mem.startsWith(u8, e.name, dir) and e.name[dir.len] == '/';
+        if (e.prefix.len == 0) return e.name.len > dir.len and begins(e.name, dir) and e.name[dir.len] == '/';
         // The full name is prefix + "/" + name.
-        if (dir.len < e.prefix.len) return std.mem.startsWith(u8, e.prefix, dir) and e.prefix[dir.len] == '/';
-        if (dir.len == e.prefix.len) return std.mem.eql(u8, e.prefix, dir);
+        if (dir.len < e.prefix.len) return begins(e.prefix, dir) and e.prefix[dir.len] == '/';
+        if (dir.len == e.prefix.len) return same(e.prefix, dir);
         const rest = dir[e.prefix.len..];
-        return std.mem.startsWith(u8, dir, e.prefix) and rest[0] == '/' and
-            e.name.len > rest.len - 1 and std.mem.startsWith(u8, e.name, rest[1..]) and e.name[rest.len - 1] == '/';
+        return begins(dir, e.prefix) and rest[0] == '/' and
+            e.name.len > rest.len - 1 and begins(e.name, rest[1..]) and e.name[rest.len - 1] == '/';
     }
 };
 
@@ -61,7 +77,7 @@ pub fn fullName(e: Entry, buf: []u8) ?[]const u8 {
 pub fn childOf(full: []const u8, dir: []const u8) ?struct { name: []const u8, exact: bool } {
     var rest = full;
     if (dir.len != 0) {
-        if (full.len <= dir.len + 1 or !std.mem.startsWith(u8, full, dir) or full[dir.len] != '/') return null;
+        if (full.len <= dir.len + 1 or !begins(full, dir) or full[dir.len] != '/') return null;
         rest = full[dir.len + 1 ..];
     }
     if (rest.len == 0) return null;
@@ -93,7 +109,7 @@ pub fn nextInDirectory(archive: []const u8, dir: []const u8, offset: *usize, nam
             const other = next(archive, &scan) orelse break;
             const other_full = fullName(other, &earlier_buf) orelse continue;
             const other_child = childOf(other_full, dir) orelse continue;
-            if (std.mem.eql(u8, other_child.name, child.name)) {
+            if (same(other_child.name, child.name)) {
                 seen = true;
                 break;
             }
@@ -109,7 +125,7 @@ pub fn nextInDirectory(archive: []const u8, dir: []const u8, offset: *usize, nam
             while (next(archive, &ahead)) |later| {
                 const later_full = fullName(later, &earlier_buf) orelse continue;
                 const later_child = childOf(later_full, dir) orelse continue;
-                if (!later_child.exact and std.mem.eql(u8, later_child.name, child.name)) directory = true;
+                if (!later_child.exact and same(later_child.name, child.name)) directory = true;
             }
         }
         @memcpy(name_buf[0..child.name.len], child.name);
@@ -164,7 +180,7 @@ fn cstr(field: []const u8) []const u8 {
 /// "./bin/hello" and "/bin/hello" both become "bin/hello".
 pub fn normalize(name: []const u8) []const u8 {
     var n = name;
-    if (std.mem.startsWith(u8, n, "./")) n = n[2..];
+    if (begins(n, "./")) n = n[2..];
     return std.mem.trim(u8, n, "/");
 }
 
@@ -180,7 +196,7 @@ pub fn next(archive: []const u8, off: *usize) ?Entry {
     if (start + size > archive.len) return null; // truncated archive
     off.* = start + std.mem.alignForward(u64, size, 512);
     // The prefix field belongs to the ustar format only ("ustar" at 257).
-    const prefix = if (std.mem.eql(u8, h[257..262], "ustar")) normalize(cstr(h[345..500])) else "";
+    const prefix = if (same(h[257..262], "ustar")) normalize(cstr(h[345..500])) else "";
     return .{ .prefix = prefix, .name = normalize(cstr(h[0..100])), .typ = h[156], .data = archive[start..][0..size], .link = cstr(h[157..257]) };
 }
 
@@ -229,13 +245,13 @@ fn fullLen(e: Entry) usize {
 /// Whether the first `want.len` bytes of the entry's whole name are `want`.
 fn fullStartsWith(e: Entry, want: []const u8) bool {
     if (want.len > fullLen(e)) return false;
-    if (e.prefix.len == 0) return std.mem.eql(u8, e.name[0..want.len], want);
+    if (e.prefix.len == 0) return same(e.name[0..want.len], want);
     const p = @min(want.len, e.prefix.len);
-    if (!std.mem.eql(u8, e.prefix[0..p], want[0..p])) return false;
+    if (!same(e.prefix[0..p], want[0..p])) return false;
     if (want.len <= e.prefix.len) return true;
     if (want[e.prefix.len] != '/') return false;
     const rest = want[e.prefix.len + 1 ..];
-    return std.mem.eql(u8, e.name[0..rest.len], rest);
+    return same(e.name[0..rest.len], rest);
 }
 
 /// The names of an archive, found once (when it is mounted) and kept: a

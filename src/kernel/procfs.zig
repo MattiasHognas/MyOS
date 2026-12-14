@@ -413,6 +413,23 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
         /// open).
         ended: bool = false,
 
+        /// The line's two forms, each printed from a frame that holds its
+        /// own arguments only. The list has room for the line by then
+        /// (`mount`): nothing is allocated from under the formatting,
+        /// which goes deep.
+        fn infoLine(o: *@This(), m: *const vfs.MountLine, path: []const u8, mode: []const u8, opts: []const u8, source: []const u8) error{OutOfMemory}!void {
+            // id parent major:minor root mount-point options - type source super-options
+            // (The super-options' `ro` or `rw` is the filesystem's.)
+            // The root is the mount's own directory in its filesystem:
+            // a bind's is the directory it shows (`vfs.bind`).
+            const fs_mode = if (m.fs_read_only) "ro" else "rw";
+            try o.list.print(heap.allocator, "{d} {d} {d}:{d} {s} {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.root, path, mode, opts, m.kind, source, fs_mode });
+        }
+
+        fn plainLine(o: *@This(), m: *const vfs.MountLine, path: []const u8, mode: []const u8, opts: []const u8, source: []const u8) error{OutOfMemory}!void {
+            try o.list.print(heap.allocator, "{s} {s} {s} {s}{s},relatime 0 0\n", .{ source, path, m.kind, mode, opts });
+        }
+
         fn mount(o: *@This(), m: *const vfs.MountLine) error{OutOfMemory}!void {
             // As the process's root shows it (`chroot`, `pivot_root`): a
             // mount that is not at or below the root is not told, as on
@@ -428,16 +445,10 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
             }) catch unreachable;
             var source_buf: [64]u8 = undefined;
             const source = if (m.device.len == 0) m.kind else std.fmt.bufPrint(&source_buf, "/dev/{s}", .{m.device}) catch m.kind;
-            if (o.info) {
-                // id parent major:minor root mount-point options - type source super-options
-                // (The super-options' `ro` or `rw` is the filesystem's.)
-                // The root is the mount's own directory in its filesystem:
-                // a bind's is the directory it shows (`vfs.bind`).
-                const fs_mode = if (m.fs_read_only) "ro" else "rw";
-                try o.list.print(heap.allocator, "{d} {d} {d}:{d} {s} {s} {s}{s},relatime - {s} {s} {s}\n", .{ m.id, m.parent, m.dev >> 8, m.dev & 0xff, m.root, path, mode, opts, m.kind, source, fs_mode });
-            } else {
-                try o.list.print(heap.allocator, "{s} {s} {s} {s}{s},relatime 0 0\n", .{ source, path, m.kind, mode, opts });
-            }
+            // More than the line takes: its texts, four numbers of at
+            // most ten digits each, and what stands between them.
+            try o.list.ensureUnusedCapacity(heap.allocator, m.root.len + path.len + opts.len + m.kind.len + source.len + 96);
+            return if (o.info) o.infoLine(m, path, mode, opts, source) else o.plainLine(m, path, mode, opts, source);
         }
     };
     // (Held: its main thread's, which may end meanwhile.)
@@ -655,6 +666,8 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .syscalls => stats.syscallReport(heap.allocator),
         .lockstat => stats.lockReport(heap.allocator),
         .profile => @import("profile.zig").report(heap.allocator),
+        .mounts => mountsText(p, false),
+        .mountinfo => mountsText(p, true),
         else => smallText(file, p),
     };
 }
@@ -675,7 +688,7 @@ fn tpgid(group: u64) i64 {
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile => unreachable, // `generateArg`'s
+        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile, .mounts, .mountinfo => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice
@@ -712,7 +725,6 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             };
             return std.fmt.allocPrint(heap.allocator, "{d} {d} 0 0 0 {d} 0\n", .{ size_pages, p.pages, p.pages });
         },
-        .mounts => return mountsText(p, false),
         .system_stat => return statText(),
         .uptime => {
             // Seconds since boot, and seconds the CPUs idled (not kept: 0).
@@ -751,7 +763,6 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             var buf: [24]u8 = undefined;
             return heap.allocator.dupe(u8, cpuinfo.rangeList(&buf, percpu.count()));
         },
-        .mountinfo => return mountsText(p, true),
         .cgroup => return heap.allocator.dupe(u8, "0::/\n"),
         .schedstat => {
             const t = proc.schedTotals(p);

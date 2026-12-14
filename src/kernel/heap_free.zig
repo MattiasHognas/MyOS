@@ -203,7 +203,20 @@ pub fn FreeList(comptime poison: bool, comptime Hooks: type) type {
         }
 
         /// `insert` of a range whose bytes are poison except `raw`.
+        ///
+        /// (Where it goes is found, and the range checked, by a function
+        /// that has returned before the chunks are merged: every large
+        /// block is taken through here, on top of deep paths.)
         fn insertRaw(self: *Self, addr: usize, size: usize, raw_in: ?Range) void {
+            var prev: ?*Chunk = null;
+            var cur: ?*Chunk = null;
+            self.placeOf(addr, size, &prev, &cur);
+            self.insertBetween(addr, size, raw_in, prev, cur);
+        }
+
+        /// For `insertRaw`: the free chunks before and after `addr`, which
+        /// the range may not overlap (`Hooks.overlaps`).
+        fn placeOf(self: *Self, addr: usize, size: usize, prev_out: *?*Chunk, cur_out: *?*Chunk) void {
             var prev: ?*Chunk = null;
             var cur = self.head;
             while (cur) |c| : (cur = c.next) {
@@ -211,37 +224,47 @@ pub fn FreeList(comptime poison: bool, comptime Hooks: type) type {
                 prev = c;
             }
             if (Hooks.check_ranges) Hooks.overlaps(addr, size, if (prev) |p| @intFromPtr(p) + p.bytes() else 0, if (cur) |c| @intFromPtr(c) else std.math.maxInt(usize));
+            prev_out.* = prev;
+            cur_out.* = cur;
+        }
 
+        /// For `insertRaw`: the range put between `prev` and `cur`, merged
+        /// with them where it can be.
+        fn insertBetween(self: *Self, addr: usize, size: usize, raw_in: ?Range, prev: ?*Chunk, cur: ?*Chunk) void {
             // Its raw bytes begin after its header: the header's are not
             // checked anyway, and the first raw word keeps where they end.
-            var raw = clip(raw_in, addr + HEADER, addr + size);
-            var at = addr;
-            var bytes = size;
-            var next = cur;
-            if (cur) |c| { // merge with the following chunk
-                const c_raw = rawOf(c);
-                if (addr + size == @intFromPtr(c) and joinable(raw, c_raw)) {
-                    bytes += c.bytes();
-                    raw = joined(raw, c_raw);
-                    next = c.next;
-                    // Its header is inside the chunk now.
-                    if (poison) self.poisonRange(@intFromPtr(c), HEADER);
-                }
-            }
-            if (prev) |p| { // merge with the preceding chunk
-                const p_raw = rawOf(p);
-                if (@intFromPtr(p) + p.bytes() == addr and joinable(p_raw, raw)) {
-                    if (poison) self.poisonRange(addr, HEADER);
-                    raw = joined(p_raw, raw);
-                    bytes += p.bytes();
-                    at = @intFromPtr(p);
-                    _ = put(at, bytes, raw, next);
-                    return;
-                }
-                p.next = put(at, bytes, raw, next);
+            var piece: Piece = .{ .at = addr, .bytes = size, .raw = clip(raw_in, addr + HEADER, addr + size), .next = cur };
+            if (cur) |c| self.mergeNext(&piece, c);
+            if (prev) |p| return self.putAfter(&piece, p);
+            self.head = put(piece.at, piece.bytes, piece.raw, piece.next);
+        }
+
+        /// A free range on its way into the list (`insertBetween`): where
+        /// it is, its raw bytes, and the chunk after it.
+        const Piece = struct { at: usize, bytes: usize, raw: ?Range, next: ?*Chunk };
+
+        /// For `insertBetween`: `piece` merged with `c`, the chunk that
+        /// follows it, if they touch and their raw bytes allow.
+        fn mergeNext(self: *Self, piece: *Piece, c: *Chunk) void {
+            const c_raw = rawOf(c);
+            if (piece.at + piece.bytes != @intFromPtr(c) or !joinable(piece.raw, c_raw)) return;
+            piece.bytes += c.bytes();
+            piece.raw = joined(piece.raw, c_raw);
+            piece.next = c.next;
+            // Its header is inside the chunk now.
+            if (poison) self.poisonRange(@intFromPtr(c), HEADER);
+        }
+
+        /// For `insertBetween`: `piece` put after `p`, the chunk before
+        /// it, merged with it if they touch and their raw bytes allow.
+        fn putAfter(self: *Self, piece: *Piece, p: *Chunk) void {
+            const p_raw = rawOf(p);
+            if (@intFromPtr(p) + p.bytes() == piece.at and joinable(p_raw, piece.raw)) {
+                if (poison) self.poisonRange(piece.at, HEADER);
+                _ = put(@intFromPtr(p), piece.bytes + p.bytes(), joined(p_raw, piece.raw), piece.next);
                 return;
             }
-            self.head = put(at, bytes, raw, next);
+            p.next = put(piece.at, piece.bytes, piece.raw, piece.next);
         }
 
         /// Where a block taken (`take`) is, and where the chunk it was cut

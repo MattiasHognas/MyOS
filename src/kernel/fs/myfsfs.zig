@@ -1506,8 +1506,19 @@ noinline fn whatOf(v: *Volume, ino: u64, out: *vfs.What, target: []u8) void {
         out.whiteout = true;
         return;
     }
+    // (What the inode says taken by `whatOfInode`, which has returned
+    // when a link's target is read: this frame is under the tree read
+    // cold, for the inode and for the target.)
     var i: myfs.Inode = undefined;
     inodeOf(v, ino, &i) catch return;
+    if (!whatOfInode(v, ino, &i, out)) return;
+    out.target_len = v.vol.readlink(ino, target) catch return;
+    out.kind = .symlink;
+}
+
+/// For `whatOf`: what the inode `i` (number `ino`) is, into `out`. True
+/// for a link, whose target the caller reads (its kind is said after).
+fn whatOfInode(v: *Volume, ino: u64, i: *const myfs.Inode, out: *vfs.What) bool {
     out.handle = ino;
     switch (i.fileType()) {
         .file => out.kind = .file,
@@ -1515,19 +1526,17 @@ noinline fn whatOf(v: *Volume, ino: u64, out: *vfs.What, target: []u8) void {
             out.kind = .directory;
             out.opaque_dir = i.isOpaque();
         },
-        .symlink => {
-            out.target_len = v.vol.readlink(ino, target) catch return;
-            out.kind = .symlink;
-        },
+        .symlink => return true,
         .fifo, .socket => {
-            out.fifo = fifoOf(v, ino) orelse return;
+            out.fifo = fifoOf(v, ino) orelse return false;
             out.kind = .fifo;
         },
         .char_device, .block_device => {
-            out.fifo = nodeWord(&i);
+            out.fifo = nodeWord(i);
             out.kind = .fifo;
         },
     }
+    return false;
 }
 
 /// `vfs.Fs.node_of`: the node of the file inode `ino`, without a walk.
@@ -2363,12 +2372,7 @@ fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!v
     const quiet = fb < fo.ahead_end.load(.acquire);
     var own: ?*myfs.volume.ExtentHint = null;
     defer if (own) |h| heap.allocator.destroy(h);
-    const hint = hint: {
-        if (f.hint) |h| if (!f.hint_busy.swap(true, .acquire)) break :hint h;
-        own = heap.allocator.create(myfs.volume.ExtentHint) catch return error.Io;
-        own.?.* = .{};
-        break :hint own.?;
-    };
+    const hint = hintFor(f, &own) orelse return error.Io;
     defer if (own == null) f.hint_busy.store(false, .release);
     readBegin(v);
     defer readEnd(v);
@@ -2382,6 +2386,18 @@ fn objectRead(fo: *filemap.FileObject, offset: u64, buf: []u8) filemap.IoError!v
     // the device, the next blocks are there for the next pages, and go
     // the same way.
     if (b) |at| _ = pagecache.forget(v.cached.obj, at, 1);
+}
+
+/// For `objectRead`: the extent hint a read of `f` goes with. The file's
+/// own if no other filler has it now (`hint_busy` is set then, for the
+/// caller to clear), else one from the heap, in `own`, for the caller to
+/// free; null without memory.
+fn hintFor(f: *File, own: *?*myfs.volume.ExtentHint) ?*myfs.volume.ExtentHint {
+    if (f.hint) |h| if (!f.hint_busy.swap(true, .acquire)) return h;
+    const h = heap.allocator.create(myfs.volume.ExtentHint) catch return null;
+    h.* = .{};
+    own.* = h;
+    return h;
 }
 
 /// `objectRead` of what is not one whole block of the file: by the volume's

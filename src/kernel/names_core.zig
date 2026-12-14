@@ -288,9 +288,21 @@ const Entry = struct {
     fn same(e: *const Entry, tag: u16, parent: u64, name_bytes: []const u8, fold: bool) bool {
         if (e.tag != tag or e.parent != parent or e.name_len != name_bytes.len) return false;
         if (fold) return std.ascii.eqlIgnoreCase(@constCast(e).name(), name_bytes);
-        return std.mem.eql(u8, @constCast(e).name(), name_bytes);
+        return sameBytes(@constCast(e).name(), name_bytes);
     }
 };
+
+/// Whether `a` and `b` are the same bytes. In a Debug build a loop of its
+/// own: `std.mem.eql` takes over a kilobyte of stack there (its vectors
+/// kept in memory), and a name is compared at the bottom of every walk,
+/// whose depth is what the test runs measure. A release build, where it
+/// is a few instructions in its caller, compares as before.
+fn sameBytes(a: []const u8, b: []const u8) bool {
+    if (comptime @import("builtin").mode != .debug) return std.mem.eql(u8, a, b);
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x != y) return false;
+    return true;
+}
 
 comptime {
     // What the top of the file says an entry is, against Linux's 192.

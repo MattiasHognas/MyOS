@@ -5093,6 +5093,20 @@ fn addressFromDhcp(tries: usize, ms: u64) bool {
 /// ends the run.
 const SeedBoot = enum { first, plain, linked, apt, install, installed, alone, modetest };
 
+/// For `scenarioSeed`: init started with its arguments as the kernel gives
+/// them (`initArgs`), with `--restarts 0` after its name.
+noinline fn seedInit(cmdline: []const u8) *process.Process {
+    var words: [root.INIT_ARGS_MAX][]const u8 = undefined;
+    const given = root.initArgs(cmdline, &words);
+    var argv: [root.INIT_ARGS_MAX + 2][]const u8 = undefined;
+    argv[0] = "init";
+    argv[1] = "--restarts";
+    argv[2] = "0";
+    for (given[1..], 3..) |w, i| argv[i] = w;
+    return process.spawnPath(root.init_path, .{ .argv = argv[0 .. given.len + 2] }) catch |e|
+        panicFmt("seed scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
+}
+
 fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
     const sysdisk = root.kernel.fs.sysdisk;
@@ -5134,17 +5148,10 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
             if (std.mem.indexOf(u8, what, "errors") != null) helpers.traceFailingSyscalls(true);
         }
     }
-    // init's arguments as the kernel gives them (`initArgs`), with
-    // `--restarts 0` after its name.
-    var words: [root.INIT_ARGS_MAX][]const u8 = undefined;
-    const given = root.initArgs(cmdline, &words);
-    var argv: [root.INIT_ARGS_MAX + 2][]const u8 = undefined;
-    argv[0] = "init";
-    argv[1] = "--restarts";
-    argv[2] = "0";
-    for (given[1..], 3..) |w, i| argv[i] = w;
-    const init = process.spawnPath(root.init_path, .{ .argv = argv[0 .. given.len + 2] }) catch |e|
-        panicFmt("seed scenario: cannot start {s}: {s}", .{ root.init_path, @errorName(e) });
+    // (Started from a function of its own: this frame, with all the
+    // scenario keeps, is not under the lookup of init's program, which
+    // is read cold through the overlay.)
+    const init = seedInit(cmdline);
     process.setInit(init);
     const code = process.wait(init);
     {

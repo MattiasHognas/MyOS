@@ -1586,12 +1586,12 @@ pub fn Cache(comptime Env: type) type {
         /// Take the pages of `o` from `first` that are not in the cache, as
         /// far as `most` (and the object's end), `filling` and unpinned, for
         /// one request to read: how many (0 if the first is there, or came
-        /// meanwhile). With `wait`, room for the first page is made as
-        /// `getPage` makes it (written back, waited for), before any page is
-        /// taken: a page taken is busy until its request is done, and that
-        /// request is not started yet. The rest are taken only while there
-        /// is room without waiting.
-        fn claimRead(c: *Self, held: Held, o: *Object, first: u64, most: u64, wait: bool) Error!u32 {
+        /// meanwhile). With `wait`, the caller has made room for the first
+        /// page as `getPage` makes it (`makeRoom`: written back, waited
+        /// for), before any page is taken: a page taken is busy until its
+        /// request is done, and that request is not started yet. The rest
+        /// are taken only while there is room without waiting.
+        fn claimRead(c: *Self, o: *Object, first: u64, most: u64, wait: bool) Error!u32 {
             const end = pagesIn(o.size());
             var n: u32 = 0;
             // (A reader may ask for the page past the end, which reads as
@@ -1599,10 +1599,7 @@ pub fn Cache(comptime Env: type) type {
             while (n < most and ((n == 0 and wait) or first + n < end)) : (n += 1) {
                 const index = first + n;
                 if (c.find(o, index) != null) break;
-                if (n == 0 and wait) {
-                    try c.makeRoom(held, o);
-                    if (c.find(o, index) != null) break;
-                } else if (!c.roomNow()) break;
+                if (!(n == 0 and wait) and !c.roomNow()) break;
                 const page = c.env.allocPage() orelse blk: {
                     if (c.evictOne()) if (c.env.allocPage()) |p| break :blk p;
                     if (n == 0 and wait) return error.OutOfMemory;
@@ -1624,7 +1621,10 @@ pub fn Cache(comptime Env: type) type {
         /// pages after it, as far as `want`, as one request, and wait for
         /// it: the page, pinned; null if it came meanwhile.
         fn readRun(c: *Self, held: Held, o: *Object, index: u64, want: u64) Error!?*Entry {
-            const n = try c.claimRead(held, o, index, std.math.clamp(want, 1, MAX_READ_RUN), true);
+            // Room for the first page, made from this frame and not from
+            // `claimRead`'s: dropping a page goes as deep as taking one.
+            try c.makeRoom(held, o);
+            const n = try c.claimRead(o, index, std.math.clamp(want, 1, MAX_READ_RUN), true);
             if (n == 0) return null;
             // The pages wait for the request; any request that is taken
             // ends, so one comes free.
@@ -1650,7 +1650,7 @@ pub fn Cache(comptime Env: type) type {
                     continue;
                 }
                 const run = c.takeRun() orelse return;
-                const n = c.claimRead(held, o, i, @min(end - i, MAX_READ_RUN), false) catch 0;
+                const n = c.claimRead(o, i, @min(end - i, MAX_READ_RUN), false) catch 0;
                 if (n == 0) return c.releaseRun(run);
                 run.* = .{ .object = o, .first = i, .n = n, .kind = .read, .detached = true };
                 c.counts.readahead_pages += n;
