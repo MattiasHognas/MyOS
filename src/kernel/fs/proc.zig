@@ -33,6 +33,17 @@
 //! numbers too. Nothing of it is kept in the cache of names
 //! (`Fs.uncached`): every name is asked here. Nothing can be made in it
 //! (`EPERM`); it is listed as read-write in `/proc/mounts`, as Linux's.
+//!
+//! A directory's handle says which directory it is (`/proc` itself, a
+//! process's by its ID, its `task`, a thread's, its `fd`, one of
+//! `/proc/sys` and `/proc/net`), and lasts (`Fs.dirs_last`): a name is
+//! found in the directory by its handle (`whatIn`), so a held directory
+//! (a descriptor of `/proc/<pid>`, a working directory in it) is a node
+//! of the tree of held directories (`dirs.zig`), a walk from it starts
+//! at it, and `..` from it is its parent. A process's directory held
+//! past the process's end finds nothing (`ENOENT`, and a listing of it
+//! too: `vfs.heldLost`), as Linux's, and is never another process's:
+//! IDs are not given again here.
 
 const std = @import("std");
 
@@ -61,6 +72,13 @@ pub fn get() vfs.Fs {
         .dev = DEV,
         .uncached = true,
         .generated = true,
+        // A directory's handle says which it is (a process's by its ID,
+        // which is never another's), and a name in it is found by that:
+        // a held one is the directory, not the path it was opened by.
+        .root = rootHandle(),
+        .dirs_last = true,
+        .what_in = whatIn,
+        .meta_at = metaAt,
         .lookup = lookup,
         .is_dir = isDir,
         .next = next,
@@ -103,7 +121,7 @@ fn caller() ?*proc.Process {
 /// Whether the process `pid` is there (the caller's own always is).
 fn exists(me: *proc.Process, pid: u64) bool {
     if (pid == me.pid) return true;
-    const other = proc.findRetained(pid) orelse return false;
+    const other = proc.findShown(pid) orelse return false;
     proc.release(other);
     return true;
 }
@@ -142,6 +160,92 @@ fn what(_: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
 
 fn rootHandle() u64 {
     return (core.Handle{ .kind = .root }).encode().?;
+}
+
+/// A directory of `/proc/sys` or `/proc/net` (`procfs.proc_tree`), by its
+/// handle (`core.fixedHandle` of its path, which says nothing of it).
+const TopDir = struct { handle: u64, path: []const u8 };
+
+const top_dirs = blk: {
+    @setEvalBranchQuota(20_000);
+    var n = 0;
+    for (procfs.proc_tree) |e| {
+        if (e.file == null) n += 1;
+    }
+    var list: [n]TopDir = undefined;
+    var i = 0;
+    for (procfs.proc_tree) |e| {
+        if (e.file != null) continue;
+        const path = e.path["/proc".len..];
+        list[i] = .{ .handle = core.fixedHandle(.top_dir, 0, 0, path), .path = path };
+        i += 1;
+    }
+    break :blk list;
+};
+
+/// The path inside the mount of the directory or link whose handle `what`
+/// gave (`exe` too, a link to all but the walk), made from the handle
+/// alone, into `buf`: what a name in it, and `stat` of it, are found by
+/// (`whatIn`, `metaAt`). Null for a generated file's handle (it is
+/// opened by its handle, `openedOf`) and one of nothing.
+fn pathOf(handle: u64, buf: []u8) ?[]const u8 {
+    const h = core.Handle.decode(handle) orelse return null;
+    return switch (h.kind) {
+        .root => "/",
+        .self_link => "/self",
+        .top_dir => for (&top_dirs) |*d| {
+            if (d.handle == handle) break d.path;
+        } else null,
+        .pid_dir => std.fmt.bufPrint(buf, "/{d}", .{h.pid}) catch null,
+        .exe => std.fmt.bufPrint(buf, "/{d}/exe", .{h.pid}) catch null,
+        .cwd_link => std.fmt.bufPrint(buf, "/{d}/cwd", .{h.pid}) catch null,
+        .root_link => std.fmt.bufPrint(buf, "/{d}/root", .{h.pid}) catch null,
+        .task_dir => std.fmt.bufPrint(buf, "/{d}/task", .{h.pid}) catch null,
+        .tid_dir => std.fmt.bufPrint(buf, "/{d}/task/{d}", .{ h.pid, h.sub }) catch null,
+        .fd_dir => std.fmt.bufPrint(buf, "/{d}/fd", .{h.pid}) catch null,
+        .fd_link => std.fmt.bufPrint(buf, "/{d}/fd/{d}", .{ h.pid, h.sub }) catch null,
+        else => null,
+    };
+}
+
+/// Whether `handle` is of a directory (`whatIn`'s).
+fn isDirHandle(handle: u64) bool {
+    const h = core.Handle.decode(handle) orelse return false;
+    return switch (h.kind) {
+        .root, .top_dir, .pid_dir, .task_dir, .tid_dir, .fd_dir => true,
+        else => false,
+    };
+}
+
+/// `vfs.Fs.what_in`: `what` of `name` in the directory whose handle is
+/// `dir`: the directory as its handle says it (a process's by its ID,
+/// never another's), not the path it was opened by. In the directory of
+/// a process that has ended nothing is found (`ENOENT`, as Linux's), and
+/// no other process is ever found there.
+fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: []u8) void {
+    out.* = .{ .kind = .none };
+    if (!isDirHandle(dir)) return;
+    var buf: [96]u8 = undefined;
+    const at = pathOf(dir, &buf) orelse return;
+    // (The name after it, in the same buffer: a table's path copied in.)
+    const base = if (at.len == 1) 0 else at.len;
+    const len = base + 1 + name.len;
+    if (len > buf.len) return;
+    if (at.ptr != @as([*]const u8, &buf)) std.mem.copyForwards(u8, buf[0..base], at[0..base]);
+    buf[base] = '/';
+    @memcpy(buf[base + 1 .. len], name);
+    what(ctx, buf[0..len], out, target);
+}
+
+/// `vfs.Fs.meta_at`: what `stat` says of the directory or link whose
+/// handle is `handle`, if it is still there (a process's things are not
+/// once it has ended). False for a generated file: the VFS asks by the
+/// path then.
+fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+    var buf: [48]u8 = undefined;
+    const path = pathOf(handle, &buf) orelse return false;
+    if (!metaOf(ctx, path, out)) return false;
+    return out.ino == handle;
 }
 
 /// `what` of a path not in a process's directory: a file of `/proc`
@@ -211,7 +315,7 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
 
 /// Whether the process `pid` has the thread `tid`.
 fn hasThread(me: *proc.Process, pid: u64, tid: u64) bool {
-    const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return false;
+    const p = if (pid == me.pid) me else proc.findShown(pid) orelse return false;
     defer if (p != me) proc.release(p);
     return proc.hasThread(p, tid);
 }
@@ -336,7 +440,7 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
 /// `task_dump_owner` has it.
 fn owner(pid: u64, out: *vfs.Meta) void {
     const me = caller() orelse return;
-    const p = if (pid == me.pid) me else proc.findRetained(pid) orelse return;
+    const p = if (pid == me.pid) me else proc.findShown(pid) orelse return;
     defer if (p != me) proc.release(p);
     if (p.dumpable.load(.acquire) != 1) {
         out.uid = 0;
@@ -380,7 +484,7 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
                     return entry(ctx, dir, name, name_buf);
                 },
                 .task => {
-                    const t = if (p.pid == me.pid) me else proc.findRetained(p.pid) orelse return null;
+                    const t = if (p.pid == me.pid) me else proc.findShown(p.pid) orelse return null;
                     defer if (t != me) proc.release(t);
                     const tid = proc.tidAfter(t, cookie.*) orelse return null;
                     if (tid > core.MAX_ID) return null;

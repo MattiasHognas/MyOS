@@ -5151,7 +5151,9 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     else
         DirText.of(of.dir.?) orelse return err(.NOMEM);
     defer now.deinit();
-    if (now.gone) return err(.NOENT);
+    // (And so is a process's directory in `/proc` once the process has
+    // ended: `vfs.heldLost`.)
+    if (now.gone or vfs.heldLost(of.dir.?)) return err(.NOENT);
     var r: Records = .{ .buf = room.records, .stage = room.stage, .room = len, .dir = now.text, .extra = extraEntries(now.text), .view = v, .child = room.child };
     var position = open_file.getOffset(of);
     var done: u64 = 0;

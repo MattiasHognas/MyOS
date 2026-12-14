@@ -2324,3 +2324,287 @@ test "path walk: each directory on the way searched by permission, the mounts' r
         vfs.useNames(null);
     }
 }
+
+// The filesystems the kernel makes up (`fs/proc.zig`, `fs/sysfs.zig`,
+// `fs/devpts.zig`): nothing of them is kept in the cache of names, and
+// their handles say what a directory is (a process's by its ID), so they
+// last, and a name is found by the handle.
+
+/// A filesystem shaped as `/proc`: `/<pid>` for each process alive, with
+/// a file `stat` and a directory `task` holding a file `comm`. A
+/// directory's handle is made of its kind and the process's ID, above
+/// 2^40 for the IDs used here (as `/proc`'s handles of a thread's
+/// directory and of `/sys`'s are), and a name is found by it.
+const ProcLike = struct {
+    alive: [128]bool = @splat(false),
+    by_path: usize = 0,
+    by_handle: usize = 0,
+
+    const ROOT: u64 = 1;
+    const PID_DIR: u64 = 2;
+    const TASK_DIR: u64 = 3;
+    const STAT: u64 = 4;
+    const COMM: u64 = 5;
+
+    fn handleOf(kind: u64, pid: u64) u64 {
+        return kind | pid << 34;
+    }
+
+    fn of(ctx: *anyopaque) *ProcLike {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    /// What `kind` named `name` is in the directory `dir`: its kind and
+    /// handle, or none.
+    fn child(self: *const ProcLike, dir: u64, name: []const u8, out: *vfs.What) void {
+        out.* = .{ .kind = .none };
+        const kind = dir & 0xff;
+        const pid = dir >> 34;
+        switch (kind) {
+            ROOT => {
+                const n = std.fmt.parseInt(u64, name, 10) catch return;
+                if (n >= self.alive.len or !self.alive[n]) return;
+                out.* = .{ .kind = .directory, .handle = handleOf(PID_DIR, n) };
+            },
+            PID_DIR, TASK_DIR => {
+                // (A process that has ended has nothing, whatever names
+                // its directory: not another's.)
+                if (pid >= self.alive.len or !self.alive[pid]) return;
+                if (kind == PID_DIR and std.mem.eql(u8, name, "stat")) out.* = .{ .kind = .file, .handle = handleOf(STAT, pid) };
+                if (kind == PID_DIR and std.mem.eql(u8, name, "task")) out.* = .{ .kind = .directory, .handle = handleOf(TASK_DIR, pid) };
+                if (kind == TASK_DIR and std.mem.eql(u8, name, "comm")) out.* = .{ .kind = .file, .handle = handleOf(COMM, pid) };
+            },
+            else => {},
+        }
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+        const self = of(ctx);
+        self.by_path += 1;
+        out.* = .{ .kind = .directory, .handle = ROOT };
+        var parts = std.mem.tokenizeScalar(u8, path, '/');
+        while (parts.next()) |name| {
+            if (out.kind != .directory) {
+                out.* = .{ .kind = .none };
+                return;
+            }
+            self.child(out.handle, name, out);
+        }
+    }
+
+    fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, _: []u8) void {
+        const self = of(ctx);
+        self.by_handle += 1;
+        self.child(dir, name, out);
+    }
+
+    fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+        const self = of(ctx);
+        const pid = handle >> 34;
+        if (handle != ROOT and (pid >= self.alive.len or !self.alive[pid])) return false;
+        out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 2, .mode = 0o555, .ino = handle };
+        return true;
+    }
+
+    fn lookup(_: *anyopaque, _: []const u8) ?vfs.Node {
+        return null;
+    }
+
+    fn fs(self: *ProcLike) vfs.Fs {
+        return .{ .ctx = self, .root = ROOT, .dirs_last = true, .uncached = true, .lookup = lookup, .what = what, .what_in = whatIn, .meta_at = metaAt };
+    }
+};
+
+test "held directories of a filesystem the kernel makes up: walked from by the handle, `..` its parent, a process's held past its end" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/p");
+    var proc: ProcLike = .{};
+    proc.alive[70] = true;
+    proc.alive[71] = true;
+    try vfs.mount("/p/proc", proc.fs());
+
+    // A thread's directory, as `/proc/<pid>/task` is held: in the tree,
+    // with a place a walk starts at, though its handle is larger than
+    // the cache of names makes ids of.
+    const task = try vfs.holdDir("/p/proc/70/task", null, true);
+    defer vfs.dirs.release(task);
+    try expect(task.node != null and task.place.id != 0);
+    try expect(task.place.handle > 1 << 40);
+    try expectEqualStrings("/p/proc/70/task", heldPath(task));
+
+    // A name in it: asked of it by its handle, nothing by a path.
+    var w: vfs.Walked = undefined;
+    const by_path = proc.by_path;
+    var by_handle = proc.by_handle;
+    try expectEqualStrings("/p/proc/70/task/comm", (try walkHeld(task, "comm", &w)).?);
+    try expect(w.kind == .file);
+    try expectEqual(by_handle + 1, proc.by_handle);
+    // `..` from it: its parent, by the parent's handle, the one name.
+    by_handle = proc.by_handle;
+    try expectEqualStrings("/p/proc/70/stat", (try walkHeld(task, "../stat", &w)).?);
+    try expect(w.kind == .file);
+    try expectEqual(by_handle + 1, proc.by_handle);
+    try expectEqual(by_path, proc.by_path);
+    // Up to the mount's own directory, and into another process's.
+    try expectEqualStrings("/p/proc/71/stat", (try walkHeld(task, "../../71/stat", &w)).?);
+    try expect(w.kind == .file);
+    try expectEqual(by_path, proc.by_path);
+    try expect(!vfs.heldLost(task));
+
+    // The process ends: nothing is found in its directories held, by a
+    // name or by `..`, and a listing of one is refused (`ENOENT`, as
+    // Linux's); the other process's are as they were, and so is `/proc`.
+    const other = try vfs.holdDir("/p/proc/71", null, true);
+    defer vfs.dirs.release(other);
+    const top = try vfs.holdDir("/p/proc", null, true);
+    defer vfs.dirs.release(top);
+    const asked = proc.by_path;
+    proc.alive[70] = false;
+    _ = try walkHeld(task, "comm", &w);
+    try expect(w.kind == .none);
+    _ = try walkHeld(task, "../stat", &w);
+    try expect(w.kind == .none);
+    try expect(vfs.heldLost(task));
+    try expect(!vfs.heldLost(other) and !vfs.heldLost(top));
+    _ = try walkHeld(other, "stat", &w);
+    try expect(w.kind == .file);
+    _ = try walkHeld(top, "71/task/comm", &w);
+    try expect(w.kind == .file);
+    try expectEqual(asked, proc.by_path);
+}
+
+test "held directories of a filesystem the kernel makes up: followed through a move of the directory its mount point is in" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/vol");
+    try vfs.mkdir("/tree");
+    // A volume mounted whole and as its directory /u, with `/proc`
+    // mounted in it: a rename through the other mount is not refused
+    // for the mount below (its path there holds none).
+    var vol: DirFs = undefined;
+    vol.init();
+    defer vol.deinit();
+    vol.count.lasting = true;
+    try vfs.mount("/vol", vol.fs());
+    try vfs.mkdir("/vol/u");
+    try vfs.mkdir("/vol/u/a");
+    try vfs.mkdir("/vol/u/a/proc");
+    var tree: vfs.Fs = undefined;
+    const inner = vol.fs();
+    try expect(vfs.subtree.make(std.testing.allocator, &inner, "/u", &tree));
+    defer vfs.subtree.destroy(tree);
+    try vfs.mount("/tree", tree);
+    defer _ = vfs.unmount("/tree") catch {};
+    var proc: ProcLike = .{};
+    proc.alive[70] = true;
+    try vfs.mount("/vol/u/a/proc", proc.fs());
+    defer _ = vfs.unmount("/vol/u/a/proc") catch {};
+
+    const pid_dir = try vfs.holdDir("/vol/u/a/proc/70", null, true);
+    defer vfs.dirs.release(pid_dir);
+    const cwd = try vfs.holdDir("/vol/u/a/proc/70/task", null, true);
+    defer vfs.dirs.release(cwd);
+    try vfs.rename("/tree/a", "/tree/z");
+    try expect(vfs.kindOf("/vol/u/z").kind == .directory and vfs.kindOf("/tree/a").kind == .none);
+    // The held ones are the same directories: names in them, and `..`,
+    // by their handles, with nothing asked by a path.
+    var w: vfs.Walked = undefined;
+    const by_path = proc.by_path;
+    _ = try walkHeld(pid_dir, "stat", &w);
+    try expect(w.kind == .file);
+    _ = try walkHeld(cwd, "../stat", &w);
+    try expect(w.kind == .file);
+    _ = try walkHeld(cwd, "comm", &w);
+    try expect(w.kind == .file);
+    try expectEqual(by_path, proc.by_path);
+    try expectEqualStrings("/vol/u/a/proc/70/task", heldPath(cwd));
+    try expect(!vfs.dirs.isGone(cwd) and !vfs.dirs.isGone(pid_dir));
+}
+
+/// A filesystem shaped as `/dev/pts`: its root, with a handle that lasts,
+/// and a node for each terminal, with none (its number is given again).
+const PtsLike = struct {
+    by_path: usize = 0,
+    by_handle: usize = 0,
+
+    fn of(ctx: *anyopaque) *PtsLike {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn node(name: []const u8, out: *vfs.What) void {
+        out.* = .{ .kind = .none };
+        if (std.mem.eql(u8, name, "0") or std.mem.eql(u8, name, "1")) out.* = .{ .kind = .fifo, .fifo = 7 };
+    }
+
+    fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+        of(ctx).by_path += 1;
+        if (path.len == 1) {
+            out.* = .{ .kind = .directory, .handle = 1 };
+            return;
+        }
+        node(path[1..], out);
+    }
+
+    fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, _: []u8) void {
+        of(ctx).by_handle += 1;
+        out.* = .{ .kind = .none };
+        if (dir == 1) node(name, out);
+    }
+
+    fn lookup(_: *anyopaque, _: []const u8) ?vfs.Node {
+        return null;
+    }
+
+    fn fs(self: *PtsLike) vfs.Fs {
+        return .{ .ctx = self, .root = 1, .dirs_last = true, .lookup = lookup, .what = what, .what_in = whatIn };
+    }
+};
+
+test "held directories of a filesystem the kernel makes up: `/dev/pts`, its root held and walked from by its handle" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/dev");
+    try vfs.mkdir("/dev/pts");
+    _ = try vfs.create("/dev/null");
+    var pts: PtsLike = .{};
+    try vfs.mount("/dev/pts", pts.fs());
+
+    const d = try vfs.holdDir("/dev/pts", null, true);
+    defer vfs.dirs.release(d);
+    try expect(d.node != null and d.place.handle == 1);
+    u.cache.clear();
+    var w: vfs.Walked = undefined;
+    const by_path = pts.by_path;
+    try expectEqualStrings("/dev/pts/1", (try walkHeld(d, "1", &w)).?);
+    try expect(w.kind == .fifo);
+    _ = try walkHeld(d, "5", &w);
+    try expect(w.kind == .none);
+    try expectEqual(by_path, pts.by_path);
+    try expect(pts.by_handle >= 2);
+    // `..`: the directory its mount point is in.
+    try expectEqualStrings("/dev/null", (try walkHeld(d, "../null", &w)).?);
+    try expect(w.kind == .file);
+}

@@ -1866,6 +1866,19 @@ CPUs, where those calls take the filesystem's locks (the overlay asks
 its layers, and with 4 copies is five times what user 0 takes). The
 modes kept in the cache's entries would make it a read (FS-57).
 
+The filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`) with
+handles that last, a name found by the directory's handle, and `/dev`
+asked by handle as `/tmp` is (2026-12-13). Measured against a6413cd,
+the two trees run in turn, one copy, ns (medians): `native_tree_walk`
+397.8, 397.8 → 395.9, 397.4; `erofs_tree_walk` 425.5, 425.8 → 421.7,
+420.0; `overlay_tree_walk` 475.6, 476.8 → 473.8, 468.8;
+`native_lookup` 396.0 → 387.7 (no change beyond the runs' spread: none
+of these walks goes through those filesystems; `getdents64` asks one
+more thing of a held directory only where its id is its mount's,
+`vfs.heldLost`). No benchmark walks `/proc` or `/sys`. A first
+`native_lookup` run of the before tree gave 1835, with other work on
+the machine; it is left out.
+
 ## Project layout
 
 | Path | Contents |

@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-111, FS-112, FS-122, FS-113)
+- A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-54, FS-56, FS-57)
 - Linux's credentials, whole and enforced (VIEW-9, VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-12, VIEW-28, VIEW-29, VIEW-31, VIEW-32, VIEW-13)
@@ -287,8 +287,13 @@ Next free id: FS-126
     every mount it is seen through, told of a `rename` and an `rmdir` by
     the object; `..` from it is its parent, and `getcwd` and `/proc` make
     its path from the tree (`dirs.zig`, [decisions](decisions.md)). The
-    rest is split into tasks, each a pull request of its own that
-    leaves every test passing: FS-111, FS-112, FS-122 and FS-113.
+    filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`, and
+    `/dev`) have handles that last and say what a directory is (a
+    process's by its ID), a name is found in a directory by its handle,
+    and a held one of theirs is a node of the tree too; a process's
+    directory held past its end finds nothing (`ENOENT`, a listing of it
+    too). The rest is split into tasks, each a pull request of its own
+    that leaves every test passing: FS-112, FS-122 and FS-113.
   - *Done when*: no call asks a filesystem by a path after its walk,
     the names' benchmarks are measured before and after,
     and a `stat` of a name in the working directory or through a
@@ -297,13 +302,6 @@ Next free id: FS-126
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-111 The pseudo-filesystems keep objects**: `/proc`, `/sys`
-  and `/dev/pts` keep nothing of a directory, so a walk from a held one
-  goes by its text, and a relative path costs more the deeper its
-  directory is. They keep the directory's object (or a handle), as the
-  filesystems that have handles do. Where: `proc.zig`, `sysfs.zig`,
-  `devpts.zig`. *Done when*: a walk from a held pseudo-directory goes
-  by its object, not by its text.
 - [ ] **FS-112 `vfs.Name.path` goes; the overlay and FAT32 are asked
   by a handle**: FAT32 is given the path and walks it (a FAT directory's
   handle is a place on the disk, used again; it needs numbers of its own

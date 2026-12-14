@@ -97,9 +97,13 @@
 //! (out from under a mounted directory, through the volume), it says so
 //! (`isOutside`) and is no path a walk goes by. `getcwd` and `/proc` ask
 //! for the path built anew from the tree, under the lock (`pathOf`).
-//! Where the filesystem has no lasting handles (FAT32, the
-//! pseudo-filesystems) the object keeps the text it was held by and is
-//! told by its path, as above (`moved`, `removed`).
+//! The filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`) have
+//! lasting handles too, which say what a directory is (a process's by its
+//! ID): nothing renames or removes their directories, and a process's
+//! that ends is told by its filesystem, which finds nothing in it from
+//! then on. Where the filesystem has no lasting handles (FAT32) the
+//! object keeps the text it was held by and is told by its path, as
+//! above (`moved`, `removed`).
 //!
 //! No kernel dependencies: tested on the host.
 

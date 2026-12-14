@@ -400,6 +400,35 @@ fn waitGone(p: *process.Process, irets: ?*usize) u64 {
     return code;
 }
 
+/// True if a process that has ended with nobody to wait for it is no
+/// process to `/proc` (`process.findShown`, `process.pidAfter`) while a
+/// reference still keeps its record: its thread on the way out holds one
+/// for a moment after every `wait`, and here the caller holds one.
+pub fn endedProcessNotShown() bool {
+    const p = process.spawnPath("/test/hello", .{ .randomize = randomize_layout }) catch return false;
+    const pid = p.pid;
+    process.retain(p);
+    _ = process.wait(p);
+    var ok = true;
+    // Kept: found by those that hold processes, not by `/proc`.
+    if (process.findRetained(pid)) |q| process.release(q) else ok = false;
+    if (process.findShown(pid)) |q| {
+        process.release(q);
+        ok = false;
+    }
+    if (process.pidAfter(pid - 1)) |next| ok = ok and next != pid;
+    // As `waitGone`: until its thread has let go, so that ours is the last.
+    const deadline = timer.now() + 10 * timer.HZ;
+    var tries: usize = 0;
+    while (@atomicLoad(u32, &p.refs, .monotonic) != 1) : (tries += 1) {
+        if (tries >= 100_000 and (timer.now() >= deadline or tries >= 20_000_000)) break;
+        answerOtherCpus();
+        thread.yield();
+    }
+    process.release(p);
+    return ok;
+}
+
 /// What `runProgramIrets` found: the exit status, and how many of the
 /// program's own system calls returned through `iretq`.
 pub const IretRun = struct { code: u64, irets: usize };

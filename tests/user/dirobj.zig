@@ -427,6 +427,154 @@ fn lockedTries(dir: [*:0]const u8) noreturn {
     lib.exit(0);
 }
 
+/// The error of `newfstatat` of `path` from `dirfd`; 0 if it succeeds.
+fn statErrAt(dirfd: u64, path: [*:0]const u8) u64 {
+    var st: abi.Stat = undefined;
+    return lib.syscall6(Sys.newfstatat, dirfd, @intFromPtr(path), @intFromPtr(&st), 0, 0, 0);
+}
+
+var proc_paths: [3][64:0]u8 = undefined;
+
+/// `/proc/<pid>` of a child, and its thread's directory, held by
+/// descriptors and worked in: names are found from them, `..` is the
+/// directory above, `getcwd` says where. Once the child has ended and
+/// been waited for, nothing is found in them and their listings are
+/// `ENOENT`, as Linux's; a process made after it has another ID, and is
+/// never shown through them; `..` is `/proc` still.
+fn procHeld() void {
+    var gate: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe, @intFromPtr(&gate), 0, 0) == 0, 230);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    if (child == 0) {
+        var byte: [1]u8 = undefined;
+        _ = lib.close(@intCast(gate[1]));
+        _ = lib.read(@intCast(gate[0]), &byte);
+        lib.exit(0);
+    }
+    expect(!lib.isError(child), 230);
+    _ = lib.close(@intCast(gate[0]));
+    const pdir = std.fmt.bufPrintSentinel(&proc_paths[0], "/proc/{d}", .{child}, 0) catch unreachable;
+    const pfd = openDir(pdir.ptr);
+    expect(!lib.isError(pfd), 231);
+    const tdir = std.fmt.bufPrintSentinel(&proc_paths[1], "task/{d}", .{child}, 0) catch unreachable;
+    const tfd = openAt(pfd, tdir.ptr, O.RDONLY | O.DIRECTORY);
+    expect(!lib.isError(tfd), 232);
+    expect(statAt(pfd, "stat", 0) != null and statAt(tfd, "comm", 0) != null, 233);
+    expect((statAt(tfd, "../../stat", 0) orelse fail(234)).ino == (statAt(pfd, "stat", 0) orelse fail(234)).ino, 234);
+    const proc_ino = (stat("/proc") orelse fail(235)).ino;
+    expect((statAt(pfd, "..", 0) orelse fail(235)).ino == proc_ino, 235);
+    expect(std.mem.indexOf(u8, listing(pfd), "stat ") != null and std.mem.indexOf(u8, listing(tfd), "comm ") != null, 236);
+    // Worked in: `getcwd` and `/proc/self/cwd` say where, and names are
+    // found from it, `..` too.
+    expect(lib.syscall(Sys.fchdir, tfd, 0, 0) == 0, 237);
+    const want = std.fmt.bufPrint(&proc_paths[2], "/proc/{d}/task/{d}", .{ child, child }) catch unreachable;
+    expect(std.mem.eql(u8, getcwd(), want) and std.mem.eql(u8, readlink("/proc/self/cwd"), want), 237);
+    expect(statAt(CWD, "comm", 0) != null and statAt(CWD, "../../stat", 0) != null, 238);
+    expect(chdir("/") == 0, 238);
+
+    // The child ends and is waited for. A pidfd keeps the kernel's own
+    // record of it past that: `/proc` must not show it by that.
+    const held = lib.syscall(Sys.pidfd_open, child, 0, 0);
+    expect(!lib.isError(held), 239);
+    _ = lib.close(@intCast(gate[1]));
+    expect(waitFor(child) == 0, 239);
+    expect(statErrAt(pfd, "stat") == lib.err(.NOENT) and statErrAt(tfd, "comm") == lib.err(.NOENT), 240);
+    expect(statErrAt(pfd, "task") == lib.err(.NOENT), 240);
+    expect(statErr(pdir.ptr) == lib.err(.NOENT), 244);
+    expect(std.mem.eql(u8, listing(pfd), "<E>") and list_err == lib.err(.NOENT), 241);
+    expect(std.mem.eql(u8, listing(tfd), "<E>") and list_err == lib.err(.NOENT), 241);
+    // Another process, made after: not the one its directory was of.
+    const after = lib.syscall(Sys.fork, 0, 0, 0);
+    if (after == 0) lib.exit(0);
+    expect(!lib.isError(after) and after != child, 242);
+    expect(statErrAt(pfd, "stat") == lib.err(.NOENT), 242);
+    expect(waitFor(after) == 0, 242);
+    expect((statAt(pfd, "..", 0) orelse fail(243)).ino == proc_ino, 243);
+    expect(statAt(pfd, "../self/stat", 0) != null, 243);
+    _ = lib.close(held);
+    _ = lib.close(tfd);
+    _ = lib.close(pfd);
+}
+
+var sys_name: [64:0]u8 = undefined;
+
+/// Directories of `/sys` held: of the tree the kernel is built with
+/// (`/sys/devices/system/cpu`), worked in, `..` from it; and one the
+/// kernel adds (a disk's in `/sys/block`), names found in it and `..`.
+fn sysHeld() void {
+    const cpu = openDir("/sys/devices/system/cpu");
+    expect(!lib.isError(cpu), 250);
+    expect(statAt(cpu, "online", 0) != null and statAt(cpu, "../node/online", 0) != null, 251);
+    expect((statAt(cpu, "../../..", 0) orelse fail(252)).ino == (stat("/sys") orelse fail(252)).ino, 252);
+    expect(lib.syscall(Sys.fchdir, cpu, 0, 0) == 0, 253);
+    expect(std.mem.eql(u8, getcwd(), "/sys/devices/system/cpu") and std.mem.eql(u8, readlink("/proc/self/cwd"), "/sys/devices/system/cpu"), 253);
+    expect(stat("cpu0/cache/index0/size") != null and stat("../node/node0/cpulist") != null, 254);
+    expect(chdir("/") == 0, 254);
+    _ = lib.close(cpu);
+
+    const block = openDir("/sys/block");
+    expect(!lib.isError(block), 255);
+    const disks = listing(block);
+    if (disks.len != 0) {
+        const first = disks[0 .. std.mem.indexOfScalar(u8, disks, ' ') orelse disks.len];
+        const name = std.fmt.bufPrintSentinel(&sys_name, "{s}", .{first}, 0) catch fail(256);
+        const disk = openAt(block, name.ptr, O.RDONLY | O.DIRECTORY);
+        expect(!lib.isError(disk), 256);
+        expect(statAt(disk, "size", 0) != null and statAt(disk, "device/model", 0) != null, 256);
+        const device = openAt(disk, "device", O.RDONLY | O.DIRECTORY);
+        expect(!lib.isError(device), 257);
+        expect(statAt(device, "model", 0) != null and statAt(device, "../size", 0) != null, 257);
+        expect((statAt(device, "../..", 0) orelse fail(258)).ino == (fstat(block) orelse fail(258)).ino, 258);
+        _ = lib.close(device);
+        _ = lib.close(disk);
+    }
+    _ = lib.close(block);
+    const class = openDir("/sys/class/input");
+    expect(!lib.isError(class), 259);
+    expect((statAt(class, "..", 0) orelse fail(259)).ino == (stat("/sys/class") orelse fail(259)).ino, 259);
+    _ = lib.close(class);
+}
+
+var dev_paths: [3][64:0]u8 = undefined;
+
+/// Directories of `/dev` held: `/dev/pts` (another filesystem) worked in
+/// and `..` from it; one made in `/dev`, held while the one above it is
+/// renamed, followed; `/dev/input` where there is one.
+fn devHeld(pid: u64) void {
+    const dev_ino = (stat("/dev") orelse fail(260)).ino;
+    const pts = openDir("/dev/pts");
+    expect(!lib.isError(pts), 260);
+    expect((statAt(pts, "..", 0) orelse fail(261)).ino == dev_ino, 261);
+    expect(lib.syscall(Sys.fchdir, pts, 0, 0) == 0 and std.mem.eql(u8, getcwd(), "/dev/pts"), 262);
+    expect((stat("..") orelse fail(262)).ino == dev_ino and stat("../null") != null, 262);
+    expect(chdir("/") == 0, 262);
+    _ = lib.close(pts);
+
+    const top = std.fmt.bufPrintSentinel(&dev_paths[0], "/dev/dirobj-{d}", .{pid}, 0) catch unreachable;
+    const moved = std.fmt.bufPrintSentinel(&dev_paths[1], "/dev/dirobj-{d}-moved", .{pid}, 0) catch unreachable;
+    const in = std.fmt.bufPrintSentinel(&dev_paths[2], "/dev/dirobj-{d}/in", .{pid}, 0) catch unreachable;
+    expect(mkdir(top.ptr) == 0 and mkdir(in.ptr) == 0, 263);
+    const ifd = openDir(in.ptr);
+    expect(!lib.isError(ifd), 263);
+    expect(rename(top.ptr, moved.ptr) == 0, 264);
+    const made = openAt(ifd, "f", O.WRONLY | O.CREAT);
+    expect(!lib.isError(made), 265);
+    _ = lib.close(made);
+    var want: [80:0]u8 = undefined;
+    const now = std.fmt.bufPrintSentinel(&want, "{s}/in", .{moved}, 0) catch unreachable;
+    expect(std.mem.eql(u8, readlink(fdPath(0, "/proc/self/fd", ifd, "")), now), 266);
+    expect((statAt(ifd, "..", 0) orelse fail(267)).ino == (stat(moved.ptr) orelse fail(267)).ino, 267);
+    expect(lib.syscall(Sys.unlinkat, ifd, @intFromPtr("f"), 0) == 0, 268);
+    _ = lib.close(ifd);
+    expect(rmdir(now.ptr) == 0 and rmdir(moved.ptr) == 0, 268);
+    if (stat("/dev/input") != null) {
+        const input = openDir("/dev/input");
+        expect(!lib.isError(input), 269);
+        expect((statAt(input, "..", 0) orelse fail(269)).ino == dev_ino, 269);
+        _ = lib.close(input);
+    }
+}
+
 pub fn main() noreturn {
     const args = lib.argv();
     if (args.len > 2 and std.mem.eql(u8, std.mem.span(args[1]), "locked")) lockedTries(args[2]);
@@ -730,6 +878,12 @@ pub fn main() noreturn {
 
     // Away again.
     expect(chdir("/") == 0, 120);
+    // The filesystems the kernel makes up (once, in the run on `/tmp`).
+    if (args.len == 1) {
+        procHeld();
+        sysHeld();
+        devHeld(pid);
+    }
     _ = lib.close(dfd);
     expect(unlink(at(0, "/other/e/f")) == 0 and rmdir(at(0, "/other/e/sub")) == 0 and rmdir(at(0, "/other/e")) == 0, 121);
     expect(rmdir(at(0, "/other")) == 0 and rmdir(at(0, "/b")) == 0 and rmdir(at(0, "")) == 0, 122);

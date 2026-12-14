@@ -4304,6 +4304,12 @@ fn walkedMeta() TestError!void {
 /// myfs volume and on an overlay over it (`image_cases.dirObjects`); and
 /// the directories of an overlay over an EROFS volume, whose handles
 /// last, walked from by the object (`image_cases.overlayHeld`).
+/// `/proc` has no process that has ended and is not to be waited for, or
+/// was, though its record is kept a while by whoever holds it.
+fn endedProcessNotShown() TestError!void {
+    try check(helpers.endedProcessNotShown());
+}
+
 fn directoryObjects() TestError!void {
     const code = helpers.runProgram("/test/dirobj") orelse return error.Failed;
     if (code != 0) report("/test/dirobj failed check", code);
@@ -5616,6 +5622,7 @@ fn runCases() noreturn {
         .{ .name = "held directories: renamed and removed under readers on several CPUs, each reads a path it had", .func = heldDirectories },
         .{ .name = "a file is an object: what stat says by the handle a walk found is what the path says, and a rename of a directory's parent does not lose it", .func = walkedMeta },
         .{ .name = "a directory is an object: a descriptor and a working directory follow renames, a removed one is ENOENT, .. is right; /proc/self/fd and cwd open the object (ring 3)", .func = directoryObjects },
+        .{ .name = "/proc: a process that has ended and was waited for is not shown while its record is still held", .func = endedProcessNotShown },
         .{ .name = "openat's last try, with no move of a directory beside it, opens and makes what it is to (ring 3)", .func = openLockedTry },
         .{ .name = "mounts: the table full beside the boot's, one more refused, each walked into, unmounted in another order, memory as before", .func = mountTableFull },
         .{ .name = "views: what is outside not there in any call that names a path, no way out by .. or links, only narrowed, inherited (ring 3)", .func = views },
