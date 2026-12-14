@@ -20,7 +20,6 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - What is left before the stop: a use-after-free in the walk from a held directory, a thread's own mounts, `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (FS-137, VIEW-48, VIEW-49, PROG-46, MEM-14)
-- The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
@@ -2694,20 +2693,6 @@ them, and a graphical terminal runs.
 
 *A first desktop, without a GPU*
 
-- [ ] **DESK-29 The `modetest` scenario in every run**: Debian's own
-  `modetest` and `drmdevice` (`libdrm-tests`), unmodified, run on the
-  display in the scenario `modetest` (`scripts/test-qemu.sh modetest`),
-  with QEMU's `screendump` compared against the pattern rebuilt from
-  libdrm's rules (`tools/screen-check`). It ran and passed on 2026-12-14
-  against an archive made on the machine. It is not among the scenarios
-  a run without a name makes, and so not in CI: the pinned archive has
-  no `libdrm-tests`. What that needs is four packages on the list
-  (`libdrm-tests`, `libdrm2`, `libdrm-amdgpu1`, `libdrm-common`, 2.4.124-2,
-  some 125 KB), which is my decision, the archive pinned anew by the
-  Seed workflow, and the `userland` scenario's counts with them (93
-  packages of the archive). *Done when*: the list has them,
-  `tools/archive/archive.sha256` names the new archive, `modetest` is in
-  `all_scenarios` and CI's "others" of ReleaseSafe passes with it.
 - [ ] **DESK-4 The seat and the devices found**: `seatd` and `libudev-zero`,
   unmodified, the devices given to the compositor through its profile,
   and devices coming and going announced as Linux does (a

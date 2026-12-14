@@ -26,6 +26,10 @@ libcom-err2 1.47.2-3+b12 25036 bd43e020b8fed399db3eebf098111f10fba4c436fff99ccad
 libcurl3t64-gnutls 8.14.1-2+deb13u5 384460 19da93544615a4c9a3d7df473f5bf8ebca99442454622e9b0460168dadf7b8ae pool/main/c/curl/libcurl3t64-gnutls_8.14.1-2+deb13u5_amd64.deb
 libcurl4t64 8.14.1-2+deb13u5 391492 0dedddfe614fc4a4335c9167b73c64a50136edd76b7991aa851408d0795163eb pool/main/c/curl/libcurl4t64_8.14.1-2+deb13u5_amd64.deb
 libdbus-1-3 1.16.2-2 177904 bbcb711daff7e104b5f80f9b05475b6142674bfe65518a36a56e96a91068a3f5 pool/main/d/dbus/libdbus-1-3_1.16.2-2_amd64.deb
+libdrm-amdgpu1 2.4.124-2 22632 c1d97a5e32e2bc68e833b8abeae026b6306198e87ee4396a7ffecd4779caefbf pool/main/libd/libdrm/libdrm-amdgpu1_2.4.124-2_amd64.deb
+libdrm-common 2.4.124-2 8288 9a8a6c65c165e9964f106fb4ac710959b5d33e0790227e3ab6b27c4742d1254a pool/main/libd/libdrm/libdrm-common_2.4.124-2_all.deb
+libdrm-tests 2.4.124-2 55272 387a1206956ea7ccb8562b0f8d060c4e0224a34b1cb8dc630ec1f446775d5be6 pool/main/libd/libdrm/libdrm-tests_2.4.124-2_amd64.deb
+libdrm2 2.4.124-2 39032 fe2276901c7cd7b8079de63072d37fe1cbeb4eb001a3bc1f1d662ad89aa0890e pool/main/libd/libdrm/libdrm2_2.4.124-2_amd64.deb
 libedit2 3.1-20250104-1 93832 b002ea172b9c1e34a67bc497c523c67bb74c3f0a4e98113cb083990a1f1d3bfe pool/main/libe/libedit/libedit2_3.1-20250104-1_amd64.deb
 liberror-perl 0.17030-1 26872 06110a972bdc52f6c6d6615dddbe97f836c61d0e36c685ef4107c2eaa81f871f pool/main/libe/liberror-perl/liberror-perl_0.17030-1_all.deb
 libexpat1 2.8.3-1~deb13u1 122672 38abe0e710a07688e9c149d74536e67cfee0364bdb64dd6d644c32a1cfad389f pool/main/e/expat/libexpat1_2.8.3-1~deb13u1_amd64.deb

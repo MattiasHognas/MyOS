@@ -4,7 +4,8 @@
 # tools/archive/packages.list is made from these: what they need beyond
 # the seed's packages, themselves included. openssh-server (a package
 # with a service, which brings systemd) and git (one with many files)
-# since 2026-12-13.
+# since 2026-12-13. libdrm-tests (libdrm's own modetest and drmdevice, the
+# scenario `modetest`) since 2026-12-14.
 curl
 ca-certificates
 man-db
@@ -17,3 +18,4 @@ dbus-tests
 libglib2.0-0t64
 openssh-server
 git
+libdrm-tests
