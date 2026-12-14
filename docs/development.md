@@ -2766,6 +2766,60 @@ is a file in `zig-out/bench`, and each flush of the guest's disk is an
 tmpfs, counted in the guest), which made `vfat_unlink` from a tree on
 btrfs twice as slow in a first set of runs.
 
+A `stat` and an `open` for reading of plain names given from a
+directory's descriptor go by the directory's object, with no path
+made, where its filesystem says a file by its handle and no mount
+lies below; and the overlay keeps a read-only layer's open file by
+the directory it was found in and its name
+(2026-12-14; [decisions](decisions.md)). Measured against the tree
+before (9729d97), the trees run in turn, one boot each (`run.sh
+--cpus 4 --only <name> --myos-only`), from the same disk, three
+rounds, median ns, before → after, each the three boots' range, of
+one copy where nothing else is said. `native_tree_walk` 401–405 →
+334–336 (−17%), `overlay_tree_walk` 476 → 419–420 (−12%): the walk's
+`fstatat` and `openat` from each directory's descriptor copy no
+directory's text and ask no filesystem for a name.
+`native_tree_walk_cold` 1452–1460 → 1464–1472 (a first walk has its
+names in no cache, so the object is tried once in a while and the
+text walked after).
+
+A call that names no directory runs nothing of it but one compare of
+the descriptor argument in the system call. A `stat` of a whole path:
+`native_stat` 346–353, 359–367, 384–391 (1, 2, 4 copies) → 353–364,
+365–380, 391–402; `overlay_stat` 354–368, 371–376, 394–403 →
+365–376, 377–390, 399–415; `vfat_stat` 509–518 → 497–510. One boot
+of the three after was 10 ns slower in every one of them, the other
+two are within 3 ns of the boots before: a boot's own spread is as
+large as what is looked for. An `open` of a whole path:
+`native_lookup` 380–396, 371–376, 385 → 387–389, 380–382, 393–394
+(the same with one copy, 2% slower with two and four, which I have
+not found the reason of: FS-150); `overlay_lookup` 940–949 → 935–952,
+`vfat_lookup` 708–712 → 703–706, `erofs_lookup` 821–835 → 819–826. A
+tree walk on a filesystem that is not walked by the object pays for
+the try that is not made (a hint read for each call from the
+directory's descriptor): `vfat_tree_walk` 668–674 → 675–686 (+1.5%),
+`erofs_tree_walk` 426–430 → 447–448 (+4.5%), until those are walked
+so (FS-136).
+
+The overlay's part alone, on the same base and in the same rounds:
+`native_stat` 351–356, 370–373, 392–396; `overlay_stat` 366–368,
+377–381, 400–403; `native_lookup` 378–384, 373–376, 385–386;
+`overlay_lookup` 943–956; `native_tree_walk` 410–413,
+`overlay_tree_walk` 484 (two rounds: the third was disturbed).
+
+What was tried before this form, on the tree before that one
+(55cc7b9): the try made before every path, with a word kept a CPU
+that said whether the process's last path with no directory named was
+from the working directory, cost a `stat` from the root 4% to 8%
+(`native_stat` 344–355 → 365–376), wherever it was asked (in `statAt`
+before its walk, inlined there, in the system call, or with the hints
+kept in `Thread`, which was worst: 375–385); and a read-only layer's
+file given with its directory through `lookupFile`, `foundBy` and
+`nodeByHandle`, the chain a `stat` goes through, cost a `stat` 2% to
+3% though no `stat` of a file on myfs runs it. Both are out of that
+path now: the first by the system call's compare, the second in
+`fileWalked` (`nodeWalked`), which only an `open` comes to.
+
 ## Project layout
 
 | Path | Contents |

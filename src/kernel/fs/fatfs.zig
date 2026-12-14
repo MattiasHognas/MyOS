@@ -836,7 +836,7 @@ fn told(v: *Volume, e: *const fat32.Entry, out: *vfs.What) void {
 /// written and not yet committed: its size and cluster are newer than
 /// the entry's), else the entry read again, with no scan of the
 /// directory.
-fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+fn nodeOf(ctx: *anyopaque, handle: u64, _: *const vfs.Name) ?vfs.Node {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();

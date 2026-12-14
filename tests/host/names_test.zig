@@ -449,7 +449,7 @@ pub const CountFs = struct {
         }
     }
 
-    fn nodeOfHandle(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+    fn nodeOfHandle(ctx: *anyopaque, handle: u64, _: *const vfs.Name) ?vfs.Node {
         const self = of(ctx);
         self.node_ofs += 1;
         if (handle == 0 or handle > self.handles.len or self.gone[handle - 1]) return null;

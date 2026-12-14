@@ -1257,10 +1257,15 @@ pub const Fs = struct {
     /// and `lookup` in turn.
     what: ?*const fn (ctx: *anyopaque, path: []const u8, out: *What, target: []u8) void = null,
     /// The node of the file whose handle `what` gave (`What.handle`),
-    /// which `path` named then, as `lookup` would give it, without a
-    /// walk of the path; null if it is not a file (any more), and the VFS
-    /// then asks `lookup`. Null: `lookup` is asked.
-    node_of: ?*const fn (ctx: *anyopaque, handle: u64, path: []const u8) ?Node = null,
+    /// as `lookup` would give it, with no path walked; null if it is not
+    /// a file (any more), and the VFS then asks `lookup`. `in`: of a
+    /// file the filesystem said is a read-only layer's (`What.lower`),
+    /// the directory it was found in and its name there (`Name.dir` 0:
+    /// not known), for a filesystem that keeps where an open file is (one
+    /// laid over others, which copies the file up there: null without
+    /// the directory); of any other file they need not be given. Null:
+    /// `lookup` is asked.
+    node_of: ?*const fn (ctx: *anyopaque, handle: u64, in: *const Name) ?Node = null,
     /// What `stat` says of the file whose handle `what` gave, into `out`,
     /// with no node made (nothing held, nothing listed): false if it is
     /// not a file (any more) or could not be read, and the VFS then makes
@@ -2277,18 +2282,42 @@ pub fn truncateWalked(path: []const u8, walked: ?*const Walked, size: u64) Chang
 pub fn fileWalked(path: []const u8, walked: *const Walked) error{Stale}!?Node {
     // (Whether or not a change of a name was in progress beside the walk:
     // the handle it found names that file, or nothing, all the same.)
-    if (walked.kind == .file and !walked.lower and !walked.generated and walked.handle != 0) {
-        if (atWalked(path, walked)) |at| {
-            defer at.done();
-            const fs = at.fs();
-            if (fs.root != 0) if (fs.node_of) |f| {
-                var node = f(fs.ctx, walked.handle, at.rest) orelse return stale();
-                node.dev = at.dev();
-                return node;
-            };
+    if (walked.kind == .file and !walked.generated and walked.handle != 0) {
+        var node: Node = undefined;
+        switch (nodeWalked(path, walked, &node)) {
+            .got => return node,
+            .gone => return stale(),
+            .by_path => {},
         }
     }
     return lookupStill(path, walked);
+}
+
+/// For `fileWalked`: the file the walk of `path` found, by its handle,
+/// into `node`: `.got`; `.gone` if its filesystem has nothing by that
+/// handle any more; `.by_path` where the handle does not say (a mount
+/// that went, a filesystem whose handles are used again). A read-only
+/// layer's file is given with where the walk found it (`Fs.node_of`),
+/// and is the walk's only while no name changed in the mount since (the
+/// name may be another layer's file by now): else `.by_path`. (A
+/// function of its own: what it works with is off the stack before the
+/// file is asked for by the path.)
+noinline fn nodeWalked(path: []const u8, walked: *const Walked, node: *Node) enum { got, gone, by_path } {
+    const at = atWalked(path, walked) orelse return .by_path;
+    defer at.done();
+    const fs = at.fs();
+    if (fs.root == 0) return .by_path;
+    const f = fs.node_of orelse return .by_path;
+    node.* = f(fs.ctx, walked.handle, &.{ .dir = walked.dir, .name = lastName(at.rest) }) orelse return if (walked.lower) .by_path else .gone;
+    if (walked.lower) {
+        const seen = walked.seenAt() orelse 0;
+        if (walked.seenAt() == null or at.slot.changing.load(.acquire) != 0 or at.slot.gen.load(.acquire) != seen) {
+            release(node);
+            return .by_path;
+        }
+    }
+    node.dev = at.dev();
+    return .got;
 }
 
 /// Whether the filesystem the walk of `path` ended in can be changed
@@ -2384,6 +2413,8 @@ fn fill(s: *Slot, path: []const u8, fs: Fs, flags: MountFlags, release_fn: ?*con
     // (`dirLeft`): set before any directory of a mount can be held.
     dirs.on_last = dirLeft;
     s.instance.store(newInstance(), .release);
+    // (Before it is shown: `noteBelow`.)
+    mountMade(s);
     s.state.store(LIVE, .seq_cst);
 }
 
@@ -4429,7 +4460,9 @@ fn nodeFound(at: *const At, n: ?Node, found: *FileFound) void {
 /// any more, or a change of a name began since the walk did (the handle
 /// may be another file's after one).
 noinline fn nodeByHandle(at: *const At, a: *const Answer) ?Node {
-    var node = at.fs().node_of.?(at.fs().ctx, a.w.handle, at.rest) orelse return null;
+    // (With no directory: a read-only layer's file is not given so, and
+    // is asked for by the path. `fileWalked` gives the walk's.)
+    var node = at.fs().node_of.?(at.fs().ctx, a.w.handle, &.{}) orelse return null;
     node.dev = at.dev();
     if (at.slot.changing.load(.acquire) == 0 and at.slot.gen.load(.acquire) == a.seen.?) return node;
     release(&node);
@@ -5750,6 +5783,275 @@ pub fn heldIn(path: []const u8) usize {
     const at = resolve(path) orelse return 0;
     defer at.done();
     return heldOf(at.slot).load(.seq_cst);
+}
+
+// A walk from a held directory by what is kept, with no text
+//
+// A path below a held directory needs the directory's own path for two
+// things only: a mount point is found by its path (`mountAt`), and a view
+// is asked about paths. Where no mount lies below the directory
+// (`heldClear`) and the caller has no view, the names a program gave are
+// looked up from the directory's object as they stand, in the cache of
+// names (`walkHeld`), and what they come to is acted on by its handle
+// (`statHeld`, `fileHeld`, `holdHeld`): no path is made, copied or given
+// to a filesystem. Whatever such a walk cannot say (a name the cache has
+// not, a link, a `..`, a change of a name under way in the mount) is left
+// to the walk by the text (`walk`), which keeps what it finds for the
+// next one.
+
+/// How many mounts were put in a slot (`fill`): with `dirs`' count of the
+/// moves of directories, what a held directory's `below` is good for.
+var mounts_made: std.atomic.Value(u64) = .init(0);
+
+/// How many walks from a held directory went by what is kept, with no
+/// text (`walkHeld`). Read by tests.
+pub var held_walks: std.atomic.Value(u64) = .init(0);
+
+/// What `Dir.below` is while its answer is good, without the answer (the
+/// lowest bit): the count the directory's path was read at (`seen`, even)
+/// and the mounts made by now.
+fn belowStamp(seen: u64) u64 {
+    return (seen << 23) +% (mounts_made.load(.seq_cst) << 1);
+}
+
+/// Whether no mount lies below the held directory `d`, whose path was
+/// read at the count `seen`: as found out by its path before
+/// (`noteBelow`), with no directory renamed or removed and no mount made
+/// since. A walk from it then comes to no mount point.
+pub fn heldClear(d: *const Dir, seen: u64) bool {
+    return d.below.load(.acquire) == belowStamp(seen) | 1;
+}
+
+/// Whether what `Dir.below` says of the held directory `d` is of now
+/// (`noteBelow` has nothing to do), its path read at the count `seen`.
+pub inline fn belowNoted(d: *const Dir, seen: u64) bool {
+    return d.below.load(.monotonic) | 1 == belowStamp(seen) | 1;
+}
+
+/// Whether a mount lies below the held directory `d` found out and kept
+/// (`Dir.below`), by its path `text` as read at the count `seen`; nothing
+/// if what is kept is of now. A mount of any table counts, and a slot
+/// that is changing hands: the answer may say a mount where there is
+/// none, never the other way. A mount's count goes up before it is shown
+/// (`fill`), with its slot among those looked at here from before that:
+/// an answer kept under the count of now has looked at every mount that
+/// a walk can have gone into. (A mount that went leaves the answer as it
+/// was, a mount below, until another is made or a directory moves.)
+pub fn noteBelow(d: *Dir, text: []const u8, seen: u64) void {
+    const stamp = belowStamp(seen);
+    if (d.below.load(.monotonic) | 1 == stamp | 1) return;
+    // (Not of a filesystem that is walked by the text whatever lies
+    // below: nothing to look for.)
+    if (!byHandles(d)) return d.below.store(stamp, .release);
+    var clear = true;
+    var live = liveSlots();
+    while (live.next()) |s| {
+        // (A slot that is not shown as holding its mount, being filled
+        // or closed, is taken to hold one below.)
+        if (sees(s, .below, text) == null and s.state.load(.seq_cst) == LIVE) continue;
+        clear = false;
+        break;
+    }
+    d.below.store(stamp | @intFromBool(clear), .release);
+}
+
+/// Which slots hold a mount whose filesystem says all a walk by a held
+/// directory's object asks, by handles alone (`saysByHandles`): a bit a
+/// slot, set as the mount is put in it (`fill`).
+var by_handles: std.atomic.Value(u32) = .init(0);
+
+/// Whether `fs` says what a file and a directory are (`Fs.file_meta`,
+/// `Fs.meta_at`) and gives a file's node (`Fs.node_of`) by the handle,
+/// of directories whose handles last and are never another's.
+/// A mount was put in the slot `s`, which is about to show it: whether
+/// its filesystem is walked by objects is noted with the slot, and the
+/// mounts made are one more.
+noinline fn mountMade(s: *const Slot) void {
+    const bit = @as(u32, 1) << @intCast(slotIndex(s));
+    _ = if (saysByHandles(&s.mount.fs)) by_handles.fetchOr(bit, .release) else by_handles.fetchAnd(~bit, .release);
+    _ = mounts_made.fetchAdd(1, .seq_cst);
+}
+
+fn saysByHandles(fs: *const Fs) bool {
+    return fs.file_meta != null and fs.meta_at != null and fs.node_of != null and fs.dirs_last and fs.root != 0 and !fs.uncached;
+}
+
+/// For `noteBelow`: whether the filesystem the held directory `d` is of
+/// is one a walk by its object can be made in (`saysByHandles`), as its
+/// slot says while it holds that mount. One that is not is walked by the
+/// text, with no walk by the object tried first.
+fn byHandles(d: *const Dir) bool {
+    const place = &d.place;
+    if (place.id == 0 or place.instance == 0) return false;
+    const s = &slots[place.slot];
+    if (by_handles.load(.acquire) & @as(u32, 1) << @intCast(place.slot) == 0) return false;
+    return s.instance.load(.acquire) == place.instance and s.state.load(.acquire) == LIVE;
+}
+
+/// The walk of `rel`, a path a program gave relative to a held directory
+/// (`from`, whose place the walk starts at), by what the cache of names
+/// keeps: each name looked up in the directory before it, from the held
+/// one on, with no text made of the directory's path and no filesystem
+/// asked. What it came to is in `walked`, as `walk` gives it. For a
+/// caller whose view is all there is, of a directory no mount lies below
+/// (`heldClear`).
+///
+/// False, with nothing changed, where it cannot say: the path is not
+/// plain names (an empty one, `.`, `..`, a slash at its end), a name is
+/// not kept, or is a link, a name before the last is no directory, the
+/// caller's permission to search a directory is not kept, or is refused
+/// (the walk by the text says how), a change of a name is under way in
+/// the mount, or a directory was renamed or removed since the held one
+/// was read. The caller then walks by the text (`walk`).
+pub fn walkHeld(rel: []const u8, from: *const From, walked: *Walked) bool {
+    if (names == null) return false;
+    const moves = dirs.noteMoves();
+    var st: Walk = .{};
+    defer st.leave();
+    if (!st.beginFrom(from)) return false;
+    if (st.mode != .cached) return false;
+    st.checked = walkChecked();
+    const s = st.slot.?;
+    var start: usize = 0;
+    while (true) {
+        const end = nameEnd(rel, start);
+        const name = rel[start..end];
+        if (name.len == 0 or name.len > NAME_MAX) return false;
+        if (name[0] == '.' and (name.len == 1 or (name.len == 2 and name[1] == '.'))) return false;
+        if (st.checked and !searchKept(&st, from, start == 0)) return false;
+        const last = end == rel.len;
+        if (last) {
+            st.last_parent = st.parent;
+            st.last_dir = st.w.handle;
+        }
+        if (st.kept(s, name, &.{}) != .other) return false;
+        if (last) break;
+        if (st.w.kind != .directory or st.mode != .cached) return false;
+        start = end + 1;
+    }
+    st.tell(walked);
+    walked.moves = moves;
+    _ = held_walks.fetchAdd(1, .monotonic);
+    return true;
+}
+
+/// For `walkHeld`: whether the caller may search the directory the walk
+/// `st` stands in, as what is kept says: with its entry in the cache of
+/// names (`Walk.search`), or, at the held directory the walk began at
+/// (`first`), in that one's cell (`From.attrs`). False where nothing kept
+/// says so, and where it says no.
+fn searchKept(st: *const Walk, from: *const From, first: bool) bool {
+    switch (st.search) {
+        .yes => return true,
+        .no, .ask_kept => return false,
+        .ask => {},
+    }
+    if (!first) return false;
+    const c = from.attrs orelse return false;
+    const a = c.read() orelse return false;
+    return checks.?.may_search(.{ .mode = a.mode, .uid = a.uid, .gid = a.gid });
+}
+
+/// The mount the walk `w` ended in, held, if it is still there.
+fn pinWalked(w: *const Walked) ?Pinned {
+    if (w.instance == 0) return null;
+    return pinAs(&slots[w.slot], w.instance);
+}
+
+/// Whether the handle the walk `w` found may be another thing's by now:
+/// of a filesystem that gives a handle again, or of a file of a read-only
+/// layer (copied up since, the name is the copy's), once a change of a
+/// name began in the mount in `s` since the walk.
+fn handleStale(s: *const Slot, w: *const Walked) bool {
+    if (s.mount.fs.root != 0 and !w.lower) return false;
+    const seen = w.seenAt() orelse return true;
+    return s.changing.load(.acquire) != 0 or s.gen.load(.acquire) != seen;
+}
+
+/// What `stat` says of the file or directory a walk found (`w`,
+/// `walkHeld`'s), asked of its filesystem by the handle alone
+/// (`Fs.file_meta`, `Fs.meta_at`), into `out` (a directory's size 0).
+/// False where its filesystem does not say so by the handle, it is
+/// neither, or its mount is gone: the caller walks by the text.
+pub fn statHeld(w: *const Walked, out: *FileMeta) bool {
+    if (w.handle == 0 or w.generated) return false;
+    const p = pinWalked(w) orelse return false;
+    defer p.done();
+    const fs = &p.mount().fs;
+    switch (w.kind) {
+        .file => {
+            const f = fs.file_meta orelse return false;
+            if (!f(fs.ctx, w.handle, out)) return false;
+            // (As `foundBy`: the handle may be another file's after a
+            // change.)
+            const seen = w.seenAt() orelse return false;
+            if (p.slot.changing.load(.acquire) != 0 or p.slot.gen.load(.acquire) != seen) return false;
+        },
+        .directory => {
+            const f = fs.meta_at orelse return false;
+            out.size = 0;
+            if (!f(fs.ctx, w.handle, &out.meta)) return false;
+            if (handleStale(p.slot, w)) return false;
+        },
+        else => return false,
+    }
+    out.meta.dev = devOfMount(p.mount(), slotIndex(p.slot));
+    return true;
+}
+
+/// The node of the file a walk found (`w`, `walkHeld`'s) by the name
+/// `name` in the directory it found it in, by its handle (`Fs.node_of`):
+/// to be released. Null where its filesystem gives none so, it is no
+/// file of a filesystem's own, it is gone, or its mount is: the caller
+/// walks by the text.
+pub fn fileHeld(w: *const Walked, name: []const u8) ?Node {
+    if (w.kind != .file or w.generated or w.handle == 0 or w.dir == 0) return null;
+    const p = pinWalked(w) orelse return null;
+    defer p.done();
+    const fs = &p.mount().fs;
+    const f = fs.node_of orelse return null;
+    var node = f(fs.ctx, w.handle, &.{ .dir = w.dir, .name = name, .was = w.handle }) orelse return null;
+    if (handleStale(p.slot, w)) {
+        release(&node);
+        return null;
+    }
+    node.dev = devOfMount(p.mount(), slotIndex(p.slot));
+    return node;
+}
+
+/// The mount a walk came to (`mountRefWalked`, with no path).
+pub fn mountRefHeld(w: *const Walked) MountRef {
+    return .{ .slot = w.slot, .instance = w.instance };
+}
+
+/// `holdDir` of the directory a walk found (`w`, `walkHeld`'s) by the
+/// name `name`, with no path: held once, in the tree of held directories
+/// below the directory the walk found it in, which the tree has
+/// (`dirs.holdNode`); `name` with the slash before it. Null where it
+/// cannot be held so (that directory is not in the tree, or the
+/// filesystem's directories are not): the caller holds it by its path.
+/// `error.Stale` as `holdDir`'s.
+pub noinline fn holdHeld(w: *const Walked, name: []const u8) HoldError!?*Dir {
+    if (w.kind != .directory or w.handle == 0 or w.dir == 0) return null;
+    const p = pinWalked(w) orelse return null;
+    defer p.done();
+    const s = p.slot;
+    const fs = &s.mount.fs;
+    const place: dirs.Place = .{ .slot = w.slot, .instance = w.instance, .id = dirId(s, w.instance, w.handle), .handle = w.handle };
+    if (!fs.dirs_last or fs.root == 0 or place.id == 0) return null;
+    const check: dirs.Check = .{ .gen = &s.gen, .changing = &s.changing, .seen = w.seenAt() orelse return null };
+    const pair = [2]u64{ w.dir, w.handle };
+    const near: dirs.Chain = .{ .ident = identOf(fs), .base = s.mount.path, .root = fs.root, .names = name, .handles = &pair, .from_parent = true };
+    // (Counted before it is on the list, with the mount held: `holdDir`.)
+    _ = heldOf(s).fetchAdd(1, .seq_cst);
+    return dirs.holdNode(place, &near, if (fs.rename == null) null else &check, w.moves) catch |e| {
+        _ = heldOf(s).fetchSub(1, .seq_cst);
+        return switch (e) {
+            error.Partial => null,
+            error.Stale => error.Stale,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    };
 }
 
 /// `followLinksChecked`, and what the path it comes to names, in

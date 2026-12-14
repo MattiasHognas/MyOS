@@ -695,7 +695,7 @@ const Flicker = struct {
         return .{ .size = 0, .ctx = 7, .ops = &ops };
     }
 
-    fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+    fn nodeOf(ctx: *anyopaque, handle: u64, _: *const vfs.Name) ?vfs.Node {
         const self: *Flicker = @ptrCast(@alignCast(ctx));
         self.enter();
         defer self.leave();
@@ -1206,11 +1206,11 @@ const LockedFs = struct {
         self.inner.what.?(self.inner.ctx, path, out, target);
     }
 
-    fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
+    fn nodeOf(ctx: *anyopaque, handle: u64, in: *const vfs.Name) ?vfs.Node {
         const self = of(ctx);
         const held = self.mu.acquire();
         defer self.mu.release(held);
-        return self.inner.node_of.?(self.inner.ctx, handle, path);
+        return self.inner.node_of.?(self.inner.ctx, handle, in);
     }
 
     fn create(ctx: *anyopaque, path: *const vfs.Name) vfs.ChangeError!vfs.Node {
@@ -1466,7 +1466,7 @@ const DirFs = struct {
 
     /// `vfs.Fs.node_of`: the file whose entry's handle is `h`, as long as
     /// it has that name (`by_handle`).
-    fn nodeOf(ctx: *anyopaque, h: u64, _: []const u8) ?vfs.Node {
+    fn nodeOf(ctx: *anyopaque, h: u64, _: *const vfs.Name) ?vfs.Node {
         const self = of(ctx);
         self.node_ofs += 1;
         for (self.count.ram.entries.items) |e| {
@@ -1953,11 +1953,11 @@ const SharedFs = struct {
         self.inner.what.?(self.inner.ctx, path, out, target);
     }
 
-    fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
+    fn nodeOf(ctx: *anyopaque, handle: u64, in: *const vfs.Name) ?vfs.Node {
         const self = of(ctx);
         const held = self.mutex.acquire();
         defer self.mutex.release(held);
-        return self.inner.node_of.?(self.inner.ctx, handle, path);
+        return self.inner.node_of.?(self.inner.ctx, handle, in);
     }
 
     fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
@@ -2494,6 +2494,215 @@ const Gate = struct {
         return self.asks.load(.monotonic);
     }
 };
+
+/// What a filesystem says of a file and a directory by the handle alone
+/// (`vfs.Fs.file_meta`, `vfs.Fs.meta_at`), for `DirFs`, which keeps
+/// none: numbered by the handle; how often it was asked is counted.
+const SaysByHandle = struct {
+    var asked: usize = 0;
+
+    fn fileMeta(_: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {
+        asked += 1;
+        out.* = .{ .size = 7, .meta = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 1, .mode = 0o644, .ino = handle } };
+        return true;
+    }
+
+    fn metaAt(_: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+        asked += 1;
+        out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 2, .mode = 0o755, .ino = handle };
+        return true;
+    }
+};
+
+/// `rel` walked from the held directory `d` by its object, as the
+/// system call layer does (`syscall.heldWalk`): only where no mount lies
+/// below it, as last found out.
+fn walkByObject(d: *const vfs.Dir, rel: []const u8, w: *vfs.Walked) bool {
+    const s = vfs.dirs.seen();
+    if (!vfs.heldClear(d, s)) return false;
+    return vfs.walkHeld(rel, &vfs.From.of(d, 0, s), w);
+}
+
+/// What the walk by the text does for the next one from `d`: where the
+/// mounts lie found out (`syscall.Path.fromHeld`).
+fn noteBelow(d: *vfs.Dir) void {
+    vfs.noteBelow(d, vfs.dirs.textOf(d), vfs.dirs.seen());
+}
+
+test "a held directory walked from by its object: no text made, no filesystem asked, and by the text wherever that cannot say" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    root.by_handle = true;
+    var fs = root.fs();
+    fs.file_meta = SaysByHandle.fileMeta;
+    fs.meta_at = SaysByHandle.metaAt;
+    vfs.mountRoot(fs);
+    for ([_][]const u8{ "/a", "/a/b", "/a/b/c", "/a/b/m", "/a/x" }) |dir| try vfs.mkdir(dir);
+    for ([_][]const u8{ "/a/b/f", "/a/b/c/g" }) |file| _ = try vfs.create(file);
+    const b = try vfs.holdDir("/a/b", null, true);
+    defer vfs.dirs.release(b);
+    var w: vfs.Walked = undefined;
+
+    // Not before it was found out where the mounts lie, by the text.
+    try expect(!vfs.heldClear(b, vfs.dirs.seen()));
+    try expect(!walkByObject(b, "f", &w));
+    noteBelow(b);
+    try expect(vfs.heldClear(b, vfs.dirs.seen()));
+    // A name the cache of names has not is left to the walk by the text,
+    // which keeps it.
+    u.cache.clear();
+    try expect(!walkByObject(b, "f", &w));
+    for ([_][]const u8{ "f", "c/g", "c", "none" }) |rel| _ = try walkHeld(b, rel, &w);
+
+    // Then by the object: what the names come to, with the directory
+    // each was found in, and the filesystem asked nothing.
+    const walks = vfs.held_walks.load(.monotonic);
+    const whats = root.whats;
+    const by_handle = SaysByHandle.asked;
+    try expect(walkByObject(b, "f", &w));
+    try expect(w.kind == .file and w.handle != 0 and w.dir == b.place.handle);
+    const f = w;
+    try expect(walkByObject(b, "c", &w));
+    try expect(w.kind == .directory and w.dir == b.place.handle);
+    const c = w;
+    try expect(walkByObject(b, "c/g", &w));
+    try expect(w.kind == .file and w.dir == c.handle);
+    try expect(walkByObject(b, "none", &w));
+    try expect(w.kind == .none);
+    try expectEqual(@as(u64, 4), vfs.held_walks.load(.monotonic) - walks);
+    try expectEqual(whats, root.whats);
+    try expectEqual(by_handle, SaysByHandle.asked);
+
+    // What it found, read by its handle: a file's and a directory's
+    // metadata, a file's node, the directory held, with its path from
+    // the tree.
+    var fm: vfs.FileMeta = undefined;
+    try expect(vfs.statHeld(&f, &fm));
+    try expect(fm.size == 7 and fm.meta.ino == f.handle and fm.meta.dev != 0);
+    try expect(vfs.statHeld(&c, &fm));
+    try expect(fm.size == 0 and fm.meta.ino == c.handle and fm.meta.mode == 0o755);
+    const node_ofs = root.node_ofs;
+    const node = vfs.fileHeld(&f, "f").?;
+    vfs.release(&node);
+    try expectEqual(node_ofs + 1, root.node_ofs);
+    try expect(vfs.fileHeld(&c, "c") == null);
+    const held = (try vfs.holdHeld(&c, "/c")).?;
+    try expectEqualStrings("/a/b/c", heldPath(held));
+    try expect(held.place.handle == c.handle and held.place.id != 0);
+    vfs.dirs.release(held);
+    try expect(try vfs.holdHeld(&f, "/f") == null);
+    try expectEqual(whats, root.whats);
+
+    // A path that is not plain names, and a name on the way that is no
+    // directory: by the text.
+    for ([_][]const u8{ "", ".", "..", "./f", "../b/f", "c/", "c//g", "c/./g", "c/../f", "f/g", "none/g", "/a/b/f" }) |rel| {
+        try expect(!walkByObject(b, rel, &w));
+    }
+    try expectEqual(@as(u64, 4), vfs.held_walks.load(.monotonic) - walks);
+
+    // A file removed is nothing by the next walk; one made is found once
+    // the walk by the text kept it.
+    try vfs.unlink("/a/b/f");
+    if (walkByObject(b, "f", &w)) try expect(w.kind == .none);
+    _ = try vfs.create("/a/b/f");
+    if (walkByObject(b, "f", &w)) try expect(w.kind == .file);
+
+    // A mount made anywhere: where the mounts lie is found out again
+    // before the next walk by the object. One below the directory: none
+    // is made, whatever is asked, and the walk by the text goes into it.
+    var other: DirFs = undefined;
+    other.init();
+    defer other.deinit();
+    try vfs.mount("/a/x", other.fs());
+    try expect(!vfs.heldClear(b, vfs.dirs.seen()));
+    noteBelow(b);
+    try expect(vfs.heldClear(b, vfs.dirs.seen()));
+    try vfs.mount("/a/b/m", other.fs());
+    try expect(!vfs.heldClear(b, vfs.dirs.seen()));
+    try expect(!walkByObject(b, "m", &w));
+    noteBelow(b);
+    try expect(!vfs.heldClear(b, vfs.dirs.seen()));
+    try expect(!walkByObject(b, "m", &w) and !walkByObject(b, "c", &w));
+    const in_mount = (try walkHeld(b, "m", &w)).?;
+    try expectEqualStrings("/a/b/m", in_mount);
+    try expect(w.instance != b.place.instance);
+    // The directory held from above it is not clear either; one beside
+    // the mount is.
+    const a = try vfs.holdDir("/a", null, true);
+    defer vfs.dirs.release(a);
+    noteBelow(a);
+    try expect(!vfs.heldClear(a, vfs.dirs.seen()));
+    const cd = try vfs.holdDir("/a/b/c", null, true);
+    defer vfs.dirs.release(cd);
+    noteBelow(cd);
+    try expect(vfs.heldClear(cd, vfs.dirs.seen()));
+    _ = try walkHeld(cd, "g", &w);
+    try expect(walkByObject(cd, "g", &w));
+    try expect(w.kind == .file);
+
+    // A directory renamed: its path, and what lies below it, is read
+    // again before the next walk by the object.
+    _ = try vfs.unmount("/a/b/m");
+    try vfs.rename("/a/b/c", "/a/x2");
+    try expect(!vfs.heldClear(cd, vfs.dirs.seen()));
+    noteBelow(cd);
+    noteBelow(b);
+    try expect(vfs.heldClear(cd, vfs.dirs.seen()) and vfs.heldClear(b, vfs.dirs.seen()));
+    try expectEqualStrings("/a/x2", heldPath(cd));
+    _ = try walkHeld(cd, "g", &w);
+    try expect(walkByObject(cd, "g", &w));
+    try expect(w.kind == .file and w.dir == cd.place.handle);
+
+    // A caller whose search of each directory is checked: by the object
+    // once what the walk by the text asked is kept, and by nothing a
+    // filesystem is asked then.
+    Searching.as(2);
+    const fresh = try vfs.holdDir("/a/b", null, true);
+    defer vfs.dirs.release(fresh);
+    noteBelow(fresh);
+    try vfs.mkdir("/a/b/d");
+    _ = try vfs.create("/a/b/d/h");
+    try expect(!walkByObject(fresh, "d/h", &w));
+    for (0..2) |_| _ = try walkHeld(fresh, "d/h", &w);
+    const asked = SaysByHandle.asked;
+    const whats_checked = root.whats;
+    try expect(walkByObject(fresh, "d/h", &w));
+    try expect(w.kind == .file);
+    try expectEqual(asked, SaysByHandle.asked);
+    try expectEqual(whats_checked, root.whats);
+}
+
+test "a held directory of a filesystem that does not answer by handles is never walked from by its object" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    root.by_handle = true;
+    // (A file's node by its handle, but nothing of what `stat` says.)
+    vfs.mountRoot(root.fs());
+    try vfs.mkdir("/a");
+    _ = try vfs.create("/a/f");
+    const a = try vfs.holdDir("/a", null, true);
+    defer vfs.dirs.release(a);
+    var w: vfs.Walked = undefined;
+    _ = try walkHeld(a, "f", &w);
+    noteBelow(a);
+    try expect(!vfs.heldClear(a, vfs.dirs.seen()));
+    try expect(!walkByObject(a, "f", &w));
+}
 
 /// `path` walked from the held directory `d`, whose path is `text`.
 fn walkFrom(d: *const vfs.Dir, text: []const u8, path: []const u8, w: *vfs.Walked) ![]const u8 {

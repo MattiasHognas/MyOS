@@ -123,17 +123,39 @@ pub fn dirObjects() u32 {
     var failed: u32 = 0;
     const on_volume = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", "/media" }, &.{}) orelse 255;
     if (on_volume != 0) failed = 1000 + @as(u32, @truncate(on_volume));
+    if (failed == 0) failed = heldObjects("/media", 3000, true);
+    // (A filesystem in memory says nothing of a file by its handle
+    // alone: every answer there is by the path's text, and the same.)
+    if (failed == 0) failed = heldObjects("/tmp", 4000, false);
     if (failed == 0) {
         if (!caseMount()) {
             failed = 3;
         } else {
             const on_overlay = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", "/mnt" }, &.{}) orelse 255;
             if (on_overlay != 0) failed = 2000 + @as(u32, @truncate(on_overlay));
+            if (failed == 0) failed = heldObjects("/mnt", 5000, true);
             if (!caseUnmount()) failed = 60;
         }
     }
     myfs_cases.myfsfs.unmount("/media") catch return 62;
     return failed;
+}
+
+/// `/test/dirobj held` in `where`: names given from held directories one,
+/// four and eight deep say what their whole paths say. With `by_object`,
+/// the kernel answered them from the directories' objects, with no path
+/// made (`vfs.held_walks`): at each of the three depths, of the 400
+/// `stat` calls it begins with, all but those the kernel left to the
+/// text after a name it had to ask for (64 at most, and the first), at
+/// least; else none was. 0, or `base` and the program's failing check,
+/// `base` + 900 for the count.
+fn heldObjects(comptime where: [:0]const u8, base: u32, by_object: bool) u32 {
+    const before = vfs.held_walks.load(.monotonic);
+    const code = helpers.runProgramArgs("/test/dirobj", &.{ "/test/dirobj", "held", where }, &.{}) orelse 255;
+    if (code != 0) return base + @as(u32, @truncate(code));
+    const walks = vfs.held_walks.load(.monotonic) - before;
+    if (if (by_object) walks < 3 * 300 else walks != 0) return base + 900;
+    return 0;
 }
 
 /// The case's overlay made and mounted at /mnt. (Its own frame, and the

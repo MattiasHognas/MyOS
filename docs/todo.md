@@ -19,11 +19,12 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-122, FS-113)
-- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
+- What is left before the stop: a use-after-free in the walk from a held directory, a volume this code may not open refused, a thread's own mounts, `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (FS-137, FS-134, VIEW-48, VIEW-49, PROG-46, MEM-14)
 - The desktop's groundwork (DESK-29)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
-- A first desktop, without a GPU, as user 0 (PROG-46, DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
+- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
+- A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
+- What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
 - Profiles, made from what that session needs, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
@@ -294,9 +295,15 @@ Next free id: FS-159
     directories, the overlay keeps the path of a directory a read-only
     layer has a part of by its handle and asks its top by the handle of
     one of the top alone, and the VFS no longer looks at a name's
-    directory by the path again ([decisions](decisions.md)). The rest
-    is split into tasks, each a pull request of its own that leaves
-    every test passing: FS-122 and FS-113.
+    directory by the path again ([decisions](decisions.md)). A `stat`
+    and an `open` for reading of names given from a held directory are
+    answered from its object and the cache of names, with no path made,
+    where no view and no mount below it asks for one, and the overlay's
+    record of an open file goes by the directory it was found in and its
+    name ([decisions](decisions.md), [architecture](architecture.md#subsystems)).
+    The rest is split into tasks, each a pull request of its own that
+    leaves every test passing: FS-122, FS-135, FS-136, FS-137, FS-150 and
+    FS-113.
   - *Done when*: no call asks a filesystem by a path after its walk,
     the names' benchmarks are measured before and after,
     and a `stat` of a name in the working directory or through a
@@ -305,27 +312,138 @@ Next free id: FS-159
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-122 A walk from a held directory copies no text**: a walk
-  from a held directory starts at its object, but still makes the whole
-  path's text, the directory's and the names after it
-  (`syscall.Path.fromHeld`, `vfs.normalize`), and the held directory
-  keeps a text, rebuilt from the tree with each move of a directory
-  above it, for that. The text is still what the calls after the walk
-  that only read ask a filesystem by (`Fs.what`, `lookup`, `meta_of`),
-  what a mount point is found by and what a view is asked about. Once
-  those calls go by the handle, the text is copied only where a view or a mount point asks
-  for it, and a held directory of the tree keeps none (`getcwd` and
-  `/proc` make it already: `dirs.pathOf`). Where:
-  `syscall.zig` (`Path.fromHeld`), `vfs.zig` (`normalize`, the walk),
-  `dirs.zig`. *Done when*: a walk from a held directory copies no text
-  where no view or mount point asks, and a held directory of the tree
-  keeps no text.
-- [ ] **FS-113 The overlay's record of an open file and inotify's
-  watches go by the object**: the overlay's record of an open file
-  (`Follow`) and inotify's watches go by the path today; they go by the
-  object. Where: `overlay.zig` (`Follow`), `inotify.zig`.
-  *Done when*: the overlay's record and inotify's watches go by the
-  object.
+- [ ] **FS-122 Every call through a held directory goes by its object,
+  and the directory keeps no text**: `stat` and an `open` that only
+  reads go by the object of a descriptor's directory where they can
+  (`syscall.heldWalk`, `vfs.walkHeld`): plain names the cache of names
+  has, of a filesystem that answers by handles (myfs, the overlay), for
+  a process with no view, from a directory no mount lies below. A name
+  given from the working directory does not: the try is made by the
+  system call for a call that names a directory, so that a path from
+  the root runs nothing more, and where the walk by the text
+  knows a path to be relative (`syscall.Path.givenOf`) is where one
+  from the working directory can be walked so. Every other call from a
+  held directory
+  still makes the whole path's text (`syscall.Path.heldGiven`) and acts
+  by it after its walk (`Path.text`: some 140
+  uses in `syscall.zig`): the calls that change a name (`openat` with
+  `O_CREAT` or for writing, `mkdirat`, `unlinkat`, `renameat`,
+  `linkat`, `symlinkat`, `fchmodat`, `fchownat`, `utimensat`), which
+  give the filesystem the directory's handle and the name already but
+  take them from the text's walk; `faccessat`, `readlinkat`, `execve`,
+  `chdir`, `statx`'s and `statfs`'s paths; a name the cache has not, a
+  link on the way and `..`, which the walk by the object leaves to the
+  text; and what is done to a directory through its descriptor
+  (`getdents64`, `fstat`, `fchmod`, `fchown`, `futimens`, `fsync`,
+  `fchdir`), which asks the filesystem by the directory's text. To do,
+  in steps: the walk by the object asks the filesystem for a name the
+  cache has not (`Fs.what_in`, which the overlay has not: it asks by
+  the path) and follows a link from the directory it is in; the calls
+  above take the walk's answer with no text (`Path.text` empty, each
+  use of it given the handle or left out); a directory is listed and
+  its metadata read and changed by its handle. With the first of
+  these a call no longer walks twice, and the hints that keep a call
+  from trying a directory's object after a try that came to nothing
+  (`syscall.HeldHints`) go. Then the held directory
+  of the tree keeps no text (`getcwd` and `/proc` make it already:
+  `dirs.pathOf`), and what still needs one (a view, FS-135's mount
+  points until then, inotify until FS-113) makes it from the tree.
+  Where: `syscall.zig` (`Path`, `heldWalk`), `vfs.zig` (`walkHeld`,
+  `walkGiven`), `dirs.zig`, `overlay.zig` (`what_in`). *Needs* FS-135
+  for the last step. *Done when*: a walk from a held directory copies
+  no text where no view asks, and a held directory of the tree keeps no
+  text.
+- [ ] **FS-135 A mount point is found by the directory, not by its
+  path**: a walk asks whether a filesystem is mounted at the path it
+  has walked so far (`vfs.mountAt`, `mountpoints.zig`: by the text's
+  length and last bytes), so a walk needs the text of every directory
+  on its way, and a held directory with a mount anywhere below it is
+  walked from by the text (`vfs.heldClear`; the working directory `/`,
+  always). A mount is on a directory: kept by the mount it is in and
+  the directory's handle, where the handle lasts (a mark with the
+  directory's entry in the cache of names, as Linux's `DCACHE_MOUNTED`,
+  and the table asked only for a marked one), a walk by the object
+  crosses it with no text; a mount on a path its filesystem has not (as
+  the test kernel's are) stays by the path. A mount that goes also
+  makes the directories above it clear again, which today waits for the
+  next mount or move of a directory (`vfs.noteBelow`). Where: `vfs.zig`
+  (`mountAt`, `Walk.crossed`, `heldClear`), `mountpoints.zig`,
+  `names_core.zig`. *Done when*: a walk from `/` and from a directory
+  above a mount goes by the object, and `mountAt` is asked with a path
+  only for a mount on a path that is no directory's.
+- [ ] **FS-136 The filesystems in memory, FAT32 and an EROFS volume
+  mounted by itself are walked by a held directory's object**: such a
+  walk is not made in a filesystem that cannot say what a file is by
+  its handle alone, of directories whose handles are never another's
+  (`vfs.saysByHandles`: `Fs.file_meta`, `Fs.meta_at`, `Fs.node_of`,
+  `Fs.root`): tmpfs (`/tmp`, `/run`, `/dev/shm`) has no `file_meta`
+  and no `node_of`, FAT32 no `meta_at` and no `file_meta`, and EROFS
+  names no root (`Fs.root` 0, though its handles last: it is walked so
+  under an overlay, as the system's root is), so every name from a
+  directory there is walked by the text. Where: `ramfs.zig`,
+  `tmpfs.zig`, `fatfs.zig`, `erofsfs.zig`. *Done when*: `/test/dirobj
+  held /tmp` counts walks by the object as it does on myfs
+  (`image_cases.heldObjects`), and `vfat_tree_walk` and
+  `erofs_tree_walk`, 1.5% and 4.5% slower since the walk by the object
+  for the try that is not made, are no slower than 9729d97's.
+- [ ] **FS-137 A walk's cell of a held directory's bits outlives the
+  hold**: a walk from a held directory takes a pointer to the cell the
+  directory's permission bits are kept in (`vfs.From.attrs`, into the
+  `Dir`), read and written by a checked walk (`cellOf`, `keepAttrs`),
+  but the path is made while the directory is held (the process's
+  `files_lock` for the working directory, the open file for a
+  descriptor's: `syscall.Path.givenOf` with `heldGiven`, and `plainOf`
+  with `fromHeld`, which set `Walking.from`) and walked after the hold is
+  let go: another thread of the process that changes the working
+  directory or closes the descriptor meanwhile frees the `Dir`
+  (`dirs.release`), and the walk reads and writes freed memory. Found
+  by reading, 2026-12-14; the walk by the object holds the directory
+  for as long as it walks (`syscall.heldWalk`). Either the walk by the
+  text holds the directory too (a count up and down for every relative
+  path), or the cell is not the object's. Where: `syscall.zig`
+  (`Path.givenOf`, `heldGiven`, `fromHeld`, `Walking`), `vfs.zig`
+  (`From`, `Above`). *Done when*: a
+  checked walk from a directory whose last holder lets go beside it
+  touches nothing freed, with a host test that frees it between the two
+  (`walk_test.zig`).
+- [ ] **FS-150 An `open` of a whole path costs what it did before the
+  walk by the object**: measured against 9729d97's tree (2026-12-14,
+  [development](development.md)), `native_lookup` is 2% slower with
+  two and four copies (371–376 → 380–382, 385 → 393–394 ns; the same
+  with one), though a call that names no directory runs nothing of
+  the walk by the object: one compare of the descriptor argument in
+  `sysOpenAt` and a jump to what it ran before (`openAtByText`). The
+  overlay's part alone does not show it. A `stat` of a whole path is
+  within what one boot differs from another by (`native_stat`
+  346–353 → 353–364, two boots of three within 3 ns), which is as
+  large as what is looked for: to tell 2% it takes more boots a tree
+  than three, and the benchmark does not say why a boot is 10 ns
+  slower in every `stat` (where its pages lie, most likely). To look
+  at: the two trees' `native_lookup` over ten boots each; the
+  kernel's profile of it in both; what shares a cache line with what
+  an `open` reads (`vfs.held_walks`, `mounts_made`, `by_handles`,
+  `syscall.PathSlot.held`). Where: `syscall.zig` (`sysOpenAt`,
+  `openAtByText`, `PathSlot`), `vfs.zig`, `tools/bench`. *Done when*:
+  `native_lookup`, `native_stat` and `overlay_stat` (1, 2, 4 copies)
+  are within their spread of the tree before over ten boots each,
+  with `native_tree_walk` and `overlay_tree_walk` no slower than now.
+- [ ] **FS-113 inotify's watches and what is told to them go by the
+  object**: a watch is kept by the path it was put on
+  (`inotify.zig`), and every change is told by the path it was made
+  through (`kinotify.notify(path, ...)`, some 25 places in
+  `syscall.zig`; a file open for writing keeps its path for it,
+  `installMade`): a file watched through one name is not told of a
+  change through another (a hard link, a bind mount, a renamed
+  directory above it), and the path is one more thing the calls keep a
+  text for. They go by the object: a watch by the mount and the handle
+  of what it is on, a change told with the handle of the directory it
+  was made in and the name, which the calls that change have
+  (`vfs.Name`). The overlay's record of an open file goes by the
+  directory and the name since 2026-12-14. Where: `inotify.zig`,
+  `syscall.zig` (the `notify` calls, `installMade`). *Done when*:
+  inotify's watches go by the object, a change through a second hard
+  link and through a renamed directory is told (`/test/inotify`), and
+  no open file keeps a path.
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
   3.7 times Linux with one copy (72.8 µs a 64 KiB call against 19.7 µs)
   and 3.6 with four (235 µs against 65 µs), measured 2026-12-01 after the
@@ -1308,7 +1426,29 @@ Next free id: NET-27
 
 ## Memory and scheduling
 
-Next free id: MEM-14
+Next free id: MEM-15
+
+*Planned*
+
+- [ ] **MEM-14 Room on the kernel stack**: the suite's deepest path
+  takes 11320 bytes of the 16 KiB stack on my machine, 11896 had the
+  deepest allocation grown the heap, and CI's emulator measures some
+  500 more, against the 12288 the tests allow: an ordinary change can
+  fail the check (it did once, 2026-12-14, and three of that day's
+  changes had to cut frames of their own first). The stack stays 16 KiB
+  and the limit 12288. To do: the deepest chains found with the probe
+  (`zig build test-kernel -Dstack-probe=true`, then the suite:
+  `MYOS_STACK_PROBE deepest ...` for each system call) in the suite and
+  in the boot into Debian, and cut where they are deepest: a FAT32
+  `open` that makes a file, `open` on myfs that makes one where the
+  tree splits, a directory of `/sys` opened, `getdents64` through the
+  overlay, `execve`'s walk. Frames moved off the path (a callee not
+  inlined, a buffer on the heap or kept for each CPU), never a check
+  dropped. *Done when*: the suite's two peaks are under 10900 and 11300
+  bytes on my machine and the boot into Debian's under 11000, the
+  deepest five chains before and after are in
+  [development](development.md), and the names' benchmarks are
+  measured before and after.
 
 *When needed*
 

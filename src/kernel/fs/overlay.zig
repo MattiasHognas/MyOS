@@ -86,7 +86,11 @@
 //! and, once the file is copied up, the copy's, which its reads, `stat`
 //! and changes go to from then on (`fchmod`, `fchown` and `futimens`
 //! through it copy the file up first). One record a file open, found by
-//! the layer and the inode number. A mapping is made on the node the
+//! the layer and the inode number. The record keeps where the file was
+//! found as a change is given a name: the directory by its handle and the
+//! name in it, never a path (the directory is one a lower layer has a
+//! part of, whose path the overlay keeps with its handle, `Kept`); the
+//! file is copied up there. A mapping is made on the node the
 //! record holds then (`vfs.Ops.now`), and stays on the old file.
 //!
 //! **Listings** (`next`): the top's entries first (myfs's leave out its
@@ -1004,13 +1008,18 @@ fn layerOf(o: *const Overlay, handle: u64) ?*const vfs.Fs {
 
 /// `vfs.Fs.node_of`: given to the layer the handle is of; a lower
 /// layer's file in a node that follows its copy (`follow`).
-fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
+fn nodeOf(ctx: *anyopaque, handle: u64, in: *const vfs.Name) ?vfs.Node {
     const o = of(ctx);
     const l = layerOf(o, handle) orelse return null;
     const f = l.node_of orelse return null;
-    const node = f(l.ctx, handle & INNER, path) orelse return null;
     const i: u8 = @intCast(handle >> HANDLE_SHIFT);
-    return if (i == 0) node else follow(o, i, path, node);
+    // A lower layer's file is kept by where it was found (`Follow`): none
+    // without the directory (the caller then asks by the path, `lookup`).
+    if (i != 0 and in.dir == 0) return null;
+    // (The layer is given no directory: the overlay's handle of one is
+    // not always the layer's own.)
+    const node = f(l.ctx, handle & INNER, &.{}) orelse return null;
+    return if (i == 0) node else follow(o, i, in.dir, in.name, node);
 }
 
 /// `vfs.Fs.file_meta`, as `nodeOf`.
@@ -1060,7 +1069,7 @@ fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
     const l = topOf(o, path, &f) orelse return null;
     if (f.w.kind != .file) return null;
     const node = l.lookup(l.ctx, path) orelse return null;
-    return if (f.top.? == 0) node else follow(o, f.top.?, path, node);
+    return if (f.top.? == 0) node else followAt(o, f.top.?, path, node);
 }
 
 fn isDir(ctx: *anyopaque, path: []const u8) bool {
@@ -2246,9 +2255,12 @@ const Follow = struct {
     lower: vfs.Node,
     upper: vfs.Node = undefined,
     up: std.atomic.Value(bool) = .init(false),
-    /// Where it was opened (the overlay's own), in memory of its own: what
-    /// a change through it copies up.
-    path: []u8,
+    /// Where it was found: the overlay's handle of the directory (one a
+    /// lower layer has a part of, or the overlay's own: `spotOf` has its
+    /// path), and the name in it, in memory of its own. What a change
+    /// through it copies up (`upFor`).
+    dir: u64,
+    name: []u8,
 
     /// The node its reads go to now.
     fn now(f: *const Follow) *const vfs.Node {
@@ -2294,11 +2306,37 @@ fn unlistLocked(o: *Overlay, f: *Follow) void {
     }
 }
 
-/// The node handed out for a file of the lower layer `layer` at `path`,
-/// whose own node is `node` (given over: held by the record, or let go):
-/// one of the record already there for it, or of a new one. Null without
+/// `follow` for a caller that has the file's path and not its directory
+/// (`lookup`): the directory's handle is asked for as `what` gives it,
+/// only where no record of the file is there yet.
+noinline fn followAt(o: *Overlay, layer: u8, path: []const u8, node: vfs.Node) ?vfs.Node {
+    lockFiles(o);
+    const had = heldListed(o, layer, vfs.inoOf(&node));
+    unlockFiles(o);
+    if (had) |f| {
+        vfs.release(&node);
+        return nodeOfFollow(f);
+    }
+    const parent = parentOf(path);
+    var dir = handleOf(0, topFs(o).root);
+    if (parent.len != 1) {
+        var w: vfs.What = .{};
+        what(o, parent, &w, &.{});
+        dir = if (w.kind == .directory) w.handle else 0;
+    }
+    if (dir == 0) {
+        vfs.release(&node);
+        return null;
+    }
+    return follow(o, layer, dir, path[(if (parent.len == 1) 1 else parent.len + 1)..], node);
+}
+
+/// The node handed out for the file `name` of the lower layer `layer`,
+/// found in the directory whose handle (the overlay's) is `dir`, whose
+/// own node is `node` (given over: held by the record, or let go): one of
+/// the record already there for it, or of a new one. Null without
 /// memory.
-noinline fn follow(o: *Overlay, layer: u8, path: []const u8, node: vfs.Node) ?vfs.Node {
+noinline fn follow(o: *Overlay, layer: u8, dir: u64, name: []const u8, node: vfs.Node) ?vfs.Node {
     const ino = vfs.inoOf(&node);
     lockFiles(o);
     const had = heldListed(o, layer, ino);
@@ -2311,12 +2349,12 @@ noinline fn follow(o: *Overlay, layer: u8, path: []const u8, node: vfs.Node) ?vf
         vfs.release(&node);
         return null;
     };
-    const p = o.gpa.dupe(u8, path) catch {
+    const p = o.gpa.dupe(u8, name) catch {
         o.gpa.destroy(f);
         vfs.release(&node);
         return null;
     };
-    f.* = .{ .o = o, .layer = layer, .ino = ino, .lower = node, .path = p };
+    f.* = .{ .o = o, .layer = layer, .ino = ino, .lower = node, .dir = dir, .name = p };
     lockFiles(o);
     // (Another made one meanwhile: that one.)
     if (heldListed(o, layer, ino)) |g| {
@@ -2365,37 +2403,47 @@ fn releaseFollow(f: *Follow) void {
     unlockFiles(o);
     vfs.release(&f.lower);
     if (f.up.load(.acquire)) vfs.release(&f.upper);
-    o.gpa.free(f.path);
+    o.gpa.free(f.name);
     o.gpa.destroy(f);
 }
 
 /// The file of `f` copied up, if it is not yet: for a change through a
-/// descriptor open on it. Only if its path still names it; else
-/// `error.ReadOnly` (it was taken away, and is not copied).
+/// descriptor open on it. Where it was found, as any change of a name
+/// goes (`spotOf`: the directory by its handle, and the name), and only
+/// if the name there is still its file's; else `error.ReadOnly` (it was
+/// taken away, or its directory was, and is not copied).
 noinline fn upFor(f: *Follow) vfs.Error!void {
     if (f.up.load(.acquire)) return;
     const o = f.o;
     lockChanges(o);
     defer unlockChanges(o);
     if (f.up.load(.acquire)) return;
+    var s: Spot = undefined;
+    spotOf(o, &.{ .dir = f.dir, .name = f.name }, 0, &s) catch |e| return switch (e) {
+        error.NotFound, error.Stale => error.ReadOnly,
+        else => |other| other,
+    };
+    // (A directory of the top alone has no file of a lower layer.)
+    if (s.path.len == 0) return error.ReadOnly;
     // As the VFS counts a change of a name it makes: what the cache of
-    // names keeps of the path goes.
-    const changing = vfs.changeBy(o, f.path);
+    // names keeps of the name goes.
+    const changing = vfs.changeBy(o, s.path);
     defer changing.end();
-    if (!stillThere(o, f)) return error.ReadOnly;
-    return copyFile(o, f.layer, f.path, true, null) catch |e| switch (e) {
+    if (!stillThere(o, f, s.path)) return error.ReadOnly;
+    return copyFile(o, f.layer, s.path, true, null) catch |e| switch (e) {
         error.Stale => error.ReadOnly,
         else => |other| other,
     };
 }
 
-/// Whether the path `f` was opened by names its file still.
-noinline fn stillThere(o: *const Overlay, f: *const Follow) bool {
+/// Whether the name `f` was found by, at `path` now, names its file
+/// still.
+noinline fn stillThere(o: *const Overlay, f: *const Follow, path: []const u8) bool {
     var found: Found = undefined;
-    find(o, f.path, &.{}, false, &found);
+    find(o, path, &.{}, false, &found);
     if (found.top != f.layer or found.w.kind != .file) return false;
     const l = o.layers[f.layer];
-    const node = l.lookup(l.ctx, f.path) orelse return false;
+    const node = l.lookup(l.ctx, path) orelse return false;
     defer vfs.release(&node);
     return vfs.inoOf(&node) == f.ino;
 }

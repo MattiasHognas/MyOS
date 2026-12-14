@@ -392,11 +392,11 @@ fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, target: [
     s.inner.what_in.?(s.inner.ctx, dir, name, out, target);
 }
 
-fn nodeOf(ctx: *anyopaque, handle: u64, path: []const u8) ?vfs.Node {
+/// `vfs.Fs.node_of`: the inner filesystem's, by the handle; the directory
+/// and name are the inner one's too (its handles are these).
+fn nodeOf(ctx: *anyopaque, handle: u64, in: *const vfs.Name) ?vfs.Node {
     const s = of(ctx);
-    const p = join(s, path) orelse return null;
-    defer drop(s, p);
-    return s.inner.node_of.?(s.inner.ctx, handle, p);
+    return s.inner.node_of.?(s.inner.ctx, handle, in);
 }
 
 fn fileMeta(ctx: *anyopaque, handle: u64, out: *vfs.FileMeta) bool {

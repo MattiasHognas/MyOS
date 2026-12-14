@@ -538,8 +538,27 @@ name changed in its mount since the walk that found it (`vfs.holdDir`).
 A removed directory keeps what `stat` said of it last (`Dir.last`):
 `fstat`, `stat(".")` and `openat(fd, ".")` are the directory itself,
 with no link left. A mount with a held directory is not unmounted
-(`EBUSY`). The calls after the walk still ask the filesystem by the
-path the walk came to ([todo](todo.md), FS-52). The links `/proc/self/fd/<n>`
+(`EBUSY`). `stat` and an `open` that only reads make no path at all
+where they can (`syscall.heldWalk`, `vfs.walkHeld`): the names a
+program gave from a directory's descriptor (a call that names none
+runs what it ran before, and one compare of the descriptor argument)
+are looked up from the directory's object in the cache of names, as
+they stand, and what they come to is read by its handle (a file's and
+a directory's metadata, a file's node, a directory held as a node of
+the tree below the one it was found in); no path is made, and no
+filesystem is given one. That is done for plain names
+the cache has (none empty, `.` or `..`; no link), in a filesystem that
+answers by handles (myfs, the overlay), for a process with no
+view, from a directory no mount lies below: a mount point is found by
+its path (`vfs.mountAt`), so each held directory keeps whether one
+lies below it, found out by its text once and good until a mount is
+made or a directory moves (`Dir.below`, `vfs.noteBelow`). Everything
+else is left to the walk by the text, which keeps what it asks for
+the next call; a directory is left alone for a while after a
+try that came to nothing, so that a call seldom pays for both walks
+(`syscall.HeldHints`). The
+other calls after the walk still ask the filesystem by the path the
+walk came to ([todo](todo.md), FS-52, FS-122). The links `/proc/self/fd/<n>`
 and `/proc/self/cwd` lead to an object (Linux's "magic links"): a walk
 that asks for objects stops at one as its last name (`vfs.walk`,
 `Walked.object`), and `open`, `stat` and `access` act on the open

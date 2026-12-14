@@ -519,7 +519,7 @@ fn whatOfInode(v: *Volume, ino: *const erofs.Inode, out: *vfs.What, target: []u8
 }
 
 /// `vfs.Fs.node_of`: the node of the file whose nid is `handle - 1`.
-fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+fn nodeOf(ctx: *anyopaque, handle: u64, _: *const vfs.Name) ?vfs.Node {
     const v = volumeOf(ctx);
     const f = Files.make(&v.common) orelse return null;
     f.object = null;
