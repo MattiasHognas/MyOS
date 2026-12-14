@@ -2980,6 +2980,22 @@ The overlay's part alone, on the same base and in the same rounds:
 `overlay_lookup` 943–956; `native_tree_walk` 410–413,
 `overlay_tree_walk` 484 (two rounds: the third was disturbed).
 
+`O_PATH` (2026-12-14): an `open` asks one more thing before anything
+else, whether the flag is there, and a descriptor is looked at once
+more where it is taken from the table (whether it is of a name only).
+Measured against the tree before (7391af4), the trees run in turn, one
+boot each (`run.sh --myos-only --only native_`, 4 CPUs under KVM,
+pinned), three rounds, median ns, before → after, each the three
+boots' range, 1, 2 and 4 copies: `native_lookup` (an `open` and a
+`close` of a whole path) 392–435, 389–397, 424–548 → 386–391,
+381–383, 414–503; `native_stat` 357–374, 381–392, 439–456 → 350–357,
+373–375, 430–438; `native_create` (an `open` that makes a file, a
+`write`, a `close`) 5171–5367 → 5078–5237 with one copy;
+`native_tree_walk` 332–407 → 330–334; `native_stat_up` 302–384 →
+309–310. The first boot before was disturbed (its `native_tree_walk`
+407 and `native_stat_up` 384, the two others 332–333 and 302–303); no
+call is slower by more than a boot differs from the next.
+
 What was tried before this form, on the tree before that one
 (55cc7b9): the try made before every path, with a word kept a CPU
 that said whether the process's last path with no directory named was
@@ -3279,7 +3295,7 @@ holds it.
   `debian-later/` (since 2026-12-13) the same of trixie at a later
   snapshot, `20261121T093758Z`, with the `.deb` files of
   `tools/archive/updates.list`: the newer `libc6` and `libc-bin` the
-  scenario upgrades to. 95 packages, 51.9 MiB, and two indexes. The
+  scenario upgrades to. 97 packages, 53.3 MiB, and two indexes. The
   seed's own 69 packages are not in it: the scenario installs those
   from `.deb` files `tools/seed-debs` makes again ([below](#debian-from-the-prompt)).
 - **The whole index, not a part of it.** `InRelease` is signed and names
@@ -3298,7 +3314,9 @@ holds it.
   `systemd`, and `git`, one with many files, and since 2026-12-14
   `libdrm-tests`, libdrm's own `modetest` and `drmdevice`, which the
   scenario `modetest` runs on the display, with `libdrm2`,
-  `libdrm-amdgpu1` and `libdrm-common` it needs), and `tools/archive/packages.list` is
+  `libdrm-amdgpu1` and `libdrm-common` it needs, and `udev`, whose
+  `udevadm info` the same scenario asks about the card, with `libkmod2`
+  it needs, 1.4 MiB the two), and `tools/archive/packages.list` is
   what those need beyond the seed's packages, themselves included: made,
   never edited, by `tools/userland-list --needed-by`, which follows
   `Depends` and `Pre-Depends` through the index (not `Recommends`: the
@@ -3365,9 +3383,9 @@ holds it.
   asks for: start "Seed" by hand on `main`. `MYOS_ARCHIVE=<tar>` names
   another, and `tools/archive/make.sh zig-out/archive` makes the real
   one on any host.
-- **Its size** (2026-12-14): `archive.tar` is 70.8 MiB (74,199,040
-  bytes), 95 packages and two indexes, its SHA-256 `96a5963160af...`
-  each time it was made here (70.6 MiB and 91 packages before, 32.5 MiB and 64 before that,
+- **Its size** (2026-12-14): `archive.tar` is 72.2 MiB (75,683,840
+  bytes), 97 packages and two indexes, its SHA-256 `95e74693c270...`
+  when it was made here (70.8 MiB and 95 packages before, 70.6 MiB and 91 before that, 32.5 MiB and 64 before that,
   25.9 MiB and 48 before that).
 
 ### Debian from the prompt

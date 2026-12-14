@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What is left before the stop: `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (VIEW-49, PROG-46, MEM-14)
+- What is left before the stop: `pivot_root` for every process of the table, room on the kernel stack (VIEW-49, MEM-14)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
@@ -2032,32 +2032,9 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-47
+Next free id: PROG-50
 
 *Planned*
-
-- [ ] **PROG-46 `O_PATH`**: `open` takes the flag and does nothing with
-  it, so an `O_PATH` open is a real one (a device's own open, the file's
-  rights asked for reading), and with `O_NOFOLLOW` of a symbolic link it
-  fails with `ELOOP` where Linux gives a descriptor of the link itself.
-  systemd's `chase()`, which every path of `sd-device` goes through,
-  opens each part of a path that way and asks `fstat` whether it is a
-  link: so `udevadm info /dev/dri/card0` says "No such device" (debug:
-  "Failed to get target of '/sys/dev/char/226:0': Too many levels of
-  symbolic links", 2026-12-14), though `/sys` has the card as Linux
-  lays it out for simpledrm and libdrm's `drmdevice` finds it there.
-  Linux's descriptor: no open of the file itself and no rights on it
-  but search on the directories above; `close`, `fstat`, `fstatfs`,
-  `dup`, `fcntl(F_GETFL)`, `fchdir` for a directory, `*at` calls from it
-  and `readlinkat(fd, "")` for a link work, `read`, `write`, `ioctl`
-  and `mmap` give `EBADF`.
-  - *Done when*: `O_PATH` opens of a file without read rights, of a
-    device (not opening it: DRM's first open is no master) and with
-    `O_NOFOLLOW` of a link behave as Linux's from ring 3, and
-    `udevadm info /dev/dri/card0` (udev in the archive's list then, with
-    `libkmod2` it needs, 1.5 MB) shows the card, its `DEVNAME`,
-    `SUBSYSTEM=drm` and its path below
-    `/devices/platform/simple-framebuffer.0`, in the scenario `modetest`.
 
 - [ ] **PROG-45 openssh-server's own script makes no host keys**: on
   Debian, configuring `openssh-server` makes its three host keys
@@ -2090,6 +2067,52 @@ Next free id: PROG-47
 
 *When needed*
 
+- [ ] **PROG-47 `fexecve`: `execveat` with `AT_EMPTY_PATH`**: `execveat`
+  takes no flags (`EINVAL`), so a program is not run by its descriptor
+  alone, one made with `O_PATH` included; glibc's `fexecve` asks for
+  just that and has no other way when the call answers anything but
+  `ENOSYS`. `proc.execve` runs a program by its path; a file open for
+  reading keeps none.
+  - *Done when*: `fexecve` of a descriptor open for reading and of one
+    made with `O_PATH` runs the program, from ring 3, with the rules of
+    `execve` (the execute bit, a script's interpreter given
+    `/dev/fd/<n>`, `ENOENT` for a script whose descriptor is
+    close-on-exec).
+- [ ] **PROG-48 An `O_PATH` descriptor of what is neither a file nor a
+  directory is the thing, not its path**: a descriptor made with
+  `O_PATH` holds a directory as an object and a file of a filesystem by
+  its node, as Linux holds the inode; a symbolic link itself, a device's
+  node, a FIFO, a socket's name and a text the kernel makes are kept as
+  the path they were found by (`open_file.Kind.path`), since nothing in
+  the VFS holds one of those without opening it. So after a `rename` or
+  an `unlink` of that name `fstat`, `readlinkat` with an empty path and
+  an `open` through `/proc/self/fd` say `ENOENT`, or are of what has the
+  name by then, where Linux still has the thing. The same lack shows in
+  three more places: `linkat` with `AT_EMPTY_PATH` makes its link by the
+  path the open file keeps (one made with `O_PATH`, or open for writing)
+  while that still names the file, and is `ENOENT` for a file open for
+  reading only; an `open` with `O_PATH` through `/proc/self/fd/<n>` of
+  a pipe, a socket or another thing with no name is `ENXIO`, where
+  Linux gives a descriptor of it; and `faccessat2` with `AT_EMPTY_PATH`
+  is `ENOENT`. Goes with FS-52.
+  - *Done when*: a link, a FIFO and a device's node renamed and removed
+    after an `O_PATH` open of them are still what the descriptor says
+    (`fstat`, `readlinkat`, the `open` through its link), `linkat` with
+    `AT_EMPTY_PATH` links a file open for reading, and `O_PATH` of a
+    pipe's link gives a descriptor, from ring 3.
+- [ ] **PROG-49 A file of the image opened again for writing through
+  `/proc/self/fd`**: an `open` for writing through the link of a
+  descriptor that was opened for reading, or made with `O_PATH`, asks
+  whether the node it holds can be written (`syscall.reopen`), and a
+  file of a lower layer of the overlay cannot: `EROFS`, where an `open`
+  of the path copies the file to the top layer first
+  (`vfs.prepareWrite`) and Linux's does the same through the link.
+  systemd opens with `O_PATH` and then again through the link as its
+  way of opening safely (`fd_reopen`). Read from the code, not yet seen
+  to fail in a program (2026-12-14).
+  - *Done when*: a file of the image opened with `O_PATH` and again for
+    writing through its link is written, in the userland scenario or
+    from ring 3 on an overlay.
 - [ ] **PROG-1 `dpkg` and `apt` on a running MyOS, what is left**:
   Debian's own `dpkg` and `apt` run as they are on the seed's tree, as
   user 0, installing onto the state volume through the state laid over
@@ -2212,6 +2235,12 @@ Next free id: PROG-47
   an `execve` that starts secure, as Linux). `PR_GET_PDEATHSIG` says 0
   today, which is true while none can be set (`setpriv --dump` asks);
   `setpriv --pdeathsig`, `systemd` and browsers' helpers set one.
+  `udevadm` sets one for the pager it starts when it writes to a
+  terminal: `udevadm info /dev/dri/card0` says "Failed to set death
+  signal: Invalid argument" and ends with status 141, with nothing
+  shown (2026-12-14); with `--no-pager` it shows the device, which is
+  how the scenario `modetest` asks. That step is to lose its
+  `--no-pager` with this task.
   - *Done when*: a child that asked for `SIGTERM` gets it when its
     parent ends, from ring 3 and with `setpriv --pdeathsig`.
 - [ ] **PROG-23 A boot entry in the firmware (`efibootmgr`)**: the
@@ -2710,7 +2739,7 @@ them, and a graphical terminal runs.
     comes after the first desktop): the compositor is started as user 0
     with no profile, and is given its devices through one when there
     are profiles.
-  - *Needs* PROG-46. *Done when*: `seatd` runs, a
+  - *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.

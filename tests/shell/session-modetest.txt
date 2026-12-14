@@ -1,10 +1,13 @@
 # Typed in the "modetest" scenario's boot (scripts/test-qemu.sh), in
 # Debian's shell, once the seed is unpacked onto the empty state volume,
 # with the network up and the archive the host serves (@PORT@): apt
-# installs libdrm's test programs from it, checked by Debian's own
+# installs libdrm's test programs and udev from it, checked by Debian's own
 # signed index, as the userland scenario's apt does. Then, on the
 # display: libdrm's `drmdevice` lists the card (`drmGetDevices2`, by
-# /sys) and gets it again by its node; `modetest` lists the device's objects and properties, sets the mode
+# /sys) and gets it again by its node; `udevadm info` shows it as udev
+# finds it (its path in /sys walked with O_PATH; no pager, which it
+# would start with PR_SET_PDEATHSIG); `modetest` lists the device's
+# objects and properties, sets the mode
 # with its SMPTE pattern (`-s`, the connector and CRTC by their numbers,
 # the mode by the name the connector's `modes` in /sys gives) and holds
 # it until Enter, while the host takes a picture of the screen; then the
@@ -17,8 +20,9 @@ echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo modetest-update=$s
-apt-get install -y -qq --no-install-recommends libdrm-tests >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo modetest-install=$s
+apt-get install -y -qq --no-install-recommends libdrm-tests udev >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo modetest-install=$s
 drmdevice; echo drmdevice=$?
+udevadm info --no-pager /dev/dri/card0; echo udevadm=$?
 modetest -M simpledrm; echo modetest-list=$?
 modetest -M simpledrm -s 35@33:$(cat /sys/class/drm/card0-Unknown-1/modes)
 #until setting mode

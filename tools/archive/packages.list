@@ -43,6 +43,7 @@ libgssapi-krb5-2 1.21.3-5+deb13u1 138356 30847c1fde4240567d7ed3aeab4f655dd591203
 libidn2-0 2.3.8-2 109096 90b039bcdc4578f8e1c4935adf8dbb525e36a164deefdbbb8c45bac347d48278 pool/main/libi/libidn2/libidn2-0_2.3.8-2_amd64.deb
 libk5crypto3 1.21.3-5+deb13u1 81152 7da07ee674b47f1f0be7cc89317c25310086a1f1761217d0f72e6ae2c5a69b84 pool/main/k/krb5/libk5crypto3_1.21.3-5+deb13u1_amd64.deb
 libkeyutils1 1.6.3-6 9456 0b11ad17be0300b63ad4eeb4c6450fed24d34b7b740f23e5363dcb29ee6d5eba pool/main/k/keyutils/libkeyutils1_1.6.3-6_amd64.deb
+libkmod2 34.2-2 63196 ee6c50ebac79aa9795e8bf9aa01d94c99984d09d22598c66be0f8ba917b62179 pool/main/k/kmod/libkmod2_34.2-2_amd64.deb
 libkrb5-3 1.21.3-5+deb13u1 326056 47d71d6a7f2e59b9bae5f89602397594805113b95889ad18fa703cd53abafc97 pool/main/k/krb5/libkrb5-3_1.21.3-5+deb13u1_amd64.deb
 libkrb5support0 1.21.3-5+deb13u1 33124 3a0acd8b37955c0e102c756b52c97df2a31f67b96453c35dab70df218d309117 pool/main/k/krb5/libkrb5support0_1.21.3-5+deb13u1_amd64.deb
 libldap2 2.6.10+dfsg-1 193576 60069e4a550ca890113fa89d3001417781b18e146ec5d637d31e368dec9909bd pool/main/o/openldap/libldap2_2.6.10+dfsg-1_amd64.deb
@@ -95,5 +96,6 @@ sensible-utils 0.0.25 24992 873a9b73c3478cc3148cdbf5cc2084949a0a8e4fa16131d1cbc8
 sudo 1.9.16p2-3+deb13u2 2086456 4f926f8f0704575158a90135713977f98f7d50d185969d9a8a405cdce5e3e50c pool/main/s/sudo/sudo_1.9.16p2-3+deb13u2_amd64.deb
 systemd 257.13-1~deb13u1 3093632 ee81302a1d5b7434762b6e784a572854d4b6cf6235e33e2d104ad4e1cae71ab4 pool/main/s/systemd/systemd_257.13-1~deb13u1_amd64.deb
 ucf 3.0052 43296 ab5a6d5a621ad07034ce29d0c2587e6e267ecd2975458b2c8a7d0ada77dcb95b pool/main/u/ucf/ucf_3.0052_all.deb
+udev 257.13-1~deb13u1 1418624 a9d751b4d73a489120ef68a21caedf0b58fba80598fb22a17f85060f308bfe7e pool/main/s/systemd/udev_257.13-1~deb13u1_amd64.deb
 vim-common 2:9.1.1230-2 420760 bcf7e3e675cbc4eed1f444ea3a6dfbf420eae141615b0d35cee24cf23e18aa18 pool/main/v/vim/vim-common_9.1.1230-2_all.deb
 vim-tiny 2:9.1.1230-2 775840 675534b5adc7b92603287feac3cbfd5cbb4f5f0dc301878e40e1d90a73556f64 pool/main/v/vim/vim-tiny_9.1.1230-2_amd64.deb
