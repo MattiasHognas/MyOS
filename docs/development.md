@@ -1920,6 +1920,26 @@ beyond what two runs of one build differ by (the one-copy
 `overlay_lookup` is the noisiest line: its minimum was 682, 747 → 711,
 697). The host was a busy development machine.
 
+Binds, moves and remounts in the caller's table (2026-12-14): a bind is
+a mount in a slot of its own (`vfs.bind`), so a walk reads what it read
+before; what was added is on the calls that change a name (a look at
+whether the mount's filesystem is mounted elsewhere too) and on
+`mount` and `umount2`. Measured against the tree before it,
+`tools/bench/run.sh --myos-only --only lookup` and `--only tree_walk`,
+three runs each, the trees taken in turn, median ns of each run,
+before → after: `native_lookup` one copy 379, 380, 376 → 385, 382,
+380; two copies 375, 373, 375 → 380, 377, 380; four copies 386, 385,
+385 → 392, 389, 390; `overlay_lookup` one copy 941, 936, 932 → 938,
+939, 931; two copies 641, 641, 649 → 649, 638, 655; four copies 1861,
+1808, 1850 → 1871, 1791, 1813; `native_tree_walk` 412, 409, 409 → 410,
+409, 407; `overlay_tree_walk` 501, 494, 493 → 486, 486, 482;
+`erofs_tree_walk` 447, 436, 441 → 432, 429, 428. `native_lookup` is
+4 ns (1%) slower in every run and the tree walks of EROFS and the
+overlay 2 to 3% faster; a `stat` takes no line that changed, so I
+read both as where the code and the data came to lie (the change adds
+2 KiB of counts to the kernel's data), not as work added or taken
+away.
+
 ## The framebuffer, write-combining
 
 Since 2026-12-13 the kernel maps the framebuffer write-combining through

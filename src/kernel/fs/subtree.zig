@@ -24,6 +24,11 @@
 //! is the inner one's handle of the directory, taken when it is made (0
 //! if the inner one goes by the path).
 //!
+//! A directory that may be renamed while it is mounted so (a bind mount,
+//! `vfs.bind`) is followed: whoever made the tree says where the
+//! directory is now, each time a path is joined (`follow`), and a
+//! directory that was removed has nothing in it.
+//!
 //! What is forwarded is every field of `vfs.Fs`; a field added to it
 //! fails the build here (`forwarded`) until it is forwarded too. This
 //! module has no kernel dependencies, so it is also tested on the host
@@ -65,7 +70,24 @@ pub const Subtree = struct {
     inner: *const vfs.Fs,
     dir: []const u8,
     gpa: std.mem.Allocator,
+    /// Where the directory is now, for one that is followed (`follow`):
+    /// `rest` (a plain path below it, or empty for the directory itself)
+    /// after its path in `inner`, in memory of `gpa`; null if it was
+    /// removed, or without memory. Null: it stays at `dir`.
+    where: ?*const Where = null,
+    where_ctx: *anyopaque = undefined,
 };
+
+pub const Where = fn (ctx: *anyopaque, gpa: std.mem.Allocator, rest: []const u8) ?[]u8;
+
+/// The tree `fs` (one `make` gave) goes by where `where` says its
+/// directory is from now on, not by the path it was made with: set
+/// before it is mounted.
+pub fn follow(fs: *const vfs.Fs, ctx: *anyopaque, where: *const Where) void {
+    const s = of(fs.ctx);
+    s.where = where;
+    s.where_ctx = ctx;
+}
 
 /// `inner`'s directory `dir` as the filesystem `out`; false without
 /// memory, or for a `dir` that is not absolute and plain.
@@ -167,6 +189,7 @@ fn plain(path: []const u8) bool {
 fn join(s: *Subtree, path: []const u8) ?[]u8 {
     if (!plain(path)) return null;
     const rest = if (path.len == 1) "" else path;
+    if (s.where) |f| return f(s.where_ctx, s.gpa, rest);
     if (s.dir.len + rest.len == 0) return s.gpa.dupe(u8, "/") catch null;
     const out = s.gpa.alloc(u8, s.dir.len + rest.len) catch return null;
     @memcpy(out[0..s.dir.len], s.dir);
@@ -179,9 +202,10 @@ fn drop(s: *Subtree, joined: []u8) void {
 }
 
 /// The error for a path `join` did not make: one not plain names
-/// nothing; else there was no memory.
-fn failed(path: []const u8) vfs.Error {
-    return if (plain(path)) error.NoSpace else error.NotFound;
+/// nothing, and nothing is in a followed directory that was removed;
+/// else there was no memory.
+fn failed(s: *const Subtree, path: []const u8) vfs.Error {
+    return if (plain(path) and s.where == null) error.NoSpace else error.NotFound;
 }
 
 /// The name `at` as the inner filesystem is given it, into `out`: the
@@ -192,7 +216,7 @@ fn failed(path: []const u8) vfs.Error {
 /// the name is the joined path's. A name that is not the last part of
 /// its path is refused as a path that is not plain is.
 fn inside(s: *Subtree, at: *const vfs.Name, out: *vfs.Name) vfs.ChangeError![]u8 {
-    const p = join(s, at.path) orelse return failed(at.path);
+    const p = join(s, at.path) orelse return failed(s, at.path);
     if (s.inner.root == 0) {
         out.* = .of(p);
         out.was = at.was;
@@ -390,7 +414,7 @@ fn statfs(ctx: *anyopaque, out: *vfs.Space) void {
 fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, target: []u8) void {
     const s = of(ctx);
     const p = join(s, path) orelse {
-        out.* = .{ .kind = if (plain(path)) .unknown else .none };
+        out.* = .{ .kind = if (plain(path) and s.where == null) .unknown else .none };
         return;
     };
     defer drop(s, p);

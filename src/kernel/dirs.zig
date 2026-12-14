@@ -382,7 +382,8 @@ pub const Dir = struct {
     /// The list of all, under the lock.
     next: ?*Dir = null,
     prev: ?*Dir = null,
-    /// Where it is in its filesystem: never changed.
+    /// Where it is in its filesystem: changed only when its mount is
+    /// moved (`rehomed`), with the count odd.
     place: Place = .{},
     /// Its permission bits and owner, as a checked walk that began at it
     /// last read them (`dirattrs.zig`: such a walk comes to it by no
@@ -1206,6 +1207,78 @@ pub fn movedAs(old: []const u8, new: []const u8, fold: bool) void {
     }
     _ = seq.fetchAdd(1, .seq_cst);
     if (e.wake) |f| f(token);
+}
+
+/// The mount at `from` (its slot and id) was moved: it is the mount at
+/// `to` from now on, mounted at `new_base` where it was at `old_base`
+/// (neither the root). Every directory held through it is held through
+/// the new one, with its path there (`mount --move` on Linux, where the
+/// mount itself moves and what is held in it with it), but those of
+/// `keep`, which stay with the old mount. `id_of` gives the id the cache
+/// of names keeps a directory's names under in the new mount, by its
+/// handle. A held directory whose longer path there is no memory for is
+/// lost, as in `movedAs`. Places and texts are written with the count
+/// odd: a reader that read either meanwhile reads again (`still`). How
+/// many objects went over, for the VFS's counts of them.
+pub fn rehomed(from: Place, to: Place, old_base: []const u8, new_base: []const u8, keep: []const *const Dir, id_of: *const fn (instance: u64, handle: u64) u64) usize {
+    const e = env orelse return 0;
+    lock();
+    defer unlock();
+    const Of = struct {
+        fn is(d: *const Dir, f: Place, kept: []const *const Dir) bool {
+            if (d.place.instance != f.instance or d.place.slot != f.slot) return false;
+            for (kept) |k| if (k == d) return false;
+            return true;
+        }
+    };
+    // Larger blocks first: memory is not taken while the count is odd.
+    var it = first;
+    while (it) |d| : (it = d.next) {
+        if (!Of.is(d, from, keep)) continue;
+        const t = d.text.load(.monotonic);
+        const new_len = if (d.node != null) t.cap + new_base.len else new_base.len + (d.len.load(.monotonic) - old_base.len);
+        if (new_len > t.cap and d.larger == null) d.larger = Text.make(e.gpa, new_len, d.hlen.load(.monotonic), t);
+    }
+    var n: usize = 0;
+    const token = if (e.quiet) |f| f() else 0;
+    _ = seq.fetchAdd(1, .seq_cst);
+    it = first;
+    while (it) |d| : (it = d.next) {
+        if (!Of.is(d, from, keep)) continue;
+        n += 1;
+        const id = d.place.id;
+        d.place.id = if (id == 0) 0 else if (id == from.instance) to.instance else id_of(to.instance, d.place.handle);
+        d.place.slot = to.slot;
+        d.place.instance = to.instance;
+        if (d.node != null) {
+            d.base = new_base;
+            _ = rebuild(e, d, false);
+            continue;
+        }
+        const len = d.len.load(.monotonic);
+        const new_len = new_base.len + (len - old_base.len);
+        var t = d.text.load(.monotonic);
+        if (new_len > t.cap) {
+            const larger = d.larger orelse {
+                d.gone.store(true, .seq_cst); // (no memory: lost)
+                continue;
+            };
+            d.larger = null;
+            @memcpy(larger.bytes()[new_base.len..new_len], t.bytes()[old_base.len..len]);
+            larger.older = t;
+            t = larger;
+            d.text.store(t, .seq_cst);
+        } else {
+            const dst = t.bytes()[new_base.len..new_len];
+            const src = t.bytes()[old_base.len..len];
+            if (new_base.len > old_base.len) std.mem.copyBackwards(u8, dst, src) else std.mem.copyForwards(u8, dst, src);
+        }
+        @memcpy(t.bytes()[0..new_base.len], new_base);
+        d.len.store(@intCast(new_len), .seq_cst);
+    }
+    _ = seq.fetchAdd(1, .seq_cst);
+    if (e.wake) |f| f(token);
+    return n;
 }
 
 /// The directory at `path` was removed (`rmdir`): a held one at it says

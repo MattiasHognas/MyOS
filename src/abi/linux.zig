@@ -302,9 +302,13 @@ pub const Sys = struct {
     pub const fstatfs = 138;
     /// `mount(source, target, type, flags, data) -> 0`: a FAT32 volume
     /// (`"vfat"`) on a block device, read-only (`MS`); `umount2(target,
-    /// flags) -> 0` takes it away again.
+    /// flags) -> 0` takes it away again. With `MS_BIND`, `MS_REMOUNT`,
+    /// `MS_MOVE` or a propagation flag: of a mount there is.
     pub const mount = 165;
     pub const umount2 = 166;
+    /// `unshare(flags) -> 0`: with `CLONE_NEWNS`, the caller's mount
+    /// table is its own from now on, a copy (`view.unshared`).
+    pub const unshare = 272;
     /// `chroot(path) -> 0` and `pivot_root(new_root, put_old) -> 0`: the
     /// caller's view shows a directory as `/` (`viewmoves.zig`), as a
     /// mount namespace of its own.
@@ -819,6 +823,21 @@ pub const MS = struct {
     pub const NOATIME = 0x400;
     pub const NODIRATIME = 0x800;
     pub const RELATIME = 0x200000;
+    /// What is asked of a mount there is, or of the caller's table: its
+    /// flags or its filesystem's changed, a directory mounted at another
+    /// place too, a mount moved, and how mounts spread to other tables
+    /// (none do: every table is private).
+    pub const REMOUNT = 0x20;
+    pub const BIND = 0x1000;
+    pub const MOVE = 0x2000;
+    pub const REC = 0x4000;
+    pub const UNBINDABLE = 0x20000;
+    pub const PRIVATE = 0x40000;
+    pub const SLAVE = 0x80000;
+    pub const SHARED = 0x100000;
+    pub const SPREAD = UNBINDABLE | PRIVATE | SLAVE | SHARED;
+    /// With one of these, `mount` makes no new filesystem's mount.
+    pub const CHANGES = REMOUNT | BIND | MOVE | SPREAD;
     /// The bits that ask for nothing a read-only volume does not do already.
     pub const ACCEPTED = RDONLY | NOSUID | NODEV | NOEXEC | SILENT | NOATIME | NODIRATIME | RELATIME;
     /// The magic number old programs put in the high half (ignored, as on Linux).
@@ -826,8 +845,9 @@ pub const MS = struct {
     pub const MGC_VAL = 0xC0ED_0000;
 };
 
-/// `umount2` flags: `UMOUNT_NOFOLLOW` is taken; forcing, detaching and
-/// expiring are not (`EINVAL`).
+/// `umount2` flags: `UMOUNT_NOFOLLOW` is taken, and `MNT_DETACH` for a
+/// mount made by a bind or a move; forcing and expiring are not
+/// (`EINVAL`), nor detaching any other mount.
 pub const UMOUNT = struct {
     pub const FORCE = 1;
     pub const DETACH = 2;

@@ -3,8 +3,10 @@
 //! `nc -l port`: wait for one connection on a port instead, then the same.
 //!
 //! When standard input ends, the connection is told so (its sending side
-//! is shut) and what still comes is passed on; it ends when the peer
-//! closes. The address is an IPv4 address or a name (`util.resolve`).
+//! is shut) and what still comes is passed on. A listening `nc` ends when
+//! the peer closes; one that connected ends when the peer has closed and
+//! its own standard input has ended. The address is an IPv4 address or a
+//! name (`util.resolve`).
 //!
 //! Exits with 0, or 1 after saying what went wrong.
 
@@ -24,14 +26,24 @@ fn fail(what: []const u8, rc: usize) u8 {
     return 1;
 }
 
-/// Bytes both ways until the peer has closed. False (after saying why)
-/// if the connection broke.
-fn relay(sock: usize) bool {
+/// Bytes both ways until both are done. False (after saying why) if the
+/// connection broke.
+///
+/// A listening `nc` ends when the peer has closed, whatever is left of
+/// its own input. One that connected goes on after the peer's end: what
+/// still comes on standard input is sent (the peer may have shut only
+/// its sending side, as a listening `nc` does once its own input has
+/// ended, and still reads), and it ends when standard input has ended
+/// too, or when nothing can be sent any more. As OpenBSD's `nc`.
+fn relay(sock: usize, listening: bool) bool {
     var input_open = true;
+    var peer_open = true;
     while (true) {
+        if (!peer_open and (listening or !input_open)) return true;
         var fds = [_]u.PollFd{
-            .{ .fd = @intCast(sock), .events = u.POLLIN, .revents = 0 },
-            // (A descriptor of -1 is passed over: standard input once it has ended.)
+            // (A descriptor of -1 is passed over: the peer once it has
+            // closed, standard input once it has ended.)
+            .{ .fd = if (peer_open) @intCast(sock) else -1, .events = u.POLLIN, .revents = 0 },
             .{ .fd = if (input_open) 0 else -1, .events = u.POLLIN, .revents = 0 },
         };
         const ready = u.poll(&fds, -1);
@@ -40,14 +52,17 @@ fn relay(sock: usize) bool {
             _ = fail("poll", ready);
             return false;
         }
-        if (fds[0].revents != 0) {
+        if (peer_open and fds[0].revents != 0) {
             const n = u.read(sock, &buf);
             if (u.isErr(n)) {
                 if (u.errnoOf(n) == 4) continue;
                 _ = fail("read", n);
                 return false;
             }
-            if (n == 0) return true; // the peer has closed
+            if (n == 0) {
+                peer_open = false; // the peer sends no more
+                continue;
+            }
             if (!u.writeAll(1, buf[0..n])) return false;
         }
         if (input_open and fds[1].revents != 0) {
@@ -61,6 +76,8 @@ fn relay(sock: usize) bool {
                 input_open = false;
                 _ = u.shutdown(sock, u.SHUT_WR); // nothing more from here
             } else if (!u.sendAll(sock, buf[0..n])) {
+                // A peer that has closed altogether takes no more: the end.
+                if (!peer_open) return true;
                 u.print(2, "nc: the connection is closed\n", .{});
                 return false;
             }
@@ -77,7 +94,8 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         return 1;
     };
     var sock: usize = undefined;
-    if (u.eql(first, "-l")) {
+    const listening = u.eql(first, "-l");
+    if (listening) {
         const listener = u.tcpSocket();
         if (u.isErr(listener)) return fail("socket", listener);
         defer u.close(listener);
@@ -111,5 +129,5 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
     }
     defer u.close(sock);
-    return if (relay(sock)) 0 else 1;
+    return if (relay(sock, listening)) 0 else 1;
 }

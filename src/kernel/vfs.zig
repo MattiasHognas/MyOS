@@ -2089,7 +2089,7 @@ fn linkOnce(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_wa
     if (from.fs().root != 0) {
         // A file of a read-only layer is copied by the call itself, and
         // has another handle after: what is kept of the old name goes.
-        defer if (from.slot == to.slot) forgetOf(&from, ow, gen_from);
+        defer if (from.slot == to.slot) forgetOfAll(&from, ow, gen_from);
         return f(from.fs().ctx, &pair[0], &pair[1]) catch |e| refused(e);
     }
     try prepareWrite(old, ow, true);
@@ -2462,6 +2462,11 @@ pub fn reapGone() usize {
     var todo = gone_slots.load(.seq_cst);
     while (todo != 0) : (todo &= todo - 1) {
         const i: usize = @ctz(todo);
+        // (One a bind is made of waits for the bind to go.)
+        if (shares[i].load(.seq_cst) != 0) {
+            left += 1;
+            continue;
+        }
         const s = &slots[i];
         // The mount's own way out (it stays meanwhile: no table holds
         // it, so only this empties its slot).
@@ -2471,6 +2476,7 @@ pub fn reapGone() usize {
             const path = s.mount.path;
             const fs = &s.mount.fs;
             points.remove(i);
+            unbound(i);
             // Given back before the slot is empty: a new mount may take
             // it then and write over what `free` is given.
             if (how) |r| r.free(path, fs);
@@ -2502,7 +2508,11 @@ fn closeIdle(s: *Slot) bool {
     // with the mount held, so one being opened now is seen by one of the
     // two looks; after the calls above, so one that was being opened is
     // counted by now.
-    if (pinned(s) or heldOf(s).load(.seq_cst) != 0 or fsBusy(&s.mount.fs)) {
+    // (The directories binds of it hold are not holders, but a bind
+    // made of it keeps it; a bind takes nothing apart, so its
+    // filesystem is not asked.)
+    const i = slotIndex(s);
+    if (pinned(s) or heldOf(s).load(.seq_cst) != dir_shares[i].load(.seq_cst) or shares[i].load(.seq_cst) != 0 or (boundOf(i) == null and fsBusy(&s.mount.fs))) {
         s.state.store(LIVE, .seq_cst);
         return false;
     }
@@ -2661,12 +2671,13 @@ noinline fn unmountIn(path: []const u8, which: Holders, fs: ?*Fs) UnmountError!U
     const s = found orelse return error.NotMounted;
     const i = slotIndex(s);
     const t = callerTable();
-    if (tables.holdersOf(i) > 1) {
+    // (A mount binds are made of is kept as one held elsewhere is.)
+    if (tables.holdersOf(i) > 1 or (which == .any and shares[i].load(.seq_cst) != 0)) {
         if (which == .alone) return error.Busy;
         // Held elsewhere: out of this table, the slot as it is.
         const p = pin(s) orelse return error.Busy;
         defer p.done();
-        if (heldOf(s).load(.seq_cst) != 0 or fsBusy(&s.mount.fs)) return error.Busy;
+        if (heldOf(s).load(.seq_cst) != dir_shares[i].load(.seq_cst) or (boundOf(i) == null and fsBusy(&s.mount.fs))) return error.Busy;
         // (The other tables gone meanwhile: the last, taken apart later.)
         if (tables.remove(t, i)) noteGone(@as(u32, 1) << @intCast(i));
         return .{ .path = s.mount.path, .ctx = s.mount.fs.ctx, .last = false };
@@ -2681,6 +2692,7 @@ noinline fn unmountIn(path: []const u8, which: Holders, fs: ?*Fs) UnmountError!U
         return .{ .path = out.path, .ctx = out.ctx, .last = false };
     }
     if (fs) |f| f.* = s.mount.fs;
+    unbound(i);
     // Out of the mount points while the slot is closed: once it is
     // empty, a new mount may take it and put its own key there.
     points.remove(i);
@@ -2688,8 +2700,675 @@ noinline fn unmountIn(path: []const u8, which: Holders, fs: ?*Fs) UnmountError!U
     return out;
 }
 
+/// What a mount made of another mount's filesystem keeps (`bind`): a
+/// bind, a mount moved to another place, and a table's own mount in
+/// place of one it shared with another table (`remountFlags`).
+///
+/// Such a mount is a slot as any other, with the filesystem of the mount
+/// it was made of (its origin): the same one for the whole of it, or one
+/// of its directories as a filesystem of its own (`fs/subtree.zig`),
+/// which follows the directory where it is renamed to: the bind holds it
+/// as an open directory is held (`dirs.zig`), through the origin. The
+/// origin is not taken apart while a mount is made of it (`shares`): out
+/// of its last table, it waits as a mount no table holds does
+/// (`reapGone`). So a walk reads a bind as it reads any mount, and none
+/// of this is on its way.
+///
+/// The mounts of one filesystem keep names apart (each slot has its
+/// own in the cache), so a change of a name through one is told to the
+/// others (`kin`): each is counted as changing meanwhile, and the entry
+/// of the name goes in each that shows it (`kinEnd`).
+const Bound = struct {
+    gpa: std.mem.Allocator,
+    /// Where it is mounted: the slot's path.
+    path: []u8,
+    /// The slot of the mount it is made of.
+    origin: u8,
+    /// The directory of the origin it shows, held through it; null: all
+    /// of it.
+    dir: ?*Dir = null,
+    /// How much of `dir`'s path is the origin's mount point.
+    skip: u32 = 0,
+    /// The origin's filesystem, as the directory's own is made of it.
+    inner: Fs,
+    /// What its slot is filled with: `inner`, or a directory of it.
+    fs: Fs,
+    /// Its filesystem is a directory's (`subtree.make`).
+    sub: bool = false,
+    /// The origin was moved here: it is in no table, and the mount's
+    /// flags are written to it too (files opened before the move ask it).
+    moved: bool = false,
+};
+
+/// The bind in each slot, if it holds one. Written with the slot closed.
+var bounds: [MAX_MOUNTS]?*Bound = @splat(null);
+
+fn boundOf(i: usize) ?*Bound {
+    return @atomicLoad(?*Bound, &bounds[i], .seq_cst);
+}
+
+/// How many mounts are made of the mount in each slot, and how many of
+/// those hold a directory of it (which does not keep it from leaving its
+/// table: `closeIdle`).
+var shares: [MAX_MOUNTS]std.atomic.Value(u16) = @splat(.init(0));
+var dir_shares: [MAX_MOUNTS]std.atomic.Value(u16) = @splat(.init(0));
+
+/// For each slot, the other slots that hold a mount of its filesystem
+/// (a bit each): a change of a name in one is counted in all
+/// (`kinBegin`). Changed only while no change is under way in any of
+/// them (`closeKin`), so a change ends with the mounts it began with.
+var kin: [MAX_MOUNTS]std.atomic.Value(u32) align(64) = @splat(.init(0));
+
+/// One change of `kin` at a time.
+var kin_busy: std.atomic.Value(bool) = .init(false);
+
+/// The mounts whose filesystem keeps no names because a bind was made of
+/// it (its handles are used again, so two mounts of it cannot each keep
+/// names): a bit each, under `kin_busy`.
+var bind_uncached: u32 = 0;
+
+/// In `Slot.changing`: no change of a name may begin in the mount, while
+/// the mounts of its filesystem are counted again (`closeKin`).
+const CLOSED: u32 = 1 << 31;
+
+fn slotBit(i: usize) u32 {
+    return @as(u32, 1) << @intCast(i);
+}
+
+/// The mounts in `members` closed to changes of names, once none is
+/// under way in any of them: a change that begins meanwhile waits
+/// (`kinBegin`). A moment, while `kin` is written.
+fn closeKin(members: u32) void {
+    while (true) {
+        var done: u32 = 0;
+        var left = members;
+        while (left != 0) : (left &= left - 1) {
+            const i: usize = @ctz(left);
+            if (slots[i].changing.cmpxchgStrong(0, CLOSED, .seq_cst, .seq_cst) != null) break;
+            done |= slotBit(i);
+        }
+        if (done == members) return;
+        openKin(done);
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn openKin(members: u32) void {
+    var left = members;
+    while (left != 0) : (left &= left - 1) _ = slots[@ctz(left)].changing.fetchAnd(~CLOSED, .seq_cst);
+}
+
+fn lockKin() void {
+    while (kin_busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+}
+
+/// The mount in slot `i` (being filled) is one more of the filesystem
+/// of the mount in slot `o`; `reused`: a filesystem whose handles are
+/// used again, which keeps no names from now on.
+fn joinKin(o: usize, i: usize, reused: bool) void {
+    lockKin();
+    defer kin_busy.store(false, .release);
+    const group = kin[o].load(.seq_cst) | slotBit(o) | slotBit(i);
+    closeKin(group);
+    var left = group;
+    while (left != 0) : (left &= left - 1) {
+        const m: usize = @ctz(left);
+        kin[m].store(group & ~slotBit(m), .seq_cst);
+        if (reused and m != i and !slots[m].mount.fs.uncached) {
+            @atomicStore(bool, &slots[m].mount.fs.uncached, true, .seq_cst);
+            bind_uncached |= slotBit(m);
+        }
+    }
+    openKin(group);
+}
+
+/// The mount in slot `i` (closed) is no more.
+fn leaveKin(i: usize) void {
+    lockKin();
+    defer kin_busy.store(false, .release);
+    const others = kin[i].load(.seq_cst);
+    const group = others | slotBit(i);
+    closeKin(group);
+    const alone = @popCount(others) == 1;
+    var left = others;
+    while (left != 0) : (left &= left - 1) {
+        const m: usize = @ctz(left);
+        kin[m].store(if (alone) 0 else others & ~slotBit(m), .seq_cst);
+        if (alone and bind_uncached & slotBit(m) != 0) {
+            bind_uncached &= ~slotBit(m);
+            @atomicStore(bool, &slots[m].mount.fs.uncached, false, .seq_cst);
+        }
+    }
+    kin[i].store(0, .seq_cst);
+    bind_uncached &= ~slotBit(i);
+    openKin(group);
+}
+
+/// `beginChange` in a mount that has kin, or is closed: the caller's
+/// count taken once the mount is open, then one in each of its kin.
+noinline fn kinBegin(s: *Slot) void {
+    while (s.changing.load(.seq_cst) & CLOSED != 0) {
+        _ = s.changing.fetchSub(1, .seq_cst);
+        while (s.changing.load(.seq_cst) & CLOSED != 0) std.atomic.spinLoopHint();
+        _ = s.changing.fetchAdd(1, .seq_cst);
+    }
+    // (With the caller's count taken, the kin stay the same until it is
+    // given back.)
+    var left = kin[slotIndex(s)].load(.seq_cst);
+    while (left != 0) : (left &= left - 1) {
+        const o = &slots[@ctz(left)];
+        while (o.changing.fetchAdd(1, .seq_cst) & CLOSED != 0) {
+            _ = o.changing.fetchSub(1, .seq_cst);
+            while (o.changing.load(.seq_cst) & CLOSED != 0) std.atomic.spinLoopHint();
+        }
+        _ = o.gen.fetchAdd(1, .seq_cst);
+    }
+}
+
+fn hasKin(s: *const Slot) bool {
+    return kin[slotIndex(s)].load(.seq_cst) != 0;
+}
+
+/// The change of `at.rest` in the mount of `at` ends in its kin: with
+/// `changed`, the name's entry goes in each that shows it; then each is
+/// counted as changing no more.
+noinline fn kinEnd(at: *const At, changed: bool) void {
+    const mask = kin[slotIndex(at.slot)].load(.seq_cst);
+    if (changed and names != null and at.rest.len > 1) kinForget(at, mask);
+    var left = mask;
+    while (left != 0) : (left &= left - 1) _ = slots[@ctz(left)].changing.fetchSub(1, .seq_cst);
+}
+
+/// The longest path of a mount's own directory in its filesystem, and of
+/// a name below it.
+const ROOT_MAX = 4096;
+
+/// The entry of the name `at.rest` of the mount of `at` removed in each
+/// mount of `mask` that shows the name: found by where each mount's own
+/// directory is in the filesystem they share (`rootIn`). Without memory
+/// for the paths, those mounts keep no names from then on.
+fn kinForget(at: *const At, mask: u32) void {
+    const gpa = dirs.allocator();
+    const buf: ?[]u8 = if (gpa) |g| g.alloc(u8, 3 * ROOT_MAX) catch null else null;
+    defer if (buf) |b| gpa.?.free(b);
+    const b = buf orelse {
+        var left = mask;
+        while (left != 0) : (left &= left - 1) @atomicStore(bool, &slots[@ctz(left)].mount.fs.uncached, true, .seq_cst);
+        return;
+    };
+    // The name as the filesystem has it: after the mount's own directory.
+    const own = rootIn(slotIndex(at.slot), b[0..ROOT_MAX]) orelse return;
+    var len = if (own.len == 1) 0 else own.len;
+    if (at.rest.len > 2 * ROOT_MAX - len) return;
+    @memcpy(b[len..][0..at.rest.len], at.rest);
+    len += at.rest.len;
+    const full = b[0..len];
+    var left = mask;
+    while (left != 0) : (left &= left - 1) {
+        const k: usize = @ctz(left);
+        const root = rootIn(k, b[2 * ROOT_MAX ..]) orelse continue;
+        if (!within(full, root)) continue;
+        const rest = full[if (root.len == 1) 0 else root.len..];
+        if (rest.len <= 1) continue;
+        const p = pin(&slots[k]) orelse continue;
+        defer p.done();
+        forget(&.{ .slot = p.slot, .stripe = p.stripe, .rest = rest }, rest);
+    }
+}
+
+/// Where the own directory of the mount in slot `i` is in its
+/// filesystem, into `buf`: `/` for a mount that is no bind; for a bind,
+/// the directory it shows, after its origin's own. Null if a directory on
+/// the way was removed (the mount shows nothing), or `buf` is too short.
+/// For a caller that keeps the mount: it holds it, or a change in it or
+/// its kin is under way.
+fn rootIn(i: usize, buf: []u8) ?[]const u8 {
+    var chain: [MAX_MOUNTS]u8 = undefined;
+    var n: usize = 0;
+    var at = i;
+    while (boundOf(at)) |b| {
+        if (n == chain.len) return null;
+        chain[n] = @intCast(at);
+        n += 1;
+        at = b.origin;
+    }
+    var len: usize = 0;
+    while (n > 0) {
+        n -= 1;
+        const b = boundOf(chain[n]) orelse return null;
+        const d = b.dir orelse continue;
+        const c = dirs.copy(d, buf[len..]) orelse return null;
+        if (c.gone or c.text.len <= b.skip) return null;
+        const rel = c.text[b.skip..];
+        std.mem.copyForwards(u8, buf[len..][0..rel.len], rel);
+        len += rel.len;
+    }
+    if (len != 0) return buf[0..len];
+    if (buf.len == 0) return null;
+    buf[0] = '/';
+    return buf[0..1];
+}
+
+/// `subtree.Where` of a bind's directory: where it is now in the origin's
+/// filesystem, by the path of the object held of it, with `rest` after.
+fn boundWhere(ctx: *anyopaque, gpa: std.mem.Allocator, rest: []const u8) ?[]u8 {
+    const b: *const Bound = @ptrCast(@alignCast(ctx));
+    const d = b.dir.?;
+    while (true) {
+        const s = dirs.seen();
+        const text = dirs.textOf(d);
+        const lost = dirs.isGone(d) or dirs.isOutside(d) or text.len <= b.skip;
+        if (lost) {
+            if (dirs.still(s)) return null;
+            continue;
+        }
+        const rel = text.len - b.skip;
+        const out = gpa.alloc(u8, rel + rest.len) catch return null;
+        @memcpy(out[0..rel], text[b.skip..]);
+        if (!dirs.still(s)) {
+            gpa.free(out);
+            continue;
+        }
+        @memcpy(out[rel..], rest);
+        return out;
+    }
+}
+
+pub const BindError = error{
+    /// No mount has the source.
+    NotFound,
+    /// The target is a mount point already, or the source's mount changed
+    /// under the call.
+    Busy,
+    OutOfMemory,
+    TooManyMounts,
+};
+
+/// A mount of what the source `at` names (held by the caller: a mount,
+/// and a directory in it, which `source` is the path of) at `target`, in
+/// the caller's table, with `flags` (null: the source's mount's). Its
+/// slot.
+fn bindAt(gpa: std.mem.Allocator, at: *const At, source: []const u8, target: []const u8, flags: ?MountFlags) BindError!usize {
+    const o = slotIndex(at.slot);
+    const b = try newBound(gpa, at, source, target);
+    // Handles that are used again: neither mount can keep names the
+    // other's changes would have to find.
+    const reused = b.inner.root == 0 and !b.inner.uncached;
+    if (reused) b.fs.uncached = true;
+    const i = for (&slots, 0..) |*s, k| {
+        if (s.state.cmpxchgStrong(EMPTY, FILLING, .seq_cst, .seq_cst) == null) break k;
+    } else {
+        freeBound(b);
+        return error.TooManyMounts;
+    };
+    _ = shares[o].fetchAdd(1, .seq_cst);
+    if (b.dir != null) _ = dir_shares[o].fetchAdd(1, .seq_cst);
+    // Kin before a walk can find it: no change began in the filesystem
+    // that does not count it.
+    joinKin(o, i, reused);
+    @atomicStore(?*Bound, &bounds[i], b, .seq_cst);
+    points.add(i, mountpoints.keyOf(b.path));
+    fill(&slots[i], b.path, b.fs, flags orelse flagsOfSlot(at.slot), null);
+    tables.add(callerTable(), i);
+    return i;
+}
+
+/// What a bind of the source `at` at `target` keeps (`bindAt`), made:
+/// its path, the directory held, and its filesystem. In a frame of its
+/// own, which is gone when the mount is made.
+noinline fn newBound(gpa: std.mem.Allocator, at: *const At, source: []const u8, target: []const u8) BindError!*Bound {
+    const o = slotIndex(at.slot);
+    const src = &at.slot.mount;
+    const b = gpa.create(Bound) catch return error.OutOfMemory;
+    errdefer gpa.destroy(b);
+    const path = gpa.dupe(u8, target) catch return error.OutOfMemory;
+    errdefer gpa.free(path);
+    b.gpa = gpa;
+    b.path = path;
+    b.origin = @intCast(o);
+    b.dir = null;
+    b.skip = 0;
+    b.sub = false;
+    b.moved = false;
+    b.inner = src.fs;
+    b.fs = src.fs;
+    if (at.rest.len > 1) {
+        const d = holdDirAt(source) orelse return error.OutOfMemory;
+        errdefer dirs.release(d);
+        if (d.place.slot != o or d.place.instance != at.slot.instance.load(.acquire)) return error.Busy;
+        if (!subtree.make(gpa, &b.inner, at.rest, &b.fs)) return error.OutOfMemory;
+        b.dir = d;
+        b.skip = @intCast(at.skipped());
+        subtree.follow(&b.fs, b, boundWhere);
+        b.sub = true;
+    }
+    // One device to `stat`, wherever the filesystem is mounted.
+    if (b.fs.dev == 0) b.fs.dev = devOfMount(src, o);
+    return b;
+}
+
+/// A bind's own memory given back, and what it held; its slot, if it
+/// had one, is the caller's.
+fn freeBound(b: *Bound) void {
+    if (b.dir) |d| dirs.release(d);
+    if (b.sub) subtree.destroy(b.fs);
+    b.gpa.free(b.path);
+    b.gpa.destroy(b);
+}
+
+/// The bind in slot `i`, which is closed and out of every table, is no
+/// more: what it kept is given back, and its origin told (one no table
+/// holds can be taken apart once its last bind went).
+fn unbound(i: usize) void {
+    const b = boundOf(i) orelse return;
+    leaveKin(i);
+    @atomicStore(?*Bound, &bounds[i], null, .seq_cst);
+    const o: usize = b.origin;
+    if (b.dir != null) _ = dir_shares[o].fetchSub(1, .seq_cst);
+    freeBound(b);
+    if (shares[o].fetchSub(1, .seq_cst) == 1 and gone_slots.load(.seq_cst) & slotBit(o) != 0) {
+        if (reaper) |f| f();
+    }
+}
+
+/// The bind in slot `i`, made a moment ago by the caller, taken away
+/// again (a call that made several and failed at one).
+fn dropBind(i: usize) void {
+    const s = &slots[i];
+    if (!tables.remove(callerTable(), i)) return;
+    if (!closeIdle(s)) return noteGone(slotBit(i));
+    unbound(i);
+    points.remove(i);
+    s.state.store(EMPTY, .seq_cst);
+}
+
+/// `mount` with `MS_BIND`: the directory `source` (absolute, normalized,
+/// as walked: no link left in it) is at `target` too, in the caller's
+/// table, as a mount of its own with the flags of the mount `source` is
+/// in (Linux's `clone_mnt`: the flags of the call are not looked at; a
+/// second call changes them, `remountFlags`). The whole of a mount where
+/// `source` is its mount point, else that directory of it, wherever it
+/// is renamed to from then on; nothing, once it is removed. With
+/// `recursive` (`MS_REC`), every mount of the caller's table below
+/// `source` is mounted below `target` at the same place too; without, a
+/// directory a mount is on shows what is under the mount. `gpa` keeps
+/// what the mounts need until they go. `error.Busy` for a `target` that
+/// is a mount point already: mounts are not laid over each other.
+pub fn bind(gpa: std.mem.Allocator, source: []const u8, target: []const u8, recursive: bool) BindError!void {
+    if (isMountPoint(target)) return error.Busy;
+    const at = resolve(source) orelse return error.NotFound;
+    defer at.done();
+    // The mounts below the source, as they are before the first is made
+    // (one made here may be below it).
+    const below: u32 = if (recursive) slotsBelow(source) else 0;
+    const first = try bindAt(gpa, &at, source, target, null);
+    if (below != 0) try bindBelow(gpa, below, source, target, first);
+}
+
+/// The mounts of the caller's table below `path`, a bit each.
+noinline fn slotsBelow(path: []const u8) u32 {
+    var below: u32 = 0;
+    var live = tableSlots();
+    while (live.next()) |s| {
+        if (sees(s, .below, path) != null) below |= slotBit(slotIndex(s));
+    }
+    return below;
+}
+
+/// `bind` with `recursive`, after the first mount (in slot `first`):
+/// each mount of `mask` below `source` mounted below `target`. With an
+/// error, none of them stays, nor the first.
+noinline fn bindBelow(gpa: std.mem.Allocator, mask: u32, source: []const u8, target: []const u8, first: usize) BindError!void {
+    var below = mask;
+    var made: u32 = slotBit(first);
+    errdefer {
+        var left = made;
+        while (left != 0) : (left &= left - 1) dropBind(@ctz(left));
+    }
+    const skip = if (source.len == 1) 0 else source.len;
+    // The least deep first: a mount is made before those below it.
+    while (below != 0) {
+        const p = shallowest(&below) orelse break;
+        defer p.done();
+        const from = p.mount().path;
+        if (from.len <= skip or !inTable(slotIndex(p.slot))) continue;
+        const to = std.mem.concat(gpa, u8, &.{ if (target.len == 1) "" else target, from[skip..] }) catch return error.OutOfMemory;
+        defer gpa.free(to);
+        if (isMountPoint(to)) continue;
+        made |= slotBit(try bindWhole(gpa, &p, from, to));
+    }
+}
+
+/// The mount of `mask` with the shortest way from the root, held, and
+/// taken out of `mask` with those that are no more.
+noinline fn shallowest(mask: *u32) ?Pinned {
+    var best: ?Pinned = null;
+    var left = mask.*;
+    while (left != 0) : (left &= left - 1) {
+        const p = pin(&slots[@ctz(left)]) orelse {
+            mask.* &= ~slotBit(@ctz(left));
+            continue;
+        };
+        if (best == null or depth(p.mount().path) < depth(best.?.mount().path)) {
+            if (best) |old| old.done();
+            best = p;
+        } else p.done();
+    }
+    if (best) |p| mask.* &= ~slotBit(slotIndex(p.slot));
+    return best;
+}
+
+/// `bindAt` of all of the mount `p` holds, mounted at `from`.
+noinline fn bindWhole(gpa: std.mem.Allocator, p: *const Pinned, from: []const u8, to: []const u8) BindError!usize {
+    const at: At = .{ .slot = p.slot, .stripe = p.stripe, .rest = "/" };
+    return bindAt(gpa, &at, from, to, null);
+}
+
+/// Whether the mount at `path` in the caller's table is one `bind`,
+/// `moveMount` or `remountFlags` made (`unbind` takes it away).
+pub fn isBind(path: []const u8) bool {
+    const p = mountAt(path) orelse return false;
+    defer p.done();
+    return boundOf(slotIndex(p.slot)) != null;
+}
+
+/// `umount2` of a mount `bind` made (or `moveMount`, `remountFlags`) at
+/// `path`, out of the caller's table: `error.NotMounted` if the mount
+/// there is none such. `error.Busy` while a directory of it is held, a
+/// call is in it, or another is mounted below it in the caller's table.
+/// With `detach` (`MNT_DETACH`), now out of the table whatever holds it,
+/// with the mounts below it (each a bind, or one another table holds
+/// too: `error.Busy` else), and taken apart once nothing holds it
+/// (`reapGone`). A file open through it does not keep it: its
+/// filesystem stays while the mount it was made of does.
+pub fn unbind(path: []const u8, detach: bool) UnmountError!void {
+    if (!isBind(path)) return error.NotMounted;
+    if (!detach) {
+        _ = try unmountIn(path, .any, null);
+        return;
+    }
+    const t = callerTable();
+    var all: u32 = 0;
+    var live = tableSlots();
+    while (live.next()) |s| {
+        if (sees(s, .at_or_below, path) == null) continue;
+        const i = slotIndex(s);
+        if (boundOf(i) == null and tables.holdersOf(i) < 2) return error.Busy;
+        all |= slotBit(i);
+    }
+    var gone: u32 = 0;
+    while (all != 0) : (all &= all - 1) {
+        if (tables.remove(t, @ctz(all))) gone |= slotBit(@ctz(all));
+    }
+    if (gone != 0) noteGone(gone);
+}
+
+/// Whether the filesystem mounted at `path` itself (in the caller's
+/// table) takes changes at all: it makes names. Null: nothing is mounted
+/// there.
+pub fn takesChangesAt(path: []const u8) ?bool {
+    const p = mountAt(path) orelse return null;
+    defer p.done();
+    const fs = &p.mount().fs;
+    return fs.create != null or fs.mkdir != null;
+}
+
+pub const RemountError = error{ NotMounted, OutOfMemory, TooManyMounts };
+
+/// `mount` with `MS_REMOUNT | MS_BIND`: the mount at `path` (a mount
+/// point of the caller's table) has the flags `flags` from now on, in
+/// the caller's table alone, read at once by everything that asks
+/// (`flagsOfSlot`), files open through it too (`mountFlagsOf`). A mount
+/// another table holds as well is not written to: the caller's table
+/// gets a mount of its own of the same filesystem at the same place, in
+/// its stead (files and directories held through the old one stay with
+/// that, and its flags).
+pub fn remountFlags(gpa: std.mem.Allocator, path: []const u8, flags: MountFlags) RemountError!void {
+    const p = mountAt(path) orelse return error.NotMounted;
+    defer p.done();
+    const i = slotIndex(p.slot);
+    if (tables.holdersOf(i) < 2) return setFlags(i, flags);
+    const at: At = .{ .slot = p.slot, .stripe = p.stripe, .rest = "/" };
+    _ = bindAt(gpa, &at, path, path, flags) catch |e| return switch (e) {
+        error.TooManyMounts => error.TooManyMounts,
+        else => error.OutOfMemory,
+    };
+    if (tables.remove(callerTable(), i)) noteGone(slotBit(i));
+}
+
+/// The flags of the mount in slot `i` written, and those of the mount it
+/// was moved from, which files opened before the move ask.
+fn setFlags(i: usize, flags: MountFlags) void {
+    var at = i;
+    while (true) {
+        @atomicStore(MountFlags, &slots[at].mount.flags, flags, .release);
+        const b = boundOf(at) orelse return;
+        if (!b.moved) return;
+        at = b.origin;
+    }
+}
+
+pub const MoveError = error{
+    /// Nothing is mounted at the source, or it is the root.
+    NotMounted,
+    /// The target is at or below the source.
+    Loop,
+    /// The target is a mount point already.
+    Busy,
+    OutOfMemory,
+    TooManyMounts,
+};
+
+/// `mount` with `MS_MOVE`: the mount at `from` in the caller's table is
+/// at `to` from now on, and those below it below `to`; a directory held
+/// through one of them (an open one, a working directory) is at its new
+/// path, and stays held (`dirs.rehomed`). Each is a mount made of the one
+/// moved (`bindAt`), which leaves the caller's table and is kept, out of
+/// sight, for as long as the new one is. A mount another table holds too
+/// stays there as it is: what is held through it stays with it.
+pub fn moveMount(gpa: std.mem.Allocator, from: []const u8, to: []const u8) MoveError!void {
+    if (from.len == 1) return error.NotMounted;
+    if (within(to, from)) return error.Loop;
+    if (isMountPoint(to)) return error.Busy;
+    // The mounts moved, the least deep first, each held meanwhile.
+    const order = gpa.alloc(Pinned, MAX_MOUNTS) catch return error.OutOfMemory;
+    defer gpa.free(order);
+    var open: usize = 0;
+    const n = moving(from, order) orelse return error.NotMounted;
+    defer for (order[open..n]) |p| p.done();
+    var made: [MAX_MOUNTS]u8 = undefined;
+    var m: usize = 0;
+    errdefer for (made[0..m]) |j| dropBind(j);
+    for (order[0..n]) |*p| {
+        const was = p.mount().path;
+        const new = std.mem.concat(gpa, u8, &.{ to, was[from.len..] }) catch return error.OutOfMemory;
+        defer gpa.free(new);
+        made[m] = @intCast(bindWhole(gpa, p, was, new) catch |e| return switch (e) {
+            error.TooManyMounts => error.TooManyMounts,
+            else => error.OutOfMemory,
+        });
+        m += 1;
+    }
+    // Each old one out of the table; where no other table holds it, what
+    // is held through it goes over to the new one.
+    const t = callerTable();
+    for (order[0..n], made[0..n]) |p, j| {
+        const a = slotIndex(p.slot);
+        p.done();
+        open += 1;
+        if (!tables.remove(t, a)) continue;
+        boundOf(j).?.moved = true;
+        rehome(a, j);
+        noteGone(slotBit(a));
+    }
+}
+
+/// The mounts of the caller's table at and below `from`, each held, into
+/// `order`, the least deep first: how many. Null, and none held, if none
+/// is at `from`.
+noinline fn moving(from: []const u8, order: []Pinned) ?usize {
+    var n: usize = 0;
+    var at_from = false;
+    var live = tableSlots();
+    while (live.next()) |s| {
+        const hit = sees(s, .at_or_below, from) orelse continue;
+        const p = pinInTable(s, slotIndex(s), hit.instance) orelse continue;
+        if (hit.len == from.len) at_from = true;
+        var j = n;
+        while (j > 0 and depth(order[j - 1].mount().path) > depth(p.mount().path)) : (j -= 1) order[j] = order[j - 1];
+        order[j] = p;
+        n += 1;
+    }
+    if (at_from) return n;
+    for (order[0..n]) |p| p.done();
+    return null;
+}
+
+/// The directories held through the mount in slot `a`, which left its
+/// last table, are held through the mount made of it in slot `j`
+/// (`moveMount`), but those the binds of it hold.
+fn rehome(a: usize, j: usize) void {
+    const old = &slots[a];
+    const new = &slots[j];
+    // The calls still in the old one (walks that began before it left
+    // the table) end first: one of them may be holding a directory.
+    var spins: u32 = 0;
+    while (pinned(old) and spins < UNMOUNT_SPINS) : (spins += 1) std.atomic.spinLoopHint();
+    var keep: [MAX_MOUNTS]*const Dir = undefined;
+    var n: usize = 0;
+    for (0..MAX_MOUNTS) |k| {
+        const b = boundOf(k) orelse continue;
+        if (b.origin != a) continue;
+        if (b.dir) |d| {
+            keep[n] = d;
+            n += 1;
+        }
+    }
+    const moved = dirs.rehomed(
+        .{ .slot = @intCast(a), .instance = old.instance.load(.acquire) },
+        .{ .slot = @intCast(j), .instance = new.instance.load(.acquire) },
+        old.mount.path,
+        new.mount.path,
+        keep[0..n],
+        dirIdOf,
+    );
+    _ = heldOf(new).fetchAdd(@intCast(moved), .seq_cst);
+    _ = heldOf(old).fetchSub(@intCast(moved), .seq_cst);
+}
+
 /// Remove every mount: for tests.
 pub fn unmountAll() void {
+    for (&bounds) |*b| if (b.*) |one| {
+        if (one.dir) |d| if (dirs.allocator() != null) dirs.release(d);
+        if (one.sub) subtree.destroy(one.fs);
+        one.gpa.free(one.path);
+        one.gpa.destroy(one);
+        b.* = null;
+    };
+    shares = @splat(.init(0));
+    dir_shares = @splat(.init(0));
+    kin = @splat(.init(0));
+    bind_uncached = 0;
     slots = @splat(.{});
     held_dirs = @splat(.{});
     points = .{};
@@ -2726,15 +3405,22 @@ pub fn unmountForShutdown() usize {
             std.mem.swap(usize, &depths[j], &depths[j - 1]);
         }
     }
+    // Twice: a mount that binds were made of goes once they are gone,
+    // which may be after its turn.
     var left: usize = 0;
-    for (order[0..n]) |k| {
-        const s = &slots[k];
-        if (!closeIdle(s)) {
-            left += 1;
-            continue;
+    for (0..2) |_| {
+        left = 0;
+        for (order[0..n]) |k| {
+            const s = &slots[k];
+            if (s.state.load(.seq_cst) == EMPTY) continue;
+            if (!closeIdle(s)) {
+                left += 1;
+                continue;
+            }
+            unbound(k);
+            points.remove(k);
+            s.state.store(EMPTY, .seq_cst);
         }
-        points.remove(k);
-        s.state.store(EMPTY, .seq_cst);
     }
     return left;
 }
@@ -3504,7 +4190,9 @@ fn mountBelow(path: []const u8) bool {
 /// they find from now until it ends, and what they found before is not
 /// kept either. The mount's change count before it (for `endChangeOf`).
 fn beginChange(at: *const At) u64 {
-    _ = at.slot.changing.fetchAdd(1, .seq_cst);
+    // (A mount of a filesystem that has others is counted in each,
+    // `kinBegin`.)
+    if (at.slot.changing.fetchAdd(1, .seq_cst) & CLOSED != 0 or hasKin(at.slot)) kinBegin(at.slot);
     return at.slot.gen.fetchAdd(1, .seq_cst);
 }
 
@@ -3512,6 +4200,7 @@ fn beginChange(at: *const At) u64 {
 /// removed (and with a directory's, everything below it).
 fn endChange(at: *const At) void {
     forget(at, at.rest);
+    if (hasKin(at.slot)) kinEnd(at, true);
     _ = at.slot.changing.fetchSub(1, .seq_cst);
 }
 
@@ -3520,6 +4209,7 @@ fn endChange(at: *const At) void {
 /// by the directory the walk found the name in (`forgetOf`).
 fn endChangeOf(at: *const At, w: ?*const Walked, gen: u64) void {
     forgetOf(at, w, gen);
+    if (hasKin(at.slot)) kinEnd(at, true);
     _ = at.slot.changing.fetchSub(1, .seq_cst);
 }
 
@@ -3527,6 +4217,7 @@ fn endChangeOf(at: *const At, w: ?*const Walked, gen: u64) void {
 /// walk found is not there any more: `error.Stale`): nothing changed, so
 /// nothing is removed.
 fn abandon(at: *const At) void {
+    if (hasKin(at.slot)) kinEnd(at, false);
     _ = at.slot.changing.fetchSub(1, .seq_cst);
 }
 
@@ -3540,6 +4231,13 @@ fn forgetOf(at: *const At, w: ?*const Walked, gen: u64) void {
         return nc.remove(nc.ctx, found.parent, lastName(at.rest), at.fs().fold_case);
     };
     forget(at, at.rest);
+}
+
+/// `forgetOf` of a second name of a change under way, in the mount and
+/// in the other mounts of its filesystem (`kin`).
+fn forgetOfAll(at: *const At, w: ?*const Walked, gen: u64) void {
+    forgetOf(at, w, gen);
+    if (hasKin(at.slot) and names != null and at.rest.len > 1) kinForget(at, kin[slotIndex(at.slot)].load(.seq_cst));
 }
 
 /// The last name of `rest` (a path with at least one name).
@@ -3748,7 +4446,8 @@ pub fn truncate(node: *const Node, size: u64) Error!void {
 /// Whether `path` is a mount point or has one below it: such a directory
 /// stays where and what it is.
 fn holdsMount(path: []const u8) bool {
-    var live = liveSlots();
+    // (But one no table holds any more, kept until its binds go.)
+    var live: LiveSlots = .{ .left = points.live() & ~gone_slots.load(.acquire) };
     while (live.next()) |s| {
         if (sees(s, .at_or_below, path) != null) return true;
     }
@@ -3847,6 +4546,7 @@ fn endChangeMade(at: *const At, w: ?*const Walked, gen: u64, made: ?u64) void {
         const nc = names.?;
         const kept: names_core.Found = .{ .kind = .file, .handle = handle };
         if (nc.insert(nc.ctx, found.parent, lastName(at.rest), at.fs().fold_case, &kept, &at.slot.gen, gen + 1) != null) {
+            if (hasKin(at.slot)) kinEnd(at, true);
             _ = at.slot.changing.fetchSub(1, .seq_cst);
             return;
         }
@@ -4014,7 +4714,7 @@ fn renameOnce(old: []const u8, old_walked: ?*const Walked, new: []const u8, new_
         return e;
     };
     defer endChangeOf(&from, ow, gen);
-    defer if (two) endChangeOf(&to, nw, gen_to) else forgetOf(&to, nw, gen_to);
+    defer if (two) endChangeOf(&to, nw, gen_to) else forgetOfAll(&to, nw, gen_to);
     const fold = from.fs().fold_case;
     // (An empty directory at `new` goes: what `stat` says of it is kept
     // by whoever holds it.)
@@ -5041,6 +5741,9 @@ pub const MountLine = struct {
     fs_read_only: bool,
     /// The mount's own flags (`MountFlags`).
     flags: MountFlags,
+    /// Where its own directory is in its filesystem: `/`, but for a
+    /// bind of a directory (`bind`). Good for the call only.
+    root: []const u8 = "/",
 };
 
 /// `f(ctx, line)` for every mount in the caller's table, a mount before
@@ -5100,7 +5803,12 @@ pub fn eachMountIn(table: *const mounttable.Table, ctx: anytype, f: fn (@TypeOf(
         }
         const fs_read_only = m.fs.create == null and m.fs.mkdir == null;
         const flags = flagsOfSlot(&slots[i]);
-        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = fs_read_only or flags.read_only, .fs_read_only = fs_read_only, .flags = flags });
+        // (A bind's own directory, in memory given back after the call.)
+        const gpa = if (boundOf(i) != null) dirs.allocator() else null;
+        const room: ?[]u8 = if (gpa) |g| g.alloc(u8, ROOT_MAX) catch null else null;
+        defer if (room) |r| gpa.?.free(r);
+        const root = if (room) |r| rootIn(i, r) orelse "/" else "/";
+        try f(ctx, &.{ .id = @intCast(i + 1), .parent = parent, .dev = devOfMount(m, i), .path = m.path, .kind = m.fs.kind, .device = m.fs.device, .read_only = fs_read_only or flags.read_only, .fs_read_only = fs_read_only, .flags = flags, .root = root });
     }
 }
 

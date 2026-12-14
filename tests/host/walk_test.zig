@@ -3178,3 +3178,309 @@ test "path walk: a link at the end of a path in a sticky directory others write 
         vfs.useNames(null);
     }
 }
+
+/// The table the binds' tests call from (`vfs.useTables`).
+var binds_table: *vfs.mounttable.Table = undefined;
+
+fn bindsTable() *vfs.mounttable.Table {
+    return binds_table;
+}
+
+/// How many mounts the VFS took apart itself (`vfs.Release.free`).
+var binds_freed: usize = 0;
+
+fn bindsFree(_: []const u8, _: *const vfs.Fs) void {
+    binds_freed += 1;
+}
+
+const binds_release: vfs.Release = .{ .free = bindsFree };
+
+/// What `path` names now, by a walk (through the cache of names).
+fn kindAt(path: []const u8) names.Kind {
+    var w: vfs.Walked = .{};
+    _ = walkOf(path, true, &w) catch return .none;
+    return w.kind;
+}
+
+/// The own directory of each mount of `table`, as `mountinfo` says it.
+const Roots = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    fn add(l: *Roots, m: *const vfs.MountLine) error{OutOfMemory}!void {
+        try l.text.print(std.testing.allocator, "{s}={s}{s};", .{ m.path, m.root, if (m.flags.read_only) " ro" else "" });
+    }
+};
+
+fn rootsOf(table: *const vfs.mounttable.Table) ![]u8 {
+    var l: Roots = .{};
+    errdefer l.text.deinit(std.testing.allocator);
+    try vfs.eachMountIn(table, &l, Roots.add);
+    return l.text.toOwnedSlice(std.testing.allocator);
+}
+
+test "binds: a directory at another place too, in the caller's table alone, with names that follow a change through either mount, flags of its own, and a source renamed and removed" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    const gpa = std.testing.allocator;
+    vfs.dirs.use(.{ .gpa = gpa });
+    defer vfs.dirs.use(null);
+    binds_table = vfs.machineTable();
+    vfs.useTables(bindsTable);
+    defer vfs.useTables(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    for ([_][]const u8{ "/src", "/src/d", "/src/e", "/mnt", "/mnt2", "/mnt3" }) |p| try vfs.mkdir(p);
+    _ = try vfs.create("/src/d/f");
+    const before = vfs.slotsInUse();
+
+    // Two tables, each a copy of the machine's; the bind is made in one.
+    var a: vfs.mounttable.Table = .{};
+    var b: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &a));
+    try expect(vfs.copyTable(vfs.machineTable(), &b));
+    binds_table = &a;
+    try vfs.bind(gpa, "/src", "/mnt", false);
+    try expect(vfs.isBind("/mnt") and !vfs.isBind("/src"));
+    try expect(kindAt("/mnt/d/f") == .file);
+    try expectError(error.Busy, vfs.bind(gpa, "/src", "/mnt", false));
+    binds_table = &b;
+    try expect(kindAt("/mnt/d/f") == .none and !vfs.isBind("/mnt"));
+    binds_table = vfs.machineTable();
+    try expect(kindAt("/mnt/d/f") == .none);
+    binds_table = &a;
+
+    // One device to `stat`, through either mount.
+    try expectEqual(vfs.devAt("/src/d/f"), vfs.devAt("/mnt/d/f"));
+
+    // A name found through one mount and changed through the other: what
+    // each kept of it is gone, the name that was found and the one that
+    // was found missing.
+    try expect(kindAt("/mnt/d/f") == .file and kindAt("/mnt/d/g") == .none);
+    try vfs.unlink("/src/d/f");
+    _ = try vfs.create("/src/d/g");
+    try expect(kindAt("/mnt/d/f") == .none and kindAt("/mnt/d/g") == .file);
+    try expect(kindAt("/src/d/h") == .none and kindAt("/src/d/g") == .file);
+    _ = try vfs.create("/mnt/d/h");
+    try vfs.rename("/mnt/d/g", "/mnt/d/k");
+    try expect(kindAt("/src/d/h") == .file and kindAt("/src/d/g") == .none and kindAt("/src/d/k") == .file);
+    // Renamed across the two: another mount, as on Linux.
+    try expectError(error.CrossDevice, vfs.rename("/mnt/d/k", "/src/k"));
+
+    // A second bind of the same directory, made read-only: its flags are
+    // its own, and a file found through it before says so at once.
+    try vfs.bind(gpa, "/src", "/mnt2", false);
+    var w: vfs.Walked = .{};
+    const text = try walkOf("/mnt2/d/k", true, &w);
+    const ref = vfs.mountRefWalked(text, &w);
+    try expect(!vfs.mountFlagsOf(ref).read_only);
+    try vfs.remountFlags(gpa, "/mnt2", .{ .read_only = true, .nosuid = true });
+    try expect(vfs.mountFlagsOf(ref).read_only and vfs.mountFlagsOf(ref).nosuid);
+    try expect(vfs.mountFlagsAt("/mnt2/d/k").read_only);
+    try expect(!vfs.mountFlagsAt("/mnt/d/k").read_only and !vfs.mountFlagsAt("/src/d/k").read_only);
+    try expectError(error.NotMounted, vfs.remountFlags(gpa, "/mnt2/d", .{}));
+
+    // A directory of the bind bound in its turn, and the source renamed:
+    // each shows its directory where it is now, and says where.
+    try vfs.bind(gpa, "/mnt/e", "/mnt3", false);
+    _ = try vfs.create("/src/e/x");
+    try expect(kindAt("/mnt3/x") == .file);
+    try vfs.rename("/src", "/moved");
+    try expect(kindAt("/mnt/d/k") == .file and kindAt("/mnt2/d/h") == .file and kindAt("/mnt3/x") == .file);
+    _ = try vfs.create("/mnt3/y");
+    try expect(kindAt("/moved/e/y") == .file);
+    {
+        const roots = try rootsOf(&a);
+        defer gpa.free(roots);
+        try expectEqualStrings("/=/;/mnt=/moved;/mnt2=/moved ro;/mnt3=/moved/e;", roots);
+    }
+    // The source removed: nothing is in the bind, and nothing is made.
+    try vfs.unlink("/moved/e/x");
+    try vfs.unlink("/moved/e/y");
+    try vfs.rmdir("/moved/e");
+    try expect(kindAt("/mnt3/x") == .none);
+    try expectError(error.NotFound, vfs.create("/mnt3/z"));
+
+    // Unmounted in any order: the bind a bind was made of leaves the
+    // table and waits for that one; nothing is left.
+    try expectError(error.NotMounted, vfs.unbind("/moved", false));
+    try vfs.unbind("/mnt", false);
+    try expect(kindAt("/mnt/d/k") == .none and kindAt("/mnt2/d/k") == .file);
+    try expectEqual(before + 3, vfs.slotsInUse());
+    try vfs.unbind("/mnt3", false);
+    _ = vfs.reapGone();
+    try expectEqual(before + 1, vfs.slotsInUse());
+    try vfs.unbind("/mnt2", false);
+    try expectEqual(before, vfs.slotsInUse());
+    try expectEqual(@as(usize, 0), vfs.heldIn("/moved"));
+    binds_table = vfs.machineTable();
+    vfs.dropTable(&a);
+    vfs.dropTable(&b);
+}
+
+test "binds: a volume unmounted under its bind is kept until the bind goes; a bind with the mounts below its source, or without" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    const gpa = std.testing.allocator;
+    vfs.dirs.use(.{ .gpa = gpa });
+    defer vfs.dirs.use(null);
+    binds_table = vfs.machineTable();
+    vfs.useTables(bindsTable);
+    defer vfs.useTables(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    for ([_][]const u8{ "/src", "/src/vol", "/dst", "/flat" }) |p| try vfs.mkdir(p);
+    _ = try vfs.create("/src/under");
+    var vol: DirFs = undefined;
+    vol.init();
+    defer vol.deinit();
+    vol.count.lasting = true;
+    const before = vfs.slotsInUse();
+    try vfs.mountOwned("/src/vol", vol.fs(), .{ .nodev = true }, &binds_release);
+    try vfs.mkdir("/src/vol/u");
+    _ = try vfs.create("/src/vol/u/f");
+
+    // With the mounts below (`MS_REC`), and without: the directory the
+    // volume is mounted on shows the volume, or what is under it.
+    try vfs.bind(gpa, "/src", "/dst", true);
+    try vfs.bind(gpa, "/src", "/flat", false);
+    try expect(kindAt("/dst/vol/u/f") == .file and kindAt("/dst/under") == .file);
+    try expect(kindAt("/flat/vol/u") == .none and kindAt("/flat/under") == .file);
+    // The volume's bind has the volume's flags.
+    try expect(vfs.mountFlagsAt("/dst/vol/u/f").nodev and !vfs.mountFlagsAt("/dst/under").nodev);
+
+    // The volume out of the table: its bind still shows it, and it is
+    // not taken apart.
+    binds_freed = 0;
+    const out = try vfs.unmountFrom("/src/vol");
+    try expect(!out.last);
+    _ = vfs.reapGone();
+    try expectEqual(@as(usize, 0), binds_freed);
+    try expect(kindAt("/src/vol/u") == .none and kindAt("/dst/vol/u/f") == .file);
+    _ = try vfs.create("/dst/vol/u/g");
+    try expect(kindAt("/dst/vol/u/g") == .file);
+
+    // A mount below a bind keeps it (`Busy`), unless it is detached with
+    // them; the volume goes once its bind has.
+    try expectError(error.Busy, vfs.unbind("/dst", false));
+    try vfs.unbind("/dst", true);
+    try expect(kindAt("/dst/under") == .none and kindAt("/dst/vol/u/f") == .none);
+    while (vfs.reapGone() != 0) {}
+    try expectEqual(@as(usize, 1), binds_freed);
+    try vfs.unbind("/flat", false);
+    try expectEqual(before, vfs.slotsInUse());
+}
+
+test "binds: a mount moved takes the directories held in it and the mounts below it along; one another table holds too stays there" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    const gpa = std.testing.allocator;
+    vfs.dirs.use(.{ .gpa = gpa });
+    defer vfs.dirs.use(null);
+    binds_table = vfs.machineTable();
+    vfs.useTables(bindsTable);
+    defer vfs.useTables(null);
+    var root: DirFs = undefined;
+    root.init();
+    defer root.deinit();
+    root.count.lasting = true;
+    vfs.mountRoot(root.fs());
+    for ([_][]const u8{ "/a", "/b", "/c" }) |p| try vfs.mkdir(p);
+    var vol: DirFs = undefined;
+    vol.init();
+    defer vol.deinit();
+    vol.count.lasting = true;
+    var inner: DirFs = undefined;
+    inner.init();
+    defer inner.deinit();
+    inner.count.lasting = true;
+    const before = vfs.slotsInUse();
+    try vfs.mountOwned("/a", vol.fs(), .{ .noexec = true }, &binds_release);
+    try vfs.mkdir("/a/x");
+    try vfs.mkdir("/a/x/y");
+    try vfs.mkdir("/a/in");
+    _ = try vfs.create("/a/x/y/f");
+    try vfs.mountOwned("/a/in", inner.fs(), .{}, &binds_release);
+    try vfs.mkdir("/a/in/deep");
+
+    // A working directory in it, one in the mount below it, and a file
+    // found through it.
+    const cwd = vfs.holdDirAt("/a/x/y") orelse return error.TestUnexpectedResult;
+    const low = vfs.holdDirAt("/a/in/deep") orelse return error.TestUnexpectedResult;
+    var w: vfs.Walked = .{};
+    const ref = vfs.mountRefWalked(try walkOf("/a/x/y/f", true, &w), &w);
+
+    try expectError(error.NotMounted, vfs.moveMount(gpa, "/a/x", "/b"));
+    try expectError(error.NotMounted, vfs.moveMount(gpa, "/", "/b"));
+    try expectError(error.Loop, vfs.moveMount(gpa, "/a", "/a/x"));
+    try vfs.moveMount(gpa, "/a", "/b");
+
+    // At the new place, with its flags; nothing at the old, whose
+    // directory can go.
+    try expect(kindAt("/b/x/y/f") == .file and kindAt("/a/x") == .none);
+    try expect(kindAt("/b/in/deep") == .directory);
+    try expect(vfs.mountFlagsAt("/b/x").noexec);
+    try vfs.rmdir("/a");
+    try vfs.mkdir("/a");
+    // The directories held are there, and walks from them find what is.
+    try expectEqualStrings("/b/x/y", heldPath(cwd));
+    try expectEqualStrings("/b/in/deep", heldPath(low));
+    try expectEqualStrings("/b/x/y/f", (try walkHeld(cwd, "f", &w)).?);
+    try expect(w.kind == .file);
+    try expectEqualStrings("/b/x", (try walkHeld(cwd, "..", &w)).?);
+    // A rename in the moved mount still reaches the one held.
+    try vfs.rename("/b/x", "/b/z");
+    try expectEqualStrings("/b/z/y", heldPath(cwd));
+    // They hold the mount where it is now.
+    try expectEqual(@as(usize, 1), vfs.heldIn("/b/z"));
+    try expectError(error.Busy, vfs.unbind("/b/in", false));
+    // A remount there is read by the file found before the move.
+    try vfs.remountFlags(gpa, "/b", .{ .read_only = true });
+    try expect(vfs.mountFlagsOf(ref).read_only and !vfs.mountFlagsOf(ref).noexec);
+
+    // Let go of, and unmounted: the volumes are taken apart then.
+    vfs.dirs.release(cwd);
+    vfs.dirs.release(low);
+    binds_freed = 0;
+    try vfs.unbind("/b/in", false);
+    try vfs.unbind("/b", false);
+    while (vfs.reapGone() != 0) {}
+    try expectEqual(@as(usize, 2), binds_freed);
+    try expectEqual(before, vfs.slotsInUse());
+
+    // A mount two tables hold, moved in one: the other keeps it where
+    // it was, and a remount in one is not the other's.
+    try vfs.mountOwned("/a", vol.fs(), .{}, &binds_release);
+    var t: vfs.mounttable.Table = .{};
+    try expect(vfs.copyTable(vfs.machineTable(), &t));
+    binds_table = &t;
+    try vfs.moveMount(gpa, "/a", "/c");
+    try vfs.remountFlags(gpa, "/c", .{ .read_only = true });
+    try expect(kindAt("/c/z/y/f") == .file and kindAt("/a/z") == .none);
+    binds_table = vfs.machineTable();
+    try expect(kindAt("/a/z/y/f") == .file and kindAt("/c/z") == .none);
+    try expect(!vfs.mountFlagsAt("/a/z").read_only);
+    // The root, which both hold, remounted in one: a mount of that
+    // table's own, at the same place.
+    binds_table = &t;
+    try vfs.remountFlags(gpa, "/", .{ .nosuid = true });
+    try expect(vfs.mountFlagsAt("/b").nosuid and kindAt("/c/z/y/f") == .file);
+    binds_table = vfs.machineTable();
+    try expect(!vfs.mountFlagsAt("/b").nosuid);
+    // The table goes: its own mounts with it, the shared ones stay.
+    binds_freed = 0;
+    vfs.dropTable(&t);
+    while (vfs.reapGone() != 0) {}
+    try expectEqual(@as(usize, 0), binds_freed);
+    try expectEqual(before + 1, vfs.slotsInUse());
+    _ = try vfs.unmountFrom("/a");
+    try expectEqual(before, vfs.slotsInUse());
+}

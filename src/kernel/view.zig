@@ -97,6 +97,11 @@ pub const View = struct {
     owner: std.atomic.Value(?*View) = .init(null),
     /// Its own table, once it has one (`owner` is itself).
     table: mounttable.Table = .{},
+    /// It differs from the view it was made from (`parent`; none:
+    /// everything) by its mount table alone (`unshared`): a mount
+    /// namespace of Linux's, which confines nothing. What is asked of a
+    /// view's limits is asked of the nearest one above that is not such.
+    plain: bool = false,
 };
 
 /// The most prefixes a view's abstract names are given as, and the
@@ -135,7 +140,9 @@ pub fn sees(v: ?*const View, path: []const u8) bool {
 /// narrows leaves behind what its old view's other processes made.
 /// Safe without a lock: a view keeps the one it narrowed.
 pub fn reaches(from: ?*const View, made: ?*const View) bool {
-    const outer = from orelse return true;
+    // (A view that is only a mount table of its own reaches what the
+    // one it was made from does.)
+    const outer = limitOf(from) orelse return true;
     var at = made;
     while (at) |v| : (at = v.parent) {
         if (v == outer) return true;
@@ -388,6 +395,32 @@ pub fn tableOf(v: ?*View) *mounttable.Table {
     const view = v orelse return vfs.machineTable();
     const o = view.owner.load(.acquire) orelse return vfs.machineTable();
     return &o.table;
+}
+
+/// The nearest view at or above `v` that limits anything: `v` itself,
+/// or past the views that are only a mount table of their own
+/// (`View.plain`) the one they were made from; null: none does.
+pub fn limitOf(v: ?*const View) ?*const View {
+    var at = v;
+    while (at) |one| : (at = one.parent) {
+        if (!one.plain) return one;
+    }
+    return null;
+}
+
+/// A view made from `old` (null: everything) that differs from it by its
+/// mount table alone, which is its own from the start, a copy of the one
+/// `old` saw: `unshare(CLONE_NEWNS)`. It keeps `old`. What it mounts,
+/// unmounts, binds and moves is seen by the processes with it (the
+/// caller and the children it makes from then on) and by no other of
+/// `old`'s.
+pub fn unshared(old: ?*View) error{OutOfMemory}!*View {
+    const v = try heap.allocator.create(View);
+    if (old) |o| retain(o);
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .moves = if (old) |o| o.moves else &.{}, .nosuid = noSuid(old), .plain = true };
+    v.owner = .init(ownerOf(old));
+    ownTable(v);
+    return v;
 }
 
 /// Give `v` a mount table of its own, a copy of the one it sees now, if

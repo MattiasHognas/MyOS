@@ -1572,6 +1572,8 @@ run_scenario() {
             expect_line '^Content-Type: text/plain$'
             expect_line '^page-over-http$'
             expect_line '^GET /some/page HTTP/1.0'
+            # A client's input that comes after the listener's end is still sent.
+            expect_line '^ *6 /tmp/late$'
             expect_line '^nc: 127\.0\.0\.1: Connection refused$'
             expect_line '^refused-status 1$'
             expect_line '^nc: a\.\.b: Name or service not known$'
