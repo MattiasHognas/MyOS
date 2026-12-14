@@ -156,6 +156,7 @@ pub fn init() void {
     };
     ready = true;
     vfs.useNames(cache.interface());
+    vfs.useKeeper(cache.keeper());
     log.debug("cache of names: at most {d} names, {d} chains", .{ limit, cache.chains.len });
 }
 

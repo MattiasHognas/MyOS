@@ -2205,10 +2205,10 @@ test "held directories: `..` from one is its parent, walked from the parent's ob
 
 /// What the walks of a test are checked as (`vfs.useChecks`): a user
 /// with the credentials `cred`, and how often a directory was asked.
-const Searching = struct {
+pub const Searching = struct {
     const cred = @import("cred");
-    var who: cred.Cred = .{};
-    var asked: usize = 0;
+    pub var who: cred.Cred = .{};
+    pub var asked: usize = 0;
 
     fn needed() bool {
         return !cred.allowedAnyway(&who, cred.MAY_EXEC, true);
@@ -2220,10 +2220,20 @@ const Searching = struct {
     }
 
     /// Checked as user `uid` (group `uid` too), with no capabilities.
-    fn as(uid: u32) void {
+    pub fn as(uid: u32) void {
         who = .{ .uid = @splat(uid), .gid = @splat(uid), .permitted = 0, .effective = 0, .bounding = 0 };
         asked = 0;
         vfs.useChecks(.{ .needed = needed, .may_search = maySearch });
+    }
+
+    fn maySearchUncounted(a: vfs.Attrs) bool {
+        return cred.permission(.{ .cred = &who, .groups = &.{} }, .{ .mode = a.mode, .uid = a.uid, .gid = a.gid }, cred.MAY_EXEC, true);
+    }
+
+    /// `as`, for walks from several threads: nothing counted.
+    pub fn asUncounted(uid: u32) void {
+        who = .{ .uid = @splat(uid), .gid = @splat(uid), .permitted = 0, .effective = 0, .bounding = 0 };
+        vfs.useChecks(.{ .needed = needed, .may_search = maySearchUncounted });
     }
 
     /// The root of the mount of `ModesFs` whose context is `mounted`: its
@@ -2249,10 +2259,22 @@ const ModesFs = struct {
         return of(ctx).ram.ownerOf(path);
     }
 
+    /// `chmod`, by the path (`vfs.Fs.root` is 0): the root's of the
+    /// mount `Searching.mounted` too.
+    fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
+        if (at.path.len == 1) {
+            if (ctx != Searching.mounted) return error.Invalid;
+            Searching.root_mode = mode;
+            return;
+        }
+        of(ctx).ram.setMode(at.path, mode) catch return error.Invalid;
+    }
+
     fn fs(c: *CountFs) vfs.Fs {
         var f = c.fs(true);
         f.mode_of = modeOf;
         f.owner_of = ownerOf;
+        f.set_mode = setMode;
         return f;
     }
 };
@@ -2302,10 +2324,10 @@ test "path walk: each directory on the way searched by permission, the mounts' r
         try expectEqualStrings("/closed", try walkOf("/closed", true, &w));
         try expectError(error.AccessDenied, walkOf("/closed/nothing", true, &w));
         // The mount's root decides what is in the mount.
-        Searching.root_mode = 0o700;
+        try vfs.setMode("/mnt", 0o700);
         try expectError(error.AccessDenied, walkOf("/mnt/x", true, &w));
         try expectEqualStrings("/mnt", try walkOf("/mnt", true, &w));
-        Searching.root_mode = 0o755;
+        try vfs.setMode("/mnt", 0o755);
         try expectEqualStrings("/mnt/x", try walkOf("/mnt/x", true, &w));
         // Its owner: all of it.
         Searching.as(1);
@@ -2322,6 +2344,483 @@ test "path walk: each directory on the way searched by permission, the mounts' r
         try expectEqualStrings("/closed/sub/g", try walkOf("/closed/sub/g", true, &w));
         try expectEqual(@as(usize, 0), Searching.asked);
         vfs.useNames(null);
+    }
+}
+
+// What is kept of directories' permission bits and owners
+// (`dirattrs.zig`): a checked walk asks no filesystem for a directory it
+// has them of, and every change of them is seen by the next walk.
+
+/// A filesystem of fixed names that goes by directories and may be asked
+/// from several threads: its own directory (handle 1), the directory `d`
+/// in it (2), and a file `f` in each. The bits and owner of the two
+/// directories are a word each, said by the handle (`vfs.Fs.meta_at`)
+/// and changed by `chmod` and `chown`; how often they were asked is
+/// counted.
+const Gate = struct {
+    root: std.atomic.Value(u64) = .init(pair(0o755, 0)),
+    d: std.atomic.Value(u64) = .init(pair(0o755, 0)),
+    asks: std.atomic.Value(usize) = .init(0),
+    /// Called inside the next `chmod` or `chown`, before it is made.
+    inside: ?*const fn () void = null,
+
+    const ROOT = 1;
+    const D = 2;
+
+    fn pair(mode: u16, uid: u32) u64 {
+        return @as(u64, mode) << 32 | uid;
+    }
+
+    fn of(ctx: *anyopaque) *Gate {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn what(_: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
+        out.* = .{ .kind = .none };
+        if (std.mem.eql(u8, path, "/")) out.* = .{ .kind = .directory, .handle = ROOT };
+        if (std.mem.eql(u8, path, "/d")) out.* = .{ .kind = .directory, .handle = D };
+        if (std.mem.eql(u8, path, "/f")) out.* = .{ .kind = .file, .handle = 3 };
+        if (std.mem.eql(u8, path, "/d/f")) out.* = .{ .kind = .file, .handle = 4 };
+    }
+
+    fn lookup(_: *anyopaque, _: []const u8) ?vfs.Node {
+        return null;
+    }
+
+    fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+        const self = of(ctx);
+        const word = switch (handle) {
+            ROOT => &self.root,
+            D => &self.d,
+            else => return false,
+        };
+        _ = self.asks.fetchAdd(1, .monotonic);
+        const now = word.load(.seq_cst);
+        out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 2, .mode = @intCast(now >> 32), .uid = @truncate(now), .gid = @truncate(now) };
+        return true;
+    }
+
+    /// By the path, as a walk with no cache of names asks (it has no
+    /// handle of the directories it goes through).
+    fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
+        if (std.mem.eql(u8, path, "/")) return metaAt(ctx, ROOT, out);
+        if (std.mem.eql(u8, path, "/d")) return metaAt(ctx, D, out);
+        return false;
+    }
+
+    fn wordOf(self: *Gate, at: *const vfs.Name) ?*std.atomic.Value(u64) {
+        if (at.name.len == 0) return &self.root;
+        if (at.dir == ROOT and std.mem.eql(u8, at.name, "d")) return &self.d;
+        return null;
+    }
+
+    fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
+        const self = of(ctx);
+        const word = self.wordOf(at) orelse return error.Invalid;
+        if (self.inside) |f| {
+            self.inside = null;
+            f();
+        }
+        word.store(pair(mode, @truncate(word.load(.seq_cst))), .seq_cst);
+    }
+
+    fn setOwner(ctx: *anyopaque, at: *const vfs.Name, uid: ?u32, _: ?u32, _: bool) vfs.ChangeError!void {
+        const self = of(ctx);
+        const word = self.wordOf(at) orelse return error.Invalid;
+        if (self.inside) |f| {
+            self.inside = null;
+            f();
+        }
+        if (uid) |id| word.store(pair(@intCast(word.load(.seq_cst) >> 32), id), .seq_cst);
+    }
+
+    fn fs(self: *Gate) vfs.Fs {
+        return .{ .ctx = self, .root = ROOT, .dirs_last = true, .lookup = lookup, .what = what, .meta_at = metaAt, .meta_of = metaOf, .set_mode = setMode, .set_owner = setOwner };
+    }
+
+    /// As `fs`, of a filesystem that says a directory's bits by its
+    /// path alone (as one laid over others does).
+    fn fsByPath(self: *Gate) vfs.Fs {
+        var f = self.fs();
+        f.meta_at = null;
+        return f;
+    }
+
+    fn asked(self: *const Gate) usize {
+        return self.asks.load(.monotonic);
+    }
+};
+
+/// `path` walked from the held directory `d`, whose path is `text`.
+fn walkFrom(d: *const vfs.Dir, text: []const u8, path: []const u8, w: *vfs.Walked) ![]const u8 {
+    const from: vfs.From = .of(d, text.len, vfs.dirs.seen());
+    return vfs.walk(&held_out, &held_scratch, path, true, null, w, false, &from);
+}
+
+test "directories' bits kept: a checked walk asks no filesystem for a directory it has them of, and a change is asked again once" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var gate: Gate = .{};
+    vfs.mountRoot(gate.fs());
+    var w: vfs.Walked = undefined;
+
+    // User 2 walks /d/f: the mount's own directory and `d` are asked of
+    // the filesystem, once each.
+    Searching.as(2);
+    try expectEqualStrings("/d/f", try walkOf("/d/f", true, &w));
+    try expectEqual(@as(usize, 2), gate.asked());
+    try expectEqual(@as(usize, 2), Searching.asked);
+    // Again, and again: each directory searched by permission still
+    // (decided twice a walk), and the filesystem not asked.
+    for (0..3) |_| try expectEqualStrings("/d/f", try walkOf("/d/f", true, &w));
+    try expectEqual(@as(usize, 2), gate.asked());
+    try expectEqual(@as(usize, 2 + 3 * 2), Searching.asked);
+    // Another user is decided by the same bits, kept: not asked either.
+    Searching.as(3);
+    try expectEqualStrings("/d/f", try walkOf("/d/f", true, &w));
+    try expectEqual(@as(usize, 2), gate.asked());
+
+    // From the held directory `d`, which the walk comes to by no name:
+    // asked once for it, then kept with the object.
+    const d = try vfs.holdDir("/d", null, true);
+    defer vfs.dirs.release(d);
+    try expect(d.place.id != 0);
+    try expectEqualStrings("/d/f", try walkFrom(d, "/d", "/d/f", &w));
+    try expectEqual(@as(usize, 3), gate.asked());
+    for (0..3) |_| try expectEqualStrings("/d/f", try walkFrom(d, "/d", "/d/f", &w));
+    try expectEqual(@as(usize, 3), gate.asked());
+
+    // `chmod 700 /d`: the next walk is refused, by either way, and has
+    // asked again: once for each directory it went through, since a
+    // change makes everything kept before it wrong.
+    try vfs.setMode("/d", 0o700);
+    try expectError(error.AccessDenied, walkOf("/d/f", true, &w));
+    try expectEqual(@as(usize, 5), gate.asked());
+    try expectError(error.AccessDenied, walkFrom(d, "/d", "/d/f", &w));
+    try expectEqual(@as(usize, 6), gate.asked());
+    // The refusal is kept as the grant was.
+    for (0..3) |_| {
+        try expectError(error.AccessDenied, walkOf("/d/f", true, &w));
+        try expectError(error.AccessDenied, walkFrom(d, "/d", "/d/f", &w));
+    }
+    try expectEqual(@as(usize, 6), gate.asked());
+    // The directory itself is still reached: its parent is searched.
+    try expectEqualStrings("/d", try walkOf("/d", true, &w));
+
+    // The mount's own directory closed: nothing in the mount is reached.
+    try vfs.setMode("/", 0o700);
+    try expectError(error.AccessDenied, walkOf("/f", true, &w));
+    try expectError(error.AccessDenied, walkOf("/f", true, &w));
+    try vfs.setMode("/", 0o755);
+    try expectEqualStrings("/f", try walkOf("/f", true, &w));
+
+    // A caller whose capabilities search everywhere reads nothing kept
+    // and asks nothing.
+    const before = gate.asked();
+    Searching.as(2);
+    Searching.who.effective = @import("cred").bit(.dac_read_search);
+    try expectEqualStrings("/d/f", try walkOf("/d/f", true, &w));
+    try expectEqual(before, gate.asked());
+    try expectEqual(@as(usize, 0), Searching.asked);
+
+    // With no cache of names nothing is kept with an entry: each
+    // directory below the mount's own is asked at every walk, by its
+    // path (the walk has no handle of it), and decided by its own bits;
+    // the mount's own directory's are kept with the mount all the same.
+    vfs.useNames(null);
+    Searching.as(2);
+    try expectError(error.AccessDenied, walkOf("/d/f", true, &w));
+    try vfs.setMode("/d", 0o755);
+    const cold = gate.asked();
+    for (0..2) |_| try expectEqualStrings("/d/f", try walkOf("/d/f", true, &w));
+    try expectEqual(cold + 3, gate.asked()); // `/` once, `d` twice
+    try vfs.setMode("/", 0o700);
+    try expectError(error.AccessDenied, walkOf("/d/f", true, &w));
+}
+
+test "directories' bits kept: a filesystem that says them by the path alone is asked once too, for a held directory while no directory moved" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var gate: Gate = .{};
+    vfs.mountRoot(gate.fsByPath());
+    var w: vfs.Walked = undefined;
+
+    Searching.as(2);
+    for (0..3) |_| try expectEqualStrings("/d/f", try walkOf("/d/f", true, &w));
+    try expectEqual(@as(usize, 2), gate.asked());
+    // From the held directory: asked by its path, which is its path
+    // (no directory was renamed or removed since it was read), and kept.
+    const d = try vfs.holdDir("/d", null, true);
+    defer vfs.dirs.release(d);
+    try expect(d.place.id != 0);
+    for (0..3) |_| try expectEqualStrings("/d/f", try walkFrom(d, "/d", "/d/f", &w));
+    try expectEqual(@as(usize, 3), gate.asked());
+    try vfs.setMode("/d", 0o700);
+    for (0..3) |_| try expectError(error.AccessDenied, walkFrom(d, "/d", "/d/f", &w));
+    try expectEqual(@as(usize, 4), gate.asked());
+    try vfs.setMode("/d", 0o755);
+    try expectEqualStrings("/d/f", try walkFrom(d, "/d", "/d/f", &w));
+    try expectEqual(@as(usize, 5), gate.asked());
+
+    // While a directory is being renamed or removed somewhere, the path
+    // may be another directory's by the time it is asked: what it says
+    // decides this walk (as it did before anything was kept), and is
+    // not kept as the held directory's.
+    try vfs.setMode("/d", 0o711);
+    vfs.dirs.moveBegin();
+    for (0..2) |_| try expectEqualStrings("/d/f", try walkFrom(d, "/d", "/d/f", &w));
+    vfs.dirs.moveEnd();
+    try expectEqual(@as(usize, 7), gate.asked());
+    try expectEqualStrings("/d/f", try walkFrom(d, "/d", "/d/f", &w));
+    try expectEqualStrings("/d/f", try walkFrom(d, "/d", "/d/f", &w));
+    try expectEqual(@as(usize, 8), gate.asked());
+}
+
+test "directories' bits kept: each call that changes them is seen by the next walk, through every mount of the filesystem" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/vol");
+    try vfs.mkdir("/tree");
+    // A volume mounted whole, and its own directory a second time as a
+    // tree of it (`subtree.zig`): `d` is one directory, seen at /vol/d
+    // and at /tree/d.
+    var gate: Gate = .{};
+    try vfs.mount("/vol", gate.fs());
+    var tree: vfs.Fs = undefined;
+    const inner = gate.fs();
+    try expect(vfs.subtree.make(std.testing.allocator, &inner, "/", &tree));
+    defer vfs.subtree.destroy(tree);
+    try vfs.mount("/tree", tree);
+    defer _ = vfs.unmount("/tree") catch {};
+    const held = try vfs.holdDir("/tree/d", null, true);
+    defer vfs.dirs.release(held);
+
+    const Decide = struct {
+        var mode: u16 = 0;
+        var owner: u32 = 0;
+        fn bits(_: *const anyopaque, _: vfs.Attrs) vfs.Error!u16 {
+            return mode;
+        }
+        fn who(_: *const anyopaque, _: vfs.Attrs) vfs.Error![2]?u32 {
+            return .{ owner, null };
+        }
+    };
+    const Call = enum { mode, mode_checked, owner, owner_checked };
+    var w: vfs.Walked = undefined;
+    Searching.as(2);
+    // `d` is 0700 throughout: its owner alone searches it. Each call
+    // changes who that is, or the bits, through one mount; the walks
+    // through both, and from the held directory, are decided by it at
+    // once, with what they kept before each change.
+    try vfs.setMode("/vol/d", 0o700);
+    var round: usize = 0;
+    for ([_][]const u8{ "/vol/d", "/tree/d" }) |by| {
+        for ([_]Call{ .mode, .mode_checked, .owner, .owner_checked }) |call| {
+            for ([_]bool{ true, false }) |open| {
+                round += 1;
+                // (A walk's answer for the calls that take one.)
+                var found: vfs.Walked = undefined;
+                Searching.who.effective = @import("cred").bit(.dac_read_search);
+                _ = try walkOf(by, true, &found);
+                Searching.who.effective = 0;
+                switch (call) {
+                    .mode => try vfs.setModeWalked(by, &found, if (open) 0o755 else 0o700),
+                    .mode_checked => {
+                        Decide.mode = if (open) 0o755 else 0o700;
+                        try vfs.setModeChecked(by, &found, .{ .ctx = &Decide.mode, .f = Decide.bits });
+                    },
+                    .owner => try vfs.setOwnerWalked(by, &found, if (open) 2 else 0, null, false),
+                    .owner_checked => {
+                        Decide.owner = if (open) 2 else 0;
+                        try vfs.setOwnerChecked(by, null, false, .{ .ctx = &Decide.owner, .f = Decide.who });
+                    },
+                }
+                for ([_][]const u8{ "/vol/d/f", "/tree/d/f" }) |path| {
+                    // Twice: what the first walk kept says the same.
+                    for (0..2) |_| {
+                        if (open) {
+                            try expectEqualStrings(path, try walkOf(path, true, &w));
+                        } else try expectError(error.AccessDenied, walkOf(path, true, &w));
+                    }
+                }
+                for (0..2) |_| {
+                    if (open) {
+                        try expectEqualStrings("/tree/d/f", try walkFrom(held, "/tree/d", "/tree/d/f", &w));
+                    } else try expectError(error.AccessDenied, walkFrom(held, "/tree/d", "/tree/d/f", &w));
+                }
+            }
+        }
+    }
+    try expectEqual(@as(usize, 16), round);
+
+    // A file's bits are not kept, and a change of them (as a write makes
+    // when it clears a set-ID bit) leaves what is kept of the
+    // directories' alone: nothing is asked again.
+    try vfs.setMode("/vol/d", 0o755);
+    try expectEqualStrings("/vol/d/f", try walkOf("/vol/d/f", true, &w));
+    try expectEqualStrings("/tree/d/f", try walkOf("/tree/d/f", true, &w));
+    var file: vfs.Walked = undefined;
+    _ = try walkOf("/vol/d/f", true, &file);
+    try expect(file.kind == .file and file.handle != 0);
+    const asked = gate.asked();
+    const count = vfs.dirattrs.genNow();
+    try expectError(error.Invalid, vfs.setModeWalked("/vol/d/f", &file, 0o644));
+    try expectEqual(count, vfs.dirattrs.genNow());
+    try expectEqualStrings("/vol/d/f", try walkOf("/vol/d/f", true, &w));
+    try expectEqual(asked, gate.asked());
+}
+
+test "directories' bits kept: what a walk asked before a change began is not kept after it" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    var gate: Gate = .{};
+    vfs.mountRoot(gate.fs());
+    var w: vfs.Walked = undefined;
+    Searching.as(2);
+
+    // A walk beside a `chmod` that has begun and is not made yet: it is
+    // decided by the bits as they are (the old ones), and keeps nothing,
+    // since the change may be made before or after what it asked.
+    const Beside = struct {
+        var refused: bool = false;
+        fn walkNow() void {
+            var found: vfs.Walked = undefined;
+            var out: [64]u8 = undefined;
+            var scratch: [64]u8 = undefined;
+            _ = vfs.walk(&out, &scratch, "/d/f", true, null, &found, false, null) catch {
+                refused = true;
+            };
+        }
+    };
+    gate.inside = Beside.walkNow;
+    try vfs.setMode("/d", 0o700);
+    try expect(!Beside.refused);
+    // The walk after it asks, and is refused.
+    const asked = gate.asked();
+    try expectError(error.AccessDenied, walkOf("/d/f", true, &w));
+    try expectEqual(asked + 2, gate.asked());
+    // Now kept.
+    try expectError(error.AccessDenied, walkOf("/d/f", true, &w));
+    try expectEqual(asked + 2, gate.asked());
+}
+
+test "directories' bits kept: walks beside chmod and chown from several threads, each decided by the bits and owner before or after" {
+    var u: Using = undefined;
+    try u.start();
+    defer u.done();
+    defer vfs.useChecks(null);
+    vfs.useStripes(stripeOfThread);
+    defer vfs.useStripes(null);
+    vfs.dirs.use(.{ .gpa = std.testing.allocator });
+    defer vfs.dirs.use(null);
+    var root = CountFs.init();
+    defer root.deinit();
+    vfs.mountRoot(root.fs(true));
+    try vfs.mkdir("/g");
+    var gate: Gate = .{};
+    try vfs.mount("/g", gate.fs());
+    const held = try vfs.holdDir("/g/d", null, true);
+    defer vfs.dirs.release(held);
+    Searching.asUncounted(2);
+
+    // What a directory is given in turn, one thing changed a step: bits,
+    // owner, bits, owner, bits. User 2 searches it in every other state,
+    // and a mix of one state's bits with another's owner would let it in
+    // (0700 with user 2, 0077 with user 0) where neither state does.
+    const State = struct { mode: u16, uid: u32, open: bool };
+    const states = [_]State{
+        .{ .mode = 0o755, .uid = 0, .open = true },
+        .{ .mode = 0o700, .uid = 0, .open = false },
+        .{ .mode = 0o700, .uid = 2, .open = true },
+        .{ .mode = 0o077, .uid = 2, .open = false },
+        .{ .mode = 0o077, .uid = 0, .open = true },
+    };
+    const Shared = struct {
+        /// Changes begun and ended: odd while one is made.
+        phase: std.atomic.Value(u64) = .init(0),
+        stop: std.atomic.Value(bool) = .init(false),
+        wrong: std.atomic.Value(usize) = .init(0),
+        decided: std.atomic.Value(usize) = .init(0),
+        grants: std.atomic.Value(usize) = .init(0),
+        refusals: std.atomic.Value(usize) = .init(0),
+    };
+    const Way = enum { entry, root, held };
+    const Walker = struct {
+        fn run(id: usize, way: Way, dir: *const vfs.Dir, sh: *Shared) void {
+            stripe = id;
+            var out: [64]u8 = undefined;
+            var scratch: [64]u8 = undefined;
+            var w: vfs.Walked = undefined;
+            while (!sh.stop.load(.acquire)) {
+                const before = sh.phase.load(.seq_cst);
+                const from: vfs.From = .of(dir, "/g/d".len, vfs.dirs.seen());
+                const got = switch (way) {
+                    .entry => vfs.walk(&out, &scratch, "/g/d/f", true, null, &w, false, null),
+                    .root => vfs.walk(&out, &scratch, "/g/f", true, null, &w, false, null),
+                    .held => vfs.walk(&out, &scratch, "/g/d/f", true, null, &w, false, &from),
+                };
+                const after = sh.phase.load(.seq_cst);
+                const open = if (got) |_| true else |e| if (e == error.AccessDenied) false else {
+                    _ = sh.wrong.fetchAdd(1, .monotonic);
+                    continue;
+                };
+                // With no change beside the walk, the state it met is
+                // known, and it must have been decided by that one.
+                if (before != after or before & 1 != 0) continue;
+                _ = sh.decided.fetchAdd(1, .monotonic);
+                _ = (if (open) &sh.grants else &sh.refusals).fetchAdd(1, .monotonic);
+                if (open != states[(before / 2) % states.len].open) _ = sh.wrong.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    for ([_]Way{ .entry, .root, .held }) |way| {
+        // The directory changed: `d`, or the mount's own.
+        const path: []const u8 = if (way == .root) "/g" else "/g/d";
+        var sh: Shared = .{};
+        var walkers: [3]std.Thread = undefined;
+        for (&walkers, 1..) |*t, i| t.* = try std.Thread.spawn(.{}, Walker.run, .{ i, way, held, &sh });
+        var step: usize = 0;
+        while (step < 4000 or sh.grants.load(.monotonic) < 200 or sh.refusals.load(.monotonic) < 200) : (step += 1) {
+            if (step > 400_000) break;
+            const to = states[(step + 1) % states.len];
+            const now = states[step % states.len];
+            _ = sh.phase.fetchAdd(1, .seq_cst);
+            if (to.mode != now.mode) try vfs.setMode(path, to.mode) else try vfs.setOwner(path, to.uid, null);
+            _ = sh.phase.fetchAdd(1, .seq_cst);
+            // Walks with nothing beside them, between the changes.
+            const seen = sh.decided.load(.monotonic);
+            var waited: usize = 0;
+            while (sh.decided.load(.monotonic) == seen and waited < 1 << 16) : (waited += 1) {
+                if (waited % 64 == 63) std.Thread.yield() catch {};
+            }
+        }
+        sh.stop.store(true, .release);
+        for (walkers) |t| t.join();
+        // Back to the first state for the next way.
+        while (step % states.len != 0) : (step += 1) {
+            const to = states[(step + 1) % states.len];
+            const now = states[step % states.len];
+            if (to.mode != now.mode) try vfs.setMode(path, to.mode) else try vfs.setOwner(path, to.uid, null);
+        }
+        try expectEqual(@as(usize, 0), sh.wrong.load(.monotonic));
+        try expect(sh.grants.load(.monotonic) >= 200 and sh.refusals.load(.monotonic) >= 200);
     }
 }
 

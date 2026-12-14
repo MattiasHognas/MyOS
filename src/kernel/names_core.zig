@@ -36,7 +36,17 @@
 //! walk goes on under the mount's id), and a new mount has a new id. A
 //! change of a file's data or metadata is not a change of
 //! a name: the cache keeps neither (`stat` asks the node, and a
-//! directory's metadata its filesystem).
+//! directory's metadata its filesystem), with one exception.
+//!
+//! **A directory's permission bits and owner** are kept with its entry
+//! (`Entry.attrs`, and `Entry.extra` for the owner and group), for the
+//! walks that are checked by permission: two words, written in place
+//! after the entry was put in (`setAttrs`, by the walk that asked the
+//! filesystem for them) and read by `find` with the rest. Nothing here
+//! says whether they are still right: they carry a stamp, and
+//! `dirattrs.zig` says how a change of any directory's bits makes every
+//! stamp before it wrong, with no entry found or removed, and how the two
+//! words are read as one writer left them.
 //!
 //! A change by a walk's answer removes the name's entry by the id of the
 //! directory the walk found it in (`vfs.Walked.parent`), not by its path;
@@ -71,7 +81,8 @@
 //! interrupts off and the CPU's count of read sections up, an odd count
 //! while it is in one). Entries are put at the head of a chain with a
 //! release store, after they are filled in, and never changed after (but
-//! for the mark); an entry is taken out of its chain with its own `next`
+//! for the mark, and the two words a directory's entry keeps of its
+//! permission bits, above); an entry is taken out of its chain with its own `next`
 //! left as it was, so a lookup standing on it walks on. A removed entry
 //! is not freed at once: it waits in its group's list of retired entries
 //! until every read section that began before it was removed has ended
@@ -102,6 +113,7 @@
 //! marked again and go first.
 
 const std = @import("std");
+const dirattrs = @import("dirattrs.zig");
 
 /// Longest link target kept in an entry; a longer one is read from the
 /// filesystem each time (its entry still says it is a link).
@@ -158,7 +170,15 @@ pub const Info = struct {
     lower: bool,
     /// A link's whole target length, if its target is kept (and then
     /// copied into the caller's buffer as far as it fits); null if not.
-    target_len: ?usize,
+    /// (No wider than an entry keeps it: with what a directory has
+    /// kept, below, this is as large as it was without.)
+    target_len: ?u16,
+    /// A directory's permission bits with the stamp they were read at,
+    /// and its owner and group, as they are kept with the entry
+    /// (`dirattrs.word`, `dirattrs.owners`; `dirattrs.current` says
+    /// whether they are right now). 0: none kept.
+    attrs: u64 = 0,
+    owners: u64 = 0,
 };
 
 /// The calls the VFS makes, as function pointers, so that `vfs.zig`
@@ -175,6 +195,19 @@ pub const Interface = struct {
     dropped: ?*const fn (ctx: *anyopaque) u64 = null,
 };
 
+/// The one call more the VFS makes of a cache that keeps directories'
+/// permission bits (`vfs.useKeeper`; apart from `Interface`, which the
+/// VFS copies wherever it asks the cache: this is asked by one function).
+pub const Keeper = struct {
+    ctx: *anyopaque,
+    /// Keep the permission bits and owner `w` and `o` (`Info.attrs`,
+    /// `Info.owners`) with the entry of the directory `name` in `parent`
+    /// whose handle is `handle`, if there is one and `gen` is still
+    /// `seen` (as `insert`: the name the filesystem was asked by names
+    /// the same still).
+    set_attrs: *const fn (ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, handle: u64, w: u64, o: u64, gen: *const std.atomic.Value(u64), seen: u64) void,
+};
+
 const NO_TARGET = std.math.maxInt(u16);
 
 /// An entry; its name, and then its target, follow it in one block.
@@ -186,16 +219,48 @@ const Entry = struct {
     parent: u64,
     id: u64,
     handle: u64,
-    fifo: u64,
-    hash: u32,
+    /// A special file's word (`Found.fifo`). Of a directory: its owner
+    /// and group (`dirattrs.owners`), written with `attrs`.
+    extra: std.atomic.Value(u64),
+    /// Of a directory: its permission bits and the stamp they were read
+    /// at (`dirattrs.word`); 0: none kept. The two are changed in place,
+    /// under the group's lock, and read with none (`attrsOf`).
+    attrs: std.atomic.Value(u64) = .init(0),
     /// A link's target length, `NO_TARGET` if none is kept.
     target_len: u16,
+    /// Bits of the name's hash that did not choose its chain (`tagOf`):
+    /// another name of the chain is passed by without its bytes read.
+    tag: u16,
     name_len: u8,
     kind: Kind,
     /// As `Found.lower`.
     lower: bool,
     /// Used since the clock hand last went by.
     used: std.atomic.Value(bool) = .init(false),
+
+    /// A directory's two words as one writer left them, or none: the
+    /// first read again after the second, and taken only if it did not
+    /// change (`dirattrs.zig`, the top: a writer makes it 0 before it
+    /// writes the second).
+    fn attrsOf(e: *const Entry) [2]u64 {
+        const w = e.attrs.load(.acquire);
+        if (w == 0) return .{ 0, 0 };
+        const o = e.extra.load(.acquire);
+        if (e.attrs.load(.acquire) != w) return .{ 0, 0 };
+        return .{ w, o };
+    }
+
+    /// The writer's side of `attrsOf`, under the group's lock.
+    fn setAttrs(e: *Entry, w: u64, o: u64) void {
+        e.attrs.store(0, .seq_cst);
+        e.extra.store(o, .seq_cst);
+        e.attrs.store(w, .seq_cst);
+    }
+
+    /// A special file's word; a directory has none.
+    fn fifo(e: *const Entry) u64 {
+        return if (e.kind == .directory) 0 else e.extra.load(.monotonic);
+    }
 
     fn bytes(e: *Entry) [*]u8 {
         return @as([*]u8, @ptrCast(e)) + @sizeOf(Entry);
@@ -220,8 +285,8 @@ const Entry = struct {
 
     /// With `fold`, ASCII letters are the same in either case (a
     /// filesystem that finds names so: FAT32, `vfs.Fs.fold_case`).
-    fn same(e: *const Entry, hash: u32, parent: u64, name_bytes: []const u8, fold: bool) bool {
-        if (e.hash != hash or e.parent != parent or e.name_len != name_bytes.len) return false;
+    fn same(e: *const Entry, tag: u16, parent: u64, name_bytes: []const u8, fold: bool) bool {
+        if (e.tag != tag or e.parent != parent or e.name_len != name_bytes.len) return false;
         if (fold) return std.ascii.eqlIgnoreCase(@constCast(e).name(), name_bytes);
         return std.mem.eql(u8, @constCast(e).name(), name_bytes);
     }
@@ -234,6 +299,12 @@ comptime {
 
 /// The parent's id and the name (its ASCII letters in lower case with
 /// `fold`) hashed, keyed with `seed`, a secret of the boot (`Cache.seed`):
+/// What an entry keeps of its name's hash `hash` (`Entry.tag`): the top
+/// bits, which choose no chain.
+fn tagOf(hash: u32) u16 {
+    return @truncate(hash >> 16);
+}
+
 /// `name_hash.hashOf` with the parent mixed into the key.
 pub fn hashOf(seed: u64, parent: u64, name: []const u8, fold: bool) u32 {
     return @import("name_hash").hashOf(parent ^ seed, name, fold);
@@ -311,6 +382,11 @@ pub fn Cache(comptime Env: type) type {
             return .{ .ctx = self, .find = findOpaque, .insert = insertOpaque, .remove = removeOpaque, .dropped = droppedOpaque };
         }
 
+        /// The call the VFS keeps directories' bits by (`vfs.useKeeper`).
+        pub fn keeper(self: *Self) Keeper {
+            return .{ .ctx = self, .set_attrs = setAttrsOpaque };
+        }
+
         fn droppedOpaque(ctx: *anyopaque) u64 {
             return of(ctx).dropped();
         }
@@ -368,18 +444,22 @@ pub fn Cache(comptime Env: type) type {
             defer Env.readEnd(token);
             var it = self.chains[self.chainOf(h)].load(.seq_cst);
             while (it) |e| : (it = e.next.load(.seq_cst)) {
-                if (!e.same(h, parent, name, fold)) continue;
+                if (!e.same(tagOf(h), parent, name, fold)) continue;
                 // Written only when it changes: a name every CPU looks up
                 // stays in every CPU's cache.
                 if (!e.used.load(.monotonic)) e.used.store(true, .monotonic);
-                var target_len: ?usize = null;
+                var target_len: ?u16 = null;
                 if (e.target_len != NO_TARGET) {
                     const t = e.target();
                     const n = @min(t.len, target.len);
                     @memcpy(target[0..n], t[0..n]);
-                    target_len = t.len;
+                    target_len = e.target_len;
                 }
-                return .{ .kind = e.kind, .id = e.id, .handle = e.handle, .fifo = e.fifo, .lower = e.lower, .target_len = target_len };
+                if (e.kind == .directory) {
+                    const kept = e.attrsOf();
+                    return .{ .kind = .directory, .id = e.id, .handle = e.handle, .fifo = 0, .lower = e.lower, .target_len = target_len, .attrs = kept[0], .owners = kept[1] };
+                }
+                return .{ .kind = e.kind, .id = e.id, .handle = e.handle, .fifo = e.extra.load(.monotonic), .lower = e.lower, .target_len = target_len };
             }
             return null;
         }
@@ -391,8 +471,9 @@ pub fn Cache(comptime Env: type) type {
         /// a name too long, nothing known).
         pub fn insert(self: *Self, parent: u64, name: []const u8, fold: bool, found: *const Found, gen: *const std.atomic.Value(u64), seen: u64) ?u64 {
             if (found.kind == .unknown or name.len == 0 or name.len > std.math.maxInt(u8)) return null;
-            const e = makeEntry(if (found.id != 0) found.id else self.newId(), hashOf(self.seed, parent, name, fold), parent, name, found) orelse return null;
-            const chain = self.chainOf(e.hash);
+            const h = hashOf(self.seed, parent, name, fold);
+            const e = makeEntry(if (found.id != 0) found.id else self.newId(), tagOf(h), parent, name, found) orelse return null;
+            const chain = self.chainOf(h);
             const g = self.groupOf(chain);
             var kept: ?u64 = null;
             var unused: ?*Entry = e;
@@ -428,7 +509,7 @@ pub fn Cache(comptime Env: type) type {
             return kept;
         }
 
-        fn makeEntry(id: u64, hash: u32, parent: u64, name: []const u8, found: *const Found) ?*Entry {
+        fn makeEntry(id: u64, tag: u16, parent: u64, name: []const u8, found: *const Found) ?*Entry {
             const target: ?[]const u8 = if (found.target) |t| (if (t.len <= MAX_TARGET) t else null) else null;
             const target_len: usize = if (target) |t| t.len else 0;
             const mem = Env.allocator().alignedAlloc(u8, .of(Entry), Entry.size(name.len, target_len)) catch return null;
@@ -437,9 +518,9 @@ pub fn Cache(comptime Env: type) type {
                 .parent = parent,
                 .id = id,
                 .handle = found.handle,
-                .fifo = found.fifo,
-                .hash = hash,
+                .extra = .init(if (found.kind == .directory) 0 else found.fifo),
                 .target_len = if (target) |t| @intCast(t.len) else NO_TARGET,
+                .tag = tag,
                 .name_len = @intCast(name.len),
                 .kind = found.kind,
                 .lower = found.lower,
@@ -455,8 +536,8 @@ pub fn Cache(comptime Env: type) type {
         fn replaceLocked(self: *Self, g: *Group, chain: usize, new: *Entry, fold: bool) ?u64 {
             var at = &self.chains[chain];
             while (at.load(.monotonic)) |e| : (at = &e.next) {
-                if (!e.same(new.hash, new.parent, new.name(), fold)) continue;
-                if (e.kind == new.kind and e.handle == new.handle and e.fifo == new.fifo and e.lower == new.lower and
+                if (!e.same(new.tag, new.parent, new.name(), fold)) continue;
+                if (e.kind == new.kind and e.handle == new.handle and e.fifo() == new.fifo() and e.lower == new.lower and
                     (e.target_len != NO_TARGET or new.target_len == NO_TARGET)) return e.id;
                 self.dropLocked(g, at, e);
                 return null;
@@ -475,13 +556,37 @@ pub fn Cache(comptime Env: type) type {
                 defer g.lock.release(held);
                 var at = &self.chains[chain];
                 while (at.load(.monotonic)) |e| : (at = &e.next) {
-                    if (!e.same(h, parent, name, fold)) continue;
+                    if (!e.same(tagOf(h), parent, name, fold)) continue;
                     unlinkRetire(g, at, e);
                     break;
                 }
                 batch = takeBatch(g, false);
             }
             freeBatch(batch);
+        }
+
+        /// `Keeper.set_attrs`: the words `w` and `o` kept with the entry
+        /// of the directory `name` in `parent`, if it is there with the
+        /// handle `handle`, `gen` is still `seen`, and what it has is
+        /// older (two walks that asked at one stamp were told the same).
+        pub fn setAttrs(self: *Self, parent: u64, name: []const u8, fold: bool, handle: u64, w: u64, o: u64, gen: *const std.atomic.Value(u64), seen: u64) void {
+            const h = hashOf(self.seed, parent, name, fold);
+            const chain = self.chainOf(h);
+            const g = self.groupOf(chain);
+            const held = g.lock.acquire();
+            defer g.lock.release(held);
+            if (gen.load(.acquire) != seen) return;
+            var it = self.chains[chain].load(.monotonic);
+            while (it) |e| : (it = e.next.load(.monotonic)) {
+                if (!e.same(tagOf(h), parent, name, fold)) continue;
+                if (e.kind != .directory or e.handle != handle) return;
+                if (dirattrs.stampOf(e.attrs.load(.monotonic)) < dirattrs.stampOf(w)) e.setAttrs(w, o);
+                return;
+            }
+        }
+
+        fn setAttrsOpaque(ctx: *anyopaque, parent: u64, name: []const u8, fold: bool, handle: u64, w: u64, o: u64, gen: *const std.atomic.Value(u64), seen: u64) void {
+            of(ctx).setAttrs(parent, name, fold, handle, w, o, gen, seen);
         }
 
         /// `e`, which `at` points to, out of its chain (its own `next`

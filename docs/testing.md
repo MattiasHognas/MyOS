@@ -502,7 +502,8 @@ that leads there.
   cannot fail proves nothing.
 - A model is not the code. When the code it names changes, change the model.
 - The models take one step at a time in one order of all of them, as if
-  every store were seen at once, except `names_grace.zig` and
+  every store were seen at once (`attrs_kept.zig` too: all it models
+  is written with locked instructions), except `names_grace.zig` and
   `mount_pin.zig`, which model
   x86's store buffers: a plain store waits in its CPU's buffer while the
   CPU's later loads go first, until the buffer empties (a step of its

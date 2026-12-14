@@ -1,6 +1,6 @@
 //! Model checks of the kernel's blocking protocols for several CPUs.
 //!
-//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`, `names_grace.zig`, `mount_pin.zig`) describes a
+//! Each model (`sleep_wake.zig`, `timeout.zig`, `mutex.zig`, `rwlock.zig`, `request.zig`, `names_grace.zig`, `mount_pin.zig`, `attrs_kept.zig`) describes a
 //! protocol as `docs/locking.md` says it works, and is checked here in
 //! every order its steps can happen (`tools/modelcheck`). Each rule the
 //! protocol depends on can be switched off, and for each there is a test
@@ -20,6 +20,7 @@ const request = @import("request.zig");
 const rwlock = @import("rwlock.zig");
 const names_grace = @import("names_grace.zig");
 const mount_pin = @import("mount_pin.zig");
+const attrs_kept = @import("attrs_kept.zig");
 
 /// More than any model here needs; reaching it means a model grew by mistake.
 const max_states = 2_000_000;
@@ -165,4 +166,37 @@ test "mount hold: a slot closed with a plain store is still live to a walk that 
 
 test "mount hold: a walk that does not look again after counting itself is unmounted under" {
     try expectViolation(mount_pin.Model(.{ .look_again = false }), "a walk used the filesystem after it was taken apart");
+}
+
+test "directories' bits kept: a lookup takes one walk's two words, and a walk is decided by what the directory had while it walked" {
+    try expectOutcome(attrs_kept.Model(.{}), null);
+}
+
+test "directories' bits kept: a first word not made none before the second is written lets a lookup pair it with another walk's owner" {
+    // The old first word read, the new owner written and read, the old
+    // first word read again: it did not change.
+    try expectViolation(attrs_kept.Model(.{ .zero_first = false }), "a lookup took two words no walk wrote together");
+}
+
+test "directories' bits kept: a lookup that does not read the first word again takes whatever owner is there" {
+    try expectViolation(attrs_kept.Model(.{ .reread = false }), "a lookup took two words no walk wrote together");
+}
+
+test "directories' bits kept: a stamp read after the filesystem was asked keeps what a change replaced" {
+    // Asked before the change, stamped after it: right for ever after.
+    try expectViolation(attrs_kept.Model(.{ .stamp_before_asking = false }), "a walk was decided by what a change replaced before the walk began");
+}
+
+test "directories' bits kept: what is asked while a change is in progress is not to be kept" {
+    // The count is up and the change not made: the old bits, stamped with
+    // the new count.
+    try expectViolation(attrs_kept.Model(.{ .look_at_changing = false }), "a walk was decided by what a change replaced before the walk began");
+}
+
+test "directories' bits kept: a change made before the count goes up is not seen by a walk between the two" {
+    try expectViolation(attrs_kept.Model(.{ .count_before_change = false }), "a walk was decided by what a change replaced before the walk began");
+}
+
+test "directories' bits kept: writers that do not take turns leave one walk's bits with another's owner" {
+    try expectOutcome(attrs_kept.Model(.{ .writers_take_turns = false }), .invariant);
 }

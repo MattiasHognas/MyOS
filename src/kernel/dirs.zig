@@ -108,6 +108,7 @@
 //! No kernel dependencies: tested on the host.
 
 const std = @import("std");
+const dirattrs = @import("dirattrs.zig");
 
 /// What the kernel gives (`use`); tests give an allocator and no locks.
 pub const Env = struct {
@@ -383,6 +384,10 @@ pub const Dir = struct {
     prev: ?*Dir = null,
     /// Where it is in its filesystem: never changed.
     place: Place = .{},
+    /// Its permission bits and owner, as a checked walk that began at it
+    /// last read them (`dirattrs.zig`: such a walk comes to it by no
+    /// name, so no entry of the cache of names keeps them).
+    attrs: dirattrs.Cell = .{},
     /// Its directory in the tree (`Node`), for one of a filesystem whose
     /// handles of directories last; null: it goes by its text, which the
     /// path of a `rename` rewrites (`movedAs`). Never changed.

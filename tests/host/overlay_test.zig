@@ -3801,3 +3801,76 @@ test "the homes: the volume's /root as a subtree of its own" {
     try expect(kindIn(&u.state.fs, "/root/notes") == .file);
     try expect(kindIn(&u.state.fs, TREE ++ "/root/notes") == .none);
 }
+
+// What the VFS keeps of directories' permission bits (`dirattrs.zig`),
+// through the mounts a userland's tree is seen by.
+
+test "a directory's bits and owner changed through the volume, its tree or the overlay over it: the next checked walk through each is decided by them" {
+    const Searching = @import("walk_test.zig").Searching;
+    const u = try Userland.make();
+    defer u.deinit();
+    var names: @import("names_test.zig").Using = undefined;
+    try names.start();
+    defer names.done();
+    defer vfs.useChecks(null);
+    // A directory and a file made through the overlay: in the tree, on
+    // the volume. And one of the image's, which only the overlay shows.
+    try u.fs.mkdir.?(u.fs.ctx, &vfs.Name.of("/srv"), 0o755, 0, 0);
+    try putIn(&u.fs, "/srv/x", "x\n");
+    // The overlay at the root, the tree and the whole volume beside it:
+    // `/srv` is one directory of the volume, seen through all three.
+    vfs.mountRoot(u.fs);
+    try vfs.mount("/tree", u.tree);
+    try vfs.mount("/state", u.state.fs);
+    const dirs = [_][]const u8{ "/srv", "/tree/srv", "/state" ++ TREE ++ "/srv" };
+    const files = [_][]const u8{ "/srv/x", "/tree/srv/x", "/state" ++ TREE ++ "/srv/x" };
+    var out: [256]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    var w: vfs.Walked = undefined;
+
+    Searching.as(2);
+    for (0..2) |_| for (files) |f| {
+        _ = try vfs.walk(&out, &scratch, f, true, null, &w, false, null);
+        try expect(w.kind == .file);
+    };
+    // Closed and opened again through each mount in turn, by its bits
+    // and by its owner: every walk after it, through every mount, is
+    // decided by what it is then (twice: what the first kept says the
+    // same).
+    for (dirs) |by| {
+        for ([_]bool{ false, true, false, true }, 0..) |open, i| {
+            switch (i) {
+                0 => try vfs.setMode(by, 0o700), // user 0's, 0700
+                1 => try vfs.setOwner(by, 2, null), // user 2's
+                2 => try vfs.setMode(by, 0o070), // user 2's, without its bits
+                else => {
+                    try vfs.setOwner(by, 0, null);
+                    try vfs.setMode(by, 0o755);
+                },
+            }
+            for (0..2) |_| for (files) |f| {
+                if (open) {
+                    _ = try vfs.walk(&out, &scratch, f, true, null, &w, false, null);
+                    try expect(w.kind == .file);
+                } else try expectError(error.AccessDenied, vfs.walk(&out, &scratch, f, true, null, &w, false, null));
+            };
+        }
+    }
+
+    // A directory of the image, kept open by a walk, then closed through
+    // the overlay (which makes it in the tree with the new bits): seen
+    // through the overlay and through the tree, which has it now.
+    for (0..2) |_| _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &w, false, null);
+    try vfs.setMode("/etc", 0o700);
+    for (0..2) |_| try expectError(error.AccessDenied, vfs.walk(&out, &scratch, "/etc/motd", true, null, &w, false, null));
+    _ = try vfs.walk(&out, &scratch, "/tree/etc", true, null, &w, false, null);
+    try expect(w.kind == .directory);
+    try expectError(error.AccessDenied, vfs.walk(&out, &scratch, "/tree/etc/anything", true, null, &w, false, null));
+    // And opened again through the tree, under the overlay: the overlay
+    // shows the image's file again.
+    try vfs.setMode("/tree/etc", 0o755);
+    for (0..2) |_| {
+        _ = try vfs.walk(&out, &scratch, "/etc/motd", true, null, &w, false, null);
+        try expect(w.kind == .file);
+    }
+}

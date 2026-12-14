@@ -16,6 +16,11 @@
 //!   only if it may be written itself.
 //! - A sticky directory: another's name not removed or renamed away
 //!   (`EPERM`), one's own is, and the directory's owner removes any.
+//! - A directory's bits and owner changed (`chmod`, `fchmod`, `chown`,
+//!   `fchown`) while threads that are user 1000 walk through it, by its
+//!   path and from it as their working directory: a walk that no change
+//!   ran beside is decided by what the directory has, every walk by what
+//!   it had before a change or has after it.
 //! - `execve` needs an execute bit for the caller, and user 0 one of the
 //!   three; `truncate` writing; `utimensat` the owner for times named and
 //!   writing for the time now.
@@ -268,6 +273,7 @@ pub fn main() noreturn {
     run(readWrite);
     run(byGroups);
     run(search);
+    run(searchWhileChanged);
     run(makeAndRemove);
     run(sticky);
     run(execute);
@@ -391,6 +397,163 @@ fn search() noreturn {
     _ = lib.close(fd);
     is(tryOpen(at("listable/f"), O.RDONLY), EACCES, 57);
     is(lib.syscall(Sys.chdir, @intFromPtr(at("listable")), 0, 0), EACCES, 58);
+    lib.exit(0);
+}
+
+const CLONE_VM = 0x100;
+const CLONE_FS = 0x200;
+const CLONE_FILES = 0x400;
+const CLONE_SIGHAND = 0x800;
+const CLONE_THREAD = 0x10000;
+const CLONE_CHILD_CLEARTID = 0x200000;
+
+// perms_clone_raw(flags: rdi, stack: rsi, ptid: rdx, ctid: rcx, tls: r8)
+// -> tid. The new thread finds its argument and its function at the top
+// of its stack, calls the function, and exits (itself only).
+comptime {
+    asm (
+        \\.section .text
+        \\.global perms_clone_raw
+        \\.type perms_clone_raw, @function
+        \\perms_clone_raw:
+        \\  mov %rcx, %r10
+        \\  mov $56, %eax
+        \\  syscall
+        \\  test %rax, %rax
+        \\  jnz 1f
+        \\  pop %rdi
+        \\  pop %rax
+        \\  call *%rax
+        \\  mov %eax, %edi
+        \\  mov $60, %eax
+        \\  syscall
+        \\  ud2
+        \\1:
+        \\  ret
+    );
+}
+extern fn perms_clone_raw(flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) callconv(.c) u64;
+
+const STACK_SIZE = 64 * 1024;
+const WALKERS = 3;
+
+/// What the directory `gate` has in turn, each one call from the one
+/// before (and the first from the last), and whether user 1000 of group
+/// 100 may search it then.
+const Gate = struct { mode: u64, uid: u64, gid: u64, open: bool };
+const gates = [_]Gate{
+    .{ .mode = 0o755, .uid = 0, .gid = 0, .open = true }, // the others' bit
+    .{ .mode = 0o700, .uid = 0, .gid = 0, .open = false },
+    .{ .mode = 0o700, .uid = 1000, .gid = 0, .open = true }, // its owner's
+    .{ .mode = 0o070, .uid = 1000, .gid = 0, .open = false }, // its owner's alone decides
+    .{ .mode = 0o070, .uid = 0, .gid = 100, .open = true }, // its group's
+    .{ .mode = 0o070, .uid = 0, .gid = 0, .open = false },
+};
+
+/// Twice the number of changes made, and one more while one is being
+/// made: a walk that read the same even number before and after ran
+/// beside no change.
+var gate_phase: std.atomic.Value(u64) = .init(0);
+/// The last phase each walking thread saw a walk through, both ways.
+var gate_seen: [WALKERS]std.atomic.Value(u64) = @splat(.init(1));
+/// The first check a walking thread failed, or 0.
+var gate_bad: std.atomic.Value(u64) = .init(0);
+var gate_stop: std.atomic.Value(bool) = .init(false);
+/// `gate/in/f` by its whole path.
+var gate_path: [192:0]u8 = @splat(0);
+
+/// What a walk through `gate` said: right for the phase it ran in?
+fn gateWalk(path: [*:0]const u8) bool {
+    const before = gate_phase.load(.seq_cst);
+    const r = tryOpen(path, O.RDONLY);
+    const after = gate_phase.load(.seq_cst);
+    if (r != 0 and r != EACCES) return false;
+    if (before != after or before & 1 != 0) return true; // beside a change: either
+    return (r == 0) == gates[(before / 2) % gates.len].open;
+}
+
+fn walkingThread(n: usize) callconv(.c) u32 {
+    // By the system calls themselves: this thread alone.
+    if (lib.syscall(Sys.setresgid, 100, 100, 100) != 0 or lib.syscall(Sys.setresuid, 1000, 1000, 1000) != 0) {
+        _ = gate_bad.cmpxchgStrong(0, 171, .seq_cst, .seq_cst);
+        return 0;
+    }
+    while (!gate_stop.load(.seq_cst)) {
+        const phase = gate_phase.load(.seq_cst);
+        // By its name, and from it: the threads' working directory.
+        if (!gateWalk(@ptrCast(&gate_path))) {
+            _ = gate_bad.cmpxchgStrong(0, 172, .seq_cst, .seq_cst);
+            return 0;
+        }
+        if (!gateWalk("in/f")) {
+            _ = gate_bad.cmpxchgStrong(0, 173, .seq_cst, .seq_cst);
+            return 0;
+        }
+        if (phase & 1 == 0 and gate_phase.load(.seq_cst) == phase) gate_seen[n].store(phase, .seq_cst);
+    }
+    return 0;
+}
+
+/// A directory's bits and owner changed while threads that are user
+/// 1000 walk through it: every state it is given is seen by each of
+/// them, and no walk is decided by anything else.
+fn searchWhileChanged() noreturn {
+    dir(at("gate"), 0, 0, 0o755, 174);
+    dir(at("gate/in"), 0, 0, 0o755, 174);
+    file(at("gate/in/f"), 0, 0, 0o644, 174);
+    const whole = std.mem.span(at("gate/in/f"));
+    @memcpy(gate_path[0..whole.len], whole);
+    const gate = at("gate");
+    is(lib.syscall(Sys.chdir, @intFromPtr(gate), 0, 0), 0, 175);
+    const fd = open(gate, O.RDONLY | O.DIRECTORY);
+    expect(!lib.isError(fd), 175);
+
+    var tids: [WALKERS]std.atomic.Value(u32) = @splat(.init(1));
+    for (&tids, 0..) |*tid, n| {
+        const stack = lib.mmap(0, STACK_SIZE, abi.PROT.READ | abi.PROT.WRITE, abi.MAP.STACK);
+        expect(!lib.isError(stack), 176);
+        const top: [*]u64 = @ptrFromInt(stack + STACK_SIZE);
+        (top - 1)[0] = @intFromPtr(&walkingThread);
+        (top - 2)[0] = n;
+        const flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_CHILD_CLEARTID;
+        expect(!lib.isError(perms_clone_raw(flags, @intFromPtr(top - 2), 0, @intFromPtr(tid), 0)), 176);
+    }
+
+    // Each state in turn, several times round, by the path and by the
+    // descriptor in turn; the next only when every thread has walked
+    // through this one.
+    var bad: u64 = 0;
+    var change: usize = 0;
+    rounds: while (change < 8 * gates.len) : (change += 1) {
+        const phase = gate_phase.load(.seq_cst);
+        while (true) {
+            if (gate_bad.load(.seq_cst) != 0) break :rounds;
+            var all = true;
+            for (&gate_seen) |*seen| all = all and seen.load(.seq_cst) == phase;
+            if (all) break;
+            lib.yield();
+        }
+        const was = gates[change % gates.len];
+        const to = gates[(change + 1) % gates.len];
+        _ = gate_phase.fetchAdd(1, .seq_cst);
+        const by_path = (change / gates.len) & 1 == 0;
+        const r = if (to.mode != was.mode)
+            (if (by_path) chmod(gate, to.mode) else lib.syscall(Sys.fchmod, fd, to.mode, 0))
+        else if (by_path) chown(gate, to.uid, to.gid) else lib.syscall(Sys.fchown, fd, to.uid, to.gid);
+        _ = gate_phase.fetchAdd(1, .seq_cst);
+        if (r != 0) {
+            bad = 177;
+            break;
+        }
+    }
+    gate_stop.store(true, .seq_cst);
+    for (&tids) |*tid| {
+        while (tid.load(.acquire) != 0) _ = lib.syscall6(Sys.futex, @intFromPtr(tid), abi.FUTEX.WAIT, 1, 0, 0, 0);
+    }
+    _ = lib.close(fd);
+    expect(bad == 0, bad);
+    const walked = gate_bad.load(.seq_cst);
+    expect(walked == 0, walked);
     lib.exit(0);
 }
 

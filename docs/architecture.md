@@ -461,7 +461,9 @@ read-only layer under an overlay still go by the path inside the mount
 each directory was when its filesystem was last asked, missing names
 too, with links' targets; a filesystem is asked only about a name the
 cache does not have (`Fs.what`), and for a file's node by the handle the
-cache kept (`Fs.node_of`). Lookups in it take no lock; every change of a
+cache kept (`Fs.node_of`). A directory's entry also keeps its permission
+bits and owner, for the walks that are checked by them (`dirattrs.zig`).
+Lookups in it take no lock; every change of a
 name goes through the VFS, which removes the entries it changes. A
 process's view is asked of each path the walk reaches, before the cache
 is; in a view that moves, the path is made the path it is before each

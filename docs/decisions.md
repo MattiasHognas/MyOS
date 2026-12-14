@@ -637,6 +637,46 @@ A decision that is changed is changed here too, with the date and why.
   before the cache is asked. What `stat` says beyond the kind (size,
   times) stays the filesystem's, from its node: an inode cache is the
   filesystems' own task.
+  - Changed 2026-12-14 for one thing: a directory's permission bits,
+    owner and group are kept with its entry (next).
+- **A directory's permission bits and owner are kept with its name,
+  and one count for the machine says whether they are still right**
+  (2026-12-14). Since the walk searches each directory by permission,
+  a user who is not user 0 had every directory of every path asked of
+  its filesystem, a call each and the filesystem's locks with it (user
+  1000's `overlay_lookup` with 4 copies was five times user 0's). Linux
+  reads the bits from the inode its dentry holds; I keep no inodes, so
+  the entry of the cache of names keeps the two words itself, written
+  in place by the walk that asked for them and read with the look the
+  walk makes anyway (`dirattrs.zig`, `names_core.zig`). A mount's own
+  directory and a held one, which a walk reaches by no name, have a
+  cell each.
+  - What is kept is not found and corrected by a change: it carries
+    the value a count had when it was read, and every `chmod` and
+    `chown` of what is or may be a directory puts that count up before
+    its filesystem is asked. One count for the whole machine: a
+    directory is seen through its volume's mount, through a tree of it
+    mounted elsewhere and through a filesystem laid over it, each with
+    entries of its own, and a count reaches them all with nothing to
+    find. The price is that one such change makes every walk ask each
+    directory once again; changes of directories' bits are rare (an
+    installer's burst of them is followed by the same asking as before
+    this), and a file's bits move nothing. A count for each filesystem
+    would need a filesystem laid over others to say whose a directory
+    is; not done until a measurement asks for it.
+  - What is kept is a read of memory without a lock, so it is written
+    so that a reader takes the two words as one writer left them, and
+    the count is read after them: a walk beside a change is decided by
+    the bits and owner before it or after it, never by a mix and never
+    by what a change replaced before the walk began (modelled:
+    `tests/models/attrs_kept.zig`).
+  - Still the filesystems': everything else `stat` says, and a file's
+    bits (the last name of a path is asked of its filesystem, as
+    before). Nothing is kept of a filesystem whose names are not kept.
+  - The entry stays 64 bytes: of the 32 bits of its name's hash it
+    keeps 16, which is enough to pass by another name of its chain
+    without reading its bytes (with none kept, a lookup in a directory
+    of 10,000 names was 15 ns slower, measured).
 - **A listing goes in batches, and the overlay keeps which layers apply
   under a directory** (2026-12-09, FS-54): `getdents64` hands the
   filesystem a batch to fill (`vfs.Fs.list`, optional: a filesystem
@@ -1466,13 +1506,13 @@ A decision that is changed is changed here too, with the date and why.
     capabilities give whatever the bits reads no mode. So user 0's walks
     and calls do what they did, at no cost (the benchmarks run as user
     0 and did not move: [development](development.md#permissions)).
-  - The cache of names keeps no modes, so the walk of a user who is
-    checked asks the filesystem for each directory's (by its handle,
-    `Fs.meta_at`, where the filesystem has one; else by the path), one
-    call more for each directory, which on the filesystem in memory
-    takes its lock. Keeping them in the cache would make that a read of
-    the entry, but every `chmod`, `chown` and change of owner by a
-    write would have to reach it; it is a task (FS-57).
+  - The cache of names kept no modes at first, so the walk of a user
+    who is checked asked the filesystem for each directory's (by its
+    handle, `Fs.meta_at`, where the filesystem has one; else by the
+    path), one call more for each directory, which on the filesystem in
+    memory takes its lock. Since 2026-12-14 they are kept with the
+    directory's entry ([storage](#storage), "A directory's permission
+    bits and owner are kept with its name").
   - A relative path that cannot start at the directory it is relative
     to is walked from the root, and the directories above that one are
     searched too: stricter than Linux, which never looks at them.
