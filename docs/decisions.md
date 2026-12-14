@@ -405,6 +405,33 @@ what is known and corrected against the first session that runs.
 
 None of this is built; it is what a profile is to be. Decided so far:
 
+- **The kernel applies a profile, by the program's path, at `execve`**
+  (2026-12-14): whoever starts the program, and with no way past it.
+  The kernel finds the path in a table and narrows the process where
+  it handles the set-ID bits, as AppArmor attaches a profile. Chosen
+  over a launcher put in front (a program started straight from a
+  shell would run with none) and over both.
+- **A profile is a short text file for a program, in a directory**
+  (2026-12-14): a line for each thing granted, and a line that builds
+  on a ready profile; pledge's and unveil's words are the model. The
+  machine's own are in `/etc/myos/profiles`, what packages bring in
+  `/usr/share/myos/profiles`, and a program in user space reads them
+  and loads the kernel's table at boot and when one changes. Chosen
+  over a note in the program's file (unmodified programs carry none,
+  and a person could not change one) and over one file for all.
+- **A program with no profile of its own gets a default by who runs
+  it** (2026-12-14): a person's programs their home, the system's tree
+  read-only, `/tmp` and the network; user 0's programs are not
+  narrowed, so `apt` and `dpkg` work as they do. With a session, the
+  default is the session's view (below). Chosen over no confinement
+  until a profile is written, and over denying by default, under
+  which Debian's programs would not run.
+- **What shows it first** (2026-12-14): `curl` and a Go server held to
+  their network and files; a person's shell and commands that cannot
+  write the system or read another's home where Linux's permissions
+  would let them; the tests' .NET program in its ready profile; and a
+  program that reads a person's keys and sends them out, which works
+  on Linux as that person and is refused twice here.
 - A profile is applied from outside the program, at `execve`, and must
   not hang on who starts the program: under an unmodified compositor
   that is the compositor or a shell, not a launcher of MyOS's.

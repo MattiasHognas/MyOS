@@ -1732,21 +1732,29 @@ more.
   ([decisions](decisions.md#profiles-come-before-the-first-desktop)).
   A graphical program is started through one, and a program with no
   profile of its own runs with its session's view.
-  - To decide here, into [decisions](decisions.md#security): how a
-    profile is written and where it is kept (a file a package may
-    bring, a directory of them); how it finds its program when anyone
-    may start it (by the program's path at `execve`, the kernel or a
-    small loader applying it, or a command put in front); who makes the
-    session's view, and when (DESK-9's login step). The "graphical
+  - Decided: the kernel applies it by the program's path at `execve`;
+    a text file for each program in `/etc/myos/profiles` and
+    `/usr/share/myos/profiles`, loaded by a program in user space; a
+    default by who runs the program where it has none. To decide
+    here, into [decisions](decisions.md#security): the words of the
+    file; which profile a script run by an interpreter gets (the
+    interpreter's or the script's); what a change of a profile means
+    for processes already running; who may load the table; who makes
+    the session's view, and when (DESK-9's login step). The "graphical
     app" and "compositor" profiles are written from what is known and
     corrected against the first session that runs (DESK-6): what a
     compositor, its programs, D-Bus and a portal open and whom they
     start.
-  - *Done when*: a program started
-    from a shell with no profile cannot write under `/usr` or read
-    another person's home; the same program with a profile that takes
-    the network away cannot connect, started by anyone; the ready
-    profiles run the .NET, Go and command cases as they run today.
+  - *Done when*: a person's program started from a shell with no
+    profile cannot write under `/usr` or read another person's home,
+    also where Linux's permissions would let it, and user 0's `apt`
+    installs as before; `curl` and the Go server in their profiles
+    reach their network and files and are refused outside them,
+    started by anyone; the same program with a profile that takes the
+    network away cannot connect; a test program that reads a
+    person's keys and sends them out works on Linux as that person and
+    is refused both steps here; the ready profiles run the .NET, Go
+    and command cases as they run today.
 - [ ] **VIEW-2 Rights taken back from a running process**: a right on a
   descriptor that the one who gave it can revoke, so a compositor's
   display and input devices can be taken away at a seat switch (Linux:
