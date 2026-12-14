@@ -2150,6 +2150,45 @@ A decision that is changed is changed here too, with the date and why.
   what is held below the mount point as it was (`walk_test`,
   `dirobj.zig`).
 
+- **No filesystem is given a path to change** (2026-12-13). FAT32 and
+  the overlay were given the path of a name (`vfs.Name.path`) and walked
+  it, and the VFS, when a change of a name had begun in the mount since
+  the walk, looked up the directory by the path again (`dirNow`) and
+  turned the call back if another was there. Now every filesystem that
+  can be changed goes by directories (`Fs.root`), and a change acts in
+  the directory its walk found, wherever it is by then, as Linux acts in
+  the directory its walk holds; one removed since is `ENOENT`.
+  - FAT32 has no inode numbers, and a directory's first cluster, which
+    a rename keeps, is another's once it is freed: so the volume numbers
+    a directory itself when its handle is first asked for, from 2^39 up
+    (above every place of an entry, below the 2^40 the cache of names
+    makes a directory's id of), and never gives a number again while it
+    is mounted. A file's handle is the place of its entry with how many
+    times a file's entry there was taken away, so a file made in its
+    place is another. Some 40 bytes a directory looked at, 24 a place a
+    file left, from the heap; Linux's vfat makes up inode numbers the
+    same way (`iunique`). A rename makes a file's entry anew, and so its
+    handle: a walk's answer for the old one is `Stale`, and walked again.
+  - The overlay keeps each directory a read-only layer has a part of as
+    it hands out its handle: the path, which never changes (such a
+    directory is never renamed, nor one above it), and the handle of
+    its copy on the top once there is one, by which the top's directory
+    is known as merged with no read-only layer asked again. A change in
+    it goes by that path, as before; one in a directory of the top alone
+    goes to the top by the directory's handle and the name, as nothing
+    of a read-only layer is under it. Its taking away is noted, so its
+    handle names nothing from then on. The records are freed with the
+    overlay and are no more than the read-only layers' directories. A
+    layer whose directories' handles do not last, or a top that finds no
+    name by a directory's handle, is refused.
+  - The archive in memory, indexed, has handles that last (a name's
+    place in the index), so the test kernel's overlay over it is one of
+    lasting handles too; one read without an index has none, and no
+    overlay is made over it.
+  - A filesystem with no handles (`Fs.root` 0) can no longer be changed
+    by a name through the VFS: the by-path branches left for it in the
+    VFS are for what is changed of a file by its node (FS-124).
+
 - **A directory over a whiteout is made with its mode and owner**
   (2026-12-13). `mkdir` through the overlay where a lower layer's name
   was taken away made the opaque directory on the top 0755 and root's,

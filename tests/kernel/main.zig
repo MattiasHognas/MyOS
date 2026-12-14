@@ -4360,7 +4360,8 @@ fn walkedMeta() TestError!void {
 
 /// An open directory and a working directory as objects, and the links
 /// of `/proc` that lead to one (`/test/dirobj`): on `/tmp`, then on a
-/// myfs volume and on an overlay over it (`image_cases.dirObjects`); and
+/// myfs volume and on an overlay over it (`image_cases.dirObjects`), on
+/// FAT32 (`fat_cases.dirObjects`); and
 /// the directories of an overlay over an EROFS volume, whose handles
 /// last, walked from by the object (`image_cases.overlayHeld`).
 /// `/proc` has no process that has ended and is not to be waited for, or
@@ -4376,6 +4377,7 @@ fn directoryObjects() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("directories as objects on myfs and an overlay", myfs_cases.onThread(image_cases.dirObjects));
+    try expectChecks("directories as objects on FAT32", myfs_cases.onThread(fat_cases.dirObjects));
     try expectChecks("directories held in an overlay over an EROFS volume", myfs_cases.onThread(image_cases.overlayHeld));
 }
 

@@ -444,19 +444,21 @@ name says no), and if not, the call is walked and looked at again
 cache goes by that directory. The filesystem is given the name as the
 directory and the last name in it (`vfs.Name`: the directory's handle,
 the name, and the handle of what the walk found there), not a path to
-walk: myfs (a directory is its inode number), the filesystem in memory
-(an entry's number) and the overlay (its layers' handles) say so
-with `Fs.root`, the handle of their own root, and promise that a handle
-is never another thing's while they are mounted. The filesystem acts in
-that directory wherever it is by then, and under its own lock refuses
-(`Stale`) a name that is not what the walk found. The directory is the
-one the walk found if no change of a name began in the mount since,
-else the one the path names once the call's change has begun. The
-overlay looks at what it is given against its layers under its lock and
-changes its top layer by the top's own directory and name. FAT32 and a
-read-only layer under an overlay still go by the path inside the mount
-(`Name.path`), and so do the calls that only read (`Fs.what`, `lookup`,
-`next`, `meta_of`). Each name is one look in the VFS's cache of names
+walk: every filesystem that can be changed goes so, and says so with
+`Fs.root`, the handle of its own root, and promises that a handle is
+never another thing's while it is mounted: myfs (a directory is its
+inode number), the filesystem in memory (an entry's number), FAT32
+(numbers of its own for its directories, `fs/fatfs.zig`) and the
+overlay (its layers' handles). The filesystem acts in that directory
+wherever it is by then, nothing in one removed (`ENOENT`), and under
+its own lock refuses (`Stale`) a name that is not what the walk found.
+The overlay finds the path of a directory a read-only layer has a part
+of, which never changes, by its handle (it keeps it when it gives the
+handle out), looks at what it is given against its layers under its
+lock and changes its top layer by the top's own directory and name; in
+a directory of the top alone it asks the top by the directory's handle.
+The calls that only read still go by the path inside the mount
+(`Fs.what`, `lookup`, `next`, `meta_of`). Each name is one look in the VFS's cache of names
 (Linux's dentry cache: `names_core.zig`, `names.zig`): what each name in
 each directory was when its filesystem was last asked, missing names
 too, with links' targets; a filesystem is asked only about a name the
@@ -500,7 +502,7 @@ is made again. That is so where a
 directory's handle lasts (`Fs.dirs_last`: myfs, the filesystems in
 memory, EROFS, an overlay of such layers, and the filesystems the
 kernel makes up, `/proc`, `/sys` and `/dev/pts`, whose handles say what
-a directory is); FAT32 is walked from the root by the text. An overlay's directory has one
+a directory is, and FAT32, which numbers its directories). An overlay's directory has one
 handle for as long as it is there (`fs/overlay.zig`, `lasting`): the
 topmost read-only layer's handle of it if such a layer has it, before
 it is copied up and after (the read-only layers never change, and a
@@ -509,7 +511,7 @@ the top layer's own if the top alone has it; a directory made where a
 read-only layer's was taken away is another, the top's alone. A name
 the cache of names does not have is asked of the directory the walk
 stands in, by its handle, where the filesystem can (`Fs.what_in`: myfs,
-EROFS, the filesystems in memory and those the kernel makes up), not by the path from the filesystem's root. A
+EROFS, FAT32, the filesystems in memory and those the kernel makes up), not by the path from the filesystem's root. A
 listing is asked of a filesystem a batch at a time (`Fs.list`,
 `vfs.list`): `getdents64` fills a batch of records in kernel memory
 (in the buffer its CPU keeps for a path, so nothing from the heap) and

@@ -2097,6 +2097,41 @@ more thing of a held directory only where its id is its mount's,
 `native_lookup` run of the before tree gave 1835, with other work on
 the machine; it is left out.
 
+No filesystem is given a path to change any more: FAT32 numbers its
+directories and is asked by a directory's number and a name, and the
+overlay keeps the path of each directory a lower layer has a part of
+by its handle (2026-12-14). Measured against the tree before (77da76a,
+with the overlay's changes by handle in directories of the state alone
+and the directories' kept modes), the two trees
+run in turn, one boot each (`run.sh --cpus 4 --only <name>
+--myos-only`), both from a tmpfs, median ns, before → after, with the
+copies (1, 2, 4) where there are, two runs each (a third of FAT32's,
+one of whose after runs was slower in everything, `vfat_stat` too):
+`vfat_tree_walk` 847 → 702 (−17%), `vfat_tree_walk_cold` 2850 → 1226
+(−57%: a walk asks FAT32 a name at a time in the directory it found,
+not the whole path from the root); `vfat_lookup` 898, 1550, 5670 →
+734, 1533, 5780; `vfat_lookup_cold` 3430 → 2785; `vfat_create` 14300,
+39100, 100000 → 12920, 36550, 94670; `vfat_unlink` 5700, 14550, 36700
+→ 4030, 10820, 30000 (−29%, −26%, −18%); `vfat_stat` as it was (507,
+1200, 5280 → 506, 1250, 5030). The overlay: `overlay_create` 5520,
+12530, 32260 → 5310, 11850, 31590; `overlay_unlink` 2600, 5560, 14010
+→ 2485, 5290, 12980; `overlay_link` 4100, 7410, 14160 → 3800, 6330,
+12700 (−7%, −15%, −10%); `overlay_rename` 4880, 9310, 16970 → 4720,
+8560, 15890 (−3%, −8%, −6%: a change in a merged directory finds its
+path kept by the directory's handle, with no layer walked from the
+root); `overlay_lookup` 940, 639, 1819 → 935, 640, 1824;
+`overlay_tree_walk` 506 → 491; `overlay_stat` 370, 384, 411 → 358,
+376, 408; `overlay_ls_bin` 422, 439, 466 → 403, 428, 456,
+`overlay_ls_lib` 583, 610, 676 → 563, 591, 664. Paths that go through
+neither are where they were (one run each): `native_tree_walk` 414.5
+→ 411.9, `native_lookup` 390.0 → 394.6, `native_create` 3943 → 3956,
+`native_unlink` 1949 → 1975, `native_rename` 3236 → 3296. The trees
+are only compared from the same filesystem: the benchmark's disk image
+is a file in `zig-out/bench`, and each flush of the guest's disk is an
+`fdatasync` of it (0.75 ms a flush from btrfs against 0.2 ms from a
+tmpfs, counted in the guest), which made `vfat_unlink` from a tree on
+btrfs twice as slow in a first set of runs.
+
 ## Project layout
 
 | Path | Contents |

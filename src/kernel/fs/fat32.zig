@@ -1295,6 +1295,17 @@ pub const Volume = struct {
         if (out.kind == .directory and !v.validCluster(out.first_cluster)) return error.Damaged;
     }
 
+    /// The file or directory `name` (one part of a path, not "." or
+    /// "..") in the directory whose chain starts at `dir`, into `out`, as
+    /// `lookupInto` finds each part: by its directory, with no path
+    /// walked to it.
+    pub fn findIn(v: *Volume, dir: u32, name: []const u8, out: *Entry) Error!void {
+        if (name.len > MAX_NAME_UTF8) return error.NameTooLong;
+        if (!v.validCluster(dir)) return error.Damaged;
+        try v.findInto(dir, name, out);
+        if (out.kind == .directory and !v.validCluster(out.first_cluster)) return error.Damaged;
+    }
+
     // Writing (the rules are at the top of the file)
 
     /// Begin changing the volume: the clean-unmount bit cleared, and that

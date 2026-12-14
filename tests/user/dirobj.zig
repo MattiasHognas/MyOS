@@ -575,12 +575,95 @@ fn devHeld(pid: u64) void {
     }
 }
 
+/// On a FAT32 volume (`/test/dirobj <dir> fat`), whose directories are
+/// known by numbers of the volume's own, not by a place on the disk that
+/// another has once one is removed (`fatfs.zig`): a descriptor and a
+/// working directory follow a `rename` of the directory and of the one
+/// above it, into another directory too, and what is made through them is
+/// made where it is; one removed finds nothing, whether another is made
+/// at its path or takes its clusters; one renamed onto is no more and
+/// the one renamed is there.
+fn onFat() noreturn {
+    expect(mkdir(at(0, "/a")) == 0 and mkdir(at(0, "/a/d")) == 0, 300);
+    writeFile(at(0, "/a/d/f"), "data");
+    const dfd = openDir(at(0, "/a/d"));
+    expect(!lib.isError(dfd), 301);
+    expect(chdir(at(0, "/a/d")) == 0, 301);
+    expect(rename(at(0, "/a/d"), at(1, "/a/e")) == 0, 302);
+    expect(std.mem.eql(u8, getcwd(), text(0, "/a/e")), 303);
+    expect(std.mem.eql(u8, contents(dfd, "f"), "data") and std.mem.eql(u8, contents(CWD, "f"), "data"), 304);
+    expect(std.mem.eql(u8, listing(dfd), "f "), 305);
+    // Made, renamed and taken away through the descriptor: where it is.
+    const made = openAt(dfd, "made", O.WRONLY | O.CREAT);
+    expect(!lib.isError(made), 306);
+    _ = lib.close(made);
+    expect(stat(at(0, "/a/e/made")) != null, 306);
+    expect(lib.syscall6(Sys.renameat, dfd, @intFromPtr("made"), dfd, @intFromPtr("moved"), 0, 0) == 0, 307);
+    expect(stat(at(0, "/a/e/moved")) != null and stat(at(0, "/a/e/made")) == null, 307);
+    expect(lib.syscall(Sys.unlinkat, dfd, @intFromPtr("moved"), 0) == 0 and stat(at(0, "/a/e/moved")) == null, 308);
+    expect(lib.syscall(Sys.mkdirat, dfd, @intFromPtr("sub"), 0o755) == 0 and (stat(at(0, "/a/e/sub")) orelse fail(309)).mode & S.IFMT == S.IFDIR, 309);
+    expect(lib.syscall(Sys.unlinkat, dfd, @intFromPtr("sub"), abi.AT_REMOVEDIR) == 0, 309);
+    // The directory above renamed, then the directory moved to another.
+    expect(rename(at(0, "/a"), at(1, "/b")) == 0, 310);
+    expect(std.mem.eql(u8, getcwd(), text(0, "/b/e")) and std.mem.eql(u8, contents(dfd, "f"), "data"), 311);
+    expect(mkdir(at(0, "/other")) == 0 and rename(at(0, "/b/e"), at(1, "/other/e")) == 0, 312);
+    expect(std.mem.eql(u8, getcwd(), text(0, "/other/e")), 313);
+    expect((statAt(dfd, "..", 0) orelse fail(314)).ino == (stat(at(0, "/other")) orelse fail(314)).ino, 314);
+    const again = openAt(dfd, "again", O.WRONLY | O.CREAT);
+    expect(!lib.isError(again), 315);
+    _ = lib.close(again);
+    expect(stat(at(0, "/other/e/again")) != null, 315);
+    expect(chdir("/") == 0, 316);
+    _ = lib.close(dfd);
+
+    // A directory removed: nothing is made through it, not in one made at
+    // its path, and not in one made after it, which may have its
+    // clusters.
+    expect(mkdir(at(0, "/gone")) == 0, 320);
+    const gfd = openDir(at(0, "/gone"));
+    expect(!lib.isError(gfd), 320);
+    expect(rmdir(at(0, "/gone")) == 0, 321);
+    expect(openAt(gfd, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 322);
+    expect(lib.syscall(Sys.mkdirat, gfd, @intFromPtr("x"), 0o755) == lib.err(.NOENT), 322);
+    expect(mkdir(at(0, "/gone")) == 0 and mkdir(at(0, "/next")) == 0, 323);
+    expect(openAt(gfd, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 324);
+    expect(stat(at(0, "/gone/x")) == null and stat(at(0, "/next/x")) == null, 324);
+    _ = lib.close(gfd);
+    expect(rmdir(at(0, "/gone")) == 0 and rmdir(at(0, "/next")) == 0, 325);
+
+    // A directory renamed onto an empty one: that one is no more, the
+    // one renamed is there, and is made in through its descriptor.
+    expect(mkdir(at(0, "/t1")) == 0 and mkdir(at(0, "/t2")) == 0, 330);
+    const t1 = openDir(at(0, "/t1"));
+    const t2 = openDir(at(0, "/t2"));
+    expect(!lib.isError(t1) and !lib.isError(t2), 330);
+    expect(rename(at(0, "/t1"), at(1, "/t2")) == 0, 331);
+    expect(openAt(t2, "x", O.WRONLY | O.CREAT) == lib.err(.NOENT), 332);
+    const in_t1 = openAt(t1, "y", O.WRONLY | O.CREAT);
+    expect(!lib.isError(in_t1), 333);
+    _ = lib.close(in_t1);
+    expect(stat(at(0, "/t2/y")) != null and stat(at(0, "/t2/x")) == null, 333);
+    _ = lib.close(t1);
+    _ = lib.close(t2);
+    expect(unlink(at(0, "/t2/y")) == 0 and rmdir(at(0, "/t2")) == 0, 334);
+
+    expect(unlink(at(0, "/other/e/f")) == 0 and unlink(at(0, "/other/e/again")) == 0, 340);
+    expect(rmdir(at(0, "/other/e")) == 0 and rmdir(at(0, "/other")) == 0 and rmdir(at(0, "/b")) == 0, 341);
+    expect(rmdir(at(0, "")) == 0, 342);
+    lib.exit(0);
+}
+
 pub fn main() noreturn {
     const args = lib.argv();
     if (args.len > 2 and std.mem.eql(u8, std.mem.span(args[1]), "locked")) lockedTries(args[2]);
     const where: []const u8 = if (args.len > 1) std.mem.span(args[1]) else "/tmp";
     const pid = lib.syscall(Sys.getpid, 0, 0, 0);
     base = std.fmt.bufPrint(&base_buf, "{s}/dirobj-{d}", .{ where, pid }) catch unreachable;
+    if (args.len > 2 and std.mem.eql(u8, std.mem.span(args[2]), "fat")) {
+        expect(mkdir(at(0, "")) == 0, 2);
+        main_pid = pid;
+        onFat();
+    }
 
     expect(mkdir(at(0, "")) == 0, 2);
     main_pid = pid; // (what is in the directory is this run's from now)
@@ -761,21 +844,19 @@ pub fn main() noreturn {
 
     // `..` from a removed directory is the one it was in, as Linux's
     // `d_parent`: removed too, with another made at its path, nothing is
-    // found through it, and the one above that is there. (Where the
-    // filesystem's handles of directories last: not the overlay over the
-    // image in memory, `/mnt`, whose directories go by their text.)
-    if (!std.mem.eql(u8, where, "/mnt")) {
-        expect(mkdir(at(0, "/p")) == 0 and mkdir(at(0, "/p/c")) == 0, 170);
-        const pc = openDir(at(0, "/p/c"));
-        expect(!lib.isError(pc), 170);
-        expect(statAt(pc, "..", 0) != null, 171);
-        expect(rmdir(at(0, "/p/c")) == 0 and rmdir(at(0, "/p")) == 0 and mkdir(at(0, "/p")) == 0, 172);
-        writeFile(at(0, "/p/x"), "x");
-        expect(statAt(pc, "../x", 0) == null, 173);
-        expect(statAt(pc, "../../p/x", 0) != null, 174);
-        _ = lib.close(pc);
-        expect(unlink(at(0, "/p/x")) == 0 and rmdir(at(0, "/p")) == 0, 175);
-    }
+    // found through it, and the one above that is there. (On the overlay
+    // over the image in memory, `/mnt`, too: the archive's directories
+    // have handles that last, and so the overlay's.)
+    expect(mkdir(at(0, "/p")) == 0 and mkdir(at(0, "/p/c")) == 0, 170);
+    const pc = openDir(at(0, "/p/c"));
+    expect(!lib.isError(pc), 170);
+    expect(statAt(pc, "..", 0) != null, 171);
+    expect(rmdir(at(0, "/p/c")) == 0 and rmdir(at(0, "/p")) == 0 and mkdir(at(0, "/p")) == 0, 172);
+    writeFile(at(0, "/p/x"), "x");
+    expect(statAt(pc, "../x", 0) == null, 173);
+    expect(statAt(pc, "../../p/x", 0) != null, 174);
+    _ = lib.close(pc);
+    expect(unlink(at(0, "/p/x")) == 0 and rmdir(at(0, "/p")) == 0, 175);
 
     // `/proc/self/fd/<n>` of a pipe: the pipe itself, either end.
     var fds: [2]i32 = undefined;

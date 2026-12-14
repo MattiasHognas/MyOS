@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A file is an object, not its path (FS-52, FS-112, FS-122, FS-113)
+- A file is an object, not its path (FS-52, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-105, FS-56, FS-57, FS-130)
 - Linux's credentials, whole and enforced (VIEW-23, VIEW-24)
 - A mount table for each view (VIEW-28, VIEW-31, VIEW-13)
@@ -292,8 +292,13 @@ Next free id: FS-135
     process's by its ID), a name is found in a directory by its handle,
     and a held one of theirs is a node of the tree too; a process's
     directory held past its end finds nothing (`ENOENT`, a listing of it
-    too). The rest is split into tasks, each a pull request of its own
-    that leaves every test passing: FS-112, FS-122 and FS-113.
+    too). No filesystem is given a path to change: FAT32 numbers its
+    directories, the overlay keeps the path of a directory a read-only
+    layer has a part of by its handle and asks its top by the handle of
+    one of the top alone, and the VFS no longer looks at a name's
+    directory by the path again ([decisions](decisions.md)). The rest
+    is split into tasks, each a pull request of its own that leaves
+    every test passing: FS-122 and FS-113.
   - *Done when*: no call asks a filesystem by a path after its walk,
     the names' benchmarks are measured before and after,
     and a `stat` of a name in the working directory or through a
@@ -302,36 +307,17 @@ Next free id: FS-135
     above it looked up again, and a path relative to the working
     directory takes the process's `files_lock` to read which it is:
     `syscall.zig`, `plainFromUser`).
-- [ ] **FS-112 `vfs.Name.path` goes; the overlay and FAT32 are asked
-  by a handle**: FAT32 is given the path and walks it (a FAT directory's
-  handle is a place on the disk, used again; it needs numbers of its own
-  for its open directories), and the overlay reads its lower layers and
-  looks a name up in its top by it (`overlay.zig` `sameDir`,
-  `vfs.nameIn`: one more lookup in the top a change; and the handle of
-  a directory of the top is found by asking the layers below by the
-  path, `lasting`: one look that fails at the first name for a
-  directory the top alone has, a walk over the layers for one merged
-  with a lower layer's). Until the overlay is asked by a directory's
-  handle and a name, and keeps for a directory of its top which layers
-  are merged with it, `vfs.Name.path` goes. With it goes the VFS's own
-  look by the path at the directory of a name when a change began in
-  the mount since the walk (`dirNow`), and an overlay over the archive
-  in memory (which has no handles). Where: `fatfs.zig`,
-  `overlay.zig`, `vfs.zig` (`nameIn`, `Name.path`, `dirNow`). *Done
-  when*: `vfs.Name.path` is gone, FAT32 and the overlay are asked by a
-  directory's handle and a name, and the overlay keeps which layers are
-  merged with a directory of its top.
 - [ ] **FS-122 A walk from a held directory copies no text**: a walk
   from a held directory starts at its object, but still makes the whole
   path's text, the directory's and the names after it
   (`syscall.Path.fromHeld`, `vfs.normalize`), and the held directory
   keeps a text, rebuilt from the tree with each move of a directory
   above it, for that. The text is still what the calls after the walk
-  ask a filesystem by (`vfs.Name.path`), what a mount point is found by
-  and what a view is asked about. Once the calls after the walk go by
-  the handle, the text is copied only where a view or a mount point asks
+  that only read ask a filesystem by (`Fs.what`, `lookup`, `meta_of`),
+  what a mount point is found by and what a view is asked about. Once
+  those calls go by the handle, the text is copied only where a view or a mount point asks
   for it, and a held directory of the tree keeps none (`getcwd` and
-  `/proc` make it already: `dirs.pathOf`). *Needs* FS-112. Where:
+  `/proc` make it already: `dirs.pathOf`). Where:
   `syscall.zig` (`Path.fromHeld`), `vfs.zig` (`normalize`, the walk),
   `dirs.zig`. *Done when*: a walk from a held directory copies no text
   where no view or mount point asks, and a held directory of the tree
@@ -339,7 +325,7 @@ Next free id: FS-135
 - [ ] **FS-113 The overlay's record of an open file and inotify's
   watches go by the object**: the overlay's record of an open file
   (`Follow`) and inotify's watches go by the path today; they go by the
-  object. *Needs* FS-112. Where: `overlay.zig` (`Follow`), `inotify.zig`.
+  object. Where: `overlay.zig` (`Follow`), `inotify.zig`.
   *Done when*: the overlay's record and inotify's watches go by the
   object.
 - [ ] **FS-1 Writing a large file as fast as Linux's ext4**: `native_seq_write`
@@ -380,9 +366,10 @@ Next free id: FS-135
   the handle of the directory the caller found (`vfs.Name.dir`, which
   is the top's own where the top alone has the directory) and a name in
   it, and hand that on to the top's change.
-  - 2026-12-13: done for a directory of the top alone (`overlay.aloneDir`:
-    a file made, renamed, linked, taken away or given metadata there asks
-    the top by the handle, and no layer by the path), measured in the
+  - 2026-12-13: done for a directory of the top alone (since FS-112,
+    `overlay.spotOf`: what is made, renamed, linked, taken away or given
+    metadata there asks the top by the handle, and no layer by the
+    path), measured in the
     benchmark ([development](development.md): `overlay_rename`,
     `overlay_link` and `overlay_unlink` 0.8 times what they were). Left:
     a directory merged with a lower layer's is asked by the path as
@@ -565,7 +552,8 @@ Next free id: FS-135
 - [ ] **FS-128 A change in a directory of the top alone without the
   overlay's lock**: every change through the overlay takes its change
   lock (`Overlay.lock`), the ones that go by a directory of the top alone
-  too (`overlay.aloneDir`), though they look at nothing a lower layer
+  too (a name in a directory the overlay knows by the top's own handle,
+  `overlay.spotOf`), though they look at nothing a lower layer
   has, and the top's own change says `error.Stale` if the name is not
   what the caller found. With 4 copies `overlay_create` is 32 µs
   against `native_create`'s 21 and `overlay_rename` 17 µs against
@@ -576,6 +564,19 @@ Next free id: FS-135
   directory or a directory). *Done when*: the benchmark's `overlay_*`
   changes with 4 copies are within 1.2 times the `native_*` ones, and a
   host test runs changes by the handle and by the path at once.
+- [ ] **FS-132 The VFS's look by the path for a filesystem without
+  handles goes**: every filesystem that can be changed by a name goes
+  by directories now (`Fs.root`), and the VFS refuses a change of a
+  name of one that does not (`error.ReadOnly`), but it still keeps the
+  checks it made for one that went by the path: the name looked at
+  again before what is changed of its file by its node (`stillFound`,
+  `namedStill`, `truncateWalked`, `attrsSeen`'s change count,
+  `OfObject.beginSeen`). Those filesystems are the ones that cannot be
+  changed (the archive in memory, EROFS), where nothing is changed of a
+  file either: the branches can go, with a test that such a file is
+  refused at once. Where: `vfs.zig`. *Done when*: no branch of the VFS
+  is for a filesystem with `Fs.root` 0 that can be changed, and the
+  tests pass.
 - [ ] **FS-120 `execve` runs what its walk found**: `execve` walks its
   path, and then `proc.execve` walks it again by the text it came to
   (`process.zig`, `vfs.lookupWalked` of its own walk), so a directory

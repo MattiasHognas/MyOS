@@ -34,6 +34,23 @@
 //! clusters until it is let go; a crash meanwhile leaves them lost
 //! (`fsck.fat` frees them), as FAT has no list of such files.
 //!
+//! **Handles.** FAT has no inode numbers, and the place of an entry or a
+//! cluster is another's once it is freed; so the VFS is given numbers of
+//! the volume's own (`DirNumbers`): each directory a number when its
+//! handle is first asked for, kept for as long as it is there (a rename
+//! keeps its first cluster, and so its number) and never given again
+//! while the volume is mounted; and each file the place of its entry with
+//! how many times a file's entry there was taken away. So a directory's
+//! handle lasts (`vfs.Fs.dirs_last`): a held one follows a `rename`, the
+//! cache of names keeps its names by it, and a change is given the
+//! directory's number and the name in it (`vfs.Name`), found by its first
+//! cluster with no path walked (`entryOf`), in a directory that may have
+//! been renamed since the caller found it; one removed since is
+//! `error.NotFound`, and a name that is not what the caller found there
+//! `error.Stale`. A name is looked up by the directory's number too
+//! (`whatIn`). The calls that only read still go by the path
+//! (`lookupCached`).
+//!
 //! **Writing** (delayed allocation, as on myfs: `myfsfs.zig`). `write`
 //! copies into the file's pages in the cache only and keeps the clusters
 //! the file will grow by (`keepRoom`: `ENOSPC` to the call that fills the
@@ -125,8 +142,111 @@ const Volume = struct {
     unmounting: bool = false,
     /// Its owner, group and the masks of its modes: the mount's options.
     owners: fat32.Owners = .{},
+    /// The numbers its directories are known by (`DirNumbers`).
+    dirs: DirNumbers = .{},
     vol: fat32.Volume,
 };
+
+/// The handle of a volume's own directory (`vfs.Fs.root`), and where the
+/// numbers of its directories begin: above every place of an entry (a
+/// file's handle, `fat32.Entry.location`, counted in entries of 32 bytes
+/// from the volume's start, below 2^39 on the largest volume FAT32 has,
+/// 2^28 clusters of 64 KiB), and below 2^40, where the VFS keeps a
+/// directory's names by its handle (`vfs.dirId`).
+pub const ROOT: u64 = 1 << 39;
+
+/// The numbers a volume's directories are known by to the VFS (their
+/// handles, `vfs.Fs.dirs_last`). A directory's place on the disk is its
+/// first cluster, which a rename keeps, but which another directory or a
+/// file may have once it is removed; so each directory is given a number
+/// of its own when its handle is first asked for (`numberOf`), counted
+/// up from `ROOT` and never given again while the volume is mounted, and
+/// kept beside its first cluster until the directory is removed
+/// (`forgetDir`) or the volume is unmounted. A number with no cluster
+/// names nothing (a directory removed): a change given it finds nothing
+/// there (`error.NotFound`, as Linux says of a name in a directory
+/// removed). Some 40 bytes a directory looked at, no more directories
+/// than the volume holds.
+///
+/// A file's handle is the place of its entry (`fat32.Entry.location`),
+/// which a file made after it was taken away may have: so with it, above
+/// `PLACE_BITS`, how many times a file's entry there was taken away while
+/// the volume is mounted (`reused`, `placeGone`), so that a handle is
+/// never another file's. A file renamed has another place, and another
+/// handle. Some 24 bytes a place a file was taken away from, no more
+/// places than the volume's directories have. Under the volume's lock.
+const DirNumbers = struct {
+    by_cluster: std.AutoHashMapUnmanaged(u32, u64) = .empty,
+    by_number: std.AutoHashMapUnmanaged(u64, u32) = .empty,
+    next: u64 = ROOT + 1,
+    reused: std.AutoHashMapUnmanaged(u64, u24) = .empty,
+
+    fn deinit(d: *DirNumbers) void {
+        d.by_cluster.deinit(heap.allocator);
+        d.by_number.deinit(heap.allocator);
+        d.reused.deinit(heap.allocator);
+    }
+};
+
+/// Where a file's handle keeps how often its place was reused.
+const PLACE_BITS = 40;
+
+/// The handle of the file whose entry is at `location` now (`v` locked).
+fn fileHandle(v: *Volume, location: u64) u64 {
+    const n: u64 = v.dirs.reused.get(location) orelse 0;
+    return location | n << PLACE_BITS;
+}
+
+/// The file's entry at `location` is taken away (`v` locked): a file's
+/// handle of that place is never good again. The room for it was made
+/// before anything was changed (`placesRoom`).
+fn placeGone(v: *Volume, location: u64) void {
+    const r = v.dirs.reused.getOrPutAssumeCapacity(location);
+    r.value_ptr.* = if (r.found_existing) r.value_ptr.* +% 1 else 1;
+}
+
+/// Room for `n` places taken away (`placeGone`), before a change takes
+/// them away (`v` locked).
+fn placesRoom(v: *Volume, n: u32) vfs.Error!void {
+    v.dirs.reused.ensureUnusedCapacity(heap.allocator, n) catch return error.NoSpace;
+}
+
+/// The number of the directory whose chain starts at `cluster` (`v`
+/// locked), given now if it has none; null without memory.
+fn numberOf(v: *Volume, cluster: u32) ?u64 {
+    if (cluster == v.vol.root_cluster) return ROOT;
+    const d = &v.dirs;
+    if (d.by_cluster.get(cluster)) |n| return n;
+    d.by_cluster.ensureUnusedCapacity(heap.allocator, 1) catch return null;
+    d.by_number.ensureUnusedCapacity(heap.allocator, 1) catch return null;
+    const n = d.next;
+    d.next += 1;
+    d.by_cluster.putAssumeCapacity(cluster, n);
+    d.by_number.putAssumeCapacity(n, cluster);
+    return n;
+}
+
+/// The first cluster of the directory numbered `number` (`v` locked);
+/// null if it has been removed, or the number is no directory's.
+fn clusterOf(v: *Volume, number: u64) ?u32 {
+    if (number == ROOT) return v.vol.root_cluster;
+    return v.dirs.by_number.get(number);
+}
+
+/// The directory whose chain started at `cluster` is removed (`v`
+/// locked): its number names nothing from now on, and the cluster, which
+/// may be another's next, has none.
+fn forgetDir(v: *Volume, cluster: u32) void {
+    const kv = v.dirs.by_cluster.fetchRemove(cluster) orelse return;
+    _ = v.dirs.by_number.remove(kv.value);
+}
+
+/// The handle of what `e` is (`v` locked): a file's is its entry's place,
+/// a directory's its number (`numberOf`); 0 without memory for one.
+fn handleOf(v: *Volume, e: *const fat32.Entry) u64 {
+    if (e.kind == .file) return fileHandle(v, e.location);
+    return numberOf(v, e.first_cluster) orelse 0;
+}
 
 /// A file of a volume: one for every file nodes hold.
 const File = struct {
@@ -235,6 +355,7 @@ fn open(dev: *const blk.Device, name: []const u8, read_only: bool) MountError!*b
     v.reserved = 0;
     v.unmounting = false;
     v.owners = next_owners;
+    v.dirs = .{};
     v.names.init();
     errdefer v.names.deinit();
     v.next = null;
@@ -316,6 +437,7 @@ fn destroy(m: *blockfs.Mounted) void {
         }
     }
     v.vol.deinit();
+    v.dirs.deinit();
     v.common.lock.unlock();
     v.names.deinit();
     pagecache.closeDevice(v.cached.obj);
@@ -335,8 +457,12 @@ fn fsOf(m: *blockfs.Mounted) vfs.Fs {
         .busy = blockfs.busy,
         .statfs = statfs,
         .what = what,
+        .what_in = whatIn,
         .node_of = nodeOf,
         .fold_case = true,
+        // By directories, numbered (`DirNumbers`).
+        .root = ROOT,
+        .dirs_last = true,
     };
     if (!v.read_only) {
         fs.create = create;
@@ -660,8 +786,8 @@ fn lookup(ctx: *anyopaque, path: []const u8) ?vfs.Node {
 }
 
 /// `vfs.Fs.what`: a file or a directory, or nothing (FAT has no links,
-/// FIFOs or devices). A file's handle is its short entry's place
-/// (`Entry.location`), which stays while it has the name.
+/// FIFOs or devices), with its handle (`handleOf`: a file's place, a
+/// directory's number).
 fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
     const v = volumeOf(ctx);
     v.common.lock.lock();
@@ -673,18 +799,49 @@ fn what(ctx: *anyopaque, path: []const u8, out: *vfs.What, _: []u8) void {
         if (err == error.NotFound or err == error.NotDirectory) out.kind = .none;
         return;
     };
-    out.kind = if (e.kind == .directory) .directory else .file;
-    if (e.kind == .file) out.handle = e.location;
+    told(v, &e, out);
 }
 
-/// `vfs.Fs.node_of`: the node of the file whose entry is at `location`:
-/// the file listed for it (open, or written and not yet committed: its
-/// size and cluster are newer than the entry's), else the entry read
-/// again, with no scan of the directory.
-fn nodeOf(ctx: *anyopaque, location: u64, _: []const u8) ?vfs.Node {
+/// `vfs.Fs.what_in`: `what` of `name` in the directory numbered `dir`,
+/// found by its first cluster with no path walked to it; nothing in a
+/// directory removed.
+fn whatIn(ctx: *anyopaque, dir: u64, name: []const u8, out: *vfs.What, _: []u8) void {
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
+    out.* = .{};
+    const cluster = clusterOf(v, dir) orelse {
+        out.kind = .none;
+        return;
+    };
+    var e: fat32.Entry = undefined;
+    v.vol.findIn(cluster, name, &e) catch |err| {
+        if (err == error.NotFound or err == error.NotDirectory) out.kind = .none;
+        return;
+    };
+    told(v, &e, out);
+}
+
+/// What `what` says of the entry `e` (`v` locked); `unknown` without
+/// memory for a directory's number, which is not kept.
+fn told(v: *Volume, e: *const fat32.Entry, out: *vfs.What) void {
+    const handle = handleOf(v, e);
+    if (handle == 0) return;
+    out.* = .{ .kind = if (e.kind == .directory) .directory else .file, .handle = handle };
+}
+
+/// `vfs.Fs.node_of`: the node of the file whose handle is `handle`: of
+/// the place its entry is at (`fileHandle`), if no file's entry was taken
+/// away from there since; the file listed for that place (open, or
+/// written and not yet committed: its size and cluster are newer than
+/// the entry's), else the entry read again, with no scan of the
+/// directory.
+fn nodeOf(ctx: *anyopaque, handle: u64, _: []const u8) ?vfs.Node {
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
+    const location = handle & ((1 << PLACE_BITS) - 1);
+    if (location >= ROOT or fileHandle(v, location) != handle) return null;
     return nodeAt(v, location);
 }
 
@@ -743,23 +900,56 @@ fn ownerOf(ctx: *anyopaque, path: []const u8) ?[2]u32 {
     return .{ v.owners.uid, v.owners.gid };
 }
 
-fn make(ctx: *anyopaque, path: []const u8, kind: fat32.Kind, out: *fat32.Entry) vfs.Error!*Volume {
-    const v = volumeOf(ctx);
+// A change is given the name it is of as its directory's number and the
+// name there (`vfs.Name`): no path is walked for it. A directory removed
+// since the caller found it is `error.NotFound`, as Linux says of a name
+// in a directory removed; what the caller found at the name (`Name.was`)
+// is looked at in the change itself, under the volume's lock.
+
+/// The directory numbered `dir` as `fat32.zig` is given one (`v`
+/// locked): `error.NotFound` if it has been removed.
+fn dirEntry(v: *Volume, dir: u64, out: *fat32.Entry) vfs.ChangeError!void {
+    const cluster = clusterOf(v, dir) orelse return error.NotFound;
+    if (cluster == v.vol.root_cluster) return v.vol.rootInto(out);
+    out.* = .{ .kind = .directory, .name = "", .first_cluster = cluster, .size = 0, .attributes = fat32.ATTR.DIRECTORY, .mtime = 0, .ctime = 0, .atime = 0, .location = 0 };
+}
+
+/// What `at` names (`v` locked), into `out` (its name in the volume's
+/// buffer): the volume's own directory for an empty name. What the caller
+/// found there (`Name.was`), if it found something, else `error.Stale`;
+/// with nothing expected, `error.NotFound` for nothing there. "." and
+/// "..", which a FAT directory has entries for, are no name of anything
+/// to change (`error.Invalid`, as `fat32.Volume.parentOf` said).
+fn entryOf(v: *Volume, at: *const vfs.Name, out: *fat32.Entry) vfs.ChangeError!void {
+    if (at.name.len == 0) {
+        v.vol.rootInto(out);
+        return;
+    }
+    if (std.mem.eql(u8, at.name, ".") or std.mem.eql(u8, at.name, "..")) return error.Invalid;
     var dir: fat32.Entry = undefined;
-    const name = v.vol.parentOf(path, &dir) catch |e| return toVfs(v, e);
+    try dirEntry(v, at.dir, &dir);
+    v.vol.findIn(dir.first_cluster, at.name, out) catch |err| {
+        if (err == error.NotFound and at.was != 0) return error.Stale;
+        return toVfs(v, err);
+    };
+    if (at.was != 0 and handleOf(v, out) != at.was) return error.Stale;
+}
+
+/// A file or a directory made at `at` (`v` locked), its entry into `out`.
+fn make(v: *Volume, at: *const vfs.Name, kind: fat32.Kind, out: *fat32.Entry) vfs.ChangeError!void {
+    var dir: fat32.Entry = undefined;
+    try dirEntry(v, at.dir, &dir);
     setNow(v);
-    v.vol.create(&dir, name, kind, out) catch |e| return toVfs(v, e);
+    v.vol.create(&dir, at.name, kind, out) catch |e| return toVfs(v, e);
     noteChange(v);
-    return v;
 }
 
 fn create(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!vfs.Node {
-    const path = at.path;
-    const m = blockfs.mountedOf(ctx);
-    m.lock.lock();
-    defer m.lock.unlock();
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
-    const v = try make(ctx, path, .file, &e);
+    try make(v, at, .file, &e);
     return nodeFor(v, &e) orelse error.NoSpace;
 }
 
@@ -769,12 +959,11 @@ fn mkdir(ctx: *anyopaque, at: *const vfs.Name, mode: u16, uid: u32, gid: u32) vf
     _ = mode;
     _ = uid;
     _ = gid;
-    const path = at.path;
-    const m = blockfs.mountedOf(ctx);
-    m.lock.lock();
-    defer m.lock.unlock();
+    const v = volumeOf(ctx);
+    v.common.lock.lock();
+    defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
-    _ = try make(ctx, path, .directory, &e);
+    try make(v, at, .directory, &e);
 }
 
 /// The file at `location`, whose name is gone: held, it keeps its
@@ -821,55 +1010,69 @@ fn nameGone(v: *Volume, location: u64, first_cluster: u32) vfs.Error!void {
 }
 
 fn unlink(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
-    const path = at.path;
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
-    v.vol.lookupInto(path, &e) catch |err| return toVfs(v, err);
+    try entryOf(v, at, &e);
+    try placesRoom(v, 1);
     setNow(v);
     v.vol.removeFile(&e, false) catch |err| return toVfs(v, err);
+    placeGone(v, e.location);
     noteChange(v);
     return nameGone(v, e.location, e.first_cluster);
 }
 
 fn rmdir(ctx: *anyopaque, at: *const vfs.Name) vfs.ChangeError!void {
-    const path = at.path;
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
-    v.vol.lookupInto(path, &e) catch |err| return toVfs(v, err);
+    try entryOf(v, at, &e);
     setNow(v);
     v.vol.removeDir(&e) catch |err| return toVfs(v, err);
+    forgetDir(v, e.first_cluster);
     noteChange(v);
 }
 
 /// Not atomic on FAT: the new name is written before the old one goes
-/// (`fat32.zig`, rule 5).
+/// (`fat32.zig`, rule 5). A file renamed has another place, and so
+/// another handle; a directory keeps its number.
 fn rename(ctx: *anyopaque, old_at: *const vfs.Name, new_at: *const vfs.Name) vfs.ChangeError!void {
-    const old = old_at.path;
-    const new = new_at.path;
     const v = volumeOf(ctx);
-    writeBackNamed(v, old);
+    writeBackAt(v, old_at);
     v.common.lock.lock();
     defer v.common.lock.unlock();
     setNow(v);
+    var to: fat32.Entry = undefined;
+    try dirEntry(v, new_at.dir, &to);
+    // (What the caller found at the new name, if anything, is what is
+    // replaced: else `error.Stale`. Looked at first: a lookup leaves its
+    // name in the volume's buffer, as `src`'s.)
+    if (new_at.was != 0) {
+        var there: fat32.Entry = undefined;
+        try entryOf(v, new_at, &there);
+    }
     var src: fat32.Entry = undefined;
-    v.vol.lookupInto(old, &src) catch |e| return toVfs(v, e);
+    try entryOf(v, old_at, &src);
     // What is written of a file held reaches its entry first, so that the
     // entry that names it next says the same.
     const moving = listed(v, src.location);
     if (moving) |f| {
         v.names.changed();
         v.vol.commitFile(&f.f) catch |e| return toVfs(v, e);
-        v.vol.lookupInto(old, &src) catch |e| return toVfs(v, e);
+        try entryOf(v, old_at, &src);
     }
-    var to: fat32.Entry = undefined;
-    const name = v.vol.parentOf(new, &to) catch |e| return toVfs(v, e);
+    try placesRoom(v, 2);
     var r: fat32.Volume.Renamed = undefined;
-    v.vol.rename(&src, &to, name, &r) catch |e| return toVfs(v, e);
+    v.vol.rename(&src, &to, new_at.name, &r) catch |e| return toVfs(v, e);
     noteChange(v);
+    if (r.location != src.location and src.kind == .file) placeGone(v, src.location);
+    if (r.replaced_location != 0) {
+        placeGone(v, r.replaced_location);
+        // (An empty directory replaced is removed.)
+        forgetDir(v, r.replaced_first);
+    }
     // A file held and replaced keeps its own size and clusters, not those
     // its entry has now.
     // Its name is gone as by `unlink` (its pages, its room, its clusters
@@ -905,12 +1108,11 @@ fn setOwner(ctx: *anyopaque, _: *const vfs.Name, uid: ?u32, gid: ?u32, _: bool) 
 }
 
 fn setMode(ctx: *anyopaque, at: *const vfs.Name, mode: u16) vfs.ChangeError!void {
-    const path = at.path;
     const v = volumeOf(ctx);
     v.common.lock.lock();
     defer v.common.lock.unlock();
     var e: fat32.Entry = undefined;
-    v.vol.lookupInto(path, &e) catch |err| return toVfs(v, err);
+    try entryOf(v, at, &e);
     if (e.kind == .directory) {
         _ = try attributesFor(v, e.attributes, mode);
         return; // a directory's are always rwxr-xr-x
@@ -1219,15 +1421,15 @@ fn writeBackAll(v: *Volume) bool {
     }
 }
 
-/// What was written to the file `path` names, written into the volume
-/// now (`v` not locked): before a rename, whose entries say what the
-/// volume has (rule 5).
-fn writeBackNamed(v: *Volume, path: []const u8) void {
+/// What was written to the file `at` names, written into the volume now
+/// (`v` not locked): before a rename, whose entries say what the volume
+/// has (rule 5).
+fn writeBackAt(v: *Volume, at: *const vfs.Name) void {
     const fo = blk: {
         v.common.lock.lock();
         defer v.common.lock.unlock();
         var e: fat32.Entry = undefined;
-        v.vol.lookupInto(path, &e) catch return;
+        entryOf(v, at, &e) catch return;
         const f = listed(v, e.location) orelse return;
         const fo = f.object orelse return;
         if (fo.obj.unwritten.load(.acquire) == 0) return;

@@ -403,6 +403,12 @@ pub const Index = struct {
         return &x.names[i];
     }
 
+    /// Where `n`, one of `get`'s records, is in the index: the same for
+    /// as long as the index is there.
+    pub fn indexOf(x: *const Index, n: *const Name) usize {
+        return (@intFromPtr(n) - @intFromPtr(x.names.ptr)) / @sizeOf(Name);
+    }
+
     /// `scanFile` from the index.
     pub fn file(x: *const Index, path: []const u8) ?Entry {
         const n = x.get(path) orelse return null;

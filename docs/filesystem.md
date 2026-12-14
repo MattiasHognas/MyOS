@@ -1006,13 +1006,19 @@ the state's own handle: no layer below has a part of it, now or after)
 goes by that handle, as on myfs mounted alone: what is at the name is
 asked of the state in that directory (`Fs.what_in`), and the state is
 changed by the directory and the name the caller found, with no path
-walked on any layer (`aloneDir`). So for a file made, renamed, linked,
-taken away or given a mode, an owner or times there; the directory is
-the one the caller found, wherever it was renamed to meanwhile. A
-directory made, removed or renamed goes by the path all the same, since
-it changes which layers apply below it, which is kept by the path; so
-does anything in a directory merged with the image's, whose lower layers
-are read by the path.
+walked on any layer (`spotOf`, `findAt`). So for everything there: a
+file or a directory made, renamed, linked or taken away, or given a
+mode, an owner or times; the directory is the one the caller found,
+wherever it was renamed to meanwhile. A directory made, removed or
+renamed there lets go of all that is kept of which layers apply
+(`Memo`), whose paths are not known for it. A change in a directory
+merged with the image's finds the directory's path by its handle: the
+overlay keeps it with the handle it gave (`Kept`), the same for as
+long as the directory is there, since such a directory is never
+renamed. No change is given a path (`vfs.Name`): a directory moved
+below itself, which the overlay cannot see in a directory it knows by
+the handle alone, the VFS refuses with `EINVAL` before it asks any
+filesystem, as Linux does.
 
 **`rename`.** A directory the image has, or has a part of, fails with
 `EXDEV`, as overlayfs's does by default (`mv` copies and removes), and
