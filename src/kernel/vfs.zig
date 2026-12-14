@@ -56,8 +56,11 @@
 //! through); where they are not, or none are kept, the walk asks the
 //! filesystem (`attrsIn`: by the directory's handle if it has one,
 //! `Fs.meta_at`, else by its path) and keeps the answer. Nothing is kept
-//! of a filesystem whose names are not kept (`Fs.uncached`), nor for the
-//! directory a `..` leads to (`Above`). What the walk read of the
+//! of a filesystem whose names are not kept (`Fs.uncached`). The
+//! directory a `..` leads to (`Above`), which a walk comes to by no name
+//! either, has an entry in the cache of names like any other, under the
+//! directory above it: the walk looks there for its words, and keeps
+//! there what it asked (`aboveWords`, `From.under`). What the walk read of the
 //! directory the last name is in goes out with its answer, the two
 //! words with their stamp (`Walked.dir_attrs`, `Walk.atLast`): the call
 //! that makes or removes that name is checked by them while the count
@@ -3729,7 +3732,8 @@ const Walk = struct {
     /// filesystem says kept: with the directory's entry, which is under
     /// `last_parent` (`ask_kept`), or, where the walk came to it by no
     /// name it found in the cache, in the cell of its mount or of the
-    /// held directory, if it is one of those (`ask`).
+    /// held directory, or with the entry of the directory a `..` led
+    /// to, if it is one of those (`ask`).
     search: enum(u8) { ask, ask_kept, yes, no } = .ask,
     /// With `search` `.yes`: the two words that said so (`dirattrs.word`,
     /// `dirattrs.owners`), which were right when they were read: the
@@ -4063,12 +4067,41 @@ fn cellOf(st: *const Walk, s: *const Slot, dir: []const u8, from: ?*const From) 
     return if (f.id != 0 and f.id == st.parent and f.handle == st.w.handle) f.attrs else null;
 }
 
+/// For `searchable`: the start of the walk `st` (`from`), if it is the
+/// directory a `..` led to and the walk stands in it, in the mount in
+/// `s`: one the walk came to by no name, which has an entry in the cache
+/// of names all the same, under the directory above it (`From.under`) by
+/// the last name of its path. Null for any other. (Told as `cellOf`
+/// tells a held directory.)
+fn aboveOf(st: *const Walk, s: *const Slot, from: ?*const From) ?*const From {
+    if (st.search != .ask or s.mount.fs.uncached) return null;
+    const f = from orelse return null;
+    return if (f.under != 0 and f.id == st.parent and f.handle == st.w.handle) f else null;
+}
+
+/// For `searchable`: the words kept with the entry of the directory a
+/// `..` led to (`aboveOf`), whose path is `dir`, if they are right now:
+/// one look in the cache, as a walk that came to the directory by its
+/// name would have made. The entry is that directory's if it has its id
+/// and its handle, whatever the text says (an id is made of the handle,
+/// `dirId`): one that is not, or none, and the filesystem is asked, as
+/// for a directory nothing is kept of.
+noinline fn aboveWords(st: *const Walk, s: *const Slot, dir: []const u8, from: ?*const From) ?dirattrs.Words {
+    const f = aboveOf(st, s, from) orelse return null;
+    if (st.mode != .cached) return null;
+    const nc = names orelse return null;
+    const info = nc.find(nc.ctx, f.under, lastName(dir), s.mount.fs.fold_case, &.{}) orelse return null;
+    if (info.kind != .directory or info.id != f.id or info.handle != f.handle) return null;
+    if (dirattrs.current(info.attrs, info.owners) == null) return null;
+    return .{ .w = info.attrs, .o = info.owners };
+}
+
 /// For `searchable`: what the directory's cell (`cellOf`) says, if it
-/// has one that is right; a yes with the words that say it
+/// has one that is right, or its entry in the cache of names where a
+/// `..` led to it (`aboveWords`); a yes with the words that say it
 /// (`Walk.dir_attrs`).
 noinline fn cellSays(st: *Walk, s: *const Slot, dir: []const u8, from: ?*const From) enum(u8) { ask, yes, no } {
-    const c = cellOf(st, s, dir, from) orelse return .ask;
-    const x = c.words() orelse return .ask;
+    const x = (if (cellOf(st, s, dir, from)) |c| c.words() else aboveWords(st, s, dir, from)) orelse return .ask;
     const a = dirattrs.of(x.w, x.o);
     if (!checks.?.may_search(.{ .mode = a.mode, .uid = a.uid, .gid = a.gid })) return .no;
     // (As `searchable` when it has asked.)
@@ -4087,8 +4120,12 @@ noinline fn cellSays(st: *Walk, s: *const Slot, dir: []const u8, from: ?*const F
 /// the walk went into it; or in its cell (`cellOf`), a held directory's
 /// only what its handle answered (`by_handle`) or its path while that
 /// was its path: no directory renamed or removed since the path was
-/// read (`From.seen`), and none being so now (`dirs.steady`). And with
-/// the walk (`Walk.dir_attrs`), for the call it is made for.
+/// read (`From.seen`), and none being so now (`dirs.steady`). The
+/// directory a `..` led to (`aboveOf`) has its entry too, under the
+/// directory above it, and what was asked is kept there on the same
+/// terms as in a held directory's cell (the cache keeps it only with an
+/// entry that has the handle asked). And with the walk
+/// (`Walk.dir_attrs`), for the call it is made for.
 noinline fn keepAttrs(st: *Walk, s: *Slot, dir: []const u8, from: ?*const From, a: *const Attrs, stamp: u64, by_handle: bool) void {
     const w = dirattrs.word(a.mode, stamp);
     const o = dirattrs.owners(a.uid, a.gid);
@@ -4103,9 +4140,15 @@ noinline fn keepAttrs(st: *Walk, s: *Slot, dir: []const u8, from: ?*const From, 
         if (own) c.write(w, o);
         return;
     }
-    if (st.search != .ask_kept or st.mode != .cached) return;
+    var under = st.last_parent;
+    if (st.search != .ask_kept) {
+        const f = aboveOf(st, s, from) orelse return;
+        if (!by_handle and !dirs.steady(f.seen)) return;
+        under = f.under;
+    }
+    if (st.mode != .cached) return;
     const k = keeper orelse return;
-    k.set_attrs(k.ctx, st.last_parent, lastName(dir), s.mount.fs.fold_case, st.w.handle, w, o, &s.gen, if (st.seen == Walked.NEVER) return else st.seen);
+    k.set_attrs(k.ctx, under, lastName(dir), s.mount.fs.fold_case, st.w.handle, w, o, &s.gen, if (st.seen == Walked.NEVER) return else st.seen);
 }
 
 /// For `walk`: whether the link the walker `wk` just found (`out` up to
@@ -5415,7 +5458,9 @@ pub const From = struct {
     id: u64,
     /// The filesystem's handle of the directory.
     handle: u64,
-    len: usize,
+    /// (A path's length, in few bits: with `under`, a walk's start is as
+    /// large as it was without.)
+    len: u32,
     /// The count of `dirs` the directory's path was read at
     /// (`dirs.seen`): the walk starts at the directory only if no
     /// directory was renamed or removed since (`Walk.beginFrom`).
@@ -5423,6 +5468,11 @@ pub const From = struct {
     /// Where the directory's permission bits and owner are kept for the
     /// checked walks that begin at it (`dirs.Dir.attrs`); null: nowhere.
     attrs: ?*dirattrs.Cell = null,
+    /// Of the directory a `..` led to (`Above`): what the cache of names
+    /// keeps the names in the directory above it under, where the
+    /// directory's own entry is, by the last name of its path, with its
+    /// bits and owner in it (`aboveWords`); 0: none.
+    under: u64 = 0,
 
     /// A walk from the held directory `d`, whose path, read at the count
     /// `seen`, is the first `len` bytes of the path walked. (Its place
@@ -5431,9 +5481,14 @@ pub const From = struct {
         const p = &d.place;
         // (The cell is the object's, written by whoever walks from it,
         // under its own count of writes.)
-        return .{ .slot = p.slot, .instance = p.instance, .id = p.id, .handle = p.handle, .len = len, .seen = seen, .attrs = @constCast(&d.attrs) };
+        return .{ .slot = p.slot, .instance = p.instance, .id = p.id, .handle = p.handle, .len = @intCast(len), .seen = seen, .attrs = @constCast(&d.attrs) };
     }
 };
+
+comptime {
+    // (One is in the frame of every call that takes a path.)
+    std.debug.assert(@sizeOf(From) == 56);
+}
 
 /// Where a walk of a path that leaves a held directory by `..` starts:
 /// at the directory above it that the path stays in, as the tree of held
@@ -5479,8 +5534,13 @@ pub const Above = struct {
         // (A directory below the mount's own whose id is the mount's is
         // of a filesystem nothing is kept of, `dirId`: so is each above.)
         const id = if (level == 0 or p.id == p.instance) p.instance else dirIdOf(p.instance, handle);
+        // The directory above that one, which its entry in the cache of
+        // names is under: the mount's own, or one known by its handle.
+        // (None for the mount's own directory, which has a cell,
+        // `root_attrs`, nor where nothing is kept.)
+        const under = if (level == 0 or p.id == p.instance) 0 else if (level == 1) p.instance else dirIdOf(p.instance, handles[level - 1]);
         return .{
-            .from = .{ .slot = p.slot, .instance = p.instance, .id = id, .handle = handle, .len = len, .seen = seen },
+            .from = .{ .slot = p.slot, .instance = p.instance, .id = id, .handle = handle, .len = @intCast(len), .seen = seen, .under = if (id == 0) 0 else under },
             .gone = handle == dirs.GONE,
         };
     }
@@ -5791,7 +5851,7 @@ const Walker = struct {
     /// walker: a pointer to it handed out would keep all of it in
     /// memory, for every walk.)
     noinline fn startAt(st: *Walk, f: *const From, path: []const u8, allowed: ?Allowed) usize {
-        const len = f.len;
+        const len: usize = f.len;
         if (len == 0 or len > path.len or (len != path.len and len != 1 and path[len] != '/')) return 0;
         if (allowed) |a| if (!a.allows(a.ctx, path[0..len])) return 0;
         if (!st.beginFrom(f)) return 0;

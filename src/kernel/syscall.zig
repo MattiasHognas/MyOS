@@ -436,7 +436,7 @@ const Path = struct {
                 // Not known to the tree: by the path, from the root.
                 start.id = 0;
                 for (0..ups) |_| len = @max(std.mem.lastIndexOfScalar(u8, text[0..len], '/') orelse 0, 1);
-                start.len = len;
+                start.len = @intCast(len);
             }
             // (The root's path is the slash every path walked begins
             // with: none of it is copied.)

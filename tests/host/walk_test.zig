@@ -2628,6 +2628,159 @@ test "directories' bits kept: a filesystem that says them by the path alone is a
     try expectEqual(@as(usize, 8), gate.asked());
 }
 
+/// A `DirFs` that says the bits and owner of what it has by the handle
+/// (`vfs.Fs.meta_at`) and by the path (`vfs.Fs.meta_of`), each asking
+/// counted.
+const BitsFs = struct {
+    var asks: usize = 0;
+
+    fn metaAt(ctx: *anyopaque, handle: u64, out: *vfs.Meta) bool {
+        const path = DirFs.of(ctx).count.ram.pathIn(handle, "", 0) catch return false;
+        defer std.testing.allocator.free(path);
+        return metaOf(ctx, path, out);
+    }
+
+    fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
+        const ram = &DirFs.of(ctx).count.ram;
+        asks += 1;
+        const owner = ram.ownerOf(path) orelse [2]u32{ 0, 0 };
+        out.* = .{ .atime = 0, .mtime = 0, .ctime = 0, .nlink = 2, .mode = ram.modeOf(path) orelse 0o755, .uid = owner[0], .gid = owner[1] };
+        return true;
+    }
+
+    /// `d`'s filesystem, saying them; `by_path`: by the path alone.
+    fn fs(d: *DirFs, by_path: bool) vfs.Fs {
+        var f = d.fs();
+        f.meta_of = metaOf;
+        if (!by_path) f.meta_at = metaAt;
+        asks = 0;
+        return f;
+    }
+};
+
+/// `rest`, which begins with `..`, walked as given from the held
+/// directory `d` as the system call layer does (`syscall.Path.heldGiven`):
+/// from the directory above it that the `..` lead to (`vfs.Above`), whose
+/// path is copied before what comes after them (`after`).
+fn givenAbove(d: *const vfs.Dir, ups: []const u8, after: []const u8, w: *vfs.Walked) ![]const u8 {
+    const s = vfs.dirs.seen();
+    const text = vfs.dirs.textOf(d);
+    const up = vfs.Above.of(d, text, vfs.dirs.handlesOf(d), ups, s).?;
+    return givenAt(text[0..up.from.len], &up.from, after, true, null, w);
+}
+
+test "directories' bits kept: the directory a `..` from a held one leads to is searched by what its entry keeps, and a change of it is seen" {
+    for ([_]bool{ false, true }) |by_path| {
+        var u: Using = undefined;
+        try u.start();
+        defer u.done();
+        defer vfs.useChecks(null);
+        vfs.dirs.use(.{ .gpa = std.testing.allocator });
+        defer vfs.dirs.use(null);
+        var root: DirFs = undefined;
+        root.init();
+        defer root.deinit();
+        root.count.lasting = true;
+        vfs.mountRoot(BitsFs.fs(&root, by_path));
+        try vfs.mkdir("/a");
+        try vfs.mkdir("/a/b");
+        try vfs.mkdir("/a/b/c");
+        _ = try vfs.create("/a/b/x");
+        var w: vfs.Walked = undefined;
+        // The working directory of a process, come to by its names: by a
+        // caller that is not checked, so nothing is kept of any bits yet.
+        try expectEqualStrings("/a/b/c", try walkOf("/a/b/c", true, &w));
+        const c = try vfs.holdDir("/a/b/c", &w, true);
+        defer vfs.dirs.release(c);
+        try expect(c.place.id != 0);
+        try expectEqual(@as(usize, 0), BitsFs.asks);
+
+        // User 2's `stat("../x")`: the walk starts at `b`, which it comes
+        // to by no name, and searches it alone. Asked of the filesystem
+        // once, and kept with the entry `b` has in the cache of names.
+        Searching.as(2);
+        try expectEqualStrings("/a/b/x", (try walkHeld(c, "../x", &w)).?);
+        try expect(w.kind == .file);
+        try expectEqual(@as(usize, 1), BitsFs.asks);
+        try expectEqual(@as(usize, 1), Searching.asked);
+        // The second, and each after it, the path walked as given too:
+        // decided by the user's rights still, and no filesystem asked.
+        for (0..3) |_| {
+            try expectEqualStrings("/a/b/x", (try walkHeld(c, "../x", &w)).?);
+            try expectEqualStrings("/a/b/x", try givenAbove(c, "..", "x", &w));
+        }
+        try expectEqual(@as(usize, 1), BitsFs.asks);
+        try expectEqual(@as(usize, 1 + 3 * 2), Searching.asked);
+        // The directory a name is made in is checked by the same words:
+        // they go out with the walk's answer.
+        try expectEqualStrings("/a/b/new", (try walkHeld(c, "../new", &w)).?);
+        try expect(w.kind == .none);
+        try expect(vfs.parentAttrs("/a/b/new", &w).?.mode == 0o755);
+        try expectEqual(@as(usize, 1), BitsFs.asks);
+        // A walk that comes to `b` by its name finds them there: it asks
+        // for the mount's own directory and for `a` alone.
+        try expectEqualStrings("/a/b/x", try walkOf("/a/b/x", true, &w));
+        try expectEqual(@as(usize, 3), BitsFs.asks);
+        // As one does that goes up from `b` and comes down to it again.
+        try expectEqualStrings("/a/b/x", try givenAbove(c, "..", "../b/x", &w));
+        try expectEqual(@as(usize, 3), BitsFs.asks);
+
+        // `chmod 700 /a/b`: the next such walk is refused, having asked
+        // again, once; the refusal is kept as the grant was.
+        try vfs.setMode("/a/b", 0o700);
+        try expectError(error.AccessDenied, walkHeld(c, "../x", &w));
+        try expectEqual(@as(usize, 4), BitsFs.asks);
+        for (0..3) |_| {
+            try expectError(error.AccessDenied, walkHeld(c, "../x", &w));
+            try expectError(error.AccessDenied, givenAbove(c, "..", "x", &w));
+        }
+        try expectEqual(@as(usize, 4), BitsFs.asks);
+        // `..` alone names the directory, which is not searched for it
+        // (the held one is, and the walk does not go through that).
+        try expectEqualStrings("/a/b", (try walkHeld(c, "..", &w)).?);
+        // Open again: seen by the next walk, asked once.
+        try vfs.setMode("/a/b", 0o711);
+        for (0..3) |_| try expectEqualStrings("/a/b/x", (try walkHeld(c, "../x", &w)).?);
+        try expectEqual(@as(usize, 5), BitsFs.asks);
+
+        // Two levels up: `a`, whose entry is under the mount's own
+        // directory, and whose words a walk by its name kept already.
+        _ = try vfs.create("/a/y");
+        try expectEqualStrings("/a/y", try walkOf("/a/y", true, &w));
+        const before = BitsFs.asks;
+        try expectEqualStrings("/a/y", (try walkHeld(c, "../../y", &w)).?);
+        try expectEqualStrings("/a/y", try givenAbove(c, "../..", "y", &w));
+        try expectEqual(before, BitsFs.asks);
+        try vfs.setMode("/a", 0o700);
+        try expectError(error.AccessDenied, walkHeld(c, "../../y", &w));
+        try expectError(error.AccessDenied, givenAbove(c, "../..", "y", &w));
+        // (`b` is not gone through on the way to `x` from `c`: `a`'s
+        // bits do not close it.)
+        try expectEqualStrings("/a/b/x", (try walkHeld(c, "../x", &w)).?);
+        try vfs.setMode("/a", 0o755);
+
+        // The directory renamed: `..` is that directory still, under its
+        // new name, with the bits it has, whatever is made at its old
+        // path.
+        try vfs.rename("/a/b", "/a/q");
+        try vfs.mkdir("/a/b");
+        try vfs.setMode("/a/b", 0o700);
+        for (0..2) |_| try expectEqualStrings("/a/q/x", (try walkHeld(c, "../x", &w)).?);
+        try vfs.setMode("/a/q", 0o700);
+        for (0..2) |_| try expectError(error.AccessDenied, walkHeld(c, "../x", &w));
+        try vfs.setMode("/a/q", 0o755);
+        try expectEqualStrings("/a/q/x", (try walkHeld(c, "../x", &w)).?);
+
+        // With no entry in the cache (it was dropped), the filesystem
+        // decides, as before anything was kept.
+        u.cache.clear();
+        try expectEqualStrings("/a/q/x", (try walkHeld(c, "../x", &w)).?);
+        try vfs.setMode("/a/q", 0o700);
+        try expectError(error.AccessDenied, walkHeld(c, "../x", &w));
+        try expectError(error.AccessDenied, givenAbove(c, "..", "x", &w));
+    }
+}
+
 test "directories' bits kept: each call that changes them is seen by the next walk, through every mount of the filesystem" {
     var u: Using = undefined;
     try u.start();

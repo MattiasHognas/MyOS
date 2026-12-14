@@ -916,8 +916,10 @@ call), `seq_read` (64 MiB read back in 64 KiB calls), `rand_read` (4 KiB
 over a 32 MiB file, then `fsync`, per write), `fsync_append` (512 bytes
 appended and `fsync`ed, 128 times: a database's log), `create`, `stat` and
 `unlink` (2000 files of 1 KiB in one directory), `lookup` (`stat` of
-random names in a directory of 10 000) and `tree_walk` (`getdents64` and
-`stat` of each of the 4368 entries of a tree three deep, per entry). The
+random names in a directory of 10 000), `tree_walk` (`getdents64` and
+`stat` of each of the 4368 entries of a tree three deep, per entry) and
+`stat_up` (`stat("../x")` from an open directory of that tree, 4096
+times: a path that leaves the directory it is given from). The
 `_cold` ones are measured after the volume was unmounted and mounted
 again, which drops its cached pages on both kernels (MyOS has no
 `drop_caches`); the others with the files cached. With 2 and 4 copies
@@ -2611,6 +2613,110 @@ own table) and its `createAs` 528, under a `vfs.createAs` 128 smaller.
 The in-kernel suite's peaks are unchanged (11320, 11896 while
 growing); the highest of the boots that install Debian is 11280 (the
 tree before gave 11584 in its own run, above; I did not run it again).
+
+The directory a `..` from a held one leads to, searched by what its
+entry in the cache of names keeps (2026-12-14;
+[decisions](decisions.md#storage)). A path that leaves a working
+directory or a descriptor's by `..` starts at the directory above, by
+its handle, and a checked walk asked the filesystem for that
+directory's bits every time: it came to it by no name, so nothing kept
+them. It now looks in the entry the directory has under the one above
+it, and keeps there what it asks: counted in a host test, user 2's
+second `stat("../x")` asks no filesystem, and a `chmod` of the
+directory is asked for once more and seen (`walk_test.zig`, "the
+directory a `..` from a held one leads to"). User 0's walk is not
+checked and reads nothing.
+
+`tools/bench` has `stat_up` for it (`stat("../x")` from an open
+directory of the tree `tree_walk` walks). Measured with the local
+build of `bench.zig` described above (each storage benchmark as user 0
+and with `setfsuid(1000)` in turn, twice a boot): the tree before
+(1db1680) and the change, built beside each other, five boots of each
+taken in turn (`run.sh --myos-only`, the whole set, 4 CPUs under KVM
+on cores of their own; other work on the machine's other cores, load
+2.6 to 4.5). Median ns of the ten medians, with the lowest and highest:
+
+| Benchmark | Copies | User | Before | After | Change |
+|---|---|---|---|---|---|
+| `erofs_stat_up` | 1 | 0 | 422 (419–428) | 416 (411–422) | -1.5% |
+| `erofs_stat_up` | 1 | 1000 | 490 (488–494) | 485 (484–491) | -1.1% |
+| `native_lookup` | 1 | 0 | 381 (378–387) | 385 (382–389) | +1.0% |
+| `native_lookup` | 2 | 0 | 375 (374–380) | 380 (377–381) | +1.3% |
+| `native_lookup` | 4 | 0 | 387 (386–392) | 391 (390–392) | +1.1% |
+| `native_lookup` | 1 | 1000 | 440 (438–443) | 441 (439–443) | +0.3% |
+| `native_lookup` | 2 | 1000 | 435 (434–439) | 436 (435–439) | +0.4% |
+| `native_lookup` | 4 | 1000 | 448 (446–452) | 449 (447–450) | +0.3% |
+| `native_stat` | 1 | 0 | 348 (345–358) | 355 (352–359) | +1.9% |
+| `native_stat` | 2 | 0 | 367 (365–375) | 369 (367–372) | +0.7% |
+| `native_stat` | 4 | 0 | 394 (390–398) | 397 (393–399) | +0.7% |
+| `native_stat` | 1 | 1000 | 408 (406–416) | 416 (412–421) | +2.1% |
+| `native_stat` | 2 | 1000 | 427 (422–431) | 428 (426–431) | +0.4% |
+| `native_stat` | 4 | 1000 | 454 (450–458) | 457 (452–458) | +0.8% |
+| `native_stat_up` | 1 | 0 | 290 (287–292) | 288 (286–290) | -0.6% |
+| `native_stat_up` | 1 | 1000 | 348 (346–350) | 319 (318–321) | -8.4% |
+| `native_tree_walk` | 1 | 0 | 409 (406–412) | 408 (404–412) | -0.4% |
+| `native_tree_walk` | 1 | 1000 | 429 (427–432) | 428 (426–431) | -0.3% |
+| `overlay_lookup` | 1 | 0 | 765 (534–992) | 757 (543–971) | -1.1% |
+| `overlay_lookup` | 2 | 0 | 618 (617–622) | 620 (617–626) | +0.3% |
+| `overlay_lookup` | 4 | 0 | 1839 (1822–1851) | 1839 (1823–1880) | -0.0% |
+| `overlay_lookup` | 1 | 1000 | 630 (587–677) | 619 (591–652) | -1.7% |
+| `overlay_lookup` | 2 | 1000 | 670 (669–674) | 667 (666–675) | -0.5% |
+| `overlay_lookup` | 4 | 1000 | 1771 (1755–1798) | 1768 (1751–1812) | -0.2% |
+| `overlay_stat` | 1 | 0 | 365 (363–390) | 369 (365–375) | +0.9% |
+| `overlay_stat` | 2 | 0 | 387 (384–391) | 385 (383–389) | -0.5% |
+| `overlay_stat` | 4 | 0 | 415 (410–420) | 414 (410–417) | -0.3% |
+| `overlay_stat` | 1 | 1000 | 428 (424–450) | 433 (431–436) | +1.1% |
+| `overlay_stat` | 2 | 1000 | 446 (442–449) | 449 (442–450) | +0.7% |
+| `overlay_stat` | 4 | 1000 | 473 (471–478) | 476 (475–480) | +0.7% |
+| `overlay_tree_walk` | 1 | 0 | 493 (488–499) | 495 (491–504) | +0.3% |
+| `overlay_tree_walk` | 1 | 1000 | 527 (524–531) | 529 (527–533) | +0.3% |
+| `vfat_stat_up` | 1 | 0 | 399 (396–401) | 404 (400–406) | +1.2% |
+| `vfat_stat_up` | 1 | 1000 | 515 (513–518) | 439 (436–442) | -14.8% |
+
+As user 1000 a `stat("../x")` on myfs is 29 ns sooner (the asking by
+the handle, less the look in the cache that replaces it) and on FAT32
+76 ns; user 0's is where it was. On EROFS nothing is gained: a
+directory of an EROFS volume mounted alone is not in the tree of held
+directories, so `..` from it is walked from the root, by names
+(FS-158). The overlay's lines and `tree_walk` did not move.
+
+`native_stat` and `native_lookup` are 1 to 2% slower in this build
+(`native_stat` with one copy 7 ns, as either user, the two sets of ten
+medians overlapping at their ends only), and I have not found a cause
+in what they run. Their paths begin with a slash: such a walk
+has no start at a held directory and, as user 0, searches nothing, so
+none of the lines changed is on its way. Of the functions it goes
+through, the release kernels differ in `walkGiven` alone, by one byte
+(the length of a start read as 32 bits, where a `..` is taken). The
+rest of the kernel lies 448 bytes further on. A third tree, the change
+with one instruction more that leaves the new look unused (the id the
+entry is under made 0 in `Above.of`), so that every walk does what it
+did before, was booted in turn with the two, four boots each, these
+benchmarks alone (median ns of the eight medians, before / that tree /
+the change): `native_stat` with one copy 347 / 351 / 354 as user 0 and
+407 / 410 / 416 as user 1000, with 4 copies 383 / 385 / 388 and 440 /
+440 / 448; `native_lookup` with one copy 374 / 378 / 381 and 431 / 433
+/ 438; `native_stat_up` 298 / 303 / 299 as user 0 and 361 / 366 / 331
+as user 1000. A build that runs what the tree before runs is so 1%
+slower than it on these lines and 2% on `stat_up`, and the change
+another 1% on the first and 1% faster on the second as user 0: two
+builds that differ by one instruction neither benchmark comes to are
+as far apart as the change is from either. That is the size of what
+was measured for where the code lies when the directory a name is
+made in was done (above: 2% the other way, on the same lines), and I
+cannot tell the 7 ns from it; nor can I show that it is nothing else.
+
+Stack, Debug frames against the tree before: `walk`, `walkGiven`,
+`Walker.next`, `GivenWalker.next`, `Walk.stepIn`, `searchable`,
+`Walker.startAt` and `Walk.beginFrom` are as they were, and `Walk`,
+`Walked` and `From` did not grow (`From` is 56 bytes, checked when the
+kernel is built). `cellSays` is 64 bytes more (192 to 256) and
+`keepAttrs` 48 (408 to 456), and the new look, `aboveWords`, is 512:
+`searchable` calls them before and after it asks a filesystem, never
+under one. `Above.of` (544 to 656), `From.of` (48 to 96) and
+`Path.heldGiven` (1360 to 1376) have returned before the walk begins.
+The in-kernel suite's peaks are unchanged (11320, 11896 while
+growing); the highest of the boots that install Debian is 11280.
 
 The filesystems the kernel makes up (`/proc`, `/sys`, `/dev/pts`) with
 handles that last, a name found by the directory's handle, and `/dev`

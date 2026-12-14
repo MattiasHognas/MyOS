@@ -31,6 +31,8 @@
 //!   anyone; with `CAP_DAC_READ_SEARCH` alone it reads and searches but
 //!   does not write.
 //! - `fchdir` searches the directory, as `chdir` does.
+//! - A path that goes up by `..` from the working directory or a
+//!   descriptor's searches the directory above by the bits it has now.
 //! - A descriptor opened again by its link (`/proc/self/fd/<n>`,
 //!   `/dev/fd/<n>`) is any `open` of what it is open on, by who asks now.
 //! - A Unix-domain socket's path: `bind` makes a name as any call does,
@@ -294,6 +296,7 @@ pub fn main() noreturn {
     run(effectiveRoot);
     run(capabilities);
     run(fchdirSearch);
+    run(searchAbove);
     run(reopenChecked);
     run(unixPaths);
 
@@ -762,6 +765,34 @@ fn capabilities() noreturn {
     // Back: everything again.
     setEffective(all);
     is(tryOpen(at("mine"), O.RDWR), 0, 170);
+    lib.exit(0);
+}
+
+/// A path that leaves the working directory, or a directory given by a
+/// descriptor, by `..`: the directory above is searched as any the walk
+/// goes through, by the bits it has now. User 1000 in a directory of its
+/// own, which it closes to itself and opens again; the second look of
+/// each kind is decided by what the first kept.
+fn searchAbove() noreturn {
+    dir(at("up"), 1000, 100, 0o755, 241);
+    dir(at("up/in"), 1000, 100, 0o755, 242);
+    file(at("up/x"), 1000, 100, 0o644, 243);
+    become(1000, 100, &.{});
+    is(lib.syscall(Sys.chdir, @intFromPtr(at("up/in")), 0, 0), 0, 244);
+    const fd = open(".", O.RDONLY | O.DIRECTORY);
+    expect(!lib.isError(fd), 245);
+    var st: abi.Stat = undefined;
+    for ([_]u64{ 0o755, 0o600, 0o711, 0o000, 0o700 }) |mode| {
+        is(chmod(at("up"), mode), 0, 246);
+        const want: u64 = if (mode & 0o100 != 0) 0 else EACCES;
+        for (0..3) |_| {
+            is(statOf("../x"), want, 247);
+            is(lib.syscall6(Sys.newfstatat, fd, @intFromPtr("../x"), @intFromPtr(&st), 0, 0, 0), want, 248);
+            is(tryOpen(".././x", O.RDONLY), want, 249);
+        }
+        // The directory itself is named with no search of it.
+        is(statOf(".."), 0, 250);
+    }
     lib.exit(0);
 }
 
