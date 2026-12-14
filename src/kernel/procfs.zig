@@ -437,9 +437,11 @@ noinline fn mountsText(p: *proc.Process, info: bool) error{OutOfMemory}![]u8 {
             }
         }
     };
-    var out: Out = .{ .info = info, .view = @atomicLoad(?*kview.View, &p.view, .acquire) };
+    // (Held: its main thread's, which may end meanwhile.)
+    var out: Out = .{ .info = info, .view = proc.viewHeldOf(p) };
+    defer proc.putView(out.view);
     errdefer out.list.deinit(heap.allocator);
-    try vfs.eachMountIn(proc.mountTableOf(p), &out, Out.mount);
+    try vfs.eachMountIn(kview.tableOf(@constCast(out.view)), &out, Out.mount);
     return out.list.toOwnedSlice(heap.allocator);
 }
 

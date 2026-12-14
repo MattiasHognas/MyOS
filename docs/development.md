@@ -2280,6 +2280,44 @@ difference of 2% on one line between two builds says little by itself;
 what a change costs is seen over several changes, or with a third
 build that differs only in code not run.
 
+A view, a working directory and a mask of one thread's own (2026-12-14,
+VIEW-48; [decisions](decisions.md#after-010)): a thread can have them
+for itself (`process.ThreadFs`), so the walk asks the calling thread
+whether it has, before it reads the process's: one test of a field of
+the thread's structure where a path is relative to the working
+directory, where the view is read, and once for each mount a walk
+crosses outside the table all share. The benchmark's paths are relative
+to its working directory. Main (fcb8fbf) and the change booted in turn,
+`tools/bench/run.sh --myos-only --only native_`, eight boots a side, the
+first of each left out, the vCPUs on four cores of their own while
+other work ran on the rest of the machine; median ns of seven
+(lowest–highest), before → after:
+
+| Benchmark | Copies | Before | After | Change |
+| --- | --- | --- | --- | --- |
+| `native_stat` | 1 | 344 (343–362) | 344 (342–558) | -0.2% |
+| `native_stat` | 2 | 358 (356–502) | 361 (355–402) | +0.8% |
+| `native_stat` | 4 | 383 (381–385) | 384 (381–394) | +0.3% |
+| `native_lookup` | 1 | 386 (379–412) | 396 (383–434) | +2.4% |
+| `native_lookup` | 2 | 372 (371–376) | 372 (371–384) | +0.1% |
+| `native_lookup` | 4 | 383 (382–388) | 382 (380–388) | -0.3% |
+| `native_tree_walk` | 1 | 401 (396–409) | 398 (391–403) | -0.8% |
+| `native_create` | 1 | 3761 (3701–4051) | 3797 (3723–5125) | +1.0% |
+| `native_unlink` | 1 | 1994 (1969–2606) | 2015 (1916–2366) | +1.1% |
+| `native_rename` | 1 | 3230 (3196–3536) | 3226 (3172–4967) | -0.1% |
+
+Nothing is slower by more than two builds of the same code differ
+(above). `native_lookup` with one copy is the line that moves most from
+boot to boot (379 to 434 here), and it went the other way in the two
+runs before this one, six boots a side each, the same day: 406 → 392
+and 398 → 411; over the seventeen boots a side of the three runs its
+median is 398 → 397. The highest of a line is a boot that the other
+work on the machine reached, on either side. A thread's structure is 8
+bytes longer (632 → 640); a process's is as it was (1328). The
+in-kernel suite's deepest stack is 11304 bytes (11880 while growing),
+16 less than before: `/proc/self/mountinfo`'s text is on that path, and
+holds its view in the structure it had.
+
 ## The framebuffer, write-combining
 
 Since 2026-12-13 the kernel maps the framebuffer write-combining through

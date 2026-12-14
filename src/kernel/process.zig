@@ -52,6 +52,11 @@
 //! space, its open files, what its signals do. Each has its own kernel
 //! stack, registers, FS and GS base and signal mask (`thread.zig`), and
 //! each holds a reference to the process for as long as it exists.
+//! They see the filesystem by the process's view, working directory and
+//! creation mask, but for a thread that asked for its own (`ThreadFs`:
+//! `unshare` with `CLONE_NEWNS` or `CLONE_FS`, `clone` without
+//! `CLONE_FS`), as Linux's tasks have a mount namespace and an
+//! `fs_struct` each.
 //!
 //! - **A thread ends** with `exitThread` (`exit`). The others go on. The
 //!   last thread to end ends the process, with that thread's status.
@@ -294,6 +299,7 @@ pub const Process = struct {
     /// (`vfs.Dir`: the directory itself, wherever it is by now), held
     /// once; which one it is is read and changed under `files_lock`.
     /// Null only before the process has one and once it gave it up.
+    /// A thread may have its own (`ThreadFs`, `cwdSlot`).
     cwd: ?*vfs.Dir = null,
     /// The table is replaced by a longer one when it has to grow, so its
     /// address and length are read under `files_lock` too.
@@ -374,7 +380,8 @@ pub const Process = struct {
     /// asked for. Under the tree lock.
     pidfd: ?*kpidfd.Handle = null,
     /// What of the filesystem it can name (`view.zig`); null: everything.
-    /// A child has its parent's; it only narrows (`setView`).
+    /// A child has its parent's; it only narrows (`setView`). A thread
+    /// may have its own (`ThreadFs`, `viewOf`), narrowed with this one.
     view: ?*kview.View = null,
     /// What of the network it may use (`netgrant.zig`); null: all of it.
     /// Inherited, kept by `execve`, only narrowed (`setNetGrant`).
@@ -434,7 +441,8 @@ pub const Process = struct {
     /// descriptor then gives up its locks on that file, as POSIX has it.
     record_locks: std.atomic.Value(bool) = .init(false),
     /// Its file-mode creation mask (`umask`): the permission bits new
-    /// files and directories do not get. A child has its parent's.
+    /// files and directories do not get. A child has its parent's. A
+    /// thread may have its own (`ThreadFs`, `umaskOf`).
     umask: std.atomic.Value(u32) = .init(0o022),
     /// Its nice value (`setpriority`), -20 to 19. The scheduler does not
     /// look at it: every thread gets the same share.
@@ -1087,6 +1095,7 @@ pub fn exit(code: u64) noreturn {
     filemap.forgetProcess(p);
     setExeObject(p, null); // its program file may be written again
     closeFiles(p); // nothing else uses them now
+    leaveOwnFs(p, me);
     freeAddressSpace(p); // before anyone is told: the memory is back when they hear
     tree_lock.take();
     assert.check(.process, p.exit_code == null, "process '{s}' exits twice", .{p.name});
@@ -1164,6 +1173,9 @@ fn unlinkThread(p: *Process, t: *thread.Thread) void {
 /// process's list of threads, tell the thread that waits for that, and go.
 fn die() noreturn {
     @import("robust.zig").release(thread.current().process.?);
+    // What it saw the filesystem by, if that was its own: given up while
+    // it is still one of the process's threads.
+    leaveOwnFs(thread.current().process.?, thread.current());
     _ = cpu.saveAndDisableInterrupts();
     const me = thread.current();
     const p = me.process.?;
@@ -1793,6 +1805,9 @@ pub fn exitThread(code: u64) noreturn {
     const me = thread.current();
     const p = me.process.?;
     @import("robust.zig").release(p); // the mutexes it dies holding
+    // What it saw the filesystem by, if that was its own, goes with it
+    // (the last thread's once the process's files are closed: `exit`).
+    if (@atomicLoad(u32, &p.thread_count, .acquire) > 1) leaveOwnFs(p, me);
     // Announced while it is still one of the process's threads: the
     // process cannot end, and its memory cannot go, before the thread has
     // left the list below, so its memory is there to write to. (Announced
@@ -1878,7 +1893,7 @@ pub const CloneArgs = struct {
 /// caller's registers `frame` and extended state, on the stack `args.stack`,
 /// and with the caller's FS base unless `CLONE_SETTLS` gives it its own.
 /// Returns the new thread's ID.
-pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ OutOfMemory, Fault, BadAddress, ProcessEnding }!usize {
+pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ OutOfMemory, Fault, BadAddress, ProcessEnding, ViewChanged }!usize {
     const me = thread.current();
     const p = me.process.?;
     if (args.flags & CLONE.SETTLS != 0 and args.tls >= vmm.USER_END) return error.BadAddress;
@@ -1886,6 +1901,9 @@ pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ Out
     // Until the thread has an ID, an error takes it back here; after that
     // it is taken back by hand below (`discard`).
     var unnumbered = true;
+    // What it sees the filesystem by: its creator's, or a copy of its own.
+    const own_fs = try fsForThread(p, me, &args);
+    errdefer if (own_fs) |o| dropFs(p, o);
     const t = try thread.create(cloneStart, p);
     errdefer if (unnumbered) thread.destroy(t);
     const start_frame = try heap.allocator.create(arch_syscall.Frame);
@@ -1919,13 +1937,17 @@ pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ Out
         break :blk true;
     };
     const held = tree_lock.acquire();
-    if (!told or p.killed.load(.acquire)) {
+    // A view of its own was copied before the thread could be seen: a
+    // narrowing of the process's views since then passed it by.
+    const stale = if (own_fs) |o| !fsStands(p, me, o, &args) else false;
+    if (!told or stale or p.killed.load(.acquire)) {
         tree_lock.release(held);
         heap.allocator.destroy(start_frame);
         thread.discard(t);
-        return if (!told) error.Fault else error.ProcessEnding;
+        return if (!told) error.Fault else if (p.killed.load(.acquire)) error.ProcessEnding else error.ViewChanged;
     }
     p.refs += 1; // the thread's, given up when it is freed
+    t.own_fs = own_fs;
     t.proc_next = p.thread_list;
     p.thread_list = t;
     p.thread_count += 1;
@@ -2220,6 +2242,7 @@ noinline fn waitForVfork(child: *Process) void {
 /// The fields of `forkProcess`'s child that come from its parent. Not
 /// inlined, as `copyMemory`.
 noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []const u8, pages: u64, exit_signal: u32, vfork: bool, mem: *const user_memory.UserMemory) void {
+    const view = viewOf(parent); // the forking thread's, as its working directory and mask
     child.* = .{
         .root = root,
         .entry = parent.entry,
@@ -2229,11 +2252,11 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
         .name = name,
         .limits = parent.limits,
         .other_limits = parent.other_limits,
-        .umask = .init(parent.umask.load(.monotonic)),
+        .umask = .init(umaskOf(parent).load(.monotonic)),
         .cred = thread.current().cred, // the forking thread's, as on Linux
         .view = blk: {
-            if (parent.view) |v| kview.retain(v);
-            break :blk parent.view;
+            if (view) |v| kview.retain(v);
+            break :blk view;
         },
         .net = blk: {
             if (parent.net) |g| _ = g.refs.fetchAdd(1, .monotonic);
@@ -2336,7 +2359,7 @@ noinline fn copyDescriptors(parent: *Process, skip: ?*open_file.OpenFile) error{
                 for (files) |*slot| if (slot.*) |of| {
                     if (of == skip) slot.* = null else open_file.retain(of);
                 };
-                return .{ .files = files, .cloexec = cloexec, .cwd = vfs.dirs.retain(parent.cwd.?) };
+                return .{ .files = files, .cloexec = cloexec, .cwd = vfs.dirs.retain(cwdSlot(parent).*.?) };
             }
             break :blk parent.files.len;
         };
@@ -2585,16 +2608,306 @@ pub fn callerMountTable() *vfs.mounttable.Table {
     return kview.tableOf(callerView());
 }
 
-/// The mount table of `p` (its `/proc/<pid>/mounts`): its view's, or the
-/// machine's. Stays while `p` does.
-pub fn mountTableOf(p: *Process) *vfs.mounttable.Table {
-    return kview.tableOf(@atomicLoad(?*kview.View, &p.view, .acquire));
+/// The calling thread's view (null: a kernel thread's, or all of it).
+fn callerView() ?*kview.View {
+    // (In this frame, not through `viewOf`, and with nothing kept in
+    // it: a walk asks from deep down.)
+    const me = thread.current();
+    if (me.process == null) return null;
+    if (me.own_fs != null) return @atomicLoad(?*kview.View, &me.own_fs.?.view, .acquire);
+    return @atomicLoad(?*kview.View, &me.process.?.view, .acquire);
 }
 
-/// The calling process's view (null: a kernel thread's, or all of it).
-fn callerView() ?*kview.View {
-    const p = thread.current().process orelse return null;
+/// What a thread sees the filesystem by when that is not as its process
+/// does (`Thread.own_fs`): a view (which mount table, which root, and
+/// what the process may name), a working directory and a creation mask,
+/// which on Linux are a task's mount namespace and its `fs_struct`. A
+/// process has one of each (`Process.view`, `cwd`, `umask`), and its
+/// threads see by those until one of them asks for its own: `unshare`
+/// with `CLONE_FS` or `CLONE_NEWNS` beside other threads, or `clone` of
+/// a thread without `CLONE_FS`. A thread made with `CLONE_FS` by one that
+/// has its own shares it, and it goes when the last of them has ended.
+/// `execve` makes the calling thread's the process's (`adoptOwnFs`), and
+/// a child made by `fork` starts from the forking thread's.
+///
+/// What others see of a process (`/proc/<pid>/cwd`, its mounts) is its
+/// main thread's (`viewHeldOf`, `cwdHeldOf`), as Linux shows its thread
+/// group leader's. A narrowing of the process's view narrows every one
+/// of these too (`narrowAll`): a thread never sees more than its process
+/// was narrowed to.
+pub const ThreadFs = struct {
+    /// The threads that have it. Under the process's `files_lock`.
+    refs: u32 = 1,
+    /// As `Process.view`, `Process.cwd` and `Process.umask`, and under
+    /// the same lock.
+    view: ?*kview.View,
+    cwd: ?*vfs.Dir,
+    umask: std.atomic.Value(u32),
+    /// The view it is about to have, while every view of its process is
+    /// narrowed together (`narrowOwn`).
+    narrowed: ?*kview.View = null,
+};
+
+/// The view of the calling thread, a thread of `p` (null: all of it).
+/// Safe to look at for the rest of the call: a narrower view keeps it.
+pub fn viewOf(p: *Process) ?*kview.View {
+    if (thread.current().own_fs) |o| return @atomicLoad(?*kview.View, &o.view, .acquire);
     return @atomicLoad(?*kview.View, &p.view, .acquire);
+}
+
+/// Where the view of `t`, a thread of `p`, is kept. Under `files_lock`.
+fn viewSlot(p: *Process, t: *const thread.Thread) *?*kview.View {
+    return if (t.own_fs) |o| &o.view else &p.view;
+}
+
+/// Where the working directory of the calling thread, a thread of `p`,
+/// is kept: read and changed under `p.files_lock`.
+pub fn cwdSlot(p: *Process) *?*vfs.Dir {
+    return if (thread.current().own_fs) |o| &o.cwd else &p.cwd;
+}
+
+/// The creation mask of the calling thread, a thread of `p`.
+pub fn umaskOf(p: *Process) *std.atomic.Value(u32) {
+    return if (thread.current().own_fs) |o| &o.umask else &p.umask;
+}
+
+/// Free `o`, which no thread has any more.
+fn freeFs(o: *ThreadFs) void {
+    if (o.view) |v| kview.release(v);
+    if (o.cwd) |d| vfs.dirs.release(d);
+    heap.allocator.destroy(o);
+}
+
+/// One thread of `p` fewer has `o`.
+fn dropFs(p: *Process, o: *ThreadFs) void {
+    const last = blk: {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        o.refs -= 1;
+        break :blk o.refs == 0;
+    };
+    if (last) freeFs(o);
+}
+
+/// The calling thread `me`, which is ending, gives up what it saw the
+/// filesystem by if that was not its process's.
+fn leaveOwnFs(p: *Process, me: *thread.Thread) void {
+    const o = me.own_fs orelse return;
+    {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        me.own_fs = null;
+    }
+    dropFs(p, o);
+}
+
+/// What a new thread of `p` made by `me` sees the filesystem by
+/// (`Thread.own_fs`): with `CLONE_FS` what `me` does (null: as the
+/// process), else a copy of it that is the new thread's own, with
+/// `args.view` for its view if one was made for it (`CLONE_NEWNS`).
+noinline fn fsForThread(p: *Process, me: *thread.Thread, args: *const CloneArgs) error{ OutOfMemory, ViewChanged }!?*ThreadFs {
+    if (args.flags & CLONE.FS != 0) {
+        const o = me.own_fs orelse return null;
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        o.refs += 1;
+        return o;
+    }
+    const o = try heap.allocator.create(ThreadFs);
+    errdefer heap.allocator.destroy(o);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const now = viewSlot(p, me).*;
+    // (A view made for it was made from the caller's, which another
+    // thread may have narrowed since.)
+    if (args.view) |made| if (made.parent != now) return error.ViewChanged;
+    const v = args.view orelse now;
+    if (v) |x| kview.retain(x);
+    o.* = .{ .view = v, .cwd = vfs.dirs.retain(cwdSlot(p).*.?), .umask = .init(umaskOf(p).load(.monotonic)) };
+    return o;
+}
+
+/// Whether `o`, made by `fsForThread` for a thread `me` is about to
+/// start, still has the view it was made for: true for one shared with
+/// `me`, and for a copy unless the view of `me` changed since it was
+/// copied (a narrowing, which goes by the threads there are:
+/// `narrowAll`). Tree lock held, so none can fall between this and the
+/// thread's being one of them.
+fn fsStands(p: *Process, me: *const thread.Thread, o: *const ThreadFs, args: *const CloneArgs) bool {
+    if (args.flags & CLONE.FS != 0) return true;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const from = if (args.view) |made| made.parent else o.view;
+    return from == viewSlot(p, me).*;
+}
+
+/// `unshare` with `CLONE_FS`, and with `table` `CLONE_NEWNS` (which
+/// implies it, as on Linux): the calling thread, of `p`, sees the
+/// filesystem by a view, a working directory and a mask no other thread
+/// shares from now on, and with `table` by a mount table of its own, a
+/// copy of the one it saw (`view.unshared`). Where it shares them (with
+/// the process's other threads, or with threads it made), it gets copies
+/// of its own (`ThreadFs`) and the others keep what they had; where it
+/// does not, only the table is made.
+pub fn unshareFs(p: *Process, table: bool) error{OutOfMemory}!void {
+    const me = thread.current();
+    while (true) {
+        const shared = blk: {
+            const held = p.files_lock.acquire();
+            defer p.files_lock.release(held);
+            break :blk if (me.own_fs) |o| o.refs > 1 else @atomicLoad(u32, &p.thread_count, .acquire) > 1;
+        };
+        const v = viewOf(p);
+        const new: ?*kview.View = if (table) try kview.unshared(v) else null;
+        if (!shared) {
+            if (swapView(p, v, new orelse return)) return;
+            continue; // another thread narrowed the view meanwhile: made again from it
+        }
+        defer if (new) |n| kview.release(n); // (the copy holds it for itself)
+        const o = try heap.allocator.create(ThreadFs);
+        var gone: ?*ThreadFs = null;
+        const done = blk: {
+            const held = p.files_lock.acquire();
+            defer p.files_lock.release(held);
+            if (viewSlot(p, me).* != v) break :blk false;
+            const mine = new orelse v;
+            if (mine) |x| kview.retain(x);
+            o.* = .{ .view = mine, .cwd = vfs.dirs.retain(cwdSlot(p).*.?), .umask = .init(umaskOf(p).load(.monotonic)) };
+            if (me.own_fs) |was| {
+                was.refs -= 1;
+                if (was.refs == 0) gone = was;
+            }
+            me.own_fs = o;
+            break :blk true;
+        };
+        if (gone) |g| freeFs(g);
+        if (done) return;
+        heap.allocator.destroy(o);
+    }
+}
+
+/// `execve`'s: what the calling thread `me` saw the filesystem by, if
+/// that was its own, is its process's from now on, as on Linux, where
+/// the thread that calls `execve` keeps its namespace and its `fs_struct`
+/// and becomes the process. The other threads have ended. Not inlined.
+noinline fn adoptOwnFs(p: *Process, me: *thread.Thread) void {
+    const o = me.own_fs orelse return;
+    var old_view: ?*kview.View = null;
+    var old_cwd: ?*vfs.Dir = null;
+    {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        old_view = p.view;
+        old_cwd = p.cwd;
+        if (o.view) |v| kview.retain(v);
+        @atomicStore(?*kview.View, &p.view, o.view, .release);
+        p.cwd = if (o.cwd) |d| vfs.dirs.retain(d) else null;
+        p.umask.store(o.umask.load(.monotonic), .monotonic);
+        me.own_fs = null;
+    }
+    // (No thread is left that looks at the view the process had, and
+    // others look at a process's only held: `viewHeldOf`.)
+    if (old_view) |v| kview.release(v);
+    if (old_cwd) |d| vfs.dirs.release(d);
+    dropFs(p, o);
+}
+
+/// What the main thread of `p` sees the filesystem by, if not as the
+/// process: null also once that thread has ended. Tree lock and
+/// `files_lock` held.
+fn mainOwnLocked(p: *Process) ?*ThreadFs {
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        if (isMainThread(p, one)) return one.own_fs;
+    }
+    return null;
+}
+
+/// The view of `p` as others see it (its mounts in `/proc/<pid>/mounts`):
+/// its main thread's, held, which the caller lets go of (`putView`).
+pub fn viewHeldOf(p: *Process) ?*kview.View {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const v = if (mainOwnLocked(p)) |o| o.view else p.view;
+    if (v) |x| kview.retain(x);
+    return v;
+}
+
+/// Let go of a view from `viewHeldOf`.
+pub fn putView(v: ?*const kview.View) void {
+    if (v) |held| kview.release(@constCast(held));
+}
+
+/// The working directory of `p` as others see it (`/proc/<pid>/cwd`):
+/// its main thread's, held once more (`vfs.dirs.release`); null once the
+/// process gave it up.
+pub fn cwdHeldOf(p: *Process) ?*vfs.Dir {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const d = (if (mainOwnLocked(p)) |o| o.cwd else p.cwd) orelse return null;
+    return vfs.dirs.retain(d);
+}
+
+/// For each view a thread of `p` has for itself (`ThreadFs`), the view
+/// `make` narrows it to, kept beside it until `commitOwn` puts it in
+/// place or `undoOwn` lets it go; on an error none is kept. Tree lock
+/// and `files_lock` held.
+fn narrowOwn(p: *Process, ctx: anytype, comptime E: type, comptime make: fn (@TypeOf(ctx), ?*kview.View) E!*kview.View) E!void {
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        const o = one.own_fs orelse continue;
+        if (o.narrowed != null) continue; // shared with a thread seen already
+        o.narrowed = make(ctx, o.view) catch |e| {
+            undoOwn(p);
+            return e;
+        };
+    }
+}
+
+fn undoOwn(p: *Process) void {
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        const o = one.own_fs orelse continue;
+        if (o.narrowed) |n| kview.release(n);
+        o.narrowed = null;
+    }
+}
+
+fn commitOwn(p: *Process) void {
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) {
+        const o = one.own_fs orelse continue;
+        const n = o.narrowed orelse continue;
+        o.narrowed = null;
+        const old = o.view;
+        // As `setView`: the old one stays, kept by the new.
+        @atomicStore(?*kview.View, &o.view, n, .release);
+        if (old) |x| kview.release(x);
+    }
+}
+
+/// Narrow the view of `p` and each view a thread of it has for itself
+/// with `make`, all of them or, on an error, none.
+fn narrowAll(p: *Process, ctx: anytype, comptime E: type, comptime make: fn (@TypeOf(ctx), ?*kview.View) E!*kview.View) E!void {
+    const tree = tree_lock.acquire();
+    defer tree_lock.release(tree);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    const old = p.view;
+    const new = try make(ctx, old);
+    narrowOwn(p, ctx, E, make) catch |e| {
+        kview.release(new);
+        return e;
+    };
+    commitOwn(p);
+    // The old one stays, kept by the new (`view.zig`): a thread looking
+    // at it now is safe; the process's own reference is the new one's.
+    @atomicStore(?*kview.View, &p.view, new, .release);
+    if (old) |o| kview.release(o);
 }
 
 /// What `vfs.walk` asks of the view `v` (null: nothing), and where it
@@ -2705,7 +3018,7 @@ pub fn changeOwnCred(c: Cred, groups: ?*cred_mod.Groups) error{NotPermitted}!voi
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
     const new_groups = groups orelse me.groups;
-    if (!kview.allowsIds(p.view, heldIds(&c, new_groups))) return error.NotPermitted;
+    if (!kview.allowsIds(viewSlot(p, me).*, heldIds(&c, new_groups))) return error.NotPermitted;
     if (cred_mod.identityChanged(&me.cred, &c)) p.dumpable.store(0, .release);
     me.cred = c;
     if (groups) |g| {
@@ -2733,14 +3046,15 @@ pub fn viewAllowsOwner(uid: ?u32, gid: ?u32) bool {
     const p = thread.current().process orelse return true;
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
-    return kview.allowsOwner(p.view, uid, gid);
+    return kview.allowsOwner(viewSlot(p, thread.current()).*, uid, gid);
 }
 
 /// Narrow the users and groups `p`'s view allows to `users` and `groups`
 /// (`view.narrowIds`): `error.Wider` if that would allow an ID it does
 /// not now, `error.Held` if one of `p`'s threads holds one they leave
 /// out. With `nosuid`, set-ID bits count for nothing in it
-/// (`view.markNosuid`).
+/// (`view.markNosuid`). The view of each thread that has its own is
+/// narrowed with the process's, all of them or none (`narrowOwn`).
 pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32, nosuid: bool) kview.IdsError!void {
     const racing = build_options.is_test and execRaceNarrowing(p);
     defer if (racing) force_exec_race.store(3, .release);
@@ -2749,9 +3063,23 @@ pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32, nosuid: 
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
     const me = thread.current();
+    const Ids = struct {
+        users: []const u32,
+        groups: []const u32,
+        now: viewids.Held,
+        nosuid: bool,
+
+        fn make(c: @This(), from: ?*kview.View) kview.IdsError!*kview.View {
+            const made = try kview.narrowIds(from, c.users, c.groups, c.now);
+            if (c.nosuid) kview.markNosuid(made);
+            return made;
+        }
+    };
+    const ids: Ids = .{ .users = users, .groups = groups, .now = heldIds(&me.cred, me.groups), .nosuid = nosuid };
     const old = p.view;
-    const new = try kview.narrowIds(old, users, groups, heldIds(&me.cred, me.groups));
-    if (nosuid) kview.markNosuid(new);
+    const new = try ids.make(old);
+    // (The users and groups allowed are the same in each of its threads'
+    // views: asked of the process's.)
     var t = p.thread_list;
     while (t) |one| : (t = one.proc_next) {
         if (!kview.allowsIds(new, heldIds(&one.cred, one.groups))) {
@@ -2759,6 +3087,11 @@ pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32, nosuid: 
             return error.Held;
         }
     }
+    narrowOwn(p, ids, kview.IdsError, Ids.make) catch |e| {
+        kview.release(new);
+        return e;
+    };
+    commitOwn(p);
     // As `setView`: the old one stays, kept by the new.
     @atomicStore(?*kview.View, &p.view, new, .release);
     if (old) |o| kview.release(o);
@@ -2766,43 +3099,57 @@ pub fn setViewIds(p: *Process, users: []const u32, groups: []const u32, nosuid: 
 
 /// Narrow the abstract Unix-domain names `p` may bind to those that begin
 /// with one of `prefixes` (`view.narrowNames`): `error.Wider` if that
-/// would allow one it may not bind now. `nosuid` as `setViewIds`.
+/// would allow one it may not bind now. `nosuid` as `setViewIds`, and a
+/// thread's own view as there.
 pub fn setViewNames(p: *Process, prefixes: []const []const u8, nosuid: bool) kview.Error!void {
-    const held = p.files_lock.acquire();
-    defer p.files_lock.release(held);
-    const old = p.view;
-    const new = try kview.narrowNames(old, prefixes);
-    if (nosuid) kview.markNosuid(new);
-    // As `setView`: the old one stays, kept by the new.
-    @atomicStore(?*kview.View, &p.view, new, .release);
-    if (old) |o| kview.release(o);
+    const Names = struct {
+        prefixes: []const []const u8,
+        nosuid: bool,
+
+        fn make(c: @This(), from: ?*kview.View) kview.Error!*kview.View {
+            const made = try kview.narrowNames(from, c.prefixes);
+            if (c.nosuid) kview.markNosuid(made);
+            return made;
+        }
+    };
+    return narrowAll(p, Names{ .prefixes = prefixes, .nosuid = nosuid }, kview.Error, Names.make);
 }
 
 /// Narrow `p`'s view to `paths` (normalized, absolute): `error.Wider` if
-/// that would show anything it does not see now. `nosuid` as `setViewIds`.
+/// that would show anything it does not see now. `nosuid` as
+/// `setViewIds`. The view of each thread that has its own is narrowed
+/// with the process's (`narrowAll`): `error.Wider` too if `paths` hold
+/// what one of those does not see (a thread with a root of its own).
 pub fn setView(p: *Process, paths: []const []const u8, nosuid: bool) kview.Error!void {
-    const held = p.files_lock.acquire();
-    defer p.files_lock.release(held);
-    const old = p.view;
-    const new = try kview.narrow(old, paths);
-    if (nosuid) kview.markNosuid(new);
-    // The old one stays, kept by the new (`view.zig`): a thread looking
-    // at it now is safe; the process's own reference is the new one's.
-    @atomicStore(?*kview.View, &p.view, new, .release);
-    if (old) |o| kview.release(o);
+    const Paths = struct {
+        paths: []const []const u8,
+        nosuid: bool,
+
+        fn make(c: @This(), from: ?*kview.View) kview.Error!*kview.View {
+            const made = try kview.narrow(from, c.paths);
+            if (c.nosuid) kview.markNosuid(made);
+            return made;
+        }
+    };
+    return narrowAll(p, Paths{ .paths = paths, .nosuid = nosuid }, kview.Error, Paths.make);
 }
 
-/// Give `p` the view `new`, made from `old` (`view.rooted`, `view.unshared`),
-/// if `old` is still its view; false, and `new` let go of, if another
-/// thread changed it meanwhile (the caller makes it again from the one
-/// there now).
+/// Give the calling thread of `p`, and the threads that see the
+/// filesystem as it does (all of them, unless it has its own: `ThreadFs`),
+/// the view `new`, made from `old` (`view.rooted`, `view.unshared`), if
+/// `old` is still its view; false, and `new` let go of, if another thread
+/// changed it meanwhile (the caller makes it again from the one there
+/// now).
 pub fn swapView(p: *Process, old: ?*kview.View, new: *kview.View) bool {
     const swapped = blk: {
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
-        if (p.view != old) break :blk false;
+        // (Its own, where the caller is a thread of `p` that has one.)
+        const me = thread.current();
+        const slot = if (me.process == p) viewSlot(p, me) else &p.view;
+        if (slot.* != old) break :blk false;
         // As `setView`: the old one stays, kept by the new.
-        @atomicStore(?*kview.View, &p.view, new, .release);
+        @atomicStore(?*kview.View, slot, new, .release);
         break :blk true;
     };
     if (!swapped) {
@@ -3298,6 +3645,7 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
     if (!execCredStands(p, me, setid, cred)) return error.ViewChanged;
 
     replaceProgram(p, img, name_copy, exec_name);
+    adoptOwnFs(p, me);
     resetForExec(p, me);
     commitExecCred(p, me, cred);
 
@@ -3373,7 +3721,8 @@ fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec 
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
         // A view narrowed or moved without the privilege: as `nosuid`.
-        break :blk !kview.noSuid(p.view) and kview.allowsIds(p.view, heldIds(&after.cred, me.groups));
+        const v = viewSlot(p, me).*;
+        break :blk !kview.noSuid(v) and kview.allowsIds(v, heldIds(&after.cred, me.groups));
     };
     if (allowed) return after;
     var bare = file;

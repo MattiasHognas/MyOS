@@ -19,7 +19,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What is left before the stop: a use-after-free in the walk from a held directory, a thread's own mounts, `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (FS-137, VIEW-48, VIEW-49, PROG-46, MEM-14)
+- What is left before the stop: a use-after-free in the walk from a held directory, `pivot_root` for every process of the table, `O_PATH`, room on the kernel stack (FS-137, VIEW-49, PROG-46, MEM-14)
 - **Version 0.3, and a stop: I decide before the first desktop is begun.**
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - A file is an object, not its path (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
@@ -1548,7 +1548,7 @@ Next free id: MEM-15
 
 ## Views, rights and profiles
 
-Next free id: VIEW-53
+Next free id: VIEW-55
 
 Two layers, kept apart (decided 2026-12-08,
 [decisions](decisions.md#after-010)). What Linux's programs can see of
@@ -1760,7 +1760,9 @@ Linux) or the view's (said in one place).
   working directory of every process in it that had the old root
   (`chroot_fs_refs`). To do: the table changed in place where it is
   the caller's own already, and the root kept with the table for the
-  processes whose root was the old one.
+  processes whose root was the old one (and the threads that have a
+  view of their own, `process.ThreadFs`: each is a holder of a view as
+  a process is).
   - When a runtime pivots for a process that is not its child (a helper
     that joined the namespace with `setns`).
 - [ ] **VIEW-50 A directory held across `pivot_root` reaches its tree**:
@@ -1843,17 +1845,36 @@ Linux) or the view's (said in one place).
   holds the CPU of whoever binds. To do: a wait that sleeps, or the
   count of changes kept for the filesystem instead of each mount.
   - When a profile or a stall shows it.
-- [ ] **VIEW-48 `unshare(CLONE_NEWNS)` by one thread of several**:
-  `unshare` with `CLONE_NEWNS`, `CLONE_FS` or `CLONE_FILES` is `EINVAL`
-  in a process with more than one thread; Linux gives the calling
-  thread alone a mount namespace, working directory or descriptor table
-  of its own (a Go program does it on a thread it keeps:
-  `runtime.LockOSThread`, then `unshare`). A view, the working
-  directory and the descriptors belong to the process here. To do: the
-  view and the working directory kept by the thread (as its
-  credentials are), a process's being its first thread's.
-  - When a program needs it (a container tool written in Go that does
-    not start a single-threaded helper first, as `runc` does).
+- [ ] **VIEW-53 A descriptor table of one thread's own
+  (`CLONE_FILES`)**: `unshare(CLONE_FILES)` beside other threads is
+  `EINVAL`, and `clone` of a thread without `CLONE_FILES` shares the
+  table all the same; Linux gives the thread a copy of the descriptor
+  table, as it gives a mount table, a root and a working directory
+  (which a thread can have for itself here since 2026-12-14,
+  `process.ThreadFs`). The table, its close-on-exec flags and its lock
+  are the process's (`Process.files`, `fd_info`, `files_lock`, some
+  140 uses in `process.zig` and `syscall.zig`). To do: the table
+  reached through the thread as the view is, a copy made at `unshare`
+  and at `clone`, `execve` taking the calling thread's, record locks
+  and `close_range(CLOSE_RANGE_UNSHARE)` going by the table. `clone`
+  of a process with `CLONE_FS` gets a copy too where Linux shares
+  (syscalls.md): the same change, between processes.
+  - When a program needs it (none seen: Go's runtime and the container
+    tools unshare the mounts, not the descriptors).
+- [ ] **VIEW-54 A thread's own mounts and directory in `/proc`**:
+  `/proc/<pid>/mountinfo`, `mounts`, `cwd` and `root` say the process's,
+  which is its main thread's, as on Linux; a thread that has its own
+  (`unshare(CLONE_NEWNS)` beside other threads) reads its own on Linux
+  through `/proc/thread-self` and `/proc/<pid>/task/<tid>/`, which here
+  have `comm`, `stat` and `status` only, and there is no
+  `/proc/thread-self` (Go's `moby/sys/mountinfo` reads
+  `/proc/thread-self/mountinfo` and falls back to `/proc/self`, where
+  it then reads the main thread's mounts). `/proc/self/root` says `/`
+  whichever thread reads it. To do: `thread-self`, and `mountinfo`,
+  `mounts`, `cwd` and `root` in a thread's directory, from that
+  thread's own (`process.ThreadFs`).
+  - When a program reads them (a container tool written in Go that
+    looks at its mounts after `unshare` on a locked thread).
 - [ ] **VIEW-36 `mprotect` adding `PROT_EXEC` to a file's mapping under
   a `noexec` mount**: `mmap` with `PROT_EXEC` of a file under a mount
   with `MS_NOEXEC` is `EPERM` (since 2026-12-14), but `mprotect` of a

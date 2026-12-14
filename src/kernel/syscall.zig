@@ -341,7 +341,7 @@ const Path = struct {
             if (w.dirfd == CWD) {
                 const held = p.files_lock.acquire();
                 defer p.files_lock.release(held);
-                break :held fromHeld(p.cwd.?, v, raw, out, base_buf, w);
+                break :held fromHeld(proc.cwdSlot(p).*.?, v, raw, out, base_buf, w);
             }
             w.relative_to_dir = true;
             var rights: proc.Rights = undefined;
@@ -373,7 +373,7 @@ const Path = struct {
             if (w.dirfd == CWD) {
                 const held = p.files_lock.acquire();
                 defer p.files_lock.release(held);
-                break :held heldGiven(p.cwd.?, w, raw);
+                break :held heldGiven(proc.cwdSlot(p).*.?, w, raw);
             }
             w.relative_to_dir = true;
             var rights: proc.Rights = undefined;
@@ -689,7 +689,7 @@ const Path = struct {
         /// reached set up; 0, the system call's error, or `AGAIN`.
         fn prepare(w: *Walking, p: *proc.Process, ptr: u64) u64 {
             const out = w.storage[abi.PATH_MAX..][0 .. abi.PATH_MAX - 1];
-            const v = @atomicLoad(?*kview.View, &p.view, .acquire);
+            const v = proc.viewOf(p);
             // Only a view that moves has its paths made plain before the
             // walk: any other path is walked as it was given.
             if (!kview.isMoving(v)) return w.prepareGiven(p, v, ptr);
@@ -1491,7 +1491,7 @@ fn dirTextOf(dirfd: u64) ?DirText {
 fn cwdHeld(p: *proc.Process) *vfs.Dir {
     const held = p.files_lock.acquire();
     defer p.files_lock.release(held);
-    return vfs.dirs.retain(p.cwd.?);
+    return vfs.dirs.retain(proc.cwdSlot(p).*.?);
 }
 
 /// The Linux error number for what the filesystem layer said.
@@ -2548,7 +2548,7 @@ fn changeGoneDir(d: *vfs.Dir, was_at: []const u8, asked: GoneChange) u64 {
 /// `umask`: set the calling process's creation mask, return the old one.
 fn sysUmask(mask: u64) u64 {
     const p = thread.current().process orelse return 0o022;
-    return p.umask.swap(@truncate(mask & 0o777), .acq_rel);
+    return proc.umaskOf(p).swap(@truncate(mask & 0o777), .acq_rel);
 }
 
 /// The mode and owner a new file (`dir` false) or directory at `path`
@@ -2563,7 +2563,7 @@ fn madeBy(path: []const u8, walked: *const vfs.Walked, mode: u64, dir: bool, fal
     const fs_uid = me.cred.uid[proc.Cred.FS];
     const p = me.process orelse return .{ .mode = fallback, .uid = fs_uid, .gid = me.cred.gid[proc.Cred.FS] };
     const groups: []const u32 = if (me.groups) |g| g.ids else &.{};
-    const m = kcred.made(&me.cred, groups, parentAttrs(path, walked), @truncate(mode & 0o7777), p.umask.load(.monotonic), dir);
+    const m = kcred.made(&me.cred, groups, parentAttrs(path, walked), @truncate(mode & 0o7777), proc.umaskOf(p).load(.monotonic), dir);
     return .{ .mode = @intCast(m.mode), .uid = fs_uid, .gid = m.gid };
 }
 
@@ -3425,7 +3425,7 @@ const HeldHints = struct {
 
 /// Whether a path given from the directory `dirfd` may be one for
 /// `heldWalk`: from a directory that the hints do not say is to be
-/// walked from by the text (`HeldHints`), by a process with no view,
+/// walked from by the text (`HeldHints`), by a caller with no view (its thread's own or its process's),
 /// with no directory being renamed or removed. Asked before anything is
 /// set up for the walk, and nothing of the program's is read for it: a
 /// directory that is not walked from by its object costs this and no
@@ -3433,7 +3433,7 @@ const HeldHints = struct {
 fn heldMay(dirfd: u64) bool {
     const p = thread.current().process orelse return false;
     if (HeldHints.skips(p, fdArg(dirfd))) return false;
-    if (@atomicLoad(?*kview.View, &p.view, .acquire) != null) return false;
+    if (proc.viewOf(p) != null) return false;
     return !vfs.dirs.isMoving();
 }
 
@@ -3679,7 +3679,8 @@ fn objectOf(given: *const Path) ?Object {
     if (given.object) |d| return .{ .dir = vfs.dirs.retain(d) };
     switch (proc_fs.linkedOf(given.walked.handle) orelse return null) {
         .fd => |fd| return .{ .file = .{ .of = getFile(fd) orelse return null, .fd = fd } },
-        .cwd => return .{ .dir = cwdHeld(p) },
+        // (The process's: its main thread's, as `/proc/self` is.)
+        .cwd => return .{ .dir = proc.cwdHeldOf(p) orelse return null },
     }
 }
 
@@ -6053,8 +6054,9 @@ fn setCwdTo(d: *vfs.Dir) void {
     const old = blk: {
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
-        const before = p.cwd;
-        p.cwd = d;
+        const slot = proc.cwdSlot(p);
+        const before = slot.*;
+        slot.* = d;
         break :blk before;
     };
     if (old) |o| vfs.dirs.release(o);
@@ -6085,7 +6087,7 @@ fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     defer putPathBuffer(storage);
     const room = ListRoom.of(storage);
     // In a view: what it hides is not listed (`view.zig`).
-    const v: ?*kview.View = if (thread.current().process) |p| @atomicLoad(?*kview.View, &p.view, .acquire) else null;
+    const v: ?*kview.View = viewNow();
     // The directory as it is named now (the listing goes by its path,
     // and a call takes one path for all it lists); a removed one has
     // nothing, not "." either (Linux's `ENOENT`). A path longer than
@@ -7714,7 +7716,7 @@ fn unixNameToUser(name: kunix.Name, ptr: u64, len_ptr: u64) bool {
 /// view keeps it.
 fn viewNow() ?*kview.View {
     const p = thread.current().process orelse return null;
-    return @atomicLoad(?*kview.View, &p.view, .acquire);
+    return proc.viewOf(p);
 }
 
 /// `bind` of a Unix-domain socket. An abstract name is taken if nobody
@@ -9956,13 +9958,36 @@ fn sysClone(f: *const arch.Frame) u64 {
     if (flags & proc.CLONE.THREAD == 0) return newProcess(f, args, @intCast(flags & 0xFF), f.rdx);
     if (flags & proc.CLONE.THREAD_FLAGS != proc.CLONE.THREAD_FLAGS) return err(.INVAL);
     if (flags & proc.CLONE.PIDFD != 0) return err(.INVAL);
-    const tid = proc.cloneThread(f, args) catch |e| return switch (e) {
-        error.OutOfMemory => err(.NOMEM),
-        error.Fault => err(.FAULT),
-        error.BadAddress => err(.PERM),
-        error.ProcessEnding => err(.INTR),
-    };
-    return tid;
+    return newThread(f, args);
+}
+
+/// `clone` and `clone3` with `CLONE_THREAD`: a new thread of the calling
+/// process (`proc.cloneThread`). With `CLONE_FS` it shares its creator's
+/// root, working directory and creation mask, as every thread a C
+/// library makes does; without, it starts with a copy of them that is
+/// its own. `CLONE_NEWNS`: a mount table of its own too, as `unshare`
+/// gives one (`EPERM` without `CAP_SYS_ADMIN`; `EINVAL` with `CLONE_FS`,
+/// as on Linux).
+fn newThread(f: *const arch.Frame, args: proc.CloneArgs) u64 {
+    const C = proc.CLONE;
+    if (args.flags & C.NEWNS != 0) {
+        if (args.flags & C.FS != 0) return err(.INVAL);
+        if (mayMount()) |e| return e;
+    }
+    while (true) {
+        var with = args;
+        if (args.flags & C.NEWNS != 0) with.view = kview.unshared(viewNow()) catch return err(.NOMEM);
+        // (The new thread holds it for itself.)
+        defer if (with.view) |v| kview.release(v);
+        return proc.cloneThread(f, with) catch |e| switch (e) {
+            error.OutOfMemory => err(.NOMEM),
+            error.Fault => err(.FAULT),
+            error.BadAddress => err(.PERM),
+            error.ProcessEnding => err(.INTR),
+            // Another thread changed the view meanwhile: made again from it.
+            error.ViewChanged => continue,
+        };
+    }
 }
 
 /// `clone3`: `clone` with its arguments in a structure of `size` bytes,
@@ -9994,13 +10019,7 @@ fn sysClone3(f: *const arch.Frame) u64 {
     }
     if (args.flags & proc.CLONE.THREAD_FLAGS != proc.CLONE.THREAD_FLAGS) return err(.INVAL);
     if (args.exit_signal != 0 or args.flags & proc.CLONE.PIDFD != 0) return err(.INVAL);
-    const tid = proc.cloneThread(f, .{ .flags = args.flags, .stack = top, .parent_tid = args.parent_tid, .child_tid = args.child_tid, .tls = args.tls }) catch |e| return switch (e) {
-        error.OutOfMemory => err(.NOMEM),
-        error.Fault => err(.FAULT),
-        error.BadAddress => err(.PERM),
-        error.ProcessEnding => err(.INTR),
-    };
-    return tid;
+    return newThread(f, .{ .flags = args.flags, .stack = top, .parent_tid = args.parent_tid, .child_tid = args.child_tid, .tls = args.tls });
 }
 
 /// `clone` and `clone3` without `CLONE_THREAD`, `fork` and `vfork`: a new
@@ -10898,7 +10917,7 @@ noinline fn mountTmpfs(target: []const u8, data: u64, flags: vfs.MountFlags) u64
 /// a value it does not take, `EFAULT`.
 noinline fn vfatOwners(data: u64, out: *fat32.Owners) ?u64 {
     const c = &thread.current().cred;
-    const umask: u16 = if (thread.current().process) |p| @truncate(p.umask.load(.monotonic)) else 0o022;
+    const umask: u16 = if (thread.current().process) |p| @truncate(proc.umaskOf(p).load(.monotonic)) else 0o022;
     const defaults = fat32.Owners.defaultsFor(c.uid[kcred.REAL], c.gid[kcred.REAL], umask);
     if (data == 0) {
         out.* = defaults;
@@ -11088,32 +11107,34 @@ noinline fn moveMount(source_ptr: u64, target: *const Path, target_dir: bool) u6
     return 0;
 }
 
-/// `unshare(flags)`: with `CLONE_NEWNS`, the calling process has a mount
+/// `unshare(flags)`: with `CLONE_NEWNS`, the calling thread has a mount
 /// table of its own from now on, a copy of the one it saw
 /// (`view.unshared`: a view made for it that differs from its old one
-/// by the table alone), and so have the children it makes after; what
-/// it mounts, binds, moves and unmounts then is seen by them and by no
-/// one else. `EPERM` without `CAP_SYS_ADMIN`. `CLONE_FS`, `CLONE_FILES`
-/// and `CLONE_SYSVSEM` ask for what a process with one thread has
-/// already (nothing of those is shared between processes): taken.
-/// `EINVAL` in a process with more than one thread: Linux gives the
-/// calling thread alone a table, a working directory or descriptors of
-/// its own, and those are the process's here. The other namespaces are
-/// not there: `EINVAL`, as on a Linux built without them.
+/// by the table alone), and so have the threads and the children it
+/// makes after; what it mounts, binds, moves and unmounts then is seen
+/// by them and by no one else. `EPERM` without `CAP_SYS_ADMIN`. With
+/// `CLONE_FS`, which `CLONE_NEWNS` implies as on Linux, its root,
+/// working directory and creation mask are its own: what it or another
+/// thread of its process changes of them after is not the other's. In a
+/// process with one thread that is the process, as before; beside other
+/// threads the caller alone gets its own (`proc.unshareFs`) and the
+/// others keep what they had, as on Linux (a Go program does it on a
+/// thread it keeps: `runtime.LockOSThread`, then `unshare`).
+/// `CLONE_SYSVSEM` asks for what is there (no semaphore undo is kept)
+/// and so does `CLONE_FILES` in a process with one thread; beside other
+/// threads `CLONE_FILES` is `EINVAL`: the descriptors are the process's
+/// here, where Linux gives the caller a copy of the table. The other
+/// namespaces are not there: `EINVAL`, as on a Linux built without
+/// them. `ENOMEM`.
 fn sysUnshare(flags: u64) u64 {
     const C = proc.CLONE;
     const p = thread.current().process orelse return err(.NOSYS);
     if (flags & ~@as(u64, C.NEWNS | C.FS | C.FILES | C.SYSVSEM) != 0) return err(.INVAL);
-    if (flags == 0) return 0;
-    if (@atomicLoad(u32, &p.thread_count, .acquire) > 1) return err(.INVAL);
-    if (flags & C.NEWNS == 0) return 0;
-    if (mayMount()) |e| return e;
-    while (true) {
-        const v = viewNow();
-        const new = kview.unshared(v) catch return err(.NOMEM);
-        if (proc.swapView(p, v, new)) return 0;
-        // Another thread changed the view meanwhile: made again from it.
-    }
+    if (flags & C.FILES != 0 and @atomicLoad(u32, &p.thread_count, .acquire) > 1) return err(.INVAL);
+    if (flags & (C.NEWNS | C.FS) == 0) return 0;
+    if (flags & C.NEWNS != 0) if (mayMount()) |e| return e;
+    proc.unshareFs(p, flags & C.NEWNS != 0) catch return err(.NOMEM);
+    return 0;
 }
 
 /// The kernel's own filesystem of type `kind`, which has no device.
@@ -11223,7 +11244,7 @@ fn sysUmount2(target_ptr: u64, flags: u64) u64 {
 /// of its own; null for none such there.
 fn unmountInView(target: []const u8) ?u64 {
     const p = thread.current().process orelse return null;
-    if (@atomicLoad(?*kview.View, &p.view, .acquire) == null) return null;
+    if (proc.viewOf(p) == null) return null;
     vfs.unmountShared(target) catch |e| return switch (e) {
         error.Busy => err(.BUSY),
         error.NotMounted => null,
@@ -11250,7 +11271,7 @@ fn mayMountKind(kind: MountType) ?u64 {
         else => return null,
     };
     const p = thread.current().process orelse return null;
-    const v = @atomicLoad(?*kview.View, &p.view, .acquire);
+    const v = proc.viewOf(p);
     return if (kview.covers(v, home)) null else err(.PERM);
 }
 
@@ -11258,7 +11279,7 @@ fn mayMountKind(kind: MountType) ?u64 {
 /// before it mounts or unmounts: what it changes is seen in it alone.
 fn ownCallerTable() void {
     const p = thread.current().process orelse return;
-    if (@atomicLoad(?*kview.View, &p.view, .acquire)) |v| kview.ownTable(v);
+    if (proc.viewOf(p)) |v| kview.ownTable(v);
 }
 
 /// `EPERM` unless the calling process may do a privileged machine or
@@ -11268,7 +11289,7 @@ noinline fn mayNotPrivileged(cap: kcred.Cap) ?u64 {
     const me = thread.current();
     const p = me.process orelse return err(.NOSYS);
     // (A view that is only a mount table of its own confines nothing.)
-    if (kview.limitOf(@atomicLoad(?*kview.View, &p.view, .acquire)) != null) return err(.PERM);
+    if (kview.limitOf(proc.viewOf(p)) != null) return err(.PERM);
     if (!kcred.capable(&me.cred, cap)) return err(.PERM);
     return null;
 }

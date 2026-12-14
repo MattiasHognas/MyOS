@@ -333,7 +333,7 @@ fn hasThread(me: *proc.Process, pid: u64, tid: u64) bool {
 /// `readlink` and for a path that goes on through it: what the link
 /// leads to is the open file itself (`linkedOf`).
 fn fdTarget(me: *proc.Process, fd: u64, buf: []u8) ?usize {
-    const v = @atomicLoad(?*kview.View, &me.view, .acquire);
+    const v = proc.viewOf(me);
     // Held past the table's lock: the open file may be closed meanwhile.
     const of = blk: {
         const held = me.files_lock.acquire();
@@ -354,12 +354,9 @@ fn fdTarget(me: *proc.Process, fd: u64, buf: []u8) ?usize {
 
 /// What the link `cwd` of `me` says: its working directory's path now.
 fn cwdTarget(me: *proc.Process, buf: []u8) usize {
-    const v = @atomicLoad(?*kview.View, &me.view, .acquire);
-    const d = blk: {
-        const held = me.files_lock.acquire();
-        defer me.files_lock.release(held);
-        break :blk vfs.dirs.retain(me.cwd.?);
-    };
+    const v = proc.viewOf(me);
+    // (The process's, as `/proc/self` is: its main thread's.)
+    const d = proc.cwdHeldOf(me) orelse return 0;
     defer vfs.dirs.release(d);
     return dirTarget(v, d, buf);
 }

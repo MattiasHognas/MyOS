@@ -1359,6 +1359,35 @@ A decision that is changed is changed here too, with the date and why.
     over making the caller's own view's table its own
     (`view.ownTable`), which every process of that view would have
     seen change.
+  - **A thread can have a view, a working directory and a mask of its
+    own, beside its process's** (2026-12-14; `process.ThreadFs`,
+    `Thread.own_fs`): Linux keeps a mount namespace and an `fs_struct`
+    (root, working directory, mask) with each task, and
+    `unshare(CLONE_NEWNS)` or `CLONE_FS` by one thread of several gives
+    that thread alone its own, which a Go program relies on
+    (`runtime.LockOSThread`, then `unshare`). Here the three stay the
+    process's, and a thread that asks for its own gets a small object
+    with a view, a directory and a mask, which the threads it makes
+    with `CLONE_FS` share and which goes with the last of them; a root
+    is the view's already, so the one object is both of Linux's.
+    `execve` makes the calling thread's the process's, `fork` starts
+    the child from the forking thread's, and what others see of a
+    process (`/proc/<pid>/cwd`, its mounts) is its main thread's, as
+    Linux shows its thread group leader's. Chosen over moving the
+    three out of the process into an object every thread points at
+    (Linux's shape): a path relative to the working directory would
+    read through one pointer more on every call, for what one program
+    in many asks for; this way a thread that has none of its own pays
+    one test of a field of its own structure (measured:
+    [development](development.md#storage-against-linux)).
+    A view is also what confines a process (its paths, users and
+    names), so **a narrowing by one thread narrows the view of every
+    thread of the process**, its own ones too, all or none
+    (`process.narrowAll`): a thread cannot keep a wider view by having
+    unshared first. Linux's own confinements (Landlock, seccomp) are a
+    thread's alone unless asked for all of them; a view is the
+    process's by design 1, and its threads share one memory.
+    The descriptor table is not a thread's own yet (VIEW-53).
   - **A filesystem is not made read-only by `MS_REMOUNT`** (VIEW-44):
     nothing here stops a filesystem's writers and writes out what it
     holds while it stays mounted, and a remount that only said yes
