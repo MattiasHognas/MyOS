@@ -93,8 +93,10 @@ if command -v dotnet >/dev/null; then
     rm -rf "$work"
     mkdir -p "$work"
     cp tools/bench/dotnet/bench.csproj tools/bench/dotnet/Program.cs "$work/"
-    ZIG_LINK_TARGET=x86_64-linux-musl dotnet publish "$work/bench.csproj" -c Release -r linux-musl-x64 \
-        -p:PublishAot=true -p:StaticExecutable=true -p:PositionIndependentExecutable=false \
+    # (No build servers left behind: they would keep what this script
+    # inherited open, a lock its caller holds among it.)
+    MSBUILDDISABLENODEREUSE=1 DOTNET_CLI_USE_MSBUILD_SERVER=0 ZIG_LINK_TARGET=x86_64-linux-musl dotnet publish "$work/bench.csproj" -c Release -r linux-musl-x64 \
+        -p:UseSharedCompilation=false -p:PublishAot=true -p:StaticExecutable=true -p:PositionIndependentExecutable=false \
         -p:CppCompilerAndLinker="$PWD/tests/fixtures/zig-link" -p:LinkerFlavor=lld -o "$work/out" >/dev/null
     cp "$work/out/dotnet-bench" "$extra/usr/bin/dotnet-bench"
 else

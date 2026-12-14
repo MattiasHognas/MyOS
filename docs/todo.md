@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The benchmark's table from one run of today's main (TEST-30)
+- `fsync` with four programs, slower than five days ago (IO-26)
 - What a desktop's programs meet: CPU time, `/dev/shm`, timers at their time, POSIX timers (PROG-14, PROG-50, MEM-13, PROG-51)
 - Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -100,7 +100,7 @@ installed beside another system (HW-1, HW-2, HW-14).
 
 ## I/O core and the page cache
 
-Next free id: IO-26
+Next free id: IO-27
 
 *Planned*
 
@@ -126,6 +126,15 @@ Next free id: IO-26
     answers and `F_SETPIPE_SZ` sets within Linux's bounds, an empty
     pipe costs no more memory than today, and `pipe_pingpong` is no
     slower.
+- [ ] **IO-26 `fsync` after an append with four programs is 2.5 times
+  slower than it was**: `native_fsync_append` with 4 copies takes
+  3.06 ms a call (two runs on dac3283, 2026-12-14) against 1.24 to
+  1.28 ms in the runs of 2026-12-09 (9573a26, 5b65080); Linux is at
+  1.22 ms in all of them, and one copy has not moved. Find the commit
+  (`tools/bench/run.sh --myos-only --only native_fsync_append` on each)
+  and what it made the four wait for.
+  - *Done when*: the cause is named and the four-copy figure is back
+    within 1.2 times Linux's, or what it buys is written down.
 - [ ] **IO-23 A first read in sequence from the disk as fast as
   Linux's**: `native_seq_read_cold` with one reader is 3.0 times
   ext4's (23 µs a 64 KiB call against 7.6) and `erofs_seq_read_cold`
@@ -2973,19 +2982,6 @@ Next free id: TEST-31
 
 *Planned*
 
-- [ ] **TEST-30 The benchmark's table from one run of today's main**:
-  the rows of [development](development.md#where-things-stand) are
-  from runs of several days and commits, and some no longer hold:
-  `http_go` with one connection is 6.5 to 7.2 µs, not 34.4, and
-  `tcp_connect` with one copy measured 5.4 µs in a loop against the
-  table's 11.8. One full run of both systems on one commit, with
-  nothing else measuring on the machine, kept in
-  `tools/bench/results/`, and every row from it.
-  With it, three probes added to `tools/bench/bench.zig` so their gaps
-  are followed: the walk alone (`readlinkat` of a file), `fstat`, and
-  `stat` of a name that is not there.
-  - *Done when*: every row of the tables names that one run, and the
-    three probes are rows.
 - [ ] **TEST-17 "I/O stress" stopped by the watchdog, once**: in CI
   (2026-12-13, the four-CPU suite under UEFI, Debug) the case's second
   run on the FAT32 volume, which takes under a second, was not done

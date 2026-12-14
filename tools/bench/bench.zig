@@ -1417,6 +1417,55 @@ fn opLookupCold(copy: usize, _: usize) ?u64 {
     return lookup(copy, LOOKUP_COLD_OPS);
 }
 
+/// `readlinkat` of names taken at random from the `BIG_N`, as `lookup`
+/// takes them: regular files, so each call walks the path and is refused
+/// with EINVAL. The walk alone, without what `stat` copies out.
+fn opReadlink(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    var target: [64]u8 = undefined;
+    var state = seedFor(copy);
+    for (0..LOOKUP_OPS) |k| {
+        if (pastDeadline()) return k;
+        const path = fsPath(&buf, "big/B{d:0>7}", .{next64(&state) % BIG_N});
+        const t0 = rdtsc();
+        const rc = linux.readlinkat(linux.AT.FDCWD, path, &target, target.len);
+        tailFrom(t0);
+        if (linux.errno(rc) != .INVAL) return null;
+    }
+    return LOOKUP_OPS;
+}
+
+/// `fstat` of one open file of the `BIG_N`: `stat` without the walk.
+fn opFstat(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    const fd = fsOpen(fsPath(&buf, "big/B{d:0>7}", .{copy}), .{ .ACCMODE = .RDONLY }) orelse return null;
+    defer _ = linux.close(fd);
+    var st: [144]u8 align(8) = undefined;
+    for (0..LOOKUP_OPS) |_| {
+        const t0 = rdtsc();
+        if (!ok(linux.syscall2(.fstat, @intCast(fd), @intFromPtr(&st)))) return null;
+        tailFrom(t0);
+    }
+    return LOOKUP_OPS;
+}
+
+/// `stat` of names that are not in the directory of the `BIG_N`, taken at
+/// random from as many: each refused with ENOENT.
+fn opStatNoent(copy: usize, _: usize) ?u64 {
+    var buf: [128]u8 = undefined;
+    var st: [144]u8 align(8) = undefined;
+    var state = seedFor(copy);
+    for (0..LOOKUP_OPS) |k| {
+        if (pastDeadline()) return k;
+        const path = fsPath(&buf, "big/N{d:0>7}", .{next64(&state) % BIG_N});
+        const t0 = rdtsc();
+        const rc = linux.syscall4(.newfstatat, @bitCast(@as(isize, linux.AT.FDCWD)), @intFromPtr(path), @intFromPtr(&st), linux.AT.SYMLINK_NOFOLLOW);
+        tailFrom(t0);
+        if (linux.errno(rc) != .NOENT) return null;
+    }
+    return LOOKUP_OPS;
+}
+
 // A tree walked.
 
 fn prepTree(_: usize) bool {
@@ -1523,9 +1572,10 @@ fn opStatCwd(_: usize, _: usize) ?u64 {
 
 /// The names of the storage benchmarks, without the volume's label.
 const fs_names = [_][]const u8{
-    "seq_write", "seq_read", "seq_read_cold", "rand_read",   "rand_read_cold", "rand_write",     "rand_write_cold", "fsync_append",
-    "create",    "stat",     "unlink",        "lookup",      "lookup_cold",    "tree_walk_cold", "tree_walk",       "rename",
-    "link",      "ls_bin",   "ls_lib",        "ls_bin_cold", "ls_lib_cold",    "stat_up",        "stat_cwd",
+    "seq_write", "seq_read",   "seq_read_cold", "rand_read",   "rand_read_cold", "rand_write",     "rand_write_cold", "fsync_append",
+    "create",    "stat",       "unlink",        "lookup",      "lookup_cold",    "tree_walk_cold", "tree_walk",       "rename",
+    "link",      "ls_bin",     "ls_lib",        "ls_bin_cold", "ls_lib_cold",    "stat_up",        "stat_cwd",        "readlink",
+    "fstat",     "stat_noent",
 };
 
 /// Whether any benchmark of `label` is selected.
@@ -1618,12 +1668,43 @@ fn storageSet(cpus: usize) void {
     i = 0;
     while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("lookup", c, prepBig, opLookup);
     fsBench("lookup_cold", 1, prepBigCold, opLookupCold);
+    probes();
     fsBench("tree_walk_cold", 1, prepTreeCold, opWalk);
     fsBench("tree_walk", 1, prepTree, opWalk);
     fsBench("stat_up", 1, prepTree, opStatUp);
     i = 0;
     while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("stat_cwd", c, prepTree, opStatCwd);
     _ = linux.chdir("/");
+}
+
+/// The parts of a `stat` of the large directory, one copy each: the walk
+/// alone (`readlink`), the inode's answer alone (`fstat`), and a name that
+/// is not there (`stat_noent`).
+fn probes() void {
+    probe_warm = false;
+    fsBench("readlink", 1, prepProbe, opReadlink);
+    fsBench("fstat", 1, prepProbe, opFstat);
+    fsBench("stat_noent", 1, prepProbe, opStatNoent);
+}
+
+/// Whether the names the probes ask for were all asked for once since
+/// the volume was mounted.
+var probe_warm = false;
+
+/// The large directory there, and each of its names and each name the
+/// probes look for and do not find asked for once, untimed: so the
+/// probes measure cached names, as `stat` does, not the first lookups
+/// after `lookup_cold` mounted the volume again.
+fn prepProbe(copies: usize) bool {
+    if (!prepBig(copies)) return false;
+    if (probe_warm) return true;
+    var buf: [128]u8 = undefined;
+    for (0..BIG_N) |j| {
+        _ = fsStat(linux.AT.FDCWD, fsPath(&buf, "big/B{d:0>7}", .{j}), null);
+        _ = fsStat(linux.AT.FDCWD, fsPath(&buf, "big/N{d:0>7}", .{j}), null);
+    }
+    probe_warm = true;
+    return true;
 }
 
 // An overlay: a writable filesystem laid over a read-only one.
@@ -1677,6 +1758,7 @@ fn runOverlay(cpus: usize) void {
     }
     i = 0;
     while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("lookup", c, prepBig, opLookup);
+    probes();
     fsBench("tree_walk", 1, prepTree, opWalk);
     i = 0;
     while (fsCopies(cpus, i)) |c| : (i += 1) fsBench("stat_cwd", c, prepTree, opStatCwd);
