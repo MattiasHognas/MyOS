@@ -20,9 +20,11 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- **Version 0.3: everything before it is on main; the version is ready to set after some LTP testing and docu work.**
+- Three promises to programs that were not kept: a pipe's write whole, `madvise` that says no, the file-size limit (IO-24, MEM-22, HARD-7)
+- **Version 0.3: everything before it is on main; the version is ready to set after the three fixes above and some docu work.**
 - Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once, whether `futex_pingpong` compares like with like, and a first read in sequence from the disk (TEST-28, NET-27, TEST-29, IO-23)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
+- What ordinary programs meet: CPU time, a pipe as large as Linux's, timers at their time, more processes, `/dev/shm`, POSIX timers, threads under `/proc`, and three programs that wait for ever (PROG-14, IO-25, MEM-13, MEM-23, PROG-50, PROG-51, PROG-54, PROG-53, PROG-52)
 - Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
 - Rights taken back from a running process (VIEW-2)
 - Changes in myfs side by side (FS-106)
@@ -94,10 +96,35 @@ installed beside another system (HW-1, HW-2, HW-14).
 
 ## I/O core and the page cache
 
-Next free id: IO-24
+Next free id: IO-26
 
 *Planned*
 
+- [ ] **IO-24 A pipe's write of up to 4096 bytes goes in whole**:
+  `pipeWrite` (`syscall.zig`) copies 256 bytes at a time and calls
+  `kpipe.write` for each piece, so another writer's piece comes in
+  between: two `dd bs=4096` into one pipe come out mixed at 256-byte
+  steps (19315 of 19316 runs of one letter were no multiple of 4096;
+  on Linux none). POSIX promises a write of up to `PIPE_BUF` (4096)
+  is not mixed with another's, and programs that log through a shared
+  pipe depend on it.
+  - *Done when*: a ring-3 case with several writers of 4096-byte
+    records of one letter each reads only whole records, a write of
+    more than a pipe holds still goes in pieces, and `pipe_pingpong`
+    is no slower.
+- [ ] **IO-25 A pipe as large as Linux's, and a `read` that takes what
+  is there**: a pipe holds 4096 bytes where Linux's holds 65536, so a
+  program that writes 64 KiB before anyone reads waits for ever;
+  `F_GETPIPE_SZ` and `F_SETPIPE_SZ` are `EINVAL` and
+  `/proc/sys/fs/pipe-max-size` is not there; and one `read` returns at
+  most 256 bytes (`pipeRead`'s `CHUNK`) where Linux returns everything
+  in the pipe up to the count. Linux allocates a pipe's pages as they
+  are written, so 64 KiB is its limit, not its cost.
+  - *Done when*: 65536 bytes are written to a pipe nobody reads without
+    a wait, a `read` of 65536 returns them at once, `F_GETPIPE_SZ`
+    answers and `F_SETPIPE_SZ` sets within Linux's bounds, an empty
+    pipe costs no more memory than today, and `pipe_pingpong` is no
+    slower.
 - [ ] **IO-23 A first read in sequence from the disk as fast as
   Linux's**: `native_seq_read_cold` with one reader is 2.4 times ext4's
   (38.9 µs a 64 KiB call against 16.0) and `erofs_seq_read_cold` 2.8
@@ -245,7 +272,7 @@ Next free id: IO-24
 
 ## Storage and filesystems
 
-Next free id: FS-168
+Next free id: FS-172
 
 *Planned*
 
@@ -551,6 +578,38 @@ Next free id: FS-168
     for 32, and `native_stat` and `native_lookup` are no slower.
 *When needed*
 
+- [ ] **FS-168 File calls where LTP found Linux's answer another**:
+  `open` of a directory with `O_CREAT` succeeds where Linux says
+  `EISDIR`; `pread`, `preadv` and `preadv2` of a directory are
+  `ESPIPE` where Linux says `EISDIR`; a `pwrite` on an `O_APPEND`
+  descriptor leaves the file 2048 bytes where Linux's is 3072
+  (`pwrite04`: Linux appends whatever the offset); `statx` with a
+  reserved bit of the mask succeeds where Linux says `EINVAL`;
+  `fsync` and `fdatasync` of a pipe or a device node return 0 where
+  Linux says `EINVAL`; `sendfile` to a descriptor not open for
+  writing returns 0 for an empty input where Linux says `EBADF`, and
+  takes an offset of -1; `dup3` of a descriptor onto itself is `EBADF`
+  where Linux says `EINVAL`; `execve` and `bind` through a file used
+  as a directory are `ENOENT` where Linux says `ENOTDIR`;
+  `fallocate` with `PUNCH_HOLE` on a memfd is `EOPNOTSUPP`;
+  `O_DIRECT` takes any count and offset; `F_SETLEASE`, `F_GETOWN_EX`
+  and `F_SETSIG` are `EINVAL`. The `pwrite` case first: it is the
+  one that changes what is in a file.
+- [ ] **FS-169 `renameat2` with flags**: `RENAME_NOREPLACE` and
+  `RENAME_EXCHANGE` are `EINVAL`. glibc's `renameat2` has no
+  fallback for them, and `mv -n`, `systemd` and package tools use the
+  first to make a name only if it is free. When a program asks.
+  *Done when*: both work on myfs, the overlay and tmpfs in one
+  change of the directory, crash replay included, and a filesystem
+  that cannot (FAT32) says `EINVAL`.
+- [ ] **FS-170 inotify's events as Linux orders and masks them**:
+  LTP's `inotify01`, `02`, `04`, `10` and `12` get other masks and
+  another order than on Linux. When a program's watch misses or
+  doubles an event.
+- [ ] **FS-171 `ETXTBSY` on tmpfs**: a file of a tmpfs that a process
+  runs can be opened for writing, and one open for writing can be
+  run, which the overlay over myfs refuses (LTP's `creat07`,
+  `execve04`).
 - [ ] **FS-157 The directory a `..` leads to, when its entry has left
   the cache of names**: a checked walk that starts at the directory a
   `..` from a held one leads to reads that directory's bits from its
@@ -1295,7 +1354,7 @@ Next free id: FS-168
 
 ## Networking
 
-Next free id: NET-28
+Next free id: NET-29
 
 *Planned*
 
@@ -1330,6 +1389,17 @@ Next free id: NET-28
 
 *When needed*
 
+- [ ] **NET-28 Socket calls where LTP found Linux's answer another**:
+  `getsockname`, `getpeername`, `recvfrom` and `recvmsg` take an
+  address length Linux refuses with `EINVAL`; `MSG_OOB` and
+  `MSG_ERRQUEUE` are ignored and ordinary data is returned, where
+  Linux has urgent data and an error queue (a program that asks for
+  either and gets the stream reads what it did not ask for);
+  `getsockopt` says `ENOPROTOOPT` where Linux says `EFAULT`,
+  `EOPNOTSUPP` or `EINVAL`; `socketpair`, `connect`, `sendto` and
+  `send` differ in the error for a few wrong calls; `SO_SNDBUFFORCE`
+  and `MCAST_JOIN_GROUP` are `ENOPROTOOPT`. The two flags first:
+  refuse them cleanly if they are not built.
 - [ ] **NET-24 The other end of a Unix-domain socket as a pidfd**:
   `SO_PEERPIDFD`, `SO_PASSPIDFD` and `SCM_PIDFD`, which newer systemd,
   D-Bus brokers and polkit ask before falling back to the process's
@@ -1442,10 +1512,64 @@ Next free id: NET-28
 
 ## Memory and scheduling
 
-Next free id: MEM-22
+Next free id: MEM-25
+
+*Planned*
+
+- [ ] **MEM-22 `madvise` answers `EINVAL` for advice it does not carry
+  out**: every advice but the few it knows is answered 0 and ignored
+  (`user_memory.madvise`), `MADV_WIPEONFORK` among it: a child still
+  reads the parent's bytes. A random number generator asks for it so
+  that a child does not share its state, and learns from `EINVAL`
+  that it must protect itself another way. Linux carries out
+  `MADV_WIPEONFORK` and `MADV_KEEPONFORK` and answers `EINVAL` for
+  advice it does not know; advice that is only a hint (`MADV_NORMAL`,
+  `MADV_RANDOM`, `MADV_SEQUENTIAL`, `MADV_WILLNEED`) may stay ignored.
+  - *Done when*: `MADV_WIPEONFORK` on a private anonymous mapping gives
+    the child zeroes (and `EINVAL` on any other mapping, as on Linux),
+    `MADV_KEEPONFORK` undoes it, an unknown advice and
+    `MADV_HWPOISON` without the capability are refused as on Linux,
+    and a ring-3 case checks each.
+- [ ] **MEM-23 More than 1024 processes below `init`**: a `fork` is
+  refused with `EAGAIN` when any ancestor has 1024 descendants
+  (`Limits.max_descendants`, `process.zig`), `init` too, and only
+  `init` could raise its own: 1024 for the whole machine, where Linux
+  counts `RLIMIT_NPROC` for each user, lets user 0 past it and has
+  `threads-max` follow the memory. `hackbench 50 process 1000` fails,
+  `ulimit -p` changes nothing, and what it leaves blocked makes every
+  later `fork` fail until it is killed.
+  - *Done when*: the machine's ceiling follows its memory as Linux's
+    `threads-max` does (and is no larger), `RLIMIT_NPROC` is a user's
+    limit that user 0 passes, `hackbench 50 process 1000` runs on
+    2 GiB, and running out is still a clean `EAGAIN`.
+- [ ] **MEM-13 Kernel timers finer than the tick**: a kernel timer is
+  due at a tick (10 ms, `timer.zig`), so a timerfd, `setitimer` and a
+  wait with a timeout expire up to a tick late; a sleep of under 2 ms
+  gives the CPU away until its time instead. Linux's high-resolution
+  timers are due at their nanosecond, the CPU's one-shot timer set for
+  them. A sleep of 5 ms takes 10 and one of 25 ms takes 30 (LTP's
+  `nanosleep01`, `poll02`, `select02`, `epoll_wait02`,
+  `futex_wait05`), where Linux is within half a millisecond; a
+  compositor's frame timer (16.7 ms at 60 Hz) and an input
+  library's key repeat would stutter for it. Deadlines in
+  nanoseconds in the timer queue, the one-shot timer set for the first.
+  `alarm` also rounds the seconds left down where Linux rounds to the
+  nearest (8 for 9 just set).
+  - *Done when*: a timerfd of 1 ms read 1000 times in a row takes
+    about 1 s, not 10 s, and no tick is added while nothing is due.
 
 *When needed*
 
+- [ ] **MEM-24 Mappings where LTP found Linux's answer another**: a
+  `MAP_GROWSDOWN` mapping does not grow (a touch below it is
+  `SIGSEGV`; old thread libraries and some runtimes' stacks ask for
+  it); `MAP_32BIT` is ignored; `mmap` says `EACCES` in one case where
+  Linux says `EINVAL` and `EINVAL` in one Linux takes (`mmap06`,
+  `mmap20`); `msync` takes one invalid case; two mappings beside each
+  other with the same rights show as one in `/proc/self/maps` where
+  Linux shows two (`vma01`); `mtest05` got `ENODEV` from `mmap` in
+  one of six cases, not looked up. When a program depends on one;
+  the `ENODEV` to be looked up first.
 - [ ] **MEM-15 The frames left on the deepest paths**: what the
   suite's deepest chains still have that is large
   ([testing](testing.md#stack-frame-check)), none of it on
@@ -1471,16 +1595,6 @@ Next free id: MEM-22
   (`copy_strings`). Worth it when a benchmark of `execve` with large
   arguments (`xargs`, a package's script over a directory) shows the
   copies, or the heap is short of the room.
-- [ ] **MEM-13 Kernel timers finer than the tick**: a kernel timer is
-  due at a tick (10 ms, `timer.zig`), so a timerfd, `setitimer` and a
-  wait with a timeout expire up to a tick late; a sleep of under 2 ms
-  gives the CPU away until its time instead. Linux's high-resolution
-  timers are due at their nanosecond, the CPU's one-shot timer set for
-  them. When a compositor's frame timer (16.7 ms at 60 Hz) or an input
-  library's key repeat is seen to stutter for it: deadlines in
-  nanoseconds in the timer queue, the one-shot timer set for the first.
-  - *Done when*: a timerfd of 1 ms read 1000 times in a row takes
-    about 1 s, not 10 s, and no tick is added while nothing is due.
 
 - [ ] **MEM-1 TSC-deadline mode's errata and a way to refuse it**: Linux turns
   the mode off on some Intel server CPUs with old microcode (Haswell-X,
@@ -2080,7 +2194,7 @@ more.
 
 ## Hardening
 
-Next free id: HARD-7
+Next free id: HARD-8
 
 *Planned*
 
@@ -2107,6 +2221,15 @@ Next free id: HARD-7
   before KASLR.
   - *Done when*: two boots put each region at different addresses (a
     scenario compares them), and the suite passes.
+- [ ] **HARD-7 `RLIMIT_FSIZE` is enforced**: the limit is kept and told
+  but nothing asks it: `ulimit -f 8` and a write of 100 KiB writes all
+  of it. On Linux a write, `truncate`, `ftruncate` or `fallocate` that
+  would take a regular file past the limit is cut at it, or is `EFBIG`
+  with `SIGXFSZ` sent when nothing fits.
+  - *Done when*: a ring-3 case with the limit set sees a write cut at
+    the limit, then `EFBIG` and `SIGXFSZ`, the same from `ftruncate`,
+    `truncate` and `fallocate`, and nothing of it for a pipe, a socket
+    or a device.
 - [ ] **HARD-6 Kernel page-table isolation after all?** So that CPUs affected by
   Meltdown can run untrusted programs (they are refused at boot today:
   [decisions](decisions.md#no-kernel-page-table-isolation)). An ISO
@@ -2136,7 +2259,7 @@ Next free id: HARD-7
 
 ## Programs and compatibility
 
-Next free id: PROG-50
+Next free id: PROG-60
 
 *Planned*
 
@@ -2169,8 +2292,139 @@ Next free id: PROG-50
     installed to a disk it comes up the same after a restart; its size
     and the memory a live session takes are written down.
 
+- [ ] **PROG-14 CPU time is counted and told**: nothing tells a program
+  what it has run. `CLOCK_PROCESS_CPUTIME_ID` and
+  `CLOCK_THREAD_CPUTIME_ID` answer with the monotonic clock
+  (`syscall.zig`); `/proc/<pid>/stat` has 0 for user and system time
+  after any amount of work; `getrusage` tells all of what the kernel
+  counts (`proc.usage`) as user time and none as system time; `times`
+  is not there; `ITIMER_VIRTUAL` and `ITIMER_PROF` are `EINVAL`; and
+  `RLIMIT_CPU` is kept but ends nothing. A program that waits until
+  it has used some CPU time waits for ever (LTP's `clock_gettime01`),
+  and bash's `time` prints nonsense.
+  - *Done when*: user and system time are counted for each thread
+    where it enters and leaves the kernel, at no cost a benchmark
+    shows (`getppid`, `page_fault`); both clocks, `/proc/<pid>/stat`,
+    `getrusage`, `times` and `clock_getcpuclockid` of another process
+    tell them; a process past `RLIMIT_CPU` gets `SIGXCPU` and then
+    `SIGKILL` as on Linux; the two timers count CPU time; and a ring-3
+    case checks each against a loop of known length.
+- [ ] **PROG-50 `/dev/shm`, `/proc/cmdline` and two files of
+  `/proc/sys/kernel`**: in a Debian tree `/dev/shm` is not there, so
+  `shm_open` is `ENOENT`; `/proc/cmdline`, `/proc/sys/kernel/pid_max`
+  and `/proc/sys/kernel/tainted` are missing (79 of LTP's tests stop at
+  the last two before they test anything, and programs read the first
+  to learn how they were started).
+  - *Done when*: `/dev/shm` is a tmpfs of mode 1777 in every boot a
+    program runs in, within a view as its other mounts are;
+    `shm_open`, `mmap` and `shm_unlink` work from Debian's C library;
+    the three files are there with what Linux has in them (`tainted`
+    0, `pid_max` the kernel's own ceiling, the command line as the
+    boot loader gave it).
+- [ ] **PROG-51 POSIX timers**: `timer_create`, `timer_settime`,
+  `timer_gettime`, `timer_getoverrun` and `timer_delete` are not
+  there. coreutils' `timeout` asks at every start and falls back to
+  `setitimer`; glibc's `timer_create` with `SIGEV_THREAD`, runtimes'
+  profilers and Qt and GLib event loops ask without a fallback.
+  - *Needs* PROG-14 for the CPU-time clocks (the others do not).
+    *Done when*: timers on `CLOCK_REALTIME` and `CLOCK_MONOTONIC` with
+    `SIGEV_SIGNAL`, `SIGEV_THREAD_ID` and `SIGEV_NONE` work as Linux's
+    in a ring-3 case (one shot, interval, overrun count, delete while
+    pending, a limit by `RLIMIT_SIGPENDING`), and `timeout 1 sleep 5`
+    makes no unknown call.
+- [ ] **PROG-52 Three programs that wait for ever**: found by LTP, the
+  kernel goes on in each and no cause is known.
+  `rt_sigtimedwait01` stops at "sigwaitinfo responds to an ignored
+  signal": `rt_sigtimedwait` for a blocked signal set to `SIG_IGN`
+  ends with `EINTR` where Linux returns the signal (3 of 3 runs;
+  `signal.zig` does keep such a signal, so the cause is elsewhere).
+  `locktests` (fcntl locks between processes that talk through
+  pipes) stops at "try to set a write lock on a write lock", twice of
+  two: to be run again once a pipe's write is whole (IO-24).
+  `starvation` (sched) did not finish in 51 s. With them,
+  `epoll_wait16`: one event wakes four waiters where two are
+  expected.
+  - *Done when*: each has its cause written in the pull request and
+    either a fix with a case that fails without it, or the reason it
+    is the test's own.
+- [ ] **PROG-53 An `int` argument is its low 32 bits**: a system call's
+  `int` (a pid, a signal, `who`, `which`, a descriptor) is compared as
+  the whole 64-bit register in places: `getrusage(RUSAGE_CHILDREN)`
+  through a raw `syscall()` whose upper half is zero is `EINVAL`
+  (`sysGetrusage` takes -1 as 64 bits), and `waitpid`, `getpriority`,
+  `setpriority` and `tgkill` may be the same. Linux's entry takes the
+  low half and extends its sign.
+  - *Done when*: every handler whose argument is an `int` or an
+    `unsigned int` in Linux's prototype takes it so in one place (the
+    dispatch table's types or a helper, not a cast at each use), and
+    a ring-3 case calls a handful with rubbish in the upper half.
+- [ ] **PROG-54 Every thread under `/proc`**: `/proc/<pid>/task/<tid>/`
+  and `/proc/<tid>/` of a thread that is not its process's first have
+  no `stat` with the thread's own state, so a program that waits to
+  see a thread asleep (`S`) never does (LTP's `futex_wait03`,
+  `futex_wake02`); debuggers, `top -H` and runtimes' diagnostics read
+  the same.
+  - *Done when*: `task/` lists every thread, `stat` and `status` of
+    each tell its own state, name and CPU time, `/proc/<tid>` opens
+    without being listed (as on Linux), and a ring-3 case sees a
+    thread blocked in `futex` as `S`.
+
 *When needed*
 
+- [ ] **PROG-55 Is `init` process 1 in every boot?** In the test
+  kernel's `apt` scenario `init` was process 22 and `/proc/1` was not
+  there (LTP's `getpgid01`, `pidfd_send_signal02`); not looked at on
+  the ordinary kernel. Programs take process 1 for the one that
+  adopts orphans and for the one never to signal. If it is only the
+  test kernel's threads that take the numbers first, the test kernel
+  is to give `init` number 1 too, so what CI runs is what ships.
+- [ ] **PROG-56 `prctl`, `clone` and signals, where LTP found Linux's
+  answer another**: `PR_SET_TIMERSLACK`, `PR_SET_TSC`, `PR_GET_TSC`
+  and strict seccomp are `EINVAL`; `CLONE_PARENT` is `EINVAL`, and
+  `clone3` refuses flag sets Linux takes (`clone301`,
+  `close_range02`); `SA_RESETHAND` clears `SA_SIGINFO`; signal 64 is
+  lost by `sigrelse`; the core-dump bit of a wait status is never set;
+  `setpgid` says `EPERM` where Linux says `EACCES`; `sched_getparam`
+  and `sched_setparam` of another process are `ESRCH`;
+  `sched_get_priority_max` and `_min` are `EINVAL` for `SCHED_BATCH`
+  and `SCHED_IDLE`; `SCHED_RESET_ON_FORK` is not honoured;
+  `reboot`'s `CAD_ON` and `CAD_OFF` are `EINVAL`; `gettimeofday` with
+  a bad pointer succeeds and `getitimer` with one is `EINVAL` where
+  Linux says `EFAULT`; `ARCH_SET_CPUID` is `EINVAL` where Linux says
+  `ENODEV`. When a program depends on one.
+- [ ] **PROG-57 Futexes, `epoll`, record locks and terminals, where
+  LTP found Linux's answer another**: `FUTEX_WAKE` and
+  `FUTEX_CMP_REQUEUE` on an address not mapped return 0 where Linux
+  says `EFAULT`, and take negative counts Linux refuses with
+  `EINVAL`; `epoll_ctl` adds `/dev/zero` where Linux says `EPERM`;
+  `F_GETLK` tells of a lock in the way but not the first by position
+  (`reclock.zig` keeps its list newest first); `TCGETA`, `TCSETA`,
+  `tcsendbreak` and `TIOCSETD` are `ENOTTY` on a pseudo-terminal;
+  `sgdt`, `sidt` and `smsw` in a program are `SIGSEGV` where Linux
+  answers with dummy values. When a program depends on one.
+- [ ] **PROG-58 System calls LTP asked for that are not there**, beside
+  those with tasks of their own: `mincore`; `openat2`; `personality`;
+  `splice`, `tee` and `vmsplice`; System V semaphores and message
+  queues; POSIX message queues; `keyctl`, `add_key` and
+  `request_key`; `fanotify_init`; Linux's AIO (`io_setup` and the
+  rest); `userfaultfd`; `name_to_handle_at` and `open_by_handle_at`;
+  `fsopen`, `fspick`, `open_tree` and `mount_setattr`; `memfd_secret`;
+  `futex_waitv`; `process_vm_readv` and `_writev`; `pidfd_getfd`;
+  `kcmp`; `sched_setattr` and `sched_getattr`; `ioprio_get` and
+  `_set`; `readahead`; `syslog`; `acct`; `mseal`; `pkey_alloc`;
+  `remap_file_pages`; `sysfs`, `ustat`, `vhangup`, `futimesat`,
+  `_sysctl`. Each is a clean `ENOSYS`. One is added when a program
+  asks for it and has no fallback; `io_uring`, `bpf`, `perf_event_open`,
+  kernel modules, `setns` and `landlock` are left out on purpose.
+- [ ] **PROG-59 Files of `/proc`, `/sys` and `/dev` LTP asked for that
+  are not there**: `/proc/sys/fs/lease-break-time` and
+  `/proc/sys/fs/inotify/*`; `/proc/sys/kernel/msgmni`, `shmmax`,
+  `core_pattern`, `printk`, `overflowuid` (and `shm_next_id` cannot
+  be written); `/proc/sysvipc/shm`; `/proc/self/oom_score_adj`;
+  `/proc/self/smaps`, `pagemap` and `mem`; `/proc/self/ns/*`;
+  `/proc/kallsyms`, `/proc/swaps`, `/proc/interrupts`;
+  `/proc/sys/vm/overcommit_memory`; `/sys/class/net`; `/dev/kmsg`.
+  One is added when a program needs it.
 - [ ] **PROG-47 `fexecve`: `execveat` with `AT_EMPTY_PATH`**: `execveat`
   takes no flags (`EINVAL`), so a program is not run by its descriptor
   alone, one made with `O_PATH` included; glibc's `fexecve` asks for
@@ -2347,14 +2601,6 @@ Next free id: PROG-50
   `sh` and `bash` read theirs themselves once they are there.
   - *Done when*: a profile that runs another file with `.` has that
     file's variables in the shell, in a case of the `shell` scenario.
-- [ ] **PROG-14 The CPU-time clocks tell CPU time**:
-  `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` answer with
-  the monotonic clock (`syscall.zig`), though the kernel counts what a
-  process has run (`proc.usage`, what `getrusage` tells); and
-  `getrusage` tells all of it as user time, none as system time. Found
-  when `/test/fork`'s check of a child's CPU time was made to go by the
-  kernel's count (2026-12-07): a program that measures itself with
-  these clocks measures the time that passed.
 - [ ] **PROG-2 Pseudo-terminals, what is left**: packet mode (`TIOCPKT`, which
   some terminal multiplexers and `ssh` servers use), flow control by
   Ctrl+S and Ctrl+Q (`IXON`), `VMIN` and `VTIME` other than one character
