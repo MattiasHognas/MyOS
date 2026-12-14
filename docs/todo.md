@@ -20,7 +20,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- **Version 0.3: everything before it is on main; the version is mine to set.**
+- **Version 0.3: everything before it is on main; the version is ready to set after some LTP testing and docu work.**
 - Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once, whether `futex_pingpong` compares like with like, and a first read in sequence from the disk (TEST-28, NET-27, TEST-29, IO-23)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
