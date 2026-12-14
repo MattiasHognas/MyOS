@@ -208,6 +208,10 @@ const Volume = struct {
     errors: std.atomic.Value(u32) = .init(0),
     /// Commits made, for tests (under `change`).
     commits: u64 = 0,
+    /// For tests: calls of `commitWhole` that a commit made by another
+    /// did for (under `change`), and the calls waiting for `commit_lock`.
+    shared: u64 = 0,
+    waiting: std.atomic.Value(u32) = .init(0),
     /// The committer knows of the last change (reset when it commits);
     /// under `change`.
     noted: bool = false,
@@ -821,8 +825,9 @@ pub fn deviceObjectOfNode(node: *const vfs.Node) *pagecache.Object {
 }
 
 /// The generation of the volume's newest commit and how many commits this
-/// mount made, of the volume mounted at `path`: for tests.
-pub fn commitsOf(path: []const u8) ?struct { generation: u64, commits: u64 } {
+/// mount made, of the volume mounted at `path`, and how many calls shared
+/// another's commit and wait for one now (`commitWhole`): for tests.
+pub fn commitsOf(path: []const u8) ?struct { generation: u64, commits: u64, shared: u64, waiting: u32 } {
     list_lock.lock();
     defer list_lock.unlock();
     var it = volumes;
@@ -830,7 +835,7 @@ pub fn commitsOf(path: []const u8) ?struct { generation: u64, commits: u64 } {
         if (!std.mem.eql(u8, v.common.path, path)) continue;
         v.change.lock();
         defer v.change.unlock();
-        return .{ .generation = v.vol.generation(), .commits = v.commits };
+        return .{ .generation = v.vol.generation(), .commits = v.commits, .shared = v.shared, .waiting = v.waiting.load(.monotonic) };
     }
     return null;
 }
@@ -1050,7 +1055,16 @@ fn commitWhole(v: *Volume, only_changed: bool) vfs.Error!bool {
         _ = @atomicRmw(u32, &v.gate, .Add, 1, .acq_rel);
     }
     const written = writeBackObjects(v);
+    // Everything done before this call is in the commit of this
+    // generation or an earlier one, its pages written into the volume.
+    const wanted = blk: {
+        v.change.lock();
+        defer v.change.unlock();
+        break :blk v.vol.nextGeneration();
+    };
+    _ = v.waiting.fetchAdd(1, .monotonic);
     v.commit_lock.lock();
+    _ = v.waiting.fetchSub(1, .monotonic);
     defer v.commit_lock.unlock();
     v.change.lock();
     defer v.change.unlock();
@@ -1059,6 +1073,15 @@ fn commitWhole(v: *Volume, only_changed: bool) vfs.Error!bool {
         const held = wake_lock.acquire();
         defer wake_lock.release(held);
         _ = gate_wait.wakeAll();
+    }
+    // That commit began after this call's changes and is on the medium
+    // now (made by another caller while this one waited for
+    // `commit_lock`): it is this call's commit too. Several `fsync`s
+    // share one commit so, as a journal's group commit does; what was
+    // changed since is left to the next.
+    if (v.vol.generation() >= wanted and !v.vol.isFailed()) {
+        v.shared += 1;
+        return written;
     }
     v.noted = false;
     if (!only_changed or (v.vol.isChanged() and !v.vol.isFailed())) try commitLocked(v, true);

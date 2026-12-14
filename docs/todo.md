@@ -22,7 +22,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- `fsync` with four programs, slower than five days ago (IO-26)
 - What a desktop's programs meet: timers at their time, POSIX timers (MEM-13, PROG-51)
 - Profiles, before the desktop, and the rule they settle (VIEW-1, VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
@@ -126,15 +125,6 @@ Next free id: IO-27
     answers and `F_SETPIPE_SZ` sets within Linux's bounds, an empty
     pipe costs no more memory than today, and `pipe_pingpong` is no
     slower.
-- [ ] **IO-26 `fsync` after an append with four programs is 2.5 times
-  slower than it was**: `native_fsync_append` with 4 copies takes
-  3.06 ms a call (two runs on dac3283, 2026-12-14) against 1.24 to
-  1.28 ms in the runs of 2026-12-09 (9573a26, 5b65080); Linux is at
-  1.22 ms in all of them, and one copy has not moved. Find the commit
-  (`tools/bench/run.sh --myos-only --only native_fsync_append` on each)
-  and what it made the four wait for.
-  - *Done when*: the cause is named and the four-copy figure is back
-    within 1.2 times Linux's, or what it buys is written down.
 - [ ] **IO-23 A first read in sequence from the disk as fast as
   Linux's**: `native_seq_read_cold` with one reader is 3.0 times
   ext4's (23 µs a 64 KiB call against 7.6) and `erofs_seq_read_cold`

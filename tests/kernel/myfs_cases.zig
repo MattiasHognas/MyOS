@@ -989,6 +989,138 @@ fn commitLetsInMounted() u32 {
     return 0;
 }
 
+/// Several `fsync`s share one commit: three threads each write a file of
+/// their own and `fsync` it while a commit flushes, and wait for that
+/// commit. Once it is on the medium the first of them to go on commits
+/// what all three wrote, and the other two commit nothing: that commit
+/// began after their writes, and a change made while it flushed is left
+/// to the next. After a power cut then, each file is there as written.
+pub fn groupCommit() u32 {
+    // Mounted once first, so that the threads the first mount of all
+    // starts (the committer's) are not counted as this case's, run alone.
+    if (!openDisk(8)) return 1;
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    myfsfs.unmount("/mnt") catch return 2;
+    closeDisk();
+    const before = helpers.footprint();
+    if (!openDisk(8)) return 1;
+    defer closeDisk();
+    // No commit by the committer in the middle.
+    const ticks = myfsfs.commit_ticks;
+    defer myfsfs.setCommitTicks(ticks);
+    myfsfs.setCommitTicks(100 * timer.HZ);
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 2;
+    const r = groupCommitMounted();
+    myfsfs.flight_hook = null;
+    myfsfs.unmount("/mnt") catch {};
+    if (r != 0) return r;
+    return if (memoryBack(before)) 0 else 99;
+}
+
+const SYNCERS = 3;
+var syncer_next: Atomic(usize) = .init(0);
+var syncers_done: Atomic(usize) = .init(0);
+var syncer_errors: Atomic(u32) = .init(0);
+var syncers_started: usize = 0;
+
+fn syncerPath(buf: []u8, i: usize) []const u8 {
+    return std.fmt.bufPrint(buf, "/mnt/g{d}", .{i}) catch unreachable;
+}
+
+/// One of `groupCommit`'s threads: its file written and synced.
+fn groupSyncer() void {
+    defer _ = syncers_done.fetchAdd(1, .release);
+    const me = syncer_next.fetchAdd(1, .monotonic);
+    var buf: [16]u8 = undefined;
+    const p = syncerPath(&buf, me);
+    if (!put(p, p)) {
+        _ = syncer_errors.cmpxchgStrong(0, 1, .monotonic, .monotonic);
+        return;
+    }
+    const n = vfs.lookup(p) orelse return;
+    defer vfs.release(&n);
+    vfs.sync(&n, false) catch {
+        _ = syncer_errors.cmpxchgStrong(0, 2, .monotonic, .monotonic);
+    };
+}
+
+/// In the commit's flush: the three started, and waited for until each
+/// waits for the commit (`commitsOf(...).waiting`). The next commit, the
+/// one the first of them makes, gets `laterHook`.
+fn groupHook() void {
+    flight_ran = true;
+    myfsfs.flight_hook = laterHook;
+    while (syncers_started < SYNCERS) : (syncers_started += 1) {
+        _ = thread.spawn(groupSyncer, null) catch break;
+    }
+    var waited: usize = 0;
+    while ((myfsfs.commitsOf("/mnt") orelse return).waiting < syncers_started) : (waited += 1) {
+        if (waited > 3000) {
+            flight_seen = 50;
+            return;
+        }
+        timer.sleepTicks(1);
+    }
+}
+
+/// In the commit the first of the three makes: a change, the next
+/// commit's. The other two find their files in that commit and commit
+/// nothing; they do not commit this change too.
+fn laterHook() void {
+    if (!put("/mnt/later", "changed while the shared commit flushed")) flight_seen = 51;
+}
+
+fn groupCommitMounted() u32 {
+    if (!put("/mnt/first", "the commit the others wait for")) return 3;
+    const c0 = myfsfs.commitsOf("/mnt") orelse return 5;
+    syncer_next.store(0, .monotonic);
+    syncers_done.store(0, .monotonic);
+    syncer_errors.store(0, .monotonic);
+    syncers_started = 0;
+    flight_ran = false;
+    flight_seen = 0;
+    {
+        const first = vfs.lookup("/mnt/first") orelse return 4;
+        defer vfs.release(&first);
+        myfsfs.flight_hook = groupHook;
+        vfs.sync(&first, false) catch return 6;
+    }
+    var waited: usize = 0;
+    while (syncers_done.load(.acquire) < syncers_started) : (waited += 1) {
+        if (waited > 6000) return 7;
+        timer.sleepTicks(1);
+    }
+    helpers.quiesce();
+    if (!flight_ran) return 8;
+    if (flight_seen != 0) return flight_seen;
+    if (syncers_started != SYNCERS) return 9;
+    if (syncer_errors.load(.monotonic) != 0) return 10 + syncer_errors.load(.monotonic);
+    // The first `fsync`'s commit and one more for the three.
+    const c1 = myfsfs.commitsOf("/mnt") orelse return 13;
+    if (c1.commits != c0.commits + 2) return 14;
+    if (c1.shared != c0.shared + SYNCERS - 1) return 15;
+    const later = vfs.lookup("/mnt/later") orelse return 21;
+    vfs.release(&later);
+    // The power cut: the disk as it was when the last `fsync` returned.
+    const cut = heap.allocator.dupe(u8, disk.bytes) catch return 16;
+    defer heap.allocator.free(cut);
+    myfsfs.unmount("/mnt") catch return 17;
+    @memcpy(disk.bytes, cut);
+    _ = pagecache.dropAll();
+    myfsfs.mountDevice(&dev, "/mnt", false) catch return 18;
+    var buf: [16]u8 = undefined;
+    for (0..SYNCERS) |i| {
+        const p = syncerPath(&buf, i);
+        if (!has(p, p)) return 19;
+    }
+    // The change made while that commit flushed was left to the next.
+    if (vfs.lookup("/mnt/later")) |n| {
+        vfs.release(&n);
+        return 20;
+    }
+    return 0;
+}
+
 /// dpkg's way: files written, then each synced and renamed, one
 /// after another. The first `fsync` commits them all; the others find
 /// their file in that commit and commit nothing, though the volume has
