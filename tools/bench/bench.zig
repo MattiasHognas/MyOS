@@ -263,10 +263,24 @@ fn opPipePingPong(n: u64) bool {
     return true;
 }
 
-/// Two threads handing a turn back and forth through a futex: a wake-up
-/// and a switch between threads of one address space, each way.
+/// Two threads handing a turn back and forth through a futex, both kept
+/// to one CPU: each hand-off is a sleep, a wake-up and a switch between
+/// threads of one address space, on both kernels alike. On two CPUs the
+/// two need not sleep at all, and on MyOS they did not: its wake-up is
+/// fast enough that nearly every wait found the word changed already, and
+/// the pair went round in user space and `futex` calls that woke nobody
+/// (77 ns a round, where Linux slept every time, 1 µs).
 var futex_word: std.atomic.Value(u32) = .init(0);
 var futex_rounds: u64 = 0;
+/// The CPU both threads are kept to.
+var futex_cpu: u32 = 0;
+
+/// Keep the calling thread to CPU `cpu_id`.
+fn keepTo(cpu_id: u32) bool {
+    var mask: [128]u8 = @splat(0);
+    mask[cpu_id / 8] = @as(u8, 1) << @intCast(cpu_id % 8);
+    return linux.errno(linux.syscall3(.sched_setaffinity, 0, mask.len, @intFromPtr(&mask))) == .SUCCESS;
+}
 
 fn futexWait(expect: u32) void {
     while (futex_word.load(.acquire) == expect) {
@@ -280,6 +294,8 @@ fn futexSet(v: u32) void {
 }
 
 fn futexPartner() void {
+    // Kept by itself, not left to inherit its creator's CPUs.
+    _ = keepTo(futex_cpu);
     for (0..futex_rounds) |_| {
         futexWait(0); // until it is this thread's turn (1)
         futexSet(0);
@@ -287,6 +303,11 @@ fn futexPartner() void {
 }
 
 fn opFutexPingPong(n: u64) bool {
+    var mask: [128]u8 = @splat(0);
+    if (linux.errno(linux.syscall3(.sched_getaffinity, 0, mask.len, @intFromPtr(&mask))) != .SUCCESS) return false;
+    defer _ = linux.syscall3(.sched_setaffinity, 0, mask.len, @intFromPtr(&mask));
+    if (linux.errno(linux.syscall3(.getcpu, @intFromPtr(&futex_cpu), 0, 0)) != .SUCCESS) return false;
+    if (!keepTo(futex_cpu)) return false;
     futex_word.store(0, .release);
     futex_rounds = n;
     const t = std.Thread.spawn(.{ .stack_size = 64 * 1024 }, futexPartner, .{}) catch return false;

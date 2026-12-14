@@ -289,6 +289,16 @@ var storm_area: u64 = 0;
 var storm_stop: std.atomic.Value(u32) = .init(0);
 var storm_wrong: std.atomic.Value(u32) = .init(0);
 
+/// What `sched_getaffinity` says in a new thread, for its creator.
+var seen_mask: std.atomic.Value(u64) = .init(0);
+
+fn sawMask(_: usize) callconv(.c) u32 {
+    var mask: u64 = 0;
+    _ = lib.syscall(Sys.sched_getaffinity, 0, 8, @intFromPtr(&mask));
+    seen_mask.store(mask, .release);
+    return 0;
+}
+
 fn storms(index: usize) callconv(.c) u32 {
     var round: usize = 0;
     while (storm_stop.load(.acquire) == 0) : (round += 1) {
@@ -525,6 +535,14 @@ pub fn main() noreturn {
     var mask: u64 = 0;
     expect(lib.syscall(Sys.sched_getaffinity, 0, 8, @intFromPtr(&mask)) == 8 and mask & 1 == 1, 53);
     expect(lib.syscall(Sys.sched_getaffinity, 0, 4, @intFromPtr(&mask)) == lib.err(.INVAL), 54);
+    // A new thread is kept to its creator's CPUs, as on Linux.
+    var one_cpu: u64 = 1;
+    expect(lib.syscall(Sys.sched_setaffinity, 0, 8, @intFromPtr(&one_cpu)) == 0, 167);
+    var kept: Handle = .{};
+    expect(!lib.isError(start(&kept, sawMask, 0)), 168);
+    join(&kept);
+    expect(seen_mask.load(.acquire) == 1, 169);
+    expect(lib.syscall(Sys.sched_setaffinity, 0, 8, @intFromPtr(&mask)) == 0, 170);
 
     _ = lib.syscall(Sys.exit_group, 0, 0, 0);
     unreachable;

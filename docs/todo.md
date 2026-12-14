@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once, whether `futex_pingpong` compares like with like, and a first read in sequence from the disk (TEST-28, NET-27, TEST-29, IO-23)
+- Measured before anything is changed: where a `stat` spends its time against Linux's, where a connection's time goes with several programs at once (TEST-28, NET-27)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What ordinary programs meet: CPU time, a pipe as large as Linux's, timers at their time, more processes, `/dev/shm`, POSIX timers, threads under `/proc`, and three programs that wait for ever (PROG-14, IO-25, MEM-13, MEM-23, PROG-50, PROG-51, PROG-54, PROG-53, PROG-52)
 - Profiles, before the desktop, and the rules they settle (VIEW-1, VIEW-8, VIEW-6)
@@ -123,18 +123,40 @@ Next free id: IO-26
     pipe costs no more memory than today, and `pipe_pingpong` is no
     slower.
 - [ ] **IO-23 A first read in sequence from the disk as fast as
-  Linux's**: `native_seq_read_cold` with one reader is 2.4 times ext4's
-  (38.9 µs a 64 KiB call against 16.0) and `erofs_seq_read_cold` 2.8
-  times ([development](development.md#where-things-stand)); what
-  several readers cost is another task (IO-2). Nothing is gained for
-  it. Measured first: how many pages a miss asks the disk for and in
-  how many commands, how far ahead of the reader the window is, how
-  long the reader waits for a command that was already sent, and what
-  Linux does in the same read (its read-ahead window, `blktrace` of the
-  guest's disk). Then what the measurement shows is changed.
-  - *Done when*: the measurement is written down, and
-    `native_seq_read_cold` and `erofs_seq_read_cold` with one reader
-    are within 1.3 times Linux's, with the warm reads no slower.
+  Linux's**: `native_seq_read_cold` with one reader is 3.0 times
+  ext4's (23 µs a 64 KiB call against 7.6) and `erofs_seq_read_cold`
+  2.5 times (19 to 21 µs against 7.8); what several readers cost is
+  another task (IO-2). Nothing is gained for it. Measured, in order of
+  size:
+  1. **A command to the disk takes 61 µs for 128 KiB where Linux's
+     takes 26 µs for about 250 KiB.** Every command is 32 single pages
+     wherever the allocator had them (none beside another), and about
+     two are in flight; Linux's large folios give a command a few
+     pieces. With no work of the CPU's at all this alone holds a
+     64 KiB call at about 15 µs. Not settled: whether it is the
+     pieces, or the interrupt that ends a command reaching a CPU that
+     has halted (the idle poll is 50 µs, a command 56 to 62).
+  2. **About 14 µs of the reader's own work a call, against about 4
+     on Linux**: the checksum 4.4 µs (one `crc32` stream, about 1190
+     cycles a page), the block read through the device's cache and
+     copied into the file's page 2.5 µs, the extent walk and the
+     read-ahead's submit 1.8 µs, the device's page forgotten 1.35 µs,
+     the copy to the program and the file's pages about 3 to 4 µs.
+  3. **The window is 128 KiB** (`MAX_READ_RUN`) where this Linux's is
+     256 KiB, and opens at the last window's first page, so the reader
+     waits 9.3 µs a call for pages already asked for.
+  The steps, each measured before the next: a window's pages from one
+  run of memory, first as an experiment that says whether a command's
+  time falls (IO-1 is the whole of that); a sequential file's window
+  read as the file's own pages straight from the device, with the
+  extents known (no second copy, no look-up and forgetting a page,
+  about 5 µs a call on myfs and 4 on EROFS); the checksum in three
+  streams, or on the I/O thread when the command ends (2.5 to 4 µs);
+  a window of 256 KiB with the next opened at its middle, as Linux's.
+  - *Done when*: `native_seq_read_cold` and `erofs_seq_read_cold` with
+    one reader are within 1.3 times Linux's, with the warm reads no
+    slower, and what each step gave is in
+    [development](development.md#where-things-stand).
 - [ ] **IO-21 A file's `write` takes the cache's lock once, not three
   times**: a `write` into a file's pages takes `cached_pages` to find
   and pin them (`pagecache_core.Cache.copyInDirty`), to make them
@@ -2904,19 +2926,6 @@ Next free id: TEST-30
     numbers how much of the gap an object held by the cache would
     close and how much is elsewhere; the decision on names and inodes
     is then mine to take.
-- [ ] **TEST-29 `futex_pingpong` compared like with like**: 77 ns
-  against Linux's 1.04 µs
-  ([development](development.md#where-things-stand)), a factor of 13,
-  where a pipe between two processes is 0.41. Two threads waking each
-  other should cost two switches on both systems. Find what each
-  system does in the benchmark: whether the waiter sleeps or the wake
-  finds it still spinning or polling, how many `futex` calls return
-  `EAGAIN`, on which CPUs the two threads run, and what Linux's side
-  spends its microsecond on (an idle CPU's wake-up from halt, which
-  MyOS's polling idle skips).
-  - *Done when*: the row either stands with a sentence under the table
-    saying why it is so, or is measured again so that both systems do
-    the same work (and the benchmark changed if it was at fault).
 - [ ] **TEST-17 "I/O stress" stopped by the watchdog, once**: in CI
   (2026-12-13, the four-CPU suite under UEFI, Debug) the case's second
   run on the FAT32 volume, which takes under a second, was not done

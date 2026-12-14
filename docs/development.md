@@ -441,7 +441,7 @@ System calls, processes, memory and the network (all from one run,
 | `clock_gettime_syscall` | 47 ns | 54 ns | 0.87 | | | |
 | `getppid` | 32 ns | 31 ns | 1.04 | 32 ns | 32 ns | 1.02 |
 | `signal_roundtrip` (a signal to oneself and back) | 514 ns | 507 ns | 1.01 | | | |
-| `futex_pingpong` | 77 ns | 1.04 µs | 0.07 | | | |
+| `futex_pingpong` (two threads kept to one CPU; 2026-12-14, on cf217fa) | 617 ns | 1.02 µs | 0.60 | | | |
 | `pipe_pingpong` (between two processes) | 451 ns | 1.11 µs | 0.41 | | | |
 | `fork_wait` | 9.99 µs | 13.5 µs | 0.74 | | | |
 | `thread_create` (a thread started and joined) | 28.3 µs | 33.3 µs | 0.85 | | | |
@@ -454,6 +454,16 @@ System calls, processes, memory and the network (all from one run,
 | `dotnet_alloc` | 2.2 ns | 2.3 ns | 0.96 | 3.7 ns | 3.9 ns | 0.95 |
 | `dotnet_cpu` | 1.1 ns | 1.1 ns | 1.00 | 1.1 ns | 1.1 ns | 1.00 |
 | `dotnet_threadpool` (a work item) | 60 ns | 71 ns | 0.85 | 213 ns | 248 ns | 0.86 |
+
+`futex_pingpong` keeps both threads to one CPU, so that each hand-off
+is a sleep, a wake-up and a switch on both kernels. Left free on two
+CPUs, the two compared different work: Linux slept at every wait
+(1.04 µs a round), MyOS almost never (77 ns a round, 99% of the waits
+found the word changed before they were made, and the `futex` wakes
+found nobody to wake). With the waiter surely asleep on another CPU,
+the time from the word's change to the waiter running again is 177 ns
+on MyOS and 500 ns on Linux, whose CPU leaves its polling idle task
+through the scheduler.
 
 With 8 CPUs and 8 threads (2026-11-30, as MyOS ÷ Linux): `mmap_churn`
 0.45 to 0.47, `page_fault` 0.47 to 0.49, `madv_dontneed` 1.27 to 1.56.
