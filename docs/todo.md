@@ -40,9 +40,9 @@ needed*.
 - A and B partitions for the system image (FS-3)
 - Hardening (HARD-6, HARD-1, HARD-2, HARD-3)
 - **Version 0.5: where MyOS was only slower, smaller or missing hardware, made good, and hardened.**
-- Decide where programs come from once Debian is gone, and who may change the system (PROG-60, VIEW-8)
+- Decide where programs come from once Debian is gone, and who may change the system (PROG-60, VIEW-8, PROG-62)
 - **Version 0.6: programs from MyOS's own packages, Debian gone.**
-- MyOS's own compositor, in place of niri (DESK-20, DESK-21, DESK-22)
+- MyOS's own compositor, in place of niri (DESK-20, DESK-21, DESK-22, DESK-43)
 - **Version 0.7: MyOS its own: its own compositor, and no other system underneath.**
 
 Beside these, whenever I am at the test machine: the test
@@ -2355,7 +2355,7 @@ Next free id: HARD-8
 
 ## Programs and compatibility
 
-Next free id: PROG-62
+Next free id: PROG-63
 
 *Planned*
 
@@ -2439,6 +2439,25 @@ Next free id: PROG-62
   with `install`.
   - *Needs* DESK-34. *Done when*: the choice and its reasons are in
     [decisions](decisions.md), and the tasks it makes are here.
+
+- [ ] **PROG-62 Drivers as packages**: a driver program and its
+  firmware built and shipped apart from MyOS, installed through MyOS's
+  own packages and updated apart from the kernel, as Fuchsia's drivers
+  and macOS's DriverKit are (and not as Linux's modules, which must be
+  built again for each kernel). A stable driver interface: `driver.Api`
+  with compatibility rules, so a driver built for an older kernel keeps
+  working on a newer one. A manifest in each driver's package: the
+  devices it drives (PCI vendor and device ids, classes) and the rights
+  it asks for; the kernel picks the driver for a device from those
+  installed, in place of the fixed list in `driver_programs.zig`.
+  Packages signed, and a driver new to the machine started only once
+  the person (or a policy) has allowed it; the IOMMU still keeps its DMA
+  to its own device.
+  - *Needs* PROG-60. *Done when*: a driver built outside MyOS's tree,
+    packaged with its firmware and a manifest, is installed through the
+    package manager, drives its device in a scenario after a kernel
+    update it was not built against, and an unsigned or unallowed
+    driver is refused.
 
 *When needed*
 
@@ -2787,7 +2806,9 @@ Next free id: HW-26
 - [ ] **HW-3 The RTL8922AE, the test machine's Wi-Fi**, as a driver
   process (Linux's `rtw89`; soft-MAC: the 802.11 layer is MyOS's
   station layer in the kernel): through its device node and VT-d as the e1000e, its firmware
-  from Debian's `firmware-realtek` loaded by the process; the PCIe
+  (from upstream `linux-firmware`, pinned by hash and shipped by MyOS's
+  own build, later as a package of MyOS's own: PROG-62, never from
+  Debian's packages) loaded by the process; the PCIe
   rings, the firmware's download, the MAC's power-on, its H2C/C2H
   commands, scanning by the firmware, the security CAM, channel
   switches, RF calibration through the firmware, Wi-Fi alone (no
@@ -2795,10 +2816,14 @@ Next free id: HW-26
   wired port keeps the machine on the network), with me at it;
   [research](research.md#wi-fi) has what the card's firmware does and
   how large a driver is.
+  The driver never writes the card's efuse or any other memory that
+  outlives a reset (it only reads the efuse, as Linux's `rtw89` does):
+  a write there is for ever.
   - *Needs* HW-2, NET-34. *Done when*: the test machine joins a WPA2 and
     a WPA3 network with `wpa_supplicant` unmodified and `apt` works over
     it; in CI its code is built and its host tests (the registers'
-    order against a model of the card) pass.
+    order against a model of the card) pass, and a host test shows the
+    driver has no path that writes the efuse.
 - [ ] **HW-8 SATA disks (AHCI)** and USB storage (the xHCI driver's bulk
   transfers and the mass-storage class, SCSI's few commands over it):
   NVMe is the only storage driver. Both under the block interface NVMe
@@ -2944,7 +2969,7 @@ Next free id: HW-26
 
 ## Testing, CI and observability
 
-Next free id: TEST-35
+Next free id: TEST-37
 
 *Planned*
 
@@ -2959,6 +2984,21 @@ Next free id: TEST-35
   host CPUs did not show it. The hang's report says the disk's queues
   and where the sleeping threads wait since then (docs/testing.md):
   read it the next time it is seen, find the cause and fix it.
+
+- [ ] **TEST-35 A session's typing stops when its QEMU is gone**:
+  `type_session` in `scripts/test-qemu.sh` waits for the prompt, or
+  an `#until` text, up to `MYOS_PROMPT_TIMEOUT` (420 s in some
+  scenarios) for every line still to be typed, also after QEMU has
+  exited (a crash, a hang ended by the timeout): one failed boot can then
+  add many minutes before the scenario fails. A wait ends at once when
+  QEMU has exited, says so, and the rest of the session is not typed.
+  - *Done when*: a session whose QEMU is killed midway ends within a few
+    seconds with a line saying QEMU is gone, and the scenario fails.
+- [ ] **TEST-36 `key_seen` reads only a number**: in the desktop
+  scenarios `key_seen` (`scripts/test-qemu.sh`) matches `seen ` without
+  a number after it and bash says `arithmetic syntax error`; the match
+  takes `seen` and digits only.
+  - *Done when*: the desktop scenarios print no shell error.
 
 *When needed*
 
@@ -3153,7 +3193,7 @@ Next free id: TEST-35
 
 ## Desktop
 
-Next free id: DESK-43
+Next free id: DESK-44
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3266,6 +3306,9 @@ them, and a graphical terminal runs.
   given the NVIDIA card (VFIO), so the driver is tried in the scripted
   tests, on that machine only and with me at it. It is not written
   before it can be run.
+  The driver never writes the card's VBIOS, its firmware's flash or any
+  other memory that outlives a reset; a host test shows it has no such
+  path.
   - Research first, ending with my yes or no,
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
@@ -3303,6 +3346,14 @@ them, and a graphical terminal runs.
     `apt` installed (their `.desktop` files) and starts each with its
     profile, and the editor opens and saves a file through the
     chooser.
+- [ ] **DESK-43 A MyOS logo at start**: MyOS's own logo drawn from the
+  first frame the boot has a screen (the UEFI framebuffer, then the GPU's
+  once its driver is there) until the login or the desktop takes the
+  screen over, with the boot's messages kept a key away; the logo MyOS's
+  own, not a Linux distribution's.
+  - *Needs* DESK-20. *Done when*: a boot under QEMU shows the logo from
+    the first frame until the login (seen in the `desktop` scenario's
+    screen check), and a key shows the boot's messages.
 
 *When needed*
 

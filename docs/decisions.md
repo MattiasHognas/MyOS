@@ -1816,6 +1816,17 @@ Chosen over new drivers only as processes with the existing ones left
 in the kernel (the smaller change, which keeps today's speed on the
 disk and the network), and over deciding driver by driver.
 
+No driver of MyOS writes a device's memory that outlives a reset: its
+efuse, its flash, a GPU's VBIOS, an EEPROM or an option ROM. It reads
+them only; a device's firmware in flash is updated by its vendor's
+tools, outside MyOS. A write there cannot be undone by a reboot, and
+can leave a card without its MAC address or its calibration for good.
+The IOMMU does not help: it holds the device's DMA, not what the driver
+tells the device. So each driver has a host test that shows it has no
+path that writes such memory, and where a chip keeps the registers that
+write it apart from the others, the kernel does not map them into the
+driver's process at all.
+
 ### A device is handed to a process through its node
 
 Decided 2026-12-15 (`kernel/pcidev.zig`, `drivers/iommu.zig`, `drivers/vtd.zig`, `drivers/amdvi.zig`,

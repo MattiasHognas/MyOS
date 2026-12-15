@@ -1130,8 +1130,9 @@ SAE and the 4-way handshake are the supplicant's (no `SAE_OFFLOAD`, no
 under an 802.11 layer of MyOS's own; the firmware takes the hard radio
 parts (calibration, tables, rate control, scan timing), so what the
 driver must do is mostly a protocol with the firmware and the DMA
-rings. Firmware: Debian's `firmware-realtek` (non-free-firmware) has
-the files, under Realtek's redistribution licence.
+rings. Firmware: upstream `linux-firmware` has the files (`rtw89/`), under
+Realtek's redistribution licence; MyOS ships them itself, not through
+Debian's `firmware-realtek`.
 
 ### What iwd asks of the kernel, and wpa_supplicant
 
