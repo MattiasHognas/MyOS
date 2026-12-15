@@ -14,8 +14,9 @@
 
 /// The version of the interface this file describes. 2: a word of the
 /// device's configuration space (`pci_config_read`), and a network
-/// card's counters (`netdev_counters`).
-pub const VERSION: u32 = 2;
+/// card's counters (`netdev_counters`). 3: input devices
+/// (`input_register`, `input_report`).
+pub const VERSION: u32 = 3;
 
 /// A PCI device the PCI core found: its bus address and its IDs.
 pub const Device = extern struct {
@@ -144,6 +145,55 @@ pub const Api = extern struct {
     /// counters (`NetCounters`), which the kernel reads for its tests and
     /// benchmarks and never relies on: null when it has no such place.
     netdev_counters: *const fn (card: ?*anyopaque) callconv(.c) ?*NetCounters,
+
+    /// An input device (`/dev/input/event<N>`) for what `desc` says it
+    /// is: its handle, or null when none could be made. A driver makes
+    /// one per device it drives.
+    input_register: *const fn (desc: *const InputDescription) callconv(.c) ?*anyopaque,
+    /// A value of the input device whose handle came from
+    /// `input_register`: an event, or the end of a packet (`EV_SYN`,
+    /// `SYN_REPORT`), as Linux's `input_event` takes them.
+    input_report: *const fn (dev: ?*anyopaque, type: u16, code: u16, value: i32) callconv(.c) void,
+};
+
+/// What an input device is, as its driver tells it (`input_register`):
+/// Linux's evdev's terms, laid out for the C ABI. The strings end at
+/// their first NUL (or fill their array); each bit map has bit `n` in
+/// word `n / 64`.
+pub const InputDescription = extern struct {
+    name: [80]u8 = @splat(0),
+    phys: [32]u8 = @splat(0),
+    uniq: [80]u8 = @splat(0),
+    /// `struct input_id`: bus type, vendor, product, version.
+    bustype: u16 = 0,
+    vendor: u16 = 0,
+    product: u16 = 0,
+    version: u16 = 0,
+    /// The event types it reports, and the codes of each.
+    ev: [1]u64 = @splat(0),
+    key: [12]u64 = @splat(0),
+    rel: [1]u64 = @splat(0),
+    abs: [1]u64 = @splat(0),
+    msc: [1]u64 = @splat(0),
+    led: [1]u64 = @splat(0),
+    snd: [1]u64 = @splat(0),
+    ff: [2]u64 = @splat(0),
+    sw: [1]u64 = @splat(0),
+    /// Its properties (`INPUT_PROP_*`).
+    prop: [1]u64 = @splat(0),
+    /// Each absolute axis's `struct input_absinfo`: value, minimum,
+    /// maximum, fuzz, flat, resolution.
+    absinfo: [64][6]i32 = @splat(@splat(0)),
+
+    /// Bit `n` of `words` set.
+    pub fn set(words: []u64, n: usize) void {
+        if (n / 64 < words.len) words[n / 64] |= @as(u64, 1) << @intCast(n % 64);
+    }
+
+    /// Whether bit `n` of `words` is set.
+    pub fn has(words: []const u64, n: usize) bool {
+        return n / 64 < words.len and words[n / 64] & (@as(u64, 1) << @intCast(n % 64)) != 0;
+    }
 };
 
 /// What a network card's driver did, counted from its start, kept where

@@ -2827,15 +2827,15 @@ Next free id: HW-26
     space that is in use.
 
 - [ ] **HW-18 The other drivers moved out, one at a time**:
-  NVMe, xHCI with the keyboards and mice, virtio's input devices, the
-  PS/2 keyboard and mouse, and the display. Each is one change with its
-  own measurement, the disk's last: NVMe is under every read and write
-  that misses the cache, so its cost in ring 3 (requests in batches, a
-  queue the process and the kernel share, polling while busy) is
-  measured against today's before it replaces the driver in the
-  kernel. What must stay in the kernel is named with its reason (the
-  serial port for the kernel's own messages, the timers and the
-  interrupt controllers, PCI's enumeration).
+  NVMe, xHCI with the keyboards and mice, and the display. Each is one
+  change with its own measurement, the disk's last: NVMe is under
+  every read and write that misses the cache, so its cost in ring 3
+  (requests in batches, a queue the process and the kernel share,
+  polling while busy) is measured against today's before it replaces
+  the driver in the kernel. What must stay in the kernel is named with
+  its reason (the serial port for the kernel's own messages, the
+  timers and the interrupt controllers, PCI's enumeration, the PS/2
+  controller with the kernel console's keyboard).
   - *Done when*: no device driver but those named is in
     ring 0; the suite and every scenario pass; and the storage and
     network benchmarks are within what was decided, in numbers, when

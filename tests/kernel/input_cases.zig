@@ -1,4 +1,4 @@
-//! Kernel test cases of the input devices (`src/kernel/input/evdev.zig`):
+//! Krnel test cases of the input devices (`src/kernel/input/evdev.zig`):
 //! the PS/2 keyboard and mouse found and reported as event devices, and
 //! `/test/evdev` run on them; on the `input` scenario's machine the
 //! events the host injects (PS/2 and virtio-input) read by it; and on the
@@ -38,13 +38,19 @@ pub fn program() u32 {
 
 /// The `input` scenario: the host injects keys and pointer events into
 /// the PS/2 keyboard and mouse and the virtio keyboard and tablet once
-/// `/test/evdev injected` has them open and says so; it reads them.
+/// `/test/evdev injected` has them open and says so; it reads them. The
+/// virtio keyboard's driver is killed and started again first
+/// (`driverRestart`), so the keys it reads came through the second.
 /// Skipped on a machine without the virtio devices.
 pub fn injected() u32 {
+    // The virtio devices' drivers are processes: their event devices come
+    // when they attach.
+    _ = kernel_root.kernel.driver_programs.waitInputs(10_000);
     if (evdev.byName("QEMU Virtio Keyboard") == null or evdev.byName("QEMU Virtio Tablet") == null) {
         kernel_root.print("  skipped: no virtio keyboard and tablet\n", .{});
         return 0;
     }
+    if (driverRestart()) |check| return check;
     ps2();
     const tablet = evdev.byName("QEMU Virtio Tablet").?;
     // A tablet: absolute axes with their ranges, a button, directly on
@@ -55,6 +61,48 @@ pub fn injected() u32 {
     const code = helpers.runProgramArgs("/test/evdev", &.{ "evdev", "injected" }, &.{}) orelse return 4;
     return if (code == 0) 0 else @intCast(100 + code);
 }
+
+/// The virtio keyboard's driver, a process, killed with a key down: the
+/// key let go of for the programs, the driver started again and attached
+/// to the same event device, which a program had open all along (the
+/// keys the host types after it are read by `/test/evdev`). Null when
+/// all is as it should be; else the number of the failing check.
+fn driverRestart() ?u32 {
+    const programs = kernel_root.kernel.driver_programs;
+    const r = for (programs.all()) |*one| {
+        const i = one.input orelse continue;
+        const d = i.dev orelse continue;
+        if (std.mem.eql(u8, d.name, "QEMU Virtio Keyboard")) break one;
+    } else return 10;
+    const input = r.input.?;
+    const d = input.dev.?;
+    const client = evdev.open(d.index) catch return 11;
+    defer evdev.close(client);
+    // A key down, as from the device.
+    evdev.report(d, core.EV.KEY, KEY_B, 1);
+    evdev.sync(d);
+    if (!d.dev.key.has(KEY_B)) return 12;
+    const pid = r.pid.load(.acquire);
+    const starts = r.starts.load(.acquire);
+    const attaches = input.stats.attaches;
+    if (pid == 0) return 13;
+    if (kernel_root.kernel.process.signalPid(pid, 9) != .sent) return 14;
+    const clock = kernel_root.kernel.clock;
+    const until = clock.nanos() + 10 * std.time.ns_per_s;
+    while (r.starts.load(.acquire) == starts or !kernel_root.kernel.pcinput.attached(input) or input.stats.attaches == attaches) {
+        if (clock.nanos() > until) return 15;
+        kernel_root.kernel.timer.sleepTicks(1);
+    }
+    // The same event device, the key let go of when the driver ended, and
+    // the release read by the program that had the device open.
+    if (input.dev.? != d or d.dev.key.has(KEY_B)) return 16;
+    if (input.stats.gone == 0) return 17;
+    if (!saw(client, core.EV.KEY, KEY_B, 0)) return 18;
+    kernel_root.print("  virtio keyboard's driver killed and started again (start {d})\n", .{r.starts.load(.acquire)});
+    return null;
+}
+
+const KEY_B = 48;
 
 /// The USB keyboard and mouse as event devices, open before the host
 /// injects (`watchUsb`) and read after (`usbSeen`).

@@ -440,7 +440,14 @@ Every other number returns `ENOSYS`.
   memory shared with the kernel made, `mmap` at `NET_OFFSET`; `ENODEV`
   for a device with no such card, `EBUSY` when it has a driver),
   `NET_KICK` (the frames received put in taken in; `EINVAL` for
-  counters that cannot be) and `NET_LINK` (1 up, 0 down);
+  counters that cannot be) and `NET_LINK` (1 up, 0 down); and for an
+  input device a driver program was started for (`pcinput.zig`):
+  `INPUT_ATTACH` (what the device is given, `driver.InputDescription`;
+  its event device made the first time, the shared page made, `mmap` at
+  `INPUT_OFFSET`; `ENODEV` for a device that is no such input, `EBUSY`
+  when it has a driver, `EINVAL` for a description that is not the
+  first driver's) and `INPUT_KICK` (the events put in taken in; `EINVAL`
+  for counters that cannot be);
   `ENOTTY` for any other. `read` of 8 bytes: how many interrupts came
   since the last read (of 16 or more, each entry's count apart), waiting while none has and, for a card's
   driver, no frame to send was put in an emptied ring (`EAGAIN` with

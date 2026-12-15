@@ -1173,6 +1173,23 @@ input_watch() {
     qmp_event "$port" '[{"type":"abs","data":{"axis":"x","value":100}},{"type":"abs","data":{"axis":"y","value":50}}]' video0
     qmp_event "$port" "[$(printf "$btn" true)]" video0
     qmp_event "$port" "[$(printf "$btn" false)]" video0
+    # Then the latency: 20 presses and releases of c to each keyboard in
+    # turn, apart, once the program waits for them (its marker).
+    tries=0
+    while ((tries < 240)) && ! grep -q MYOS_INPUT_LATENCY "$raw" 2>/dev/null; do
+        sleep 0.25
+        tries=$((tries + 1))
+    done
+    grep -q MYOS_INPUT_LATENCY "$raw" 2>/dev/null || return 0
+    local i down
+    for ((i = 0; i < 20; i++)); do
+        for down in true false; do
+            qmp_event "$port" "[$(printf "$key" "$down" c)]"
+            sleep 0.03
+            qmp_event "$port" "[$(printf "$key" "$down" c)]" video0
+            sleep 0.03
+        done
+    done
 }
 
 # The virtio_gpu scenario's host side: when /test/drm_virtio is ready
@@ -1292,7 +1309,7 @@ boot_scenario() {
             # The input devices udev is to find: a virtio keyboard and
             # tablet, and a USB keyboard and mouse.
             scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
-                -device virtio-keyboard-pci -device virtio-tablet-pci
+                -device virtio-keyboard-pci,iommu_platform=on -device virtio-tablet-pci,iommu_platform=on
                 -device qemu-xhci -device usb-kbd -device usb-mouse)
             boot modetest "$modetest_cpu" 2 modetest "$out/modetest/session.txt" "$out/modetest/state.img"
             screen_qmp_port=""
@@ -1332,7 +1349,7 @@ boot_scenario() {
             screen_dir="$out/desktop"
             scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
                 -vga none -device VGA,id=video0
-                -device virtio-keyboard-pci,display=video0 -device virtio-tablet-pci,display=video0
+                -device virtio-keyboard-pci,display=video0,iommu_platform=on -device virtio-tablet-pci,display=video0,iommu_platform=on
                 -device qemu-xhci -device usb-kbd -device usb-mouse)
             boot desktop "$desktop_cpu" 2 desktop "$out/desktop/session.txt" "$out/desktop/state.img"
             screen_qmp_port=""
@@ -1375,7 +1392,7 @@ boot_scenario() {
                 -device virtio-gpu-pci,max_outputs=2,id=gpu0
                 -vnc "unix:$d/vnc0.sock,id=vnc0,display=gpu0,head=0"
                 -vnc "unix:$d/vnc1.sock,id=vnc1,display=gpu0,head=1"
-                -device virtio-keyboard-pci -device virtio-tablet-pci)
+                -device virtio-keyboard-pci,iommu_platform=on -device virtio-tablet-pci,iommu_platform=on)
             boot desktop_virtio "$dv_cpu" 2 desktop "$d/session.txt" "$d/state.img"
             screen_qmp_port=""
             kill "$serve_pid" 2>/dev/null || true
@@ -1440,13 +1457,16 @@ boot_scenario() {
         # has, a virtio keyboard and tablet bound to the display (`-vga
         # none` and the same VGA with an ID, which QMP can address), and
         # the host injecting into each when /test/evdev has them open.
+        # Two CPUs, so the drivers that are processes start side by side
+        # as on a desktop. MYOS_INPUT_CPU=host measures the keys' latency
+        # under KVM (MYOS_INPUT_CPUS=1 on one CPU).
         input)
             usb_qmp_port=$(usb_find_port) || usb_qmp_port=49778
             scenario_args+=(-vga none -device VGA,id=video0
-                -device virtio-keyboard-pci,display=video0 -device virtio-tablet-pci,display=video0
+                -device virtio-keyboard-pci,display=video0,iommu_platform=on -device virtio-tablet-pci,display=video0,iommu_platform=on
                 -qmp "tcp:127.0.0.1:$usb_qmp_port,server=on,wait=off"
                 -fw_cfg "name=opt/myos/cases,string=input devices")
-            boot input
+            boot input "${MYOS_INPUT_CPU:-max}" "${MYOS_INPUT_CPUS:-2}"
             ;;
         # QEMU's edu device behind VT-d, the driver cases alone.
         userdriver)
@@ -1900,9 +1920,17 @@ run_scenario() {
             expect_line '^info\(input\): event[0-9]+: QEMU Virtio Tablet$'
             expect_line '^info\(input\): event[0-9]+: ImPS/2 Generic Wheel Mouse$'
             expect_line '^info\(input\): event[0-9]+: AT Translated Set 2 keyboard$'
+            # Each virtio device's driver a process, the keyboard's killed
+            # and started again before the keys are typed.
+            expect_line '^info\(drivers\): virtio_input started for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+\)$'
+            expect_line '^info\(drivers\): virtio_input started again for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+, start 2\)$'
+            expect_line "^  virtio keyboard's driver killed and started again \\(start 2\\)\$"
+            if grep -q '^info(driver_load)' "$log"; then fail "a driver was loaded into the kernel"; fi
             expect_line '^MYOS_INPUT_INJECT$'
             expect_line '^evdev: QEMU Virtio Tablet: type 3 code 0 value 100$'
             expect_line '^MYOS_INPUT_SEEN$'
+            expect_line '^evdev: latency of the PS/2 keyboard: 40 events, '
+            expect_line '^evdev: latency of the virtio keyboard: 40 events, '
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=2 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi

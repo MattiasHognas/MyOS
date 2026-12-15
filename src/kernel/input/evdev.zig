@@ -8,10 +8,12 @@
 //! A driver registers a device with what it can report (`register`) and
 //! reports values as they come (`report`), from its interrupt handler or
 //! its thread; the device's lock is a spinlock for that. A device stays
-//! for as long as the kernel runs: the drivers here find theirs at boot
-//! and none goes away yet. Each open of a node is a `Client` with its own
-//! ring of events, readers and source for `poll`; a write puts events in
-//! as if the device had reported them (Linux's `input_inject_event`).
+//! for as long as the kernel runs: none goes away yet, and a driver that
+//! is a process, started again, finds its device again (`pcinput.zig`;
+//! the keys it had down are let go of, `driverGone`). Each open of a
+//! node is a `Client` with its own ring of events, readers and source
+//! for `poll`; a write puts events in as if the device had reported
+//! them (Linux's `input_inject_event`).
 //!
 //! The kernel's console keeps its keyboard: the PS/2 and USB keyboard
 //! drivers give the terminal its characters as before and report keys
@@ -163,10 +165,40 @@ fn now() core.Time {
 /// (`EV_SYN`, `SYN_REPORT`). From an interrupt handler or a thread, with
 /// no lock held.
 pub fn report(d: *Device, typ: u16, code: u16, value: i32) void {
-    const t = now();
+    reportAt(d, typ, code, value, now());
+}
+
+/// `report`, stamped with `t`: the time the device's interrupt came, for
+/// a driver that is a process (`pcinput.zig`), whose events reach the
+/// kernel after it.
+pub fn reportAt(d: *Device, typ: u16, code: u16, value: i32, t: core.Time) void {
     const held = d.lock.acquire();
     defer d.lock.release(held);
     d.dev.handle(typ, code, value, t);
+    wakeLocked(d);
+}
+
+/// The time now, as `reportAt` takes it.
+pub fn timeNow() core.Time {
+    return now();
+}
+
+/// The device's driver has ended (its process, which is started again):
+/// the packet it had begun dropped, and every key it had down let go of,
+/// as Linux's `input_dev_release_keys` does when a device goes, so no
+/// key stays down for the programs while no driver runs.
+pub fn driverGone(d: *Device) void {
+    const t = now();
+    const held = d.lock.acquire();
+    defer d.lock.release(held);
+    d.dev.num_vals = 0;
+    var released = false;
+    for (0..core.KEY_CNT) |k| {
+        if (!d.dev.key.has(k)) continue;
+        d.dev.handle(EV.KEY, @intCast(k), 0, t);
+        released = true;
+    }
+    if (released) d.dev.handle(EV.SYN, SYN.REPORT, 0, t);
     wakeLocked(d);
 }
 

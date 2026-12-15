@@ -248,6 +248,7 @@ pub fn build(b: *std.Build) void {
     // trips one is only started again.
     b.installArtifact(userProgram(b, "driver-e1000e", "src/drivers/e1000e_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-virtio_net", "src/drivers/virtio_net_main.zig", 0x40_0000, user_target, .ReleaseSafe));
+    b.installArtifact(userProgram(b, "driver-virtio_input", "src/drivers/virtio_input_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     // User-mode test programs, packaged into the test initrd as /test/<name>.
     const user_lib = b.createModule(.{
         .root_source_file = b.path("tests/user/lib.zig"),

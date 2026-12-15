@@ -20,6 +20,9 @@
 //! - `ioctl(NET_ATTACH)`, `ioctl(NET_KICK)`, `ioctl(NET_LINK)`: for a
 //!   network card, the kernel's network stack on the other side of
 //!   memory the two share (below, "A network card");
+//! - `ioctl(INPUT_ATTACH)`, `ioctl(INPUT_KICK)`: for an input device, the
+//!   kernel's input layer on the other side of memory the two share
+//!   (below, "An input device");
 //! - `ioctl(BUS_MASTER)`: the device may answer to memory and do DMA;
 //! - `ioctl(CONFIG_READ)`: a word of its configuration space;
 //! - `ioctl(FAULTS)`: the IOMMU's faults for it since it was claimed;
@@ -268,4 +271,75 @@ pub fn netFilled(head: u32, tail: u32) ?u32 {
 /// reads the counter again before it waits.
 pub fn netMustTell(head: u32, tail: u32) bool {
     return tail == head;
+}
+
+// An input device whose driver is the process.
+//
+// The kernel's input layer is on the other side (`/dev/input/event<N>`):
+// the process attaches its device with `INPUT_ATTACH`, whose argument
+// points to what the device is (`driver.InputDescription`). The first
+// attach of a device's slot makes its event device; a driver started
+// again later attaches to the same one, so programs that have it open
+// keep it (and what it is must be what it was: `EINVAL` otherwise). The
+// attach makes the memory the two share, `mmap` at `INPUT_OFFSET`: a
+// header (`InputHeader`, one page) of two counters and `INPUT_SLOTS`
+// events.
+//
+// One ring, from the process to the kernel, kept as the network card's
+// are: the process writes the event at its counter, then the counter;
+// the kernel reads up to it and writes its own, which gives the slots
+// back. The process tells the kernel with `INPUT_KICK`, once for as
+// many as it put in; the kernel takes them all in then, on the process's
+// thread, copying each before it looks at it, and stamps them with the
+// time the device's last interrupt came (or the time of the kick, when
+// none came since the last).
+
+/// The `mmap` offset of the shared memory.
+pub const INPUT_OFFSET: u64 = 10 << REGION_SHIFT;
+/// Events in the ring: more than four times a virtio-input device's
+/// queue of 64, so a device's burst does not wait for the kernel.
+pub const INPUT_SLOTS: u32 = 256;
+/// The shared memory's size: the header's page.
+pub const INPUT_SIZE: u64 = 4096;
+
+/// An event in the ring: `struct virtio_input_event`'s fields, as
+/// Linux's `input_event` takes them.
+pub const InputEvent = extern struct {
+    type: u16,
+    code: u16,
+    value: i32,
+};
+
+/// The shared page. Each counter has a cache line of its own.
+pub const InputHeader = extern struct {
+    /// Events the process has put in (the process's).
+    head: u32 align(64),
+    /// Events the kernel has taken in (the kernel's).
+    tail: u32 align(64),
+    events: [INPUT_SLOTS]InputEvent align(64),
+};
+
+comptime {
+    if (@sizeOf(InputHeader) > INPUT_SIZE) @compileError("the input ring is one page");
+}
+
+/// `INPUT_ATTACH`: the address of the device's `driver.InputDescription`
+/// in the process, in; the shared memory's size and `mmap` offset, and
+/// the event device's number, out.
+pub const InputAttach = extern struct {
+    description: u64,
+    size: u64 = 0,
+    offset: u64 = 0,
+    index: u32 = 0,
+    _pad: u32 = 0,
+};
+
+pub const INPUT_ATTACH = ioc(R | W, 10, @sizeOf(InputAttach));
+pub const INPUT_KICK = ioc(0, 11, 0);
+
+/// How many events the kernel may take, the process's counter being
+/// `head` and its own `tail`: null when the two cannot be.
+pub fn inputFilled(head: u32, tail: u32) ?u32 {
+    const n = head -% tail;
+    return if (n > INPUT_SLOTS) null else n;
 }

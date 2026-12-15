@@ -65,6 +65,10 @@ pub const Rank = enum(u8) {
     /// datagram in or take one out. The card's transmit queue is a
     /// condition lock, after it.
     net_loop,
+    /// An input device's ring whose driver is a process (`pcinput.zig`):
+    /// held while the events it told of are given to the input layer,
+    /// whose device lock (a condition lock) is taken inside it.
+    input_rx,
     /// A condition some thread waits for, with the wait queue for it: the
     /// keyboard buffer, a mutex's owner. The default.
     condition,
