@@ -100,6 +100,9 @@ pub const Rank = enum(u8) {
     page_allocator,
     /// The random generator's state.
     random,
+    /// The PCI configuration ports (`pci.zig`): one access, the address
+    /// then the data; nothing is taken under it.
+    pci_config,
     /// The serial port and the framebuffer console. Innermost, so anything
     /// may print.
     console,

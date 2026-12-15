@@ -1782,13 +1782,13 @@ which drivers the machine has.
 
 ### Every driver is to be a process
 
-Decided 2026-12-14; a target. Every driver of the machine's own devices
-still runs in ring 0: most are compiled into the kernel, and the
-e1000e is a binary of its own that is loaded into it
-([below](#a-driver-can-be-a-binary-of-its-own)). What a driver in a
-process needs is there
-([below](#a-device-is-handed-to-a-process-through-its-node)), and so
-far drives a test device. Before, only drivers for real GPUs were to be
+Decided 2026-12-14; a target. The e1000e is the first driver that runs
+as a process
+([below](#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)),
+on what a driver in a process is given
+([below](#a-device-is-handed-to-a-process-through-its-node)); every
+other driver of the machine's own devices is still compiled into the
+kernel and runs in ring 0. Before, only drivers for real GPUs were to be
 processes.
 
 A driver is the code of a kernel most likely to be wrong and the
@@ -1865,7 +1865,9 @@ what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
   off), its domain taken down, its DMA memory freed, and its
   configuration header written back as before the claim; then another
   process can claim it. A function-level reset of the device is not
-  done yet, and starting the driver again is whoever started it.
+  done yet. Starting the driver again is whoever started it: the
+  kernel, for the driver programs it starts
+  ([below](#the-kernel-starts-the-driver-programs-and-starts-them-again)).
 - **Taken from a running driver.** Whoever handed the descriptor on
   revokes it (`myos_revoke`,
   [above](#rights-are-taken-back-through-the-open-file)): the device is
@@ -1876,7 +1878,9 @@ what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
   (`drivers/driver_proc.zig`): `pci_bar` gives the BAR's offset,
   `alloc_page` the bus address, and `msix_setup`'s handler is run from
   `wait_while`, the one place such a driver waits. One thread, one
-  device, no network device yet.
+  device; a network card's driver attaches to the kernel's card for
+  the device
+  ([below](#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)).
 
 Chosen over VFIO's groups and containers (one device is one domain
 here) and over letting the driver choose its bus addresses (Fuchsia's
@@ -1891,18 +1895,86 @@ Decided 2026-12-06 (`drivers/driver.zig`, `kernel/driver_impl.zig`):
 an `extern struct` of C-ABI functions in a file that imports nothing
 of the kernel. A driver written against it refuses an interface it was
 not written for. So far it holds only what the e1000e uses; the other
-drivers keep their kernel-side probes. It is made so system calls
-could stand behind it later.
+drivers keep their kernel-side probes. For a driver that is a process,
+system calls stand behind it (`drivers/driver_proc.zig`).
 
-### A driver can be a binary of its own
+### A network card's driver is a process, the stack across shared rings
 
-The e1000e is (2026-12-06; `kernel/driver_load.zig`,
-`kernel/elf_reloc.zig`, `drivers/e1000e_bin.zig`): a
-position-independent ELF with one entry point, shipped in the initrd
-and loaded at boot. It stays in ring 0, mapped under the same W^X
-rules as the kernel. Nothing is resolved by name: what the driver is
-(the interface version and the devices it matches) is a descriptor in
-a section of its own, and an image that does not fit is refused.
+Decided 2026-12-15 (`kernel/pcinet.zig`, `drivers/pcidev_uapi.zig`,
+`drivers/driver_proc.zig`, `drivers/e1000e_main.zig`), after reading
+how seL4's sDDF and Fuchsia's network devices put the boundary
+([research](research.md#the-boundary-between-a-network-driver-and-its-stack)).
+The e1000e is the first driver that runs as a process, the same source
+that ran in ring 0; nothing of it is in the kernel.
+
+- **The kernel's card stays the kernel's.** The card is a network
+  device of the kernel's from boot on, made when a driver program is
+  found that matches it; the stack takes it as any card, and its link
+  is down while no driver is attached. A driver attaches through its
+  claim of the device (`NET_ATTACH`), giving the card's address and
+  link, and its end detaches it.
+- **Two rings in memory the two share.** The kernel makes the memory
+  and the process maps it through the device's descriptor: a header
+  page and 128 slots of 2 KiB in each direction, frames to send and
+  frames received, each ring of one producer and one consumer with two
+  free-running counters, as sDDF's queues. Batches in both directions:
+  the kernel tells the driver of frames to send only when it put one
+  into a ring the driver had emptied (its `read` ends), and the driver
+  tells of what it received once for as many frames as it put in
+  (`NET_KICK`), on its way back to waiting.
+- **Copies, not shared buffers.** The kernel copies a frame to send
+  into a slot, and copies a frame received out of its slot before the
+  stack reads it, so a driver that changes the memory under the kernel
+  changes nothing the kernel checked; it checks the counters and the
+  lengths too. The driver copies between the slots and its device's
+  own buffers, as its interface (`send`, `netdev_deliver`) has it. So
+  a frame is copied once more each way than in ring 0, at 2 KiB the
+  smallest cost of the move ([measured](development.md#a-network-card-whose-driver-is-a-process)).
+- **The stack's work on the driver's thread.** The frames a driver
+  tells of are given to the stack in that call, on its thread, as a
+  card's own thread does in ring 0 (NAPI's way): no thread of the
+  kernel's is woken for them.
+
+What it costs, under KVM with four CPUs: 64 KiB from the host in 592 µs
+against 637 µs in ring 0, so no throughput is lost; a datagram to the
+host and back in 29.5 µs against 25.2 µs. The driver looks at what it
+received once after it sends, before it waits, and tells of it at
+once: an answer is then not held up by the card's interrupt, which a
+device may delay (QEMU's e1000e did, by some 55 µs, and the round trip
+took 85.7 µs before) ([numbers](development.md#a-network-card-whose-driver-is-a-process)).
+
+Chosen over zero copy (the device writing into slots the kernel reads,
+as sDDF and Fuchsia do, which needs buffers handed back and forth by
+index and the kernel trusting what it reads in place, or a copy there
+anyway), over a thread of the kernel's taking in what the driver put
+in (a wake-up more for each batch), and over system calls of its own
+for each frame. Not done yet: more than one queue a card, and checksum
+and segmentation offloads.
+
+### The kernel starts the driver programs and starts them again
+
+Decided 2026-12-15 (`kernel/driver_programs.zig`). A driver program is
+a static program in the initrd, `/usr/lib/myos/drivers/<name>`, that
+says what it matches in a section of its own (`.myos_driver`: the
+interface version and the device ids), which the kernel reads before
+it starts it. For each device it matches among those that can be
+handed out, a thread of the kernel's starts it from the initrd's bytes
+with the device's node, waits for its end, and starts it again: after
+50 ms, twice as long each time one ends within 10 s of its start, at
+most 10 s. A killed driver's card is down for that moment and comes up
+with the next; TCP sends again what was lost.
+
+Why the kernel and not `init`: the network stack these drivers serve is
+the kernel's and has its card from boot on; the test kernel and every
+boot (a tree laid over the root may bring an `init` of its own) have
+the same drivers; and the claim's end, which the kernel sees, is the
+driver's end. What it starts is only what the initrd holds. A device
+the program matches that no IOMMU covers has no driver, with a line in
+the log: none is loaded into the kernel's ring any more.
+
+Chosen over a supervisor in MyOS's `init` (MINIX's reincarnation server
+is a process), and over the driver loaded into ring 0 as a binary of
+its own, which the e1000e was until then.
 
 ### USB keyboards and mice are driven directly
 

@@ -428,12 +428,20 @@ Every other number returns `ENOSYS`.
   or MSI-X), `DMA_ALLOC` (up to 8 MiB a device, zeroed, mapped in its
   IOMMU domain at a bus address the kernel gives, with a page left
   unmapped after each; `mmap` at the offset it says maps it),
-  `IRQ_ENABLE` (MSI, or MSI-X entry 0, with bus mastering; `ENODEV` for
-  a device with neither), `BUS_MASTER`, `CONFIG_READ` (1, 2 or 4 bytes
+  `IRQ_ENABLE` (MSI, or MSI-X entry 0, with bus mastering; with its
+  argument `IRQ_MSIX`, MSI-X entry 0 where the device has MSI-X;
+  `ENODEV` for a device with neither), `BUS_MASTER`, `CONFIG_READ` (1, 2 or 4 bytes
   below 256), `FAULTS` (the IOMMU's for this claim: how many, the last's
-  address, reason and kind), `PORT` (a read or write of an I/O BAR);
+  address, reason and kind), `PORT` (a read or write of an I/O BAR),
+  and for a network card the kernel made a card of its own for
+  (`pcinet.zig`): `NET_ATTACH` (the card's address and link given; the
+  memory shared with the kernel made, `mmap` at `NET_OFFSET`; `ENODEV`
+  for a device with no such card, `EBUSY` when it has a driver),
+  `NET_KICK` (the frames received put in taken in; `EINVAL` for
+  counters that cannot be) and `NET_LINK` (1 up, 0 down);
   `ENOTTY` for any other. `read` of 8 bytes or more: how many interrupts
-  came since the last read, waiting while none has (`EAGAIN` with
+  came since the last read, waiting while none has and, for a card's
+  driver, no frame to send was put in an emptied ring (`EAGAIN` with
   `O_NONBLOCK`; `EINVAL` for less than 8 bytes or before `IRQ_ENABLE`);
   `poll` and `epoll` say readable while one waits; `write` is
   `EINVAL`. When the descriptor and every mapping of the registers are

@@ -163,8 +163,9 @@ The test kernel runs the test scenario QEMU asked for instead
 A release's ISO (`myos-<version>.iso`, the one ISO a release has) and
 `os-install.iso`, which the other builds make in the same form beside
 their `os.iso`, carry one copy of the system and nothing of Debian's. Limine loads three things into memory: the kernel, an initrd
-that holds only the drivers (`/drivers/*.elf`, which the kernel loads
-before any disk is mounted), and the system's image itself
+that holds only the drivers (`/usr/lib/myos/drivers/*`, the programs
+the kernel starts for the devices they match, from the initrd's own
+bytes, before any disk is mounted), and the system's image itself
 (`system.erofs`, the EROFS image `tools/mkerofs` makes of the tree).
 The kernel offers each as a read-only block device
 (`src/kernel/block/bootfiles.zig`): `/dev/boot-kernel`,
@@ -227,7 +228,8 @@ The disks' sizes and models come from `BLKGETSIZE64`, `BLKSSZGET` and
 `/sys/block/<disk>/device/model`.
 
 The initrd is a tar archive built by `scripts/build.sh`: MyOS's programs in
-`/usr/bin` (`/bin` is a link to it) and `init` in `/usr/lib/myos`,
+`/usr/bin` (`/bin` is a link to it), `init` in `/usr/lib/myos` and the
+drivers that are processes in `/usr/lib/myos/drivers`,
 `/etc/motd`, and `/test/*`
 and `/fixtures/*` in the test image. The programs are ordinary Linux
 programs: `init`, the shell and the commands are built with Zig's standard
@@ -682,7 +684,7 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, Intel's IOMMU (VT-d: `src/drivers/iommu.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig` and loaded as a binary of its own, `src/kernel/driver_load.zig`), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, Intel's IOMMU (VT-d: `src/drivers/iommu.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as a process: below), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
 completions by interrupt that end the requests through their callbacks,
 commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,
@@ -703,6 +705,22 @@ stopped, its domain and memory freed and its configuration written back.
 A driver written against the driver interface runs on it unchanged:
 `src/drivers/driver_proc.zig` is the interface with these calls behind
 it. The test driver is `/test/pcidev`, for QEMU's `edu` device.
+
+The e1000e runs this way: `/usr/lib/myos/drivers/e1000e`
+(`src/drivers/e1000e_main.zig`), a static program in the initrd that
+declares the cards it matches in its `.myos_driver` section. At boot
+the kernel reads that, makes a network device of its own for each card
+it matches among the devices that can be handed out
+(`src/kernel/pcinet.zig`), and starts the program for it with the
+card's node; a thread of the kernel's waits for it and starts it again
+whenever it ends (`src/kernel/driver_programs.zig`). The driver and the
+kernel's network stack share memory through the descriptor: two rings
+of 128 slots of 2 KiB, frames to send and frames received, each with
+one producer and one consumer. The kernel copies a frame to send into a
+slot and ends the driver's `read` when the ring had been empty; the
+driver tells of the frames it received with one call for a batch, and
+the kernel copies each out of its slot and gives it to the stack on the
+driver's thread. A card whose device no IOMMU covers is not driven.
 
 **Device nodes.** A device is reached through a node of the tree, as on
 Linux: a name with a type (character or block) and a device number
@@ -810,8 +828,9 @@ programs could read kernel memory (Meltdown) are refused. Read:
 `src/kernel/random.zig`, `src/arch/x86_64/usercopy.zig`, `nospec.zig`,
 `meltdown.zig`.
 
-**Network.** One card (virtio-net or e1000e, its frames taken on a thread of its
-own with its interrupt off while there is work, as Linux's NAPI), ARP,
+**Network.** One card (virtio-net, its frames taken on a thread of its
+own with its interrupt off while there is work, as Linux's NAPI; or the
+e1000e, whose driver is a process across shared rings), ARP,
 IPv4 with fragments, ICMP, UDP, DHCP (the lease kept, renewed, and asked
 for again while nobody answers), and a TCP of MyOS's own: SACK with
 RACK and D-SACK, PRR, delayed acknowledgments and Nagle, SYN cookies,

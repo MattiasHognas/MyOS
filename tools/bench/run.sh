@@ -7,6 +7,9 @@
 #
 #   tools/bench/run.sh [--cpus N] [--save] [--only NAME] [--myos-only]
 #
+# BENCH_NIC=e1000e gives MyOS the e1000e instead of virtio-net, for the
+# benchmarks through the card (`tcp_rx_host`, `udp_rtt_host`).
+#
 # --only runs the benchmarks whose name contains NAME (to profile one
 # alone: MyOS's kernel then samples where its time goes, in
 # zig-out/bench/myos-profile.txt); --myos-only leaves Linux out.
@@ -201,7 +204,19 @@ for m in drivers/nvme/common/nvme-keyring drivers/nvme/common/nvme-auth drivers/
 done
 (cd "$cpio_dir" && find . | cpio -o -H newc --quiet) >"$out/linux-initramfs.cpio"
 
-qemu_common=(-machine q35 -enable-kvm -cpu host,+invtsc -smp "$cpus" -m "$memory"
+# MyOS's network card: virtio-net, or with BENCH_NIC=e1000e the e1000e,
+# whose driver runs as a process behind VT-d (QEMU's intel-iommu, which
+# must come before the other devices and wants the interrupt controller
+# split). The Linux guest has no card either way.
+nic=${BENCH_NIC:-virtio-net-pci}
+machine=q35
+first_devices=()
+if [[ "$nic" == e1000e ]]; then
+    machine=q35,kernel-irqchip=split
+    first_devices=(-device intel-iommu,intremap=on)
+fi
+
+qemu_common=(-machine "$machine" "${first_devices[@]}" -enable-kvm -cpu host,+invtsc -smp "$cpus" -m "$memory"
     -display none -monitor none -serial stdio -no-reboot
     -pidfile "$out/qemu.pid"
     -drive file="$disk",if=none,id=disk,format=raw,cache=none,aio=native
@@ -321,7 +336,7 @@ run_myos() { # $1: the output file
         if [[ -s "$out/peer.ports" ]]; then
             local echo_port
             read -r echo_port _ <"$out/peer.ports"
-            net=(-netdev user,id=net0,ipv6=off -device virtio-net-pci,netdev=net0
+            net=(-netdev user,id=net0,ipv6=off -device "$nic",netdev=net0
                 -fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port")
         fi
     fi

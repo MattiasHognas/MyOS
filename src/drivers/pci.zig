@@ -12,8 +12,15 @@ const std = @import("std");
 
 const cpu = @import("../arch/x86_64/cpu.zig");
 const driver = @import("driver.zig");
+const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
 
 const log = std.log.scoped(.pci);
+
+/// The address port and the data port are one pair for the whole
+/// machine: an access is the address written, then the data moved, and
+/// two CPUs doing that at once (two driver processes asking for their
+/// devices' configuration) would read or write each other's register.
+var config_lock: SpinLock = .{ .rank = .pci_config };
 
 var found: [64]Device = undefined;
 var count: usize = 0;
@@ -29,6 +36,8 @@ pub const Device = driver.Device;
 /// Read the 32-bit configuration register at offset `off` (rounded down to a
 /// multiple of 4) of function `bus:dev.func`.
 fn readRaw(bus: u8, dev: u8, func: u8, off: u8) u32 {
+    const held = config_lock.acquire();
+    defer config_lock.release(held);
     cpu.outl(0xCF8, 0x8000_0000 | (@as(u32, bus) << 16) | (@as(u32, dev) << 11) |
         (@as(u32, func) << 8) | (off & 0xFC));
     return cpu.inl(0xCFC);
@@ -43,6 +52,8 @@ pub fn read32(d: Device, off: u8) u32 {
 /// Write `val` to the 32-bit configuration register at offset `off` (rounded
 /// down to a multiple of 4) of device `d`.
 pub fn write32(d: Device, off: u8, val: u32) void {
+    const held = config_lock.acquire();
+    defer config_lock.release(held);
     cpu.outl(0xCF8, 0x8000_0000 | (@as(u32, d.bus) << 16) | (@as(u32, d.dev) << 11) |
         (@as(u32, d.func) << 8) | (off & 0xFC));
     cpu.outl(0xCFC, val);
@@ -181,7 +192,8 @@ pub fn register(d: Driver) void {
     n_drivers += 1;
 }
 
-fn matches(m: Match, dev: Device) bool {
+/// Whether `dev` is one of what `m` names.
+pub fn matches(m: Match, dev: Device) bool {
     return switch (m) {
         .ids => |i| dev.vendor == i.vendor and std.mem.indexOfScalar(u16, i.ids, dev.device) != null,
         .class => |c| dev.class == c.class and dev.subclass == c.subclass and dev.progif == c.progif,

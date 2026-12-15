@@ -87,7 +87,7 @@ want_on_iso="/EFI/BOOT/BOOTX64.EFI /boot/initrd.tar /boot/kernel.elf /boot/limin
 xorriso -osirrox on -indev "$iso" -extract /boot/limine/limine.conf "$out/limine.conf" -extract /boot/initrd.tar "$out/initrd.tar" >/dev/null 2>&1 || fail "the ISO's files cannot be read"
 chmod u+w "$out/limine.conf" "$out/initrd.tar" 2>/dev/null || true
 [[ "$(sed -n 's/^ *cmdline: *//p' "$out/limine.conf")" == "root=boot-image" ]] || fail "the ISO's command line is: $(grep cmdline "$out/limine.conf")"
-if tar -tf "$out/initrd.tar" | grep -v '^\./$' | grep -qv '^\./drivers/'; then fail "the ISO's initrd holds more than the drivers: $(tar -tf "$out/initrd.tar" | tr '\n' ' ')"; fi
+if tar -tf "$out/initrd.tar" | grep -qv '^\./usr/lib/myos/drivers/'; then fail "the ISO's initrd holds more than the drivers: $(tar -tf "$out/initrd.tar" | tr '\n' ' ')"; fi
 echo "release test: myos-$version.iso is $(stat -c %s "$iso") bytes"
 
 # Wait (up to $3 seconds) until the serial log $1 ends with the shell's

@@ -153,7 +153,7 @@ a warning on a development machine and a failure in CI or with
 
 | Path | Contents |
 | --- | --- |
-| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfat` (makes a FAT32 volume), `mkerofs` (makes an EROFS image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](persistence.md#the-tools-mkfs-myfs-and-fsck-myfs) volume), `crash-replay` (replays a recorded run's block writes at every crash point: `docs/persistence.md`) |
+| `zig-out/bin/` | `kernel.elf`, `kernel-test.elf`, the system's programs (`bin-*`, put at `/usr/bin/<name>`), test programs (`test-*.elf`, at `/test/<name>` in the test image), the drivers that are processes (`driver-<name>.elf`, at `/usr/lib/myos/drivers/<name>`), `net-peer` (the host's end of the network tests), `mkgpt` (writes a GPT onto a disk image), `mkfat` (makes a FAT32 volume), `mkerofs` (makes an EROFS image), `mkfs-myfs` and `fsck-myfs` (make and check a [myfs](persistence.md#the-tools-mkfs-myfs-and-fsck-myfs) volume), `crash-replay` (replays a recorded run's block writes at every crash point: `docs/persistence.md`) |
 | `zig-out/disk/nvme-test.img` | The QEMU tests' NVMe disk, 96 MiB with a GPT of four partitions (FAT32, EROFS and myfs volumes on three of them: [testing](testing.md#qemu-integration-test-scenarios)); `scripts/test-qemu.sh` boots each scenario with a copy of it |
 | `os.iso`, `iso_root/`, `initrd/` | Bootable image and the files packed into it (from `scripts/build.sh`) |
 | `disk.img` | The NVMe disk for `scripts/run-qemu.sh` (256 MiB, sparse): a partition `root` holding the system's image (EROFS, the same tree as the initrd; written again by every build) and a partition `state` holding what the machine wrote (myfs; made once and kept: delete `disk.img` to start afresh). The command line in `limine.conf` names both (`root=LABEL=root state=LABEL=state`): the image is the root, and the state's directories are `/var`, `/home`, `/root` and, over the image's, `/etc` (`src/kernel/fs/sysdisk.zig`). Without the disk, or with one that has no such partitions, the system runs from the initrd and keeps nothing. |
@@ -797,6 +797,53 @@ What QEMU can and cannot show here:
   not measured.
 - TCG ignores memory types: its numbers are the code's own cost.
 
+### A network card whose driver is a process
+
+The HTTP benchmarks (`http_go`, `http_aspnet`) run on loopback and never
+reach a card, so two benchmarks cross one: `tcp_rx_host`, nanoseconds
+per 64 KiB the host's `net-peer` sends on one connection, and
+`udp_rtt_host`, a 64-byte datagram to `net-peer`'s echo and back. With
+`BENCH_NIC=e1000e`, `tools/bench/run.sh` gives the machine an e1000e
+instead of a virtio-net card, and Intel's IOMMU (`-device
+intel-iommu,intremap=on`, `kernel-irqchip=split`) without which the
+driver is not started. Under KVM, `--myos-only`, medians of five
+rounds; "ring 0" is the tree before the move (85818b0), with the same
+IOMMU on the machine:
+
+| Benchmark | Ring 0, 4 CPUs | Ring 3, 4 CPUs | ÷ | Ring 0, 1 CPU | Ring 3, 1 CPU | ÷ |
+| --- | --- | --- | --- | --- | --- | --- |
+| `udp_rtt_host` | 25.2 µs | 29.5 µs | 1.17 | 83.9 µs | 29.7 µs | 0.35 |
+| `tcp_rx_host` | 637 µs | 592 µs | 0.93 | 793 µs | 593 µs | 0.75 |
+
+(Of three 4-CPU runs of ring 3, one gave 34.0 µs and 620 µs.)
+
+- Throughput is not lost: frames come in batches (in one 4-CPU run,
+  224,040 frames received in 84,562 `NET_KICK`s, and the ring never
+  full), and the driver's thread does the stack's work for them.
+- A packet's time is about 4 µs more with four CPUs: the wake of the
+  driver's thread and the two copies. An MMIO access costs the same
+  from either ring (about 5.4 µs, a VM exit: 1,000 reads of `STATUS`
+  took 21.3 M cycles from ring 0, 24.0 M from ring 3).
+- What decides a packet's time under QEMU is whether its answer waits
+  for the card's interrupt. Timed in the driver, the answer is in the
+  receive ring 1.6 µs after the frame went out (the tail register
+  written), but its interrupt comes about 55 µs after that, as late
+  with every CPU kept polling as with them halted: not a CPU's wake-up
+  but QEMU's e1000e holds back an interrupt
+  that follows the last one closely (its interrupt moderation). Ring 0
+  with four CPUs mostly did without it (60,000 frames in 13,472
+  interrupts): the card's thread gave a frame to the stack before it
+  wrote the ring's tail and looked once more, and by then the program
+  on another CPU had sent the next frame and its answer was in. With
+  one CPU that overlap cannot happen, and ring 0 takes 83.9 µs. So the
+  driver in a process looks at its receive ring once after it sends
+  and tells the kernel at once of what it found (`answerSoon` in
+  `drivers/driver_proc.zig`): before that, it took 85.7 µs with four
+  CPUs and 85.2 µs with one. Linux does the like with NAPI (a card's
+  queue polled until empty, its interrupt off meanwhile) and with
+  busy polling (`SO_BUSY_POLL`, the card's queue polled from the
+  waiting socket); DPDK polls and takes no interrupt at all.
+
 ## Room on the kernel stack
 
 A kernel stack is 16 KiB
@@ -875,9 +922,9 @@ that copies a link of the image up through the overlay into myfs
 | `src/abi/linux.zig` | The user/kernel ABI (Linux's syscall numbers, error values and flags), imported by the kernel and by user programs (see [syscalls](syscalls.md)) |
 | `src/arch/x86_64/` | GDT/TSS with the double-fault, NMI, debug and machine-check emergency stacks, IDT and interrupt entry, APIC, paging (`vmm`), context switch, syscall entry and the `sysretq`/`iretq` choice (`syscall`, `sysret`), per-CPU data behind the GS base (`percpu`), starting the other CPUs (`smp`), requests between CPUs (`ipi`), x87/SSE/AVX state (`fpu`), fault-tolerant user copies and UMIP/SMEP/SMAP (`usercopy`), speculation guards (`nospec`), the Meltdown check (`meltdown`), port I/O |
 | `src/boot/limine.zig` | Limine boot protocol requests and responses |
-| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI (`msi`) and MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against and the same interface for a driver that runs as a process (`driver_proc`, over the calls of `pcidev_uapi`), Intel's IOMMU (`iommu`, its tables and registers `vtd_core`), NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net, the e1000e (and `e1000e_bin`, the entry point the kernel loads it from as a binary of its own), USB (`xhci`, `hid`) |
+| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI (`msi`) and MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against and the same interface for a driver that runs as a process (`driver_proc`, over the calls of `pcidev_uapi`), Intel's IOMMU (`iommu`, its tables and registers `vtd_core`), NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net, the e1000e (and `e1000e_main`, its program: it runs as a process), USB (`xhci`, `hid`) |
 | `src/firmware/acpi.zig` | ACPI table discovery and MADT parsing |
-| `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`, `elf_reloc`) and loading a driver that is a binary of its own (`driver_load`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
+| `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`), the drivers that are processes, started and started again (`driver_programs`), a PCI device handed to a process (`pcidev`) and a network card whose driver is one (`pcinet`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
 | `src/kernel/block/` | The block layer: devices and their registry, GPT partitions, nodes in `/dev`, a disk in memory, the recorder of writes for the crash replay |
 | `src/kernel/net/` | The network stack (`stack`), TCP (`tcp`), packets, DHCP, fragment reassembly, route netlink's messages |
 | `src/kernel/sync/` | Spinlocks, wait queues, mutexes and the timer queue; `src/kernel/timer.zig` drives the timers and provides sleep |
@@ -921,39 +968,31 @@ A test program (`/test/<name>`, in the test image only) is
 `tests/user/hello.zig`, and add its name to the test programs' list in
 `build.zig`.
 
-### A driver that is a binary of its own
+### A driver that is a process
 
-The e1000e is shipped this way: `drivers/e1000e_bin.zig`
-wraps it, `scripts/build.sh` builds it and the kernel loads it in
-`kernel/driver_load.zig` before the root is mounted. To build one:
+The e1000e is one: `drivers/e1000e_main.zig` is its program, built by
+`zig build` as `zig-out/bin/driver-e1000e.elf` and put in the initrd at
+`/usr/lib/myos/drivers/e1000e` by `scripts/build.sh`; the kernel starts
+it for each card it matches (`kernel/driver_programs.zig`). To make
+another:
 
-1. Write the driver against the driver interface (`drivers/driver.zig`) --
-   reach nothing of the kernel but the interface -- with a single
-   `callconv(.c)` entry point taking the interface, the matched device and
-   the machine.
-2. Export a descriptor in `.myos_driver` (`driver.Descriptor`, built with
-   `driver.descriptor` from the driver's `Match`). The kernel reads it to
-   check the interface version and find the card, before calling the entry
-   point.
-3. Build it position-independent with a single entry point, and keep the
-   descriptor with `-rdynamic` -- the linker the build step uses does not
-   offer it, so `scripts/build.sh` builds the driver rather than `zig
-   build`:
+1. Write the driver against the driver interface (`drivers/driver.zig`),
+   reaching nothing of the kernel but the interface, with the match it
+   is found by (`MATCH`).
+2. Write its program, as `drivers/<name>_main.zig`: its own `_start`,
+   the interface with system calls behind it (`drivers/driver_proc.zig`:
+   `openWaiting` the node it is given as its first argument, the probe
+   with `&driver_proc.api`, then `driver_proc.run()`), and its
+   descriptor exported in `.myos_driver` (`driver.descriptor(MATCH)`),
+   referred to from the code so the linker keeps it.
+3. Add its name to the drivers' list in `build.zig` (beside `"e1000e"`)
+   and to `programs` in `kernel/driver_programs.zig`.
 
-   ```bash
-   zig build-exe <src>.zig -fPIE -fPIC -fentry=<entry> -rdynamic \
-       -O ReleaseSmall -target x86_64-freestanding-none \
-       -femit-bin=initrd/drivers/<name>.elf
-   ```
-
-4. Load it with `driver_load.load` and register the match it returns with
-   the PCI core (`main.zig`).
-
-The kernel maps the image into a window of its own under the kernel image's
-W^X rules, applies its `R_X86_64_RELATIVE` relocations and calls the entry
-point; nothing is resolved by name, so the driver must not need a symbol
-resolved by name or a copy relocation. The relocation code (`elf_reloc.zig`)
-has no kernel dependencies and is tested on the host.
+The kernel reads the descriptor from the initrd's file before it starts
+the program, and refuses one written for another interface version. A
+network card's driver registers its card through the interface
+(`netdev_register`) and is the kernel's card for the device from then
+on, across the memory the two share.
 
 ### Waiting, locking and time in kernel code
 

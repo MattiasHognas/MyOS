@@ -16,9 +16,15 @@
 //!   interrupts came, and calls the handler for them, then asks the
 //!   driver's check again.
 //!
-//! One device a process, one thread: its locks are nothing, it starts no
-//! thread, and it registers no network device (what a moved network
-//! driver needs comes with it). Freestanding: it makes its own system
+//! One device a process, one thread: its locks are nothing, and the one
+//! thread it may start (`thread_spawn`) is the process's own, run by
+//! `run` once the probe has returned. A network card it registers is the
+//! kernel's card for the device, behind the memory the two share
+//! (`pcidev_uapi.zig`, "A network card whose driver is the process"):
+//! frames the driver receives are put in it and told of in batches,
+//! and frames the kernel put in are handed to the driver's `send` each
+//! time the driver comes to wait, after which it looks once at what it
+//! received (the driver's `poll`). Freestanding: it makes its own system
 //! calls and imports nothing but the two files beside it.
 
 /// The interface, and the device's calls, for the driver that uses this.
@@ -30,7 +36,9 @@ const SYS_WRITE = 1;
 const SYS_OPEN = 2;
 const SYS_MMAP = 9;
 const SYS_IOCTL = 16;
+const SYS_NANOSLEEP = 35;
 const SYS_SCHED_YIELD = 24;
+const SYS_EXIT_GROUP = 231;
 
 fn syscall6(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) u64 {
     return asm volatile ("syscall"
@@ -55,8 +63,11 @@ var info: uapi.Info = undefined;
 var handler: ?*const fn () callconv(.c) void = null;
 
 const Page = struct { iova: u64, addr: usize };
-var pages: [64]Page = undefined;
+var pages: [128]Page = undefined;
 var n_pages: usize = 0;
+
+/// What the log's lines begin with: the driver's name.
+pub var name: []const u8 = "driver";
 
 /// Claim the device whose node is `path` for this process: its
 /// descriptor and the `Device` its probe is called with. Null if it
@@ -65,6 +76,8 @@ pub fn open(path: [*:0]const u8) ?driver.Device {
     const r = syscall6(SYS_OPEN, @intFromPtr(path), 2, 0, 0, 0, 0); // O_RDWR
     if (failed(r)) return null;
     fd = r;
+    n_pages = 0;
+    handler = null;
     if (failed(syscall6(SYS_IOCTL, fd, uapi.INFO, @intFromPtr(&info), 0, 0, 0))) return null;
     return .{
         .bus = info.bus,
@@ -76,6 +89,25 @@ pub fn open(path: [*:0]const u8) ?driver.Device {
         .subclass = info.subclass,
         .progif = info.progif,
     };
+}
+
+/// `open`, tried again for up to `tries` times 10 ms while the device is
+/// still another's (`EBUSY`): a driver started again as soon as the
+/// last one ended may come before the kernel has taken the device back.
+pub fn openWaiting(path: [*:0]const u8, tries: usize) ?driver.Device {
+    var n: usize = 0;
+    while (true) : (n += 1) {
+        if (open(path)) |d| return d;
+        if (n + 1 >= tries) return null;
+        const ts = [2]u64{ 0, 10_000_000 };
+        _ = syscall6(SYS_NANOSLEEP, @intFromPtr(&ts), 0, 0, 0, 0, 0);
+    }
+}
+
+/// End the process with `code`.
+pub fn exit(code: u8) noreturn {
+    _ = syscall6(SYS_EXIT_GROUP, code, 0, 0, 0, 0, 0);
+    unreachable;
 }
 
 /// The descriptor `open` made, for the calls the interface has no
@@ -125,7 +157,7 @@ fn mapRegisters(at: u64, size: usize) callconv(.c) usize {
 
 fn msixSetup(_: driver.Device, entry: u16, h: *const fn () callconv(.c) void) callconv(.c) bool {
     if (entry != 0) return false; // one interrupt for a device in a process
-    if (failed(syscall6(SYS_IOCTL, fd, uapi.IRQ_ENABLE, 0, 0, 0, 0))) return false;
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.IRQ_ENABLE, uapi.IRQ_MSIX, 0, 0, 0))) return false;
     handler = h;
     return true;
 }
@@ -162,14 +194,31 @@ fn lockAcquire(_: ?*anyopaque) callconv(.c) u64 {
 
 fn lockRelease(_: ?*anyopaque, _: u64) callconv(.c) void {}
 
-fn threadSpawn(_: *const fn () callconv(.c) void) callconv(.c) ?*anyopaque {
-    return null;
+/// The thread the driver asked for: run by `run`, on the process's own.
+var thread_entry: ?*const fn () callconv(.c) void = null;
+
+fn threadSpawn(entry: *const fn () callconv(.c) void) callconv(.c) ?*anyopaque {
+    if (thread_entry != null) return null; // one
+    thread_entry = entry;
+    return @ptrCast(&thread_entry);
+}
+
+/// After the probe: the thread the driver started, on this one (it
+/// never returns), or the end of the process when it started none.
+pub fn run() noreturn {
+    const entry = thread_entry orelse exit(1);
+    entry();
+    exit(0);
 }
 
 fn threadWake(_: ?*anyopaque) callconv(.c) void {}
 
 fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque) callconv(.c) void {
-    while (!check(arg)) {
+    while (true) {
+        // What the driver received told of, and what the kernel gave it to
+        // send handed to it, before it waits.
+        netService();
+        if (check(arg)) return;
         var count: u64 = 0;
         const r = syscall6(SYS_READ, fd, @intFromPtr(&count), 8, 0, 0, 0);
         if (failed(r)) {
@@ -181,33 +230,178 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
 }
 
 fn threadYield() callconv(.c) void {
+    netService();
     _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 }
 
 fn logLine(level: driver.Level, msg: [*:0]const u8) callconv(.c) void {
     const prefix = switch (level) {
-        .err => "driver: error: ",
-        .warn => "driver: warning: ",
-        .info => "driver: ",
-        .debug => "driver: debug: ",
+        .err => ": error: ",
+        .warn => ": warning: ",
+        .info => ": ",
+        .debug => ": debug: ",
     };
+    // One write, so the line comes out whole among the kernel's.
+    var line: [256]u8 = undefined;
     var len: usize = 0;
-    while (msg[len] != 0) len += 1;
-    _ = syscall6(SYS_WRITE, 2, @intFromPtr(prefix.ptr), prefix.len, 0, 0, 0);
-    _ = syscall6(SYS_WRITE, 2, @intFromPtr(msg), len, 0, 0, 0);
-    _ = syscall6(SYS_WRITE, 2, @intFromPtr("\n"), 1, 0, 0, 0);
+    for ([_][]const u8{ name, prefix }) |part| {
+        const n = @min(part.len, line.len - 1 - len);
+        @memcpy(line[len..][0..n], part[0..n]);
+        len += n;
+    }
+    var i: usize = 0;
+    while (msg[i] != 0 and len < line.len - 1) : (i += 1) {
+        line[len] = msg[i];
+        len += 1;
+    }
+    line[len] = '\n';
+    _ = syscall6(SYS_WRITE, 2, @intFromPtr(&line), len + 1, 0, 0, 0);
+}
+
+// A network card: the kernel's, the driver behind the shared memory.
+
+/// The shared memory (null: no card registered), and the driver's send.
+var net: ?[*]u8 = null;
+var net_send: ?*const fn (data: [*]const u8, len: usize) callconv(.c) bool = null;
+/// The driver's look at what it received, without its interrupt.
+var net_poll: ?*const fn () callconv(.c) void = null;
+/// The frames received put in and not yet told of (`NET_KICK`).
+var rx_untold: u32 = 0;
+
+/// What the card did, counted from its start.
+pub var net_stats: struct {
+    /// Frames received put in, `NET_KICK`s that told of them, frames
+    /// received dropped because the kernel had not taken the ring in.
+    received: u64 = 0,
+    kicks: u64 = 0,
+    rx_dropped: u64 = 0,
+    /// Frames the kernel gave to send handed to the driver, and dropped
+    /// because the device's own ring stayed full.
+    sent: u64 = 0,
+    tx_dropped: u64 = 0,
+} = .{};
+
+fn netHeader() *uapi.NetHeader {
+    return @ptrCast(@alignCast(net.?));
 }
 
 fn netdevRegister(
     _: [*:0]const u8,
-    _: [*]const u8,
-    _: *const fn (data: [*]const u8, len: usize) callconv(.c) bool,
-    _: *const fn () callconv(.c) bool,
-    _: *const fn () callconv(.c) void,
+    mac: [*]const u8,
+    send: *const fn (data: [*]const u8, len: usize) callconv(.c) bool,
+    link_up: *const fn () callconv(.c) bool,
+    poll: *const fn () callconv(.c) void,
 ) callconv(.c) ?*anyopaque {
-    return null;
+    if (net != null) return null; // one card
+    var req: uapi.NetAttach = .{ .mac = mac[0..6].*, .link = @intFromBool(link_up()) };
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.NET_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
+    const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared
+    if (failed(at)) return null;
+    net = @ptrFromInt(at);
+    net_send = send;
+    net_poll = poll;
+    return @ptrCast(&net);
 }
 
-fn netdevDeliver(_: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) void {}
+/// A frame the driver received, put in the ring for the kernel: told of
+/// the next time the driver waits, or now when the ring is full.
+fn netdevDeliver(_: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void {
+    const base = net orelse return;
+    if (len < uapi.NET_MIN_FRAME or len > uapi.NET_BUF) return;
+    const h = netHeader();
+    const head = @atomicLoad(u32, &h.rx_head, .monotonic);
+    if (rxFull(h, head)) {
+        // Full: what is in it told of now (the kernel takes it all in at
+        // once), then the frame goes in as any other.
+        tellReceived();
+        if (rxFull(h, head)) {
+            net_stats.rx_dropped += 1;
+            return;
+        }
+    }
+    @memcpy((base + uapi.netRxBuf(head))[0..len], data[0..len]);
+    @atomicStore(u32, &h.rx_len[head % uapi.NET_SLOTS], @intCast(len), .monotonic);
+    @atomicStore(u32, &h.rx_head, head +% 1, .release);
+    rx_untold += 1;
+    net_stats.received += 1;
+}
 
-fn netdevLinkChanged(_: ?*anyopaque, _: bool) callconv(.c) void {}
+/// Whether the ring of frames received has no slot free (or counters that
+/// cannot be, which the kernel refuses).
+fn rxFull(h: *uapi.NetHeader, head: u32) bool {
+    const n = uapi.netFilled(head, @atomicLoad(u32, &h.rx_tail, .acquire)) orelse return true;
+    return n >= uapi.NET_SLOTS;
+}
+
+fn tellReceived() void {
+    if (rx_untold == 0) return;
+    rx_untold = 0;
+    net_stats.kicks += 1;
+    _ = syscall6(SYS_IOCTL, fd, uapi.NET_KICK, 0, 0, 0, 0);
+}
+
+fn netdevLinkChanged(_: ?*anyopaque, up: bool) callconv(.c) void {
+    if (net == null) return;
+    _ = syscall6(SYS_IOCTL, fd, uapi.NET_LINK, @intFromBool(up), 0, 0, 0);
+}
+
+/// Before the driver waits: the frames received told of, in one call for
+/// them all, and every frame the kernel put in to send handed to the
+/// driver. A frame its device has no room for yet is tried again after
+/// a yield, and dropped after some tries (as a full queue drops it; TCP
+/// sends it again).
+fn netService() void {
+    if (net == null) return;
+    tellReceived();
+    const base = net.?;
+    const h = netHeader();
+    var tail = @atomicLoad(u32, &h.tx_tail, .monotonic);
+    var sent = false;
+    while (true) {
+        const head = @atomicLoad(u32, &h.tx_head, .acquire);
+        if (head == tail) {
+            // Empty as far as it was seen: the counter written, then read
+            // again (the kernel writes its own, then reads this one, and
+            // tells only when it finds the ring emptied).
+            @atomicStore(u32, &h.tx_tail, tail, .seq_cst);
+            asm volatile ("mfence" ::: .{ .memory = true });
+            if (@atomicLoad(u32, &h.tx_head, .seq_cst) == tail) {
+                if (sent) answerSoon();
+                return;
+            }
+            continue;
+        }
+        if (uapi.netFilled(head, tail) == null) {
+            // A counter that cannot be: what the kernel wrote is all there
+            // is to go by, so start from it.
+            tail = head;
+            continue;
+        }
+        const len = @atomicLoad(u32, &h.tx_len[tail % uapi.NET_SLOTS], .monotonic);
+        if (len != 0 and len <= uapi.NET_BUF) {
+            var tries: usize = 0;
+            while (!net_send.?(base + uapi.netTxBuf(tail), len)) : (tries += 1) {
+                if (tries == 100) {
+                    net_stats.tx_dropped += 1;
+                    break;
+                }
+                _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+            } else net_stats.sent += 1;
+        }
+        sent = true;
+        tail +%= 1;
+        // The slot given back at once: its frame was copied to the device.
+        @atomicStore(u32, &h.tx_tail, tail, .release);
+    }
+}
+
+/// Frames just sent: a look at the receive ring before the driver waits,
+/// and what it found told of at once. An answer to them that came while
+/// the device's registers were being written is taken now, not when
+/// its interrupt comes (which a device may hold back: its interrupt
+/// moderation; it is what a driver in the kernel's own thread gets by
+/// looking once more before it waits, while the answer is on its way).
+fn answerSoon() void {
+    if (net_poll) |poll| poll();
+    tellReceived();
+}
