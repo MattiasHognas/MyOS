@@ -870,7 +870,7 @@ reachable from every browser's GPU process (Chromium's own reports).
 minimal Zig core). Drivers as processes are **adopt**, as the
 target for real hardware (none is built): the kernel gives a driver process a
 device's MMIO and interrupts, confines its DMA with the IOMMU (VT-d or
-AMD-Vi; QEMU emulates VT-d), and forwards the device node's ioctls to it,
+AMD-Vi; QEMU emulates both), and forwards the device node's ioctls to it,
 so Mesa still sees Linux's DRM uAPI (Linux's CUSE is the nearest thing).
 The first GPU family: NVIDIA's, since Turing.
 
@@ -1037,7 +1037,7 @@ as a small reincarnation server
 taken: VFIO's groups and containers (one device, one domain, the IOMMU
 covering it), IOVAs chosen by the driver, and seL4's virtualisers (the
 kernel's network stack and block layer stay where they are). Not done
-yet: interrupt remapping, access control services, AMD's IOMMU.
+yet: interrupt remapping, access control services.
 
 ### The boundary between a network driver and its stack
 
@@ -1336,6 +1336,7 @@ Drivers as processes:
 - [Redox drivers](https://www.github.com/redox-os/drivers)
 - [SUD, USENIX ATC 2010](https://pdos.csail.mit.edu/papers/sud:usenix10.pdf)
 - Intel VT-d specification and QEMU's `intel-iommu` and `edu` devices, from memory (*unverified*) and checked by running them under QEMU 11.1
+- AMD's IOMMU specification (48882) as Linux's `amd_iommu` driver reads it, from memory (*unverified*), and QEMU 11.1's `amd-iommu` (`hw/i386/amd_iommu.c`), read and run: it translates only with `dma-remap=on`, writes every event's address as 0 (`amdvi_encode_event`'s shift by 64) and a page fault's access in the flags' low bits instead of RW (`amdvi_page_fault`)
 
 Graphics and the desktop:
 

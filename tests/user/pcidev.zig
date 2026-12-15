@@ -6,10 +6,12 @@
 //! (made with `mknod`) is `ENXIO` to open; with no IOMMU that is every
 //! one. Run in every suite.
 //!
-//! `/test/pcidev <node>`: the `userdriver` scenario's, with the `edu`
-//! device behind an IOMMU. The driver claims the device, and a second
-//! open is `EBUSY`; what it is (`INFO`) and its registers mapped: its
-//! identity, its liveness register; its interrupt as events: a
+//! `/test/pcidev <node> [qemu-amd]`: the `userdriver` scenarios', with
+//! the `edu` device behind an IOMMU (`qemu-amd`: QEMU's `amd-iommu`,
+//! which tells neither a fault's address nor its kind, `qemu_amd`).
+//! The driver claims the device, and a second open is `EBUSY`; what it
+//! is (`INFO`) and its registers mapped: its identity, its liveness
+//! register; its interrupt as events: a
 //! factorial the device raises an interrupt for when done, read through
 //! `wait_while`, and `poll` on the descriptor before it is read; DMA:
 //! a page written to the device and read back into another, by bus
@@ -73,6 +75,16 @@ const IRQ_DMA = 0x100;
 var regs: [*]volatile u32 = undefined;
 /// The interrupt causes the handler has seen and acknowledged.
 var seen: u32 = 0;
+/// Set by `qemu-amd`, which the in-kernel case gives under QEMU's
+/// AMD-Vi only (the `userdriver_amd` scenario says so through fw_cfg), for
+/// two defects of QEMU's `amd-iommu` (11.1, hw/i386/amd_iommu.c): every
+/// event's address is written as 0 (`amdvi_encode_event`, line 344,
+/// `amdvi_setevent_bits(evt, addr, 64, 64)`, whose mask is a shift by
+/// 64), and a page fault's access is put in bits 0 and 1 of its flags
+/// with I set (`amdvi_page_fault`, line 355, `info |= perms`), not in
+/// RW, so a write is told as a read. The kernel reads events as AMD's
+/// specification has them; only these checks allow for that.
+var qemu_amd = false;
 
 fn reg(off: usize) *volatile u32 {
     return &regs[off / 4];
@@ -125,6 +137,7 @@ pub fn main() noreturn {
     if (args.len < 2) lib.exit(100);
     const what = std.mem.span(args[1]);
     if (std.mem.eql(u8, what, "none")) none();
+    qemu_amd = args.len > 2 and std.mem.eql(u8, std.mem.span(args[2]), "qemu-amd");
     const path = args[1];
     const api = &proc.api;
     expect(api.version == driver.VERSION, 1);
@@ -176,15 +189,18 @@ pub fn main() noreturn {
 
     // The IOMMU: a write just past its memory (the page after the
     // first, which no allocation has), and a read from an address it
-    // was never given: both stopped, both told.
+    // was never given: both stopped, both told. (A unit may tell one
+    // DMA as many faults: VT-d keeps one record until it is read,
+    // AMD-Vi logs each access stopped.) The fault told last is the
+    // claim's address and kind.
     @memset(dst_mem[0..4096], 0x5A);
     dma(api, EDU_BUFFER, src + 4096, 4096, true);
     const f1 = waitFault(1);
-    expect(f1.count == 1, 19);
-    expect(f1.address == src + 4096 and f1.write == 1, 20);
+    expect(f1.count >= 1, 19);
+    expect(addressIs(f1.address, src + 4096) and (f1.write == 1 or qemu_amd), 20);
     dma(api, 0x0F00_0000, EDU_BUFFER, 4096, false);
-    const f2 = waitFault(2);
-    expect(f2.address == 0x0F00_0000 and f2.write == 0, 21);
+    const f2 = waitFault(f1.count + 1);
+    expect(f2.count > f1.count and addressIs(f2.address, 0x0F00_0000) and f2.write == 0, 21);
     // What it has is as it was: the source as written, the other page
     // as last set.
     for (0..4096) |i| expect(src_mem[i] == @as(u8, @truncate(i *% 7 +% 3)) and dst_mem[i] == 0x5A, 22);
@@ -256,6 +272,11 @@ fn child(path: [*:0]const u8, ready: u64) noreturn {
     reg(R_DMA_CMD).* = 1 | 2 | 4;
     _ = lib.syscall(Sys.write, ready, @intFromPtr("r"), 1);
     while (true) _ = lib.syscall(Sys.pause, 0, 0, 0);
+}
+
+/// Whether the address a fault told is `want` (or 0, `qemu-amd`).
+fn addressIs(address: u64, want: u64) bool {
+    return address == want or (qemu_amd and address == 0);
 }
 
 /// The claim's faults once there are `n`, waited for up to 2 s (the

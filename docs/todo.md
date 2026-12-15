@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The drivers in the kernel moved out to processes, one at a time, with AMD's IOMMU first so they run on the test machine (HW-21, HW-18)
+- The drivers in the kernel moved out to processes, one at a time (HW-18)
 - The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
 - Wi-Fi: generic netlink and nl80211, the station layer, a virtual radio and an access point for CI, protected management frames, the regulatory domain, wpa_supplicant; then the card, with me at it (NET-30, NET-31, TEST-32, NET-32, NET-33, NET-34, HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
@@ -2758,7 +2758,7 @@ Next free id: PROG-62
 
 ## Hardware and platform
 
-Next free id: HW-25
+Next free id: HW-26
 
 *Planned* (the first boot on a real machine)
 
@@ -2823,12 +2823,6 @@ Next free id: HW-25
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
 
-- [ ] **HW-21 AMD-Vi**: the AMD IOMMU found through ACPI's IVRS table,
-  each handed-out device in a domain of its own as with VT-d, so the
-  test machine can hand out devices.
-  - *Done when*: `userdriver` and `e1000e` pass under QEMU's
-    `-device amd-iommu` (today a machine without VT-d has no driver
-    process at all).
 - [ ] **HW-18 The other drivers moved out, one at a time**: virtio-net,
   NVMe, xHCI with the keyboards and mice, virtio's input devices, the
   PS/2 keyboard and mouse, and the display. Each is one change with its
@@ -2846,12 +2840,25 @@ Next free id: HW-25
 
 *When needed*
 
+- [ ] **HW-25 Devices on a machine without an IOMMU**: a driver process is
+  given a device only under VT-d or AMD-Vi, so a machine whose IOMMU is
+  missing or off in the firmware (and a VM without an emulated one) has
+  no network, no USB keyboard or mouse, and no disk driven by a process.
+  A way for such a machine, decided then: an opt-in mode with DMA not
+  confined (Linux's VFIO no-IOMMU is the comparison), or drivers kept in
+  the kernel for it.
+  - *Done when*: decided, and the suite passes on a machine without an
+    IOMMU in the way decided.
 - [ ] **HW-19 Interrupt remapping for handed-out devices**: VT-d's
-  interrupt remapping table, so a device handed to a process can raise
+  interrupt remapping table, and on AMD-Vi the handed-out device's
+  device table entry with IV set and an interrupt remapping table of
+  its own (QEMU: `amd-iommu,intremap=on`, which wants
+  `kernel-irqchip=split`), so a device handed to a process can raise
   only the vectors the kernel gave it; then opening a device's node
   may no longer need `CAP_SYS_RAWIO`.
-  - *Done when*: a device in a process that writes by DMA to
-    `0xFEE00000` raises no interrupt, and the fault is logged.
+  - *Done when*: under each of VT-d and AMD-Vi, a device in a process
+    that writes by DMA to `0xFEE00000` raises no interrupt, and the
+    fault is logged.
 - [ ] **HW-20 The kernel's own drivers confined by the IOMMU**: they
   are passed through today, as Linux's `iommu=pt`. Each gets a domain
   that maps only the memory it gives its device (a DMA-mapping call in
@@ -2931,7 +2938,7 @@ Next free id: HW-25
 
 ## Testing, CI and observability
 
-Next free id: TEST-34
+Next free id: TEST-35
 
 *Planned*
 
@@ -2957,6 +2964,12 @@ Next free id: TEST-34
 
 *When needed*
 
+- [ ] **TEST-34 CI's QEMU at 11.2.0**: when QEMU 11.2.0 is released, CI's
+  QEMU (`tools.versions`, `scripts/install-qemu.sh`) moves to it; it has
+  the fix for AMD-Vi's events written with address 0 (commit 4adfb43),
+  so `/test/pcidev` stops taking address 0 under QEMU's `amd-iommu`. The
+  events' read and write flags are still wrong there.
+  - *Done when*: CI runs 11.2.0 and the allowance for address 0 is gone.
 - [ ] **TEST-33 The first ping after a driver process attaches, unanswered
   once**: in CI's UEFI Debug job the e1000e scenario's first ping after
   the e1000e's driver attached got no answer in 2 s, and the next case's

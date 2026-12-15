@@ -1812,7 +1812,7 @@ disk and the network), and over deciding driver by driver.
 
 ### A device is handed to a process through its node
 
-Decided 2026-12-15 (`kernel/pcidev.zig`, `drivers/iommu.zig`,
+Decided 2026-12-15 (`kernel/pcidev.zig`, `drivers/iommu.zig`, `drivers/vtd.zig`, `drivers/amdvi.zig`,
 `drivers/pcidev_uapi.zig`, `drivers/driver_proc.zig`), after reading
 what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
 ([research](research.md#what-others-do-sel4-fuchsia-minix-3-vfio-and-uio-redox-sud)).
@@ -1851,7 +1851,12 @@ what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
   address and never learns a physical one. Up to 8 MiB a device, as
   Linux's default `RLIMIT_MEMLOCK`.
 - **The IOMMU.** Intel's VT-d, in its legacy mode, its tables
-  invalidated through registers. Translation is turned on the first
+  invalidated through registers; or AMD's AMD-Vi, its device table and
+  v1 page tables invalidated through its command buffer, its faults
+  read from its event log; one interface over both, so what hands
+  devices out is not told which. A device whose requests reach AMD-Vi
+  under another's id (behind a PCIe-to-PCI bridge) is not handed out.
+  Translation is turned on the first
   time a device is handed out; until then nothing changes. A device
   handed out is a domain of its own; every other device is passed
   through untranslated (Linux's `iommu=pt`): the drivers in the kernel
@@ -1886,7 +1891,7 @@ Chosen over VFIO's groups and containers (one device is one domain
 here) and over letting the driver choose its bus addresses (Fuchsia's
 BTIs give them out too). Not done yet: interrupt remapping, PCIe's
 access control services against DMA from one device into another's
-registers, AMD's IOMMU, a reset of the function, and the disk the
+registers, a reset of the function, and the disk the
 system starts from driven by a process.
 
 ### One versioned interface is the only way a driver reaches the kernel

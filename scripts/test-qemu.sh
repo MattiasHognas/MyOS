@@ -22,6 +22,8 @@
 #   e1000e  the network cases through the e1000e card (`-device e1000e`,
 #          QEMU's 82574L) instead of virtio-net: the driver of a real
 #          machine's card, under the same interface
+#   e1000e_amd  the same behind AMD's IOMMU (`-device
+#          amd-iommu,intremap=off,dma-remap=on`) instead of Intel's
 #   input  the input devices with events the host injects through QMP: the
 #          PS/2 keyboard and mouse, and a virtio keyboard and tablet bound
 #          to the display (`display=video0`), so that what is addressed to
@@ -32,6 +34,7 @@
 #          wants `kernel-irqchip=split`), driven by /test/pcidev from ring
 #          3: its interrupt, its DMA, DMA outside its memory stopped by
 #          the IOMMU, the driver killed and the device taken back
+#   userdriver_amd  the same behind AMD's IOMMU (as `e1000e_amd`)
 #   virtio_gpu  a virtio-gpu of two outputs beside the VGA the console
 #          is on: /test/drm_virtio sets modes and flips on its card,
 #          then the host turns the second output on and resizes the
@@ -746,6 +749,17 @@ expect_line() {
     grep -Eq -- "$1" "$log" || fail "missing output matching: $1"
 }
 
+# The IOMMU the scenario has found, and no other: AMD's for the
+# scenarios named `*_amd`, Intel's for the rest.
+expect_iommu() {
+    if [[ "$scenario" == *_amd ]]; then
+        expect_line '^info\(iommu\): AMD-Vi at 0x[0-9a-f]+: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7], [0-9]+ device range\(s\), 39-bit bus addresses$'
+        if grep -q '^info(iommu): VT-d at' "$log"; then fail "VT-d found where there is only AMD-Vi"; fi
+    else
+        expect_line '^info\(iommu\): VT-d at 0x[0-9a-f]+: (39|48)-bit bus addresses, [0-9]+ domains, pass-through'
+    fi
+}
+
 # Require the QEMU exit status. isa-debug-exit gives (code << 1) | 1, so the
 # kernel's exit(0) is 1 and exit(1) is 3; 124 means the timeout fired.
 expect_status() {
@@ -1394,6 +1408,15 @@ boot_scenario() {
             scenario_args+=(-fw_cfg "name=opt/myos/cases,string=network card;network stack starts;gateway answers a ping;TCP with the host")
             boot e1000e
             ;;
+        # The same behind AMD's IOMMU: QEMU's `amd-iommu` translates only
+        # with `dma-remap=on`, and without interrupt remapping it needs
+        # no split irqchip. The kernel is told `e1000e`.
+        e1000e_amd)
+            nic_device=("-device" "e1000e,netdev=net0")
+            scenario_args+=(-device amd-iommu,intremap=off,dma-remap=on)
+            scenario_args+=(-fw_cfg "name=opt/myos/cases,string=network card;network stack starts;gateway answers a ping;TCP with the host")
+            boot e1000e_amd max 1 e1000e
+            ;;
         # With a USB controller and the boot-protocol devices on it: the
         # kernel's usb case runs alone, and the host injects keys and
         # pointer events when the kernel asks for them.
@@ -1422,6 +1445,15 @@ boot_scenario() {
             scenario_args+=(-device intel-iommu,intremap=on -device edu
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
             boot userdriver
+            ;;
+        # The same behind AMD's IOMMU (as in `e1000e_amd`). The kernel is
+        # told it is QEMU's (`opt/myos/qemu-amd-iommu`), whose faults
+        # /test/pcidev then takes without their address and kind.
+        userdriver_amd)
+            scenario_args+=(-device amd-iommu,intremap=off,dma-remap=on -device edu
+                -fw_cfg "name=opt/myos/qemu-amd-iommu,string=1"
+                -fw_cfg "name=opt/myos/cases,string=driver processes")
+            boot userdriver_amd max 1 userdriver
             ;;
         # A virtio-gpu of two outputs beside the VGA the console is on,
         # each output with a VNC server of its own on a socket (only
@@ -1628,7 +1660,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | modetest | desktop | desktop_virtio | apt | debian | install) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | e1000e_amd | shell | seed | userland | modetest | desktop | desktop_virtio | apt | debian | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -1824,12 +1856,15 @@ run_scenario() {
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
             ;;
-        e1000e)
+        e1000e | e1000e_amd)
             # The network cases through the real card's driver, a process
             # the kernel starts from the initrd for the card, which logs
             # through the driver interface under its name; killed in the
-            # middle of a transfer, it is started again.
+            # middle of a transfer, it is started again. Behind the IOMMU
+            # the scenario names.
             expect_status 1
+            expect_iommu
+            expect_line '^info\(iommu\): translation on: '
             expect_line '^info\(drivers\): e1000e started for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+\)$'
             expect_line '^e1000e: ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
             expect_line '^info\(pcinet\): e1000e0: driver attached, ([0-9a-f]{2}:){5}[0-9a-f]{2}$'
@@ -1853,17 +1888,28 @@ run_scenario() {
             expect_line '^MYOS_TEST_SUMMARY passed=2 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             ;;
-        userdriver)
+        userdriver | userdriver_amd)
             # The units found, the device offered, translation turned on
             # with the first claim, the two faults the driver provokes,
             # the device taken back after the killed driver and after the
             # last.
             expect_status 1
-            expect_line '^info\(iommu\): VT-d at 0x[0-9a-f]+: (39|48)-bit bus addresses, [0-9]+ domains, pass-through'
+            expect_iommu
             expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(1234:11e8\) can be handed to a process$'
             expect_line '^info\(iommu\): translation on: '
-            expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] writing 0x'
-            expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] reading 0xf000000: '
+            if [[ "$scenario" == *_amd ]]; then
+                # QEMU's amd-iommu (11.1) tells neither the address nor
+                # the kind of a fault (hw/i386/amd_iommu.c:
+                # amdvi_encode_event writes the address with a shift by
+                # 64, amdvi_page_fault puts the access in the wrong
+                # flags): a page fault of the edu device's for each
+                # DMA, a write's (reason 0x200a) and a read's (0x2009).
+                expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] [a-z]+ 0x[0-9a-f]+: reason 0x200a$'
+                expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] [a-z]+ 0x[0-9a-f]+: reason 0x2009$'
+            else
+                expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] writing 0x'
+                expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] reading 0xf000000: '
+            fi
             expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] taken back$'
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=2 failed=0$'
@@ -3399,7 +3445,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input userdriver virtio_gpu panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e e1000e_amd usb input userdriver userdriver_amd virtio_gpu panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

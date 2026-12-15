@@ -684,7 +684,7 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, Intel's IOMMU (VT-d: `src/drivers/iommu.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as a process: below), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as a process: below), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
 completions by interrupt that end the requests through their callbacks,
 commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,

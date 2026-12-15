@@ -60,7 +60,6 @@ const pci = @import("../drivers/pci.zig");
 const msi = @import("../drivers/msi.zig");
 const msix = @import("../drivers/msix.zig");
 const iommu = @import("../drivers/iommu.zig");
-const vtd = @import("../drivers/vtd_core.zig");
 const idt = @import("../arch/x86_64/idt.zig");
 const apic = @import("../arch/x86_64/apic.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
@@ -579,9 +578,9 @@ pub fn netEventLocked(c: *Claim) void {
 }
 
 /// A fault the IOMMU recorded, counted for the device that made it.
-fn onFault(f: vtd.Fault) void {
+fn onFault(f: iommu.Fault) void {
     for (slots[0..n_slots]) |*s| {
-        if (vtd.sourceId(s.dev.bus, s.dev.dev, s.dev.func) != f.source) continue;
+        if (iommu.sourceId(s.dev.bus, s.dev.dev, s.dev.func) != f.source) continue;
         const held = s.lock.acquire();
         defer s.lock.release(held);
         s.faults += 1;
