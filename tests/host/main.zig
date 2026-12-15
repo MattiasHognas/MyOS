@@ -92,5 +92,8 @@ test {
     std.testing.refAllDecls(@import("wifi_frame_test.zig"));
     std.testing.refAllDecls(@import("wifi_keys_test.zig"));
     std.testing.refAllDecls(@import("wifi_cipher_test.zig"));
+    std.testing.refAllDecls(@import("wifi_aes_test.zig"));
+    std.testing.refAllDecls(@import("station_test.zig"));
     std.testing.refAllDecls(@import("wifi_sae_test.zig"));
+    std.testing.refAllDecls(@import("nl80211_test.zig"));
 }

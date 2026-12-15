@@ -333,3 +333,83 @@ test "key data: padding, a GTK KDE, a PMKID KDE, and what does not fit" {
     try expectError(error.BadKeyData, eapol.parseKeyData(&.{ 0x30, 10, 1, 0 }));
     try expectError(error.BadKeyData, eapol.parseKeyData(&.{ 0xDD, 0, 0, 1 }));
 }
+
+// The authenticator's side (`eapol.Authenticator`) against the supplicant.
+
+fn newAuthenticator(akm: ie.Suite, pmk: [32]u8, igtk: ?eapol.Igtk) eapol.Authenticator {
+    return .{
+        .akm = akm,
+        .pairwise = ie.Cipher.ccmp128,
+        .pmk = pmk,
+        .aa = aa,
+        .spa = spa,
+        .anonce = anonce,
+        .own_rsn = &ap_rsn,
+        .sta_rsn = &sta_rsn,
+        .gtk = .{ .id = 1, .tx = true, .key = gtk_bytes ++ @as([16]u8, @splat(0)), .len = 16 },
+        .gtk_rsc = .{ 7, 0, 0, 0, 0, 0, 0, 0 },
+        .igtk = igtk,
+    };
+}
+
+fn authenticatorJoins(akm: ie.Suite) !void {
+    const pmk = try kdf.pmkFromPassphrase("password", "IEEE");
+    const igtk: eapol.Igtk = .{ .id = 4, .ipn = .{ 1, 0, 0, 0, 0, 0 }, .key = hex("c0c1c2c3c4c5c6c7c8c9cacbcccdcecf") ++ @as([16]u8, @splat(0)), .len = 16 };
+    var auth = newAuthenticator(akm, pmk, igtk);
+    var sup = newSupplicant(akm, pmk);
+    const m1 = try auth.start();
+    const s1 = try sup.receive(m1);
+    const a2 = try auth.receive(s1.reply.?);
+    try expect(a2.ptk == null);
+    const s3 = try sup.receive(a2.reply.?);
+    const inst = s3.install.?;
+    const a4 = try auth.receive(s3.reply.?);
+    try expect(a4.reply == null);
+    try expectEqualSlices(u8, a4.ptk.?.temporal(), inst.ptk.?.temporal());
+    try expectEqualSlices(u8, &gtk_bytes, inst.gtk.?.bytes());
+    try expectEqual(@as(u8, 7), inst.gtk_rsc[0]);
+    try expectEqual(@as(u16, 4), inst.igtk.?.id);
+    try expectEqualSlices(u8, igtk.bytes(), inst.igtk.?.bytes());
+    try expectEqualSlices(u8, &igtk.ipn, &inst.igtk.?.ipn);
+    // Over: a fourth message again is out of turn.
+    try expectError(error.Unexpected, auth.receive(s3.reply.?));
+}
+
+test "the authenticator's 4-way handshake with the supplicant: PSK and SAE, GTK and IGTK" {
+    try authenticatorJoins(ie.Akm.psk);
+    try authenticatorJoins(ie.Akm.sae);
+}
+
+test "the authenticator refuses a second message of another passphrase, and another RSN element" {
+    const pmk = try kdf.pmkFromPassphrase("password", "IEEE");
+    const wrong = try kdf.pmkFromPassphrase("passw0rd", "IEEE");
+    var auth = newAuthenticator(ie.Akm.psk, pmk, null);
+    var sup = newSupplicant(ie.Akm.psk, wrong);
+    const s1 = try sup.receive(try auth.start());
+    try expectError(error.BadMic, auth.receive(s1.reply.?));
+    try expectEqual(@as(@TypeOf(auth.state), .wait_msg2), auth.state);
+    // A station whose association request carried another element.
+    const other_rsn = hex("30140100000fac040100000fac040100000fac028000");
+    var auth2 = newAuthenticator(ie.Akm.psk, pmk, null);
+    var sup2 = newSupplicant(ie.Akm.psk, pmk);
+    sup2.own_rsn = &other_rsn;
+    const t1 = try sup2.receive(try auth2.start());
+    try expectError(error.RsnMismatch, auth2.receive(t1.reply.?));
+}
+
+test "an IGTK KDE written and read back; a wrong key id or length refused" {
+    var buf: [64]u8 = undefined;
+    const g: eapol.Igtk = .{ .id = 5, .ipn = .{ 1, 2, 3, 4, 5, 6 }, .key = @as([32]u8, @splat(0x5a)), .len = 16 };
+    const kde = try eapol.putIgtkKde(&buf, &g);
+    try expectEqual(@as(usize, 2 + 4 + 8 + 16), kde.len);
+    try expectEqualSlices(u8, &.{ 0xdd, 28, 0x00, 0x0f, 0xac, 9, 5, 0, 1, 2, 3, 4, 5, 6 }, kde[0..14]);
+    const kd = try eapol.parseKeyData(kde);
+    try expectEqual(@as(u16, 5), kd.igtk.?.id);
+    try expectEqualSlices(u8, g.bytes(), kd.igtk.?.bytes());
+    var bad = buf;
+    bad[6] = 3;
+    try expectError(error.BadKeyData, eapol.parseKeyData(bad[0..kde.len]));
+    bad = buf;
+    bad[1] = 27;
+    try expectError(error.BadKeyData, eapol.parseKeyData(bad[0 .. kde.len - 1]));
+}

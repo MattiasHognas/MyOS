@@ -3815,6 +3815,13 @@ pub fn netAllows(action: u32, addr: u32, port: u16) bool {
     return netgrant.allows(@atomicLoad(?*netgrant.Grant, &p.net, .acquire), action, addr, port);
 }
 
+/// Whether the calling process may open a packet socket
+/// (`netgrant.allowsLink`). A kernel thread may.
+pub fn netAllowsLink() bool {
+    const p = thread.current().process orelse return true;
+    return netgrant.allowsLink(@atomicLoad(?*netgrant.Grant, &p.net, .acquire));
+}
+
 /// Load the executable at `path` from the VFS and start it as a new process.
 ///
 /// Returns immediately without waiting for the process. Returns

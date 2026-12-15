@@ -103,6 +103,14 @@ pub fn allows(g: ?*const Grant, action: u32, addr: u32, port: u16) bool {
     return false;
 }
 
+/// Whether a process with grant `g` may open a packet socket: frames
+/// as they are go to any address and port on a link, so only a grant
+/// that lets it connect and bind anywhere does (no grant, or a rule
+/// with both for every address and port).
+pub fn allowsLink(g: ?*const Grant) bool {
+    return covered(g, .{ .actions = CONNECT | BIND, .addr = .{ 0, 0, 0, 0 }, .prefix = 0, .port_min = 0, .port_max = 0xffff });
+}
+
 /// Whether everything `wanted` allows is allowed by `g` already: each of
 /// its actions, for all its addresses and ports, by one rule of `g`.
 fn covered(g: ?*const Grant, wanted: Rule) bool {

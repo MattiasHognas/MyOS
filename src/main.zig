@@ -128,8 +128,13 @@ pub const kernel = struct {
         pub const netdev = @import("kernel/net/netdev.zig");
         pub const stack = @import("kernel/net/stack.zig");
         pub const packet = @import("kernel/net/packet.zig");
+        pub const links = @import("kernel/net/links.zig");
     };
     pub const netlink = @import("kernel/netlink.zig");
+    pub const wireless = @import("kernel/wireless.zig");
+    pub const wlan = @import("kernel/wlan.zig");
+    pub const hwsim = @import("kernel/net/hwsim.zig");
+    pub const wifi = @import("wifi");
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");
     pub const thread = @import("kernel/thread.zig");

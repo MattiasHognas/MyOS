@@ -1,0 +1,215 @@
+//! A pair of virtual Wi-Fi radios with a virtual air between them, as
+//! Linux's `mac80211_hwsim` makes: what one sends, the other hears if it
+//! is on the same channel. Each radio sends and takes 802.11 frames as
+//! they are (a "SoftMAC" radio): the station layer (`wlan.zig`) drives
+//! one, and a program the other through `hwsim0` (below: CI's access
+//! point, `tests/user/wifi_ap.zig`).
+//!
+//! A frame sent is copied into the air's queue and heard later, on the
+//! air's own thread, as a card's interrupt would bring it: never from
+//! within the call that sent it, so a radio may send from where it
+//! hears. The queue holds a bounded number of frames; more are lost, as
+//! on the air. The pair is made by whoever needs it (the test kernel);
+//! nothing in the kernel makes it on its own.
+
+const std = @import("std");
+const heap = @import("../heap.zig");
+const io = @import("../io.zig");
+const thread = @import("../thread.zig");
+const timer = @import("../timer.zig");
+const SpinLock = @import("../sync/spinlock.zig").SpinLock;
+
+pub const Addr = [6]u8;
+
+/// What a radio hears: a frame, the channel it came on, its signal.
+pub const Rx = *const fn (ctx: *anyopaque, frame: []const u8, freq: u32, signal_dbm: i8) void;
+
+const Radio = struct {
+    freq: u32 = 2412,
+    rx: ?Rx = null,
+    ctx: *anyopaque = undefined,
+};
+
+const Frame = struct {
+    next: ?*Frame = null,
+    from: u1,
+    freq: u32,
+    bytes: []u8,
+};
+
+/// Frames in the air at once at the most.
+const QUEUE_MAX = 256;
+/// The signal every frame is heard with.
+pub const SIGNAL_DBM: i8 = -30;
+
+var lock: SpinLock = .{};
+var radios: [2]Radio = .{ .{}, .{} };
+var head: ?*Frame = null;
+var tail: ?*Frame = null;
+var queued: usize = 0;
+var waiting: io.Queue = .{};
+/// The radio whose listener is being called, if any (a radio is only
+/// taken away once the air is not in it).
+var hearing: std.atomic.Value(u8) = .init(0xFF);
+var started = false;
+
+/// Frames sent, heard, and lost for want of room or memory.
+pub var stats: struct { sent: u64 = 0, heard: u64 = 0, lost: u64 = 0 } = .{};
+
+/// Radio `idx` (0 or 1) hears through `rx`, with `ctx`. The air's
+/// thread is started with the first. False without memory for it.
+pub fn attach(idx: u1, rx: Rx, ctx: *anyopaque) bool {
+    const start = blk: {
+        const held = lock.acquire();
+        defer lock.release(held);
+        radios[idx].rx = rx;
+        radios[idx].ctx = ctx;
+        const s = !started;
+        started = true;
+        break :blk s;
+    };
+    if (start) {
+        _ = thread.spawn(air, null) catch {
+            const held = lock.acquire();
+            defer lock.release(held);
+            started = false;
+            radios[idx].rx = null;
+            return false;
+        };
+    }
+    return true;
+}
+
+/// Radio `idx` hears no more; once this returns its listener is not
+/// running and will not be called again. Frames it sent may still be
+/// heard by the other.
+pub fn detach(idx: u1) void {
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        radios[idx].rx = null;
+    }
+    while (hearing.load(.acquire) == idx) timer.sleepMs(1);
+}
+
+/// Radio `idx` is on channel `freq` (MHz).
+pub fn setChannel(idx: u1, freq: u32) void {
+    @atomicStore(u32, &radios[idx].freq, freq, .release);
+}
+
+pub fn channel(idx: u1) u32 {
+    return @atomicLoad(u32, &radios[idx].freq, .acquire);
+}
+
+/// Send `frame` from radio `idx` on its channel. False if it was lost
+/// (no room, no memory).
+pub fn send(idx: u1, frame: []const u8) bool {
+    const f = heap.allocator.create(Frame) catch return lost();
+    const bytes = heap.allocator.dupe(u8, frame) catch {
+        heap.allocator.destroy(f);
+        return lost();
+    };
+    f.* = .{ .from = idx, .freq = channel(idx), .bytes = bytes };
+    const held = lock.acquire();
+    defer lock.release(held);
+    if (queued >= QUEUE_MAX) {
+        heap.allocator.free(bytes);
+        heap.allocator.destroy(f);
+        stats.lost += 1;
+        return false;
+    }
+    if (tail) |t| t.next = f else head = f;
+    tail = f;
+    queued += 1;
+    stats.sent += 1;
+    _ = waiting.endAll(0);
+    return true;
+}
+
+fn lost() bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    stats.lost += 1;
+    return false;
+}
+
+/// The air: each frame to the other radio, if it listens and is on the
+/// frame's channel.
+fn air() void {
+    while (true) {
+        var f: *Frame = undefined;
+        var to: Radio = undefined;
+        {
+            const held = lock.acquire();
+            defer lock.release(held);
+            while (head == null) _ = io.waitKillable(&waiting, &lock);
+            f = head.?;
+            head = f.next;
+            if (head == null) tail = null;
+            queued -= 1;
+            to = radios[1 - @as(u2, f.from)];
+            if (to.rx != null and to.freq == f.freq) {
+                hearing.store(1 - @as(u8, f.from), .release);
+                stats.heard += 1;
+            } else to.rx = null;
+        }
+        if (to.rx) |rx| rx(to.ctx, f.bytes, f.freq, SIGNAL_DBM);
+        hearing.store(0xFF, .release);
+        heap.allocator.free(f.bytes);
+        heap.allocator.destroy(f);
+    }
+}
+
+/// Whether the air is empty (every frame sent has been heard or lost).
+pub fn quiet() bool {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return head == null and hearing.load(.acquire) == 0xFF;
+}
+
+// `hwsim0`: the second radio as a network device whose frames are the
+// radio's own, 802.11 headers and all (as Linux's `mac80211_hwsim` has
+// a `hwsim0`, there with radiotap headers before them), so that a
+// program can be the second radio's whole station or access point
+// through a packet socket. Up from the start; made by the test kernel.
+
+const links = @import("links.zig");
+
+pub const MONITOR_INDEX: u32 = 41;
+var monitor_ctx: u8 = 0;
+
+fn monitorSend(_: *anyopaque, frame: []const u8) links.SendError!void {
+    if (!send(1, frame)) return error.NoMemory;
+}
+
+fn monitorSetUp(_: *anyopaque, up: bool) bool {
+    links.setState(MONITOR_INDEX, up, up);
+    return true;
+}
+
+fn monitorHeard(_: *anyopaque, frame: []const u8, freq: u32, signal_dbm: i8) void {
+    _ = freq;
+    _ = signal_dbm;
+    links.deliver(MONITOR_INDEX, frame);
+}
+
+/// `hwsim0` comes, the second radio on `freq`, with address `mac`: false
+/// if it could not.
+pub fn plugMonitor(mac: Addr, freq: u32) bool {
+    setChannel(1, freq);
+    var l: links.Link = .{ .index = MONITOR_INDEX, .mac = mac, .mtu = 2304, .ctx = &monitor_ctx, .send = monitorSend, .set_up = monitorSetUp, .name_len = 6 };
+    @memcpy(l.name[0..6], "hwsim0");
+    if (!links.add(l)) return false;
+    if (!attach(1, monitorHeard, &monitor_ctx)) {
+        links.remove(MONITOR_INDEX);
+        return false;
+    }
+    links.setState(MONITOR_INDEX, true, true);
+    return true;
+}
+
+/// `hwsim0` goes.
+pub fn unplugMonitor() void {
+    detach(1);
+    links.remove(MONITOR_INDEX);
+}

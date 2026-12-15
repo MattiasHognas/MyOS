@@ -127,3 +127,21 @@ test "a profile's network is what both it and the grant before allow" {
     try expect(g.intersect(&before, &.{rule(g.CONNECT, .{ 192, 168, 0, 0 }, 16, 0, 65535)}, &out) == 0);
     try expect(g.intersect(null, &.{}, &out) == 0);
 }
+
+test "a packet socket only within a grant that reaches every address and port" {
+    try expect(g.allowsLink(null));
+    const all = try g.narrow(null, &.{rule(g.CONNECT | g.BIND, .{ 0, 0, 0, 0 }, 0, 0, 65535)});
+    try expect(g.allowsLink(&all));
+    const split = try g.narrow(null, &.{ rule(g.CONNECT, .{ 0, 0, 0, 0 }, 0, 0, 65535), rule(g.BIND | g.CONFIGURE, .{ 0, 0, 0, 0 }, 0, 0, 65535) });
+    try expect(g.allowsLink(&split));
+    for ([_]g.Rule{
+        rule(g.CONNECT, .{ 0, 0, 0, 0 }, 0, 0, 65535), // not binding
+        rule(g.CONNECT | g.BIND, .{ 10, 0, 0, 0 }, 8, 0, 65535), // one network
+        rule(g.CONNECT | g.BIND, .{ 0, 0, 0, 0 }, 0, 1, 65535), // not port 0
+    }) |r| {
+        const some = try g.narrow(null, &.{r});
+        try expect(!g.allowsLink(&some));
+    }
+    const none = try g.narrow(null, &.{});
+    try expect(!g.allowsLink(&none));
+}

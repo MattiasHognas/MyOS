@@ -257,3 +257,52 @@ test "the RSN element's defaults, a PMKID, and a long AKM list" {
     try expectEqual(@as(usize, ie.max_suites), m.akm_count);
     try expect(!m.hasAkm(ie.Akm.sae));
 }
+
+test "the AP's frames built and read back: beacon, probe response, authentication, association response, data" {
+    var buf: [256]u8 = undefined;
+    const ies = [_]u8{ 0, 4 } ++ "myos".*;
+    // The beacon: to broadcast, its fields as `parseBeacon` reads them;
+    // byte for byte the start of the published one above.
+    const b = try frame.buildBeacon(&buf, frame.Mgmt.beacon, frame.broadcast, ap, 0, 0x0102030405060708, 100, 0x0411, &ies);
+    var h = try frame.parseHeader(b);
+    try expectEqual(frame.Mgmt.beacon, h.fc.subtype());
+    try expectEqualSlices(u8, &frame.broadcast, &h.addr1);
+    try expectEqualSlices(u8, &ap, &h.addr2);
+    try expectEqualSlices(u8, &ap, &h.addr3);
+    const bb = try frame.parseBeacon(b[h.len..]);
+    try expect(bb.timestamp == 0x0102030405060708 and bb.interval == 100 and bb.capability == 0x0411);
+    try expectEqualSlices(u8, &ies, bb.ies);
+    try expectEqualSlices(u8, beacon[0..4], b[0..4]);
+    const p = try frame.buildBeacon(&buf, frame.Mgmt.probe_resp, sta, ap, 5, 1, 100, 0x0011, &ies);
+    h = try frame.parseHeader(p);
+    try expectEqual(frame.Mgmt.probe_resp, h.fc.subtype());
+    try expectEqualSlices(u8, &sta, &h.addr1);
+    try expectEqual(@as(u12, 5), h.seqNum());
+
+    const a = try frame.buildAuthReply(&buf, sta, ap, 6, frame.AuthAlg.sae, 1, 0, &.{ 19, 0 });
+    h = try frame.parseHeader(a);
+    try expectEqualSlices(u8, &sta, &h.addr1);
+    try expectEqualSlices(u8, &ap, &h.addr2);
+    const au = try frame.parseAuth(a[h.len..]);
+    try expect(au.algorithm == frame.AuthAlg.sae and au.transaction == 1 and au.status == 0);
+    try expectEqualSlices(u8, &.{ 19, 0 }, au.rest);
+
+    // The association id goes with its two top bits set, read without.
+    const r = try frame.buildAssocResp(&buf, sta, ap, 7, 0x0411, 0, 0x3fff, &.{ 1, 1, 0x82 });
+    h = try frame.parseHeader(r);
+    try expectEqual(@as(u16, 0xffff), std.mem.readInt(u16, r[h.len + 4 ..][0..2], .little));
+    const ar = try frame.parseAssocResp(r[h.len..]);
+    try expect(ar.status == 0 and ar.aid == 0x3fff);
+    try expectEqualSlices(u8, &.{ 1, 1, 0x82 }, ar.ies);
+
+    // Data from the AP (From DS) as the station's Ethernet frame.
+    const d = try frame.buildDataFromAp(&buf, sta, ap, gw, 8, frame.ETH_P_PAE, "eapol");
+    h = try frame.parseHeader(d);
+    try expect(h.fc.has(frame.FC_FROM_DS) and !h.fc.has(frame.FC_TO_DS));
+    const e = try frame.dataToEthernet(d);
+    try expectEqualSlices(u8, &sta, &e.da);
+    try expectEqualSlices(u8, &gw, &e.sa);
+    try expectEqual(frame.ETH_P_PAE, e.ethertype);
+    try expectEqualStrings("eapol", e.payload);
+    try expectError(error.NoSpace, frame.buildDataFromAp(buf[0..30], sta, ap, gw, 8, frame.ETH_P_PAE, "eapol"));
+}

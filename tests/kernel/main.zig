@@ -29,6 +29,8 @@ const crash_record = @import("crash_record.zig");
 const fb_cases = @import("fb_cases.zig");
 const input_cases = @import("input_cases.zig");
 const drm_cases = @import("drm_cases.zig");
+const wifi_cases = @import("wifi_cases.zig");
+const link_cases = @import("link_cases.zig");
 
 const log = std.log.scoped(.tests);
 
@@ -536,6 +538,79 @@ fn netlinkProgram() TestError!void {
     try check(code == 0);
     try check(kept);
     try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
+/// Wi-Fi's `nl80211` from ring 3 (`/test/nl80211`): the family through
+/// the controller, the wiphy dump split, interfaces made and taken away,
+/// a scan of the test's radio and what it found, errors with extended ack.
+/// The radio comes before and goes after; the memory is given back.
+fn nl80211Program() TestError!void {
+    // (A warm-up first: the heap may grow.)
+    const warm = wifi_cases.plugIn() orelse return error.Failed;
+    _ = helpers.runProgram("/test/nl80211");
+    try check(wifi_cases.unplug(warm));
+    const memory = helpers.footprint();
+    const scans = wifi_cases.scansMade();
+    const idx = wifi_cases.plugIn() orelse return error.Failed;
+    const code = helpers.runProgram("/test/nl80211") orelse return error.Failed;
+    if (code != 0) report("/test/nl80211 failed check", code);
+    const gone = wifi_cases.unplug(idx);
+    try check(code == 0);
+    try check(gone);
+    try check(wifi_cases.scansMade() == scans + 1);
+    try expectFootprint(memory);
+}
+
+/// Joining Wi-Fi networks from ring 3 (`/test/wifi_join`): the station
+/// layer on the virtual radio pair's first radio (`wlan0`), the test's
+/// access point on the second through `hwsim0`, in a process of its own.
+/// WPA2 (PSK), WPA3 (SAE, management frames protected), and WPA2 with
+/// another passphrase, which the AP turns down. No frame lost on the
+/// air; the memory is given back.
+fn wifiJoinProgram() TestError!void {
+    // (A warm-up first: the heap may grow, the air's threads start.)
+    inline for (.{ "wpa2", "wpa3", "wrong" }) |m| _ = joinOnce(m);
+    const memory = helpers.footprint();
+    const lost = root.kernel.hwsim.stats.lost;
+    inline for (.{ "wpa2", "wpa3", "wrong" }) |m| try check(joinOnce(m));
+    try check(root.kernel.hwsim.stats.lost == lost);
+    try expectFootprint(memory);
+}
+
+/// One run of `/test/wifi_join` with `mode`: whether it passed.
+fn joinOnce(comptime mode: []const u8) bool {
+    _ = root.kernel.wlan.plugVirtual() orelse return false;
+    if (!root.kernel.hwsim.plugMonitor(.{ 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 }, 2412)) {
+        _ = root.kernel.wlan.unplug();
+        return false;
+    }
+    const code = helpers.runProgramArgs("/test/wifi_join", &.{ "wifi_join", mode }, &.{});
+    root.kernel.hwsim.unplugMonitor();
+    const gone = root.kernel.wlan.unplug();
+    if (code != 0) report("/test/wifi_join " ++ mode ++ " failed check", code orelse 999);
+    return code == 0 and gone;
+}
+
+/// Packet sockets and an interface beside the stack's from ring 3
+/// (`/test/packet`), on `test0`, which answers every frame sent through
+/// it: the interface through `ioctl` and route netlink, brought up;
+/// frames sent and taken by raw and datagram sockets. The interface
+/// comes before and goes after; the memory is given back.
+fn packetProgram() TestError!void {
+    // (A warm-up first: the heap may grow.)
+    try check(link_cases.plugIn());
+    _ = helpers.runProgram("/test/packet");
+    _ = link_cases.unplug();
+    const memory = helpers.footprint();
+    const sent = link_cases.sent.load(.acquire);
+    try check(link_cases.plugIn());
+    const code = helpers.runProgram("/test/packet") orelse return error.Failed;
+    if (code != 0) report("/test/packet failed check", code);
+    const was_up = link_cases.unplug();
+    try check(code == 0);
+    try check(was_up);
+    try check(link_cases.sent.load(.acquire) == sent + 3);
     try expectFootprint(memory);
 }
 
@@ -6450,6 +6525,10 @@ fn runCases() noreturn {
         .{ .name = "the card's link down and up: told by interrupt, ARP forgotten, a datagram reported sent and lost, a TCP connection sending again at once and living on, the lease renewed", .func = networkLinkChange },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "route netlink: links, addresses and routes dumped; errors; the address and default route taken away and set, sockets following; who may not (ring 3)", .func = netlinkProgram },
+        .{ .name = "nl80211: the family by name, the wiphy dump split, interfaces, a scan and its results, errors with extended ack (ring 3)", .func = nl80211Program },
+        .{ .name = "packet sockets: an interface beside the stack's through ioctl and route netlink, raw and datagram frames sent and answered (ring 3)", .func = packetProgram },
+        .{ .name = "Wi-Fi: WPA2 and WPA3 (SAE) networks joined on the virtual radio pair, keys, data, leaving; another passphrase turned down (ring 3)", .func = wifiJoinProgram },
+
         .{ .name = "the machine's interfaces seen by musl's and glibc's getifaddrs and if_nameindex", .func = interfacesSeen },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD, recvmmsg's timeout, MSG_TRUNC, IP_PKTINFO (ring 3)", .func = socketMessages },
