@@ -64,6 +64,9 @@ pub const Card = struct {
     link: std.atomic.Value(bool) = .init(false),
     /// What the stack was last told of the link.
     link_told: std.atomic.Value(bool) = .init(false),
+    /// The link as the stack has it: set once `netdev.linkChanged` has
+    /// returned, so a waiter knows the stack itself has the change.
+    link_known: std.atomic.Value(bool) = .init(false),
     rx_lock: SpinLock = .{ .rank = .net_rx },
     /// Under the receive lock: a frame received, copied out of its slot.
     rx_frame: [uapi.NET_BUF]u8 = undefined,
@@ -263,7 +266,10 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
     // A link the stack still has up is the last driver's, whose end it
     // was not told of yet: down first, so the link coming up is a change
     // (TCP sends again at once what was lost).
-    if (c.link_told.swap(false, .acq_rel)) netdev.linkChanged(c.dev, false);
+    if (c.link_told.swap(false, .acq_rel)) {
+        netdev.linkChanged(c.dev, false);
+        c.link_known.store(false, .release);
+    }
     tellLink(c);
     req.size = uapi.NET_SIZE;
     req.offset = uapi.NET_OFFSET;
@@ -292,7 +298,10 @@ pub fn setLink(claim: *pcidev.Claim, up: u64) u64 {
 /// last told. With no lock held: the stack takes its own.
 fn tellLink(c: *Card) void {
     const up = c.link.load(.acquire) and attached(c);
-    if (c.link_told.swap(up, .acq_rel) != up) netdev.linkChanged(c.dev, up);
+    if (c.link_told.swap(up, .acq_rel) != up) {
+        netdev.linkChanged(c.dev, up);
+        c.link_known.store(up, .release);
+    }
 }
 
 /// The claim is let go of (`pcidev.release`): its card has no driver from
@@ -316,6 +325,12 @@ pub fn lost(c: *Card) void {
 /// Whether the card has a driver attached and its link is up.
 pub fn isUp(c: *Card) bool {
     return c.link.load(.acquire) and attached(c);
+}
+
+/// Whether the card is up as the stack has it: its link told and taken
+/// in, so a frame sent now goes out (`driver_programs.waitCards`).
+pub fn stackHasLink(c: *Card) bool {
+    return isUp(c) and c.link_known.load(.acquire);
 }
 
 /// The counters the card's driver keeps in the memory the two share

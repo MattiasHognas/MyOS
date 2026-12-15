@@ -198,7 +198,8 @@ fn watch() void {
     }
 }
 
-/// Wait until every card with a driver has it attached and its link up,
+/// Wait until every card with a driver has it attached and its link up
+/// as the stack has it (told, not only said by the driver),
 /// for up to `ms` milliseconds: false if one has not by then. For the
 /// test kernel's network cases and benchmarks, which start as soon as
 /// the kernel has booted.
@@ -206,7 +207,7 @@ pub fn waitCards(ms: u64) bool {
     const until = timer.now() + ms * timer.HZ / 1000;
     while (true) {
         const up = for (running[0..n_running]) |*r| {
-            if (r.card) |c| if (!r.given_up.load(.acquire) and !pcinet.isUp(c)) break false;
+            if (r.card) |c| if (!r.given_up.load(.acquire) and !pcinet.stackHasLink(c)) break false;
         } else true;
         if (up) return true;
         if (timer.now() >= until) return false;

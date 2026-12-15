@@ -4046,6 +4046,25 @@ pub fn networkDhcpLease() u32 {
     stack.setAddress(by_hand, ip(255, 255, 255, 0), ip(10, 0, 2, 2));
     if (stack.keepAddress(&keeper, 200) != .waited or stack.address != by_hand or stack.lease != null) return 66;
     if (!stack.configure(3000) or stack.address != qemu) return 67;
+    // With the link down nothing is asked: the keeper waits for the link
+    // (here 100 ms), and asks as soon as it comes up.
+    const dev = netdev.first() orelse return 68;
+    stack.clearAddress();
+    stack.link_wait_ms = 100;
+    defer stack.link_wait_ms = 60_000;
+    stack.linkChanged(dev, false);
+    keeper = .{};
+    const sent = stack.stats.sent;
+    if (stack.keepAddress(&keeper, 200) != .waited or keeper.unanswered != 0) {
+        stack.linkChanged(dev, true);
+        return 69;
+    }
+    if (stack.stats.sent != sent) {
+        stack.linkChanged(dev, true);
+        return 70; // no ask went out
+    }
+    stack.linkChanged(dev, true);
+    if (stack.keepAddress(&keeper, 3000) != .address or stack.address != qemu) return 71;
     return 0;
 }
 
