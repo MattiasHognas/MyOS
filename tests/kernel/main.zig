@@ -1987,7 +1987,8 @@ fn jobControl() TestError!void {
 /// interrupt then comes is the host's: a virtual CPU held up for 15 ms
 /// made a sleep of 3 ticks take 4.5 by the clock.) And the timer comes
 /// when it was set for by the clock, a tenth either way at worst
-/// (`helpers.timerAgainstClock`). Run in the FXSAVE scenario too, whose
+/// (`helpers.timerAgainstClock`). A timer a month away is set, not an
+/// overflow. Run in the FXSAVE scenario too, whose
 /// CPU has no TSC-deadline mode.
 fn apicTimerMode() TestError!void {
     const apic = root.arch.x86_64.apic;
@@ -2005,6 +2006,22 @@ fn apicTimerMode() TestError!void {
         if (!seen.onTime()) report("ns after its deadline the interrupt that ended a sleep was set for", seen.came_for_ns - seen.due_ns);
         try check(seen.took_ns > 2 * timer.NS_PER_TICK and seen.onTime());
     }
+    // A timer a month away and more, as a program's wait with a timeout
+    // of `INT_MAX` milliseconds sets one: the count mode's count is the
+    // most its 32 bits hold, not an overflow; and the timer set so, then
+    // set again for the next tick, still comes.
+    try check(apic.oneShotCount(100_000, std.math.maxInt(u64)) == std.math.maxInt(u32));
+    try check(apic.oneShotCount(100_000, 2_147_483_647 * std.time.ns_per_ms) == std.math.maxInt(u32));
+    try check(apic.oneShotCount(100_000, 1) == 1);
+    try check(apic.oneShotCount(100_000, 1_000_000) == 100_000);
+    {
+        const flags = root.arch.x86_64.cpu.saveAndDisableInterrupts();
+        apic.timerOneShot(std.math.maxInt(u64) / 2);
+        timer.arm(.running);
+        root.arch.x86_64.cpu.restoreInterrupts(flags);
+    }
+    const after = helpers.sleepSeen(3);
+    try check(after.took_ns > 2 * timer.NS_PER_TICK and after.onTime());
     // And the timer against the clock, which what the kernel says it set
     // its timer for (`onTime`) cannot show: a rate measured wrong, or a
     // timer set in the wrong unit, comes early or late every time.
