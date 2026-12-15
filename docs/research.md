@@ -1031,11 +1031,56 @@ instead of an eventfd, and Fuchsia's rule that the kernel, not the
 driver, says where DMA memory is on the bus. Only MSI and MSI-X, as
 SUD; the device's own state is not reset yet; a killed driver's device
 is stopped, freed and can be claimed again, and starting a driver again
-is its starter's (MINIX's reincarnation server is not built). Not
+is its starter's: for the driver programs of the initrd, the kernel's,
+as a small reincarnation server
+([decisions](decisions.md#the-kernel-starts-the-driver-programs-and-starts-them-again)). Not
 taken: VFIO's groups and containers (one device, one domain, the IOMMU
 covering it), IOVAs chosen by the driver, and seL4's virtualisers (the
 kernel's network stack and block layer stay where they are). Not done
 yet: interrupt remapping, access control services, AMD's IOMMU.
+
+### The boundary between a network driver and its stack
+
+Read before the e1000e became a process: how the frames cross between
+a network driver in a process and the stack.
+
+- **seL4's sDDF.** Between the driver and the virtualisers (and on to
+  the clients, where the stack is) are pairs of queues in shared
+  memory, "free" and "active", each of one producer and one consumer
+  with a head and a tail; an entry is a buffer's offset in a data
+  region and its length. The buffers are the data region's, which the
+  device writes into and reads from, so nothing is copied on the way
+  between the driver and the virtualiser (the receive virtualiser
+  copies to each client, or a copier component does). Each side tells
+  the other through a notification, and only when the other said it
+  wants to be told (a flag in the queue's shared state, set before it
+  waits), so a busy pair sends few. Batching is the rule: a component
+  takes everything in its queues before it goes back to waiting.
+- **Fuchsia's network device.** The netstack and the device driver
+  share a data VMO, which the netstack owns and divides into
+  buffers, and a VMO of descriptors (a buffer's offset, length, the
+  frame's kind and flags); what crosses are the descriptors' 16-bit
+  indices, through FIFOs (Zircon's small kernel queues, with a signal
+  when they become readable), one for frames to send and one for
+  buffers given to receive into, each answered by the other side
+  through the same FIFOs. Zero copy, the device writing into the
+  netstack's memory, pinned for it (*from memory, unverified*: the
+  network device's documents were not read again for this).
+- **Both** keep the stack where it was, the driver handling only
+  references to buffers, and tell across the boundary once for a
+  batch.
+
+*For MyOS:* **adopt** the shape, not zero copy
+([decisions](decisions.md#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)):
+two rings of one producer and one consumer, as sDDF's queues, in memory
+the kernel makes and maps to the driver; a frame to send told of only
+when the ring had been emptied, frames received told of once a batch.
+Not taken: buffers passed by index (each slot holds its frame, so the
+rings need no free queue), and zero copy: the kernel copies a frame
+into and out of the slots, so the driver cannot change one under the
+stack's checks, and the driver copies to its device's own buffers, as
+its interface has it. The stack takes in what the driver told of on
+the driver's own thread, not on a thread of its own.
 
 ## Wi-Fi
 

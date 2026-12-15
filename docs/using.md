@@ -60,7 +60,9 @@ What it drives:
 
 - **Disks**: NVMe only, and only the first controller.
 - **Network**: Intel e1000e and virtio-net cards, by cable, with an
-  address from DHCP.
+  address from DHCP. The e1000e only with Intel's IOMMU (VT-d) on in
+  the firmware: its driver is a process, and a device is handed to one
+  only where an IOMMU holds its DMA.
 - **Keyboards**: USB and PS/2.
 
 It needs 1 GiB of memory at the least: the system's image is held in

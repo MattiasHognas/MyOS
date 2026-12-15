@@ -29,6 +29,11 @@
 //! writes (its BARs, MSI and command register are the kernel's); its I/O
 //! ports through a call; and the IOMMU's faults for it.
 //!
+//! For a network card the kernel made a card of its own for
+//! (`pcinet.zig`), the claim can attach to it as its driver: memory it
+//! shares with the kernel's network stack, mapped through the same
+//! descriptor, whose `read` also ends when there are frames to send.
+//!
 //! **Taken back.** The device is stopped (MSI and MSI-X off, memory, I/O
 //! and bus mastering off), its domain taken down (its DMA stopped and
 //! recorded from then on), its DMA memory freed, and its header written
@@ -66,6 +71,7 @@ const io = @import("io.zig");
 const readiness = @import("readiness.zig");
 const uaccess = @import("uaccess.zig");
 const user_memory = @import("user_memory.zig");
+const pcinet = @import("pcinet.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 
 const log = std.log.scoped(.pcidev);
@@ -76,8 +82,9 @@ fn err(e: E) u64 {
 
 /// The most devices handed out: a machine's few, more than any test has.
 const MAX_SLOTS = 8;
-/// The most separate allocations of DMA memory one claim makes.
-const MAX_DMA = 16;
+/// The most separate allocations of DMA memory one claim makes: a
+/// network card's rings and buffers, a page each, are some 70.
+const MAX_DMA = 128;
 
 /// A device that can be handed out, and its claim if it has one.
 pub const Slot = struct {
@@ -95,6 +102,9 @@ pub const Slot = struct {
     msix_table: ?msix.Table = null,
     /// The IOMMU's faults for it, ever (a claim counts its own too).
     faults: u64 = 0,
+    /// The kernel's network device for it, when it is a card whose driver
+    /// is a process (`pcinet.zig`).
+    card: ?*pcinet.Card = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
@@ -142,6 +152,11 @@ pub const Claim = struct {
     source: readiness.Source = .{},
     version: u64 = 0,
     faults: uapi.Faults = .{},
+    /// For a card's driver (`pcinet.zig`): the memory it shares with the
+    /// kernel, and the times it was told of frames to send since its last
+    /// `read` (under the slot's lock).
+    net_mem: ?*memfd.Object = null,
+    net_events: u64 = 0,
 };
 
 /// What a mapping of the registers holds: the claim, through its node.
@@ -288,10 +303,14 @@ fn giveBack(c: *Claim) void {
 fn stop(c: *Claim) void {
     if (c.stopped.swap(true, .seq_cst)) return;
     const d = c.slot.dev;
+    // No driver for its card from here on: nothing is sent into the
+    // memory that is freed below.
+    pcinet.detach(c);
     msi.disableAll(d);
     pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
     iommu.detach(&c.domain, d);
     for (c.dma[0..c.n_dma]) |m| memfd.release(m.mem);
+    if (c.net_mem) |m| memfd.release(m);
 }
 
 /// The open file is taken back (`revoke.zig`): the device is stopped at
@@ -352,6 +371,18 @@ pub fn pathOf(ctx: u64) []const u8 {
 pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+    if (offset >= uapi.NET_OFFSET) {
+        if (offset != uapi.NET_OFFSET or length > uapi.NET_SIZE) return err(.INVAL);
+        const mem = blk: {
+            const held = c.slot.lock.acquire();
+            defer c.slot.lock.release(held);
+            const m = c.net_mem orelse return err(.INVAL);
+            memfd.retain(m);
+            break :blk m;
+        };
+        defer memfd.release(mem);
+        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+    }
     if (offset >= uapi.DMA_OFFSET) {
         const iova = offset - uapi.DMA_OFFSET;
         const mem, const at = blk: {
@@ -412,7 +443,7 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
     return switch (r) {
         uapi.INFO => info(c, arg),
         uapi.DMA_ALLOC => dmaAlloc(c, arg),
-        uapi.IRQ_ENABLE => irqEnable(c),
+        uapi.IRQ_ENABLE => irqEnable(c, arg),
         uapi.BUS_MASTER => blk: {
             pci.enableBusMaster(c.slot.dev);
             break :blk 0;
@@ -427,6 +458,9 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
             break :blk if (toUser(arg, f)) 0 else err(.FAULT);
         },
         uapi.PORT => port(c, arg),
+        uapi.NET_ATTACH => pcinet.attach(c, arg),
+        uapi.NET_KICK => pcinet.kick(c),
+        uapi.NET_LINK => pcinet.setLink(c, arg),
         else => err(.NOTTY),
     };
 }
@@ -492,17 +526,19 @@ fn dmaAlloc(c: *Claim, arg: u64) u64 {
     return if (toUser(arg, req)) 0 else err(.FAULT);
 }
 
-fn irqEnable(c: *Claim) u64 {
+fn irqEnable(c: *Claim, kind: u64) u64 {
     const s = c.slot;
     const d = s.dev;
+    const has_msix = pci.findCap(d, 0x11, 0) != null;
     if (s.vector == 0) {
         const v = idt.claimVector(onIrq) orelse return err(.NOSPC);
         vector_slot[v] = @intCast((@intFromPtr(s) - @intFromPtr(&slots[0])) / @sizeOf(Slot));
         s.vector = v;
     }
-    if (msi.find(d)) |cap| {
-        msi.route(d, cap, s.vector, apic.id());
-    } else if (pci.findCap(d, 0x11, 0) != null) {
+    const msi_cap = msi.find(d);
+    if (msi_cap != null and !(kind == uapi.IRQ_MSIX and has_msix)) {
+        msi.route(d, msi_cap.?, s.vector, apic.id());
+    } else if (has_msix) {
         if (s.msix_table == null) s.msix_table = msix.find(d);
         msix.route(s.msix_table.?, 0, s.vector, apic.id());
         msix.enable(s.msix_table.?);
@@ -535,6 +571,13 @@ fn changedLocked(c: *Claim) void {
     c.source.changed();
 }
 
+/// A card's driver is told of frames to send (`pcinet.zig`, under the
+/// slot's lock): its `read` ends, and its pollers are told.
+pub fn netEventLocked(c: *Claim) void {
+    c.net_events += 1;
+    changedLocked(c);
+}
+
 /// A fault the IOMMU recorded, counted for the device that made it.
 fn onFault(f: vtd.Fault) void {
     for (slots[0..n_slots]) |*s| {
@@ -561,12 +604,13 @@ pub fn read(c: *Claim, ptr: u64, count: u64, nonblock: bool) u64 {
         const held = s.lock.acquire();
         defer s.lock.release(held);
         if (!c.irq_on) return err(.INVAL);
-        while (c.irqs == 0) {
+        while (c.irqs == 0 and c.net_events == 0) {
             if (nonblock) return err(.AGAIN);
             if (!io.waitKillable(&c.readers, &s.lock)) return err(.INTR);
         }
         const n = c.irqs;
         c.irqs = 0;
+        c.net_events = 0;
         break :blk n;
     };
     return if (toUser(ptr, n)) 8 else err(.FAULT);
@@ -576,7 +620,7 @@ pub fn read(c: *Claim, ptr: u64, count: u64, nonblock: bool) u64 {
 pub fn readable(c: *Claim) bool {
     const held = c.slot.lock.acquire();
     defer c.slot.lock.release(held);
-    return c.irqs != 0;
+    return c.irqs != 0 or c.net_events != 0;
 }
 
 pub fn sourceOf(c: *Claim) *readiness.Source {

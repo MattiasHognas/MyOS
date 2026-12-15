@@ -16,6 +16,9 @@
 //!   kernel, and from then on `read` of 8 bytes gives how many interrupts
 //!   came since the last read (waiting while none has), and `poll` and
 //!   `epoll` say the descriptor is readable while one has;
+//! - `ioctl(NET_ATTACH)`, `ioctl(NET_KICK)`, `ioctl(NET_LINK)`: for a
+//!   network card, the kernel's network stack on the other side of
+//!   memory the two share (below, "A network card");
 //! - `ioctl(BUS_MASTER)`: the device may answer to memory and do DMA;
 //! - `ioctl(CONFIG_READ)`: a word of its configuration space;
 //! - `ioctl(FAULTS)`: the IOMMU's faults for it since it was claimed;
@@ -133,3 +136,113 @@ pub const BUS_MASTER = ioc(0, 3, 0);
 pub const CONFIG_READ = ioc(R | W, 4, @sizeOf(ConfigRead));
 pub const FAULTS = ioc(R, 5, @sizeOf(Faults));
 pub const PORT = ioc(R | W, 6, @sizeOf(Port));
+pub const NET_ATTACH = ioc(R | W, 7, @sizeOf(NetAttach));
+pub const NET_KICK = ioc(0, 8, 0);
+pub const NET_LINK = ioc(0, 9, 0);
+
+/// `IRQ_ENABLE`'s argument: 0 for MSI where the device has it (MSI-X
+/// entry 0 where it has only that), `IRQ_MSIX` for MSI-X entry 0 where
+/// it has MSI-X (MSI where it has only that). A driver written for one
+/// of the two asks for it.
+pub const IRQ_MSIX: u64 = 1;
+
+// A network card whose driver is the process.
+//
+// The kernel's network stack is on the other side: the device's slot
+// has a network device of the kernel's (made for it by whoever starts
+// the driver, `kernel/driver_programs.zig`), and the process attaches
+// to it with `NET_ATTACH`, which gives the card's Ethernet address and
+// link and makes the memory the two share, `mmap` at `NET_OFFSET`:
+//
+// - a header (`NetHeader`, the first page) of four counters and the
+//   lengths of the frames in the slots;
+// - `NET_SLOTS` buffers of `NET_BUF` bytes for frames to send (the
+//   kernel fills them, the process sends them), then as many for frames
+//   received (the process fills them, the kernel takes them in).
+//
+// Each direction is a ring of one producer and one consumer, its two
+// counters free-running (they wrap at 2^32; the slot is the counter
+// modulo `NET_SLOTS`): the producer fills the slot at its counter,
+// writes the length, then the counter; the consumer reads up to the
+// producer's counter and then writes its own, which gives the slots
+// back. Nothing is passed but copies: the kernel copies a frame to send
+// into a slot, and a frame received out of one before the stack looks
+// at it, so a process that changes the memory under it changes nothing
+// the kernel has checked.
+//
+// The events: the kernel tells the process of frames to send by ending
+// its `read` (with the count of interrupts, which may be 0) when it put
+// a frame into a ring the process had emptied; the process tells the
+// kernel of frames received with `NET_KICK`, once for as many as it put
+// in, and the kernel takes them all in then, on the process's thread.
+// `NET_LINK` (argument 1 or 0) says the link came up or went down.
+
+/// The `mmap` offset of the shared memory.
+pub const NET_OFFSET: u64 = 9 << REGION_SHIFT;
+/// Slots in each direction: twice the e1000e's own ring.
+pub const NET_SLOTS: u32 = 128;
+/// The bytes of a slot: an Ethernet frame without its checksum, and
+/// two to a page, so no buffer crosses a page.
+pub const NET_BUF: u32 = 2048;
+/// The shortest frame there is: its two addresses and its type.
+pub const NET_MIN_FRAME: u32 = 14;
+/// The shared memory's size: the header's page and the two rings.
+pub const NET_SIZE: u64 = 4096 + 2 * @as(u64, NET_SLOTS) * NET_BUF;
+
+/// Where the frame of slot `i` of the frames to send is in the shared
+/// memory.
+pub fn netTxBuf(i: u32) u64 {
+    return 4096 + @as(u64, i % NET_SLOTS) * NET_BUF;
+}
+
+/// Where the frame of slot `i` of the frames received is.
+pub fn netRxBuf(i: u32) u64 {
+    return 4096 + (@as(u64, NET_SLOTS) + i % NET_SLOTS) * NET_BUF;
+}
+
+/// The first page of the shared memory. Each counter has a cache line
+/// of its own: the two sides write them from two CPUs.
+pub const NetHeader = extern struct {
+    /// Frames to send the kernel has put in (the kernel's).
+    tx_head: u32 align(64),
+    /// Frames to send the process has taken (the process's).
+    tx_tail: u32 align(64),
+    /// Frames received the process has put in (the process's).
+    rx_head: u32 align(64),
+    /// Frames received the kernel has taken in (the kernel's).
+    rx_tail: u32 align(64),
+    /// The length of the frame in each slot, written before the counter.
+    tx_len: [NET_SLOTS]u32 align(64),
+    rx_len: [NET_SLOTS]u32,
+};
+
+comptime {
+    if (@sizeOf(NetHeader) > 4096) @compileError("the header is one page");
+}
+
+/// `NET_ATTACH`: the card's Ethernet address and whether its link is up,
+/// in; the shared memory's size and `mmap` offset, out.
+pub const NetAttach = extern struct {
+    mac: [6]u8,
+    link: u8,
+    _pad: u8 = 0,
+    size: u64 = 0,
+    offset: u64 = 0,
+};
+
+/// How many slots a ring's consumer may take, its producer's counter
+/// being `head` and its own `tail`: null when the two cannot be (more
+/// than the ring holds: a producer that is wrong, or lying).
+pub fn netFilled(head: u32, tail: u32) ?u32 {
+    const n = head -% tail;
+    return if (n > NET_SLOTS) null else n;
+}
+
+/// Whether a producer that put a frame at `head` (the counter before it)
+/// is to tell the consumer, whose counter it reads as `tail` after the
+/// frame's counter is written: the consumer had taken everything before
+/// it, so it may be waiting. Otherwise it has frames still to take and
+/// reads the counter again before it waits.
+pub fn netMustTell(head: u32, tail: u32) bool {
+    return tail == head;
+}

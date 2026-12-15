@@ -117,18 +117,14 @@ fi
 } >"$initrd/usr/lib/myos/boot/limine-bios-hdd.bin"
 rm -rf "$bios_tmp"
 
-# The e1000e driver, as a binary of its own: a position-independent ELF with
-# the single entry point `driver_entry`, which the kernel loads from the
-# initrd before the root is mounted and binds through the PCI core
-# (src/kernel/driver_load.zig). Built here rather than by `zig build` because
-# the descriptor in `.myos_driver` -- what the kernel reads to check the
-# interface version and find the card -- is kept only with `-rdynamic`, an
-# option the build step's linker does not offer.
-mkdir -p "$initrd/drivers"
-zig build-exe src/drivers/e1000e_bin.zig \
-    -fPIE -fPIC -fentry=driver_entry -rdynamic \
-    -O ReleaseSmall -target x86_64-freestanding-none \
-    -femit-bin="$initrd/drivers/e1000e.elf"
+# The drivers that run as processes (src/kernel/driver_programs.zig): the
+# kernel finds them here, reads what each matches from its `.myos_driver`
+# section, and starts one for each device that can be handed to a process.
+mkdir -p "$initrd/usr/lib/myos/drivers"
+for f in zig-out/bin/driver-*.elf; do
+    name=$(basename "$f" .elf)
+    cp "$f" "$initrd/usr/lib/myos/drivers/${name#driver-}"
+done
 
 printf 'Welcome to MyOS!\n' > "$initrd/etc/motd"
 # The one user there is to programs: user 0 (the kernel has no users; this
@@ -281,7 +277,7 @@ make_install_iso() {
     mkdir -p "$root"
     cp -r "$iso_root/." "$root/"
     rm -f "$root/boot/seed.tar"
-    tar --format=ustar --sort=name -cf "$root/boot/initrd.tar" -C "$initrd" ./drivers
+    tar --format=ustar --sort=name -cf "$root/boot/initrd.tar" -C "$initrd" ./usr/lib/myos/drivers
     zig-out/bin/mkerofs --size 4G --fit --label root --host-modes "$root/boot/system.erofs" "$initrd"
     sed -e 's/^\( *cmdline:\).*/\1 root=boot-image/' -e '/seed\.tar/d' "$iso_root/boot/limine/limine.conf" >"$root/boot/limine/limine.conf"
     printf '    module_path: boot():/boot/system.erofs\n' >>"$root/boot/limine/limine.conf"

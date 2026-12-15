@@ -12,7 +12,6 @@ test {
     std.testing.refAllDecls(@import("log_format_test.zig"));
     std.testing.refAllDecls(@import("user_range_test.zig"));
     std.testing.refAllDecls(@import("elf_image_test.zig"));
-    std.testing.refAllDecls(@import("elf_reloc_test.zig"));
     std.testing.refAllDecls(@import("abi_test.zig"));
     std.testing.refAllDecls(@import("sysret_test.zig"));
     std.testing.refAllDecls(@import("fpu_test.zig"));
@@ -21,6 +20,7 @@ test {
     std.testing.refAllDecls(@import("heap_free_test.zig"));
     std.testing.refAllDecls(@import("raw_spinlock_test.zig"));
     std.testing.refAllDecls(@import("lock_order_test.zig"));
+    std.testing.refAllDecls(@import("pcidev_uapi_test.zig"));
     std.testing.refAllDecls(@import("startup_stack_test.zig"));
     std.testing.refAllDecls(@import("profile_sort_test.zig"));
     std.testing.refAllDecls(@import("cputime_test.zig"));

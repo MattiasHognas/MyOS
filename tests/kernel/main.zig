@@ -292,6 +292,7 @@ fn flockWakesOwnWaiters() TestError!void {
 
 /// The network stack: a ping of the gateway.
 fn networkPing() TestError!void {
+    try networkCardsReady();
     try expectChecks("network ping", helpers.networkPing());
 }
 
@@ -310,9 +311,25 @@ fn networkLinkChange() TestError!void {
     try check(helpers.networkTcpSettled());
 }
 
+/// Every card whose driver is a process has it attached, its link up:
+/// waited for, as the kernel starts the drivers as it boots.
+fn networkCardsReady() TestError!void {
+    if (!root.kernel.driver_programs.waitCards(10_000)) {
+        root.print("  a card's driver did not attach with its link up in 10 s\n", .{});
+        return error.Failed;
+    }
+}
+
+/// A card whose driver is a process: the driver killed under a TCP
+/// transfer, started again, the connection going on.
+fn networkDriverRestart() TestError!void {
+    try expectChecks("network card's driver started again", helpers.networkDriverRestart());
+}
+
 /// TCP with the host: out and back through an echo server, a refusal, a
 /// connection from the host accepted and answered.
 fn networkTcp() TestError!void {
+    try networkCardsReady();
     try expectChecks("network TCP", helpers.networkTcp());
     try check(helpers.networkTcpSettled()); // nothing left open
 }
@@ -701,11 +718,13 @@ fn networkDhcpLease() TestError!void {
 
 /// No address until one is given; loopback works without.
 fn networkNoAddress() TestError!void {
+    try networkCardsReady();
     try expectChecks("network without an address", helpers.networkNoAddress());
 }
 
 /// The network card sends and receives a frame.
 fn networkCard() TestError!void {
+    try networkCardsReady();
     try expectChecks("network card", helpers.networkArp());
 }
 
@@ -5536,6 +5555,8 @@ fn scenarioHalt() noreturn {
 /// limits it to the benchmarks whose name has it in.
 fn scenarioBench(only: []const u8) noreturn {
     _ = helpers.setOthersParked(false);
+    // A card whose driver is a process: attached, its link up.
+    if (!root.kernel.driver_programs.waitCards(10_000)) serial.puts("bench,error,a card's driver did not attach in 10 s\n");
     // With a card and a peer on the host (`run.sh` starts one), the
     // address QEMU's network has for us, and the peer's port for the
     // benchmark of receiving.
@@ -5571,6 +5592,10 @@ fn scenarioBench(only: []const u8) noreturn {
     const card = root.drivers.virtio_net.stats;
     var line: [200]u8 = undefined;
     if (port.len != 0) serial.puts(std.fmt.bufPrint(&line, "bench,note,virtio-net: {d} frames received, {d} interrupts, {d} rounds, {d} with the budget used, interrupt off {d} times\n", .{ card.frames, card.interrupts, card.rounds, card.budget_spent, card.irq_off }) catch unreachable);
+    for (root.kernel.pcinet.all()) |*c| {
+        const s = c.stats;
+        serial.puts(std.fmt.bufPrint(&line, "bench,note,{s}: {d} frames sent through its driver process, told {d} times; {d} received in {d} kicks; ring full {d}\n", .{ c.name[0..c.name_len], s.sent, s.tx_told, s.received, s.kicks, s.send_full }) catch unreachable);
+    }
     const loop = root.kernel.net.stack.loop_stats;
     serial.puts(std.fmt.bufPrint(&line, "bench,note,loopback: {d} system calls waited for another CPU's taking-in, {d} us in all, the longest {d} us; {d} datagrams taken in\n", .{ loop.settled, loop.settle_ns / 1000, loop.settle_longest_ns / 1000, root.kernel.net.stack.stats.received }) catch unreachable);
     serial.puts(std.fmt.bufPrint(&line, "MYOS_BENCH_DONE status={d}\n", .{code}) catch unreachable);
@@ -6375,6 +6400,7 @@ fn runCases() noreturn {
         .{ .name = "DHCP: address, netmask, gateway and name server from QEMU's server (UDP, broadcast)", .func = networkDhcp },
         .{ .name = "DHCP: the lease renewed at T1, from anyone at T2, given up when it runs out, given back; asked for again and again with no answer (short times)", .func = networkDhcpLease },
         .{ .name = "TCP with the host: 300 KiB out and back, a refusal, a connection from the host answered", .func = networkTcp },
+        .{ .name = "the network card's driver in a process: killed under a TCP transfer, started again, the transfer whole", .func = networkDriverRestart },
         .{ .name = "TCP SYN cookies: a flood past the half-open limit keeps nothing; a connection opens through a cookie", .func = tcpSynCookies },
         .{ .name = "TCP TIME-WAIT: ended by a new SYN of the same two ends, not an old one; a full table gives up the oldest", .func = tcpTimeWait },
         .{ .name = "TCP to a listener's port just closed, from a port chosen for it: refused, never connected to itself (from that port asked for: to itself)", .func = tcpNoSelfConnect },

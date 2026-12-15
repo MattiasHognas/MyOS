@@ -49,7 +49,8 @@
 //! (`tools/net-peer`, whose port is the second argument: MyOS's run only,
 //! the Linux guest has no card), receiving from the host (`tcp_rx_host`):
 //! nanoseconds per 64 KiB the peer sends on one connection, every frame
-//! through the card's receive queue.
+//! through the card's receive queue; and a datagram's time to the peer's
+//! echo and back (`udp_rtt_host`), a packet's time through the card.
 //!
 //! Then it runs the .NET workload of `tools/bench/dotnet` if the image has
 //! it (`/dotnet-bench` or `/usr/bin/dotnet-bench`), which prints lines of
@@ -546,6 +547,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     runStorage(cpus);
     runOverlay(cpus);
     runHostReceive();
+    runHostEcho();
     if (selected("dotnet")) runDotnet();
     // MyOS's counters, where there are any (Linux has no such files): where
     // the time of this run went.
@@ -829,6 +831,46 @@ fn runHostReceive() void {
     if (linux.errno(linux.connect(source_fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return print("bench,error,tcp_rx_host: connect\n", .{});
     if (linux.write(source_fd, "source\n", 7) != 7) return print("bench,error,tcp_rx_host: write\n", .{});
     bench("tcp_rx_host", opHostReceive);
+}
+
+// A datagram to the host and back, through the network card.
+
+var echo_fd: i32 = -1;
+var echo_buf: [64]u8 = @splat(0x5A);
+
+/// One datagram of 64 bytes to the host's UDP echo and its answer: a
+/// frame out through the card's transmit queue and one in through its
+/// receive queue. A datagram lost on the way (a second without its
+/// answer) is sent again.
+fn opHostEcho(n: u64) bool {
+    for (0..n) |_| {
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            if (tries == 5) return false;
+            if (linux.write(echo_fd, &echo_buf, echo_buf.len) != echo_buf.len) return false;
+            var got_buf: [64]u8 = undefined;
+            const got = linux.read(echo_fd, &got_buf, got_buf.len);
+            if (linux.errno(got) == .SUCCESS and got == echo_buf.len) break;
+            if (linux.errno(got) != .AGAIN) return false;
+        }
+    }
+    return true;
+}
+
+/// `udp_rtt_host`: nanoseconds for a datagram to the host and back (the
+/// peer's UDP echo, on the same port as its TCP one): a packet's time,
+/// both ways, through the card.
+fn runHostEcho() void {
+    if (!selected("udp_rtt_host") or host_port == 0) return;
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM, 0);
+    if (linux.errno(rc) != .SUCCESS) return print("bench,error,udp_rtt_host: no socket\n", .{});
+    echo_fd = @intCast(rc);
+    defer _ = linux.close(echo_fd);
+    const timeout: linux.timeval = .{ .sec = 1, .usec = 0 };
+    _ = linux.setsockopt(echo_fd, linux.SOL.SOCKET, linux.SO.RCVTIMEO, std.mem.asBytes(&timeout), @sizeOf(linux.timeval));
+    const address: linux.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, host_port), .addr = std.mem.nativeToBig(u32, 0x0A00_0202) };
+    if (linux.errno(linux.connect(echo_fd, @ptrCast(&address), @sizeOf(linux.sockaddr.in))) != .SUCCESS) return print("bench,error,udp_rtt_host: connect\n", .{});
+    bench("udp_rtt_host", opHostEcho);
 }
 
 /// Each line of `path`, prefixed with `counters,<path>,`.

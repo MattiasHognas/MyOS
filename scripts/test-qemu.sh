@@ -1385,9 +1385,12 @@ boot_scenario() {
         # pass as on a machine with one.
         hpet_off) machine_opts="hpet=off"; boot hpet_off ;;
         # With the e1000e card instead of virtio-net: the network cases
-        # run through the driver of a real machine's card.
+        # run through the driver of a real machine's card, a process the
+        # kernel starts, behind VT-d (QEMU's, as in `userdriver`).
         e1000e)
             nic_device=("-device" "e1000e,netdev=net0")
+            machine_opts="kernel-irqchip=split"
+            scenario_args+=(-device intel-iommu,intremap=on)
             scenario_args+=(-fw_cfg "name=opt/myos/cases,string=network card;network stack starts;gateway answers a ping;TCP with the host")
             boot e1000e
             ;;
@@ -1822,12 +1825,16 @@ run_scenario() {
             [[ "$scenario" == tests_fxsave || -n "$cases_filter" ]] || expect_case_output
             ;;
         e1000e)
-            # The network cases through the real card's driver, which is
-            # loaded as a binary of its own from the initrd and logs
-            # through the driver interface (the scope "driver").
+            # The network cases through the real card's driver, a process
+            # the kernel starts from the initrd for the card, which logs
+            # through the driver interface under its name; killed in the
+            # middle of a transfer, it is started again.
             expect_status 1
-            expect_line 'info\(driver_load\): loaded drivers/e1000e\.elf$'
-            expect_line 'info\(driver\): ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
+            expect_line '^info\(drivers\): e1000e started for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+\)$'
+            expect_line '^e1000e: ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
+            expect_line '^info\(pcinet\): e1000e0: driver attached, ([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+            expect_line '^info\(drivers\): e1000e started again for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+, start 2\)$'
+            if grep -q 'info(driver_load)' "$log"; then fail "a driver was loaded into the kernel"; fi
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=[0-9]+ failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi

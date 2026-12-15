@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
+- The drivers in the kernel moved out to processes, one at a time, with AMD's IOMMU first so they run on the test machine (HW-21, HW-18)
 - The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
 - Wi-Fi: generic netlink and nl80211, the station layer, a virtual radio and an access point for CI, protected management frames, the regulatory domain, wpa_supplicant; then the card, with me at it (NET-30, NET-31, TEST-32, NET-32, NET-33, NET-34, HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
@@ -2764,8 +2764,8 @@ Next free id: HW-25
 
 - [ ] **HW-1 A Realtek RTL8125**: the test machine's own 2.5 GbE card (Linux's
   `r8169` drives it), under the same interface as virtio-net and the
-  e1000e (`netdev`), as a binary of its own through the driver
-  interface; QEMU does not emulate it, so it is tried on the machine
+  e1000e (`netdev`), as a process through its device node as the
+  e1000e; QEMU does not emulate it, so it is tried on the machine
   itself. The machine's Wi-Fi is HW-3.
   - *Done when*: on the test machine MyOS gets an address by DHCP
     through it and the network cases that need no second machine pass
@@ -2796,7 +2796,7 @@ Next free id: HW-25
 - [ ] **HW-8 SATA disks (AHCI)** and USB storage (the xHCI driver's bulk
   transfers and the mass-storage class, SCSI's few commands over it):
   NVMe is the only storage driver. Both under the block interface NVMe
-  is under, each a binary of its own through the driver interface.
+  is under, each a process through its device node.
   People's machines have SATA disks, and an ISO is written to a USB
   stick; `myos-install` writes NVMe disks only until this is there. (It
   does not read the stick: the image comes from the boot loader's
@@ -2823,15 +2823,12 @@ Next free id: HW-25
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
 
-- [ ] **HW-17 The first driver moved out: the e1000e**: it is already a
-  binary of its own behind the versioned interface, so it is the one
-  that shows what moving costs. The same source as a process, the
-  kernel's network stack on the other side of the interface.
-  - *Done when*: the `e1000e` scenario passes with the
-    driver in ring 3 and nothing of it in ring 0; a driver killed under
-    a running transfer is started again and the connection goes on; and
-    the cost is measured (a packet's time and the HTTP benchmarks over
-    the card, in ring 0 against ring 3) and written down.
+- [ ] **HW-21 AMD-Vi**: the AMD IOMMU found through ACPI's IVRS table,
+  each handed-out device in a domain of its own as with VT-d, so the
+  test machine can hand out devices.
+  - *Done when*: `userdriver` and `e1000e` pass under QEMU's
+    `-device amd-iommu` (today a machine without VT-d has no driver
+    process at all).
 - [ ] **HW-18 The other drivers moved out, one at a time**: virtio-net,
   NVMe, xHCI with the keyboards and mice, virtio's input devices, the
   PS/2 keyboard and mouse, and the display. Each is one change with its
@@ -2842,7 +2839,7 @@ Next free id: HW-25
   kernel. What must stay in the kernel is named with its reason (the
   serial port for the kernel's own messages, the timers and the
   interrupt controllers, PCI's enumeration).
-  - *Needs* HW-17. *Done when*: no device driver but those named is in
+  - *Done when*: no device driver but those named is in
     ring 0; the suite and every scenario pass; and the storage and
     network benchmarks are within what was decided, in numbers, when
     each driver's cost was measured.
@@ -2862,10 +2859,6 @@ Next free id: HW-25
   - *Done when*: NVMe, virtio-net, e1000e and xHCI pass with
     translation on and no pass-through entries, and the cost on the
     disk benchmarks is measured.
-- [ ] **HW-21 AMD-Vi**: the AMD IOMMU found through ACPI's IVRS table,
-  each handed-out device in a domain of its own as with VT-d, so the
-  test machine can hand out devices.
-  - *Done when*: `userdriver` passes under QEMU's `-device amd-iommu`.
 - [ ] **HW-22 A device reset when it is taken back**: a function-level
   reset, or the D3hot to D0 one, from a worker thread (both wait), so
   the device's own state is cleared too, not only its configuration.
@@ -2874,11 +2867,11 @@ Next free id: HW-25
   started before any disk is mounted, the root mounted through it.
   - *Done when*: a boot with NVMe driven from ring 3 mounts its root.
 - [ ] **HW-24 Drivers looked after**: DMA memory given back while the
-  driver runs (a free call), a starter that starts a dead driver again
-  (MINIX's reincarnation server), and PCIe access control against DMA
-  from one device to another.
-  - *Done when*: a killed driver is started again and its device works,
-    and freed DMA memory is no longer reachable by the device.
+  driver runs (a free call), and PCIe access control against DMA from
+  one device to another. (A dead driver is started again by the kernel
+  already.)
+  - *Done when*: freed DMA memory is no longer reachable by the device,
+    and one device cannot reach another's memory by DMA.
 - [ ] **HW-12 Several NVMe controllers, and namespaces past the first**:
   the driver takes the first controller it finds and its namespace 1.
   A second controller is left unused, with a warning (it would have
@@ -2899,21 +2892,6 @@ Next free id: HW-25
   or a live session keeps much more on the medium (PROG-11).
   - *Needs* HW-8. *Done when*: the ISO's image is mounted from the CD
     or stick it was started from, and `myos-install` copies from there.
-- [ ] **HW-4 virtio-net and NVMe as binaries of their own**: both are read
-  by the in-kernel tests (`tests/kernel/helpers.zig`: statistics, the
-  receive thread, the held doorbell), so the driver interface needs a
-  way to ask a driver for those first; NVMe also its per-CPU queues
-  and block completions.
-- [ ] **HW-5 The loader picks up every driver in the initrd**: rather than
-  `main.zig` naming each driver image, the loader enumerates the driver
-  images in the initrd (`drivers/*.elf`) and loads each one -- checking
-  its descriptor, the interface version and the W^X rules, and refusing
-  what does not fit -- so adding a driver is putting its image in the
-  folder and nothing more. The e1000e is the first; virtio-net, NVMe
-  and the RTL8125 join it as binaries of their own.
-- [ ] **HW-6 Driver frames named in backtraces**: a loaded driver's symbols
-  beside the kernel's (`src/kernel/debug/symbols.zig`), and the stack
-  frame check over driver binaries.
 - [ ] **HW-7 A restart seen coming back**: the `reboot` scenario ends the
   machine on the reset request (QEMU runs with `-no-reboot`); a scenario
   without it, with a marker file written before the restart and read

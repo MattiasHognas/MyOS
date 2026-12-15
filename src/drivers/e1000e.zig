@@ -2,8 +2,10 @@
 //! 82574L) and real machines have. It is written against the driver
 //! interface (`driver.zig`) and reaches nothing of the kernel but that:
 //! registers in a BAR0 of memory, a receive ring and a transmit ring of
-//! 16-byte legacy descriptors in the kernel's memory, and MSI-X
-//! interrupts (one vector, for the receive queue and for link changes).
+//! 16-byte legacy descriptors in memory for DMA, and MSI-X interrupts
+//! (one vector, for the receive queue and for link changes). It runs as
+//! a process (`e1000e_main.zig`, the interface's calls system calls,
+//! `driver_proc.zig`), never in the kernel's ring.
 //!
 //! Frames go through the two rings: buffers are posted for the device
 //! to fill (receive) and a frame is handed a descriptor to send
@@ -268,6 +270,11 @@ pub fn probe(api_: *const driver.Api, d: driver.Device, boot: driver.Boot) void 
     } else {
         _ = fail("no card slot");
     }
+}
+
+/// Whether the card was brought up and registered.
+pub fn isUp() bool {
+    return card != null;
 }
 
 /// Whether the cable is in.

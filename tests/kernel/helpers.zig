@@ -3228,6 +3228,73 @@ pub fn networkTcp() u32 {
     return 0;
 }
 
+/// A network card whose driver is a process: the driver killed in the
+/// middle of a TCP transfer with the host, started again by the kernel,
+/// and the connection going on to its end, every byte as sent (what was
+/// lost while no driver ran is sent again by TCP). Returns 0, or the
+/// number of the first failing check; 0 at once on a machine whose card
+/// has no driver in a process, or with no peer on the host.
+pub fn networkDriverRestart() u32 {
+    const programs = kernel_root.kernel.driver_programs;
+    const r = for (programs.all()) |*one| {
+        if (one.card != null) break one;
+    } else return 0;
+    var port_text: [16]u8 = undefined;
+    const text = fw_cfg.readFile("opt/myos/tcp_echo_port", &port_text) orelse return 0;
+    const port = std.fmt.parseInt(u16, std.mem.trim(u8, text, " \n"), 10) catch return 1;
+    if (!programs.waitCards(10_000)) return 2;
+    useQemuAddress();
+    const stack = kernel_root.kernel.net.stack;
+    const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
+    stack.tcp_config.time_wait = 200;
+    stack.tcp_config.fin_timeout = 2000;
+    defer stack.tcp_config = .{};
+    const pid = r.pid.load(.acquire);
+    const starts = r.starts.load(.acquire);
+    if (pid == 0) return 3;
+
+    const cn = stack.tcpConnect(host, port, 5000) catch return 10;
+    const total = 512 * 1024;
+    const kill_at = 128 * 1024;
+    var killed = false;
+    var sent: usize = 0;
+    var got: usize = 0;
+    const until = clock.nanos() + 60 * std.time.ns_per_s;
+    while (got < total) {
+        if (clock.nanos() > until) {
+            stack.tcpClose(cn);
+            return 11;
+        }
+        if (!killed and got >= kill_at) {
+            // Killed with frames in flight both ways.
+            if (process.signalPid(pid, 9) != .sent) return 12;
+            killed = true;
+        }
+        var progress = false;
+        if (sent < total) {
+            const want = @min(link_data.len, total - sent);
+            for (link_data[0..want], 0..) |*b, i| b.* = tcpPattern(sent + i);
+            const n = stack.tcpSend(cn, link_data[0..want]) catch return 13;
+            sent += n;
+            progress = n != 0;
+        }
+        var closed = false;
+        const n = stack.tcpRecv(cn, &link_data, &closed) catch return 14;
+        if (closed) return 15;
+        for (link_data[0..n], 0..) |b, i| if (b != tcpPattern(got + i)) return 16;
+        got += n;
+        if (n == 0 and !progress) timer.sleepTicks(1);
+    }
+    stack.tcpClose(cn);
+    if (!killed) return 17;
+    // Started again: another process, one start more, the card up.
+    if (r.starts.load(.acquire) <= starts) return 18;
+    const now = r.pid.load(.acquire);
+    if (now == 0 or now == pid) return 19;
+    if (!programs.waitCards(10_000)) return 20;
+    return 0;
+}
+
 /// The port of the host's echo server as the script gave it (text, for a
 /// program's argument); null if it started none.
 pub fn tcpEchoPort(buf: *[16]u8) ?[:0]const u8 {

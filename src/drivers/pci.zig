@@ -181,7 +181,8 @@ pub fn register(d: Driver) void {
     n_drivers += 1;
 }
 
-fn matches(m: Match, dev: Device) bool {
+/// Whether `dev` is one of what `m` names.
+pub fn matches(m: Match, dev: Device) bool {
     return switch (m) {
         .ids => |i| dev.vendor == i.vendor and std.mem.indexOfScalar(u16, i.ids, dev.device) != null,
         .class => |c| dev.class == c.class and dev.subclass == c.subclass and dev.progif == c.progif,

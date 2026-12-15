@@ -120,6 +120,8 @@ pub const kernel = struct {
     pub const timerfd = @import("kernel/timerfd.zig");
     pub const posix_timer = @import("kernel/posix_timer.zig");
     pub const pcidev = @import("kernel/pcidev.zig");
+    pub const pcinet = @import("kernel/pcinet.zig");
+    pub const driver_programs = @import("kernel/driver_programs.zig");
     pub const shm = @import("kernel/shm.zig");
     pub const readiness = @import("kernel/readiness.zig");
     pub const io = @import("kernel/io.zig");
@@ -221,19 +223,6 @@ const tmpfs = kernel.fs.tmpfs;
 const pci = drivers.pci;
 const nvme = drivers.nvme;
 const driver_impl = @import("kernel/driver_impl.zig");
-const driver_load = @import("kernel/driver_load.zig");
-const driver = @import("drivers/driver.zig");
-
-/// The entry point of the e1000e binary, set when the loader hands it back:
-/// the trampoline the PCI core calls for the card goes through here to reach
-/// the loaded image.
-var e1000e_entry: driver_load.Entry = undefined;
-
-/// The PCI core's probe for the e1000e card, which is a binary of its own:
-/// it calls the entry point the loader gave back.
-fn e1000e_probe(api: *const driver.Api, d: driver.Device, mach: driver.Boot) void {
-    e1000e_entry(api, d, mach);
-}
 const assert = kernel.debug.assert;
 const backtrace = kernel.debug.backtrace;
 const log_format = kernel.debug.log_format;
@@ -666,14 +655,6 @@ noinline fn initRest() void {
     pci.register(.{ .match = drivers.virtio_net.MATCH, .probe = drivers.virtio_net.probe });
     pci.register(.{ .match = drivers.virtio_input.MATCH, .probe = drivers.virtio_input.probe });
     pci.register(.{ .match = drivers.virtio_gpu.MATCH, .probe = drivers.virtio_gpu.probe });
-    // The e1000e is a binary of its own: the loader reads it from the
-    // initrd, maps and relocates it into the driver window, and the PCI core
-    // binds it through the trampoline above. A machine without that card
-    // simply does not bind it.
-    if (driver_load.load(initrd_image, "drivers/e1000e.elf")) |bin| {
-        e1000e_entry = bin.entry;
-        pci.register(.{ .match = bin.match, .probe = e1000e_probe });
-    } else |_| {}
     pci.register(.{ .match = .{ .class = .{ .class = 0x0c, .subclass = 0x03, .progif = 0x30 } }, .probe = drivers.xhci.probe });
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
     // A queue pair for each CPU the bootloader found (they are started later).
@@ -683,6 +664,11 @@ noinline fn initRest() void {
     // handed to a process (`/dev/bus/pci`), their DMA held by the IOMMU.
     drivers.iommu.init();
     kernel.pcidev.init();
+    // The driver programs of the initrd (`/usr/lib/myos/drivers`) and the
+    // devices each matches among those, the network cards made the
+    // kernel's before the stack takes its card; they run once `/dev` is
+    // there (below).
+    kernel.driver_programs.find(initrd_image);
     kernel.net.stack.start(); // card or no card: the loopback address
     if (kernel.net.netdev.first()) |dev0| {
         kernel.net.stack.init(dev0);
@@ -737,6 +723,9 @@ noinline fn initRest() void {
     // and the boot-protocol HID devices on it. The keyboard's characters
     // go to the terminal like the PS/2 keyboard's.
     if (drivers.xhci.isPresent()) drivers.hid.start();
+    // The drivers that are processes, each started with its device's node
+    // and started again whenever it ends.
+    kernel.driver_programs.start();
 }
 
 /// POSIX shared memory's place, `/dev/shm`: a filesystem in memory of its
