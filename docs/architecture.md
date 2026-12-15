@@ -684,7 +684,7 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net and Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as processes: below), virtio-input (likewise), xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net and Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as processes: below), virtio-input and xHCI with USB keyboards and mice (likewise), and NVMe (a queue pair per CPU,
 completions by interrupt that end the requests through their callbacks,
 commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,
@@ -728,14 +728,26 @@ network.
 
 The virtio keyboard, mouse and tablet are driven the same way, by
 `/usr/lib/myos/drivers/virtio_input` (`src/drivers/virtio_input_main.zig`),
-one process each. The event device is made at the first driver's attach
-from what the driver says the device is, and kept while drivers come
-and go (`src/kernel/pcinput.zig`); the driver puts the device's events
-in a ring of 256 in a page the two share and tells of them with one
-call for a batch, which the kernel gives to evdev on the driver's thread,
-stamped with the time of the device's interrupt. A driver that ends lets
-go of the keys it had down. The PS/2 keyboard and mouse stay in the
-kernel ([why](decisions.md#the-ps2-keyboard-and-mouse-stay-in-the-kernel)).
+one process each; and the xHCI USB controller with the boot-protocol
+keyboards and mice on it by `/usr/lib/myos/drivers/xhci`
+(`src/drivers/xhci_main.zig`, `xhci.zig`, `hid.zig`), one process for the
+controller and all its devices. An event device is made at the attach of
+a description its device has not had, from what the driver says the
+device is, and kept while drivers come and go: a driver started again
+attaches to the same ones (`src/kernel/pcinput.zig`). The driver puts
+each device's events in a ring of 256 in a page the two share and tells
+of them all with one call for a batch, which the kernel gives to evdev
+on the driver's thread, stamped with the time of the device's interrupt.
+A driver that ends lets go of the keys it had down. A USB keyboard's
+keys give the kernel's terminal its characters too, made in the kernel
+from the keys the driver reports (`src/kernel/input/console_keys.zig`),
+as the PS/2 keyboard's do; the virtio keyboard's do not. The boot waits
+up to 3 s for each such driver to say it has attached all it found. A
+USB controller no IOMMU covers is not driven, so a machine without an
+IOMMU has only its PS/2 keyboard; the boot log names each device left
+without a driver and says to enable the IOMMU in the firmware. The PS/2
+keyboard and mouse stay in the kernel
+([why](decisions.md#the-ps2-keyboard-and-mouse-stay-in-the-kernel)).
 
 **Device nodes.** A device is reached through a node of the tree, as on
 Linux: a name with a type (character or block) and a device number
@@ -799,8 +811,8 @@ report and reports values from its interrupt handler; the rules of
 what goes on to the open files and when are Linux's, in a file tested
 on the host (`evdev_core.zig`), and each open file has its own ring.
 The drivers: the PS/2 keyboard (which gives the terminal its characters
-besides) and mouse, virtio-input (a process, above), and the USB
-keyboard and mouse (`hid.zig`). Read: `src/kernel/input/evdev.zig`,
+besides) and mouse, virtio-input and the USB keyboard and mouse
+(`hid.zig`), the last two processes (above). Read: `src/kernel/input/evdev.zig`,
 [decisions](decisions.md#input-devices-are-evdev).
 
 **The display and a desktop session.** The screen is a KMS device

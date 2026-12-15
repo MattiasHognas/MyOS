@@ -62,13 +62,20 @@ What it drives:
 
 - **Disks**: NVMe only, and only the first controller.
 - **Network**: Intel e1000e and virtio-net cards, by cable, with an
-  address from DHCP. Only with an IOMMU (Intel's VT-d or AMD's AMD-Vi)
-  on in the firmware: each driver is a process, and a device is handed
-  to one only where an IOMMU holds its DMA. A virtual machine needs one
-  too (QEMU: `-device intel-iommu`), and virtio-net's DMA must go
-  through it (`disable-legacy=on,iommu_platform=on`), or the machine
-  has no network.
-- **Keyboards**: USB and PS/2.
+  address from DHCP.
+- **Keyboards and mice**: USB (through an xHCI controller) and PS/2.
+
+**Turn the IOMMU on in the firmware first.** Every driver but the
+disk's and the PS/2 keyboard's is a process, and a device is handed to
+one only where an IOMMU holds its DMA. The firmware's settings call it
+"IOMMU", "AMD-Vi", "VT-d", "Intel Virtualization Technology for
+Directed I/O" or "SVM/VT-d"; it is often off by default. With it off,
+the network card and the USB controller are left without drivers, so
+the machine has no network and no USB keyboard or mouse, and the boot
+log says so for each such device: `... is left without a driver: no
+IOMMU is on. Enable the IOMMU in the firmware settings ...`. A virtual
+machine needs one too (QEMU: `-device intel-iommu`), and virtio-net's
+DMA must go through it (`disable-legacy=on,iommu_platform=on`).
 
 It needs 1 GiB of memory at the least: the system's image is held in
 memory while it boots.

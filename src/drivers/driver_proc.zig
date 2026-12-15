@@ -25,9 +25,11 @@
 //! frames the driver receives are put in it and told of in batches,
 //! and frames the kernel put in are handed to the driver's `send` each
 //! time the driver comes to wait, after which it looks once at what it
-//! received (the driver's `poll`). An input device it registers is the
-//! kernel's event device for it, behind a page the two share: its events
-//! are put in and told of together each time the driver comes to wait.
+//! received (the driver's `poll`). Each input device it registers (up
+//! to `uapi.INPUT_DEVICES`) is an event device of the kernel's, behind a
+//! page the two share: the events of all of them are put in and told of
+//! together each time the driver comes to wait, and once the probe is
+//! done the kernel is told every device found is there (`INPUT_READY`).
 //! Freestanding: it makes its own system calls and imports nothing but
 //! the two files beside it.
 
@@ -43,6 +45,7 @@ const SYS_IOCTL = 16;
 const SYS_NANOSLEEP = 35;
 const SYS_SCHED_YIELD = 24;
 const SYS_EXIT_GROUP = 231;
+const SYS_CLOCK_GETTIME = 228;
 
 fn syscall6(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) u64 {
     return asm volatile ("syscall"
@@ -145,6 +148,7 @@ pub const api: driver.Api = .{
     .netdev_counters = &netdevCounters,
     .input_register = &inputRegister,
     .input_report = &inputReport,
+    .clock_ns = &clockNs,
 };
 
 fn pciBar(_: driver.Device, idx: u8) callconv(.c) u64 {
@@ -436,12 +440,13 @@ fn answerSoon() void {
     tellReceived();
 }
 
-// An input device: the kernel's input layer, the driver behind the
-// shared page.
+// Input devices: the kernel's input layer, the driver behind a shared
+// page for each.
 
-/// The shared page (null: no device registered), and the events put in
-/// and not yet told of (`INPUT_KICK`).
-var input: ?*uapi.InputHeader = null;
+/// The shared page of each device registered, and the events put in, in
+/// all of them, not yet told of (`INPUT_KICK`).
+var inputs: [uapi.INPUT_DEVICES]*uapi.InputHeader = undefined;
+var n_inputs: usize = 0;
 var input_untold: u32 = 0;
 
 /// What the input device did, counted from its start.
@@ -454,20 +459,21 @@ pub var input_stats: struct {
 } = .{};
 
 fn inputRegister(desc: *const driver.InputDescription) callconv(.c) ?*anyopaque {
-    if (input != null) return null; // one device
+    if (n_inputs == inputs.len) return null;
     var req: uapi.InputAttach = .{ .description = @intFromPtr(desc) };
     if (failed(syscall6(SYS_IOCTL, fd, uapi.INPUT_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
     const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared
     if (failed(at)) return null;
-    input = @ptrFromInt(at);
-    return @ptrCast(&input);
+    inputs[n_inputs] = @ptrFromInt(at);
+    n_inputs += 1;
+    return @ptrCast(inputs[n_inputs - 1]);
 }
 
 /// An event put in the ring for the kernel: told of the next time the
 /// driver waits (a packet's events go together), or now when the ring is
 /// full.
-fn inputReport(_: ?*anyopaque, typ: u16, code: u16, value: i32) callconv(.c) void {
-    const h = input orelse return;
+fn inputReport(dev: ?*anyopaque, typ: u16, code: u16, value: i32) callconv(.c) void {
+    const h: *uapi.InputHeader = @ptrCast(@alignCast(dev orelse return));
     const head = @atomicLoad(u32, &h.head, .monotonic);
     if (inputFull(h, head)) {
         tellInput();
@@ -492,6 +498,12 @@ fn tellInput() void {
     input_untold = 0;
     input_stats.kicks += 1;
     _ = syscall6(SYS_IOCTL, fd, uapi.INPUT_KICK, 0, 0, 0, 0);
+}
+
+fn clockNs() callconv(.c) u64 {
+    var ts: [2]i64 = .{ 0, 0 };
+    _ = syscall6(SYS_CLOCK_GETTIME, 1, @intFromPtr(&ts), 0, 0, 0, 0); // CLOCK_MONOTONIC
+    return @as(u64, @intCast(ts[0])) * 1_000_000_000 + @as(u64, @intCast(ts[1]));
 }
 
 /// What a driver program's entry does with the stack the kernel started
@@ -520,6 +532,10 @@ pub fn serve(
     };
     probe(&api, d, .{ .cpus = 1 });
     if (!is_up()) exit(if (unusable.*) uapi.DRIVER_UNUSABLE else 1);
+    // Every input device it found is attached: the kernel is told (a
+    // network card's driver is refused this, and nothing changes).
+    tellInput();
+    _ = syscall6(SYS_IOCTL, fd, uapi.INPUT_READY, 0, 0, 0, 0);
     run();
 }
 

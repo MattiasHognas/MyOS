@@ -18,6 +18,9 @@
 //! until all have come (`MYOS_INPUT_SEEN`); then how long the keys the
 //! host sends to the two keyboards take to reach it (`latency`).
 //!
+//! With `usb-latency`, for the `usb` scenario: the same for the USB
+//! keyboard alone, once `MYOS_USB_LATENCY` is printed (`usbLatency`).
+//!
 //! Exits with 0, or with the number of the first failing check.
 
 const std = @import("std");
@@ -193,6 +196,7 @@ const KEYBOARD = "AT Translated Set 2 keyboard";
 pub fn main() noreturn {
     const args = lib.argv();
     if (args.len > 1 and std.mem.eql(u8, std.mem.sliceTo(args[1], 0), "injected")) injected();
+    if (args.len > 1 and std.mem.eql(u8, std.mem.sliceTo(args[1], 0), "usb-latency")) usbLatency();
 
     const k = find(KEYBOARD) orelse lib.exit(1);
     // The node: Linux's numbers, root's alone as its devtmpfs makes it.
@@ -467,6 +471,41 @@ fn monoNanos() u64 {
     var ts: [2]i64 = undefined;
     _ = lib.syscall(Sys.clock_gettime, abi.CLOCK.MONOTONIC, @intFromPtr(&ts), 0);
     return @intCast(ts[0] * std.time.ns_per_s + ts[1]);
+}
+
+/// The `usb` scenario's latency: the USB keyboard open, then
+/// `MYOS_USB_LATENCY`, then the 20 presses and releases the host sends
+/// to it timed as `latency` times the others.
+fn usbLatency() noreturn {
+    const index = find("QEMU QEMU USB Keyboard") orelse lib.exit(150);
+    const fd = open(pathOf("/dev/input/event{d}", .{index}), O.RDONLY | O.NONBLOCK);
+    expect(!lib.isError(fd), 151);
+    var id: u32 = abi.CLOCK.MONOTONIC;
+    expect(ioctl(fd, EVIOCSCLOCKID, @intFromPtr(&id)) == 0, 152);
+    var out: [64]Event = undefined;
+    while (!lib.isError(readEvents(fd, &out))) {} // what came before
+    var times: [LATENCY_EVENTS]u64 = undefined;
+    var count: usize = 0;
+    var pfd: abi.PollFd = .{ .fd = @intCast(fd), .events = POLL.IN, .revents = 0 };
+    lib.write("MYOS_USB_LATENCY\n");
+    while (count < LATENCY_EVENTS) {
+        const n = lib.syscall(Sys.poll, @intFromPtr(&pfd), 1, 10_000);
+        if (lib.isError(n) or n == 0) break;
+        const got = readEvents(fd, &out);
+        const now = monoNanos();
+        if (lib.isError(got)) continue;
+        for (out[0 .. got / @sizeOf(Event)]) |e| {
+            if (e.type != EV_KEY or count == LATENCY_EVENTS) continue;
+            const stamp: u64 = @intCast(e.sec * std.time.ns_per_s + e.usec * std.time.ns_per_us);
+            times[count] = (now -| stamp) / std.time.ns_per_us;
+            count += 1;
+        }
+    }
+    const t = times[0..count];
+    expect(t.len == LATENCY_EVENTS, 153);
+    std.mem.sort(u64, t, {}, std.sort.asc(u64));
+    lib.print("evdev: latency of the USB keyboard: {d} events, least {d} us, median {d} us, most {d} us\n", .{ t.len, t[0], t[t.len / 2], t[t.len - 1] });
+    lib.exit(0);
 }
 
 /// How long a key takes from its interrupt to a program: each event's

@@ -24,6 +24,7 @@ const lock_order = @import("../kernel/sync/lock_order.zig");
 const netdev = @import("../kernel/net/netdev.zig");
 const evdev = @import("../kernel/input/evdev.zig");
 const pcinput = @import("../kernel/pcinput.zig");
+const clock = @import("../kernel/clock.zig");
 
 const log = std.log.scoped(.driver);
 
@@ -51,6 +52,7 @@ pub const api: driver.Api = .{
     .netdev_counters = &netdevCounters,
     .input_register = &inputRegister,
     .input_report = &inputReport,
+    .clock_ns = &clockNs,
 };
 
 fn pciBar(d: pci.Device, idx: u8) callconv(.c) u64 {
@@ -254,4 +256,8 @@ fn inputRegister(desc: *const driver.InputDescription) callconv(.c) ?*anyopaque 
 
 fn inputReport(dev: ?*anyopaque, typ: u16, code: u16, value: i32) callconv(.c) void {
     if (dev) |d| evdev.report(@ptrCast(@alignCast(d)), typ, code, value);
+}
+
+fn clockNs() callconv(.c) u64 {
+    return clock.nanos();
 }

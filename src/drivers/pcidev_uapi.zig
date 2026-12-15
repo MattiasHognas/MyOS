@@ -20,9 +20,9 @@
 //! - `ioctl(NET_ATTACH)`, `ioctl(NET_KICK)`, `ioctl(NET_LINK)`: for a
 //!   network card, the kernel's network stack on the other side of
 //!   memory the two share (below, "A network card");
-//! - `ioctl(INPUT_ATTACH)`, `ioctl(INPUT_KICK)`: for an input device, the
-//!   kernel's input layer on the other side of memory the two share
-//!   (below, "An input device");
+//! - `ioctl(INPUT_ATTACH)`, `ioctl(INPUT_KICK)`, `ioctl(INPUT_READY)`: for
+//!   the input devices a driver drives, the kernel's input layer on the
+//!   other side of memory the two share (below, "An input device");
 //! - `ioctl(BUS_MASTER)`: the device may answer to memory and do DMA;
 //! - `ioctl(CONFIG_READ)`: a word of its configuration space;
 //! - `ioctl(FAULTS)`: the IOMMU's faults for it since it was claimed;
@@ -276,26 +276,48 @@ pub fn netMustTell(head: u32, tail: u32) bool {
 // An input device whose driver is the process.
 //
 // The kernel's input layer is on the other side (`/dev/input/event<N>`):
-// the process attaches its device with `INPUT_ATTACH`, whose argument
-// points to what the device is (`driver.InputDescription`). The first
-// attach of a device's slot makes its event device; a driver started
-// again later attaches to the same one, so programs that have it open
-// keep it (and what it is must be what it was: `EINVAL` otherwise). The
-// attach makes the memory the two share, `mmap` at `INPUT_OFFSET`: a
-// header (`InputHeader`, one page) of two counters and `INPUT_SLOTS`
-// events.
+// the process attaches each device it drives with `INPUT_ATTACH`, whose
+// argument points to what the device is (`driver.InputDescription`):
+// one for a virtio keyboard, one for each keyboard and mouse behind a USB
+// controller, up to `INPUT_DEVICES`. An attach whose description is that
+// of an event device the slot already has, with no driver attached to it
+// now, takes that one: a driver started again finds its devices where
+// they were, and programs that have them open keep them. Any other
+// description makes a new event device, kept for as long as the kernel
+// runs. Each attach makes memory the two share, `mmap` at the offset it
+// gives (`INPUT_OFFSET` for the first of the claim, a page further for
+// each after it): a header (`InputHeader`, one page) of two counters and
+// `INPUT_SLOTS` events. `INPUT_READY` says the driver has attached every
+// device it found at its start: the boot waits for it.
 //
-// One ring, from the process to the kernel, kept as the network card's
-// are: the process writes the event at its counter, then the counter;
-// the kernel reads up to it and writes its own, which gives the slots
-// back. The process tells the kernel with `INPUT_KICK`, once for as
-// many as it put in; the kernel takes them all in then, on the process's
-// thread, copying each before it looks at it, and stamps them with the
-// time the device's last interrupt came (or the time of the kick, when
-// none came since the last).
+// One ring a device, from the process to the kernel, kept as the network
+// card's are: the process writes the event at its counter, then the
+// counter; the kernel reads up to it and writes its own, which gives the
+// slots back. The process tells the kernel with `INPUT_KICK`, once for
+// as many as it put in, in all its devices' rings; the kernel takes them
+// all in then, on the process's thread, copying each before it looks at
+// it, and stamps them with the time the device's last interrupt came (or
+// the time of the kick, when none came since the last).
 
-/// The `mmap` offset of the shared memory.
+/// The `mmap` offset of the shared memory of the claim's first attach;
+/// the `n`th's is `n` pages further (`inputOffset`).
 pub const INPUT_OFFSET: u64 = 10 << REGION_SHIFT;
+/// The most input devices one claim attaches: a USB controller's
+/// keyboards, mice and tablets on its root ports.
+pub const INPUT_DEVICES: u32 = 8;
+
+/// The `mmap` offset of the shared memory of the claim's attach `n`.
+pub fn inputOffset(n: u32) u64 {
+    return INPUT_OFFSET + @as(u64, n) * INPUT_SIZE;
+}
+
+/// Which attach of the claim the `mmap` offset `offset` names, or null.
+pub fn inputOfOffset(offset: u64) ?u32 {
+    if (offset < INPUT_OFFSET or (offset - INPUT_OFFSET) % INPUT_SIZE != 0) return null;
+    const n = (offset - INPUT_OFFSET) / INPUT_SIZE;
+    return if (n < INPUT_DEVICES) @intCast(n) else null;
+}
+
 /// Events in the ring: more than four times a virtio-input device's
 /// queue of 64, so a device's burst does not wait for the kernel.
 pub const INPUT_SLOTS: u32 = 256;
@@ -336,6 +358,7 @@ pub const InputAttach = extern struct {
 
 pub const INPUT_ATTACH = ioc(R | W, 10, @sizeOf(InputAttach));
 pub const INPUT_KICK = ioc(0, 11, 0);
+pub const INPUT_READY = ioc(0, 12, 0);
 
 /// How many events the kernel may take, the process's counter being
 /// `head` and its own `tail`: null when the two cannot be.

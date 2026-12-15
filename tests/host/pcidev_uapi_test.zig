@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const uapi = @import("pcidev_uapi");
-const driver = @import("driver");
+const driver = @import("hid").driver; // (the driver files are one module: hid.zig has the interface)
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 

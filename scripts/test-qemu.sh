@@ -215,7 +215,9 @@
 #          synced and unmounted and the network's lease given back before
 #          the firmware ends it (QEMU runs with -no-reboot, so a reset
 #          request ends the machine instead of restarting it)
-#   poweroff  the poweroff command ends the machine through ACPI's S5
+#   poweroff  the poweroff command ends the machine through ACPI's S5;
+#          booted with no IOMMU and a USB controller, whose boot log must
+#          say it is left without a driver and to turn the IOMMU on
 #   halt  the HALT command stops the CPU; the test kernel ends QEMU with
 #          a failure status, as the panic scenarios do
 #
@@ -1123,11 +1125,12 @@ qmp_event() {
 }
 
 # The usb scenario's host side: wait for the kernel to ask for keys (the
-# case prints its marker), then type a, b and c, click and move the
-# mouse, and move the tablet. The mouse's button and motion go to the
-# mouse (the first pointer device that takes them); the tablet's
-# absolute move goes to the tablet, which is the only device that takes
-# it.
+# case prints its marker), then move the tablet, type a, b and c, and
+# click and move the mouse. The tablet's absolute move goes to the
+# tablet, which is the only device that takes it; the mouse's button and
+# motion go to the mouse (the first pointer device that takes them). The
+# tablet first: its report is taken before the keys', which the case
+# waits for. Then, once /test/evdev asks, the keys it times.
 usb_watch() {
     local raw="$1" port="$2" tries=0
     while ((tries < 1200)) && ! grep -q MYOS_USB_KEYS "$raw" 2>/dev/null; do
@@ -1137,6 +1140,8 @@ usb_watch() {
     # If the kernel never asked for the keys, there is nothing to inject.
     grep -q MYOS_USB_KEYS "$raw" 2>/dev/null || return 0
     local k
+    qmp_event "$port" '[{"type":"abs","data":{"axis":"x","value":100}},{"type":"abs","data":{"axis":"y","value":50}}]'
+    sleep 0.2
     for k in a b c; do
         qmp_event "$port" "[{\"type\":\"key\",\"data\":{\"down\":true,\"key\":{\"type\":\"qcode\",\"data\":\"$k\"}}},{\"type\":\"key\",\"data\":{\"down\":false,\"key\":{\"type\":\"qcode\",\"data\":\"$k\"}}}]"
         sleep 0.2
@@ -1144,8 +1149,21 @@ usb_watch() {
     qmp_event "$port" '[{"type":"btn","data":{"down":true,"button":"left"}},{"type":"btn","data":{"down":false,"button":"left"}}]'
     sleep 0.2
     qmp_event "$port" '[{"type":"rel","data":{"axis":"x","value":5}},{"type":"rel","data":{"axis":"y","value":3}}]'
-    sleep 0.2
-    qmp_event "$port" '[{"type":"abs","data":{"axis":"x","value":100}},{"type":"abs","data":{"axis":"y","value":50}}]'
+    # Then the latency: 20 presses and releases of c, apart, once
+    # /test/evdev waits for them (its marker).
+    tries=0
+    while ((tries < 240)) && ! grep -q MYOS_USB_LATENCY "$raw" 2>/dev/null; do
+        sleep 0.25
+        tries=$((tries + 1))
+    done
+    grep -q MYOS_USB_LATENCY "$raw" 2>/dev/null || return 0
+    local i down
+    for ((i = 0; i < 20; i++)); do
+        for down in true false; do
+            qmp_event "$port" "[{\"type\":\"key\",\"data\":{\"down\":$down,\"key\":{\"type\":\"qcode\",\"data\":\"c\"}}}]"
+            sleep 0.03
+        done
+    done
 }
 
 # The input scenario's host side: wait for /test/evdev to have the
@@ -1451,7 +1469,7 @@ boot_scenario() {
             scenario_args+=(-device qemu-xhci -device usb-kbd -device usb-mouse -device usb-tablet
                 -qmp "tcp:127.0.0.1:$usb_qmp_port,server=on,wait=off"
                 -fw_cfg "name=opt/myos/cases,string=usb")
-            boot usb
+            boot usb "${MYOS_USB_CPU:-max}" "${MYOS_USB_CPUS:-1}"
             ;;
         # The input devices: the PS/2 keyboard and mouse every machine
         # has, a virtio keyboard and tablet bound to the display (`-vga
@@ -1676,6 +1694,14 @@ boot_scenario() {
             boot persist_reboot max 1 persist_read "" "$out/persist/disk.img"
             ;;
         install) boot_install ;;
+        # No IOMMU, and a USB controller besides: the controller and the
+        # network card are left without drivers, and the boot log says
+        # to turn the IOMMU on in the firmware.
+        poweroff)
+            iommu_device=()
+            scenario_args+=(-device qemu-xhci -device usb-kbd)
+            boot poweroff
+            ;;
         image)
             boot image max 1 image_first
             echo "$status" >"$out/image/first-status"
@@ -1990,11 +2016,19 @@ run_scenario() {
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             ;;
         usb)
-            # The usb case alone: the controller, the devices, and the
-            # host's keys and pointer events getting through.
+            # The usb case alone: the controller's driver, a process, the
+            # devices, and the host's keys and pointer events getting
+            # through (the tablet's report as the driver's line); the
+            # driver killed and started again, binding the same devices.
             expect_status 1
-            expect_line '^info\(xhci\): [0-9]+ ports, [0-9]+ slots$'
-            expect_line '^info\(hid\): 3 device\(s\) bound$'
+            expect_line '^info\(drivers\): xhci started for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+\)$'
+            expect_line '^xhci: [0-9]+ ports, [0-9]+ slots$'
+            expect_line '^xhci: 3 device\(s\) bound$'
+            expect_line '^xhci: slot [0-9]+: a report of [0-9]+ bytes from a HID device that is no keyboard or mouse$'
+            expect_line '^info\(drivers\): xhci started again for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+, start 2\)$'
+            expect_line '^  xHCI.s driver killed and started again \(start 2\)$'
+            expect_line '^evdev: latency of the USB keyboard: 40 events, '
+            if grep -q '^info(xhci)' "$log"; then fail "an xHCI driver in the kernel"; fi
             expect_line '^MYOS_USB_KEYS$'
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'
@@ -2318,6 +2352,7 @@ run_scenario() {
         poweroff)
             expect_status 0
             expect_line '^info\(syscall\): ending the machine$'
+            expect_line "^warning\\(drivers\\): [0-9a-f]{2}:[0-9a-f]{2}\\.[0-7] \\(xhci\\) is left without a driver: no IOMMU is on\\. Enable the IOMMU in the firmware settings \\(AMD-Vi or VT-d, often named \"IOMMU\" or \"SVM/VT-d\"\\)\$"
             ;;
         halt)
             # HALT stops the CPU for good; the test kernel ends QEMU with

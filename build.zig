@@ -249,6 +249,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(userProgram(b, "driver-e1000e", "src/drivers/e1000e_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-virtio_net", "src/drivers/virtio_net_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-virtio_input", "src/drivers/virtio_input_main.zig", 0x40_0000, user_target, .ReleaseSafe));
+    b.installArtifact(userProgram(b, "driver-xhci", "src/drivers/xhci_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     // User-mode test programs, packaged into the test initrd as /test/<name>.
     const user_lib = b.createModule(.{
         .root_source_file = b.path("tests/user/lib.zig"),
@@ -741,7 +742,6 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "raw_spinlock", "src/kernel/sync/raw_spinlock.zig" },
         .{ "lock_order", "src/kernel/sync/lock_order.zig" },
         .{ "pcidev_uapi", "src/drivers/pcidev_uapi.zig" },
-        .{ "driver", "src/drivers/driver.zig" },
         .{ "random_core", "src/kernel/random_core.zig" },
         .{ "meltdown_rule", "src/arch/x86_64/meltdown_rule.zig" },
         .{ "tsc_sync", "src/kernel/tsc_sync.zig" },
@@ -808,7 +808,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "lz4_fixtures", "tests/fixtures/lz4/fixtures.zig" },
         .{ "pat_core", "src/arch/x86_64/pat_core.zig" },
         .{ "evdev_core", "src/kernel/input/evdev_core.zig" },
-        .{ "keymap", "src/kernel/input/keymap.zig" },
+        .{ "console_keys", "src/kernel/input/console_keys.zig" },
+        .{ "hid", "src/drivers/hid.zig" },
         .{ "drm_kms", "src/kernel/drm/kms.zig" },
         .{ "virtio_gpu_cmd", "src/drivers/virtio_gpu_cmd.zig" },
         .{ "wifi", "src/net/wifi/wifi.zig" },
