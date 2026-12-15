@@ -561,6 +561,24 @@ pub fn close(f: *File) void {
     f.source.retire(freeFile);
 }
 
+/// `f` is taken back (`revoke.zig`, a seat manager's `myos_revoke`): no
+/// longer master if it was, the screen the console's again if DRM had it
+/// through it, and its readers woken (its calls are `ENODEV` from then
+/// on). Its framebuffers, buffers and handles stay until it is closed,
+/// as after `DROP_MASTER`, and so do its mappings of buffers.
+pub fn revoked(f: *File) void {
+    {
+        lock.lock();
+        defer lock.unlock();
+        if (master.closed(&f.opener)) updateScreen();
+    }
+    const held = f.ev_lock.acquire();
+    defer f.ev_lock.release(held);
+    f.version += 1;
+    _ = f.readers.endAll(0);
+    f.source.changed();
+}
+
 fn freeFile(s: *readiness.Source) void {
     const f: *File = @fieldParentPtr("source", s);
     heap.allocator.destroy(f);

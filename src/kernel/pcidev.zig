@@ -36,6 +36,13 @@
 //! own state, which only a reset of the function would clear, is not
 //! touched: no function-level reset is done yet.
 //!
+//! **Revoked.** The open file taken back (`revoke.zig`: whoever handed
+//! the descriptor on, by `myos_revoke`) stops the device at once, as its
+//! end does, while mappings of its registers may still be there: they
+//! touch a device that no longer decodes them, and a page of them not
+//! yet touched faults. Its header is written back and it can be claimed
+//! again when the last of them is unmapped.
+//!
 //! Nothing here sleeps but `read`: a claim is let go of from wherever its
 //! last holder goes, under a process's address-space lock too.
 
@@ -108,6 +115,16 @@ pub const Claim = struct {
     slot: *Slot,
     /// The open file and each mapping of the registers.
     refs: std.atomic.Value(u32) = .init(1),
+    /// The device stopped (`stop`): at the end, or once the open file
+    /// was revoked (`revoking`) and no `ioctl` that may start it again
+    /// is under way (`calls`).
+    stopped: std.atomic.Value(bool) = .init(false),
+    revoking: std.atomic.Value(bool) = .init(false),
+    calls: std.atomic.Value(u32) = .init(0),
+    /// The mappings of its registers, of those `refs` counts; and
+    /// whether the device was given back (`giveBack`).
+    maps: std.atomic.Value(u32) = .init(0),
+    given_back: std.atomic.Value(bool) = .init(false),
     /// The first 64 bytes of its configuration space, as before.
     saved: [16]u32 = undefined,
     bars: [6]Bar = @splat(.{}),
@@ -144,7 +161,15 @@ fn noPage(_: *const vfs.Node, _: u64) vfs.MapError!u64 {
 
 fn holdMap(n: *const vfs.Node, take: bool, _: bool) void {
     const c: *Claim = @ptrFromInt(n.ctx);
-    if (take) _ = c.refs.fetchAdd(1, .monotonic) else put(c);
+    if (take) {
+        _ = c.refs.fetchAdd(1, .monotonic);
+        _ = c.maps.fetchAdd(1, .seq_cst);
+        return;
+    }
+    // The last mapping of a revoked claim: the device is given back.
+    _ = c.maps.fetchSub(1, .seq_cst);
+    settle(c);
+    put(c);
 }
 
 /// The devices that can be handed out found, and the IOMMU's faults
@@ -224,15 +249,22 @@ fn put(c: *Claim) void {
     if (c.refs.fetchSub(1, .acq_rel) == 1) release(c);
 }
 
-/// The device taken back: nothing holds the claim any more.
+/// Nothing holds the claim any more: the device given back if it was
+/// not yet, the claim freed.
 fn release(c: *Claim) void {
+    giveBack(c);
+    c.source.retire(free);
+}
+
+/// The device taken back, once: stopped, its header as before the claim,
+/// free to be claimed again. When nothing holds the claim any more, or
+/// when it is revoked and no mapping of its registers is left: the open
+/// file it was revoked from need not be closed for that.
+fn giveBack(c: *Claim) void {
+    if (c.given_back.swap(true, .seq_cst)) return;
     const s = c.slot;
     const d = s.dev;
-    // Stopped: no messages, no DMA, no decoding.
-    msi.disableAll(d);
-    pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
-    iommu.detach(&c.domain, d);
-    for (c.dma[0..c.n_dma]) |m| memfd.release(m.mem);
+    stop(c);
     // The header as it was: the BARs and the rest first, the command
     // register last (its word holds the status, whose bits are cleared by
     // writing ones: the old status is not written back).
@@ -247,7 +279,47 @@ fn release(c: *Claim) void {
         s.claim = null;
     }
     log.info("{s} taken back", .{s.nodeName()});
-    c.source.retire(free);
+}
+
+/// The device stopped, once: no messages, no DMA, no decoding of its
+/// registers, its domain taken down and its DMA memory let go of. When
+/// the last holder goes (`release`), or at once when the open file is
+/// revoked (`revoked`).
+fn stop(c: *Claim) void {
+    if (c.stopped.swap(true, .seq_cst)) return;
+    const d = c.slot.dev;
+    msi.disableAll(d);
+    pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
+    iommu.detach(&c.domain, d);
+    for (c.dma[0..c.n_dma]) |m| memfd.release(m.mem);
+}
+
+/// The open file is taken back (`revoke.zig`): the device is stopped at
+/// once (or as an `ioctl` under way ends), not when its last holder
+/// goes. A mapping of its registers stays as a region whose pages touch
+/// nothing (the device decodes them no more) and whose pages not yet
+/// touched fault (`pageOf`); the device is given back when the last of
+/// them is unmapped, whether the open file is closed or not, and never
+/// before, so they never reach another driver's device. Its readers are
+/// woken.
+pub fn revoked(c: *Claim) void {
+    c.revoking.store(true, .seq_cst);
+    settle(c);
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    c.irq_on = false;
+    changedLocked(c);
+}
+
+/// What a revoked claim is due, looked at after each change it waits on
+/// (the revoke, an `ioctl` ending, a mapping going): stopped once no
+/// `ioctl` is under way, given back once no mapping is left either. Each
+/// change is made before this looks at the others, so the last of them
+/// sees all.
+fn settle(c: *Claim) void {
+    if (!c.revoking.load(.seq_cst) or c.calls.load(.seq_cst) != 0) return;
+    stop(c);
+    if (c.maps.load(.seq_cst) == 0) giveBack(c);
 }
 
 fn free(src: *readiness.Source) void {
@@ -257,9 +329,10 @@ fn free(src: *readiness.Source) void {
 
 /// The physical address of the page at `offset` of the device's
 /// registers, for a fault in a mapping of them (`user_memory.zig`); null
-/// past a BAR's end.
+/// past a BAR's end, and once the device is stopped (`revoked`).
 pub fn pageOf(ctx: u64, offset: u64) ?u64 {
     const c: *Claim = @ptrFromInt(ctx);
+    if (c.revoking.load(.seq_cst)) return null; // taken back: no more pages of it
     const index = offset >> uapi.REGION_SHIFT;
     if (index < 1 or index > 6) return null;
     const b = c.bars[index - 1];
@@ -327,6 +400,14 @@ fn msixTableIn(d: pci.Device, bar: u8, at: u64, len: u64) bool {
 
 /// `ioctl` on the device's descriptor.
 pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
+    // Counted in: a revoke meanwhile stops the device once the last call
+    // that may start it again is out (`revoked`).
+    _ = c.calls.fetchAdd(1, .seq_cst);
+    defer {
+        _ = c.calls.fetchSub(1, .seq_cst);
+        settle(c);
+    }
+    if (c.revoking.load(.seq_cst)) return err(.NODEV);
     const r: u32 = @truncate(request);
     return switch (r) {
         uapi.INFO => info(c, arg),

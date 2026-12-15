@@ -113,7 +113,8 @@ beginning:
   namespaces are the model).
 - **Rights on descriptors**: each entry of the descriptor table carries
   what may be done through it; `dup` and passing it to another process
-  can only narrow it (`process.zig`; Capsicum, Zircon's handles).
+  can only narrow it (`process.zig`; Capsicum, Zircon's handles), and
+  the giver can take the open file back from every copy (`revoke.zig`).
 - **The network as a grant**: binding, connecting and listening only as
   the grant allows, by port and address, from the first socket
   (`netgrant.zig`). It was cheap to build with the first socket and
@@ -125,8 +126,9 @@ by default must still hold what every program opens at startup.
 
 Profiles (a short declaration of a view, limits and the grant, applied
 to a program at `execve` from outside it) are built
-([below](#profiles-come-before-the-first-desktop)). Rights taken back from a running process are the
-target and not built. Besides profiles, a process narrows itself, or
+([below](#profiles-come-before-the-first-desktop)), and so are rights taken
+back from a running process
+([below](#rights-are-taken-back-through-the-open-file)). Besides profiles, a process narrows itself, or
 its launcher narrows itself before `execve`, with the calls of MyOS's
 own ([syscalls](syscalls.md)).
 
@@ -352,6 +354,89 @@ an end), and a read with `SO_PASSCRED` ends at it. Chosen over a
 message list for streams, which would cost every write a record
 whether anyone asks or not.
 
+### Rights are taken back through the open file
+
+Decided 2026-12-15 (`kernel/revoke.zig`). A right handed to a process
+is a descriptor, and every copy of it (`dup`, a child after `fork`,
+`execve`, one passed over a Unix-domain socket) is a descriptor on the
+same open file. So the open file is the handle the giver empties: once
+it is revoked, every one of those descriptors loses it at once, in
+every process, with nothing to find and nothing to visit.
+
+What others do:
+
+- **Linux's `EVIOCREVOKE`** (`evdev.c`, `evdev_revoke`): of one open
+  file of an input device, by any holder of it, for good. Its client
+  gets no more events and lets go of a grab; `read`, `write` and
+  `ioctl` are `ENODEV` (a reader waiting is woken with it), `poll` says
+  `EPOLLHUP | EPOLLERR` (and `EPOLLIN` while events are left). logind
+  and seatd revoke a compositor's input devices so at a seat switch.
+- **Linux's DRM master** (`drm_auth.c`): a right of one open file of a
+  card, not a revoke of it. `DRM_IOCTL_DROP_MASTER` by the master (its
+  opener, or a caller with `CAP_SYS_ADMIN`) leaves the file open and
+  usable; its mode-setting calls are then `EACCES` (`drm_ioctl_permit`
+  for `DRM_MASTER`), the rest go on, and `DRM_IOCTL_SET_MASTER` gives it
+  back. The buffers it mapped stay mapped. A seat manager drops master
+  on its own descriptor of the compositor's open file.
+- **The BSDs' `revoke(2)`**: of a path (a terminal, a character
+  device), by its owner or root: every descriptor open on that file, by
+  anyone, becomes dead; a read of a character device gives the end of
+  file, other calls fail, `close` works.
+
+What MyOS does:
+
+- **`myos_revoke(fd)`**, of any open file, needs the descriptor's
+  `revoke` right. Every descriptor starts with it, and as every right
+  it is only narrowed; a giver keeps it and hands on a copy without, so
+  the receiver cannot take the open file back from the giver. The
+  calls that go through a descriptor to its object (`read`, `write`,
+  `ioctl`, `mmap`, the socket calls and the rest) are `ENODEV` from then
+  on, Linux's answer for a device that went away; those that only
+  describe the descriptor (`fstat`, `fcntl`'s flags, `dup`, passing it
+  on, `/proc/self/fd`) and `close` still work. `poll` and `select` say
+  `POLLHUP | POLLERR`, `epoll` `EPOLLHUP | EPOLLERR` (with an edge for
+  edge-triggered watches), and a watch can still be added. A second
+  revoke is `ENODEV`. It is never undone.
+- **A call under way** ends. Each thread names the open file of the
+  call it is in (only compared, never followed); the revoke marks every
+  thread that names it and wakes it, its wait ends as for a signal, and
+  the call fails with `ENODEV` where it would have said `EINTR`. What it
+  had already moved stays moved. `poll`, `select` and `epoll` waiting on
+  the object are woken by its readiness source.
+- **A mapping already made stays**, and a new one through the
+  descriptor is refused (`ENODEV`). What a mapping shows is memory, not
+  the right that let it be made, and on Linux neither `EVIOCREVOKE`
+  (nothing to map) nor dropping DRM master takes one away. Chosen over
+  taking the pages out of every process that mapped through the open
+  file, which needs every mapping to know its open file and costs a
+  visit of every address space, for nothing the two Linux cases do. The
+  exception is a device handed to a process (below): there the
+  registers are the right.
+- **`EVIOCREVOKE` is this revoke**, as Linux's in every answer: by any
+  holder of the descriptor (as on Linux, without the `revoke` right),
+  `EINVAL` for an argument that is not 0, `ENODEV` the second time;
+  events left in the ring are still told by `poll` and never read.
+- **DRM master** is as Linux's, untouched: a right of the open file
+  that every copy shares, which `DROP_MASTER` and `SET_MASTER` move. A
+  DRM open file revoked outright (by a seat manager, with `myos_revoke`)
+  stops being master as at its `close`, and the console has the screen
+  again unless another file shows something.
+- **A PCI device handed to a process** (`kernel/pcidev.zig`) revoked is
+  stopped at once (its messages, DMA and decoding off, its IOMMU domain
+  taken down), not at the driver's last `close`. Its mapped registers
+  stay mapped but no longer reach the device, and a page of them not yet
+  touched faults; the device is given back, and can be claimed by
+  another driver, when the last of those mappings is unmapped, closed
+  or not. Chosen over taking the mappings out of the driver's address
+  space, which the rest of MyOS has no way to do yet.
+
+Compared to Linux: Linux revokes only an input device's open file;
+MyOS revokes any, and ends any call waiting on one. Revocation takes
+back the open file, not what the process may open by itself: a node it
+can open, it can open again, through `/proc/self/fd` too, by the usual
+permissions and its view. The BSDs revoke by path, every opener at once;
+here it is one grant, whoever holds copies of it.
+
 ### What belongs to a view, and what is the machine's
 
 - Abstract Unix-domain names belong to a view (2026-11-30): each view
@@ -449,7 +534,8 @@ it works is under "How a profile works" below. What was decided:
 - **A changed profile is for programs started after it** (2026-12-14):
   a running program keeps what it started with, so nothing changes
   under it in the middle of its work. Rights taken back from a running
-  process are their own mechanism.
+  process are their own mechanism
+  ([above](#rights-are-taken-back-through-the-open-file)).
 - **Only user 0 loads the table**, through one loader, at boot and on
   request (2026-12-14). A person can narrow their own programs when
   starting them and widen nothing.
@@ -1780,6 +1866,11 @@ what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
   configuration header written back as before the claim; then another
   process can claim it. A function-level reset of the device is not
   done yet, and starting the driver again is whoever started it.
+- **Taken from a running driver.** Whoever handed the descriptor on
+  revokes it (`myos_revoke`,
+  [above](#rights-are-taken-back-through-the-open-file)): the device is
+  stopped at once, and given back when the driver's last mapping of its
+  registers is gone, whether the driver closes the descriptor or not.
 - **The interface.** A driver written against the driver interface
   (`drivers/driver.zig`) runs on these calls unchanged
   (`drivers/driver_proc.zig`): `pci_bar` gives the BAR's offset,

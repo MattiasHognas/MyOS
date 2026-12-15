@@ -520,6 +520,14 @@ pub const Thread = struct {
     /// Written by the thread itself; read without a lock by the report.
     syscall_now: u64 = NO_SYSCALL,
     syscalls: u64 = 0,
+    /// The address of the open file the system call it is in goes
+    /// through (the last `syscall.getFile` not yet given back), compared
+    /// only, never followed; bit 0 set once it was taken back meanwhile
+    /// (`revoke.zig`), which ends the call's waits as a signal would
+    /// (`interrupted`). Changed atomically by the thread and by the one
+    /// that revokes (only while it names that file); 0 again as each
+    /// system call ends.
+    call_file: usize = 0,
     /// Signals given to a handler of this thread, where its program was
     /// (the address it will come back to) the last time, and how many
     /// times in a row that was the same address: a thread that is
@@ -1095,9 +1103,12 @@ pub fn dying() bool {
 /// or a signal it does not block has come for it, which it is to take on
 /// its way back to the program (`signal.zig`). Waits a program may be in
 /// for as long as it likes look at this; the system call then returns
-/// `EINTR` (and may be made again).
+/// `EINTR` (and may be made again). The open file the call goes through
+/// taken back ends them too (`revoke.zig`); the call then fails with
+/// `ENODEV` (`syscall.dispatch`).
 pub fn interrupted() bool {
-    return dying() or @import("signal.zig").pending(current());
+    const me = current();
+    return dying() or @atomicLoad(usize, &me.call_file, .seq_cst) & 1 != 0 or @import("signal.zig").pending(me);
 }
 
 /// Create a thread that runs `entry` and put it in the ready queue: `create`

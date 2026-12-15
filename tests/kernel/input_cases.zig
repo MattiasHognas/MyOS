@@ -16,7 +16,7 @@ const KEYBOARD = "AT Translated Set 2 keyboard";
 
 /// The PS/2 keyboard and mouse, as the kernel that is not the test kernel
 /// finds them when it starts its first program.
-fn ps2() void {
+pub fn ps2() void {
     drivers.ps2_mouse.init();
     drivers.ps2_keyboard.init();
 }

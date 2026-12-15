@@ -274,6 +274,7 @@ pub fn build(b: *std.Build) void {
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
+        "revoke",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -303,7 +304,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }));
         // The DRM uAPI the kernel has, its structures and numbers.
-        if (comptime std.mem.startsWith(u8, name, "drm")) exe.root_module.addImport("drm_uapi", b.createModule(.{
+        if (comptime std.mem.startsWith(u8, name, "drm") or std.mem.eql(u8, name, "revoke")) exe.root_module.addImport("drm_uapi", b.createModule(.{
             .root_source_file = b.path("src/kernel/drm/uapi.zig"),
             .target = user_target,
             .optimize = optimize,

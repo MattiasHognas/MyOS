@@ -42,6 +42,15 @@
 //! `dup`, `fcntl` for the descriptor's flags, `fchdir`, a path from it,
 //! `AT_EMPTY_PATH`, passing it over a socket, and its link in
 //! `/proc/self/fd`, through which an `open` opens the thing itself).
+//!
+//! ## Taken back
+//!
+//! An open file can be revoked (`revoke.zig`): since `dup`, `fork` and
+//! passing a descriptor over a socket all make descriptors on the same
+//! open file, every one of them loses it at once. The calls that go
+//! through a descriptor to its object no longer find it
+//! (`syscall.getFile`: `ENODEV`); those of `getFileAny`, and `close`,
+//! still do.
 
 const std = @import("std");
 const heap = @import("heap.zig");
@@ -132,6 +141,10 @@ pub const OpenFile = struct {
     /// Set once `flock` has been asked for on it: its locks are given up
     /// when it goes (`destroy`).
     locked: bool = false,
+    /// Taken back (`revoke.zig`): nothing more is done through any
+    /// descriptor of it, in any process. Set once, never cleared; read
+    /// and written atomically.
+    revoked: bool = false,
     /// The epoll watches on it (`epoll.zig`, under its registry lock):
     /// they end with it.
     epoll_watches: ?*epoll.Watch = null,
@@ -332,6 +345,11 @@ pub fn retain(of: *OpenFile) void {
 /// Give up a reference to `of`; frees it with the last one.
 pub fn unref(of: *OpenFile) void {
     if (@atomicRmw(u32, &of.refs, .Sub, 1, .acq_rel) == 1) destroy(of);
+}
+
+/// Whether `of` has been taken back (`revoke.zig`).
+pub fn isRevoked(of: *const OpenFile) bool {
+    return @atomicLoad(bool, &of.revoked, .seq_cst);
 }
 
 /// Whether `O_NONBLOCK` is set.

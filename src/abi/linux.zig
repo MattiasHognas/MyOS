@@ -465,6 +465,10 @@ pub const Sys = struct {
     /// at `execve` replaced whole by the `len` bytes at `table`; with both 0,
     /// the number of programs of the table loaded (`profiles.zig`).
     pub const myos_profiles = 1031;
+    /// `myos_revoke(fd)`: take back the open file of `fd` from every
+    /// descriptor on it, in every process (`revoke.zig`); needs the
+    /// descriptor's `revoke` right.
+    pub const myos_revoke = 1032;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;

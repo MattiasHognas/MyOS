@@ -609,6 +609,8 @@ Read: `src/kernel/vfs.zig`, `dirs.zig`, and for each part:
   own: `fs/subtree.zig`;
 - what a descriptor can refer to besides a file (the console, a pipe, a
   device): `src/kernel/open_file.zig`, `pipe.zig`;
+- an open file taken back from every descriptor on it, and the calls
+  waiting in it ended: `revoke.zig`;
 - `/proc`, `/sys` and `/sys/fs/cgroup`: `fs/proc.zig`, `fs/sysfs.zig`,
   what their files say `procfs.zig`, the shape of their paths and their
   handles `procfs_core.zig`;

@@ -1896,6 +1896,20 @@ fn rights() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Rights taken back from ring 3 (`revoke.zig`): an open file revoked
+/// in every copy, calls waiting in it ended, `EVIOCREVOKE` and DRM
+/// master as Linux has them; nothing left behind, DRM's state too.
+fn revoked() TestError!void {
+    input_cases.ps2(); // the keyboard it revokes, as the kernel finds it
+    _ = helpers.runProgram("/test/revoke"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/revoke") orelse return error.Failed;
+    if (code != 0) report("/test/revoke failed check", code);
+    try check(code == 0);
+    try expectChecks("DRM left behind", drm_cases.nothingOpen());
+    try expectFootprint(memory);
+}
+
 /// Views from ring 3, two copies at once; nothing left behind.
 fn views() TestError!void {
     _ = helpers.runProgram("/test/view"); // warm up: the heap may grow
@@ -6220,6 +6234,7 @@ fn runCases() noreturn {
         .{ .name = "a root of its own: chroot, pivot_root with Linux's rules and myos_view_move show a directory as /, in every call that takes or gives back a path; only narrowed (ring 3)", .func = viewMoves },
         .{ .name = "views and abstract Unix-domain names: reached only if bound in the same view or a narrower one, bound only if the view lists them, across threads, fork and execve (ring 3)", .func = viewAbstractNames },
         .{ .name = "rights on descriptors: each one stops what it is for, only narrowed, kept by dup, fork, execve and SCM_RIGHTS (ring 3)", .func = rights },
+        .{ .name = "rights taken back: an open file revoked in every copy, dup, fork and SCM_RIGHTS, a call waiting ended, EVIOCREVOKE and DRM master (ring 3)", .func = revoked },
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
         .{ .name = "credentials as Linux's: every way back to user 0 refused, filesystem IDs, each thread's own, who may signal whom, 65536 groups (ring 3)", .func = credentials },
         .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
