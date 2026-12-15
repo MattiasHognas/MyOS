@@ -1195,8 +1195,13 @@ package
 - **Which packages.** `tools/archive/names.txt` names what `apt` is
   asked for: `curl`, `ca-certificates`, `man-db`, `python3-minimal`,
   `openssh-client`, `vim-tiny`, `sudo`, `dbus-daemon`, `dbus-tests`,
-  `libglib2.0-0t64`, `openssh-server`, `git`, `libdrm-tests` and
-  `udev`. `tools/archive/packages.list` is what those need beyond the
+  `libglib2.0-0t64`, `openssh-server`, `git`, `libdrm-tests`, `udev`,
+  and the first desktop's `sway`, `foot`, `seatd`, `wayland-utils`,
+  `wlr-randr`, `grim`, `wtype` and `evtest`. The desktop's bring Mesa's
+  drivers and LLVM (`mesa-libgallium`, `libllvm19`, `libz3-4`, some
+  42 MiB of the 55.5 MiB its 92 packages are), since wlroots links EGL
+  and GBM; rendering with pixman loads none of them.
+  `tools/archive/packages.list` is what those need beyond the
   seed's packages, themselves included: made, never edited, by
   `tools/userland-list --needed-by`, which follows `Depends` and
   `Pre-Depends` through the index (not `Recommends`: the scenario
@@ -1259,8 +1264,9 @@ package
   seed's absence asks for. `MYOS_ARCHIVE=<tar>` names another, and
   `tools/archive/make.sh zig-out/archive` makes the real one on any
   host.
-- **Its size** (the archive `95e74693c270`, pinned 2026-12-14):
-  `archive.tar` is 72.2 MiB (75,683,840 bytes), 97 packages and two
+- **Its size** (as `tools/archive/make.sh` makes it from the list of
+  2026-12-15): `archive.tar` is 127.8 MiB (134,031,360 bytes), 189
+  packages (187 of `packages.list` and the 2 of `updates.list`) and two
   indexes.
 
 ### Debian from the prompt

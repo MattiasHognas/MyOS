@@ -6,7 +6,10 @@
 # with a service, which brings systemd) and git (one with many files)
 # since 2026-12-13. libdrm-tests (libdrm's own modetest and drmdevice, the
 # scenario `modetest`) since 2026-12-14. udev (its `udevadm info` of the
-# display's card, in the same scenario) since 2026-12-14.
+# display's card, in the same scenario) since 2026-12-14. sway, foot,
+# seatd, wayland-utils, wlr-randr, grim, wtype and evtest (the first
+# desktop's packages, which `userland` installs and runs without a
+# display) since 2026-12-15.
 curl
 ca-certificates
 man-db
@@ -21,3 +24,11 @@ openssh-server
 git
 libdrm-tests
 udev
+sway
+foot
+seatd
+wayland-utils
+wlr-randr
+grim
+wtype
+evtest

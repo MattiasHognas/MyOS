@@ -1986,7 +1986,15 @@ Recommended packages are not installed.
 `python3-minimal`, `openssh-client`, `vim-tiny`; `sudo`, `dbus-daemon`,
 `dbus-tests`, `libglib2.0-0t64` (2026-12-10); `openssh-server`, `git`
 and a newer `libc6` from a later snapshot of trixie (2026-12-13);
-`libdrm-tests` and `udev` (2026-12-14); each with what it needs.
+`libdrm-tests` and `udev` (2026-12-14); `sway`, `foot`, `seatd`,
+`wayland-utils`, `wlr-randr`, `grim`, `wtype` and `evtest`, the first
+desktop's (2026-12-15: 92 packages, 55.5 MiB, among them Mesa's
+drivers and LLVM, which come with the EGL and GBM wlroots links and
+which rendering with pixman does not load);
+each with what it needs. Not approved: `libinput-tools` (it needs GTK 3,
+Python and D-Bus, 87 packages more), `labwc`, `weston`,
+`dbus-user-session`, `systemd-sysv`, `libpam-systemd`, and anything only
+recommended.
 
 ## Versions
 

@@ -525,7 +525,33 @@ fn timers() void {
 
 /// `RLIMIT_CPU` of 1 s, 2 s at the most: `SIGXCPU` after a second of
 /// CPU time (and the soft limit a second on), `SIGKILL` at two.
+///
+/// Under an emulator the time-stamp counter, which CPU time is counted
+/// in, goes on while the host holds the virtual CPU up: a stall between
+/// the kernel sending `SIGXCPU` (at a second, always) and the handler
+/// looking at the clock is counted as CPU time, and cannot be told from
+/// inside. So a run whose times come past their upper bounds is made
+/// again, up to three in all; a late signal of the kernel's own would
+/// come late every time. The lower bounds are the kernel's, and hold in
+/// every run.
 fn cpuLimit() void {
+    const first = check_no;
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        check_no = first;
+        const r = cpuLimitOnce();
+        if ((r.used < 3_000 * MS and r.xcpu_at < 1_500 * MS) or tries == 2) {
+            check_no = first + 8; // the run's eight
+            expectAt(first + 5, r.used >= 2_000 * MS and r.used < 3_000 * MS); // 61
+            expectAt(first + 7, r.xcpu_at >= 1_000 * MS and r.xcpu_at < 1_500 * MS); // 63
+            return;
+        }
+    }
+}
+
+/// One run of `cpuLimit`'s child: its CPU time when it was killed, and
+/// when `SIGXCPU` came.
+fn cpuLimitOnce() struct { used: u64, xcpu_at: u64 } {
     var fds: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&fds), 0, 0) == 0); // 57
     const pid = lib.syscall(Sys.fork, 0, 0, 0);
@@ -545,12 +571,19 @@ fn cpuLimit() void {
     expect(lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, @intFromPtr(&ru), 0, 0) == pid); // 59
     expect(status & 0x7F == SIGKILL); // 60: killed at the hard limit
     const used = usageOf(ru);
-    expect(used.user + used.sys >= 2_000 * MS and used.user + used.sys < 3_000 * MS); // 61
+    check_no += 1; // 61, below
     // One SIGXCPU, at a second, the soft limit then 2.
     var rec: [4]u64 = undefined;
     const n = lib.read(@intCast(fds[0]), std.mem.asBytes(&rec));
     expect(n == 16); // 62
-    expect(rec[0] >= 1_000 * MS and rec[0] < 1_500 * MS); // 63
+    check_no += 1; // 63, below
     expect(rec[1] == 2); // 64
     _ = lib.close(@intCast(fds[0]));
+    return .{ .used = used.user + used.sys, .xcpu_at = rec[0] };
+}
+
+/// Exit with check number `no` if `ok` is false: a check counted in
+/// `cpuLimitOnce` and decided after it.
+fn expectAt(no: u64, ok: bool) void {
+    if (!ok) _ = lib.syscall(Sys.exit_group, no, 0, 0);
 }

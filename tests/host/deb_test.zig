@@ -488,8 +488,8 @@ test "the archive apt is served in CI: its list holds what its names need beyond
         asked += 1;
     }
     try expect(asked != 0 and listed.count() >= asked);
-    // (30 MiB when it was made, 2026-12-09: CI keeps and restores it.)
-    try expect(bytes < 64 << 20);
+    // (106 MiB with the first desktop's packages: CI keeps and restores it.)
+    try expect(bytes < 160 << 20);
 }
 
 test "the archive's newer versions: each a package of the seed's, at another version, of a later snapshot" {

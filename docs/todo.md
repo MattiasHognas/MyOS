@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - What a desktop's programs meet: POSIX timers, and a sleep of some milliseconds as punctual as a short one (PROG-51, MEM-25)
-- A first desktop, without a GPU, as user 0: sway with a terminal in it, which is also what the tests use (DESK-4, DESK-23, DESK-5, DESK-6)
+- A first desktop, without a GPU, as user 0: sway with a terminal in it, which is also what the tests use (DESK-4, DESK-23, DESK-6)
 - The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, HW-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
 - Wi-Fi (HW-3)
@@ -3155,31 +3155,26 @@ them, and a graphical terminal runs.
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
     in while it runs is seen.
-- [ ] **DESK-23 evtest and libinput on the event devices**, unmodified: the
-  kernel side is there (`kernel/input/`,
+- [ ] **DESK-23 evtest and the compositor on the event devices**,
+  unmodified: the kernel side is there (`kernel/input/`,
   [decisions](decisions.md#input-devices-are-evdev)). What
   is left is running Debian's own programs on it: `evtest` from the
   tree `apt` installs, on the `input` scenario's devices (PS/2, virtio,
-  and the `usb` scenario's), and `libinput debug-events`, which takes
+  and the `usb` scenario's), and the compositor's libinput, which takes
   only devices udev has tagged (`ID_INPUT`, `ID_INPUT_KEYBOARD` and the
   like), so it waits for the seat's choice between `udevd` and
-  `libudev-zero`.
-  - *Needs* PROG-1, DESK-4. *Done when*: `evtest` and
-    `libinput debug-events`, unmodified, show the keys and movements
-    QEMU's monitor injects, the USB keyboard's and mouse's too.
-- [ ] **DESK-5 Debian's graphical packages**: the list the desktop needs
-  (wlroots, sway or labwc, River, foot, fontconfig and fonts, and what
-  they depend on), installed with `apt` (PROG-1) on a running MyOS and
-  pinned for CI as the seed is (`tools/seed/`); it becomes the desktop ISO's
-  seed (PROG-11). What any of their install scripts needs of the kernel
-  is fixed here.
-  - *Needs* PROG-1. *Done when*: `apt install` of the list ends well
-    in QEMU, `dpkg --audit` finds nothing, and `foot --version` and
-    `sway --version` run.
-- [ ] **DESK-6 sway or labwc running** with foot in it, on the KMS core and
-  evdev, rendering with pixman. Tested by a scripted Wayland client and
-  `screendump`.
-  - *Needs* DESK-4, DESK-5. *Done when*: in QEMU the compositor comes
+  `libudev-zero`. Not `libinput debug-events`: `libinput-tools` needs
+  GTK 3, Python and D-Bus (87 packages), and is not approved.
+  - *Needs* PROG-1, DESK-4. *Done when*: `evtest`, unmodified, shows
+    the keys and movements QEMU's monitor injects, the USB keyboard's
+    and mouse's too, and keys typed through them arrive in a terminal
+    under the compositor (DESK-6).
+- [ ] **DESK-6 sway running** with foot in it, on the KMS core and
+  evdev, rendering with pixman: started with `WLR_RENDERER=pixman`,
+  `LIBSEAT_BACKEND=seatd` (Debian's `seatd` running), `XDG_RUNTIME_DIR`
+  set, and sway's own `/etc/sway/config`. Tested by a scripted Wayland
+  client and `screendump`.
+  - *Needs* DESK-4. *Done when*: in QEMU the compositor comes
     up, foot opens in it, text typed through the injected keyboard
     shows in the screen dump as the reference has it, and a second
     window can be opened, moved to and closed.

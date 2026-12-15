@@ -88,7 +88,7 @@ leaves out):
 | Scenario | What happens | What the script checks |
 | --- | --- | --- |
 | `seed` | Three boots of the image with Debian's first tree beside it and an empty state volume: the seed is unpacked into `/var/lib/myos/userlands/debian` and laid over the tree, and `session-seed.txt` is typed in Debian's `dash`; then a boot without the command line's words (MyOS's own prompt, the tree at its place); then one into the linked tree | Exit code 1 in all three; the unpacking said and the seed's memory given back; `dpkg`, `dash` and `bash` at work, a setuid program's mode, the mounts; the stack peak under its limit; `fsck-myfs` clean |
-| `userland` | `userland install debian` and `userland remove debian` at MyOS's prompt and under Debian, against an archive the host serves: with three tiny packages, then with the seed's 69 packages made into `.deb` files again, then (with the pinned archive) Debian's own `apt` installing and running real programs | Exit code 1 in every boot; each refusal, fetch, cut-off, removal and restart as listed [below](#the-debian-scenarios); the stack peak under its limit; `fsck-myfs` clean |
+| `userland` | `userland install debian` and `userland remove debian` at MyOS's prompt and under Debian, against an archive the host serves: with three tiny packages, then with the seed's 69 packages made into `.deb` files again, then (with the pinned archive) Debian's own `apt` installing and running real programs, the first desktop's packages among them | Exit code 1 in every boot; each refusal, fetch, cut-off, removal and restart as listed [below](#the-debian-scenarios); the stack peak under its limit; `fsck-myfs` clean |
 | `modetest` | libdrm's own programs on the display: the seed unpacked, `apt` installs `libdrm-tests` and `udev` from the served archive, and `session-modetest.txt` runs `drmdevice`, `udevadm info`, `modetest` listing the device, setting a mode and flipping pages, then a panic forced over the picture | Exit code 3 (the panic); the programs' output; QEMU's pictures of the screen held pixel for pixel to libdrm's patterns by `tools/screen-check`, and the panic's text read off the last one |
 | `apt` | Run only when named: Debian's `dpkg` and `apt` on the seed's tree against Debian's own archive on the network (`session-apt-seed.txt`, `session-apt.txt`, `session-apt-reboot.txt`) | Exit code 1 in all three boots; every step's exit status 0, the installed programs run, and all of it there after a restart |
 | `debian` | Run only when named: Debian installed from MyOS's prompt as a person does it, from `snapshot.debian.org`, then booted (`session-debian-install.txt`, `session-debian.txt`) | Exit code 1 in both boots; 69 packages fetched and set up, the userland laid over the tree, `apt-get install` of a package that runs |
@@ -165,10 +165,17 @@ snapshot archive does. Its boots:
    With the archive (`session-userland-apt.txt`): an `InRelease` with one
    letter changed refused as not signed; the packages of
    `tools/archive/names.txt` installed, each served once and no other
-   asked for; `curl`, `python3`, `ssh`, `vi`, `man` and the certificate
-   bundle at work; `curl` held to a profile in `/etc/myos/profiles` (the
-   host's port and the "command" profile's files, as user 0), then to
-   another port only, while `apt` reinstalls it; `su` and `sudo` with a password typed on a
+   asked for, with the time it took and the volume's use shown; `curl`,
+   `python3`, `ssh`, `vi`, `man` and the certificate bundle at work;
+   `curl` held to a profile in `/etc/myos/profiles` (the host's port and
+   the "command" profile's files, as user 0), then to another port only,
+   while `apt` reinstalls it; the first desktop's packages: `foot`,
+   `sway`, `seatd` and `evtest` say their versions, `grim`,
+   `wayland-info` and `wtype` their usage, `wlr-randr` that there is no
+   compositor, every library `sway` links found and none of Mesa's
+   drivers or LLVM among them, and what their scripts made (fontconfig's
+   fonts, shared-mime-info's and gdk-pixbuf's caches, seatd's run-level
+   links) there; `su` and `sudo` with a password typed on a
    pseudo-terminal; D-Bus's own `test-dbus-daemon` and
    `test-uid-permissions`; GLib's watch of a child through a pidfd;
    `sshd` started and asked for its key by `ssh-keyscan` (its host keys
