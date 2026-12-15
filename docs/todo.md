@@ -26,7 +26,7 @@ needed*.
 - Profiles, before the desktop, and the rule they settle (VIEW-1, VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
-- A second desktop: niri, drawn through Mesa on the CPU (DESK-34)
+- A second desktop: niri, drawn through Mesa on the CPU (DESK-31, DESK-34)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What other ordinary programs meet: a pipe as large as Linux's, more processes, threads under `/proc`, and three programs that wait for ever (IO-25, MEM-23, PROG-54, PROG-53, PROG-52)
 - Rights taken back from a running process (VIEW-2)
@@ -3197,17 +3197,31 @@ them, and a graphical terminal runs.
     up, foot opens in it, text typed through the injected keyboard
     shows in the screen dump as the reference has it, and a second
     window can be opened, moved to and closed.
-- [ ] **DESK-34 niri running**, unmodified, as the second desktop: it
-  draws through OpenGL ES, so it needs what sway and labwc do and Mesa
-  with GBM and EGL under it, on the CPU's renderer first (llvmpipe).
-  Find out first what its display code asks of the kernel beyond dumb
-  buffers (GEM handles, `dma-buf`, a render node), and where niri comes
-  from: Debian's archive if it has a usable one, else built from its
-  source in CI.
-  - *Needs* DESK-6. *Done when*: in QEMU niri comes up, a terminal
-    opens in it, text typed through the injected keyboard shows in the
-    screen dump, and a second window scrolls into view beside the
-    first.
+- [ ] **DESK-34 niri running**, as the second desktop. Found by
+  reading niri 26.04, Smithay and Mesa 25.0.7 (2026-12-15):
+  - niri is in no Debian release, and is built from its source in a
+    `debian:trixie` container (trixie's Rust 1.85 builds it;
+    `cargo build --release --locked --no-default-features` leaves out
+    D-Bus, systemd and PipeWire; 21 MB stripped). Every library it
+    loads is in the archive already.
+  - It draws through OpenGL ES only, and refuses a software renderer
+    (`src/backend/tty.rs`, "software EGL renderers are skipped"; since
+    25.11, no switch). On a display with no GPU driver Mesa has only
+    its software one (llvmpipe through `kms_swrast`), so niri as it is
+    comes up with no output there. To decide: that check taken out in
+    the build (one line; the rest of that path works), niri inside
+    sway (its windowed backend has no such check), or after the GPU's
+    3D side (DESK-16), when it runs as it is.
+  - Of the kernel, beyond what sway needs: a dumb buffer given out as
+    a `dma-buf` (DESK-31: `PRIME_HANDLE_TO_FD`, `lseek` to the end of
+    that descriptor giving the size, `PRIME_FD_TO_HANDLE` giving the
+    same handle back). No render node, no sync files.
+  - It needs `XDG_RUNTIME_DIR`, the seat, udev and libinput as sway
+    does, and writes its own configuration when there is none.
+  - *Needs* DESK-6, DESK-31. *Done when*: in QEMU niri comes up, a
+    terminal opens in it, text typed through the injected keyboard
+    shows in the screen dump, and a second window scrolls into view
+    beside the first.
 - [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
   - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
     (GTK3 on X11) show and take keys under the compositor, in a screen
@@ -3294,7 +3308,8 @@ them, and a graphical terminal runs.
     while one waits.
 - [ ] **DESK-31 `dma-buf` export, PRIME**: a dumb buffer given out as a
   `dma-buf` descriptor (`PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE`,
-  `DRM_CAP_PRIME`, `mmap` of the descriptor, `DMA_BUF_IOCTL_SYNC`), the
+  `DRM_CAP_PRIME`, `lseek` to its end giving its size, which Mesa asks,
+  `mmap` of the descriptor, `DMA_BUF_IOCTL_SYNC`), the
   same buffer behind every handle and descriptor of it, and GEM's
   `FLINK`/`OPEN` left out as Linux's newer drivers leave them. Today
   PRIME is `ENOSYS`, as a Linux driver without it.
