@@ -51,6 +51,7 @@ The suites:
 | `hpet_off` | The suite on a machine without an HPET (`-machine q35,hpet=off`): the TSC's rate from CPUID or measured against the ACPI PM timer | As `tests`, and `no HPET; the clocks go without it` |
 | `e1000e` | The network cases through the e1000e card (QEMU's 82574L), whose driver is loaded as a binary of its own from the initrd: ARP, a ping of the gateway, 300 KiB of TCP with the host | Exit code 0, `MYOS_TEST_PASS`, nothing failing, and the boot log naming the driver it loaded, the card and its link |
 | `usb` | The usb case alone, with an xHCI controller, a USB keyboard, mouse and tablet: the devices are enumerated and bound, and the host injects keys and pointer events through QMP once the kernel prints `MYOS_USB_KEYS` | Exit code 0, the ports, slots and three devices bound, `MYOS_TEST_SUMMARY passed=1 failed=0`, the stack peak under its limit |
+| `userdriver` | The driver cases with QEMU's `edu` device behind Intel's IOMMU (`-device intel-iommu,intremap=on`, `-machine q35,kernel-irqchip=split`): `/test/pcidev` drives it from ring 3, its interrupt, DMA, two DMAs outside its memory, a driver killed while its DMA runs | Exit code 0, the unit and the device found, translation turned on, the two faults logged (a write, and a read of `0xf000000`), the device taken back, `MYOS_TEST_SUMMARY passed=2 failed=0`, no case skipped, the stack peak reported |
 | `input` | The input cases, with a virtio keyboard and tablet bound to the display beside the PS/2 devices: `/test/evdev`, then `/test/evdev injected`, which reads what the host injects through QMP from each of the four event devices | Exit code 0, the four devices registered, `MYOS_INPUT_INJECT`, the tablet's move read, `MYOS_INPUT_SEEN`, `MYOS_TEST_SUMMARY passed=2 failed=0` |
 
 Boots that are meant to end badly:
@@ -933,6 +934,7 @@ The terminal, the network and devices:
 | `dotnetdiag` | The .NET runtime's diagnostics port, spoken to as `dotnet-counters` does |
 | `evdev` | Input devices through `/dev/input/event<n>`, as libevdev and libinput use them |
 | `drm`, `drm_atomic`, `drm_prime` | The display through Linux's DRM uAPI as `modetest` and a compositor use it, with the pixels checked on the screen; atomic commits, every property and error; PRIME as wlroots uses it, a dumb buffer out as a `dma-buf` from one file and in as a handle in the master's, shown, and every error |
+| `pcidev` | A driver that runs as a process, written against the driver interface, for QEMU's `edu` device (the `userdriver` scenario): the device claimed once, its registers, its interrupt read and polled, DMA both ways by the bus addresses the kernel gave, a write past its memory and a read of an address never given stopped by the IOMMU and told as faults, the device given back, claimed by a child that is killed with a DMA running, and working when claimed again. With `none`, in every suite: a node of a device that cannot be handed out is `ENXIO` |
 
 The in-kernel side of the entry tests is a pair of probes in
 `tests/kernel/helpers.zig` (`installProbes`): they wrap the syscall handler

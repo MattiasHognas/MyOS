@@ -1,0 +1,265 @@
+//! `/test/pcidev`: a driver that runs as a process, for QEMU's `edu`
+//! device, written against the driver interface (`drivers/driver.zig`)
+//! with system calls behind it (`drivers/driver_proc.zig`).
+//!
+//! `/test/pcidev none`: a node of a device that cannot be handed out
+//! (made with `mknod`) is `ENXIO` to open; with no IOMMU that is every
+//! one. Run in every suite.
+//!
+//! `/test/pcidev <node>`: the `userdriver` scenario's, with the `edu`
+//! device behind an IOMMU. The driver claims the device, and a second
+//! open is `EBUSY`; what it is (`INFO`) and its registers mapped: its
+//! identity, its liveness register; its interrupt as events: a
+//! factorial the device raises an interrupt for when done, read through
+//! `wait_while`, and `poll` on the descriptor before it is read; DMA:
+//! a page written to the device and read back into another, by bus
+//! addresses the kernel gave, each ending in an interrupt; the IOMMU: a
+//! write by the device just past its memory and a read from an address
+//! it was never given, each stopped and told as a fault (where, which
+//! kind), the pages it does have unchanged. Then the device given back
+//! (`munmap`, `close`) and claimed by a child, which starts a DMA and is
+//! killed with it running; the device claimed again after, its bus
+//! mastering off as a new claim has it, and working: a factorial with
+//! its interrupt. The in-kernel case checks the device's configuration
+//! and the kernel's own state are as before.
+//!
+//! Exits with 0, or with the number of the first failing check.
+
+const std = @import("std");
+
+const lib = @import("lib");
+pub const panic = lib.panic;
+comptime {
+    _ = lib;
+}
+const Sys = lib.Sys;
+const proc = @import("driver_proc");
+const driver = proc.driver;
+const uapi = proc.uapi;
+
+fn expect(ok: bool, check: u64) void {
+    if (!ok) {
+        lib.print("pcidev: check {d} failed\n", .{check});
+        lib.exit(check);
+    }
+}
+
+fn isErr(r: u64, e: u64) bool {
+    return r == @as(u64, @bitCast(-@as(i64, @intCast(e))));
+}
+
+const ENXIO = 6;
+const EBUSY = 16;
+
+// The edu device's registers (QEMU's `hw/misc/edu.c`).
+const R_IDENT = 0x00;
+const R_LIVENESS = 0x04;
+const R_FACT = 0x08;
+const R_STATUS = 0x20;
+const R_IRQ_STATUS = 0x24;
+const R_IRQ_ACK = 0x64;
+const R_DMA_SRC = 0x80;
+const R_DMA_DST = 0x88;
+const R_DMA_COUNT = 0x90;
+const R_DMA_CMD = 0x98;
+/// The device's own buffer, as its DMA engine addresses it.
+const EDU_BUFFER = 0x40000;
+const IRQ_FACT = 0x1;
+const IRQ_DMA = 0x100;
+
+var regs: [*]volatile u32 = undefined;
+/// The interrupt causes the handler has seen and acknowledged.
+var seen: u32 = 0;
+
+fn reg(off: usize) *volatile u32 {
+    return &regs[off / 4];
+}
+
+/// The interrupt's handler, called from `wait_while`: what the device
+/// raised, acknowledged.
+fn onIrq() callconv(.c) void {
+    const status = reg(R_IRQ_STATUS).*;
+    seen |= status;
+    reg(R_IRQ_ACK).* = status;
+}
+
+fn hasSeen(arg: ?*anyopaque) callconv(.c) bool {
+    const want: u32 = @intCast(@intFromPtr(arg));
+    return seen & want == want;
+}
+
+/// Wait until the handler saw `cause`.
+fn waitFor(api: *const driver.Api, cause: u32) void {
+    api.wait_while(&hasSeen, @ptrFromInt(cause));
+    seen &= ~cause;
+}
+
+/// A DMA of the device's: `count` bytes from `src` to `dst`, `to_ram`
+/// the direction, ending with an interrupt.
+fn dma(api: *const driver.Api, src: u64, dst: u64, count: u32, to_ram: bool) void {
+    reg(R_DMA_SRC).* = @intCast(src);
+    reg(R_DMA_DST).* = @intCast(dst);
+    reg(R_DMA_COUNT).* = count;
+    reg(R_DMA_CMD).* = 1 | (if (to_ram) @as(u32, 2) else 0) | 4;
+    waitFor(api, IRQ_DMA);
+}
+
+fn faults() uapi.Faults {
+    var f: uapi.Faults = .{};
+    _ = lib.syscall(Sys.ioctl, proc.descriptor(), uapi.FAULTS, @intFromPtr(&f));
+    return f;
+}
+
+fn factorial(api: *const driver.Api, n: u32) u32 {
+    reg(R_STATUS).* = 0x80; // an interrupt when it is done
+    reg(R_FACT).* = n;
+    waitFor(api, IRQ_FACT);
+    return reg(R_FACT).*;
+}
+
+pub fn main() noreturn {
+    const args = lib.argv();
+    if (args.len < 2) lib.exit(100);
+    const what = std.mem.span(args[1]);
+    if (std.mem.eql(u8, what, "none")) none();
+    const path = args[1];
+    const api = &proc.api;
+    expect(api.version == driver.VERSION, 1);
+
+    // Claimed; nobody else may have it meanwhile.
+    const d = proc.open(path) orelse lib.exit(2);
+    expect(d.vendor == 0x1234 and d.device == 0x11e8, 3);
+    const again = lib.syscall(Sys.open, @intFromPtr(path), 2, 0);
+    expect(isErr(again, EBUSY), 4);
+
+    // The registers: what the device is, and that it answers.
+    const bar0 = api.pci_bar(d, 0);
+    expect(bar0 != 0, 5);
+    const at = api.map_registers(bar0, 4096);
+    expect(at != 0, 6);
+    regs = @ptrFromInt(at);
+    expect(reg(R_IDENT).* == 0x010000ED, 7);
+    reg(R_LIVENESS).* = 0x1234_5678;
+    expect(reg(R_LIVENESS).* == ~@as(u32, 0x1234_5678), 8);
+
+    // The interrupt, as an event.
+    expect(api.msix_setup(d, 0, &onIrq), 9);
+    var count: u64 = 0;
+    expect(isErr(lib.syscall(Sys.read, proc.descriptor(), @intFromPtr(&count), 4), 22), 10); // EINVAL: less than 8 bytes
+    // Not readable yet; readable once the device raised it (`poll`).
+    var pfd = [1]Pollfd{.{ .fd = @intCast(proc.descriptor()), .events = 1 }};
+    expect(lib.syscall(Sys.poll, @intFromPtr(&pfd), 1, 0) == 0, 11);
+    reg(R_STATUS).* = 0x80;
+    reg(R_FACT).* = 5;
+    pfd[0].revents = 0;
+    expect(lib.syscall(Sys.poll, @intFromPtr(&pfd), 1, 5000) == 1 and pfd[0].revents & 1 != 0, 12);
+    waitFor(api, IRQ_FACT);
+    expect(reg(R_FACT).* == 120, 13);
+    expect(factorial(api, 10) == 3628800, 14);
+
+    // DMA: a page to the device and back into another.
+    api.pci_bus_master(d);
+    const src = api.alloc_page();
+    const dst = api.alloc_page();
+    expect(src != 0 and dst != 0 and src != dst, 15);
+    const src_mem: [*]u8 = @ptrFromInt(api.page_address(src));
+    const dst_mem: [*]u8 = @ptrFromInt(api.page_address(dst));
+    for (0..4096) |i| src_mem[i] = @truncate(i *% 7 +% 3);
+    expect(dst_mem[0] == 0 and dst_mem[4095] == 0, 16); // zeroed
+    dma(api, src, EDU_BUFFER, 4096, false);
+    dma(api, EDU_BUFFER, dst, 4096, true);
+    for (0..4096) |i| expect(dst_mem[i] == @as(u8, @truncate(i *% 7 +% 3)), 17);
+    expect(faults().count == 0, 18);
+
+    // The IOMMU: a write just past its memory (the page after the
+    // first, which no allocation has), and a read from an address it
+    // was never given: both stopped, both told.
+    @memset(dst_mem[0..4096], 0x5A);
+    dma(api, EDU_BUFFER, src + 4096, 4096, true);
+    const f1 = waitFault(1);
+    expect(f1.count == 1, 19);
+    expect(f1.address == src + 4096 and f1.write == 1, 20);
+    dma(api, 0x0F00_0000, EDU_BUFFER, 4096, false);
+    const f2 = waitFault(2);
+    expect(f2.address == 0x0F00_0000 and f2.write == 0, 21);
+    // What it has is as it was: the source as written, the other page
+    // as last set.
+    for (0..4096) |i| expect(src_mem[i] == @as(u8, @truncate(i *% 7 +% 3)) and dst_mem[i] == 0x5A, 22);
+
+    // Given back: the mapping of its registers and the descriptor gone.
+    expect(lib.munmap(at, 4096) == 0, 23);
+    expect(lib.close(proc.descriptor()) == 0, 24);
+
+    // A child claims it, starts a DMA and is killed with it running.
+    var p: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe, @intFromPtr(&p), 0, 0) == 0, 25);
+    const pid = lib.syscall(Sys.fork, 0, 0, 0);
+    if (pid == 0) child(path, @intCast(p[1]));
+    var byte: [1]u8 = undefined;
+    expect(lib.read(@intCast(p[0]), &byte) == 1 and byte[0] == 'r', 26);
+    expect(lib.syscall(Sys.kill, pid, 9, 0) == 0, 27);
+    var status: u32 = 0;
+    expect(lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, 0, 0, 0) == pid, 28);
+    expect(status & 0x7F == 9, 29); // killed
+
+    // Taken back: claimed again, bus mastering off, and it works.
+    const d2 = proc.open(path) orelse lib.exit(30);
+    var cr: uapi.ConfigRead = .{ .offset = 4, .size = 2 };
+    expect(lib.syscall(Sys.ioctl, proc.descriptor(), uapi.CONFIG_READ, @intFromPtr(&cr)) == 0, 31);
+    expect(cr.value & 4 == 0, 32);
+    const at2 = api.map_registers(api.pci_bar(d2, 0), 4096);
+    expect(at2 != 0, 33);
+    regs = @ptrFromInt(at2);
+    expect(api.msix_setup(d2, 0, &onIrq), 34);
+    seen = 0;
+    expect(factorial(api, 6) == 720, 35);
+    expect(faults().count == 0, 36); // a claim's own faults only
+    lib.exit(0);
+}
+
+/// The child: the device claimed, a DMA started into its memory, then
+/// it says it is ready and waits to be killed.
+fn child(path: [*:0]const u8, ready: u64) noreturn {
+    const api = &proc.api;
+    const d = proc.open(path) orelse lib.exit(50);
+    const at = api.map_registers(api.pci_bar(d, 0), 4096);
+    if (at == 0) lib.exit(51);
+    regs = @ptrFromInt(at);
+    if (!api.msix_setup(d, 0, &onIrq)) lib.exit(52);
+    api.pci_bus_master(d);
+    const page = api.alloc_page();
+    if (page == 0) lib.exit(53);
+    reg(R_DMA_SRC).* = EDU_BUFFER;
+    reg(R_DMA_DST).* = @intCast(page);
+    reg(R_DMA_COUNT).* = 4096;
+    reg(R_DMA_CMD).* = 1 | 2 | 4;
+    _ = lib.syscall(Sys.write, ready, @intFromPtr("r"), 1);
+    while (true) _ = lib.syscall(Sys.pause, 0, 0, 0);
+}
+
+/// The claim's faults once there are `n`, waited for up to 2 s (the
+/// fault's interrupt may come after the device's).
+fn waitFault(n: u64) uapi.Faults {
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        const f = faults();
+        if (f.count >= n) return f;
+        const ts = [2]u64{ 0, 10_000_000 };
+        _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
+    }
+    return faults();
+}
+
+const Pollfd = extern struct { fd: i32, events: i16, revents: i16 = 0 };
+
+/// A node of a device that cannot be handed out is `ENXIO` to open.
+fn none() noreturn {
+    const node = "/tmp/pcidev-none";
+    _ = lib.syscall(Sys.unlink, @intFromPtr(node), 0, 0);
+    const dev: u64 = (uapi.MAJOR << 8) | 0xFF | (0xFF00 << 12); // minor 0xFFFF: bus 0xFF, device 31, function 7 (Linux's `new_encode_dev`)
+    expect(lib.syscall(Sys.mknod, @intFromPtr(node), 0o20600, dev) == 0, 60);
+    const r = lib.syscall(Sys.open, @intFromPtr(node), 2, 0);
+    expect(isErr(r, ENXIO), 61);
+    _ = lib.syscall(Sys.unlink, @intFromPtr(node), 0, 0);
+    lib.exit(0);
+}

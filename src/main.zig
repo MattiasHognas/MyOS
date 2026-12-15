@@ -54,6 +54,8 @@ pub const drivers = struct {
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
     pub const xhci = @import("drivers/xhci.zig");
+    pub const iommu = @import("drivers/iommu.zig");
+    pub const msi = @import("drivers/msi.zig");
     pub const hid = @import("drivers/hid.zig");
     pub const virtio_input = @import("drivers/virtio_input.zig");
     pub const ps2_mouse = @import("drivers/ps2_mouse.zig");
@@ -116,6 +118,7 @@ pub const kernel = struct {
     pub const inotify = @import("kernel/inotify.zig");
     pub const timerfd = @import("kernel/timerfd.zig");
     pub const posix_timer = @import("kernel/posix_timer.zig");
+    pub const pcidev = @import("kernel/pcidev.zig");
     pub const shm = @import("kernel/shm.zig");
     pub const readiness = @import("kernel/readiness.zig");
     pub const io = @import("kernel/io.zig");
@@ -674,6 +677,10 @@ noinline fn initRest() void {
     // A queue pair for each CPU the bootloader found (they are started later).
     const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
     pci.bind(.{ .cpus = cpus }, &driver_impl.api);
+    // The IOMMU's units, and the devices no driver here took that can be
+    // handed to a process (`/dev/bus/pci`), their DMA held by the IOMMU.
+    drivers.iommu.init();
+    kernel.pcidev.init();
     kernel.net.stack.start(); // card or no card: the loopback address
     if (kernel.net.netdev.first()) |dev0| {
         kernel.net.stack.init(dev0);

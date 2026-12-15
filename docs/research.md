@@ -927,6 +927,103 @@ GNOME, X11, pseudo-terminals, the order) are
 that profiles come before it is
 [a later decision](decisions.md#profiles-come-before-the-first-desktop).
 
+## Drivers as processes
+
+### What others do: seL4, Fuchsia, MINIX 3, VFIO and uio, Redox, SUD
+
+Read before the first driver that runs as a process: what each gives a
+driver of its device (registers, interrupts, I/O ports, memory for
+DMA), how the device's DMA is held to that memory, and what happens
+when the driver dies.
+
+- **seL4 and its device driver framework (sDDF).** The kernel hands a
+  driver capabilities: frames of the device's registers mapped into its
+  address space, and an IRQ handler whose interrupts arrive as signals
+  on a notification object, acknowledged through the handler. The sDDF
+  design (Trustworthy Systems, 2024) makes each driver a protection
+  domain that holds only its device's registers and interrupt and talks
+  to "virtualisers" through single-producer queues in shared memory
+  with notifications; the driver never touches the data, only buffer
+  references. IOMMU mappings, where there is an IOMMU, are the
+  virtualiser's to manage, not the driver's; without one, device and
+  driver are trusted not to DMA where they should not. Claimed:
+  networking throughput as Linux's in-kernel drivers, at a CPU use (12%
+  at one load) a factor of 1.9 or more below the other systems measured,
+  Linux among them. seL4 on x86
+  has IOMMU page tables as capabilities too (*unverified*, from memory).
+- **Fuchsia (Zircon and its driver framework).** Drivers run in driver
+  host processes, which the driver manager starts and binds to nodes by
+  their properties; drivers in one host share an address space, so a
+  crash takes down the host and the drivers in it. A driver gets its
+  registers as a VMO, its interrupt as an interrupt object it waits on
+  (`zx_interrupt_wait`) or binds to a port, where each interrupt becomes
+  a packet and must be acknowledged (`zx_interrupt_ack`) before the next.
+  DMA goes through a bus transaction initiator (BTI) per device:
+  `zx_bti_pin` pins a VMO's pages and returns the addresses the device is
+  to be told, with a pinned-memory token; unpinning revokes the device's
+  access. A token closed without unpinning puts the BTI in quarantine:
+  the pages stay pinned (no IOMMU) or the device's mappings are torn
+  down (an IOMMU), and new pins fail until the driver has quiesced the
+  device and released the quarantine, so stray DMA cannot reach memory
+  that was given back.
+- **MINIX 3.** Every driver is an ordinary process. What each may touch
+  (I/O ports, IRQ lines, memory ranges, kernel calls) is a table filled
+  from its entry in `system.conf`; interrupts arrive as notification
+  messages, re-enabled by a kernel call. The reincarnation server
+  watches every driver (heartbeats, exits) and replaces a failed one
+  with a fresh copy from disk, or from memory for the disk's own driver;
+  the server above it re-issues what was lost. DMA was confined by an
+  IOMMU only later (named in the SUD paper; *unverified* in detail).
+- **Linux's VFIO and iommufd.** A device is handed to user space by
+  group, the unit the IOMMU can isolate: a group's file is attached to a
+  container (or, newer, a device's own file to an iommufd), and the
+  device's file is got from it. Each BAR and the configuration space is a
+  region (`VFIO_DEVICE_GET_REGION_INFO`) read, written or mapped at an
+  offset; interrupts are wired to eventfds (`VFIO_DEVICE_SET_IRQS`).
+  DMA is `VFIO_IOMMU_MAP_DMA`: the process's own memory, pinned, mapped
+  at an IOVA the process chooses. Memory pinned counts against
+  `RLIMIT_MEMLOCK`. The device is reset when opened and given back. A
+  `noiommu` mode exists, and taints the kernel.
+- **Linux's uio.** `/dev/uioN`: `mmap` of map N at offset `N` pages,
+  `read` of 4 bytes blocks for the next interrupt and returns the total
+  count, a write of 0 or 1 masks and unmasks. Each device still needs a
+  small kernel module for its interrupt (the kernel must quiet a level
+  interrupt before user space runs), and nothing confines its DMA:
+  `uio_pci_generic` drives only the legacy line, through the command
+  register's interrupt-disable bit, and no MSI.
+- **Redox.** Drivers are user-space daemons spawned by `pcid` for the
+  devices they match; registers are mapped through the memory scheme
+  (with the caching type named), interrupts are files of the `irq:`
+  scheme read and written to acknowledge, and waited on through the
+  event scheme. MSI and MSI-X were added later. No IOMMU is used, so a
+  driver can make its device reach any memory.
+- **SUD (Boyd-Wickizer and Zeldovich, USENIX ATC 2010).** Unmodified
+  Linux drivers in untrusted processes, with three lessons: the IOMMU
+  holds DMA to the driver's memory, but a device can still DMA into
+  another device's registers unless PCIe access control services send
+  everything through the root; legacy shared interrupt lines cannot be
+  handed out, MSI (edge-triggered) can, masked while the driver is not
+  ready; and without interrupt remapping a device can write an MSI of
+  its choice, since a write to the interrupt address is an interrupt
+  whatever the IOMMU's tables say, so SUD turns VT-d's interrupt
+  remapping on. Measured: 8 to 30% more CPU for a network card's driver,
+  11% for sending and 30% for receiving at full rate.
+
+*For MyOS:* **adopt**, the least one driver needs
+([decisions](decisions.md#a-device-is-handed-to-a-process-through-its-node)).
+Taken: VFIO's shape (a device file per device, its regions mapped by
+offset, its interrupt as something the descriptor waits on, its DMA
+held by the IOMMU), with uio's `read` of a count for the interrupt
+instead of an eventfd, and Fuchsia's rule that the kernel, not the
+driver, says where DMA memory is on the bus. Only MSI and MSI-X, as
+SUD; the device's own state is not reset yet; a killed driver's device
+is stopped, freed and can be claimed again, and starting a driver again
+is its starter's (MINIX's reincarnation server is not built). Not
+taken: VFIO's groups and containers (one device, one domain, the IOMMU
+covering it), IOVAs chosen by the driver, and seL4's virtualisers (the
+kernel's network stack and block layer stay where they are). Not done
+yet: interrupt remapping, access control services, AMD's IOMMU.
+
 ## Not looked at
 
 - EuroSys 2026: the list of accepted papers could not be loaded.
@@ -963,6 +1060,16 @@ Papers:
 - [Atmosphere, SOSP 2025](https://mars-research.github.io/doc/2025-sosp-atmo.pdf)
 - [FuzzNG, NDSS 2023](https://research.redhat.com/?p=243910)
 - [Biscuit, OSDI 2018](https://www.usenix.org/conference/osdi18/presentation/cutler)
+
+Drivers as processes:
+
+- [seL4 device driver framework design](https://trustworthy.systems/projects/drivers/sddf-design.pdf)
+- [Fuchsia driver framework](https://fuchsia.dev/fuchsia-src/concepts/drivers/driver_framework), [bus transaction initiators](https://fuchsia.dev/fuchsia-src/reference/kernel_objects/bus_transaction_initiator), [interrupts](https://fuchsia.dev/fuchsia-src/reference/kernel_objects/interrupts)
+- [MINIX 3: failure resilience, EuroSys 2006](https://minix3.org/docs/jorrit-herder/eurosys-aw06-abstract.pdf), [;login: 2010](https://download.vusec.net/papers/login-2010.pdf)
+- [VFIO](https://docs.kernel.org/driver-api/vfio.html), [iommufd](https://docs.kernel.org/userspace-api/iommufd.html), [uio](https://docs.kernel.org/driver-api/uio-howto.html)
+- [Redox drivers](https://www.github.com/redox-os/drivers)
+- [SUD, USENIX ATC 2010](https://pdos.csail.mit.edu/papers/sud:usenix10.pdf)
+- Intel VT-d specification and QEMU's `intel-iommu` and `edu` devices, from memory (*unverified*) and checked by running them under QEMU 11.1
 
 Graphics and the desktop:
 

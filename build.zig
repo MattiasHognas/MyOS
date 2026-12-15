@@ -273,7 +273,7 @@ pub fn build(b: *std.Build) void {
         "drm_atomic", "protect",     "binds",        "paths",          "threadfs",
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
-        "posixtimer", "drm_prime",   "utimes",
+        "posixtimer", "drm_prime",   "utimes",       "pcidev",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -292,6 +292,13 @@ pub fn build(b: *std.Build) void {
         // The table of profiles, as the loader makes it.
         if (comptime std.mem.eql(u8, name, "profiles")) exe.root_module.addImport("profile_table", b.createModule(.{
             .root_source_file = b.path("src/kernel/profile_table.zig"),
+            .target = user_target,
+            .optimize = optimize,
+        }));
+        // A driver that runs as a process: the driver interface, with
+        // system calls behind it, and the device's calls.
+        if (comptime std.mem.eql(u8, name, "pcidev")) exe.root_module.addImport("driver_proc", b.createModule(.{
+            .root_source_file = b.path("src/drivers/driver_proc.zig"),
             .target = user_target,
             .optimize = optimize,
         }));
@@ -763,6 +770,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "block", "src/kernel/block/core.zig" },
         .{ "pagecache", "src/kernel/pagecache_core.zig" },
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },
+        .{ "vtd_core", "src/drivers/vtd_core.zig" },
         .{ "mkgpt", "tools/mkgpt/image.zig" },
         .{ "fat32", "src/kernel/fs/fat32.zig" },
         .{ "mkfat", "tools/mkfat/image.zig" },

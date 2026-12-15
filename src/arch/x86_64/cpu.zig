@@ -44,6 +44,14 @@ pub fn inb(port: u16) u8 {
     );
 }
 
+/// Read a 16-bit value from I/O port `port`.
+pub fn inw(port: u16) u16 {
+    return asm volatile ("inw %[port], %[ret]"
+        : [ret] "={ax}" (-> u16),
+        : [port] "N{dx}" (port),
+    );
+}
+
 /// Read the 64-bit model-specific register `msr`.
 pub fn rdmsr(msr: u32) u64 {
     return asm volatile (

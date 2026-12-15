@@ -680,11 +680,27 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI-X, virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig` and loaded as a binary of its own, `src/kernel/driver_load.zig`), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, Intel's IOMMU (VT-d: `src/drivers/iommu.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig` and loaded as a binary of its own, `src/kernel/driver_load.zig`), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
 completions by interrupt that end the requests through their callbacks,
 commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,
 `src/arch/x86_64/apic.zig`, `src/firmware/acpi.zig`.
+
+**Drivers as processes.** A PCI device no driver in the kernel takes,
+that is no bridge or display and that an IOMMU covers, can be handed to
+a process: its node `/dev/bus/pci/<address>` (major 240), opened with
+`CAP_SYS_RAWIO`, claims it (`src/kernel/pcidev.zig`). Through the
+descriptor the process maps its BARs (uncached, a region kind of their
+own that `fork` does not copy), gets memory for DMA mapped in the
+device's IOMMU domain at bus addresses the kernel gives out, reads its
+interrupts (MSI or MSI-X) as counts from the descriptor, which `poll`
+and `epoll` wait on, and is told the IOMMU's faults for it; the calls are
+MyOS's own ioctls (`src/drivers/pcidev_uapi.zig`). When the last
+descriptor and mapping go, a killed process's too, the device is
+stopped, its domain and memory freed and its configuration written back.
+A driver written against the driver interface runs on it unchanged:
+`src/drivers/driver_proc.zig` is the interface with these calls behind
+it. The test driver is `/test/pcidev`, for QEMU's `edu` device.
 
 **Device nodes.** A device is reached through a node of the tree, as on
 Linux: a name with a type (character or block) and a device number

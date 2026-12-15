@@ -117,6 +117,9 @@ pub const Driver = enum {
     /// A DRM device's primary node, by its card's number (`Char.index`):
     /// `/dev/dri/card<n>` (`drm/drm.zig`).
     drm,
+    /// A PCI device handed to a process, by its bus, device and function
+    /// (`Char.index`): `/dev/bus/pci/<address>` (`pcidev.zig`).
+    pcidev,
 };
 
 /// The major of the pseudo-terminals' slave ends (`UNIX98_PTY_SLAVE_MAJOR`):
@@ -137,6 +140,11 @@ pub const EVENT_MODE: u16 = 0o600;
 /// The major of DRM's nodes (`DRM_MAJOR`): the minor of a card's primary node
 /// is its number.
 pub const DRM_MAJOR = 226;
+
+/// The major of the nodes of PCI devices handed to processes: one Linux
+/// keeps for local use (`devices.txt`, 240-254), so no number of Linux's
+/// means something else here. The minor is the bus, device and function.
+pub const PCIDEV_MAJOR = 240;
 
 /// A character device the kernel has, with its node in `/dev` as Linux's
 /// devtmpfs makes it: name, number, permission bits, owned by root.
@@ -192,6 +200,7 @@ pub fn charOf(rdev: u32) ?Char {
         return null;
     }
     if (major(rdev) == DRM_MAJOR) return .{ .driver = .drm, .index = minor(rdev) };
+    if (major(rdev) == PCIDEV_MAJOR) return .{ .driver = .pcidev, .index = minor(rdev) };
     for (standard) |s| {
         if (s.rdev() == rdev) return .{ .driver = s.driver };
     }
@@ -238,6 +247,17 @@ pub fn addBlock(fs: anytype, name: []const u8, rdev: u32) !void {
     if (name.len + 1 > buf.len) return error.Invalid;
     const path = pathOf(&buf, name);
     try fs.mkfifoWith(path, Special.node(.{ .type = .block, .rdev = rdev }).word, BLOCK_MODE, 0, 0);
+}
+
+/// The node of the PCI device `name` (`0000:00:04.0`) of minor `index`
+/// in `/bus/pci` of `fs`, as `fill` makes it, root's 0600, with the
+/// directories the first time.
+pub fn addPci(fs: anytype, name: []const u8, index: u32) !void {
+    fs.mkdir("/bus") catch |e| if (e != error.Exists) return e;
+    fs.mkdir("/bus/pci") catch |e| if (e != error.Exists) return e;
+    var buf: [48]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/bus/pci/{s}", .{name}) catch return error.Invalid;
+    try fs.mkfifoWith(path, Special.node(.{ .type = .char, .rdev = makedev(PCIDEV_MAJOR, index) }).word, 0o600, 0, 0);
 }
 
 /// The node of the event device `index` (`/input/event<index>`), in `fs`

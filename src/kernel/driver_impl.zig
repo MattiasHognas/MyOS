@@ -70,22 +70,10 @@ fn msixTrampoline(frame: *idt.Frame) void {
     if (msix_handlers[frame.vector]) |h| h();
 }
 
-/// The first vector at or above 64 that no handler is installed for:
-/// the kernel's fixed vectors (the timer, the IPIs, the cards' own) are
-/// below it, and a vector given out is never given out twice.
-fn freeVector() ?u8 {
-    for (64..256) |v| {
-        const vector: u8 = @intCast(v);
-        if (idt.registered(vector) == null) return vector;
-    }
-    return null;
-}
-
 fn msixSetup(d: pci.Device, entry: u16, handler: *const fn () callconv(.c) void) callconv(.c) bool {
     const table = msix.find(d) orelse return false;
-    const vector = freeVector() orelse return false;
+    const vector = idt.claimVector(msixTrampoline) orelse return false;
     msix_handlers[vector] = handler;
-    idt.register(vector, msixTrampoline);
     msix.route(table, entry, vector, apic.id());
     msix.enable(table);
     return true;

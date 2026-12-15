@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, HW-16, VIEW-2, DESK-17, DESK-18, DESK-19)
+- The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
 - Wi-Fi (HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
@@ -2719,7 +2719,7 @@ Next free id: PROG-62
 
 ## Hardware and platform
 
-Next free id: HW-19
+Next free id: HW-25
 
 *Planned* (the first boot on a real machine)
 
@@ -2800,35 +2800,11 @@ Next free id: HW-19
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
 
-- [ ] **HW-16 Drivers as processes: the way of it**: every driver is to
-  run as a process in ring 3
-  ([decisions](decisions.md#every-driver-is-to-be-a-process)); today
-  all are in the kernel, the e1000e as a binary of its own that still
-  runs in ring 0. Nothing in the kernel yet lets a process drive a
-  device. Read first what others do (seL4's and Fuchsia's driver
-  frameworks, MINIX 3, Linux's VFIO and `uio`, Redox) and write the
-  findings into [research](research.md); then decide and build the
-  least that one driver needs: a device handed to one process (its
-  MMIO mapped, its interrupts as events on the completion core, its
-  I/O ports if it has them), memory for DMA the process can map with
-  the bus addresses the device is told, the device's DMA confined by
-  the IOMMU (VT-d first, which QEMU has; AMD-Vi for the test machine)
-  so a driver cannot reach memory it was not given, the driver
-  interface (`drivers/driver.zig`) with system calls behind it, what
-  happens when a driver process dies (the device reset and taken back,
-  the driver started again), and how the driver of the disk the system
-  starts from is there before any disk is (from the initrd).
-  - *Done when*: the decision is written with what was read and what
-    was not taken; a ring-3 test driver for a device QEMU has (virtio's
-    `rng` or an `edu` device) handles an interrupt and a DMA transfer
-    from a process; a write by the device outside its memory is stopped
-    by the IOMMU in a QEMU case; and killing the driver leaves the
-    kernel and the device as before it started.
 - [ ] **HW-17 The first driver moved out: the e1000e**: it is already a
   binary of its own behind the versioned interface, so it is the one
   that shows what moving costs. The same source as a process, the
   kernel's network stack on the other side of the interface.
-  - *Needs* HW-16. *Done when*: the `e1000e` scenario passes with the
+  - *Done when*: the `e1000e` scenario passes with the
     driver in ring 3 and nothing of it in ring 0; a driver killed under
     a running transfer is started again and the connection goes on; and
     the cost is measured (a packet's time and the HTTP benchmarks over
@@ -2850,6 +2826,36 @@ Next free id: HW-19
 
 *When needed*
 
+- [ ] **HW-19 Interrupt remapping for handed-out devices**: VT-d's
+  interrupt remapping table, so a device handed to a process can raise
+  only the vectors the kernel gave it; then opening a device's node
+  may no longer need `CAP_SYS_RAWIO`.
+  - *Done when*: a device in a process that writes by DMA to
+    `0xFEE00000` raises no interrupt, and the fault is logged.
+- [ ] **HW-20 The kernel's own drivers confined by the IOMMU**: they
+  are passed through today, as Linux's `iommu=pt`. Each gets a domain
+  that maps only the memory it gives its device (a DMA-mapping call in
+  `driver.zig`).
+  - *Done when*: NVMe, virtio-net, e1000e and xHCI pass with
+    translation on and no pass-through entries, and the cost on the
+    disk benchmarks is measured.
+- [ ] **HW-21 AMD-Vi**: the AMD IOMMU found through ACPI's IVRS table,
+  each handed-out device in a domain of its own as with VT-d, so the
+  test machine can hand out devices.
+  - *Done when*: `userdriver` passes under QEMU's `-device amd-iommu`.
+- [ ] **HW-22 A device reset when it is taken back**: a function-level
+  reset, or the D3hot to D0 one, from a worker thread (both wait), so
+  the device's own state is cleared too, not only its configuration.
+  - *Done when*: a device with FLR is reset after its driver is killed.
+- [ ] **HW-23 The boot disk's driver as a process from the initrd**,
+  started before any disk is mounted, the root mounted through it.
+  - *Done when*: a boot with NVMe driven from ring 3 mounts its root.
+- [ ] **HW-24 Drivers looked after**: DMA memory given back while the
+  driver runs (a free call), a starter that starts a dead driver again
+  (MINIX's reincarnation server), and PCIe access control against DMA
+  from one device to another.
+  - *Done when*: a killed driver is started again and its device works,
+    and freed DMA memory is no longer reachable by the device.
 - [ ] **HW-12 Several NVMe controllers, and namespaces past the first**:
   the driver takes the first controller it finds and its namespace 1.
   A second controller is left unused, with a warning (it would have
@@ -3238,8 +3244,9 @@ them, and a graphical terminal runs.
   and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
   emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
   so programs still see Linux's uAPI. The way a process drives a device
-  is HW-16's; this is the device node on top of it, for real GPUs.
-  - *Needs* HW-16, VIEW-2. *Done when*: a driver for one of QEMU's
+  is there ([decisions](decisions.md#a-device-is-handed-to-a-process-through-its-node));
+  this is the device node on top of it, for real GPUs.
+  - *Needs* VIEW-2. *Done when*: a driver for one of QEMU's
     devices runs as a process under QEMU's VT-d, programs use its
     device node as before, a write of its DMA outside what it was
     given is stopped, and killing it leaves the kernel whole.

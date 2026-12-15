@@ -15,8 +15,11 @@ const driver = @import("driver.zig");
 
 const log = std.log.scoped(.pci);
 
-var devices: [64]Device = undefined;
+var found: [64]Device = undefined;
 var count: usize = 0;
+/// Which of `found` a driver in the kernel matched (`bind`): those are
+/// never handed to a process.
+var bound: [64]bool = @splat(false);
 
 /// A PCI function found by `scan`: its bus address, IDs and class codes
 /// -- the device the driver interface describes, so the drivers the PCI
@@ -59,8 +62,8 @@ pub fn scan() void {
             continue;
         }
         const class = readRaw(bus, dev, func, 0x08);
-        if (count < devices.len) {
-            devices[count] = .{
+        if (count < found.len) {
+            found[count] = .{
                 .bus = bus,
                 .dev = dev,
                 .func = func,
@@ -70,7 +73,7 @@ pub fn scan() void {
                 .subclass = @truncate(class >> 16),
                 .progif = @truncate(class >> 8),
             };
-            const x = devices[count];
+            const x = found[count];
             log.info("{x:0>2}:{x:0>2}.{d} {x:0>4}:{x:0>4} class {x:0>2}.{x:0>2}.{x:0>2}", .{ bus, dev, func, x.vendor, x.device, x.class, x.subclass, x.progif });
             count += 1;
         }
@@ -82,7 +85,7 @@ pub fn scan() void {
 /// Return the first scanned device with the given class, subclass and
 /// programming interface, or null if there is none. Requires `scan`.
 pub fn find(class: u8, subclass: u8, progif: u8) ?Device {
-    for (devices[0..count]) |d| {
+    for (found[0..count]) |d| {
         if (d.class == class and d.subclass == subclass and d.progif == progif) return d;
     }
     return null;
@@ -99,7 +102,7 @@ pub fn bar(d: Device, idx: u8) u64 {
 
 /// The first scanned device with vendor `vendor` and one of `ids`, or null.
 pub fn findId(vendor: u16, ids: []const u16) ?Device {
-    for (devices[0..count]) |d| {
+    for (found[0..count]) |d| {
         if (d.vendor != vendor) continue;
         for (ids) |id| if (d.device == id) return d;
     }
@@ -190,8 +193,51 @@ fn matches(m: Match, dev: Device) bool {
 /// interface of the drivers. Call once, after `scan`.
 pub fn bind(boot: Boot, api: *const driver.Api) void {
     for (registry[0..n_drivers]) |drv| {
-        for (devices[0..count]) |*dev| {
-            if (matches(drv.match, dev.*)) drv.probe(api, dev.*, boot);
+        for (found[0..count], 0..) |*dev, i| {
+            if (matches(drv.match, dev.*)) {
+                bound[i] = true;
+                drv.probe(api, dev.*, boot);
+            }
         }
     }
+}
+
+/// Every device the scan found.
+pub fn devices() []const Device {
+    return found[0..count];
+}
+
+/// Whether a driver in the kernel matched `d` (`bind`).
+pub fn isBound(d: Device) bool {
+    for (found[0..count], 0..) |f, i| {
+        if (f.bus == d.bus and f.dev == d.dev and f.func == d.func) return bound[i];
+    }
+    return false;
+}
+
+/// The size of BAR `idx` of `d` and whether it is I/O space, found as
+/// the specification says: all ones written, what reads back is the
+/// size's mask, the BAR put back. Memory and I/O decoding are off while
+/// it is done. 0 for a BAR that is not there (or the upper half of a
+/// 64-bit one).
+pub fn barSize(d: Device, idx: u8) struct { size: u64, io: bool, is64: bool } {
+    const off = 0x10 + idx * 4;
+    const lo = read32(d, off);
+    const io = lo & 1 != 0;
+    const is64 = !io and (lo >> 1) & 0b11 == 0b10;
+    const command = read16(d, 0x04);
+    write16(d, 0x04, command & ~@as(u16, 0b11));
+    defer write16(d, 0x04, command);
+    write32(d, off, 0xFFFF_FFFF);
+    var mask: u64 = read32(d, off) & if (io) @as(u32, 0xFFFF_FFFC) else 0xFFFF_FFF0;
+    write32(d, off, lo);
+    if (is64 and idx < 5) {
+        const hi = read32(d, off + 4);
+        write32(d, off + 4, 0xFFFF_FFFF);
+        mask |= @as(u64, read32(d, off + 4)) << 32;
+        write32(d, off + 4, hi);
+    } else if (!io) mask |= 0xFFFF_FFFF_0000_0000;
+    if (io) mask |= 0xFFFF_FFFF_FFFF_0000;
+    if (mask == 0 or mask == 0xFFFF_FFFF_FFFF_0000 or mask == 0xFFFF_FFFF_0000_0000) return .{ .size = 0, .io = io, .is64 = is64 };
+    return .{ .size = ~mask +% 1, .io = io, .is64 = is64 };
 }
