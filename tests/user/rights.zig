@@ -30,7 +30,7 @@ const IOCTL: u64 = 1 << 6;
 const ATTRS: u64 = 1 << 7;
 const LOCK: u64 = 1 << 8;
 const POLL: u64 = 1 << 9;
-const ALL: u64 = 0x3FF;
+const ALL: u64 = 0x7FF;
 const AT_FDCWD: u64 = @bitCast(@as(i64, -100));
 
 fn expect(ok: bool, check: u64) void {

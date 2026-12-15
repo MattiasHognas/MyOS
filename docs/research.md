@@ -798,7 +798,8 @@ under it: the firmware framebuffer first, virtio-gpu's 2D side next,
 real display engines with a hardware target. Beyond Linux: the primary node and the input devices
 are given to the compositor's profile by the launcher, and taking them
 back is revoking a right on a descriptor, a mechanism useful beyond the
-desktop (a grant withdrawn from a running process). The kernel keeps
+desktop (a grant withdrawn from a running process; there,
+[decisions](decisions.md#rights-are-taken-back-through-the-open-file)). The kernel keeps
 drawing panics over the compositor (Linux has a DRM panic handler,
 *unverified* since which version).
 There today: the core with atomic commits on one state and the legacy

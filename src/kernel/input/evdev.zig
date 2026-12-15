@@ -244,6 +244,25 @@ pub fn close(c: *Client) void {
     c.source.retire(free);
 }
 
+/// Whether `cmd` is `EVIOCREVOKE`, which takes back the open file
+/// (`revoke.zig`) rather than ask the device.
+pub fn isRevoke(cmd: u64) bool {
+    return core.decode(@truncate(cmd)) == .revoke;
+}
+
+/// The open file is taken back (`revoke.zig`; `EVIOCREVOKE`, or the
+/// giver's `myos_revoke`), as Linux's `evdev_revoke`: it gets no more
+/// events, lets go of a grab, and its readers and pollers are woken.
+/// Its calls are `ENODEV` from then on; events already in its ring stay
+/// (`poll` still says it is readable), unread.
+pub fn revoked(c: *Client) void {
+    const d = c.device;
+    const held = d.lock.acquire();
+    defer d.lock.release(held);
+    d.dev.revoke(&c.core);
+    c.changedLocked();
+}
+
 const EVENT_SIZE = @sizeOf(core.InputEvent);
 
 /// `read`: whole events of whole packets, as many as `count` bytes hold.
@@ -282,7 +301,7 @@ pub fn read(c: *Client, ptr: u64, len: u64, nonblock: bool) u64 {
 /// event, `ENODEV` once revoked.
 pub fn write(c: *Client, ptr: u64, len: u64) u64 {
     if (len != 0 and len < EVENT_SIZE) return abi.err(.INVAL);
-    if (revoked(c)) return abi.err(.NODEV);
+    if (wasRevoked(c)) return abi.err(.NODEV);
     var done: u64 = 0;
     while (done + EVENT_SIZE <= len) : (done += EVENT_SIZE) {
         var ev: core.InputEvent = undefined;
@@ -292,7 +311,7 @@ pub fn write(c: *Client, ptr: u64, len: u64) u64 {
     return done;
 }
 
-fn revoked(c: *Client) bool {
+fn wasRevoked(c: *Client) bool {
     const held = c.device.lock.acquire();
     defer c.device.lock.release(held);
     return c.core.revoked;
@@ -320,7 +339,7 @@ const Mask = extern struct { type: u32, codes_size: u32, codes_ptr: u64 };
 /// `evdev_do_ioctl` answers them. `ENODEV` once revoked; `EINVAL` for a
 /// request it has not (a terminal's among them).
 pub fn ioctl(c: *Client, cmd: u64, arg: u64) u64 {
-    if (revoked(c)) return abi.err(.NODEV);
+    if (wasRevoked(c)) return abi.err(.NODEV);
     const d = c.device;
     const caps = &d.dev.caps;
     switch (core.decode(@truncate(cmd))) {
@@ -357,14 +376,9 @@ pub fn ioctl(c: *Client, cmd: u64, arg: u64) u64 {
             } else d.dev.ungrab(&c.core) catch return abi.err(.INVAL);
             return 0;
         },
-        .revoke => {
-            if (arg != 0) return abi.err(.INVAL);
-            const held = d.lock.acquire();
-            defer d.lock.release(held);
-            d.dev.revoke(&c.core);
-            c.changedLocked();
-            return 0;
-        },
+        // Of the open file, not of this client alone: `syscall.zig` takes
+        // it to `revoke.zig`, which tells `revoked`.
+        .revoke => return abi.err(.INVAL),
         .get_mask => return getMask(c, arg),
         .set_mask => return setMask(c, arg),
         .clock_id => {

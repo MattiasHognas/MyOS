@@ -127,6 +127,16 @@ pub fn setScreenCall(on: bool) void {
     }
 }
 
+/// After a program that opened the device without drawing: no file of
+/// it left, and the console on the screen. 0, or the number of the
+/// first check that failed.
+pub fn nothingOpen() u32 {
+    if (drm.counts().files != 0) return 1;
+    if (drm.isShowing()) return 4;
+    if (!console.isOnScreen()) return 5;
+    return 0;
+}
+
 /// After the program: nothing of DRM left, the console on the screen
 /// again, and the screen asked about all along. 0, or the number of the
 /// first check that failed.

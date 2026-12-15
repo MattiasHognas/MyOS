@@ -564,6 +564,12 @@ fn newActions(from: ?*const [abi.NSIG]abi.SigAction) error{OutOfMemory}!*[abi.NS
 /// finding one by its ID (`kill`). Under the tree lock.
 var all_processes: ?*Process = null;
 
+/// The first of every process (`all_processes`), the rest by `all_next`.
+/// Under the tree lock.
+pub fn allProcessesLocked() ?*Process {
+    return all_processes;
+}
+
 fn registerLocked(p: *Process) void {
     p.all_next = all_processes;
     all_processes = p;
@@ -3994,7 +4000,10 @@ pub const Rights = packed struct(u16) {
     lock: bool = true,
     /// `poll`, `select`, and `epoll_ctl` adding it.
     poll: bool = true,
-    _pad: u6 = 0,
+    /// `myos_revoke`: taking the open file back from every descriptor on
+    /// it (`revoke.zig`). A giver keeps it and hands on a copy without.
+    revoke: bool = true,
+    _pad: u5 = 0,
 
     pub const all: Rights = .{};
 

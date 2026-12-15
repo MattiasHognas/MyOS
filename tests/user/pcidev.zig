@@ -20,8 +20,10 @@
 //! (`munmap`, `close`) and claimed by a child, which starts a DMA and is
 //! killed with it running; the device claimed again after, its bus
 //! mastering off as a new claim has it, and working: a factorial with
-//! its interrupt. The in-kernel case checks the device's configuration
-//! and the kernel's own state are as before.
+//! its interrupt. Then revoked: its calls `ENODEV`, its registers
+//! answering no more, claimed again once they are unmapped. The
+//! in-kernel case checks the device's configuration and the kernel's
+//! own state are as before.
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -50,6 +52,7 @@ fn isErr(r: u64, e: u64) bool {
 
 const ENXIO = 6;
 const EBUSY = 16;
+const ENODEV = 19;
 
 // The edu device's registers (QEMU's `hw/misc/edu.c`).
 const R_IDENT = 0x00;
@@ -214,6 +217,24 @@ pub fn main() noreturn {
     seen = 0;
     expect(factorial(api, 6) == 720, 35);
     expect(faults().count == 0, 36); // a claim's own faults only
+
+    // Revoked (`myos_revoke`, as whoever handed the descriptor on would):
+    // its calls are `ENODEV`, the device stops decoding its registers at
+    // once, and it is claimed again only once the mapping is gone.
+    const fd = proc.descriptor();
+    expect(lib.syscall(Sys.myos_revoke, fd, 0, 0) == 0, 37);
+    var f: uapi.Faults = .{};
+    expect(isErr(lib.syscall(Sys.ioctl, fd, uapi.FAULTS, @intFromPtr(&f)), ENODEV), 38);
+    expect(isErr(lib.syscall(Sys.read, fd, @intFromPtr(&count), 8), ENODEV), 39);
+    pfd[0] = .{ .fd = @intCast(fd), .events = 1 };
+    expect(lib.syscall(Sys.poll, @intFromPtr(&pfd), 1, 0) == 1 and pfd[0].revents == 0x18, 40); // POLLHUP | POLLERR
+    expect(reg(R_IDENT).* != 0x010000ED, 41); // nothing answers there now
+    expect(isErr(lib.syscall(Sys.open, @intFromPtr(path), 2, 0), EBUSY), 42);
+    expect(lib.munmap(at2, 4096) == 0, 43);
+    const third = lib.syscall(Sys.open, @intFromPtr(path), 2, 0);
+    expect(!lib.isError(third), 44);
+    _ = lib.close(third);
+    _ = lib.close(fd);
     lib.exit(0);
 }
 

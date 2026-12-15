@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
-- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
+- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
 - Wi-Fi (HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -1792,7 +1792,7 @@ Next free id: MEM-28
 
 ## Views, rights and profiles
 
-Next free id: VIEW-61
+Next free id: VIEW-62
 
 The tasks here are of two layers, kept apart
 ([decisions](decisions.md#two-layers-linuxs-access-control-as-abi-views-around-it)):
@@ -1802,19 +1802,6 @@ more.
 
 *Planned* ([decisions](decisions.md#security-by-design-views-rights-and-the-network-grant))
 
-- [ ] **VIEW-2 Rights taken back from a running process**: a right on a
-  descriptor that the one who gave it can revoke, so a compositor's
-  display and input devices can be taken away at a seat switch (Linux:
-  DRM master dropped, `EVIOCREVOKE`), and a grant withdrawn generally.
-  How is to be worked out here (a right checked through a handle the
-  giver can empty, so every copy of the descriptor loses it at once,
-  across `dup`, `fork` and a descriptor passed over a socket; what a
-  call under way and a mapping already made do then).
-  - *Done when*: a descriptor given with a right and
-    then revoked fails with a clean error in the process it was given
-    to, in its children and where it was passed on, and a mapping made
-    through it is gone or refused as decided; `EVIOCREVOKE` and the
-    drop of DRM master (`drm/drm.zig`) are built on it.
 - [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
   0 on both the socket's opener and the sender, and the network grant's
   `CONFIGURE` rule for a process that has a grant. Options: keep both
@@ -1885,6 +1872,12 @@ more.
 
 *When needed*
 
+- [ ] **VIEW-61 A revoke ends a wait on either of a call's two files**:
+  a thread records only the open file of its last `getFile`, so in a
+  call through two descriptors (`sendfile`, `splice`, `copy_file_range`)
+  a revoke of the first does not end a wait under way.
+  - *Done when*: a `splice` blocked on its input pipe ends with `ENODEV`
+    when that pipe is revoked, in a ring-3 check.
 - [ ] **VIEW-34 Another process's `fd`, `cwd`, `root`, `exe`, `environ`
   and `mem` in `/proc`**: Linux shows them to whoever may trace the
   process (ptrace(2)'s access mode check, `cred.mayTraceRead`, which
@@ -3212,7 +3205,7 @@ them, and a graphical terminal runs.
   so programs still see Linux's uAPI. The way a process drives a device
   is there ([decisions](decisions.md#a-device-is-handed-to-a-process-through-its-node));
   this is the device node on top of it, for real GPUs.
-  - *Needs* VIEW-2. *Done when*: a driver for one of QEMU's
+  - *Done when*: a driver for one of QEMU's
     devices runs as a process under QEMU's VT-d, programs use its
     device node as before, a write of its DMA outside what it was
     given is stopped, and killing it leaves the kernel whole.
@@ -3245,7 +3238,7 @@ them, and a graphical terminal runs.
   host against reference images. It refuses what a program's profile does
   not allow (screen capture, global grabs, virtual input, surfaces over
   everything) and draws a mark no client can on prompts and the chooser.
-  - *Needs* VIEW-2. *Done when*:
+  - *Done when*:
     the `desktop` scenario (with vkcube and glmark2) passes on it in place of
     Debian's, one of River's window managers runs on it, and a program
     whose profile does not allow a screen capture is refused one.

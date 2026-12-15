@@ -61,6 +61,7 @@ const kpidfd = @import("pidfd.zig");
 const kdrm = @import("drm/drm.zig");
 const kpcidev = @import("pcidev.zig");
 const open_file = @import("open_file.zig");
+const krevoke = @import("revoke.zig");
 const procfs = @import("procfs.zig");
 const kstats = @import("stats.zig");
 const stack_probe = @import("stack_probe.zig");
@@ -355,7 +356,7 @@ const Path = struct {
             }
             w.relative_to_dir = true;
             var rights: proc.Rights = undefined;
-            const of = getFileRights(w.dirfd, &rights) orelse return err(.BADF);
+            const of = getFileRights(w.dirfd, &rights) orelse return badFd(w.dirfd);
             defer putFile(of);
             if (!rights.lookup) return err(.PERM);
             if (of.kind != .directory) return err(.NOTDIR);
@@ -387,7 +388,7 @@ const Path = struct {
             }
             w.relative_to_dir = true;
             var rights: proc.Rights = undefined;
-            const of = getFileRights(w.dirfd, &rights) orelse return err(.BADF);
+            const of = getFileRights(w.dirfd, &rights) orelse return badFd(w.dirfd);
             defer putFile(of);
             if (!rights.lookup) return err(.PERM);
             if (of.kind != .directory) return err(.NOTDIR);
@@ -1481,7 +1482,7 @@ fn sysNet(rules_ptr: u64, count: u64) u64 {
 /// caller's); `EINVAL` for more than 16 rules or one that is none;
 /// `ENOTSOCK`, `EBADF`, `EFAULT`, `ENOMEM`.
 fn sysSocketNet(fd: u64, rules_ptr: u64, count: u64) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .socket) return err(.NOTSOCK);
     if (count > knetgrant.MAX_RULES) return err(.INVAL);
@@ -1527,7 +1528,7 @@ fn lacks(fd: u64, comptime right: []const u8) bool {
 
 /// `myos_rights(fd, mask)` (MyOS's own): keep only the rights of `mask`
 /// on descriptor `fd` (`proc.Rights`: bit 0 read, 1 write, 2 seek, 3
-/// map, 4 stat, 5 lookup, 6 ioctl, 7 attributes, 8 lock, 9 poll); returns
+/// map, 4 stat, 5 lookup, 6 ioctl, 7 attributes, 8 lock, 9 poll, 10 revoke); returns
 /// the rights it has now, so a mask of all ones only asks. Rights are
 /// never widened, and a `dup` or a child after `fork` has the same.
 /// `EBADF`.
@@ -1541,6 +1542,22 @@ fn sysRights(fd: u64, mask: u64) u64 {
     const kept = p.fd_info[at].rights.within(@truncate(mask));
     p.fd_info[at].rights = kept;
     return kept.bits();
+}
+
+/// `myos_revoke(fd)` (MyOS's own): take back the open file of `fd` from
+/// every descriptor on it, in this process and every other (`revoke.zig`):
+/// the calls through them fail with `ENODEV` from then on, a call waiting
+/// in one ends with it, `poll` says hung up and in error. Needs the
+/// descriptor's `revoke` right (`EPERM`), which a giver keeps and leaves
+/// out of the copy it hands on. `ENODEV` if it is taken back already,
+/// `EBADF` for a descriptor not open or made with `O_PATH`.
+fn sysRevoke(fd: u64) u64 {
+    var rights: proc.Rights = undefined;
+    const of = getFileRights(fd, &rights) orelse return badFd(fd);
+    defer putFile(of);
+    if (of.path_flags != 0) return err(.BADF);
+    if (!rights.revoke) return err(.PERM);
+    return if (krevoke.revoke(of, sourceOf(of))) 0 else err(.NODEV);
 }
 
 /// What a path may name: what the process's view shows, and with
@@ -2113,7 +2130,7 @@ fn fileMetaAt(path: []const u8, walked: ?*const vfs.Walked) ?vfs.Meta {
 /// own offset alone. `ESPIPE` for what has no offsets, `EBADF` if it is
 /// not open for writing.
 fn sysPwrite(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
-    const of = getFileWith(fd, "write") orelse return err(.BADF);
+    const of = getFileWith(fd, "write") orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
     if (!of.writable) return err(.BADF);
@@ -2127,7 +2144,7 @@ fn sysPwrite(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
 /// for a path also `EISDIR`, `ENOENT`, `EROFS`.
 fn sysFtruncate(fd: u64, length: u64) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .file or !of.writable or length > std.math.maxInt(i64)) return err(.INVAL);
     if (of.generated == null) if (growthLimited(&of.node, length)) |e| return e;
@@ -2147,7 +2164,7 @@ fn sysFtruncate(fd: u64, length: u64) u64 {
 /// the filesystem it was opened in, wherever it is renamed to, and one
 /// removed since too (its removal is put there), as Linux's.
 fn sysFsync(fd: u64, data_only: bool) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind == .directory) {
         const dir = DirText.of(of.dir.?) orelse return err(.NOMEM);
@@ -2497,7 +2514,7 @@ fn renamed(old: []const u8, new: []const u8, is_dir: bool) void {
 /// nothing else is changed by its name (`chmodName`).
 fn sysFchmod(fd: u64, mode: u64, any: bool) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
-    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return err(.BADF);
+    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return badFd(fd);
     defer putFile(of);
     switch (of.kind) {
         .file => {
@@ -2685,7 +2702,7 @@ fn chownTry(dirfd: u64, path_ptr: u64, uid: u64, gid: u64, no_follow: bool, by_p
 
 fn sysFchown(fd: u64, uid: u64, gid: u64, any: bool) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
-    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return err(.BADF);
+    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return badFd(fd);
     defer putFile(of);
     switch (of.kind) {
         .file => {
@@ -2893,7 +2910,7 @@ fn writeUevent(file: u8, arg: u8, ptr: u64, count: u64) u64 {
 fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
     if (lacks(fd, "write")) return err(.BADF);
     {
-        const of = getFile(fd) orelse return err(.BADF);
+        const of = getFile(fd) orelse return badFd(fd);
         defer putFile(of);
         switch (of.kind) {
             .console => {},
@@ -2977,7 +2994,7 @@ fn sysReadv(fd: u64, iov: u64, count: u64) u64 {
 fn sysWritev(fd: u64, iov: u64, count: u64) u64 {
     if (lacks(fd, "write")) return err(.BADF);
     {
-        const of = getFile(fd) orelse return err(.BADF);
+        const of = getFile(fd) orelse return badFd(fd);
         defer putFile(of);
         if ((of.kind == .file and !of.writable) or of.kind == .pipe_read or of.kind == .directory) return err(.BADF);
     }
@@ -3071,7 +3088,7 @@ fn readIoVec(iov: u64, index: usize) ?abi.IoVec {
 /// by line); a descriptor that is not open is `EBADF`.
 fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     if (lacks(fd, "ioctl")) return err(.NOTTY); // as for what is no terminal: programs go on without
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     const kind = of.kind;
     // A socket has one: how much there is to read (glibc's resolver asks
     // before it reads an answer).
@@ -3088,6 +3105,13 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     }
     if (kind == .input) {
         defer putFile(of);
+        // `EVIOCREVOKE` takes back the open file, as on Linux by any
+        // holder of it: `EINVAL` for an argument that is not 0.
+        if (kevdev.isRevoke(request)) {
+            if (arg != 0) return err(.INVAL);
+            _ = krevoke.revoke(of, sourceOf(of));
+            return 0;
+        }
         return kevdev.ioctl(of.input, request, arg);
     }
     if (kind == .drm) {
@@ -3560,7 +3584,35 @@ fn sysSetTidAddress(ptr: u64) u64 {
 /// Null too for a descriptor made with `O_PATH`, which is of a name and
 /// has nothing open to read, write or change through (Linux's `fdget`:
 /// `EBADF`); the calls that take one all the same ask `getFileAny`.
+/// And null for an open file taken back (`revoke.zig`), which `badFd`
+/// tells apart (`ENODEV`); `getFileRevoked` finds that one too.
 fn getFile(fd_arg: u64) ?*OpenFile {
+    const fd = fdArg(fd_arg);
+    const p = thread.current().process orelse return null;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return null;
+    const of = p.files[nospec.index(fd, p.files.len)] orelse return null;
+    if (of.path_flags != 0) return null;
+    if (!enterCall(of)) return null;
+    open_file.retain(of);
+    return of;
+}
+
+/// The calling thread named as in a call through `of` (`revoke.enter`):
+/// false, and named in none, if `of` is revoked. Under the descriptor
+/// table's lock, which the revoke takes to look for the threads
+/// (`revoke.endCalls`): it either is seen here or finds the thread.
+fn enterCall(of: *OpenFile) bool {
+    krevoke.enter(of);
+    if (!open_file.isRevoked(of)) return true;
+    krevoke.leave(of);
+    return false;
+}
+
+/// `getFile`, of an open file taken back as well: for `poll`, `select`
+/// and `epoll`, which report it hung up and in error.
+fn getFileRevoked(fd_arg: u64) ?*OpenFile {
     const fd = fdArg(fd_arg);
     const p = thread.current().process orelse return null;
     const held = p.files_lock.acquire();
@@ -3570,6 +3622,20 @@ fn getFile(fd_arg: u64) ?*OpenFile {
     if (of.path_flags != 0) return null;
     open_file.retain(of);
     return of;
+}
+
+/// The error for a descriptor `getFile` (or `getFileWith`,
+/// `getFileRights`) did not give: `ENODEV` if it is open on a file taken
+/// back (`revoke.zig`; Linux's answer for a device that is gone), else
+/// `EBADF`.
+fn badFd(fd_arg: u64) u64 {
+    const fd = fdArg(fd_arg);
+    const p = thread.current().process orelse return err(.BADF);
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len) return err(.BADF);
+    const of = p.files[nospec.index(fd, p.files.len)] orelse return err(.BADF);
+    return if (of.path_flags == 0 and open_file.isRevoked(of)) err(.NODEV) else err(.BADF);
 }
 
 /// `getFile`, of a descriptor made with `O_PATH` as well (Linux's
@@ -3599,6 +3665,7 @@ fn getFileWith(fd_arg: u64, comptime right: []const u8) ?*OpenFile {
     const at = nospec.index(fd, p.files.len);
     const of = p.files[at] orelse return null;
     if (!@field(p.fd_info[at].rights, right) or of.path_flags != 0) return null;
+    if (!enterCall(of)) return null;
     open_file.retain(of);
     return of;
 }
@@ -3614,13 +3681,16 @@ fn getFileRights(fd_arg: u64, rights: *proc.Rights) ?*OpenFile {
     if (fd >= p.files.len) return null;
     const at = nospec.index(fd, p.files.len);
     const of = p.files[at] orelse return null;
+    if (!enterCall(of)) return null;
     rights.* = p.fd_info[at].rights;
     open_file.retain(of);
     return of;
 }
 
 /// Give back a reference from `getFile`; the file is freed with its last one.
+/// The thread is in a call through it no more (`revoke.leave`).
 fn putFile(of: *OpenFile) void {
+    krevoke.leave(of);
     open_file.unref(of);
 }
 
@@ -5343,7 +5413,7 @@ fn readThrough(of: *OpenFile, offset: u64, ptr: u64, len: u64) u64 {
 /// or not open for reading; `EFAULT` if nothing could
 /// be stored. On `EFAULT` the offset is unchanged.
 fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
-    const of = getFileWith(fd, "read") orelse return err(.BADF);
+    const of = getFileWith(fd, "read") orelse return badFd(fd);
     defer putFile(of);
     switch (of.kind) {
         .file => if (!of.readable) return err(.BADF),
@@ -5377,7 +5447,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
 
 /// `pread64`: `read` from `offset`, leaving the file's own offset alone.
 fn sysPread(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
-    const of = getFileWith(fd, "read") orelse return err(.BADF);
+    const of = getFileWith(fd, "read") orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .file) return err(.SPIPE);
     if (!of.readable) return err(.BADF);
@@ -5390,7 +5460,7 @@ fn sysPread(fd: u64, ptr: u64, count: u64, offset: u64) u64 {
 /// an unknown `whence`.
 fn sysLseek(fd: u64, offset: u64, whence: u64) u64 {
     if (lacks(fd, "seek")) return err(.PERM);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind == .directory) {
         // A listing can be started again, and that is all.
@@ -5774,7 +5844,7 @@ fn timeSpecOf(ns: i64) abi.TimeSpec {
 fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
     if (lacks(fd, "attrs")) return err(.PERM);
     const KEEP_SIZE = 0x01;
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind == .pipe_read or of.kind == .pipe_write or of.kind == .pipe_both) return err(.SPIPE);
     if (of.kind != .file or !of.writable) return err(.BADF);
@@ -5792,7 +5862,7 @@ fn sysFallocate(fd: u64, mode: u64, offset: u64, len: u64) u64 {
 /// checked and taken (it changes nothing: files are in memory). `EINVAL`
 /// for unknown advice, `ESPIPE` for a pipe, `EBADF`.
 fn sysFadvise(fd: u64, advice: u64) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind == .pipe_read or of.kind == .pipe_write or of.kind == .pipe_both) return err(.SPIPE);
     return if (advice <= 5) 0 else err(.INVAL); // NORMAL, RANDOM, SEQUENTIAL, WILLNEED, DONTNEED, NOREUSE
@@ -5815,7 +5885,7 @@ fn sysSyncFileRange(fd: u64, offset: u64, nbytes: u64, flags: u64) u64 {
     const from: i64 = @bitCast(offset);
     const len: i64 = @bitCast(nbytes);
     if (from < 0 or len < 0 or from > std.math.maxInt(i64) - len) return err(.INVAL);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     switch (of.kind) {
         .file => {},
@@ -5858,7 +5928,7 @@ fn sysXattr(number: u64, f: *const arch.Frame) u64 {
     // name).
     var read_only = false;
     if (target == .fd) {
-        const of = getFile(f.rdi) orelse return err(.BADF);
+        const of = getFile(f.rdi) orelse return badFd(f.rdi);
         defer putFile(of);
         if (op == .set or op == .remove) read_only = xattrFdReadOnly(of);
     } else {
@@ -5977,9 +6047,9 @@ noinline fn socketSendKernel(of: *OpenFile, data: []const u8) u64 {
 /// bytes copied. `EINVAL` if `in_fd` is not a file, `EBADF`, `EFAULT`.
 fn sysSendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) u64 {
     if (lacks(in_fd, "read") or lacks(out_fd, "write")) return err(.BADF);
-    const in = getFile(in_fd) orelse return err(.BADF);
+    const in = getFile(in_fd) orelse return badFd(in_fd);
     defer putFile(in);
-    const out = getFile(out_fd) orelse return err(.BADF);
+    const out = getFile(out_fd) orelse return badFd(out_fd);
     defer putFile(out);
     if (in.kind != .file or !in.readable) return err(.INVAL);
     var offset: u64 = if (offset_ptr != 0) fromUser(u64, offset_ptr) orelse return err(.FAULT) else open_file.getOffset(in);
@@ -6017,9 +6087,9 @@ fn sysSendfile(out_fd: u64, in_fd: u64, offset_ptr: u64, count: u64) u64 {
 fn sysCopyFileRange(in_fd: u64, off_in_ptr: u64, out_fd: u64, off_out_ptr: u64, len: u64, flags: u64) u64 {
     if (lacks(in_fd, "read") or lacks(out_fd, "write")) return err(.BADF);
     if (flags != 0) return err(.INVAL);
-    const in = getFile(in_fd) orelse return err(.BADF);
+    const in = getFile(in_fd) orelse return badFd(in_fd);
     defer putFile(in);
-    const out = getFile(out_fd) orelse return err(.BADF);
+    const out = getFile(out_fd) orelse return badFd(out_fd);
     defer putFile(out);
     if (in.kind != .file or out.kind != .file) return err(.INVAL);
     if (!in.readable or !out.writable) return err(.BADF);
@@ -6272,7 +6342,7 @@ const Utimens = struct {
 /// (`vfs.dirs.movesLock`), or where it is kept once it was removed
 /// (`changeGoneDir`), as Linux sets the times of the inode.
 fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool, any: bool) u64 {
-    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return err(.BADF);
+    const of = (if (any) getFileAny(fd) else getFile(fd)) orelse return badFd(fd);
     defer putFile(of);
     switch (of.kind) {
         .file => {
@@ -6886,7 +6956,7 @@ fn setCwdTo(d: *vfs.Dir) void {
 /// which gets which is not defined, as with a file.
 fn sysGetdents64(fd: u64, buf: u64, count: u64) u64 {
     if (lacks(fd, "lookup")) return err(.PERM);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .directory) return err(.NOTDIR);
     const len = @min(count, abi.MAX_RW_COUNT);
@@ -7922,7 +7992,7 @@ fn selectUntil(nfds: u64, sets: [3]u64, deadline: ?u64) u64 {
             if (want[words + word] & bit != 0) events |= out_bits;
             if (want[2 * words + word] & bit != 0) events |= abi.POLL.PRI;
             if (events == 0) continue;
-            const of = getFile(fd) orelse return err(.BADF);
+            const of = getFileRevoked(fd) orelse return err(.BADF);
             defer putFile(of);
             if (lacks(fd, "poll")) return err(.BADF); // as if not open: nothing to wait for through it
             if (first) hooks.add(of, &waiter); // before its state is looked at
@@ -7965,7 +8035,7 @@ fn pollUntil(fds: u64, count: u64, deadline: ?u64) u64 {
             var entry = fromUser(abi.PollFd, at) orelse return err(.FAULT);
             entry.revents = 0;
             if (entry.fd >= 0) {
-                if (getFile(@intCast(entry.fd))) |of| {
+                if (getFileRevoked(@intCast(entry.fd))) |of| {
                     if (lacks(@intCast(entry.fd), "poll")) {
                         entry.revents = abi.POLL.NVAL; // as if not open: nothing to wait for through it
                     } else {
@@ -8059,6 +8129,10 @@ const Hooks = struct {
 fn pollState(of: *OpenFile, events: i16) i16 {
     const in_bits: i16 = abi.POLL.IN | abi.POLL.RDNORM;
     const out_bits: i16 = abi.POLL.OUT | abi.POLL.WRNORM;
+    // Taken back (`revoke.zig`): hung up and in error, as Linux's evdev
+    // says of a revoked client. An input device says so itself, readable
+    // still while events are left in its ring, as there.
+    if (of.kind != .input and open_file.isRevoked(of)) return abi.POLL.HUP | abi.POLL.ERR;
     switch (of.kind) {
         // The console can be written to, and read once a line is typed.
         .console => return events & (abi.POLL.OUT | if (tty.readable()) @as(i16, abi.POLL.IN) else 0),
@@ -8158,7 +8232,7 @@ fn sysFlock(fd: u64, op: u64) u64 {
     if (lacks(fd, "lock")) return err(.PERM);
     const what = op & ~@as(u64, abi.LOCK.NB);
     if (what != abi.LOCK.SH and what != abi.LOCK.EX and what != abi.LOCK.UN) return err(.INVAL);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     const owner = open_file.id(of);
     const key: kflock.Key = if (of.kind == .file)
@@ -8264,7 +8338,7 @@ fn sysSignalfd(fd: u64, mask_ptr: u64, size: u64, flags: u64) u64 {
     const p = thread.current().process orelse return err(.BADF);
     const mask = (fromUser(u64, mask_ptr) orelse return err(.FAULT)) & ~signal.UNBLOCKABLE;
     if (@as(i32, @truncate(@as(i64, @bitCast(fd)))) != -1) {
-        const of = getFile(fd) orelse return err(.BADF);
+        const of = getFile(fd) orelse return badFd(fd);
         defer putFile(of);
         if (of.kind != .signalfd) return err(.INVAL);
         @atomicStore(u64, &of.signal_mask, mask, .release);
@@ -8403,7 +8477,7 @@ fn sysInotifyInit(flags: u64) u64 {
 /// past the watches an instance may have.
 fn sysInotifyAddWatch(fd: u64, path_ptr: u64, mask_arg: u64) u64 {
     const mask: u32 = @truncate(mask_arg);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .inotify) return err(.INVAL);
     var given = switch (Path.fromFollowing(CWD, path_ptr, mask & kinotify.IN.DONT_FOLLOW == 0)) {
@@ -8425,7 +8499,7 @@ fn sysInotifyAddWatch(fd: u64, path_ptr: u64, mask_arg: u64) u64 {
 
 /// `inotify_rm_watch`. `EINVAL` for a watch the instance does not have.
 fn sysInotifyRmWatch(fd: u64, wd: u64) u64 {
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .inotify) return err(.INVAL);
     return if (kinotify.removeWatch(of.inotify, @truncate(@as(i64, @bitCast(wd))))) 0 else err(.INVAL);
@@ -8451,7 +8525,7 @@ fn inotifyRead(of: *OpenFile, ptr: u64, count: u64) u64 {
 /// The open file `fd` is on, if it is a socket (`ENOTSOCK` otherwise,
 /// `EBADF` for no descriptor). The caller gives it back with `putFile`.
 fn socketFile(fd: u64) union(enum) { of: *OpenFile, err: u64 } {
-    const of = getFile(fd) orelse return .{ .err = err(.BADF) };
+    const of = getFile(fd) orelse return .{ .err = badFd(fd) };
     if (of.kind != .socket) {
         putFile(of);
         return .{ .err = err(.NOTSOCK) };
@@ -10412,7 +10486,7 @@ fn sysTimerfdCreate(clock_id: u64, flags: u64) u64 {
 /// The timer of the timerfd `fd`: `EBADF`, or `EINVAL` for another kind
 /// of descriptor. Held: `putFile` it.
 fn timerfdOf(fd: u64) union(enum) { of: *OpenFile, fail: u64 } {
-    const of = getFile(fd) orelse return .{ .fail = err(.BADF) };
+    const of = getFile(fd) orelse return .{ .fail = badFd(fd) };
     if (of.kind != .timerfd) {
         putFile(of);
         return .{ .fail = err(.INVAL) };
@@ -10594,10 +10668,10 @@ fn sysEpollCtl(epfd: u64, op_code: u64, fd: u64, event_ptr: u64) u64 {
     var event: abi.EpollEvent = .{ .events = 0, .data = 0 };
     if (op_code != abi.EPOLL.CTL_DEL) event = fromUser(abi.EpollEvent, event_ptr) orelse return err(.FAULT);
     if (op_code != abi.EPOLL.CTL_DEL and lacks(fd, "poll")) return err(.PERM);
-    const ep_file = getFile(epfd) orelse return err(.BADF);
+    const ep_file = getFile(epfd) orelse return badFd(epfd);
     defer putFile(ep_file);
     // The open file the descriptor is on now is what is watched.
-    const watched = getFile(fd) orelse return err(.BADF);
+    const watched = getFileRevoked(fd) orelse return err(.BADF);
     defer putFile(watched);
     switch (watched.kind) {
         .file, .directory => return err(.PERM),
@@ -10641,7 +10715,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ns: i64, sigmask_p
     const max_events: i32 = @truncate(@as(i64, @bitCast(max)));
     if (max_events <= 0 or max_events > 1 << 20) return err(.INVAL);
     if (!user_range.valid(events_ptr, @as(u64, @intCast(max_events)) * @sizeOf(abi.EpollEvent))) return err(.FAULT);
-    const ep_file = getFile(epfd) orelse return err(.BADF);
+    const ep_file = getFile(epfd) orelse return badFd(epfd);
     defer putFile(ep_file);
     if (ep_file.kind != .epoll) return err(.INVAL);
     const t = thread.current();
@@ -10673,7 +10747,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ns: i64, sigmask_p
                 for (taken[k..]) |rest| kepoll.putBack(rest);
                 break;
             }
-            const of = getFile(w.fd) orelse {
+            const of = getFileRevoked(w.fd) orelse {
                 kepoll.drop(w); // closed: the watch ends
                 continue;
             };
@@ -10730,7 +10804,7 @@ fn watchEvents(of: *OpenFile, a: kepoll.Asked) ?struct { events: u32, version: u
 /// `poll` on the instance or a watch on it (`kepoll.anyReady`); `gone` for
 /// one whose descriptor is closed or on another open file now.
 fn watchLook(w: *kepoll.Watch) kepoll.Look {
-    const of = getFile(w.fd) orelse return .gone;
+    const of = getFileRevoked(w.fd) orelse return .gone;
     defer putFile(of);
     if (open_file.id(of) != w.file) return .gone;
     return if (watchEvents(of, kepoll.asked(w)) != null) .ready else .not_ready;
@@ -10744,7 +10818,8 @@ fn watchLook(w: *kepoll.Watch) kepoll.Look {
 fn objectVersion(of: *OpenFile, events: u32) u64 {
     const in = events & (abi.EPOLL.IN | abi.EPOLL.PRI | abi.EPOLL.RDHUP | abi.POLL.RDNORM) != 0;
     const out = events & (abi.EPOLL.OUT | abi.POLL.WRNORM) != 0;
-    return switch (of.kind) {
+    // Taken back: one more edge, the hang-up's.
+    return @intFromBool(open_file.isRevoked(of)) +% switch (of.kind) {
         .pipe_read => kpipe.versions(of.pipe).in,
         .pipe_write => kpipe.versions(of.pipe).out,
         .pipe_both => pickVersion(kpipe.versions(of.pipe), in, out),
@@ -11286,7 +11361,7 @@ fn sysPidfdOpen(pid_arg: u64, flags_arg: u64) u64 {
 /// rule, `EAGAIN` with the real-time queue full.
 fn sysPidfdSendSignal(fd: u64, sig_arg: u64, info_ptr: u64, flags: u64) u64 {
     if (@as(u32, @truncate(flags)) != 0) return err(.INVAL);
-    const of = getFile(fd) orelse return err(.BADF);
+    const of = getFile(fd) orelse return badFd(fd);
     defer putFile(of);
     if (of.kind != .pidfd) return err(.BADF);
     const sig: i32 = @bitCast(@as(u32, @truncate(sig_arg)));
@@ -11367,7 +11442,7 @@ fn sysWaitid(idtype: u64, id: u64, info_ptr: u64, options: u64, rusage_ptr: u64)
         abi.P.PIDFD => blk: {
             const fd: i32 = @bitCast(@as(u32, @truncate(id)));
             if (fd < 0) return err(.INVAL);
-            const of = getFile(@intCast(fd)) orelse return err(.BADF);
+            const of = getFile(@intCast(fd)) orelse return badFd(@intCast(fd));
             defer putFile(of);
             if (of.kind != .pidfd) return err(.BADF);
             if (nonblocking(of)) nohang = true;
@@ -12604,7 +12679,7 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             if (f.r9 % 4096 != 0) break :blk err(.INVAL); // checked for every mapping, as on Linux
             // The descriptor and the offset only mean something for a file.
             if (f.r10 & abi.MAP.ANONYMOUS != 0) break :blk user_memory.mmap(p, f.rdi, f.rsi, f.rdx, f.r10, null);
-            const of = getFile(f.r8) orelse break :blk err(.BADF);
+            const of = getFile(f.r8) orelse break :blk badFd(f.r8);
             defer putFile(of); // the mapping keeps the file, not the descriptor
             if (lacks(f.r8, "map")) break :blk err(.ACCES); // as for a mode that does not allow it
             // The DRM device: a dumb buffer, by the offset `MAP_DUMB` gave.
@@ -12702,6 +12777,9 @@ pub var trace_all: bool = false;
 
 fn dispatchCall(f: *arch.Frame) void {
     dispatchOne(f);
+    // A wait ended by the open file being taken back fails as Linux
+    // fails a call on a device that went away (`revoke.zig`).
+    f.rax = krevoke.callEnded(f.rax);
     // What it sent to ourselves was taken in by another CPU (TCP's
     // thread): it is in by the time the call returns, as when this one
     // takes it in (`stack.settleLoopback`).
@@ -12880,6 +12958,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.myos_view_move => sysViewMove(f.rdi, f.rsi),
         Sys.myos_profiles => sysProfiles(f.rdi, f.rsi),
+        Sys.myos_revoke => sysRevoke(f.rdi),
         Sys.chroot => sysChroot(f.rdi),
         Sys.pivot_root => sysPivotRoot(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),
