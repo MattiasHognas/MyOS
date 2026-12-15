@@ -111,7 +111,7 @@
 #          then y) and installed again (session-userland.txt); then a
 #          boot where the tree has the name of one whose removal was cut
 #          off, which init has finished (session-userland-reboot.txt).
-#          With a seed, four more on an empty state volume of 1 GiB,
+#          With a seed, four more on an empty state volume of 2 GiB,
 #          with the seed's packages made into .deb files again
 #          (tools/seed-debs): the install cut off inside dpkg and gone
 #          on with, to the volume's link (session-userland-dpkg.txt);
@@ -174,10 +174,14 @@
 #          seatd without a virtual terminal and sway drawing with the
 #          CPU, two foot windows opened through swaymsg, a command typed
 #          into one by QEMU's virtio keyboard, wlr-randr, wayland-info
-#          and grim, the focus moved and a window closed
-#          (session-desktop.txt). QEMU's `screendump` of the two windows
-#          and of the one left is held by `tools/screen-check desktop`
-#          to sway's bar, the windows and the typed command's output;
+#          and grim, the focus moved and a window closed; then vkcube
+#          on lavapipe and a short glmark2 (OpenGL ES) on llvmpipe, its
+#          score shown (session-desktop.txt). QEMU's `screendump` of the
+#          two windows and of the one left is held by `tools/screen-check
+#          desktop` to sway's bar, the windows and the typed command's
+#          output, and those of vkcube's and glmark2's windows (two
+#          each, a second apart) by `tools/screen-check frame` to
+#          frames a client rendered;
 #          the first is kept as desktop.png. Skipped as modetest is,
 #          with KVM as modetest (MYOS_USERLAND_TIMEOUT: the boot's limit
 #          in seconds, 1200)
@@ -269,6 +273,12 @@ seed_first_block=2048
 seed_last_block=2095103
 seed_myfs_offset=$((seed_first_block * 512))
 seed_myfs_length=$(((seed_last_block - seed_first_block + 1) * 512))
+# The userland scenario's disk (2 GiB): the same, to block 4192255.
+# Debian with every package of the archive (Mesa's drivers among them)
+# leaves less than 100 MiB of 1 GiB, and the boot into it upgrades
+# libc6 and makes a second tree after that.
+userland_last_block=4192255
+userland_myfs_length=$(((userland_last_block - seed_first_block + 1) * 512))
 
 # The myfs volume of the test disk's fourth partition (build.zig: blocks
 # 131072 to 196574 of 512 bytes), which `tools/fsck-myfs` checks on every
@@ -1460,8 +1470,8 @@ boot_scenario() {
             echo "$status" >"$out/userland/first-status"
             boot_served userland_reboot max 2 userland_cut tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
             # With a seed: its packages, made into .deb files again
-            # (`make_seed_archive`), on an empty state volume of 1 GiB as
-            # the seed scenario's, the image without a seed: installed by
+            # (`make_seed_archive`), on an empty state volume of 2 GiB (as
+            # the seed scenario's, larger), the image without a seed: installed by
             # Debian's own dpkg in the tree; then a boot into it.
             rm -rf "$out/userland/dpkg-status" "$out/userland/alone-status" "$out/userland_alone" "$out/userland/debian-status" "$out/userland/restart-status" "$out/userland_restart" "$out/userland/removed-status" "$out/userland/again" "$out/userland_dpkg" "$out/userland_debian" "$out/userland_removed" "$out/userland_again"
             if [[ -f "$served/seed.list" ]]; then
@@ -1479,8 +1489,8 @@ boot_scenario() {
                 local dpkg_cpu="${MYOS_USERLAND_CPU:-max}"
                 [[ -z "${MYOS_USERLAND_CPU:-}" && -w /dev/kvm ]] && dpkg_cpu=host
                 rm -f "$out/userland/state.img"
-                zig-out/bin/mkgpt --size 1G "$out/userland/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
-                zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/userland/state.img" >/dev/null
+                zig-out/bin/mkgpt --size 2G "$out/userland/state.img" "state:$seed_first_block:$userland_last_block" >/dev/null
+                zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$userland_myfs_length" --time "$(date +%s)" "$out/userland/state.img" >/dev/null
                 local seed_sha
                 seed_sha=$(sha256sum "$served/seed.list" | cut -d' ' -f1)
                 sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@SEED_SHA@/$seed_sha/g" tests/shell/session-userland-dpkg.txt >"$out/userland/session-dpkg.txt"
@@ -2036,6 +2046,18 @@ run_scenario() {
             # The focus moved to the first window, which is closed.
             expect_line '^focus=0 focused one$'
             expect_line '^kill=0 windows 1 focused two$'
+            # Clients drawing with Mesa's CPU renderers: vkcube through
+            # lavapipe (its device named after llvmpipe, the CPU's, Mesa's
+            # llvmpipe driver as vulkaninfo says), glmark2's OpenGL ES
+            # build through llvmpipe, which ends with its score.
+            expect_line '^vkcube-window=0 focused vkcube$'
+            expect_line '^Selected GPU 0: llvmpipe \(LLVM [0-9.]+, [0-9]+ bits\), type: Cpu$'
+            expect_line '^vulkaninfo PHYSICAL_DEVICE_TYPE_CPU DRIVER_ID_MESA_LLVMPIPE$'
+            expect_line '^glmark2-running=0 focused glmark2$'
+            expect_line '^glmark2=0$'
+            expect_line '^    GL_RENDERER: +llvmpipe \(LLVM [0-9.]+, [0-9]+ bits\)$'
+            expect_line '^ +glmark2 Score: [0-9]+ *$'
+            echo "note: glmark2 on llvmpipe: $(grep -a -m1 -o 'glmark2 Score: [0-9]*' "$log"); FPS $(grep -a -o '^\[[a-z]*\].*: FPS: [0-9]*' "$log" | sed 's/\].*FPS:/]/' | tr '\n' ' ')"
             expect_line '^sway-exit=0$'
             expect_line '^ended$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
@@ -2053,6 +2075,19 @@ run_scenario() {
                     fail "the screen is not sway's as it should be: $(tr '\n' ' ' <"$out/desktop/${shot%%:*}.txt")"
                 else
                     sed 's/^/note: /' "$out/desktop/${shot%%:*}.txt"
+                fi
+            done
+            # The clients' frames in the focused window: a rendered
+            # picture, and a second one a second later other (vkcube's
+            # cube turns, glmark2's scenes move).
+            local client
+            for client in vkcube glmark2; do
+                if [[ ! -f "$out/desktop/$client.ppm" || ! -f "$out/desktop/$client-next.ppm" ]]; then
+                    fail "no pictures of the screen: $client"
+                elif ! zig-out/bin/screen-check frame "$out/desktop/$client.ppm" "$out/desktop/$client-next.ppm" >"$out/desktop/$client.txt"; then
+                    fail "no frames of $client on the screen: $(tr '\n' ' ' <"$out/desktop/$client.txt")"
+                else
+                    sed 's/^/note: /' "$out/desktop/$client.txt"
                 fi
             done
             if [[ -f "$out/desktop/desktop.png" ]]; then echo "note: sway's screen: $out/desktop/desktop.png"; fi
@@ -3123,7 +3158,7 @@ run_scenario() {
                 expect_line '^MYOS_SEED_DONE status=0 held=0$'
                 expect_stack_held "in the boot after the removal"
             fi
-            if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" "$out/userland/state.img" >"$out/userland/fsck-state.txt" 2>&1; then
+            if ! zig-out/bin/fsck-myfs --offset "$seed_myfs_offset" --length "$userland_myfs_length" "$out/userland/state.img" >"$out/userland/fsck-state.txt" 2>&1; then
                 fail "fsck-myfs found the state volume damaged after the install: $(head -5 "$out/userland/fsck-state.txt" | tr '\n' ' ')"
             fi
             fi

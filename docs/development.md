@@ -1219,7 +1219,13 @@ package
   `wlr-randr`, `grim`, `wtype` and `evtest`. The desktop's bring Mesa's
   drivers and LLVM (`mesa-libgallium`, `libllvm19`, `libz3-4`, some
   42 MiB of the 55.5 MiB its 92 packages are), since wlroots links EGL
-  and GBM; rendering with pixman loads none of them.
+  and GBM; rendering with pixman loads none of them. Then Mesa's
+  drivers for clients that draw with the CPU, `libgl1-mesa-dri`,
+  `libegl-mesa0`, `libegl1`, `libgles2`, `mesa-vulkan-drivers` (lavapipe)
+  and `libvulkan1`, with `glmark2-es2-wayland` and `vulkan-tools`
+  (`vkcube`): of these only `mesa-vulkan-drivers`, `glmark2-es2-wayland`,
+  `glmark2-data`, `libwayland-egl1` and `vulkan-tools` were not already
+  there, 5 packages and 20.4 MiB.
   `tools/archive/packages.list` is what those need beyond the
   seed's packages, themselves included: made, never edited, by
   `tools/userland-list --needed-by`, which follows `Depends` and
@@ -1284,8 +1290,8 @@ package
   `tools/archive/make.sh zig-out/archive` makes the real one on any
   host.
 - **Its size** (as `tools/archive/make.sh` makes it from the list of
-  2026-12-15): `archive.tar` is 127.8 MiB (134,031,360 bytes), 189
-  packages (187 of `packages.list` and the 2 of `updates.list`) and two
+  2026-12-15): `archive.tar` is 148.3 MiB (155,453,440 bytes), 194
+  packages (192 of `packages.list` and the 2 of `updates.list`) and two
   indexes.
 
 ### Debian from the prompt

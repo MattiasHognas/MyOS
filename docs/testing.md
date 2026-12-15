@@ -92,15 +92,18 @@ leaves out):
 | `seed` | Three boots of the image with Debian's first tree beside it and an empty state volume: the seed is unpacked into `/var/lib/myos/userlands/debian` and laid over the tree, and `session-seed.txt` is typed in Debian's `dash`; then a boot without the command line's words (MyOS's own prompt, the tree at its place); then one into the linked tree | Exit code 1 in all three; the unpacking said and the seed's memory given back; `dpkg`, `dash` and `bash` at work, a setuid program's mode, the mounts; the stack peak under its limit; `fsck-myfs` clean |
 | `userland` | `userland install debian` and `userland remove debian` at MyOS's prompt and under Debian, against an archive the host serves: with three tiny packages, then with the seed's 69 packages made into `.deb` files again, then (with the pinned archive) Debian's own `apt` installing and running real programs, the first desktop's packages among them | Exit code 1 in every boot; each refusal, fetch, cut-off, removal and restart as listed [below](#the-debian-scenarios); the stack peak under its limit; `fsck-myfs` clean |
 | `modetest` | libdrm's own programs on the display: the seed unpacked, `apt` installs `libdrm-tests` and `udev` from the served archive, and `session-modetest.txt` runs `drmdevice`, Debian's `udevd` with every device triggered and `udevadm monitor` listening, `udevadm info` on the input devices and the card, `modetest` listing the device, setting a mode and flipping pages, then a panic forced over the picture | Exit code 3 (the panic); the programs' output; QEMU's pictures of the screen held pixel for pixel to libdrm's patterns by `tools/screen-check`, and the panic's text read off the last one |
-| `desktop` | The first desktop: the seed unpacked, `apt` installs sway, foot, seatd, udev and the tools to look with from the served archive, and `session-desktop.txt` starts `udevd`, `evtest` on three devices while QEMU presses keys and moves the mouse, `seatd` and sway; two foot windows opened through `swaymsg exec`, a command typed into one by QEMU's keyboard, `wlr-randr`, `wayland-info` and `grim`, the focus moved and a window closed | Exit code 1 (`exit` in the session); the programs' output; QEMU's pictures of the screen held by `tools/screen-check desktop` to sway's bar, its windows side by side, and the typed command drawn again as foot's output; the first picture kept as `desktop.png` |
+| `desktop` | The first desktop: the seed unpacked, `apt` installs sway, foot, seatd, udev, the tools to look with, Mesa's CPU renderers, vkcube and glmark2 from the served archive, and `session-desktop.txt` starts `udevd`, `evtest` on three devices while QEMU presses keys and moves the mouse, `seatd` and sway; two foot windows opened through `swaymsg exec`, a command typed into one by QEMU's keyboard, `wlr-randr`, `wayland-info` and `grim`, the focus moved and a window closed; then `vkcube` (lavapipe) and a short `glmark2-es2-wayland` (llvmpipe) | Exit code 1 (`exit` in the session); the programs' output; QEMU's pictures of the screen held by `tools/screen-check desktop` to sway's bar, its windows side by side, and the typed command drawn again as foot's output, and by `tools/screen-check frame` to frames rendered in vkcube's and glmark2's windows (a second picture of each other); glmark2's score as a note; the first picture kept as `desktop.png` |
 | `desktop_virtio` | The desktop on a virtio-gpu of two outputs (the console on the VGA beside it): as `desktop`, `apt` installs sway, foot, seatd, udev and wlr-randr, and `session-desktop-virtio.txt` starts `udevd`, `seatd` and sway on the one output the host shows, with a foot window; the host turns on the second (`#vnc-resize 1 800 600`), and a foot window opens on it; then the host resizes the first (`#vnc-resize 0 1024 768`) and sway is told to take the new size (`swaymsg output Virtual-1 mode`) | Exit code 1; udev's `ID_PATH` of the card on PCI; sway's outputs and their modes at each step (sway keeps the first output's mode after the host resizes it, as wlroots does on Linux, until told); the kernel's preferred mode the new size; QEMU's picture of each output, and of the first again at its new size, held by `tools/screen-check desktop` to sway's bar and a window |
 | `apt` | Run only when named: Debian's `dpkg` and `apt` on the seed's tree against Debian's own archive on the network (`session-apt-seed.txt`, `session-apt.txt`, `session-apt-reboot.txt`) | Exit code 1 in all three boots; every step's exit status 0, the installed programs run, and all of it there after a restart |
 | `debian` | Run only when named: Debian installed from MyOS's prompt as a person does it, from `snapshot.debian.org`, then booted (`session-debian-install.txt`, `session-debian.txt`) | Exit code 1 in both boots; 69 packages fetched and set up, the userland laid over the tree, `apt-get install` of a package that runs |
 
 ### The Debian scenarios
 
-`seed`, `userland`, `modetest`, `apt` and `debian` boot with two CPUs and
-1 GiB of memory, on an empty state volume of 1 GiB of their own.
+`seed`, `userland`, `modetest`, `desktop`, `apt` and `debian` boot with two
+CPUs and 1 GiB of memory, on an empty state volume of their own: 1 GiB,
+and 2 GiB for `userland`, whose Debian with every package of the archive
+(Mesa's drivers among them) would leave too little of 1 GiB for the
+upgrade of `libc6` and the second tree made after it.
 [Development](development.md) says how the seed and the archive are made
 and pinned.
 
@@ -271,6 +274,21 @@ text in the focused terminal drawn again, pixel for pixel, further
 right in the line above it: the command's output under the command
 itself. The first picture is kept as `desktop.png` beside the log
 where the host has ImageMagick.
+
+Then clients that draw with Mesa's CPU renderers: `vkcube --wsi
+wayland` on lavapipe (Vulkan's Wayland surface; the device it selects is
+named after llvmpipe, and `vulkaninfo --summary` says it is the CPU's,
+Mesa's llvmpipe driver), focused beside the terminal, with two of the
+host's pictures a second apart; then `glmark2-es2-wayland` with three
+scenes (build, texture and phong shading, of 3, 5 and 3 seconds) on
+llvmpipe, two pictures a second apart once the first scene has ended,
+its `GL_RENDERER` and its score, which the scenario prints as a note.
+`tools/screen-check frame` holds each pair to frames a client
+rendered: below the focused window's title bar and within its borders,
+64 colours or more in the first, and the second other in one pixel in a
+hundred or more there. Colours alone tell no frame from text (glmark2's
+grey horse has some 250, a terminal's few lines some 150); a terminal
+does not move between two pictures, a scene does.
 
 **`apt`** has the test kernel's `apt` scenario: as `seed`, with the
 network configured by DHCP before `init`. Its session runs `dpkg
@@ -1090,7 +1108,7 @@ tests. By area:
 | Filesystems on a disk | `myfs`, `myfs_damage`, `overlay`, `erofs`, `erofs_z`, `lz4`, `fat32`, `fat32_write`, `crash_replay`, `persist_plan` | [How the filesystems are tested](#how-the-filesystems-are-tested): myfs against a model and in every crash state, the overlay, the EROFS reader and `tools/mkerofs` with compressed files and Linux's `mkfs.erofs` and `fsck.erofs` where the host has them, the LZ4 decoder, FAT32 read and written, the crash replay and the promises the `persist` scenario holds programs to |
 | Users, views and rights | `cred`, `scm_creds`, `viewids`, `viewmoves`, `netgrant`, `profiles` | Credentials, capabilities and permissions over every state of a small set, against models written from the manual pages; who a sender may say it is; the identities a view allows; views that move; the network grant's rules; profiles: their words, files that are wrong, the table and what applying one gives, the ready profiles |
 | The network | `net`, `reassembly`, `tcp`, `tcp_wire`, `tcp_script` (with the runner `tcp_script.zig`), `rtnetlink`, `bpf` | Packets and checksums, IPv4 reassembly, TCP step by step and over a lossy wire, segments as they come off the wire and damaged, the [TCP scripts](#tcp-scripts), route netlink's messages, classic BPF's checker and interpreter (socket filters) |
-| The display and input | `drm`, `edid`, `virtio_gpu`, `evdev`, `uevent`, `screen_check` | DRM's ioctl numbers and structures against Linux's headers and the rules of its mode-setting core, with several outputs and virtio-gpu's card in `/sys`; the modes of an EDID and CVT's timings as Linux makes them; virtio-gpu's commands byte for byte; the input devices' core and key tables; device events' form and what a write to a `uevent` file asks for; `tools/screen-check`, sway's screen among its pictures |
+| The display and input | `drm`, `edid`, `virtio_gpu`, `evdev`, `uevent`, `screen_check` | DRM's ioctl numbers and structures against Linux's headers and the rules of its mode-setting core, with several outputs and virtio-gpu's card in `/sys`; the modes of an EDID and CVT's timings as Linux makes them; virtio-gpu's commands byte for byte; the input devices' core and key tables; device events' form and what a write to a `uevent` file asks for; `tools/screen-check`, sway's screen and a client's frame in it among its pictures |
 | `/proc`, logs and the profiler | `cpuinfo`, `log_format`, `profile_sort` | `/proc/cpuinfo` built from `cpuid`, log formatting, the profiler's sort |
 | MyOS's programs | `sh_words`, `env_file`, `util`, `deb`, `untar`, `http_get`, `dns_text`, `net_text`, `disk_layout`, `net_peer` | How the shell splits a line, how `init` reads `/etc/environment`, what the programs share, `userland`'s reading of Debian's packages and its HTTP client, `seed`'s tar unpacker, name lookups and the network programs' text, what `myos-install` puts on a disk, what `net-peer --serve` answers |
 

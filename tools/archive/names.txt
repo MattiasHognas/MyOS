@@ -9,7 +9,11 @@
 # display's card, in the same scenario) since 2026-12-14. sway, foot,
 # seatd, wayland-utils, wlr-randr, grim, wtype and evtest (the first
 # desktop's packages, which `userland` installs and runs without a
-# display) since 2026-12-15.
+# display) since 2026-12-15. Mesa's GL, EGL and Vulkan drivers for
+# clients drawing with the CPU (llvmpipe and lavapipe: libgl1-mesa-dri,
+# libegl-mesa0, libegl1, libgles2, mesa-vulkan-drivers, libvulkan1),
+# glmark2's OpenGL ES build for Wayland and vulkan-tools (vkcube), which
+# the `desktop` scenario runs under sway, since 2026-12-15.
 curl
 ca-certificates
 man-db
@@ -32,3 +36,11 @@ wlr-randr
 grim
 wtype
 evtest
+libgl1-mesa-dri
+libegl-mesa0
+libegl1
+libgles2
+mesa-vulkan-drivers
+libvulkan1
+glmark2-es2-wayland
+vulkan-tools

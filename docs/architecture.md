@@ -789,7 +789,10 @@ user 0: `systemd-udevd` and `udevadm trigger` give the input devices
 and the card their properties, `seatd` (with no virtual terminal,
 `SEATD_VTBOUND=0`) opens them for the compositor, and sway draws with
 the CPU (`WLR_RENDERER=pixman`, `LIBSEAT_BACKEND=seatd`) in a runtime
-directory made for user 0. Read: `src/kernel/drm/drm.zig`,
+directory made for user 0. Its clients draw with the CPU too: OpenGL
+and OpenGL ES with Mesa's llvmpipe and Vulkan with its lavapipe, which
+hand sway their frames in shared memory (`wl_shm`) and need no GPU,
+render node or `udmabuf`. Read: `src/kernel/drm/drm.zig`,
 [decisions](decisions.md#a-desktop-session-is-started-from-debians-side).
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP

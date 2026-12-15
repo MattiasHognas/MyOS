@@ -1,7 +1,7 @@
 //! Host tests of `tools/screen-check`: the patterns of libdrm's
 //! `modetest` made again, a picture of the screen held to them, and the
 //! console's text read off a picture where a panic drew it over one;
-//! sway's screen as `desktop.zig` finds it.
+//! sway's screen as `desktop.zig` finds it, and a client's frame in it.
 
 const std = @import("std");
 const testing = std.testing;
@@ -246,4 +246,49 @@ test "a picture of the DRM test programs', and one with a pixel wrong" {
     try expectEqual(@as(u32, 7), c.first.?.y);
     // As /test/drm_virtio draws it.
     try expectEqual(@as(u32, 0x55 << 16 | 0x3C << 8 | 31), screen.drmPicture(0, 0, 1));
+}
+
+/// sway's screen with a client's frame in the focused window: `Sway`'s
+/// bar and windows, the inside of the right one a gradient moved by
+/// `shift` pixels, as a cube turns between two pictures.
+const Rendered = struct {
+    shift: u32 = 0,
+
+    fn at(r: Rendered, x: u32, y: u32, w: u32, h: u32) u32 {
+        const s: Sway = .{};
+        const c = s.at(x, y, w, h);
+        if (c != desktop.color.terminal or x < w / 2 or y < 34) return c;
+        return ((x + r.shift) * 3 & 0xff) << 16 | (y * 5 & 0xff) << 8 | ((x + y) & 0xff);
+    }
+};
+
+test "a client's frame in the focused window: its inside, its colours, a later frame other" {
+    const text = try ppm(320, 200, Sway{});
+    defer testing.allocator.free(text);
+    const t = try screen.parsePpm(text);
+    const a = desktop.inside(t, desktop.examine(t)) orelse return error.NoWindow;
+    try expectEqual(desktop.Area{ .x0 = 163, .x1 = 318, .y0 = 34, .y1 = 198 }, a);
+    // A terminal's lines: its background and its text's few shades.
+    try expectEqual(@as(u32, 3), desktop.colours(t, a));
+    const frame = try ppm(320, 200, Rendered{});
+    defer testing.allocator.free(frame);
+    const f = try screen.parsePpm(frame);
+    try expectEqual(a, desktop.inside(f, desktop.examine(f)).?);
+    try testing.expect(desktop.colours(f, a) >= desktop.FRAME_COLOURS);
+    try expectEqual(@as(u32, desktop.MAX_COLOURS), desktop.colours(f, a));
+    // The same frame again moves nothing; the next moves most of it.
+    try expectEqual(@as(u32, 0), desktop.changed(f, f, a));
+    const next = try ppm(320, 200, Rendered{ .shift = 1 });
+    defer testing.allocator.free(next);
+    const n = try screen.parsePpm(next);
+    try testing.expect(desktop.changed(f, n, a) * desktop.FRAME_MOVED >= (a.x1 - a.x0) * (a.y1 - a.y0));
+    // A screen with no focused window has no inside.
+    const blank = try ppm(320, 200, struct {
+        fn at(_: @This(), _: u32, _: u32, _: u32, _: u32) u32 {
+            return 0;
+        }
+    }{});
+    defer testing.allocator.free(blank);
+    const b = try screen.parsePpm(blank);
+    try expectEqual(@as(?desktop.Area, null), desktop.inside(b, desktop.examine(b)));
 }

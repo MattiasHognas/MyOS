@@ -1,7 +1,8 @@
 # Typed in the "desktop" scenario's boot (scripts/test-qemu.sh), in
 # Debian's shell, once the seed is unpacked onto the empty state volume,
 # with the network up and the archive the host serves (@PORT@): apt
-# installs the first desktop's packages from it. The machine has a
+# installs the first desktop's packages and Mesa's CPU renderers, vkcube
+# and glmark2 from it. The machine has a
 # virtio keyboard and tablet bound to its display (what QMP addresses to
 # the display reaches them) and a USB keyboard and mouse (what it
 # addresses to none).
@@ -31,12 +32,20 @@
 # evtest counts what the device gave a reader;
 # grim's picture of the same, read back here (its size, a pixel of the
 # bar); the focus moved to the first window and it closed, the host's
-# second picture; then sway asked to exit, and seatd and udevd ended.
+# second picture. Then clients drawing with Mesa's CPU renderers:
+# vkcube on Vulkan's Wayland surface (lavapipe, which names its device
+# after llvmpipe; vulkaninfo says it is the CPU's and Mesa's llvmpipe
+# driver), focused beside the terminal, the host's pictures of two of
+# its frames; and a short run of glmark2's OpenGL ES build for Wayland
+# (llvmpipe; three scenes, of 3, 5 and 3 s), two pictures of it a
+# second apart while it runs,
+# what it says it drew with and its score. Then sway asked to exit, and
+# seatd and udevd ended.
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-ti=$(date +%s); apt-get install -y -qq --no-install-recommends udev sway foot seatd wayland-utils wlr-randr grim evtest >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s; echo desktop-install-took $(( $(date +%s) - ti )) s
+ti=$(date +%s); apt-get install -y -qq --no-install-recommends udev sway foot seatd wayland-utils wlr-randr grim evtest libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 mesa-vulkan-drivers libvulkan1 glmark2-es2-wayland vulkan-tools >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s; echo desktop-install-took $(( $(date +%s) - ti )) s
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
 echo shm=$(stat -c %a /dev/shm)
 /usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
@@ -79,6 +88,23 @@ swaymsg kill; w 600 '! swaymsg -t get_tree | grep -q "\"name\": \"one\""'; echo 
 sleep 2; echo ready for a picture | tr a-z A-Z
 #until READY FOR A PICTURE
 #screendump one-window
+vkcube --wsi wayland >/tmp/vkcube.log 2>&1 & vk=$!; w 1500 '[ "$(focused)" = vkcube ]'; echo vkcube-window=$? focused $(focused)
+sleep 3; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump vkcube
+sleep 1; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump vkcube-next
+kill $vk; wait $vk; cat /tmp/vkcube.log
+echo vulkaninfo $(vulkaninfo --summary 2>/dev/null | grep -E "deviceType|driverID" | awk "{print \$3}")
+glmark2-es2-wayland -b build:duration=3 -b texture:duration=5 -b shading:shading=phong:duration=3 >/tmp/glmark2.log 2>&1 & gm=$!; w 3000 'grep -q FPS: /tmp/glmark2.log'; echo glmark2-running=$? focused $(focused)
+echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump glmark2
+sleep 1; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump glmark2-next
+wait $gm; echo glmark2=$?; cat /tmp/glmark2.log
 swaymsg exit; wait $sway_pid; echo sway-exit=$?
 kill $seatd_pid; wait $seatd_pid; udevadm control --exit; echo ended
 exit 0
