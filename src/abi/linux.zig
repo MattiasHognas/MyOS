@@ -376,6 +376,14 @@ pub const Sys = struct {
     /// `set_tid_address(ptr) -> id` of the calling thread; `ptr` is where
     /// the thread's exit is to be announced.
     pub const set_tid_address = 218;
+    /// `timer_create(clock, sevp, timerid) -> 0`, `timer_settime(timerid,
+    /// flags, new, old)`, `timer_gettime(timerid, curr)`,
+    /// `timer_getoverrun(timerid) -> overruns`, `timer_delete(timerid)`.
+    pub const timer_create = 222;
+    pub const timer_settime = 223;
+    pub const timer_gettime = 224;
+    pub const timer_getoverrun = 225;
+    pub const timer_delete = 226;
     /// `clock_gettime(clock, timespec) -> 0`.
     pub const clock_gettime = 228;
     /// `clock_getres(clock, timespec) -> 0`.
@@ -1002,6 +1010,9 @@ pub const CLOCK = struct {
     pub const REALTIME_COARSE = 5;
     pub const MONOTONIC_COARSE = 6;
     pub const BOOTTIME = 7;
+    pub const REALTIME_ALARM = 8;
+    pub const BOOTTIME_ALARM = 9;
+    pub const TAI = 11;
 };
 
 /// `futex` operations: the low bits of `op`, and its flags.
@@ -1409,6 +1420,26 @@ pub const ITimerVal = extern struct { interval: TimeVal = .{}, value: TimeVal = 
 /// `struct itimerspec` (`timerfd_settime`): the interval after the first
 /// expiry, and the time of it.
 pub const ITimerSpec = extern struct { interval: TimeSpec = .{ .sec = 0, .nsec = 0 }, value: TimeSpec = .{ .sec = 0, .nsec = 0 } };
+
+/// `struct sigevent` (`timer_create`): how a timer tells of its
+/// expirations (`SIGEV`), with which signal and value, to which thread
+/// (`SIGEV_THREAD_ID`). 64 bytes.
+pub const SigEvent = extern struct {
+    value: u64 = 0,
+    signo: i32 = 0,
+    notify: i32 = 0,
+    tid: i32 = 0,
+    _pad: [44]u8 = @splat(0),
+};
+
+/// `sigev_notify`, and `timer_settime`'s flag.
+pub const SIGEV = struct {
+    pub const SIGNAL = 0;
+    pub const NONE = 1;
+    pub const THREAD = 2;
+    pub const THREAD_ID = 4;
+    pub const TIMER_ABSTIME = 1;
+};
 
 /// `timerfd_create`'s flags and clocks besides `CLOCK`'s, and
 /// `timerfd_settime`'s flags.

@@ -97,6 +97,8 @@ pub const File = enum {
     mountinfo,
     cgroup,
     schedstat,
+    /// `/proc/<pid>/timers`: its POSIX timers, as Linux lists them.
+    timers,
     meminfo,
     /// `/proc/uptime`, `/proc/loadavg` and `/proc/version`: how long the
     /// machine has run (`uptime`, `top`, `pstree`, `w`), how busy it is
@@ -194,7 +196,7 @@ pub fn inputFile(group: u2) File {
 /// if `per_process`, or below `/proc`.
 pub fn find(name: []const u8, per_process: bool) ?File {
     const table = if (per_process)
-        &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts } }
+        &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts }, .{ "timers", .timers } }
     else
         &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts }, .{ "cmdline", .boot_cmdline }, .{ "interrupts", .interrupts } };
     for (table) |entry| {
@@ -866,6 +868,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             return heap.allocator.dupe(u8, cpuinfo.rangeList(&buf, percpu.count()));
         },
         .cgroup => return heap.allocator.dupe(u8, "0::/\n"),
+        .timers => return timersText(p),
         .schedstat => {
             const t = proc.schedTotals(p);
             return std.fmt.allocPrint(heap.allocator, "{d} {d} {d}\n", .{ stats.toNs(t.run), stats.toNs(t.wait), t.slices });
@@ -957,4 +960,13 @@ fn comm(p: *const proc.Process) []const u8 {
         p.exec_name
     else if (std.mem.lastIndexOfScalar(u8, p.name, '/')) |i| p.name[i + 1 ..] else p.name;
     return base[0..@min(base.len, 15)];
+}
+
+/// `/proc/<pid>/timers`: the POSIX timers of `p`, on the heap. Its own
+/// function, not inlined: the formatting stays out of `smallText`'s frame.
+noinline fn timersText(p: *proc.Process) error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(heap.allocator);
+    try @import("posix_timer.zig").describe(p, &out);
+    return out.toOwnedSlice(heap.allocator);
 }

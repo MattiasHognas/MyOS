@@ -57,6 +57,7 @@ const heap = @import("heap.zig");
 const user_memory = @import("user_memory.zig");
 const uaccess = @import("uaccess.zig");
 const readiness = @import("readiness.zig");
+const posix_timer = @import("posix_timer.zig");
 
 const Process = proc.Process;
 const Thread = thread.Thread;
@@ -236,6 +237,9 @@ pub const SigInfo = sf.SigInfo;
 pub const Queued = struct {
     next: ?*Queued = null,
     info: sf.SigInfo,
+    /// The POSIX timer whose own entry this is (`posix_timer.zig`): never
+    /// freed here, nor counted as queued (the timer is, while it exists).
+    timer: ?*posix_timer.PosixTimer = null,
 };
 
 /// Signals sent with their `siginfo`, oldest first, for a thread or a
@@ -260,6 +264,22 @@ pub const Queue = struct {
             if (n == most) break;
         }
         return n;
+    }
+
+    /// Take `e` out, if it is in.
+    fn remove(q: *Queue, e: *Queued) void {
+        var prev: ?*Queued = null;
+        var it = q.head;
+        while (it) |one| : ({
+            prev = one;
+            it = one.next;
+        }) {
+            if (one != e) continue;
+            if (prev) |pr| pr.next = one.next else q.head = one.next;
+            if (q.tail == one) q.tail = prev;
+            one.next = null;
+            return;
+        }
     }
 
     fn has(q: *const Queue, sig: u32) bool {
@@ -304,11 +324,18 @@ pub const Queue = struct {
     }
 };
 
-/// Free a list of entries (from `takeMask`), counting them off `p`.
+/// Free a list of entries (from `takeMask`), counting them off `p`. A
+/// timer's own entry is only no longer queued: the timer stays stopped
+/// until it is set again, as Linux's.
 fn freeList(p: *Process, list: ?*Queued) void {
     var e = list;
     while (e) |one| {
         e = one.next;
+        one.next = null;
+        if (one.timer) |pt| {
+            pt.queued_in = null;
+            continue;
+        }
         p.signals_queued -= 1;
         heap.allocator.destroy(one);
     }
@@ -371,6 +398,12 @@ pub fn sendLocked(p: *Process, t: ?*Thread, sig: u32, info: ?sf.SigInfo) SendErr
     } else {
         _ = pending_bits.fetchOr(bit(sig), .acq_rel);
     }
+    tellSent(p, t, sig);
+}
+
+/// A signal `sig` is pending for `p` or its thread `t` now: a signalfd's
+/// watchers are told, and a thread that may take it woken. Tree lock held.
+inline fn tellSent(p: *Process, t: ?*Thread, sig: u32) void {
     _ = p.signal_version.fetchAdd(1, .monotonic);
     p.signal_source.changed(); // a signalfd may be waited on
     if (t) |one| return thread.interrupt(one);
@@ -383,6 +416,48 @@ pub fn sendLocked(p: *Process, t: ?*Thread, sig: u32, info: ?sf.SigInfo) SendErr
         thread.interrupt(one);
         return;
     }
+}
+
+/// Send a POSIX timer's signal with the entry the timer keeps for it
+/// (`posix_timer.zig`), to `p` or to its thread `t`: queued once at a
+/// time, whatever else is pending, and never short of room (Linux's
+/// `send_sigqueue`). False if it is thrown away, ignored. Tree lock held,
+/// signal lock not; nothing allocated (from the timer interrupt).
+pub fn sendTimerLocked(p: *Process, t: ?*Thread, e: *Queued) bool {
+    const sig: u32 = @intCast(e.info.signo);
+    if (sig == SIG.KILL) {
+        proc.requestKillLocked(p, sig);
+        return true;
+    }
+    onSend(p, sig);
+    if (ignored(p, sig) and !blocked(p, t, sig)) return false;
+    const pending_bits = if (t) |one| &one.signal_pending else &p.signal_pending;
+    {
+        const held = p.signal_lock.acquire();
+        defer p.signal_lock.release(held);
+        const pt = e.timer.?;
+        if (pt.queued_in == null) {
+            const queue = if (t) |one| &one.signal_queue else &p.signal_queue;
+            queue.push(e);
+            pt.queued_in = queue;
+            pt.queued_bits = pending_bits;
+        }
+        _ = pending_bits.fetchOr(bit(sig), .acq_rel);
+    }
+    tellSent(p, t, sig);
+    return true;
+}
+
+/// Take a timer's own entry back if it is queued: the timer is set again
+/// or deleted. Its signal stays pending only if something else queued
+/// it too. Signal lock held.
+pub fn unqueueTimerLocked(e: *Queued) void {
+    const pt = e.timer.?;
+    const q = pt.queued_in orelse return;
+    const sig: u32 = @intCast(e.info.signo);
+    q.remove(e);
+    if (!q.has(sig)) _ = pt.queued_bits.?.fetchAnd(~bit(sig), .acq_rel);
+    pt.queued_in = null;
 }
 
 /// Send `sig` to the process `p` from the kernel (`sendLocked` without
@@ -451,11 +526,19 @@ pub fn takeInto(t: *Thread, p: *Process, allowed: u64, out: *Taken) bool {
         out.info = null;
         if (queue.takeSig(sig)) |e| {
             out.info = e.info;
-            p.signals_queued -= 1;
-            heap.allocator.destroy(e);
+            if (e.timer) |pt| {
+                // A timer's own: kept, and the timer set again.
+                pt.queued_in = null;
+                posix_timer.delivered(pt, &out.info.?);
+            } else {
+                p.signals_queued -= 1;
+                heap.allocator.destroy(e);
+            }
         }
-        // A real-time signal sent more often than taken stays pending.
-        if (sig < SIGRTMIN or !queue.has(sig)) _ = bits.fetchAnd(~bit(sig), .acq_rel);
+        // A signal sent more often than taken stays pending: a real-time
+        // one, or a timer's beside another of the same number (a
+        // standard one is queued once otherwise: no look needed).
+        if ((sig < SIGRTMIN and p.posix_timers == null) or !queue.has(sig)) _ = bits.fetchAnd(~bit(sig), .acq_rel);
         return true;
     }
     return false;

@@ -22,7 +22,9 @@
 # there; Debian's
 # `setpriv` shows user 0's capabilities, drops one from the bounding set,
 # sets `no_new_privs`, and gives `nobody` CAP_NET_RAW through the ambient
-# set (and nothing without it); apt fetches from
+# set (and nothing without it); coreutils' `timeout` ends a `sleep 5`
+# after a second with status 124, by a POSIX timer (`timer_create`);
+# apt fetches from
 # the host itself, the scenario's archive of delta and epsilon
 # (`make_apt_archive`) named in a list of its own:
 # an update, delta 1.0 by name with epsilon it depends on (whose script
@@ -63,6 +65,7 @@ setpriv --no-new-privs grep NoNewPrivs /proc/self/status
 setpriv --reuid=65534 --regid=65534 --clear-groups --inh-caps=+net_raw --ambient-caps=+net_raw grep -E '^Cap(Prm|Eff|Amb)' /proc/self/status
 setpriv --reuid=65534 --regid=65534 --clear-groups grep -E '^Cap(Prm|Eff)' /proc/self/status
 setpriv --reuid=65534 --regid=65534 --keep-groups id -u; echo keep-groups=$?
+s=$(date +%s); timeout 1 sleep 5; echo timeout-status=$? took=$(($(date +%s) - s))
 echo 'deb [trusted=yes] http://10.0.2.2:@PORT@/file ./' >/tmp/host.list
 echo 'Dir::Etc::sourcelist "/tmp/host.list"; Dir::Etc::sourceparts "-";' >/tmp/apt.conf
 export APT_CONFIG=/tmp/apt.conf

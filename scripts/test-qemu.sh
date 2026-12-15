@@ -2344,6 +2344,9 @@ run_scenario() {
             expect_line $'^CapPrm:\t0000000000000000$'
             expect_line $'^CapEff:\t0000000000000000$'
             expect_line '^keep-groups=0$'
+            # coreutils' `timeout`: its POSIX timer ends the `sleep 5` after a
+            # second (1 or 2 by the clock's whole seconds), status 124.
+            expect_line '^timeout-status=124 took=[12]$'
             # apt against the host's archive, through its own http
             # method: the index fetched and checked against Release,
             # delta 1.0 by name with epsilon it depends on (marked as

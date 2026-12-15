@@ -36,6 +36,10 @@
 #   glib-child-watch    GLib's watch of a child, through a pidfd: GLib
 #                       loaded when it runs (Debian's libglib2.0-0t64),
 #                       linked against glibc as above
+#   musl-posix-timers-static, glibc-posix-timers-dynamic
+#                       POSIX timers by each C library's timer_create:
+#                       SIGEV_SIGNAL with a handler, and SIGEV_THREAD,
+#                       which each does with a thread of its own
 #   c-hello-gcc         the C program built with plain `gcc` (needs gcc)
 #   rust-hello-static, rust-hello-static-pie
 #                       Rust with its standard library, statically linked
@@ -109,6 +113,9 @@ zig cc -target x86_64-linux-musl -static -no-pie -O2 -s -o bin/musl-shm-open-sta
 zig cc -target x86_64-linux-gnu.2.36 -O2 -s -o bin/glibc-shm-open-dynamic src/shm-open.c
 # GLib's watch of a child: GLib is loaded at run time, where it is installed.
 zig cc -target x86_64-linux-gnu.2.36 -O2 -s -o bin/glib-child-watch src/glib-child-watch.c
+# POSIX timers through each C library's timer_create (SIGEV_THREAD is theirs).
+zig cc -target x86_64-linux-musl -static -no-pie -O2 -s -pthread -o bin/musl-posix-timers-static src/posix-timers.c
+zig cc -target x86_64-linux-gnu.2.36 -O2 -s -pthread -o bin/glibc-posix-timers-dynamic src/posix-timers.c
 
 if have gcc; then
     gcc -O2 -o bin/c-hello-gcc src/hello.c

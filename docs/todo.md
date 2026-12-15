@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What a desktop's programs meet: POSIX timers, and a sleep of some milliseconds as punctual as a short one (PROG-51, MEM-25)
+- What a desktop's programs meet: a sleep of some milliseconds as punctual as a short one (MEM-25)
 - A first desktop, without a GPU, as user 0: sway with a terminal in it, which is also what the tests use (DESK-4, DESK-23, DESK-6)
 - The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, HW-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
@@ -2310,7 +2310,7 @@ Next free id: HARD-8
 
 ## Programs and compatibility
 
-Next free id: PROG-61
+Next free id: PROG-62
 
 *Planned*
 
@@ -2343,19 +2343,6 @@ Next free id: PROG-61
     installed to a disk it comes up the same after a restart; its size
     and the memory a live session takes are written down.
 
-- [ ] **PROG-51 POSIX timers**: `timer_create`, `timer_settime`,
-  `timer_gettime`, `timer_getoverrun` and `timer_delete` are not
-  there. coreutils' `timeout` asks at every start and falls back to
-  `setitimer`; glibc's `timer_create` with `SIGEV_THREAD`, runtimes'
-  profilers and Qt and GLib event loops ask without a fallback.
-  CPU-time clocks sleep by asking at each tick (`clock_nanosleep`), and a
-  thread's clock of another thread is refused there; both become real
-  timers with this.
-  - *Done when*: timers on `CLOCK_REALTIME` and `CLOCK_MONOTONIC` with
-    `SIGEV_SIGNAL`, `SIGEV_THREAD_ID` and `SIGEV_NONE` work as Linux's
-    in a ring-3 case (one shot, interval, overrun count, delete while
-    pending, a limit by `RLIMIT_SIGPENDING`), and `timeout 1 sleep 5`
-    makes no unknown call.
 - [ ] **PROG-52 Three programs that wait for ever**: found by LTP, the
   kernel goes on in each and no cause is known.
   `rt_sigtimedwait01` stops at "sigwaitinfo responds to an ignored
@@ -2410,6 +2397,15 @@ Next free id: PROG-61
 
 *When needed*
 
+- [ ] **PROG-61 Another process's CPU clock, and sleeping on a CPU
+  clock without polling**: a timer or a `clock_nanosleep` on another
+  process's CPU-time clock (`clock_getcpuclockid` of another pid) is
+  `EINVAL`, where Linux allows it; and `clock_nanosleep` on a CPU-time
+  clock looks at the clock at every tick, where it could be woken by
+  the CPU-time watch the POSIX timers use.
+  - *Done when*: a ring-3 check times another process's CPU clock and
+    sleeps on one, and a sleep on a CPU clock takes no tick of its own
+    while the clock does not move.
 - [ ] **PROG-55 Is `init` process 1 in every boot?** In the test
   kernel's `apt` scenario `init` was process 22 and `/proc/1` was not
   there (LTP's `getpgid01`, `pidfd_send_signal02`); not looked at on
