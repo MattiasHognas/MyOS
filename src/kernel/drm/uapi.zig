@@ -100,6 +100,19 @@ pub const PrimeHandle = extern struct {
     fd: i32 = 0,
 };
 
+/// `PRIME_HANDLE_TO_FD`'s flags: the descriptor closed by `execve`, and open
+/// for writing (`DRM_CLOEXEC`, `DRM_RDWR`: `O_CLOEXEC`, `O_RDWR`).
+pub const PRIME_FLAG = struct {
+    pub const CLOEXEC: u32 = 0o2000000;
+    pub const RDWR: u32 = 0o2;
+};
+
+/// `DRM_CAP_PRIME`'s bits.
+pub const PRIME_CAP = struct {
+    pub const IMPORT: u64 = 0x1;
+    pub const EXPORT: u64 = 0x2;
+};
+
 pub const WaitVblank = extern struct {
     type: u32 = 0,
     sequence: u32 = 0,

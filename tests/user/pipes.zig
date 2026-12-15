@@ -2,7 +2,7 @@
 //! streams, duplicates, and pipes: what goes in comes out in order, a
 //! write of up to `PIPE_BUF` from several writers at once is never mixed
 //! with another's, and on a non-blocking descriptor goes in whole or
-//! not at all.
+//! not at all; `FIONREAD` at either end says what a read would find.
 //!
 //! Without arguments it runs the checks that must succeed and exits with
 //! 0, or with the number of the first failing check. With `blocked` a
@@ -339,6 +339,21 @@ pub fn main() noreturn {
     expect(lib.read(fd(nb[0]), got[0..1]) == lib.err(.AGAIN), 128); // the refused write left nothing
     expect(std.mem.eql(u8, got[0..10], big[0..10]) and std.mem.eql(u8, got[10..PIPE_SIZE], big[0 .. PIPE_SIZE - 10]), 129);
     expect(lib.close(fd(nb[0])) == 0 and lib.close(fd(nb[1])) == 0, 130);
+
+    // `FIONREAD` says what a read would find, at either end, as Linux's
+    // `pipe_ioctl` does (swaybar asks it of its status command's pipe).
+    const fr = pipe(0);
+    var avail: i32 = -1;
+    expect(lib.syscall(Sys.ioctl, fd(fr[0]), abi.TIOC.FIONREAD, @intFromPtr(&avail)) == 0 and avail == 0, 132);
+    expect(writeAll(fd(fr[1]), "seven b") == 7, 133);
+    expect(lib.syscall(Sys.ioctl, fd(fr[0]), abi.TIOC.FIONREAD, @intFromPtr(&avail)) == 0 and avail == 7, 134);
+    avail = -1;
+    expect(lib.syscall(Sys.ioctl, fd(fr[1]), abi.TIOC.FIONREAD, @intFromPtr(&avail)) == 0 and avail == 7, 135);
+    expect(lib.read(fd(fr[0]), buf[0..3]) == 3, 136);
+    expect(lib.syscall(Sys.ioctl, fd(fr[0]), abi.TIOC.FIONREAD, @intFromPtr(&avail)) == 0 and avail == 4, 137);
+    expect(lib.syscall(Sys.ioctl, fd(fr[0]), abi.TIOC.FIONREAD, 8) == lib.err(.FAULT), 138);
+    expect(lib.syscall(Sys.ioctl, fd(fr[0]), abi.TIOC.TCGETS, @intFromPtr(&buf)) == lib.err(.NOTTY), 139);
+    expect(lib.close(fd(fr[0])) == 0 and lib.close(fd(fr[1])) == 0, 140);
 
     // What is refused, and nothing stays open after a failure.
     expect(lib.syscall(Sys.pipe2, 8, 0, 0) == lib.err(.FAULT), 110);

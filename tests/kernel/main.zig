@@ -1027,6 +1027,22 @@ fn drmDisplay() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Dumb buffers as `dma-buf`s and back from ring 3 (`/test/drm_prime`), as
+/// wlroots' dumb allocator and DRM backend pass them: exported by a file
+/// the master authenticated, imported by the master and shown, the pixels
+/// checked on the screen; nothing left behind.
+fn drmPrime() TestError!void {
+    drm_cases.setScreenCall(true);
+    defer drm_cases.setScreenCall(false);
+    _ = helpers.runProgram("/test/drm_prime"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/drm_prime") orelse return error.Failed;
+    if (code != 0) report("/test/drm_prime failed check", code);
+    try check(code == 0);
+    try expectChecks("DRM left behind", drm_cases.leftBehind());
+    try expectFootprint(memory);
+}
+
 /// Atomic mode setting from ring 3 (`/test/drm_atomic`): a compositor's
 /// and modetest's commits with the pixels checked on the screen after
 /// each, refused and only tested commits changing nothing, the legacy
@@ -5306,9 +5322,10 @@ fn addressFromDhcp(tries: usize, ms: u64) bool {
 /// can be removed. "modetest" is "apt" with the test kernel's call about
 /// the screen answered (`drm_cases`), by which the session there has a
 /// panic forced while Debian's `modetest` shows its pattern (the
-/// scenario `modetest`). `init` starts the shell once, and its status
-/// ends the run.
-const SeedBoot = enum { first, plain, linked, apt, install, installed, alone, modetest };
+/// scenario `modetest`). "desktop" is "apt" for the scenario `desktop`:
+/// sway and foot on the display, with the network for `apt`. `init`
+/// starts the shell once, and its status ends the run.
+const SeedBoot = enum { first, plain, linked, apt, install, installed, alone, modetest, desktop };
 
 /// For `scenarioSeed`: init started with its arguments as the kernel gives
 /// them (`initArgs`), with `--restarts 0` after its name.
@@ -5328,7 +5345,7 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
     const seed = root.kernel.block.seed;
     const sysdisk = root.kernel.fs.sysdisk;
     const cmdline = switch (boot) {
-        .first, .apt, .modetest => root.commandLine(),
+        .first, .apt, .modetest, .desktop => root.commandLine(),
         .plain, .install, .installed => "state=LABEL=state",
         .linked => "state=LABEL=state -- seed",
         .alone => "state=LABEL=state userland=none",
@@ -5348,7 +5365,7 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
     root.kernel.stack_probe.arm(); // `-Dstack-probe` only
     _ = helpers.setOthersParked(false);
     if (boot == .modetest) drm_cases.setScreenCall(true);
-    if (boot == .apt or boot == .install or boot == .installed or boot == .modetest) {
+    if (boot == .apt or boot == .install or boot == .installed or boot == .modetest or boot == .desktop) {
         // The network: apt fetches from the archive. What it came to is
         // said, and the host's checks say what is wrong without one.
         _ = addressFromDhcp(5, 4000);
@@ -5768,6 +5785,7 @@ noinline fn pickScenario() void {
     if (std.mem.eql(u8, scenario, "seed_linked")) scenarioSeed(.linked);
     if (std.mem.eql(u8, scenario, "apt")) scenarioSeed(.apt);
     if (std.mem.eql(u8, scenario, "modetest")) scenarioSeed(.modetest);
+    if (std.mem.eql(u8, scenario, "desktop")) scenarioSeed(.desktop);
     if (std.mem.eql(u8, scenario, "userland_install")) scenarioSeed(.install);
     if (std.mem.eql(u8, scenario, "userland_installed")) scenarioSeed(.installed);
     if (std.mem.eql(u8, scenario, "userland_alone")) scenarioSeed(.alone);
@@ -6357,6 +6375,7 @@ fn runCases() noreturn {
         .{ .name = "POSIX shared memory in /dev/shm, /proc/cmdline, pid_max and tainted (ring 3)", .func = devShmProgram },
         .{ .name = "DRM: modes, dumb buffers, page flips and their events, master, a panic over the picture, nothing left after a kill (ring 3)", .func = drmDisplay },
         .{ .name = "DRM: atomic commits as a compositor makes them, tested and refused ones changing nothing, blobs, the legacy calls on the same state (ring 3)", .func = drmAtomic },
+        .{ .name = "DRM: PRIME, a dumb buffer out as a dma-buf and back in another file, shown (ring 3)", .func = drmPrime },
     };
 
     // A test runs with every CPU taking threads, so its threads and the

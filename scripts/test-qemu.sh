@@ -157,6 +157,19 @@
 #          saying so, as it leaves out the userland scenario's apt). With
 #          KVM where /dev/kvm can be used (MYOS_USERLAND_CPU=max: the
 #          emulator)
+#   desktop  the first desktop: as modetest, apt installs sway, foot,
+#          seatd, udev, evtest, wayland-utils, wlr-randr and grim; then
+#          udevd, evtest on the keys and the move QEMU injects (QMP),
+#          seatd without a virtual terminal and sway drawing with the
+#          CPU, two foot windows opened through swaymsg, a command typed
+#          into one by QEMU's virtio keyboard, wlr-randr, wayland-info
+#          and grim, the focus moved and a window closed
+#          (session-desktop.txt). QEMU's `screendump` of the two windows
+#          and of the one left is held by `tools/screen-check desktop`
+#          to sway's bar, the windows and the typed command's output;
+#          the first is kept as desktop.png. Skipped as modetest is,
+#          with KVM as modetest (MYOS_USERLAND_TIMEOUT: the boot's limit
+#          in seconds, 1200)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -342,8 +355,8 @@ scenario_args=()
 # The port the usb and input scenarios' QMP socket listens on (set by
 # `boot_scenario`; the host injects through it while the kernel runs).
 usb_qmp_port=""
-# The modetest scenario's: the QMP socket a session's "#screendump" asks
-# QEMU through, and where the pictures go (`screen_dump`).
+# The modetest and desktop scenarios': the QMP socket a session's
+# "#screendump" and "#keys" ask QEMU through, and where the pictures go (`screen_dump`).
 screen_qmp_port=""
 screen_dir=""
 # Only the test cases whose name has PART in it, each N times in a row:
@@ -513,7 +526,7 @@ wait_for_prompt() {
         fi
         sleep 0.05
     done
-    return 0
+    return 1
 }
 
 # Type the session file $1 as a person would, reading the serial log $2:
@@ -523,7 +536,9 @@ wait_for_prompt() {
 # comes before it. "#wait N" pauses N seconds (for a program to be
 # running, or to end), "#until TEXT" until the program that runs has said
 # TEXT, "#screendump NAME" has QEMU write what the screen shows into
-# NAME.ppm beside the boot's log (`screen_dump`); "# " lines are
+# NAME.ppm beside the boot's log (`screen_dump`), "#keys DEVICE KEY..."
+# and "#keys-seen DEVICE KEY..." have QEMU's input devices press keys
+# (`inject_keys`); "# " lines are
 # comments; \xNN in a line is a control character.
 type_session() {
     local line raw="$2" typed_at=0
@@ -538,6 +553,8 @@ type_session() {
                 while ((tries-- > 0)) && ! tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -aqF -- "${line#\#until }"; do sleep 0.05; done
                 ;;
             "#screendump "*) screen_dump "${line#\#screendump }" ;;
+            "#keys "*) inject_keys ${line#\#keys } ;;
+            "#keys-seen "*) inject_keys --seen ${line#\#keys-seen } ;;
             "# "* | "#") ;;
             *)
                 if [[ "$line" =~ ^\\x[0-9a-fA-F]{2}$ ]]; then
@@ -917,9 +934,12 @@ expect_case_output() {
 }
 
 # A free port for a QEMU socket to listen on: one that refuses a
-# connection now, tried from 49152 up.
+# connection now, tried from 20000 up. (Below Linux's ports for
+# outgoing connections, 32768 to 60999: one there can be any
+# connection's own end at the moment QEMU binds it, and QEMU then
+# fails with "Address already in use".)
 usb_find_port() {
-    local p=$((49152 + RANDOM % 1024)) tries=0
+    local p=$((20000 + RANDOM % 1024)) tries=0
     while ((tries < 64)); do
         if (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null; then
             p=$((p + 1))
@@ -968,6 +988,69 @@ screen_dump() {
         IFS= read -r -t 30 resp <&4
     exec 4>&-
     [[ "$resp" == *'"return"'* ]] || echo "screendump $1: $resp" >&2
+}
+
+# Press and release keys through QEMU's input devices, as a session's
+# "#keys DEVICE KEY..." asks, through the QMP socket at $screen_qmp_port:
+# addressed to the display device DEVICE (the input devices bound to
+# it), or with "-" to none (the first that is bound to no display).
+# Each KEY is QEMU's name of a key (its `qcode`), "shift+KEY" for the
+# key with Shift held, or "rel:AXIS:N" for a relative move. Each press
+# and each release is a batch of its own (a batch is one report).
+#
+# "#keys-seen DEVICE KEY..." is the same for keys that each give the
+# program that reads them one character, each key sent only once that
+# program has the one before: the session runs, beside it, a loop that
+# prints "seen N" as N characters have arrived (`key_seen`). A host
+# that types faster than an emulated guest reads would otherwise fill
+# the compositor's ring of the device (64 events for a keyboard, 16
+# keys, as Linux's), and what came after would be lost, as on Linux.
+inject_keys() {
+    local seen=0
+    if [[ "$1" == --seen ]]; then
+        seen=1
+        shift
+    fi
+    local device="$1" key held typed=0
+    [[ -n "$screen_qmp_port" ]] || return 0
+    [[ "$device" == - ]] && device=""
+    shift
+    local press='{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}'
+    for key in "$@"; do
+        if [[ "$key" == rel:* ]]; then
+            IFS=: read -r _ axis value <<<"$key"
+            qmp_event "$screen_qmp_port" "[{\"type\":\"rel\",\"data\":{\"axis\":\"$axis\",\"value\":$value}}]" "$device"
+            continue
+        fi
+        held=""
+        if [[ "$key" == shift+* ]]; then
+            held="shift"
+            key="${key#shift+}"
+            qmp_event "$screen_qmp_port" "[$(printf "$press" true "$held")]" "$device"
+        fi
+        qmp_event "$screen_qmp_port" "[$(printf "$press" true "$key")]" "$device"
+        qmp_event "$screen_qmp_port" "[$(printf "$press" false "$key")]" "$device"
+        [[ -n "$held" ]] && qmp_event "$screen_qmp_port" "[$(printf "$press" false "$held")]" "$device"
+        if ((seen)); then
+            typed=$((typed + 1))
+            key_seen "$typed" || seen=0
+        fi
+    done
+    return 0
+}
+
+# Wait until the session has said "seen N" with N at least $1, since
+# its last line was typed (`type_session`'s raw log and offset), for a
+# minute at most; 1 when it did not come, and the keys after it are
+# then sent without waiting: what the session checks finds it missing.
+key_seen() {
+    local tries=1200 last
+    while ((tries-- > 0)); do
+        last=$(tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -ao 'seen [0-9]*' | tail -1)
+        if [[ -n "$last" ]] && ((${last#seen } >= $1)); then return 0; fi
+        sleep 0.05
+    done
+    return 1
 }
 
 # Send one batch of QMP input events, trying until QEMU takes it.
@@ -1130,6 +1213,49 @@ boot_scenario() {
             screen_qmp_port=""
             kill "$serve_pid" 2>/dev/null || true
             wait "$serve_pid" 2>/dev/null || true
+            ;;
+        # The image with the seed, an empty state volume of its own, the
+        # network and the archive the host serves, as modetest's: the
+        # first desktop's packages installed by apt, then udevd, seatd,
+        # sway and foot on the display, with QMP's socket for the
+        # session's pictures of the screen and its keys. The display has
+        # an ID (`-vga none` and the same VGA with one) for the virtio
+        # keyboard and tablet to be bound to: what QMP addresses to it
+        # reaches them, and the rest the USB keyboard and mouse. Its
+        # pictures are kept beside the log, and the last one as a PNG
+        # where the host has ImageMagick (desktop.png).
+        desktop)
+            iso="$out/os-seed.iso"
+            mem=1G
+            local desktop_cpu="${MYOS_USERLAND_CPU:-}"
+            if [[ -z "$desktop_cpu" ]]; then
+                desktop_cpu=max
+                [[ -w /dev/kvm ]] && desktop_cpu=host
+            fi
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-600}"
+            local timeout_s="${MYOS_USERLAND_TIMEOUT:-1200}"
+            local served="$out/desktop/archive" serve_pid port_file="$out/desktop/serve.port"
+            rm -f "$out/desktop/state.img" "$port_file" "$out/desktop/serve.log" "$out/desktop"/*.ppm "$out/desktop"/*.png
+            zig-out/bin/mkgpt --size 1G "$out/desktop/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$out/desktop/state.img" >/dev/null
+            zig-out/bin/net-peer --serve "$served" "$port_file" "$out/desktop/serve.log" &
+            serve_pid=$!
+            local waited=0
+            while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
+            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-desktop.txt >"$out/desktop/session.txt"
+            screen_qmp_port=$(usb_find_port) || screen_qmp_port=49780
+            screen_dir="$out/desktop"
+            scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
+                -vga none -device VGA,id=video0
+                -device virtio-keyboard-pci,display=video0 -device virtio-tablet-pci,display=video0
+                -device qemu-xhci -device usb-kbd -device usb-mouse)
+            boot desktop "$desktop_cpu" 2 desktop "$out/desktop/session.txt" "$out/desktop/state.img"
+            screen_qmp_port=""
+            kill "$serve_pid" 2>/dev/null || true
+            wait "$serve_pid" 2>/dev/null || true
+            if [[ -f "$out/desktop/desktop.ppm" ]] && command -v magick >/dev/null; then
+                magick "$out/desktop/desktop.ppm" "$out/desktop/desktop.png" 2>/dev/null || true
+            fi
             ;;
         # The image alone (no seed), an empty state volume of 1 GiB and
         # the network outside: `userland install debian` as a person
@@ -1374,7 +1500,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | modetest | apt | debian | install) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | modetest | desktop | apt | debian | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -1411,7 +1537,7 @@ run_scenario() {
     # The image with the seed is made only where there is a seed
     # (scripts/fetch-seed.sh, or MYOS_SEED): skipped without one, unless
     # MYOS_SEED_REQUIRED=1 says it must be there.
-    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest) && ! -f "$out/os-seed.iso" ]]; then
+    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest || "$scenario" == desktop) && ! -f "$out/os-seed.iso" ]]; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
             fail "there is no image with the seed ($out/os-seed.iso): run scripts/fetch-seed.sh before packaging"
         else
@@ -1476,12 +1602,12 @@ run_scenario() {
         fi
         sed 's/^/note: /' "$out/userland/list-check.txt"
     fi
-    # The modetest scenario: Debian's packages come from the archive, as
-    # the userland scenario's apt has them, and are left out the same
-    # ways: under UEFI (the BIOS run has it), on purpose
+    # The modetest and desktop scenarios: Debian's packages come from the
+    # archive, as the userland scenario's apt has them, and are left out
+    # the same ways: under UEFI (the BIOS run has them), on purpose
     # (MYOS_USERLAND_APT=0), and without an archive, which with
     # MYOS_SEED_REQUIRED=1 is a failure once one is pinned.
-    if [[ "$scenario" == modetest ]]; then
+    if [[ "$scenario" == modetest || "$scenario" == desktop ]]; then
         if ((uefi)); then
             skip "under UEFI (the BIOS run has it)"
             return
@@ -1490,10 +1616,10 @@ run_scenario() {
             skip "MYOS_USERLAND_APT=0: Debian's packages from the archive are left out (CI runs it in the ReleaseSafe build's job)"
             return
         fi
-        mkdir -p "$out/modetest"
-        rm -rf "$out/modetest/archive"
-        mkdir -p "$out/modetest/archive"
-        if ! make_debian_archive "$out/modetest/archive"; then
+        mkdir -p "$out/$scenario"
+        rm -rf "$out/$scenario/archive"
+        mkdir -p "$out/$scenario/archive"
+        if ! make_debian_archive "$out/$scenario/archive"; then
             local pinned
             pinned="$(grep -v '^#' tools/archive/archive.sha256 | awk 'NF{print $1; exit}')"
             if [[ "${MYOS_SEED_REQUIRED:-}" == 1 && -n "$pinned" && "$pinned" != none ]]; then
@@ -1503,7 +1629,7 @@ run_scenario() {
             fi
             return
         fi
-        if [[ ! -f src/assets/font.psf ]]; then
+        if [[ "$scenario" == modetest && ! -f src/assets/font.psf ]]; then
             fail "there is no console font to read the panic's text with (src/assets/font.psf: scripts/fetch-font.sh)"
             return
         fi
@@ -1702,6 +1828,76 @@ run_scenario() {
                     echo "note: $(head -1 "$out/modetest/panic.txt"), $rows rows of the panic's report"
                 fi
             fi
+            ;;
+        desktop)
+            expect_status 1
+            expect_line '^MYOS_SEED_HELD before=1$'
+            expect_line "^seed: Debian's tree is unpacked: "
+            expect_line '^desktop-update=0$'
+            expect_line '^desktop-install=0$'
+            expect_line '^shm=1777$'
+            expect_line '^udevd=0$'
+            expect_line '^settle=0$'
+            # evtest, unmodified, on each device the host injected into:
+            # a key to the virtio keyboard (QMP addressed it to the
+            # display it is bound to), Right Ctrl to the USB keyboard (to
+            # none: a key with no character, as the USB keyboard types
+            # into the console's terminal too), a move to the USB mouse;
+            # each device had what was meant for it and nothing else.
+            expect_line '^devices vk=event[0-9]+ uk=event[0-9]+ um=event[0-9]+$'
+            expect_line '^evtest event[0-9]+ Input device name: "QEMU Virtio Keyboard": KEY_A=1 KEY_A=0 $'
+            expect_line '^evtest event[0-9]+ Input device name: "QEMU QEMU USB Keyboard": KEY_RIGHTCTRL=1 KEY_RIGHTCTRL=0 $'
+            expect_line '^evtest event[0-9]+ Input device name: "QEMU QEMU USB Mouse": REL_X=5 $'
+            # The seat without a virtual terminal, and sway on it: an
+            # output with the screen's mode, as sway and wlr-randr (the
+            # output-management protocol) say it, and the globals.
+            expect_line '^runtime=0$'
+            expect_line '^seatd=0$'
+            expect_line '^sway=0$'
+            expect_line '^  Current mode: [0-9]+x[0-9]+ @ 60\.000 Hz$'
+            expect_line '^  Enabled: yes$'
+            expect_line '^    [0-9]+x[0-9]+ px, 60\.000000 Hz \(preferred, current\)$'
+            expect_line '^wlr-randr=0$'
+            expect_line "^wayland-info [1-9][0-9]* 'wl_compositor' 'wl_output' 'wl_seat' 'wl_shm' 'xdg_wm_base' 'zwlr_layer_shell_v1' 'zwlr_screencopy_manager_v1'$"
+            # Two foot windows, the second focused, its shell's input
+            # kept as it comes (`tee`, the terminal not by lines). The
+            # command typed through the virtio keyboard came whole, a
+            # key at a time as each arrived, and ran there; a reader of
+            # the device beside sway had every key, pressed and let go,
+            # and nothing dropped.
+            expect_line '^foot-one=0$'
+            expect_line '^foot-two=0 focused two$'
+            expect_line '^foot-has 36$'
+            expect_line '^typed=0 typed in foot$'
+            expect_line '^keys-in-foot=0 36$'
+            expect_line '^evtest-typing presses 37 releases 37 dropped 0$'
+            # grim's picture through sway's screencopy, its size and the
+            # bar's colour in it.
+            expect_line '^grim=0 P6 [0-9]+ [0-9]+ 255 [0-9]+$'
+            expect_line '^grim-bar 32 32 32$'
+            # The focus moved to the first window, which is closed.
+            expect_line '^focus=0 focused one$'
+            expect_line '^kill=0 windows 1 focused two$'
+            expect_line '^sway-exit=0$'
+            expect_line '^ended$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the desktop boot"
+            if grep -q '^waited out: ' "$log"; then fail "a wait in the session ran out: $(grep -m1 '^waited out: ' "$log")"; fi
+            # QEMU's pictures: sway's bar, the two windows side by side
+            # with the command and what it printed drawn in the focused
+            # one, then the one window left.
+            # (`${shot#*:}` unquoted: the windows and `echo`, two words.)
+            local shot
+            for shot in "desktop:2 echo" "one-window:1"; do
+                if [[ ! -f "$out/desktop/${shot%%:*}.ppm" ]]; then
+                    fail "no picture of the screen: ${shot%%:*}"
+                elif ! zig-out/bin/screen-check desktop "$out/desktop/${shot%%:*}.ppm" ${shot#*:} >"$out/desktop/${shot%%:*}.txt"; then
+                    fail "the screen is not sway's as it should be: $(tr '\n' ' ' <"$out/desktop/${shot%%:*}.txt")"
+                else
+                    sed 's/^/note: /' "$out/desktop/${shot%%:*}.txt"
+                fi
+            done
+            if [[ -f "$out/desktop/desktop.png" ]]; then echo "note: sway's screen: $out/desktop/desktop.png"; fi
             ;;
         panic)
             expect_status 3
@@ -2951,7 +3147,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

@@ -603,12 +603,30 @@ fn err(e: E) u64 {
     return abi.err(e);
 }
 
+/// What `ioctl` asks of the caller's descriptors, for PRIME (`syscall.zig`
+/// gives them): the `dma-buf` a descriptor is, and a new descriptor of
+/// one. Never called under `lock`: a descriptor's last reference may go
+/// with the call, and with it a file of this device.
+pub const Descriptors = struct {
+    /// The memory of the `dma-buf` descriptor `fd` is, held for the
+    /// caller; `EBADF` for no descriptor, `EINVAL` for one that is no
+    /// `dma-buf` (Linux's `dma_buf_get`).
+    dmabuf: *const fn (fd: i32) Dmabuf,
+    /// A new descriptor on `mem`, whose hold it takes: open for writing
+    /// too if `writable`, closed by `execve` if `cloexec`. Its number, or
+    /// the error (the hold given back then).
+    install: *const fn (mem: *memfd.Object, writable: bool, cloexec: bool) Installed,
+
+    pub const Dmabuf = union(enum) { mem: *memfd.Object, err: E };
+    pub const Installed = union(enum) { fd: i32, err: E };
+};
+
 /// `ioctl` on a descriptor of the device: Linux's `drm_ioctl`. The
 /// structure is copied in as far as both the caller's request and the
 /// device's own say so, zeroes after it; the call is checked against
 /// who may make it; and the structure is copied back out whatever the
 /// call answered.
-pub fn ioctl(f: *File, request_arg: u64, arg: u64) u64 {
+pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
     const request: u32 = @truncate(request_arg); // `cmd` is an `unsigned int`
     const nr = uapi.nrOf(request);
     const what = kms.need(nr) orelse return err(.INVAL);
@@ -624,16 +642,43 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64) u64 {
     @memset(k, 0);
     uaccess.copyFromUser(k[0..sz.in], arg) catch return err(.FAULT);
     var result: u64 = 0;
+    // PRIME: the descriptor a buffer comes in by is looked up before the
+    // lock, and the one it leaves by made after it.
+    var prime: Prime = .{};
+    defer if (prime.in) |m| memfd.release(m);
+    defer if (prime.out) |m| memfd.release(m);
+    var looked_up: ?E = null;
+    if (nr == uapi.nrOf(uapi.IOCTL.PRIME_FD_TO_HANDLE)) switch (fds.dmabuf(as(uapi.PrimeHandle, k.ptr).fd)) {
+        .mem => |m| prime.in = m,
+        .err => |e| looked_up = e,
+    };
     {
         lock.lock();
         defer lock.unlock();
         if (kms.permit(what, master.isMaster(&f.opener), f.opener.authenticated)) |e| {
             result = err(e);
-        } else if (call(f, nr, k.ptr)) |e| result = err(e);
+        } else if (looked_up) |e| {
+            result = err(e);
+        } else if (call(f, nr, k.ptr, &prime)) |e| result = err(e);
     }
+    if (result == 0) if (prime.out) |m| {
+        const v = as(uapi.PrimeHandle, k.ptr);
+        prime.out = null;
+        switch (fds.install(m, v.flags & uapi.PRIME_FLAG.RDWR != 0, v.flags & uapi.PRIME_FLAG.CLOEXEC != 0)) {
+            .fd => |fd| v.fd = fd,
+            .err => |x| result = err(x),
+        }
+    };
     uaccess.copyToUser(arg, k[0..sz.out]) catch return err(.FAULT);
     return result;
 }
+
+/// The memory a PRIME call takes in (`PRIME_FD_TO_HANDLE`) and gives out
+/// (`PRIME_HANDLE_TO_FD`), each held.
+const Prime = struct {
+    in: ?*memfd.Object = null,
+    out: ?*memfd.Object = null,
+};
 
 fn as(comptime T: type, k: [*]u8) *T {
     return @ptrCast(@alignCast(k));
@@ -644,8 +689,9 @@ fn put(comptime T: type, ptr: u64, index: usize, value: T) ?E {
     return null;
 }
 
-/// The call numbered `nr`, on the structure `k`. Under `lock`.
-fn call(f: *File, nr: u8, k: [*]u8) ?E {
+/// The call numbered `nr`, on the structure `k`; PRIME's memory in and
+/// out in `prime`. Under `lock`.
+fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
     const R = uapi.IOCTL;
     const n = uapi.nrOf;
     return switch (nr) {
@@ -680,8 +726,8 @@ fn call(f: *File, nr: u8, k: [*]u8) ?E {
             break :blk e;
         },
         n(R.GEM_CLOSE) => deleteHandle(f, as(uapi.GemClose, k).handle),
-        // No `dma-buf` yet: what Linux 6.1 says for a driver without it.
-        n(R.PRIME_HANDLE_TO_FD), n(R.PRIME_FD_TO_HANDLE) => .NOSYS,
+        n(R.PRIME_HANDLE_TO_FD) => primeExport(f, as(uapi.PrimeHandle, k), prime),
+        n(R.PRIME_FD_TO_HANDLE) => primeImport(f, as(uapi.PrimeHandle, k), prime.in.?),
         // No vertical blank to wait for (`simpledrm` has none).
         n(R.WAIT_VBLANK) => .OPNOTSUPP,
         n(R.MODE_GETRESOURCES) => resources(f, as(uapi.CardRes, k)),
@@ -796,6 +842,56 @@ fn call(f: *File, nr: u8, k: [*]u8) ?E {
         n(R.MODE_SETPLANE) => setPlane(as(uapi.SetPlane, k)),
         else => .INVAL,
     };
+}
+
+/// `PRIME_HANDLE_TO_FD` (`drm_prime_handle_to_fd_ioctl`): the buffer of
+/// the handle as a `dma-buf`, which is its memory: mapped, it is the
+/// buffer's pages, and taken back by `PRIME_FD_TO_HANDLE` it is the same
+/// buffer. The memory, held, is left in `prime.out` for the descriptor
+/// `ioctl` makes after the lock. `EINVAL` for a flag besides
+/// `DRM_CLOEXEC` and `DRM_RDWR`, `ENOENT` for no such handle.
+fn primeExport(f: *File, v: *uapi.PrimeHandle, prime: *Prime) ?E {
+    if (v.flags & ~(uapi.PRIME_FLAG.CLOEXEC | uapi.PRIME_FLAG.RDWR) != 0) return .INVAL;
+    const g = gemOf(f, v.handle) orelse return .NOENT;
+    @atomicStore(bool, &g.mem.dmabuf, true, .release);
+    memfd.retain(g.mem);
+    prime.out = g.mem;
+    return null;
+}
+
+/// `PRIME_FD_TO_HANDLE` (`drm_prime_fd_to_handle_ioctl`): a handle of
+/// `f`'s on the buffer whose memory the `dma-buf` `mem` is: the one it has
+/// if it has one (`drm_prime_lookup_buf_handle`), else a new one, on the
+/// buffer if it is still there, else on a buffer made anew around that
+/// memory (every handle on it was closed; the `dma-buf` kept its memory).
+fn primeImport(f: *File, v: *uapi.PrimeHandle, mem: *memfd.Object) ?E {
+    for (f.handles.items) |h| {
+        if (h.gem.mem != mem) continue;
+        v.handle = h.id;
+        return null;
+    }
+    const g = for (gems.items) |g| {
+        if (g.mem == mem) break g;
+    } else blk: {
+        const size = memfd.sizeOf(mem);
+        const g = heap.allocator.create(Gem) catch return .NOMEM;
+        g.* = .{ .mem = mem, .size = size, .offset = next_offset, .refs = 0 };
+        gems.append(heap.allocator, g) catch {
+            heap.allocator.destroy(g);
+            return .NOMEM;
+        };
+        memfd.retain(mem);
+        next_offset += size;
+        break :blk g;
+    };
+    v.handle = addHandle(f, g) catch {
+        if (g.refs == 0) {
+            g.refs = 1;
+            putGem(g);
+        }
+        return .NOMEM;
+    };
+    return null;
 }
 
 fn copyField(text: []const u8, len: *u64, ptr: u64) ?E {

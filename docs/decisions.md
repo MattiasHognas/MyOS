@@ -1870,8 +1870,36 @@ firmware's framebuffer as Linux's `simpledrm` presents it.
   close; here it comes back as soon as nobody shows anything, which is
   what a compositor that crashed leaves. A panic takes the screen
   whoever has it (`seizeConsole`).
-- There is no `dma-buf` export: PRIME is `ENOSYS`, as a Linux driver
-  without it.
+- A dumb buffer leaves as a `dma-buf` (PRIME), as Linux's GEM helpers
+  give one out: wlroots allocates its buffers on a file of its own and
+  hands them to the file that shows them only so. The `dma-buf` is the
+  buffer's own memory, an ordinary file to map, and comes back as the
+  same buffer in any file of the card. It has nothing to synchronize,
+  as the CPU is the only one that draws.
+
+### A desktop session is started from Debian's side
+
+Decided 2026-12-15. MyOS's `init` starts no desktop; Debian's side
+starts one, as user 0, from a shell:
+
+1. `systemd-udevd --daemon`, `udevadm trigger` for the subsystems and
+   the devices, `udevadm settle`: the input devices and the card get
+   the properties libinput and wlroots look for.
+2. `seatd -g video` with `SEATD_VTBOUND=0`: MyOS has no virtual
+   terminals, so the seat is not bound to one, and one session at a
+   time is active on it. Chosen over building Linux's VT `ioctl`s,
+   which a seat of MyOS's own will not need.
+3. sway, with `XDG_RUNTIME_DIR` a directory made for user 0 (0700),
+   `LIBSEAT_BACKEND=seatd` and `WLR_RENDERER=pixman`: it draws with
+   the CPU into dumb buffers until a GPU is there. Its configuration
+   is Debian's `/etc/sway/config`.
+
+`/dev/shm` is where the compositor's keymap and its clients' buffers
+are shared. The input nodes and `/dev/dri/card0` are root's, 0600, as
+Linux's devtmpfs makes them, and `seatd` opens them for the
+compositor. Left out, compared to Linux: virtual-terminal switching,
+devices plugged in while the session runs, and Xwayland, which is not
+installed.
 
 ### Atomic mode setting: one state, changed only by commits
 

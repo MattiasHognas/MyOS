@@ -752,6 +752,18 @@ besides) and mouse, virtio-input, and the USB keyboard and mouse
 (`hid.zig`). Read: `src/kernel/input/evdev.zig`,
 [decisions](decisions.md#input-devices-are-evdev).
 
+**The display and a desktop session.** The screen is a KMS device
+with Linux's DRM uAPI, as `simpledrm` (`src/kernel/drm/`): dumb
+buffers, framebuffers, atomic commits, and PRIME, by which a dumb
+buffer leaves as a `dma-buf` and comes back as a handle in another
+file of the card. A desktop is Debian's, started from Debian's side as
+user 0: `systemd-udevd` and `udevadm trigger` give the input devices
+and the card their properties, `seatd` (with no virtual terminal,
+`SEATD_VTBOUND=0`) opens them for the compositor, and sway draws with
+the CPU (`WLR_RENDERER=pixman`, `LIBSEAT_BACKEND=seatd`) in a runtime
+directory made for user 0. Read: `src/kernel/drm/drm.zig`,
+[decisions](decisions.md#a-desktop-session-is-started-from-debians-side).
+
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
 where the CPU has them; the kernel is never writable and executable at
 once under any address, its relocated constants are read-only once it

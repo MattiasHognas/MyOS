@@ -83,6 +83,10 @@ pub const Object = struct {
     /// Its inode number, given when it is made (`vfs.nextIno`): what
     /// `fstat` says, not where it is in memory.
     ino: u64 = 0,
+    /// A DRM buffer's memory that has left its device as a `dma-buf`
+    /// (`drm.zig`, PRIME): a descriptor on it is one, which a device
+    /// takes back as a buffer. Set once, under the DRM device's lock.
+    dmabuf: bool = false,
 };
 
 pub const CreateError = error{OutOfMemory};
@@ -185,7 +189,11 @@ fn nodeRelease(n: *const vfs.Node) void {
 }
 
 fn nodeSize(n: *const vfs.Node) u64 {
-    const o = of(n);
+    return sizeOf(of(n));
+}
+
+/// Its size in bytes.
+pub fn sizeOf(o: *Object) u64 {
     const held = o.lock.acquire();
     defer o.lock.release(held);
     return o.size;

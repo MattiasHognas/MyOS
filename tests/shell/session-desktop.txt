@@ -1,0 +1,84 @@
+# Typed in the "desktop" scenario's boot (scripts/test-qemu.sh), in
+# Debian's shell, once the seed is unpacked onto the empty state volume,
+# with the network up and the archive the host serves (@PORT@): apt
+# installs the first desktop's packages from it. The machine has a
+# virtio keyboard and tablet bound to its display (what QMP addresses to
+# the display reaches them) and a USB keyboard and mouse (what it
+# addresses to none).
+#
+# Debian's udevd is started as whatever starts a desktop starts it, every
+# device triggered, and evtest, unmodified, shows the keys and the move
+# the host injects into the virtio keyboard, the USB keyboard (Right Ctrl:
+# what it types reaches the console's terminal too) and the USB
+# mouse. Then the seat and the compositor, as user 0 and nothing else:
+# seatd without a virtual terminal (SEATD_VTBOUND=0: MyOS has none), sway
+# with its own /etc/sway/config drawing with the CPU
+# (WLR_RENDERER=pixman), its session through seatd (LIBSEAT_BACKEND),
+# in a runtime directory made for user 0. Each wait is a poll with a
+# deadline (`w TRIES COMMAND`: 0.2 s apart), as slow as the emulator may
+# be. Then: the output and its mode (swaymsg, wlr-randr), the globals
+# (wayland-info), two foot windows opened by `swaymsg exec`, a command
+# typed into the second through the injected virtio keyboard (libinput
+# reads it from the device seatd opened for sway) that writes what it
+# says into a file, while the host takes a picture of the screen. The
+# second window's shell (without job control, `+m`: it reads a pipe, and
+# must not take the terminal from `tee`) reads through `tee`, with the
+# terminal not taking whole lines (`stty -icanon`), so each character is in
+# /tmp/keys as soon as foot has written it; a loop here says "seen N"
+# as they come, and the host sends a key only once the one before has
+# come (`#keys-seen`): a guest slower than the host would otherwise fill
+# sway's ring of the device and lose keys, as Linux would. Beside it,
+# evtest counts what the device gave a reader;
+# grim's picture of the same, read back here (its size, a pixel of the
+# bar); the focus moved to the first window and it closed, the host's
+# second picture; then sway asked to exit, and seatd and udevd ended.
+echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
+echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
+export APT_CONFIG=/tmp/apt-debian.conf
+apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
+ti=$(date +%s); apt-get install -y -qq --no-install-recommends udev sway foot seatd wayland-utils wlr-randr grim evtest >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s; echo desktop-install-took $(( $(date +%s) - ti )) s
+w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
+echo shm=$(stat -c %a /dev/shm)
+/usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
+udevadm trigger --type=subsystems --action=add; udevadm trigger --type=devices --action=add; timeout 120 udevadm settle; echo settle=$?
+for d in /sys/class/input/event*; do case "$(cat $d/device/name)" in *'Virtio Keyboard') vk=${d##*/};; *'USB Keyboard') uk=${d##*/};; *'USB Mouse') um=${d##*/};; esac; done; echo devices vk=$vk uk=$uk um=$um
+pids=; for e in $vk $uk $um; do evtest /dev/input/$e >/tmp/evtest-$e.log 2>&1 & pids="$pids $!"; done; w 300 'grep -q "Testing ... (interrupt to exit)" /tmp/evtest-$um.log'; echo ready for keys | tr a-z A-Z
+#until READY FOR KEYS
+#keys video0 a
+#keys - ctrl_r
+#keys - rel:x:5
+w 150 'grep -q "KEY_A), value 0" /tmp/evtest-$vk.log && grep -q "KEY_RIGHTCTRL), value 0" /tmp/evtest-$uk.log && grep -q "REL_X), value 5" /tmp/evtest-$um.log'; kill $pids
+for e in $vk $uk $um; do echo "evtest $e $(grep -m1 '^Input device name' /tmp/evtest-$e.log): $(grep -E '^Event:.*[(]EV_(KEY|REL)[)]' /tmp/evtest-$e.log | awk '{ k = $9; gsub(/[(),]/, "", k); printf "%s=%s ", k, $11 }')"; done
+mkdir -p /run/user/0 && chmod 0700 /run/user/0; echo runtime=$?
+SEATD_VTBOUND=0 seatd -g video >/tmp/seatd.log 2>&1 & seatd_pid=$!; w 300 '[ -S /run/seatd.sock ]'; echo seatd=$?
+export XDG_RUNTIME_DIR=/run/user/0 WLR_RENDERER=pixman LIBSEAT_BACKEND=seatd LANG=C.UTF-8
+sway -d >/tmp/sway.log 2>&1 & sway_pid=$!; export SWAYSOCK=/run/user/0/sway-ipc.0.$sway_pid.sock
+w 600 'swaymsg -t get_outputs | grep -q current_mode'; echo sway=$?; export WAYLAND_DISPLAY=$(grep -m1 -o "Running compositor on wayland display '[^']*'" /tmp/sway.log | tr -d "'" | cut -d' ' -f6)
+swaymsg -p -t get_outputs | grep -E '^Output|Current mode'
+grep '[[]ERROR[]]' /tmp/sway.log | cut -d' ' -f2- | sort -u
+wlr-randr | grep -E 'current|Enabled'; echo wlr-randr=$?
+echo wayland-info $(wayland-info | grep -c '^interface:') $(wayland-info | grep -o "'\(wl_compositor\|wl_shm\|wl_seat\|wl_output\|xdg_wm_base\|zwlr_layer_shell_v1\|zwlr_screencopy_manager_v1\)'" | sort -u)
+focused() { swaymsg -t get_tree | grep -A60 '"focused": true' | grep -m1 '"name"' | cut -d'"' -f4; }
+swaymsg exec 'foot --title one'; w 600 'swaymsg -t get_tree | grep -q "\"name\": \"one\""'; echo foot-one=$?
+echo 'stty -icanon' >/tmp/two.sh; echo 'tee /tmp/keys | sh +m -i' >>/tmp/two.sh
+swaymsg exec 'foot --title two sh /tmp/two.sh'; w 600 '[ "$(focused)" = two ] && [ -e /tmp/keys ]'; echo foot-two=$? focused $(focused)
+evtest /dev/input/$vk >/tmp/typing.log 2>&1 & typing=$!; sleep 1; echo foot is ready for keys | tr a-z A-Z
+#until FOOT IS READY FOR KEYS
+n=0; t=0; while [ $n -lt 36 ] && [ $t -lt 3000 ]; do m=$(stat -c %s /tmp/keys); [ "$m" = "$n" ] || { n=$m; echo seen $n; }; sleep 0.1; t=$((t + 1)); done; echo foot-has $n
+#keys-seen video0 e c h o spc t y p e d spc i n spc f o o t spc shift+backslash spc t e e spc slash t m p slash t y p e d ret
+w 600 '[ -s /tmp/typed ]'; echo typed=$? $(cat /tmp/typed)
+[ "$(cat /tmp/keys)" = 'echo typed in foot | tee /tmp/typed' ]; echo keys-in-foot=$? $(stat -c %s /tmp/keys)
+kill $typing; wait $typing; echo evtest-typing presses $(grep -c 'EV_KEY.*value 1$' /tmp/typing.log) releases $(grep -c 'EV_KEY.*value 0$' /tmp/typing.log) dropped $(grep -c SYN_DROPPED /tmp/typing.log)
+sleep 2; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump desktop
+grim -t ppm /tmp/grim.ppm; echo grim=$? $(head -c 20 /tmp/grim.ppm | head -n 3) $(stat -c %s /tmp/grim.ppm)
+set -- $(head -c 20 /tmp/grim.ppm | sed -n 2p); echo grim-bar $(od -An -tx1 -j $(( $(head -c 20 /tmp/grim.ppm | head -n 3 | wc -c) + (5 * $1 + $1 / 2) * 3 )) -N3 /tmp/grim.ppm)
+swaymsg focus left; echo focus=$? focused $(focused)
+swaymsg kill; w 600 '! swaymsg -t get_tree | grep -q "\"name\": \"one\""'; echo kill=$? windows $(swaymsg -t get_tree | grep -c '"app_id": "foot"') focused $(focused)
+sleep 2; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump one-window
+swaymsg exit; wait $sway_pid; echo sway-exit=$?
+kill $seatd_pid; wait $seatd_pid; udevadm control --exit; echo ended
+exit 0
