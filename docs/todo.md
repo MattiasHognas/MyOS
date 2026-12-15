@@ -26,6 +26,7 @@ needed*.
 - The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
 - Wi-Fi: generic netlink and nl80211, the station layer, a virtual radio and an access point for CI, protected management frames, the regulatory domain, wpa_supplicant; then the card, with me at it (NET-30, NET-31, TEST-32, NET-32, NET-33, NET-34, HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
+- A person logs in, and the desktop runs as them (DESK-9)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - What the desktops left: who may change the machine's network (VIEW-6)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3195,6 +3196,24 @@ them, and a graphical terminal runs.
 
 *The session and sound*
 
+- [ ] **DESK-9 A session set up at login**: a login step on the console
+  that makes a person's session: `XDG_RUNTIME_DIR` as
+  `/run/user/<uid>`, made at their first login (theirs, mode 0700, in
+  memory, at most a tenth of the memory as `logind` sets it) and
+  removed after their last logout; the environment a compositor and
+  its programs expect; the session's view, in which the person's
+  programs may write their own runtime directory (a profile can narrow
+  it to a socket or to nothing). The desktop runs as that person, not
+  as root. The `logind` interface on D-Bus (`org.freedesktop.login1`,
+  `loginctl`) waits for DESK-8, which is not planned; `seatd` gives the
+  compositor its devices meanwhile.
+  - *Needs* nothing. *Done when*: a person logs in on the console and
+    lands in the compositor with `XDG_RUNTIME_DIR` set and theirs
+    alone, sway and niri draw on the GPU as that person, logging out
+    ends its programs and removes the directory, a second person's
+    session cannot read the first's, and a program filling the
+    directory stops at its limit.
+
 *The GPU*
 
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
@@ -3290,18 +3309,6 @@ them, and a graphical terminal runs.
 
 *When needed*
 
-- [ ] **DESK-9 A session set up at login**: a login step, `XDG_RUNTIME_DIR`
-  (`/run/user/<uid>`, made and removed with the session), the
-  environment a compositor and its programs expect, and the `logind`
-  interface on D-Bus that programs ask (`org.freedesktop.login1`):
-  Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
-  its place. The login step is also where a session's view is made.
-  - The `logind` interface and `loginctl` wait for DESK-8, which is
-    not planned; the rest needs nothing. *Done when*: a person logs in on
-    the console and lands in the compositor with `XDG_RUNTIME_DIR` set
-    and theirs alone, `loginctl` shows the session, logging out ends
-    its programs and removes the directory, and a second person's
-    session cannot read the first's.
 - [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
   and control calls PipeWire uses), virtio-snd first, then Intel HDA and
   USB audio for a real machine; PipeWire and WirePlumber unmodified on
