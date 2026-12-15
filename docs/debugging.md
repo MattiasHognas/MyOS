@@ -296,6 +296,9 @@ enough to leave on):
   and how long they waited.
 - `/proc/<pid>/schedstat`: as Linux's, the time a process ran, waited
   ready, and its time slices.
+- `/proc/interrupts`: the timer interrupts each CPU has taken (Linux's
+  `LOC` line): a CPU that idles takes none but for the timers due on
+  it.
 - `/proc/profile`, in kernels built with `-Dbench`: a sampling profiler,
   every timer tick; `tools/bench/run.sh --only NAME --myos-only` profiles
   one benchmark.

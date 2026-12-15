@@ -821,13 +821,27 @@ unrelated processes all take it. One lock is enough until `fork` or
 
 ### Timers are one-shot, for each CPU; no tick while a thread runs alone
 
-Decided 2026-11-28. CPU 0 keeps the kernel's timers, in one queue under
-one lock, and every CPU arms its timers through it: one queue is enough
-until timers are armed often from every CPU, and the callbacks are safe
-either way (`timer.WakeTimer`). Where the CPU has
+Decided 2026-11-28; since 2026-12-15 every timer is due at its
+nanosecond, as Linux's high-resolution timers are. Each CPU keeps the
+timers armed on it, in a queue of its own under a lock of its own, and
+its timer interrupt is set for the first of them or for its tick,
+whichever comes first: the tick is only one of the deadlines, and a
+timer cancelled before its time has its CPU's timer set anew, so it
+costs no interrupt. Timers are armed on every CPU (a compositor's frame
+timer, audio, an event loop's timeout), and one queue that CPU 0 kept
+for all of them cost an interrupt to CPU 0 for every new first timer
+and one for every cancelled one; with a queue for each CPU a sleep is
+ended by its own CPU's interrupt, with no other CPU told. A callback
+runs on the CPU the timer was armed on, and may run while the thread
+that armed it runs on another (`timer.WakeTimer`). Where the CPU has
 TSC-deadline mode a timer is due at a value of the TSC, as on Linux, so
 no rate measured against another clock comes into it; count mode is the
 fallback (`timer.zig`, `apic.zig`).
+
+A program's wait ends at its time and the thread's timer slack after it
+(50 µs, Linux's default, `PR_SET_TIMERSLACK`), not earlier: waking more
+precisely than Linux would only take more interrupts. Timers a program
+set (timerfd, `setitimer`) have no slack, as on Linux.
 
 A program's thread that runs alone still has its timer every 100 ms,
 for its user and system time to be told apart, and one whose process

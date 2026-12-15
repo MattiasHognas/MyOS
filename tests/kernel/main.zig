@@ -746,10 +746,10 @@ fn preemptWhileHalted() TestError!void {
     try expectChecks("switch asked of a halted CPU", helpers.preemptWhileHalted());
 }
 
-/// CPU 0 is interrupted for a new first timer only if its own timer is
-/// set for later (`helpers.firstTimerWakesCpuZero`).
-fn firstTimerWakesCpuZero() TestError!void {
-    try expectChecks("a new first timer and CPU 0", helpers.firstTimerWakesCpuZero());
+/// A timer fires on the CPU it was armed on, by that CPU's interrupt set
+/// for it, and one cancelled costs no interrupt (`helpers.timerOnItsCpu`).
+fn timerOnItsCpu() TestError!void {
+    try expectChecks("a timer on its own CPU", helpers.timerOnItsCpu());
 }
 
 /// A mutex held across an I/O reaches the next holder in microseconds.
@@ -2369,6 +2369,14 @@ fn itimers() TestError!void {
 /// `ITIMER_PROF`, and `RLIMIT_CPU` (`SIGXCPU`, then `SIGKILL`).
 fn cpuTime() TestError!void {
     try expectProgram("/test/cputime");
+}
+
+/// Timers at their time, not at the next tick (`/test/hrtimer`): the
+/// timer slack, sleeps of 200 µs to 15 ms, `poll`, `epoll_wait` and futex
+/// timeouts of 1 ms, a timerfd every 2 ms, `setitimer` at 1 ms, sleeps on
+/// several CPUs in order, and no interrupt for a timer cancelled.
+fn hrtimers() TestError!void {
+    try expectProgram("/test/hrtimer");
 }
 
 /// What real programs found missing, each on its own (`/test/compat_abi`):
@@ -6152,6 +6160,7 @@ fn runCases() noreturn {
         .{ .name = "signals: handlers, masks, faults, alternate stack, EINTR and SA_RESTART (ring 3)", .func = signals, .fxsave = true },
         .{ .name = "interval timers: alarm, setitimer, getitimer, SIGALRM, kept by execve (ring 3)", .func = itimers },
         .{ .name = "CPU time: clocks, getrusage, times, /proc stat, CPU-time timers, RLIMIT_CPU (ring 3)", .func = cpuTime },
+        .{ .name = "timers at their time: sleeps, poll, epoll, futex, timerfd, setitimer, slack (ring 3)", .func = hrtimers },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
         .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello, .fxsave = true },
@@ -6164,7 +6173,7 @@ fn runCases() noreturn {
         .{ .name = "a thread alone on a CPU takes no ticks; a second one brings them back", .func = tickWhenAlone },
         .{ .name = "a CPU that polls and finds work is sent no interrupt for it", .func = wakesWhilePolling },
         .{ .name = "a halted CPU asked to switch threads runs the next with its timer set for running", .func = preemptWhileHalted },
-        .{ .name = "a new first timer interrupts CPU 0 only if its timer is set for later", .func = firstTimerWakesCpuZero },
+        .{ .name = "a timer fires on the CPU it was armed on, and one cancelled costs no interrupt", .func = timerOnItsCpu },
         .{ .name = "a mutex held across an I/O is handed to the next thread in microseconds", .func = mutexHandOver },
         .{ .name = "poll waiters are woken only by the objects they watch; retired objects outlive their waiters", .func = readinessPerObject },
         .{ .name = "I/O requests: ended with their result, timed out and cancelled; a pipe's bytes handed to the waiting side", .func = ioRequests },

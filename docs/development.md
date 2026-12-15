@@ -463,6 +463,20 @@ System calls, processes, memory and the network:
 | `dotnet_cpu` | 1.1 ns | 1.1 ns | 1.00 | 1.1 ns | 1.1 ns | 1.00 |
 | `dotnet_threadpool` (a work item) | 61 ns | 73 ns | 0.84 | 209 ns | 194 ns | 1.08 |
 
+How late a sleep ends (`sleep_late_*`: `clock_nanosleep` of 100 µs,
+1 ms and 5 ms, the time past what was asked; 2026-12-15, one CPU's
+run of 1000, 300 and 100 sleeps, the median and the 99th percentile):
+
+| Sleep | MyOS | Linux |
+| --- | --- | --- |
+| 100 µs | 66 µs (p99 68) | 56 µs (p99 66) |
+| 1 ms | 56 µs (p99 66) | 57 µs (p99 66) |
+| 5 ms | 381 µs (p99 520) | 71 µs (p99 75) |
+
+Both wait their timer slack, 50 µs, past the time asked. MyOS's sleeps
+of a few milliseconds and more end some 300 µs later than Linux's,
+under the emulator too.
+
 `futex_pingpong` keeps both threads to one CPU, so that each hand-off
 is a sleep, a wake-up and a switch on both kernels. Left free on two
 CPUs, the two compared different work: Linux slept at every wait
@@ -938,11 +952,15 @@ has no kernel dependencies and is tested on the host.
 - **A longer section that may block:** a `Mutex` (`sync/mutex.zig`); one
   that many readers may hold at once and a writer alone, an `RwLock`
   (`sync/rwlock.zig`, fair both ways).
-- **Later, or after a delay:** `timer.sleepTicks`/`sleepMs` for a thread;
-  `timer.add` with a callback (run in the timer interrupt: keep it short)
-  for anything else. A timer that lives on a waiting thread's stack must be
-  a `timer.WakeTimer`: its callback can be running on another CPU when the
-  thread stops waiting.
+- **Later, or after a delay:** `timer.sleepUntil` (a deadline in
+  nanoseconds of `clock.nanos`) or `sleepTicks`/`sleepMs` for a thread;
+  `timer.addAt` (a deadline in nanoseconds) or `timer.add` (in ticks)
+  with a callback for anything else. The callback runs in the timer
+  interrupt of the CPU that armed the timer: keep it short. A
+  program's deadline gets its timer slack (`timer.userDeadline`). A
+  timer that lives on a waiting thread's stack must be a
+  `timer.WakeTimer`: its callback can be running on another CPU when
+  the thread stops waiting.
 - **A process someone else started:** `process.spawn` gives the caller a
   reference, which it must hand back with `process.wait` (to get the exit
   status) or `process.release`. The rules for who owns what are at the top

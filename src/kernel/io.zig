@@ -34,6 +34,7 @@ const std = @import("std");
 const core = @import("io_core.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
+const clock = @import("clock.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
 const spinlock = @import("sync/spinlock.zig");
@@ -82,24 +83,24 @@ pub const Waiter = struct {
         thread.wake(@ptrFromInt(r.ctx));
     }
 
-    /// Hand the request to `q` and sleep until it ends, the tick
-    /// `deadline` comes (null: never) or what `ends` names happens. `lock`
-    /// is the object's, held by the caller and no other spinlock with it;
-    /// let go while the thread sleeps, held again on return. On
-    /// `timed_out` and `interrupted` the request was cancelled before the
-    /// object ended it; on `ended`, `req.result` is what it ended with.
+    /// Hand the request to `q` and sleep until it ends, the clock reaches
+    /// `deadline` (nanoseconds, `clock.nanos`; null: never) or what `ends`
+    /// names happens. `lock` is the object's, held by the caller and no
+    /// other spinlock with it; let go while the thread sleeps, held again
+    /// on return. On `timed_out` and `interrupted` the request was
+    /// cancelled before the object ended it; on `ended`, `req.result` is
+    /// what it ended with.
     pub fn wait(w: *Waiter, q: *Queue, lock: *SpinLock, deadline: ?u64, ends: Ends) Outcome {
         assert.check(.wait_queue, lock.isHeld(), "a request waited for without its object's lock", .{});
         spinlock.assertHeld(1, "waiting for a request");
         q.add(&w.req);
         var t = timer.WakeTimer.init(thread.current());
         if (deadline) |d| {
-            const now = timer.now();
-            if (d <= now) {
+            if (d <= clock.nanos()) {
                 _ = q.cancel(&w.req);
                 return .timed_out;
             }
-            timer.add(&t.timer, d - now);
+            timer.addAt(&t.timer, d);
         }
         while (w.req.pending() and !(deadline != null and t.hasFired()) and !stops(ends)) {
             lock.drop();
@@ -128,9 +129,8 @@ pub const Waiter = struct {
         var t = timer.WakeTimer.init(thread.current());
         var armed = false;
         if (deadline) |d| {
-            const now = timer.now();
-            if (d > now) {
-                timer.add(&t.timer, d - now);
+            if (d > clock.nanos()) {
+                timer.addAt(&t.timer, d);
                 armed = true;
             }
         }
@@ -169,10 +169,19 @@ pub fn waitUnlessEnding(q: *Queue, lock: *SpinLock) bool {
     return w.wait(q, lock, null, .death) == .ended;
 }
 
+/// How a wait with a timeout ended.
+pub const TimedOutcome = enum { woken, timed_out, interrupted };
+
 /// `waitKillable` that also gives up after `ticks` ticks.
-pub fn waitTimeoutKillable(q: *Queue, lock: *SpinLock, ticks: u64) enum { woken, timed_out, interrupted } {
+pub fn waitTimeoutKillable(q: *Queue, lock: *SpinLock, ticks: u64) TimedOutcome {
+    return waitUntilKillable(q, lock, (timer.now() + @max(ticks, 1)) * timer.NS_PER_TICK);
+}
+
+/// `waitKillable` that also gives up when the clock reaches `deadline`
+/// (nanoseconds, `clock.nanos`).
+pub fn waitUntilKillable(q: *Queue, lock: *SpinLock, deadline: u64) TimedOutcome {
     var w = Waiter.init();
-    return switch (w.wait(q, lock, timer.now() + @max(ticks, 1), .signal)) {
+    return switch (w.wait(q, lock, deadline, .signal)) {
         .ended => .woken,
         .timed_out => .timed_out,
         .interrupted => .interrupted,

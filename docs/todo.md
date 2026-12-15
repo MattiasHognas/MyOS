@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What a desktop's programs meet: timers at their time, POSIX timers (MEM-13, PROG-51)
+- What a desktop's programs meet: POSIX timers, and a sleep of some milliseconds as punctual as a short one (PROG-51, MEM-25)
 - The rule profiles settle: who may change the machine's network (VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
@@ -1569,7 +1569,7 @@ Next free id: NET-29
 
 ## Memory and scheduling
 
-Next free id: MEM-25
+Next free id: MEM-27
 
 *Planned*
 
@@ -1590,6 +1590,20 @@ Next free id: MEM-25
     [development](development.md#where-things-stand), and with what
     it led to `http_go` with 4 and 8 copies waits under 5% of the CPU
     time for the lock, with one copy no slower.
+- [ ] **MEM-25 A sleep of some milliseconds ends 350 µs late**: a
+  sleep of 1 ms or less ends about 60 µs after its time, as on Linux,
+  and one of 3 ms or more about 350 µs after (Linux: 71 µs;
+  `sleep_late_5ms`), under KVM and under TCG alike. The timer is set
+  by the TSC's deadline and the clock is the TSC, so the time is lost
+  between the interrupt and the thread running: find where a halted
+  CPU's wake-up for a timer some milliseconds away loses it (the idle
+  loop's polling before it halts, the way out of the halt, the wake of
+  a thread whose CPU sleeps). A compositor times its frames so.
+  - *Done when*: `sleep_late_5ms` is within 1.5 times Linux's.
+- [ ] **MEM-26 An idle CPU 0 wakes once a second**, for the test
+  kernel's watchdog (`IDLE_MAX_NS`).
+  - *Done when*: outside the test kernel an idle machine takes no
+    timer interrupt it has no timer for.
 - [ ] **MEM-23 More than 1024 processes below `init`**: a `fork` is
   refused with `EAGAIN` when any ancestor has 1024 descendants
   (`Limits.max_descendants`, `process.zig`), `init` too, and only
@@ -1602,22 +1616,6 @@ Next free id: MEM-25
     `threads-max` does (and is no larger), `RLIMIT_NPROC` is a user's
     limit that user 0 passes, `hackbench 50 process 1000` runs on
     2 GiB, and running out is still a clean `EAGAIN`.
-- [ ] **MEM-13 Kernel timers finer than the tick**: a kernel timer is
-  due at a tick (10 ms, `timer.zig`), so a timerfd, `setitimer` and a
-  wait with a timeout expire up to a tick late; a sleep of under 2 ms
-  gives the CPU away until its time instead. Linux's high-resolution
-  timers are due at their nanosecond, the CPU's one-shot timer set for
-  them. A sleep of 5 ms takes 10 and one of 25 ms takes 30 (LTP's
-  `nanosleep01`, `poll02`, `select02`, `epoll_wait02`,
-  `futex_wait05`), where Linux is within half a millisecond; a
-  compositor's frame timer (16.7 ms at 60 Hz) and an input
-  library's key repeat would stutter for it. Deadlines in
-  nanoseconds in the timer queue, the one-shot timer set for the first.
-  `alarm` also rounds the seconds left down where Linux rounds to the
-  nearest (8 for 9 just set).
-  - *Done when*: a timerfd of 1 ms read 1000 times in a row takes
-    about 1 s, not 10 s, and no tick is added while nothing is due.
-
 *When needed*
 
 - [ ] **MEM-24 Mappings where LTP found Linux's answer another**: a
@@ -2412,7 +2410,7 @@ Next free id: PROG-61
   test kernel's threads that take the numbers first, the test kernel
   is to give `init` number 1 too, so what CI runs is what ships.
 - [ ] **PROG-56 `prctl`, `clone` and signals, where LTP found Linux's
-  answer another**: `PR_SET_TIMERSLACK`, `PR_SET_TSC`, `PR_GET_TSC`
+  answer another**: `PR_SET_TSC`, `PR_GET_TSC`
   and strict seccomp are `EINVAL`; `CLONE_PARENT` is `EINVAL`, and
   `clone3` refuses flag sets Linux takes (`clone301`,
   `close_range02`); `SA_RESETHAND` clears `SA_SIGINFO`; signal 64 is

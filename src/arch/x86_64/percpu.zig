@@ -128,6 +128,11 @@ pub const PerCpu = extern struct {
     /// was due no earlier than this if the kernel set the CPU's timer for
     /// it as it should; how much later the interrupt came is the host's.
     timer_came_for: u64 = 0,
+    /// When its tick is due next (`clock.nanos`), or the largest value for
+    /// none: `timer.arm` sets it, and the timer interrupt that comes at it
+    /// is the one the scheduler counts (`timer.tick`); one that comes for a
+    /// kernel timer before it is not.
+    tick_due: u64 = std.math.maxInt(u64),
     /// Runs one thread alone, with no tick (`timer.arm`): set and cleared
     /// by this CPU; others read it to have it tick again when a thread
     /// comes to wait (`thread.pushOn`).

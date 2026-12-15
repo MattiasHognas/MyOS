@@ -314,17 +314,16 @@ fn netConfigure() void {
     kernel.thread.exit();
 }
 
-/// Timer interrupt handler, on every CPU: it runs the timers that are due
-/// (on whichever CPU's interrupt comes first after their deadline), and
-/// lets the scheduler preempt its current thread when the time slice is
-/// used up.
+/// Timer interrupt handler, on every CPU: it runs the CPU's timers that
+/// are due, and at the CPU's tick lets the scheduler preempt its current
+/// thread when the time slice is used up.
 fn onTick(f: *idt.Frame) void {
     kernel.profile.sample(f.rip, f.cs & 3 == 3);
     thread.sampleCpuTime(f.cs & 3 == 3); // user or system time, and the CPU-time timers
     if (comptime build_options.is_test) watchdog(f);
-    kernel.timer.tick(); // first: a thread a timer wakes can run right away
+    const is_tick = kernel.timer.tick(); // first: a thread a timer wakes can run right away
     kernel.timer.arm(.running); // one-shot: the next one (before a switch, which may idle)
-    thread.tick();
+    thread.tick(is_tick);
 }
 
 /// In the test kernel: when the test case running now must be done by

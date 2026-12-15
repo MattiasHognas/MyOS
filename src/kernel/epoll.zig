@@ -643,10 +643,10 @@ pub fn versionOf(ep: *Epoll) u64 {
     return ep.version.load(.monotonic);
 }
 
-/// Wait until the ready list has something, until the tick `deadline`
-/// (null: for ever): a request on the instance (`io.zig`), ended by the
-/// change that puts a watch on the list. `interrupted` if a signal or the
-/// end of the process ended it.
+/// Wait until the ready list has something, until the clock reaches
+/// `deadline` (nanoseconds, `clock.nanos`; null: for ever): a request on
+/// the instance (`io.zig`), ended by the change that puts a watch on the
+/// list. `interrupted` if a signal or the end of the process ended it.
 pub fn waitReady(ep: *Epoll, deadline: ?u64) enum { ready, timed_out, interrupted } {
     const held = ep.ready_lock.acquire();
     defer ep.ready_lock.release(held);

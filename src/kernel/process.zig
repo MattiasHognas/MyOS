@@ -1447,15 +1447,15 @@ pub fn setForeground(p: ?*Process) ?*Process {
     return before;
 }
 
-/// A process's real-time interval timer (`ITIMER_REAL`): due at a tick,
-/// then every `interval` ticks if that is not 0, each time sending the
-/// process `SIGALRM`. Under the tree lock, which its callback (in the
-/// timer interrupt) takes to send, as the terminal's Ctrl+C does.
-/// `stopAlarm` waits for the callback before the process goes: the timer
-/// is in the process.
+/// A process's real-time interval timer (`ITIMER_REAL`): due at a
+/// nanosecond of the monotonic clock, then every `interval` nanoseconds if
+/// that is not 0, each time sending the process `SIGALRM`. Under the tree
+/// lock, which its callback (in the timer interrupt) takes to send, as
+/// the terminal's Ctrl+C does. `stopAlarm` waits for the callback
+/// before the process goes: the timer is in the process.
 pub const AlarmTimer = struct {
     timer: timer.Timer = .{ .callback = alarmFired },
-    /// Ticks between expirations after the first; 0: once.
+    /// Nanoseconds between expirations after the first; 0: once.
     interval: u64 = 0,
     /// Each setting's number; a firing of an older one (taken out of the
     /// timer queue just before it was set again) does nothing. In the
@@ -1482,23 +1482,35 @@ fn alarmFired(t: *timer.Timer) void {
         if (!t.armed) a.outstanding.store(false, .release);
     } else {
         signal.sendProcessLocked(p, signal.SIG.ALRM);
-        if (a.interval != 0) timer.add(t, a.interval) else a.outstanding.store(false, .release);
+        if (a.interval != 0) {
+            // The next of its times after now: those missed meanwhile are
+            // not made up for (Linux's `hrtimer_forward`).
+            const every = @max(a.interval, ALARM_LEAST_INTERVAL_NS);
+            const now = kclock.nanos();
+            const missed = if (now >= t.deadline) (now - t.deadline) / every else 0;
+            timer.addAt(t, t.deadline +| (missed +| 1) *| every);
+        } else a.outstanding.store(false, .release);
     }
 }
 
-/// What is left of a process's alarm and its interval, in ticks (0: not
-/// set).
+/// The shortest time between two of an alarm's expirations: less would
+/// take the CPU's every moment in timer interrupts. (Linux sets an
+/// alarm again only once its signal is taken, which bounds it as well.)
+const ALARM_LEAST_INTERVAL_NS: u64 = 50_000;
+
+/// What is left of a process's alarm and its interval, in nanoseconds (0:
+/// not set).
 pub const AlarmState = struct { left: u64, interval: u64 };
 
-/// Set the alarm of `p` (the caller's) to go off in `new.left` ticks (0:
-/// stop it) and every `new.interval` ticks after (null: only look);
-/// returns what it was.
+/// Set the alarm of `p` (the caller's) to go off in `new.left` nanoseconds
+/// (0: stop it) and every `new.interval` nanoseconds after (null: only
+/// look); returns what it was.
 pub fn setAlarm(p: *Process, new: ?AlarmState) AlarmState {
     const a = &p.alarm;
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
     const before: AlarmState = .{
-        .left = if (a.timer.armed) @max(a.timer.deadline -| timer.now(), 1) else 0,
+        .left = if (a.timer.armed) @max(a.timer.deadline -| kclock.nanos(), 1) else 0,
         .interval = a.interval,
     };
     const set = new orelse return before;
@@ -1508,7 +1520,7 @@ pub fn setAlarm(p: *Process, new: ?AlarmState) AlarmState {
     if (set.left != 0) {
         a.timer.context = a.setting;
         a.outstanding.store(true, .release);
-        timer.add(&a.timer, set.left);
+        timer.addAt(&a.timer, kclock.nanos() +| set.left);
     }
     return before;
 }
@@ -2148,6 +2160,7 @@ pub fn cloneThread(frame: *const arch_syscall.Frame, args: CloneArgs) error{ Out
     t.gs_base = bases.gs;
     t.signal_mask = me.signal_mask;
     t.affinity = thread.affinityOf(me); // as on Linux, a new thread's is its creator's
+    t.timer_slack_ns = me.timer_slack_ns; // and its timer slack
     inheritCred(t, me); // its creator's users and groups, as on Linux
     t.comm = me.comm; // a new thread has its creator's name, as on Linux
     t.comm_len = me.comm_len;
@@ -2549,6 +2562,7 @@ noinline fn newChildThread(child: *Process, frame: *const arch_syscall.Frame, ar
     t.signal_mask = me.signal_mask;
     t.signal_stack = me.signal_stack;
     t.affinity = thread.affinityOf(me); // as on Linux, a new thread's is its creator's
+    t.timer_slack_ns = me.timer_slack_ns; // and its timer slack
     inheritCred(t, me); // its creator's users and groups, as on Linux
     t.comm = me.comm; // the name it was made with, as on Linux
     t.comm_len = me.comm_len;

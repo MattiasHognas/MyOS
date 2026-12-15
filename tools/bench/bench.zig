@@ -319,6 +319,30 @@ fn opFutexPingPong(n: u64) bool {
     return true;
 }
 
+/// How late a `clock_nanosleep` of `asked_ns` (relative, on the monotonic
+/// clock) ends: `count` sleeps, each timed by the clock, and the time past
+/// what was asked reported as a benchmark of its own (`sleep_late_<name>`):
+/// the median, the least and the most, and the 99th percentile, in
+/// nanoseconds. Linux's default timer slack (50 µs) is in both kernels'
+/// figures; a sleep that ends at the next tick of a 10 ms tick is late by
+/// up to that.
+var late_samples: [1000]u64 = undefined;
+
+fn benchSleepLate(comptime name: []const u8, asked_ns: u64, count: usize) void {
+    if (!selected("sleep_late_" ++ name)) return;
+    const n: usize = @min(count, late_samples.len); // (a usize: n * 99 is past what @min's own type holds)
+    const ts: linux.timespec = .{ .sec = @intCast(asked_ns / std.time.ns_per_s), .nsec = @intCast(asked_ns % std.time.ns_per_s) };
+    for (0..n + 5) |i| {
+        const t0 = now();
+        if (linux.errno(linux.clock_nanosleep(.MONOTONIC, .{ .ABSTIME = false }, &ts, null)) != .SUCCESS) fail("clock_nanosleep");
+        const took = now() - t0;
+        if (i >= 5) late_samples[i - 5] = took -| asked_ns; // the first five warm up
+    }
+    const got = late_samples[0..n];
+    std.mem.sort(u64, got, {}, std.sort.asc(u64));
+    print("bench,sleep_late_" ++ name ++ ",1,{d},{d},{d},{d}\n", .{ got[n / 2], got[0], got[n - 1], got[n * 99 / 100] });
+}
+
 /// First touches of fresh anonymous memory, a page each: the page-fault
 /// path. Reported per page.
 const FAULT_PAGES = 1024;
@@ -504,6 +528,9 @@ pub fn main(init: std.process.Init.Minimal) void {
     bench("signal_roundtrip", opSignal);
     bench("thread_create", opThreadCreate);
     bench("fork_wait", opForkWait);
+    benchSleepLate("100us", 100 * std.time.ns_per_us, 1000);
+    benchSleepLate("1ms", std.time.ns_per_ms, 300);
+    benchSleepLate("5ms", 5 * std.time.ns_per_ms, 100);
 
     // Several copies at once: what the kernel's locks and caches do with
     // threads of one process on several CPUs.

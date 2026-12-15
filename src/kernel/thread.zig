@@ -642,6 +642,10 @@ pub const Thread = struct {
     /// `ALL_CPUS` for any. Under the scheduler lock; a new thread has its
     /// creator's.
     affinity: u64 = ALL_CPUS,
+    /// How much later than asked its waits with a timeout may end
+    /// (`PR_SET_TIMERSLACK`, `timer.userDeadline`), in nanoseconds; a new
+    /// thread has its creator's.
+    timer_slack_ns: u64 = timer.DEFAULT_SLACK_NS,
     /// Heap block holding the saved x87/SSE/AVX state while the thread is
     /// not running (`fpu.zig`). Null for kernel threads, which have none.
     fpu_alloc: ?[]u8 = null,
@@ -729,10 +733,9 @@ pub fn block() void {
 /// `afterInterrupt`): the CPU's state is an idle one until the end, and
 /// the caller (`block`, `exit`) looks for a thread right after, with the
 /// lock (`switchToNext`). A switch made from in here used to run the next
-/// thread with the CPU still set up for idling: its timer set for the
-/// first kernel timer (CPU 0: up to a second away, so timers that other
-/// CPUs added came that late) or not at all (the others: no slices
-/// counted, no tick until the CPU next idled), and `polling` perhaps
+/// thread with the CPU still set up for idling: its timer set for its
+/// first kernel timer or not at all (no slices counted, no tick until
+/// the CPU next idled), and `polling` perhaps
 /// still said (wakers then sent it no interrupt). That was what a woken
 /// thread's request to switch (`preemptForWoken`) did when it reached a
 /// CPU halted here that another waker had just taken off the idle list.
@@ -767,9 +770,9 @@ fn idleOnce() void {
     lock.drop();
     if (!pollForWork(c)) {
         c.halts += 1;
-        // No tick while there is nothing to do: CPU 0 has its timer come
-        // when the first kernel timer is due, the others none at all
-        // (they are woken by whoever gives them work).
+        // No tick while there is nothing to do: the CPU's timer comes
+        // when the first of its own kernel timers is due, or not at all
+        // (it is woken by whoever gives it work; CPU 0 once a second).
         const ticking = apic.timerReady();
         if (ticking) timer.arm(.idle);
         asm volatile ("sti; hlt; cli");
@@ -1456,18 +1459,19 @@ pub fn runsProgram(c: *const percpu.PerCpu) bool {
     return t.process != null;
 }
 
-/// Timer tick: count down the current thread's time slice, and ask for it
-/// to be preempted once the slice is used up. Called from the timer
-/// interrupt handler, which may be on the interrupt stack: the switch
-/// itself is `afterInterrupt`'s.
-pub fn tick() void {
+/// Timer interrupt: at the CPU's tick (`is_tick`; not an interrupt that
+/// came for a kernel timer only), count down the current thread's time
+/// slice, and ask for it to be preempted once the slice is used up.
+/// Called from the timer interrupt handler, which may be on the interrupt
+/// stack: the switch itself is `afterInterrupt`'s.
+pub fn tick(is_tick: bool) void {
     const c = percpu.current();
-    c.ticks += 1;
     if (!c.runs_threads) {
         // Parked while it was running a thread: give the thread back.
         if (c.thread != c.idle_thread) c.switch_for_tick = true;
         return;
     }
+    if (!is_tick) return;
     const fresh = c.fresh;
     c.fresh = false;
     if (c.slice_left > 0) c.slice_left -= 1;

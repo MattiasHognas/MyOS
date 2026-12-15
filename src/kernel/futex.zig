@@ -148,9 +148,9 @@ fn readWord(addr: u64) ?u32 {
 }
 
 /// Sleep until woken on the word at `addr` in the address space of `p`,
-/// if that word is `expected` now. `ticks` is the longest to sleep, in
-/// timer ticks, or null for no limit.
-pub fn wait(key: Key, addr: u64, expected: u32, bitset: u32, ticks: ?u64) WaitError!void {
+/// if that word is `expected` now, until the clock reaches `deadline` at
+/// the latest (nanoseconds, `clock.nanos`; null: no limit).
+pub fn wait(key: Key, addr: u64, expected: u32, bitset: u32, deadline: ?u64) WaitError!void {
     if (addr % 4 != 0) return error.Fault;
     const me = thread.current();
     const space = key.space;
@@ -181,16 +181,14 @@ pub fn wait(key: Key, addr: u64, expected: u32, bitset: u32, ticks: ?u64) WaitEr
 
         insert(home, &waiter);
         var timeout = timer.WakeTimer.init(me);
-        // One tick more than asked for: the first tick may be about to
-        // happen, and a wait must not end before its time.
-        if (ticks) |n| timer.add(&timeout.timer, n + 1);
+        if (deadline) |d| timer.addAt(&timeout.timer, d);
         var b = home;
         while (!waiter.woken and !timeout.hasFired() and !thread.interrupted()) {
             b.lock.drop();
             thread.block();
             b = lockOwn(&waiter);
         }
-        if (ticks != null) timeout.finish();
+        if (deadline != null) timeout.finish();
         // Woken and out of time at once counts as woken: the waker counted
         // this thread among those it woke.
         const was_there = remove(b, &waiter);
@@ -302,9 +300,4 @@ pub fn waiting(p: *const Process) usize {
 /// Nanoseconds since boot, for timeouts and the clock calls.
 pub fn monotonicNanos() u64 {
     return @import("clock.zig").nanos();
-}
-
-/// Timer ticks that cover `ns` nanoseconds, rounded up.
-pub fn nanosToTicks(ns: u64) u64 {
-    return (ns + timer.NS_PER_TICK - 1) / timer.NS_PER_TICK;
 }

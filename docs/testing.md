@@ -381,7 +381,7 @@ Some tests exist for several CPUs in particular:
 - eight processes doing file I/O on `/tmp`, myfs and FAT32 at once, and
   over TCP (`/test/iostress`);
 - the scheduler's rules between CPUs (a woken thread preempting a busy
-  CPU, CPU 0 told of a new first timer).
+  CPU, a timer fired by the CPU it was armed on).
 
 With one CPU everything runs the same way, without the parallelism.
 
@@ -787,6 +787,7 @@ Processes, threads, signals and time:
 | `recurse` | A program that starts itself until the kernel refuses: `ENOMEM` when memory runs out, `EAGAIN` at the descendant limit |
 | `open_count`, `run_many` | The descriptor limit; children that have exited no longer count against the descendant limit |
 | `clock`, `itimer`, `timerfd` | The clocks and sleeps from ring 3; `alarm` and the interval timers with `fork` and `execve`; timers read as descriptors |
+| `hrtimer` | Timers at their time, not at the next tick: the timer slack (`PR_SET_TIMERSLACK`); sleeps of 200 µs, 1 ms, 3 ms and 15 ms never short, within 2 ms in the median under KVM, and not spent on the CPU; `poll`, `epoll_wait` and futex timeouts of 1 ms; a timerfd every 2 ms read for 100 ms, a read for each expiration; `setitimer` at 1 ms, once and repeating, and `alarm`'s rounding; sleeps on several CPUs 2 ms apart ending in order; a timer cancelled costing its CPU no interrupt (`/proc/interrupts`). The figures are printed; the bounds on lateness only under KVM |
 | `cputime` | CPU time, each against a loop of known length: the two CPU-time clocks (a busy loop advances them by about its time, a sleep by almost nothing), another thread's and a process's clock by ID, user and system time apart in `getrusage`, `times` and `/proc/self/stat`, a child's after `wait4`, `ITIMER_VIRTUAL` and `ITIMER_PROF`, and `RLIMIT_CPU` (`SIGXCPU` at the soft limit, `SIGKILL` at the hard one) |
 | `wakeups` | Who is woken, counted from ring 3 |
 

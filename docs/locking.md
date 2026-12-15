@@ -151,7 +151,7 @@ What follows from them:
 | An epoll instance's ready-list lock | `epoll_ready` | The watches of the instance that have something to report; a watched object's change puts a watch on it holding the object's pollers' lock | `epoll.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
 | An NVMe queue pair's lock (the admin queue's, and each CPU's I/O queue's) | `nvme_queue` | Its submission and completion queues, the command IDs in flight and the threads waiting for each; taken by a thread submitting a command, by the interrupt handler of the CPU the queue's interrupts go to, which wakes the threads whose commands completed and ends the requests of those nobody waits for (their callbacks called once it is let go), by the driver's watchdog, and by a controller reset, which ends the commands still in flight and empties the queue; never two at once; released while a thread sleeps, and while it sends an Abort for its command or resets the controller. The admin queue's is also the condition lock of the threads waiting for a reset to end | `drivers/nvme.zig` |
-| Timer lock | `timer` | The timer queue and the tick count | `timer.zig` |
+| Timer lock | `timer` | A CPU's timer queue (one lock for each CPU's; never two held) | `timer.zig` |
 | Scheduler lock (one, global) | `scheduler` | Every CPU's ready queue, every thread's `state`, `link`, `on_cpu` and wake-up permit, the idle CPUs, the zombie list | `thread.zig` |
 | Heap lock | `kernel_region` | The kernel heap, and the page tables of the heap's region | `heap.zig` |
 | Kernel-stack lock | `kernel_region` | The stack slots, and the page tables of the stack region | `kstack.zig` |
@@ -205,7 +205,7 @@ above it or of its own rank.
 19. `epoll_ready`: an epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock
 20. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
 21. `nvme_queue`: an NVMe queue pair's lock (`drivers/nvme.zig`; never two of them), also taken by the interrupt handler of the queue's CPU and by a reset, one queue at a time; a thread waiting for a command sets a timer and is woken under it
-22. `timer`: the timer lock
+22. `timer`: a CPU's timer lock
 23. `scheduler`: the scheduler lock
 24. `heap_cache`: a CPU's heap-cache lock (never two of them)
 25. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
@@ -473,15 +473,19 @@ Each CPU starts in a context of its own, which becomes a thread
 takes threads from its own ready queue, and from another's when its own is
 empty.
 
-**Timers are kept by one CPU.** Every CPU's timer is one-shot
-(`timer.arm`): while it runs threads it fires at most a tick away, for
-their time slices; while a thread runs alone on it, not at all; while it
-idles, CPU 0's at the first kernel timer and the others' not at all.
-Kernel time is the clock, counted in ticks, so it goes on without
-interrupts. Only CPU 0 runs the timer queue, so a timer callback runs on
-CPU 0 while the thread that armed it may be anywhere; a CPU that adds a
-timer earlier than what CPU 0's timer is set for interrupts CPU 0, which
-says what it is set for under the timers' lock.
+**Each CPU keeps its own timers.** A timer is armed on the CPU that arms
+it, in that CPU's queue under that queue's lock, and fires in that CPU's
+timer interrupt. Every CPU's timer is one-shot (`timer.arm`): set for
+its first timer and for its tick, whichever comes first; the tick comes
+while it runs threads that share it, for their time slices, and not
+while it idles or a kernel thread runs alone on it. An interrupt that
+comes for a timer before the tick is not counted as one
+(`PerCpu.tick_due`). Kernel time is the clock, so it goes on without
+interrupts. A callback may run on its CPU while the thread that armed
+the timer runs on another; `timer.cancel` finds the timer's queue
+through the timer itself, and on the CPU the timer is on sets that
+CPU's timer anew when the timer was the one it was set for. Only the
+arming CPU's timer is set when a timer is added: no other CPU is told.
 
 ## Address spaces and the TLB
 

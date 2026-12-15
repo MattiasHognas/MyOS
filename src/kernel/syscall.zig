@@ -3333,6 +3333,14 @@ fn sysPrctl(option: u64, arg: u64, arg3: u64, arg4: u64, arg5: u64) u64 {
             p.dumpable.store(@intCast(arg), .release);
             return 0;
         },
+        // The calling thread's timer slack: how much later than asked its
+        // sleeps and waits with a timeout may end (`timer.userDeadline`),
+        // in nanoseconds; 0 sets the default again, 50 µs, as Linux's.
+        PR.SET_TIMERSLACK => {
+            @atomicStore(u64, &me.timer_slack_ns, if (arg == 0) timer.DEFAULT_SLACK_NS else arg, .monotonic);
+            return 0;
+        },
+        PR.GET_TIMERSLACK => return @atomicLoad(u64, &me.timer_slack_ns, .monotonic),
         // The parent-death signal: none, as `PR_SET_PDEATHSIG` is not
         // offered yet; `setpriv --dump` asks.
         PR.GET_PDEATHSIG => return if (toUser(arg, @as(i32, 0))) 0 else err(.FAULT),
@@ -7537,27 +7545,28 @@ fn sysSigAltStack(new_ptr: u64, old_ptr: u64) u64 {
 /// a process can have open, `EFAULT`.
 fn sysPoll(fds: u64, count: u64, timeout_ms: u64) u64 {
     const timeout: i32 = @truncate(@as(i64, @bitCast(timeout_ms)));
-    return pollUntil(fds, count, if (timeout < 0) null else deadlineAfter(timer.msToTicks(@intCast(timeout))));
+    return pollUntil(fds, count, if (timeout < 0) null else timer.userDeadline(@as(u64, @intCast(timeout)) * std.time.ns_per_ms));
 }
 
-/// The tick a wait given as a `timespec` or a `timeval` ends at (`sec`
-/// and `frac`, with `unit` fractions in a second); null for a time that
-/// is none (negative, or a fraction of a second or more: `EINVAL`).
+/// The deadline of a wait given as a `timespec` or a `timeval` (`sec`
+/// and `frac`, with `unit` fractions in a second; `timer.userDeadline`);
+/// null for a time that is none (negative, or a fraction of a second or
+/// more: `EINVAL`).
 fn deadlineIn(sec: i64, frac: i64, unit: i64) ?u64 {
     if (sec < 0 or frac < 0 or frac >= unit) return null;
-    const hz: i64 = timer.HZ;
-    const ticks = @min(sec, 1 << 40) * hz + @divTrunc(frac * hz + unit - 1, unit);
-    return deadlineAfter(@intCast(ticks));
+    const per: u64 = @intCast(@divExact(1_000_000_000, unit));
+    const ns: u64 = @as(u64, @intCast(@min(sec, 1 << 33))) * NS_PER_SEC + @as(u64, @intCast(frac)) * per;
+    return timer.userDeadline(ns);
 }
 
-/// What is left until the tick `deadline`, as a `timespec` or a
-/// `timeval` (`unit` fractions in a second): what `select`, `pselect6`
-/// and `ppoll` write back over the time they were given, as Linux does.
+/// What is left until `deadline` (`deadlineIn`'s, the slack after the
+/// time asked for not counted), as a `timespec` or a `timeval` (`unit`
+/// fractions in a second): what `select`, `pselect6` and `ppoll` write
+/// back over the time they were given, as Linux does.
 fn leftUntil(deadline: u64, unit: i64) abi.TimeSpec {
-    const now = timer.now();
-    const ticks: i64 = if (deadline > now) @intCast(deadline - now) else 0;
-    const hz: i64 = timer.HZ;
-    return .{ .sec = @divTrunc(ticks, hz), .nsec = @rem(ticks, hz) * @divExact(unit, hz) };
+    const ns = (deadline -| kclock.nanos()) -| timer.slackNs();
+    const per: u64 = @intCast(@divExact(1_000_000_000, unit));
+    return .{ .sec = @intCast(ns / NS_PER_SEC), .nsec = @intCast(ns % NS_PER_SEC / per) };
 }
 
 /// The signals `ppoll` and `pselect6` have blocked while they wait,
@@ -7642,7 +7651,7 @@ fn sysPselect6(f: *const arch.Frame) u64 {
     return result;
 }
 
-/// `select` and `pselect6` until the tick `deadline` (null: for ever):
+/// `select` and `pselect6` until `deadline` (`clock.nanos`; null: for ever):
 /// which of the descriptors below `nfds` named in the three sets at
 /// `sets` (to read, to write, with something exceptional; each a null
 /// address or a bitmap of `nfds` bits in 64-bit words) are ready, as
@@ -7724,7 +7733,7 @@ fn selectUntil(nfds: u64, sets: [3]u64, deadline: ?u64) u64 {
     }
 }
 
-/// `poll` and `ppoll` until the tick `deadline` (null: for ever).
+/// `poll` and `ppoll` until `deadline` (`clock.nanos`; null: for ever).
 fn pollUntil(fds: u64, count: u64, deadline: ?u64) u64 {
     if (count > proc.MAX_FILES) return err(.INVAL);
     // Hooked to each object it watches (`readiness.zig`), on the first
@@ -8002,8 +8011,7 @@ fn sysSigTimedWait(set_ptr: u64, info_ptr: u64, ts_ptr: u64, size: u64) u64 {
     if (ts_ptr != 0) {
         const ts = fromUser(abi.TimeSpec, ts_ptr) orelse return err(.FAULT);
         if (ts.sec < 0 or ts.nsec < 0 or ts.nsec >= NS_PER_SEC) return err(.INVAL);
-        const ms: u64 = @as(u64, @intCast(ts.sec)) *| 1000 +| @as(u64, @intCast(ts.nsec)) / 1_000_000;
-        deadline = if (ts.sec == 0 and ts.nsec == 0) timer.now() else deadlineAfter(timer.msToTicks(ms) + @intFromBool(@rem(ts.nsec, 1_000_000) != 0));
+        deadline = timer.userDeadline(@as(u64, @intCast(ts.sec)) *| NS_PER_SEC +| @as(u64, @intCast(ts.nsec)));
     }
     const saved = t.signal_mask;
     defer t.signal_mask = saved;
@@ -8018,12 +8026,11 @@ fn sysSigTimedWait(set_ptr: u64, info_ptr: u64, ts_ptr: u64, size: u64) u64 {
             return got.sig;
         }
         if (thread.interrupted()) return err(.INTR); // a signal outside the set, or the end
-        const left: ?u64 = if (deadline) |d| d -| timer.now() else null;
-        if (left != null and left.? == 0) return err(.AGAIN);
+        if (deadline) |d| if (kclock.nanos() >= d) return err(.AGAIN);
         t.signal_mask = saved & ~set;
         // One may have come before the mask let it wake this thread.
         if ((t.signal_pending.load(.acquire) | p.signal_pending.load(.acquire)) & set != 0) continue;
-        _ = timer.sleepTicksKillable(left orelse timer.HZ);
+        _ = timer.sleepUntilKillable(deadline orelse kclock.nanos() + NS_PER_SEC);
     }
 }
 
@@ -8880,7 +8887,7 @@ const SOCKET_PIECE = 16 * 1024;
 /// gives up; null if no timeout applies to it.
 fn socketDeadline(of: *OpenFile, flags: u64, ms: u32) ?u64 {
     if (ms == 0 or nonblocking(of) or flags & abi.MSG.DONTWAIT != 0) return null;
-    return deadlineAfter(timer.msToTicks(ms));
+    return timer.userDeadline(@as(u64, ms) * std.time.ns_per_ms);
 }
 
 /// Wait until the socket `of` is ready for `events` (or has an error or
@@ -8897,7 +8904,7 @@ fn socketWaitUntil(of: *OpenFile, events: i16, deadline: u64) ?u64 {
     while (true) : (looked = true) {
         // (Asked again and again without ever waiting, it still ends:
         // a socket that says it is ready and then is not, for this call.)
-        if (timer.now() >= deadline) return err(.AGAIN);
+        if (kclock.nanos() >= deadline) return err(.AGAIN);
         waiter.arm(); // before looking: a change after it ends the wait
         if (pollState(of, events) != 0) {
             if (!looked) thread.yield(); // said ready at once: let who may change that run
@@ -8933,8 +8940,8 @@ fn recvMsgOn(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
     return recvMsgOnUntil(of, msg_ptr, msg, flags, null);
 }
 
-/// `recvMsgOn`, waiting until `limit` at the latest (ticks; `recvmmsg`'s
-/// timeout) as well as for the socket's own timeout.
+/// `recvMsgOn`, waiting until `limit` at the latest (`clock.nanos`;
+/// `recvmmsg`'s timeout) as well as for the socket's own timeout.
 fn recvMsgOnUntil(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64, limit: ?u64) u64 {
     const own = socketDeadline(of, flags, of.socket.recv_timeout_ms);
     const waits = !nonblocking(of) and flags & abi.MSG.DONTWAIT == 0;
@@ -9747,8 +9754,8 @@ fn sysSendMMsg(fd: u64, vec: u64, count: u64, flags: u64) u64 {
 /// receive's own timeout (`SO_RCVTIMEO`) ends.
 fn sysRecvMMsg(fd: u64, vec: u64, count: u64, flags: u64, timeout: u64) u64 {
     if (lacks(fd, "read")) return err(.BADF);
-    // When the time is up: in nanoseconds of the clock, and in ticks for
-    // the waits (rounded up: never earlier).
+    // When the time is up: in nanoseconds of the clock, and for the
+    // waits with the thread's timer slack after it (`timer.userDeadline`).
     var end_ns: ?u64 = null;
     var until: ?u64 = null;
     if (timeout != 0) {
@@ -9757,7 +9764,7 @@ fn sysRecvMMsg(fd: u64, vec: u64, count: u64, flags: u64, timeout: u64) u64 {
             .fail => |e| return e,
         };
         end_ns = futex.monotonicNanos() +| ns;
-        until = deadlineAfter(std.math.divCeil(u64, ns, timer.NS_PER_TICK) catch unreachable);
+        until = timer.userDeadline(ns);
     }
     const of = switch (socketFile(fd)) {
         .of => |o| o,
@@ -10205,7 +10212,7 @@ fn sysEpollCtl(epfd: u64, op_code: u64, fd: u64, event_ptr: u64) u64 {
 /// if negative) for one to be. With `sigmask`, those signals are blocked
 /// instead while it waits. Interrupted by a signal: `EINTR`, never made
 /// again. `EBADF`, `EINVAL`, `EFAULT`.
-fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_ptr: u64, sigsetsize: u64) u64 {
+fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ns: i64, sigmask_ptr: u64, sigsetsize: u64) u64 {
     const max_events: i32 = @truncate(@as(i64, @bitCast(max)));
     if (max_events <= 0 or max_events > 1 << 20) return err(.INVAL);
     if (!user_range.valid(events_ptr, @as(u64, @intCast(max_events)) * @sizeOf(abi.EpollEvent))) return err(.FAULT);
@@ -10227,7 +10234,7 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
             t.signal_saved_mask = null;
         }
     };
-    const deadline: ?u64 = if (timeout_ms < 0) null else deadlineAfter(timer.msToTicks(@intCast(timeout_ms)));
+    const deadline: ?u64 = if (timeout_ns < 0) null else timer.userDeadline(@intCast(timeout_ns));
     const ep = ep_file.epoll;
     const want: usize = @intCast(@min(max_events, 64)); // looked at per round
     var taken_buf: [64]*kepoll.Watch = undefined;
@@ -10278,13 +10285,6 @@ fn sysEpollWait(epfd: u64, events_ptr: u64, max: u64, timeout_ms: i64, sigmask_p
             .interrupted => return err(.INTR),
         }
     }
-}
-
-/// The tick by which `ticks` whole ticks have passed: one more than that
-/// from now, since the current tick has partly gone already (as
-/// `timer.sleepTicks`). 0 ticks is no wait at all.
-fn deadlineAfter(ticks: u64) u64 {
-    return timer.now() + if (ticks == 0) 0 else ticks + 1;
 }
 
 /// What a watch taken off the ready list is to report: the events of the
@@ -10461,34 +10461,6 @@ fn sysGetTimeOfDay(tv: u64) u64 {
     return if (toUser(tv, value)) 0 else err(.FAULT);
 }
 
-/// The time of an `itimerval` as whole timer ticks, rounded up (a timer
-/// is counted in ticks, and what is set is never nothing), or `EINVAL`
-/// for a negative time. A time too far off is clamped, as good as
-/// forever.
-fn itimerTicksOf(tv: abi.TimeVal) union(enum) { ticks: u64, fail: u64 } {
-    if (tv.sec < 0 or tv.usec < 0 or tv.usec >= 1_000_000) return .{ .fail = err(.INVAL) }; // as Linux
-    const sec: u64 = @intCast(tv.sec);
-    if (sec > std.math.maxInt(u64) / 1_000_000 / 2) return .{ .ticks = std.math.maxInt(u64) / 1_000_000 / 2 };
-    const us = sec * 1_000_000 + @as(u64, @intCast(tv.usec));
-    const per_tick_us = timer.NS_PER_TICK / 1_000;
-    return .{ .ticks = (us + per_tick_us - 1) / per_tick_us };
-}
-
-/// The ticks of a timer as the time of an `itimerval`: whole ticks only,
-/// a tick being 10 ms.
-fn itimerTimeValOf(ticks: u64) abi.TimeVal {
-    const us = ticks * (timer.NS_PER_TICK / 1_000);
-    return .{ .sec = @intCast(us / 1_000_000), .usec = @intCast(us % 1_000_000) };
-}
-
-/// The state of an alarm as an `itimerval`.
-fn itimerValOf(state: proc.AlarmState) abi.ITimerVal {
-    return .{
-        .interval = itimerTimeValOf(state.interval),
-        .value = itimerTimeValOf(state.left),
-    };
-}
-
 /// The time of an `itimerval` in nanoseconds, or `EINVAL` for a negative
 /// one; a time too far off is clamped, as good as forever.
 fn itimerNanosOf(tv: abi.TimeVal) union(enum) { ns: u64, fail: u64 } {
@@ -10518,6 +10490,11 @@ fn cpuTimerValOf(state: proc.CpuTimerState) abi.ITimerVal {
     return .{ .interval = itimerTimeValOfNs(state.interval), .value = itimerTimeValOfNs(state.left) };
 }
 
+/// The state of an alarm as an `itimerval`.
+fn itimerValOf(state: proc.AlarmState) abi.ITimerVal {
+    return .{ .interval = itimerTimeValOfNs(state.interval), .value = itimerTimeValOfNs(state.left) };
+}
+
 /// `getitimer(which, curr_value)`: an interval timer of the calling
 /// process as it stands: the real-time alarm, or one that counts its
 /// user time (`ITIMER_VIRTUAL`) or its user and system time
@@ -10531,16 +10508,16 @@ fn sysGetitimer(which: u64, ptr: u64) u64 {
 
 /// `alarm(seconds)`: the real-time alarm of the calling process, one
 /// shot, in place of what was set; sends `SIGALRM` when it goes off
-/// (`seconds` 0 takes it away). Returns the seconds that were left.
+/// (`seconds` 0 takes it away). Returns the seconds that were left,
+/// rounded to the nearest, and 1 rather than 0 for an alarm still set
+/// (Linux's `alarm_setitimer`).
 fn sysAlarm(seconds: u64) u64 {
     const p = thread.current().process orelse return err(.NOSYS);
-    const new: proc.AlarmState = if (seconds == 0)
-        .{ .left = 0, .interval = 0 }
-    else blk: {
-        const most = std.math.maxInt(u64) / timer.HZ;
-        break :blk .{ .left = @min(seconds, most) * timer.HZ, .interval = 0 };
-    };
-    return proc.setAlarm(p, new).left / timer.HZ;
+    const most = std.math.maxInt(u64) / 2 / NS_PER_SEC;
+    const new: proc.AlarmState = .{ .left = @min(seconds, most) * NS_PER_SEC, .interval = 0 };
+    const left = proc.setAlarm(p, new).left;
+    const rounded = (left + NS_PER_SEC / 2) / NS_PER_SEC;
+    return if (rounded == 0 and left != 0) 1 else rounded;
 }
 
 /// `setitimer(which, new_value, old_value)`: the real-time alarm of the
@@ -10569,12 +10546,12 @@ fn sysSetitimer(which: u64, new_ptr: u64, old_ptr: u64) u64 {
         return 0;
     }
     if (which != abi.ITIMER.REAL) return err(.INVAL);
-    const interval = switch (itimerTicksOf(nv.interval)) {
-        .ticks => |t| t,
+    const interval = switch (itimerNanosOf(nv.interval)) {
+        .ns => |n| n,
         .fail => |e| return e,
     };
-    const value = switch (itimerTicksOf(nv.value)) {
-        .ticks => |t| t,
+    const value = switch (itimerNanosOf(nv.value)) {
+        .ns => |n| n,
         .fail => |e| return e,
     };
     const before = proc.setAlarm(p, null);
@@ -10586,32 +10563,13 @@ fn sysSetitimer(which: u64, new_ptr: u64, old_ptr: u64) u64 {
     return 0;
 }
 
-/// Below this much time left, a sleep gives the CPU away with `yield`
-/// until its deadline instead of sleeping a timer tick (10 ms), which
-/// would overshoot by most of a tick: runtimes sleep for microseconds
-/// while they spin (Go's `usleep(20)`).
-const YIELD_BELOW_NS: u64 = 2_000_000;
-
-/// Sleep until `deadline` (nanoseconds since boot). Whole timer ticks
-/// while more than a tick is left, so the sleep ends at most a tick late;
-/// under `YIELD_BELOW_NS`, giving the CPU to others until the deadline.
-/// Returns 0, or `EINTR` if a signal or the process's end comes first.
+/// Sleep until `deadline` (nanoseconds since boot), and the calling
+/// thread's timer slack after it, as Linux's sleeps end
+/// (`timer.userDeadline`). Returns 0, or `EINTR` if a signal or the
+/// process's end comes first.
 fn sleepUntil(deadline: u64) u64 {
-    while (true) {
-        const now = futex.monotonicNanos();
-        if (now >= deadline) return 0;
-        const left = deadline - now;
-        if (left < YIELD_BELOW_NS) {
-            if (thread.interrupted()) return err(.INTR);
-            thread.yield();
-            continue;
-        }
-        // `sleepTicks(n)` sleeps n to n + 1 ticks: n is the whole ticks left
-        // less one, so it ends before the deadline (or in the tick of it,
-        // for less than two ticks left).
-        const ticks = left / timer.NS_PER_TICK;
-        if (!timer.sleepTicksKillable(ticks -| 1)) return err(.INTR);
-    }
+    if (futex.monotonicNanos() >= deadline) return 0;
+    return if (timer.sleepUntilKillable(deadline +| timer.slackNs())) 0 else err(.INTR);
 }
 
 /// `nanosleep` and `clock_nanosleep`: sleep for the time at `request`, or
@@ -10653,7 +10611,7 @@ fn sysFutex(f: *const arch.Frame) u64 {
         abi.FUTEX.WAIT, abi.FUTEX.WAIT_BITSET => {
             const bitset: u32 = if (command == abi.FUTEX.WAIT) kfutex.ANY else @truncate(f.r9);
             if (bitset == 0) return err(.INVAL);
-            var ticks: ?u64 = null;
+            var deadline: ?u64 = null;
             if (f.r10 != 0) {
                 const ns = switch (userNanos(f.r10)) {
                     .ns => |n| n,
@@ -10669,9 +10627,9 @@ fn sysFutex(f: *const arch.Frame) u64 {
                     const now = fromUser(u32, addr) orelse return err(.FAULT);
                     return if (now != value) err(.AGAIN) else err(.TIMEDOUT);
                 }
-                ticks = kfutex.nanosToTicks(left);
+                deadline = timer.userDeadline(left);
             }
-            kfutex.wait(key, addr, value, bitset, ticks) catch |e| return futexError(e);
+            kfutex.wait(key, addr, value, bitset, deadline) catch |e| return futexError(e);
             return 0;
         },
         abi.FUTEX.WAKE, abi.FUTEX.WAKE_BITSET => {
@@ -12609,18 +12567,18 @@ fn sysEpollCreateSized(size: u64) u64 {
 /// `epoll_wait`, and `epoll_pwait` with its mask.
 fn sysEpollPwait(f: *const arch.Frame, with_mask: bool) u64 {
     const ms: i32 = @truncate(@as(i64, @bitCast(f.r10)));
-    return sysEpollWait(f.rdi, f.rsi, f.rdx, ms, if (with_mask) f.r8 else 0, if (with_mask) f.r9 else 0);
+    return sysEpollWait(f.rdi, f.rsi, f.rdx, if (ms < 0) -1 else @as(i64, ms) * std.time.ns_per_ms, if (with_mask) f.r8 else 0, if (with_mask) f.r9 else 0);
 }
 
 /// `epoll_pwait2`: the timeout as a timespec, or null for ever.
 fn sysEpollPwait2(f: *const arch.Frame) u64 {
-    var ms: i64 = -1;
+    var ns: i64 = -1;
     if (f.r10 != 0) {
         const ts = fromUser(abi.TimeSpec, f.r10) orelse return err(.FAULT);
         if (ts.sec < 0 or ts.nsec < 0 or ts.nsec >= 1_000_000_000) return err(.INVAL);
-        ms = @min(ts.sec, 1 << 40) * 1000 + @divTrunc(ts.nsec + 999_999, 1_000_000);
+        ns = @min(ts.sec, 1 << 33) * 1_000_000_000 + ts.nsec;
     }
-    return sysEpollWait(f.rdi, f.rsi, f.rdx, ms, f.r8, f.r9);
+    return sysEpollWait(f.rdi, f.rsi, f.rdx, ns, f.r8, f.r9);
 }
 
 fn sysDup3(old: u64, new: u64, flags: u64) u64 {
