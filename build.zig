@@ -282,8 +282,9 @@ pub fn build(b: *std.Build) void {
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
-        "revoke",
+        "revoke",     "nl80211",     "packet",       "wifi_join",
     }) |name| {
+        @setEvalBranchQuota(4000);
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
         exe.root_module.addImport("abi", abi);
@@ -301,6 +302,12 @@ pub fn build(b: *std.Build) void {
         // The table of profiles, as the loader makes it.
         if (comptime std.mem.eql(u8, name, "profiles")) exe.root_module.addImport("profile_table", b.createModule(.{
             .root_source_file = b.path("src/kernel/profile_table.zig"),
+            .target = user_target,
+            .optimize = optimize,
+        }));
+        // The Wi-Fi library: the test joins with its SAE and 4-way handshake.
+        if (comptime std.mem.eql(u8, name, "wifi_join")) exe.root_module.addImport("wifi", b.createModule(.{
+            .root_source_file = b.path("src/net/wifi/wifi.zig"),
             .target = user_target,
             .optimize = optimize,
         }));
@@ -813,6 +820,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "drm_kms", "src/kernel/drm/kms.zig" },
         .{ "virtio_gpu_cmd", "src/drivers/virtio_gpu_cmd.zig" },
         .{ "wifi", "src/net/wifi/wifi.zig" },
+        .{ "nl80211", "src/kernel/net/nl80211.zig" },
+        .{ "station", "src/kernel/net/station.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
@@ -835,6 +844,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
     imports.get("drm_kms").?.addImport("abi", imports.get("abi").?);
+    // The station layer joins with the Wi-Fi library.
+    imports.get("station").?.addImport("wifi", imports.get("wifi").?);
     // The cache of names (in `vfs`) and the tar index hash names alike.
     imports.get("vfs").?.addImport("name_hash", imports.get("name_hash").?);
     imports.get("tar").?.addImport("name_hash", imports.get("name_hash").?);
@@ -1009,6 +1020,18 @@ fn kernelArtifact(
     // share, a module of its own for the same reason.
     kernel.root_module.addImport("name_hash", b.createModule(.{
         .root_source_file = b.path("src/kernel/name_hash.zig"),
+        .target = target,
+        .optimize = optimize,
+        .red_zone = false,
+        .pic = true,
+        .sanitize_c = .off,
+        .omit_frame_pointer = false,
+        .error_tracing = false,
+    }));
+    // The Wi-Fi library the station layer joins with (`src/net/wifi/`),
+    // the same as the host tests and programs build.
+    kernel.root_module.addImport("wifi", b.createModule(.{
+        .root_source_file = b.path("src/net/wifi/wifi.zig"),
         .target = target,
         .optimize = optimize,
         .red_zone = false,

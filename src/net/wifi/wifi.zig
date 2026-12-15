@@ -10,4 +10,5 @@ pub const ie = @import("ie.zig");
 pub const kdf = @import("kdf.zig");
 pub const eapol = @import("eapol.zig");
 pub const cipher = @import("cipher.zig");
+pub const aes = @import("aes.zig");
 pub const sae = @import("sae.zig");

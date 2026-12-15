@@ -1285,6 +1285,12 @@ fn reparentChildren(p: *Process) ?*Process {
                 anc.descendants -|= moved;
             }
         }
+        // What a live child asked to be told by when its parent ends,
+        // whoever (or nobody) takes it, as Linux's `forget_original_parent`.
+        if (child.exit_code == null) {
+            const pdeath = child.pdeath_signal.load(.acquire);
+            if (pdeath != 0) signal.sendProcessLocked(child, pdeath);
+        }
         if (child.exit_code != null or adopter == null) {
             setParentLocked(child, null);
             child.next_sibling = gone;
@@ -1293,9 +1299,6 @@ fn reparentChildren(p: *Process) ?*Process {
         }
         setParentLocked(child, adopter);
         linkChild(child);
-        // What it asked to be told by when its parent ends.
-        const pdeath = child.pdeath_signal.load(.acquire);
-        if (pdeath != 0) signal.sendProcessLocked(child, pdeath);
         // The adopter collects them (`waitChild`); an orphan that ended
         // already is news for it.
         if (adopter) |a| _ = a.children_changed.wakeAll();
@@ -3813,6 +3816,13 @@ pub fn netGrantHeld() ?*netgrant.Grant {
 pub fn netAllows(action: u32, addr: u32, port: u16) bool {
     const p = thread.current().process orelse return true;
     return netgrant.allows(@atomicLoad(?*netgrant.Grant, &p.net, .acquire), action, addr, port);
+}
+
+/// Whether the calling process may open a packet socket
+/// (`netgrant.allowsLink`). A kernel thread may.
+pub fn netAllowsLink() bool {
+    const p = thread.current().process orelse return true;
+    return netgrant.allowsLink(@atomicLoad(?*netgrant.Grant, &p.net, .acquire));
 }
 
 /// Load the executable at `path` from the VFS and start it as a new process.

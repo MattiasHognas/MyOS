@@ -427,8 +427,9 @@ every view as its other mounts), and FAT32, EROFS and myfs volumes that `mount(2
 directory. The mount table has 32 slots (a boot from the disk takes 10,
 a Debian tree with `/proc`, `/sys`, `/dev`, `/dev/pts` and `/dev/shm`
 mounted in it 5 more; one more than fit is `ENOSPC`, as Linux's limit
-gives, once the mounts no table holds any more are taken apart:
-`blockfs.roomForMount`) and no lock. Whether a path is a mount point, which a walk asks of every name
+gives, once the mounts no table holds any more are taken apart: a
+mount that finds no room while some wait takes them apart itself and
+is tried once more, `blockfs.roomForMount`) and no lock. Whether a path is a mount point, which a walk asks of every name
 it comes to, is said by one cache line for the whole table
 (`mountpoints.zig`): a filter of 256 bits, in which each mount point
 sets the bit a hash of its path's length and last eight bytes chooses,
@@ -867,19 +868,25 @@ Sockets: TCP, UDP, ICMP echo, Unix domain (stream, datagram and
 `SOCK_SEQPACKET`, with descriptors passed, and
 who is at the other end and who sent a message as Linux tells them:
 `SO_PEERCRED`, `SO_PEERGROUPS`, `SO_PASSCRED`, `SCM_CREDENTIALS`),
-route netlink, and device events (`NETLINK_KOBJECT_UEVENT`: the
+route netlink, device events (`NETLINK_KOBJECT_UEVENT`: the
 kernel's, and udev's messages between programs, chosen by a socket's
-classic BPF filter). A process reaches the network only within its grant
-(`myos_net`). Read: `src/kernel/net/stack.zig`, `net/tcp.zig` (the
+classic BPF filter), and generic netlink (`NETLINK_GENERIC`) with Wi-Fi's
+`nl80211`; and packet sockets (`AF_PACKET`) on the interfaces beside
+the stack's one card (a Wi-Fi station's, `net/links.zig`), which route
+netlink and the interface `ioctl`s show and bring up. A process reaches the network only within its grant
+(`myos_net`); a packet socket only within one that reaches every
+address and port. Read:
+ `src/kernel/net/stack.zig`, `net/tcp.zig` (the
 protocol, tested on the host and with packetdrill scripts),
 `src/kernel/socket.zig`, `unix.zig`, `netlink.zig`, `netgrant.zig`,
-`uevent.zig`, `bpf.zig`.
+`uevent.zig`, `bpf.zig`, `packet_socket.zig`, `net/links.zig`.
+
 
 **Wi-Fi without a radio.** The parts of a Wi-Fi station that need no
 card, as pure code over byte buffers with no allocation and no
 randomness of its own (the caller gives the nonces and SAE's random
-values), so that the kernel or a driver process can take it as it is;
-nothing uses it yet. 802.11's MAC headers in every addressing form,
+values), so that the kernel or a driver process can take it as it is (the
+kernel's station layer does, below). 802.11's MAC headers in every addressing form,
 the management frames a station reads and sends (beacon, probe,
 authentication, association, deauthentication), elements with the RSN
 element as hostapd accepts it, a scan result summed up from a beacon,
@@ -889,14 +896,70 @@ key wrap, EAPOL-Key frames with their MICs, and the supplicant's side
 of the 4-way and group key handshakes, which checks the replay counter
 and the MIC before it uses a frame, refuses an RSN element other than
 the beacon's, and answers a resent third message without installing
-the keys again. SAE over P-256: the password element by hunting and
+the keys again; and the authenticator's side, with the group key and
+the integrity group key in the third message, for the test's access
+point, whose beacons, authentication and association answers and data
+frames are built here too. SAE over P-256: the password element by hunting and
 pecking (all 40 rounds run) or by hash-to-element, the commit, the KCK,
 PMK and PMKID, and the confirms. CCMP-128 and -256 and GCMP-128 and
 -256 over a whole MPDU, with the AAD and nonce from its header and a
-replay counter per TID. AES-CCM and -GCM, the hashes, HMAC, CMAC,
-PBKDF2 and the curve are std.crypto's. Read: `src/net/wifi/` (`frame.zig`,
-`ie.zig`, `kdf.zig`, `eapol.zig`, `sae.zig`, `cipher.zig`), and
+replay counter per TID. AES with CCM and GCM is its own (`aes.zig`):
+constant-time (the S-box computed by a bitsliced circuit, no table
+indexed by key or data) and a few hundred bytes of stack, as the
+kernel's data path needs; std.crypto's keeps kilobytes on the stack in
+a Debug build ([decisions](decisions.md#wi-fis-station-layer-is-in-the-kernel)).
+The hashes, HMAC, CMAC, PBKDF2, AES key wrap and the curve are
+std.crypto's, used by programs and the tests. Read: `src/net/wifi/`
+(`frame.zig`, `ie.zig`, `kdf.zig`, `eapol.zig`, `sae.zig`, `cipher.zig`,
+`aes.zig`), and
 [research](research.md#wi-fi) for what the rest of Wi-Fi needs.
+
+**Wi-Fi as programs see it.** Generic netlink's controller and the
+`nl80211` family, Linux 6.12's messages to the byte, so that
+`wpa_supplicant` and `iw` find what they look for: the wiphys and what
+they can do (the dump split into Linux's parts when asked), their
+interfaces, scans and their results, the world's regulatory domain,
+registrations for management frames, and the events of each on the
+family's groups. The messages, the checks and the state are pure code
+(`net/genetlink.zig`, `net/nl80211.zig`, host-tested);
+`wireless.zig` holds the one state behind a mutex and sends what it
+causes to the sockets that listen. Below it is a radio
+(`net/radio.zig`, the part of Linux's `struct wiphy` and `cfg80211_ops`
+a station needs): it describes itself, is asked to scan and reports
+what it heard from a thread of its own. The joining commands, the keys
+and the frames a program sends go to the radio's station layer through
+`radio.Mlme`; what follows comes back as `nl80211`'s events on `mlme`,
+and the control port's frames (EAPOL) go to the socket that owns the
+connection. Read: `src/kernel/wireless.zig`, `src/kernel/net/genetlink.zig`,
+`net/nl80211.zig`, `net/radio.zig`.
+
+**The 802.11 station layer.** What Linux's mac80211 does for a station
+on a radio that sends and takes frames as they are: joining as
+`nl80211` asks (open or SAE authentication, whose commit and confirm
+the supplicant makes; association; leaving), with mac80211's three
+tries 200 ms apart; the keys the supplicant installs; and the data
+path, Ethernet frames to data frames through LLC/SNAP and back, CCMP
+and GCMP with a replay counter per key, the port closed to all but the
+control port's EAPOL until the supplicant authorizes the AP, and
+deauthentication and disassociation protected and checked once
+management frames are protected. The 4-way handshake and SAE are the
+supplicant's, as with mac80211. The steps are pure code
+(`net/station.zig`, host-tested); `wlan.zig` gives them a mutex, the
+radio's frames, a scan in software (probes on each channel asked for,
+then a dwell), a thread for the deadlines, one that tells `nl80211`
+what happened (never from within a call it made), and the station's
+network device `wlan0` beside the stack's card (`net/links.zig`: route
+netlink, the interface `ioctl`s and packet sockets see it; its carrier
+is the open port; each interface beside the stack's gets the next
+number, none given twice, as Linux's `dev_new_index`). The IP stack has one card, so there is no IP over
+`wlan0` yet; packet sockets carry its frames. Its radio is the virtual
+pair's first (`net/hwsim.zig`, as Linux's `mac80211_hwsim`: an air
+between two radios, a frame heard by the other radio on the same
+channel); the second is `hwsim0`, its frames as they are through a
+packet socket, for a program to be the access point. The test kernel
+makes both; nothing else does until a card's driver is there. Read:
+`src/kernel/wlan.zig`, `src/kernel/net/station.zig`, `net/hwsim.zig`.
+
 
 **Views and rights.** What a process may name and do is narrowed, never
 widened: a view lists the paths and the abstract socket names it sees,

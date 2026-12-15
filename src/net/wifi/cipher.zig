@@ -5,10 +5,10 @@
 //! header, the 8-octet CCMP/GCMP header after it, and the packet number
 //! a receiver checks for replays.
 //!
-//! AES-CCM and AES-GCM themselves are std.crypto's.
+//! AES-CCM and AES-GCM themselves are `aes.zig`'s: constant-time, and
+//! small enough on the stack for the kernel's station layer.
 
 const std = @import("std");
-const crypto = std.crypto;
 const frame = @import("frame.zig");
 const ie = @import("ie.zig");
 
@@ -38,10 +38,7 @@ pub const Kind = enum {
     }
 };
 
-const Ccm128 = crypto.aead.aes_ccm.Aes128Ccm8;
-const Ccm256 = crypto.aead.aes_ccm.Aes256Ccm16;
-const Gcm128 = crypto.aead.aes_gcm.Aes128Gcm;
-const Gcm256 = crypto.aead.aes_gcm.Aes256Gcm;
+const aes = @import("aes.zig");
 
 pub const HDR_LEN = 8;
 pub const max_aad = 30;
@@ -115,26 +112,47 @@ pub fn parseHeader(b: *const [HDR_LEN]u8) Error!Parsed {
 /// with the protected bit set, the CCMP/GCMP header, the encrypted body
 /// and the MIC.
 pub fn encrypt(kind: Kind, tk: []const u8, pn: u48, key_id: u2, plain: []const u8, out: []u8) Error![]u8 {
-    if (tk.len != kind.keyLen()) return error.BadKeyLen;
-    const h = try frame.parseHeader(plain);
-    const body = plain[h.len..];
-    const total = h.len + HDR_LEN + body.len + kind.micLen();
-    if (out.len < total) return error.NoSpace;
-    @memcpy(out[0..h.len], plain[0..h.len]);
-    std.mem.writeInt(u16, out[0..2], h.fc.raw | frame.FC_PROTECTED, .little);
-    putHeader(out[h.len..][0..HDR_LEN], pn, key_id);
-    var a: [max_aad]u8 = undefined;
-    const ad = aad(&h, plain, &a);
-    const c = out[h.len + HDR_LEN ..][0..body.len];
-    const mic = out[h.len + HDR_LEN + body.len ..][0..kind.micLen()];
+    var s: Sealing = undefined;
+    const total = try s.prepare(kind, tk, pn, key_id, plain, out);
     switch (kind) {
-        .ccmp128 => Ccm128.encrypt(c, mic[0..8], body, ad, ccmNonce(&h, pn), tk[0..16].*),
-        .ccmp256 => Ccm256.encrypt(c, mic[0..16], body, ad, ccmNonce(&h, pn), tk[0..32].*),
-        .gcmp128 => Gcm128.encrypt(c, mic[0..16], body, ad, gcmNonce(&h, pn), tk[0..16].*),
-        .gcmp256 => Gcm256.encrypt(c, mic[0..16], body, ad, gcmNonce(&h, pn), tk[0..32].*),
+        .ccmp128, .ccmp256 => aes.ccmEncrypt(tk, s.c, s.mic, s.body, s.ad, s.nonce),
+        .gcmp128, .gcmp256 => aes.gcmEncrypt(tk, s.c, s.mic[0..16], s.body, s.ad, s.nonce[0..12].*),
     }
     return out[0..total];
 }
+
+/// What `encrypt` hands the cipher, made in a frame of its own that is
+/// gone before the cipher runs (the kernel's stack is short).
+const Sealing = struct {
+    a: [max_aad]u8,
+    ad: []const u8,
+    body: []const u8,
+    c: []u8,
+    mic: []u8,
+    /// CCM's 13 octets, or GCM's 12 and one unused.
+    nonce: [13]u8,
+
+    /// The header and CCMP/GCMP header written into `out`; the length
+    /// of the protected frame.
+    noinline fn prepare(s: *Sealing, kind: Kind, tk: []const u8, pn: u48, key_id: u2, plain: []const u8, out: []u8) Error!usize {
+        if (tk.len != kind.keyLen()) return error.BadKeyLen;
+        const h = try frame.parseHeader(plain);
+        s.body = plain[h.len..];
+        const total = h.len + HDR_LEN + s.body.len + kind.micLen();
+        if (out.len < total) return error.NoSpace;
+        @memcpy(out[0..h.len], plain[0..h.len]);
+        std.mem.writeInt(u16, out[0..2], h.fc.raw | frame.FC_PROTECTED, .little);
+        putHeader(out[h.len..][0..HDR_LEN], pn, key_id);
+        s.ad = aad(&h, plain, &s.a);
+        s.c = out[h.len + HDR_LEN ..][0..s.body.len];
+        s.mic = out[h.len + HDR_LEN + s.body.len ..][0..kind.micLen()];
+        switch (kind) {
+            .ccmp128, .ccmp256 => s.nonce = ccmNonce(&h, pn),
+            .gcmp128, .gcmp256 => s.nonce[0..12].* = gcmNonce(&h, pn),
+        }
+        return total;
+    }
+};
 
 pub const Decrypted = struct {
     pn: u48,
@@ -161,10 +179,8 @@ pub fn decrypt(kind: Kind, tk: []const u8, enc: []const u8, out: []u8) Error!Dec
     const ad = aad(&h, enc, &a);
     const m = out[h.len..][0..body_len];
     const r = switch (kind) {
-        .ccmp128 => Ccm128.decrypt(m, c, mic[0..8].*, ad, ccmNonce(&h, ph.pn), tk[0..16].*),
-        .ccmp256 => Ccm256.decrypt(m, c, mic[0..16].*, ad, ccmNonce(&h, ph.pn), tk[0..32].*),
-        .gcmp128 => Gcm128.decrypt(m, c, mic[0..16].*, ad, gcmNonce(&h, ph.pn), tk[0..16].*),
-        .gcmp256 => Gcm256.decrypt(m, c, mic[0..16].*, ad, gcmNonce(&h, ph.pn), tk[0..32].*),
+        .ccmp128, .ccmp256 => aes.ccmDecrypt(tk, m, c, mic, ad, ccmNonce(&h, ph.pn)),
+        .gcmp128, .gcmp256 => aes.gcmDecrypt(tk, m, c, mic[0..16].*, ad, gcmNonce(&h, ph.pn)),
     };
     r catch {
         @memset(m, 0);

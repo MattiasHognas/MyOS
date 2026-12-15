@@ -93,7 +93,7 @@ Linux calls, with Linux's numbers:
 | 13 | `rt_sigaction(sig, act, oldact, size)` | What a signal does: default, ignore, or a handler with `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND` and `sa_mask`. A handler needs `SA_RESTORER` (C libraries always set it); without, delivering to it kills the program, as on Linux. `EINVAL` for `SIGKILL` and `SIGSTOP`. |
 | 14 | `rt_sigprocmask(how, set, oldset, size)` | The thread's blocked signals; `SIGKILL` and `SIGSTOP` cannot be blocked. A signal unblocked here is delivered as the call returns. |
 | 15 | `rt_sigreturn()` | Back from a handler: registers, signal mask, alternate stack and FP state as the frame says, with what the handler changed in it. Selectors are user mode's whatever it says, flags only user-settable ones, the return address checked like any; an FP image cannot make the kernel fault. A frame that cannot be read kills the program. |
-| 16 | `ioctl(fd, request, arg)` | The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends; a group is one with a process not yet waited for, so a shell hands the terminal to a pipeline whose first program ended already). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. A pseudo-terminal, either end: the same, with its own settings (output processing, `OPOST` with `ONLCR`, too), window size (0 by 0 until set) and foreground group, which needs it to be the caller's controlling terminal (`ENOTTY`), as do `TIOCGPGRP` and `TIOCGSID` on the slave; `TIOCSCTTY` (a session leader with none takes it; another session's only with 1 and `CAP_SYS_ADMIN`, which takes it from every process of that session; `EPERM`), `TIOCNOTTY` (a session leader gives it up for its session, and the foreground group gets `SIGHUP` and `SIGCONT`), `TIOCOUTQ`, `TCSBRK` and `TCXONC` (nothing is held); on the master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` and `TIOCGPTPEER` (the slave as a new descriptor, with `O_NOCTTY`, `O_NONBLOCK`, `O_CLOEXEC`); `ENOTTY` for other requests on it. Ctrl+C typed on its master goes to its foreground group. `EINVAL` for other requests. A pipe or FIFO, either end: `FIONREAD`, the bytes a read would find now. A socket: `FIONREAD`, and the interfaces' questions of `struct ifreq` (`SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`: what `if_nametoindex` and `if_indextoname` ask; `ENODEV`, `EADDRNOTAVAIL`), answered from what route netlink tells. An input device: the `EVIOC*` requests of Linux's evdev (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCSREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ` (`ENOENT` for none), `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (which flush what waits of their type), `EVIOCGBIT`, `EVIOCGABS`, `EVIOCSABS`, `EVIOCGRAB`, `EVIOCREVOKE` (of the open file, as `myos_revoke` but without its right: every descriptor of it, a reader waiting too), `EVIOCGMASK`, `EVIOCSMASK`, `EVIOCSCLOCKID`, `EVIOCGEFFECTS`; `EVIOCGKEYCODE`, `EVIOCSKEYCODE` and `EVIOCGMTSLOTS` are `EINVAL`, force feedback `ENOSYS`), `EINVAL` for any other request, `ENODEV` once revoked. `/dev/dri/card0`: DRM's requests, as below (The display, through DRM); `EINVAL` for one it does not have. A PCI device handed to a process (`/dev/bus/pci/<address>`): MyOS's own requests, as below. `ENOTTY` for every other request on a descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
+| 16 | `ioctl(fd, request, arg)` | The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends; a group is one with a process not yet waited for, so a shell hands the terminal to a pipeline whose first program ended already). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. A pseudo-terminal, either end: the same, with its own settings (output processing, `OPOST` with `ONLCR`, too), window size (0 by 0 until set) and foreground group, which needs it to be the caller's controlling terminal (`ENOTTY`), as do `TIOCGPGRP` and `TIOCGSID` on the slave; `TIOCSCTTY` (a session leader with none takes it; another session's only with 1 and `CAP_SYS_ADMIN`, which takes it from every process of that session; `EPERM`), `TIOCNOTTY` (a session leader gives it up for its session, and the foreground group gets `SIGHUP` and `SIGCONT`), `TIOCOUTQ`, `TCSBRK` and `TCXONC` (nothing is held); on the master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` and `TIOCGPTPEER` (the slave as a new descriptor, with `O_NOCTTY`, `O_NONBLOCK`, `O_CLOEXEC`); `ENOTTY` for other requests on it. Ctrl+C typed on its master goes to its foreground group. `EINVAL` for other requests. A pipe or FIFO, either end: `FIONREAD`, the bytes a read would find now. A socket: `FIONREAD`, and the interfaces' questions of `struct ifreq` (`SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`: what `if_nametoindex` and `if_indextoname` ask; `ENODEV`, `EADDRNOTAVAIL`), answered from what route netlink tells, and `SIOCSIFFLAGS`, which brings an interface beside the stack's (a Wi-Fi station's) up or down (`IFF_UP`; the other flags are not looked at), takes the loopback interface and the card only as they are (up; down is `EOPNOTSUPP`), and needs `CAP_NET_ADMIN` (`EPERM`, asked first, as Linux). An input device: the `EVIOC*` requests of Linux's evdev (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCSREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ` (`ENOENT` for none), `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (which flush what waits of their type), `EVIOCGBIT`, `EVIOCGABS`, `EVIOCSABS`, `EVIOCGRAB`, `EVIOCREVOKE` (of the open file, as `myos_revoke` but without its right: every descriptor of it, a reader waiting too), `EVIOCGMASK`, `EVIOCSMASK`, `EVIOCSCLOCKID`, `EVIOCGEFFECTS`; `EVIOCGKEYCODE`, `EVIOCSKEYCODE` and `EVIOCGMTSLOTS` are `EINVAL`, force feedback `ENOSYS`), `EINVAL` for any other request, `ENODEV` once revoked. `/dev/dri/card0`: DRM's requests, as below (The display, through DRM); `EINVAL` for one it does not have. A PCI device handed to a process (`/dev/bus/pci/<address>`): MyOS's own requests, as below. `ENOTTY` for every other request on a descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
 | 17 | `pread64(fd, buf, count, offset)` | |
 | 18 | `pwrite64(fd, buf, count, offset)` | `write` to a file at an offset; the descriptor's own stays. |
 | 19 | `readv(fd, iov, iovcnt)` | `read` into up to 1024 buffers. |
@@ -117,7 +117,8 @@ Linux calls, with Linux's numbers:
 | 38 | `setitimer(which, new_value, old_value)` | Sets the real-time alarm: a `SIGALRM` at `new_value.it_value`, and one every `new_value.it_interval` after it; no time left cancels it, whatever the interval, and no interval makes it one shot. The alarm it replaces at `old_value`, if given, before anything is set. `ITIMER_VIRTUAL` and `ITIMER_PROF` the same way, counting the process's CPU time (user time, `SIGVTALRM`; user and system time, `SIGPROF`) and looked at in each timer tick, as on Linux; a child made by `fork` does not have them, `execve` keeps them. `EINVAL` for another `which`. |
 | 39 | `getpid()` | The ID of the process's first thread. |
 | 40 | `sendfile(out_fd, in_fd, offset, count)` | Copies from a file (from its offset, which moves, or from `*offset`, which moves instead) to a file, socket, pipe or the console, in the kernel. `EINVAL` if `in_fd` is not a file. |
-| 41 | `socket(domain, type, protocol)` | IPv4 TCP (`SOCK_STREAM`), UDP (`SOCK_DGRAM`) and ICMP echo (`SOCK_DGRAM`, `IPPROTO_ICMP`); the Unix domain (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`: a connection whose writes are messages, each read whole by one read, what does not fit lost with `MSG_TRUNC` in `recvmsg`'s flags, `EMSGSIZE` past 64 KiB); netlink (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`): route netlink (`NETLINK_ROUTE`) and device events (`NETLINK_KOBJECT_UEVENT`), below. `SOCK_NONBLOCK`, `SOCK_CLOEXEC`. `EAFNOSUPPORT` for other families (IPv6), `EPROTONOSUPPORT` for other protocols, `ESOCKTNOSUPPORT` for another type of netlink socket. A raw IPv4 socket (`SOCK_RAW`) and a packet socket (`AF_PACKET`) are `EPERM` without `CAP_NET_RAW`, as on Linux; with it there are none (`EPROTONOSUPPORT`, `EAFNOSUPPORT`). The ICMP echo socket is anyone's, as Linux's with `ping_group_range` open (as Debian has it). |
+| 41 | `socket(domain, type, protocol)` | IPv4 TCP (`SOCK_STREAM`), UDP (`SOCK_DGRAM`) and ICMP echo (`SOCK_DGRAM`, `IPPROTO_ICMP`); the Unix domain (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`: a connection whose writes are messages, each read whole by one read, what does not fit lost with `MSG_TRUNC` in `recvmsg`'s flags, `EMSGSIZE` past 64 KiB); netlink (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`): route netlink (`NETLINK_ROUTE`), device events (`NETLINK_KOBJECT_UEVENT`) and generic netlink (`NETLINK_GENERIC`, with Wi-Fi's `nl80211`), below; packet sockets (`AF_PACKET`, `SOCK_RAW` or `SOCK_DGRAM`, below). `SOCK_NONBLOCK`, `SOCK_CLOEXEC`. `EAFNOSUPPORT` for other families (IPv6), `EPROTONOSUPPORT` for other protocols, `ESOCKTNOSUPPORT` for another type of netlink or packet socket. A raw IPv4 socket (`SOCK_RAW`) and a packet socket are `EPERM` without `CAP_NET_RAW`, as on Linux; a packet socket is `EACCES` within a network grant that does not let the process connect and bind at every address and port (its frames would reach any);
+ with it there are no raw IPv4 sockets (`EPROTONOSUPPORT`). The ICMP echo socket is anyone's, as Linux's with `ping_group_range` open (as Debian has it). |
 | 56 | `clone(flags, stack, ptid, ctid, tls)` | With `CLONE_THREAD` a new thread (it must come with `CLONE_VM` and `CLONE_SIGHAND`): `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` are honoured. With `CLONE_FS` it shares its creator's root, working directory and creation mask (and mount table), as every thread a C library makes; without, it starts with a copy of them that is its own, and with `CLONE_NEWNS` beside that (`EPERM` without `CAP_SYS_ADMIN`, `EINVAL` with `CLONE_FS`) with a mount table of its own. It shares the descriptor table whether `CLONE_FILES` is given or not (Linux gives a copy without). Without `CLONE_THREAD`, a new process as `fork` makes, the low byte of `flags` the signal its parent gets when it ends; `CLONE_VFORK` holds the caller until the child calls `execve` or ends. `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the same memory (Linux shares it; `vfork` and `posix_spawn` work either way, but what the child writes before `execve` stays its own); `CLONE_FS` likewise gives a copy of the working directory, root and mask, not the same ones. `EINVAL` for sharing the descriptor table or the signal actions between processes. `CLONE_PIDFD` (a process only): a pidfd for the child (`pidfd_open`), its number written at `ptid` before the child runs (`EFAULT` and no child if it cannot be), which the child's own table does not have; `EINVAL` with `CLONE_PARENT_SETTID` (the same argument), with `CLONE_THREAD` (as Linux 6.1) and with `CLONE_DETACHED`. `CLONE_NEWNS` (a process only): the child has a mount table of its own, as after `unshare`; `EPERM` without `CAP_SYS_ADMIN`, `EINVAL` with `CLONE_FS`. |
 | 57 | `fork()` | A new process: a copy of the caller's memory (its pages shared copy-on-write, each copied when either side first writes it; a 2 MiB page is copied as small pages), the same open files (descriptors and their close-on-exec flags copied), working directory, signal actions, mask and alternate stack, and limits; one thread with the caller's registers, returning 0. The parent gets the child's ID, and `SIGCHLD` when it ends. `EAGAIN` past the descendant limit, `ENOMEM`. |
 | 58 | `vfork()` | `fork` that holds the caller until the child calls `execve` or ends. |
@@ -184,7 +185,7 @@ Linux calls, with Linux's numbers:
 | 149 | `mlock(addr, length)` | The pages of the range (a part of a page is the whole page) are marked locked and counted against `RLIMIT_MEMLOCK` (8 MiB by default), as Linux's `do_mlock`: `EPERM` with a limit of 0, `ENOMEM` past it (pages already locked count once), neither with `CAP_IPC_LOCK`; `ENOMEM` for a range not all mapped. `/proc/<pid>/status` says them (`VmLck`). Memory is never paged out, so a lock keeps in nothing that was not; its pages are made when touched, not at once. A child made by `fork` has none locked; a locked mapping that `mremap` grows is counted again (`EAGAIN`). `mlock2` (325) with `MLOCK_ONFAULT` (`EINVAL` for other flags) is the same. |
 | 150 | `munlock(addr, length)` | The range is not locked any more; `ENOMEM` for one not all mapped. |
 | 155 | `pivot_root(new_root, put_old)` | The mount at `new_root` is `/` from now on for the caller and for every process and thread that sees its mount table and had its root (Linux's `chroot_fs_refs`; one with a root of its own keeps it), and the root they had, with what is mounted in it, is at `put_old` until `umount2(put_old, MNT_DETACH)` takes it away, which leaves the new root and what is mounted in it. Linux's rules and errors, in its order: `EPERM` without `CAP_SYS_ADMIN`; `ENOTDIR` and the path errors for either; `EBUSY` for a `new_root` or `put_old` in the mount the root is in; `EINVAL` for a `new_root` that is no mount point (`mount --bind` of it onto itself makes it one), a root now that is none (after `chroot`), a `put_old` not at or below `new_root`. `pivot_root(".", ".")` then `umount2(".", MNT_DETACH)` works as on Linux, from the new root or from a directory of the old root held open (`fchdir`): the old root is out of reach from the pivot on. A working directory that was the old root is the new one, for each of them; the caller's elsewhere in the old root is below `put_old`. Differences: `EBUSY` for a `put_old` that is a mount point already (mounts are not laid over each other); a table is changed where it is only if it is the caller's view's own (`unshare(CLONE_NEWNS)`, a first mount, an earlier pivot): a caller that sees the machine's table, or whose view was narrowed or given a root (`chroot`) from the table's, pivots a copy, alone (there is no `setns`); another process's working directory or own root elsewhere in the old root is the path it was, which names nothing after; a process whose root is above the old one sees the new root where it was mounted; `EBUSY` if the caller's root changed meanwhile; `ENOMEM`, `ENOSPC` when the table of mounts is full (the old root's mounts are each mounted again at `put_old`). |
-| 157 | `prctl(option, ...)` | `PR_SET_NAME` and `PR_GET_NAME`: the calling thread's name (15 bytes; a new thread has its creator's, `execve` gives the program's). `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 or 1; `EINVAL` else): whether the process is dumpable, which a change of a thread's effective or filesystem user or group sets to 0 and `execve` to 1 if its effective user and group are its real ones; while 0, `/proc/<pid>` is user 0's. The calling thread's capabilities (capabilities(7)): `PR_CAPBSET_READ` (1 or 0) and `PR_CAPBSET_DROP` (with `CAP_SETPCAP`, `EPERM`, then a capability's number, `EINVAL`) of the bounding set; `PR_GET_KEEPCAPS` and `PR_SET_KEEPCAPS` (0 or 1, `EINVAL` else; `EPERM` when locked), which keeps the permitted set when no user is 0 any more and which `execve` clears; `PR_GET_SECUREBITS` and `PR_SET_SECUREBITS` (`SECBIT_NOROOT`, `SECBIT_NO_SETUID_FIXUP`, `SECBIT_KEEP_CAPS`, `SECBIT_NO_CAP_AMBIENT_RAISE` and their locks; `EPERM` without `CAP_SETPCAP`, for a locked bit or a lock taken off, and for bits Linux 6.1 does not know); `PR_CAP_AMBIENT` (`IS_SET`, `RAISE` of one both permitted and inheritable, `LOWER`, `CLEAR_ALL`; the arguments not used must be 0, `EINVAL`); `PR_SET_NO_NEW_PRIVS` (1, the other arguments 0) and `PR_GET_NO_NEW_PRIVS`: once set it stays, in the threads and children made after and across `execve`, which then gives no capability the thread had not. `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK`: how much later than asked the calling thread's sleeps and waits with a timeout may end, in nanoseconds (50 µs at first, as Linux's; 0 sets that again; a new thread has its creator's). `PR_SET_PDEATHSIG` (a signal's number, 0 for none; `EINVAL` past 64) and `PR_GET_PDEATHSIG`: the signal the process gets when its parent ends; not inherited by a child, cleared by a change of its effective or filesystem user or group or a permitted set that grows, and by an `execve` that makes such a change, as on Linux. It is the process's, where Linux keeps one for each thread and sends it when the thread that made it ends, so a child of a thread that ends before its process gets none. `PR_SET_CHILD_SUBREAPER` (nonzero or 0) and `PR_GET_CHILD_SUBREAPER` (an `int` written at the address): a subreaper adopts the children its descendants leave when they end, the nearest one that is not ending itself (with none, `init`); not inherited by a child, kept across `execve`, as on Linux. Other options: `EINVAL`. |
+| 157 | `prctl(option, ...)` | `PR_SET_NAME` and `PR_GET_NAME`: the calling thread's name (15 bytes; a new thread has its creator's, `execve` gives the program's). `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` (0 or 1; `EINVAL` else): whether the process is dumpable, which a change of a thread's effective or filesystem user or group sets to 0 and `execve` to 1 if its effective user and group are its real ones; while 0, `/proc/<pid>` is user 0's. The calling thread's capabilities (capabilities(7)): `PR_CAPBSET_READ` (1 or 0) and `PR_CAPBSET_DROP` (with `CAP_SETPCAP`, `EPERM`, then a capability's number, `EINVAL`) of the bounding set; `PR_GET_KEEPCAPS` and `PR_SET_KEEPCAPS` (0 or 1, `EINVAL` else; `EPERM` when locked), which keeps the permitted set when no user is 0 any more and which `execve` clears; `PR_GET_SECUREBITS` and `PR_SET_SECUREBITS` (`SECBIT_NOROOT`, `SECBIT_NO_SETUID_FIXUP`, `SECBIT_KEEP_CAPS`, `SECBIT_NO_CAP_AMBIENT_RAISE` and their locks; `EPERM` without `CAP_SETPCAP`, for a locked bit or a lock taken off, and for bits Linux 6.1 does not know); `PR_CAP_AMBIENT` (`IS_SET`, `RAISE` of one both permitted and inheritable, `LOWER`, `CLEAR_ALL`; the arguments not used must be 0, `EINVAL`); `PR_SET_NO_NEW_PRIVS` (1, the other arguments 0) and `PR_GET_NO_NEW_PRIVS`: once set it stays, in the threads and children made after and across `execve`, which then gives no capability the thread had not. `PR_SET_TIMERSLACK` and `PR_GET_TIMERSLACK`: how much later than asked the calling thread's sleeps and waits with a timeout may end, in nanoseconds (50 µs at first, as Linux's; 0 sets that again; a new thread has its creator's). `PR_SET_PDEATHSIG` (a signal's number, 0 for none; `EINVAL` past 64) and `PR_GET_PDEATHSIG`: the signal the process gets when its parent ends, whoever adopts it then or if nobody does (a process the kernel started has no parent), as Linux sends it for each child in `forget_original_parent`; not inherited by a child, cleared by a change of its effective or filesystem user or group or a permitted set that grows, and by an `execve` that makes such a change, as on Linux. It is the process's, where Linux keeps one for each thread and sends it when the thread that made it ends, so a child of a thread that ends before its process gets none. `PR_SET_CHILD_SUBREAPER` (nonzero or 0) and `PR_GET_CHILD_SUBREAPER` (an `int` written at the address): a subreaper adopts the children its descendants leave when they end, the nearest one that is not ending itself (with none, `init`); not inherited by a child, kept across `execve`, as on Linux. Other options: `EINVAL`. |
 | 158 | `arch_prctl(code, addr)` | `ARCH_SET_FS`, `ARCH_SET_GS`, `ARCH_GET_FS`, `ARCH_GET_GS`: the thread's FS and GS base, kept across switches, also when the program sets them itself with `wrfsbase`/`wrgsbase` (FSGSBASE, on where the CPU has it). A base outside user space is `EPERM`. |
 | 161 | `chroot(path)` | The directory at `path` is the caller's `/` from now on (its threads' and the children's it makes): the process's root and no mount, as Linux's, so the mount table is the one it was, what is mounted below the directory (before or after) is seen from it, and the rest is out of reach. `..` at the root stays there, links are read from it, and paths shown back (`getcwd`, `/proc/self/exe`, `/proc/self/cwd`) are said from it; `/proc/self/mounts` and `mountinfo` list the mounts at or below it, from it. The working directory stays where it is: outside the root, `getcwd` says it after "(unreachable)", and a relative path from it reaches only what the view does (on Linux it reaches the tree outside). What the caller's view showed below the directory stays, the rest is gone. `EPERM` without `CAP_SYS_CHROOT`; `ENOTDIR`, `ENOMEM`, and the path errors. |
 | 162 | `sync()` | Every myfs volume committed, and every object in the page cache written back and its device flushed; always 0 (errors stay for the next `fsync`). |
@@ -579,8 +580,11 @@ Every other number returns `ENOSYS`.
   ones), one link by number or name and the route to one address. Its
   messages are Linux's to the byte; a dump comes in datagrams of at most
   3776 bytes, `NLMSG_DONE` at its end; answers are made when the request
-  is sent and wait in the socket's queue (32 KiB; what does not fit is
-  lost and the next receive says `ENOBUFS`). `RTM_NEWADDR`,
+  is sent and wait in the socket's queue (32 KiB); those that do not fit
+  wait their turn and go into it as receives make room, so a dump of any
+  size is read whole (Linux goes on with a dump at each receive). One
+  request's rest waits at a time: while it does, another request's
+  answers that do not fit are lost and the next receive says `ENOBUFS`. `RTM_NEWADDR`,
   `RTM_DELADDR`, `RTM_NEWROUTE` and `RTM_DELROUTE` set and take away the
   card's one address and the default route, with Linux's errors
   (`EEXIST`, `EADDRNOTAVAIL`, `ESRCH`, `ENETUNREACH`, `ENOENT` without
@@ -604,7 +608,42 @@ Every other number returns `ENOSYS`.
   and `NETLINK_NO_ENOBUFS` are taken; `listen`, `accept` and `shutdown`
   are `EOPNOTSUPP`. `SO_PASSCRED` gives each message's sender in
   `SCM_CREDENTIALS` (the kernel's: process 0, user 0).
+  The interfaces beside the stack's (`net/links.zig`: a Wi-Fi
+  station's) come after the card, with no address: `ARPHRD_ETHER`,
+  `IFF_UP` once brought up, `IFF_RUNNING` and `IFF_LOWER_UP` while
+  their link is there; a change of either is an `RTM_NEWLINK` to
+  `RTMGRP_LINK`. `RTM_NEWLINK` and `RTM_SETLINK` with only `IFF_UP` in
+  `ifi_change` (`ip link set ... up`) bring one up or down (the
+  loopback interface and the card only as they are); any other change
+  of a link is `EOPNOTSUPP`.
+- **Packet sockets** (`socket(AF_PACKET, SOCK_RAW or SOCK_DGRAM,
+  htons(protocol))`, `packet_socket.zig`, `net/links.zig`): Ethernet
+  frames on the interfaces beside the stack's (a Wi-Fi station's).
+  `bind` with a `struct sockaddr_ll` chooses the protocol (an
+  EtherType; `ETH_P_ALL`, all; 0 keeps the socket's) and the interface
+  (0: all; `ENODEV` for none; the loopback interface and the card are
+  `EOPNOTSUPP`: they are not interfaces of packet sockets here). A socket
+  gets a copy of each frame an interface takes in of its protocol (one
+  of protocol 0 gets none), `SOCK_RAW` whole, `SOCK_DGRAM` without its
+  Ethernet header; `recvfrom` and `recvmsg` say where from
+  (`sll_protocol`, `sll_ifindex`, `ARPHRD_ETHER`, `sll_pkttype`
+  `PACKET_HOST`, `_BROADCAST`, `_MULTICAST` or `_OTHERHOST`, the
+  sender's address; 18 bytes). It sends one frame per call: `SOCK_RAW`
+  the whole frame (at least its 14-byte header, `EINVAL`; at most the
+  MTU's worth after it, `EMSGSIZE`), `SOCK_DGRAM` the payload, the
+  header made from `sll_addr` and `sll_protocol`; through the interface
+  the address names or the one bound to (`ENXIO` for none, `ENETDOWN`
+  while it is down). Frames sent are not given back to the sockets that
+  listen (Linux gives `ETH_P_ALL` sockets a copy, `PACKET_OUTGOING`).
+  The queue holds 32 KiB; a frame that does not fit is dropped.
+  `MSG_PEEK`, `MSG_TRUNC`, `MSG_DONTWAIT`, `SO_RCVTIMEO`, `poll` and
+  `epoll` as for any datagram socket; `getsockname` (the protocol, the
+  interface and its address), `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`;
+  `connect`, `listen`, `accept` and `shutdown` are `EOPNOTSUPP`.
+  Ring buffers (`PACKET_RX_RING`, `PACKET_MMAP`), `PACKET_ADD_MEMBERSHIP`
+  and socket filters are not here.
 - **Device events** (`socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM,
+
   NETLINK_KOBJECT_UEVENT)`, `netlink.zig`, `uevent.zig`): what udev and
   libudev use. Group 1 has the kernel's events, in Linux's form
   (`ACTION@DEVPATH`, then `ACTION`, `DEVPATH`, `SUBSYSTEM`, the
@@ -634,6 +673,80 @@ Every other number returns `ENOSYS`.
   KiB. A message to a port that finds its queue full is lost and that
   socket's next receive says `ENOBUFS` (Linux would have the sender
   wait).
+- **Generic netlink** (`socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM,
+  NETLINK_GENERIC)`, `netlink.zig`, `wireless.zig`,
+  `net/genetlink.zig`, `net/nl80211.zig`): what `wpa_supplicant`, `iw`
+  and libnl's `genl_ctrl_resolve` use. The controller (`nlctrl`, 0x10)
+  answers `CTRL_CMD_GETFAMILY` by name or number (`ENOENT` for none,
+  `EINVAL` for neither) and as a dump, each family as Linux's
+  `ctrl_fill_info` lays it out: name, number, version, header size,
+  largest attribute, the commands with their flags (`GENL_CMD_CAP_DO`,
+  `_DUMP`, `_HASPOL`, `GENL_UNS_ADMIN_PERM`) and the multicast groups
+  with their numbers. There are two families: the controller and
+  `nl80211` (number 19, version 1, groups `config` 2, `scan` 3,
+  `regulatory` 4, `mlme` 5, `vendor` 6, `nan` 7, as Linux numbers them
+  first). Before a family sees a request: an unknown family is
+  `ENOENT`, a message without the generic header `EINVAL`, a command it
+  does not have (or not as a dump, or not as a single request)
+  `EOPNOTSUPP`, a change by a sender or on a socket without
+  `CAP_NET_ADMIN` `EPERM`. Attributes are checked against `nl80211`'s
+  policy as Linux's lenient parse checks them (an integer short or out
+  of range `ERANGE`, a string without its NUL `EINVAL`, elements that
+  are not whole `EINVAL`, ...); with `NETLINK_EXT_ACK` the
+  acknowledgement carries Linux's message and the attribute's offset,
+  and with `NETLINK_CAP_ACK` it does not repeat the request. Dumps end
+  with `NLMSG_DONE` carrying their error and get no acknowledgement.
+  `nl80211` answers `GET_PROTOCOL_FEATURES` (the split dump);
+  `GET_WIPHY` as a single answer and as a dump, split into Linux's parts
+  with `NL80211_ATTR_SPLIT_WIPHY_DUMP` (a band's rates and each of its
+  channels a message of their own) and whole without; `GET_INTERFACE`,
+  `NEW_INTERFACE` (a name of its own, `EEXIST`; a type the radio has,
+  `EOPNOTSUPP`; `SOCKET_OWNER`: gone with the socket), `SET_INTERFACE`
+  and `DEL_INTERFACE`, each told on `config`; `TRIGGER_SCAN` (the
+  interface up, else `ENETDOWN`; `EBUSY` while one runs; frequencies,
+  SSIDs, elements and flags checked as Linux checks them) with
+  `TRIGGER_SCAN`, `NEW_SCAN_RESULTS` and `SCAN_ABORTED` told on `scan`,
+  `ABORT_SCAN`, and `GET_SCAN`'s dump of what was heard in the last 30
+  s; `GET_REG` (the world domain, "00", as Linux builds it in); and
+  `REGISTER_FRAME` with Linux's errors, frames then sent to the socket
+  that registered (`NL80211_CMD_FRAME`), the registrations gone with
+  it. The joining commands go to the radio's station layer, after the
+  checks Linux makes (the interface, up where Linux asks; the
+  attributes it requires; the BSS among the scan's results, `ENOENT`):
+  `AUTHENTICATE` (open, or SAE with the supplicant's commit and confirm
+  in `NL80211_ATTR_AUTH_DATA`, which needs `FEATURE_SAE`), `ASSOCIATE`
+  (the supplicant's elements, protected management frames required or
+  not, the ciphers and AKMs offered checked against the radio's, the
+  control port and its EtherType, `CONTROL_PORT_OVER_NL80211`, and
+  `SOCKET_OWNER`: the connection is the socket's, `EPERM` for another
+  one's `ASSOCIATE` or `DISCONNECT`, and ended when it closes),
+  `DEAUTHENTICATE`, `DISASSOCIATE` and `DISCONNECT` (`ENOTCONN` when
+  not connected), `NEW_KEY` (pairwise, group or integrity group, in
+  `NL80211_ATTR_KEY` or the old attributes, checked as
+  `cfg80211_validate_key_settings` does; `ENOLINK` when not
+  connected), `SET_KEY` (the default key), `DEL_KEY`, `SET_STATION`
+  (only the AP's authorized flag, which opens the port),
+  `GET_STATION` (and its dump: the AP, with its counters, signal and
+  flags), `FRAME` (a management frame sent as it is, its cookie back
+  and `FRAME_TX_STATUS` on `mlme`, taken as acknowledged) and
+  `CONTROL_PORT_FRAME` (EAPOL sent, encrypted or not as asked). What
+  follows is told on `mlme` as Linux tells it: the AP's
+  authentication and association frames (`AUTHENTICATE`, `ASSOCIATE`,
+  with the request's elements), no answer after the tries
+  (`TIMED_OUT`), `CONNECT` with the status and both sides' elements,
+  `DEAUTHENTICATE` or `DISASSOCIATE` and `DISCONNECT` (with
+  `DISCONNECTED_BY_AP` when the AP sent it); the control port's frames
+  go to the socket that owns the connection (`CONTROL_PORT_FRAME`).
+  `GET_SURVEY`, the PMKSA commands, `SET_REKEY_OFFLOAD` and
+  `GET_WOWLAN` are there as `wpa_supplicant` sends them and are
+  `EOPNOTSUPP` after Linux's checks (no radio here keeps PMKSAs,
+  rekeys or wakes on wireless). A wiphy lists in its
+  `SUPPORTED_COMMANDS` the commands its station layer does. A Wi-Fi
+  station's interface is a network device beside the stack's card,
+  `wlan0` (above, route netlink and packet sockets). No radio is there
+  until a driver registers one (the test kernel registers the virtual
+  pair, and a radio of its own).
+
 - **`uevent` files.** A device's `uevent` file in `/sys` (an input
   device's and its event device's, the display card's, its connector's,
   its platform device's) is root's, 0644. Writing `add`, `remove`,

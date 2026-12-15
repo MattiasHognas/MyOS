@@ -1,4 +1,4 @@
-//! Netlink sockets (`AF_NETLINK`) of two families.
+//! Netlink sockets (`AF_NETLINK`) of three families.
 //!
 //! Route netlink (`NETLINK_ROUTE`): how a program asks the kernel about
 //! the machine's interfaces, addresses and routes (`getifaddrs` in musl
@@ -25,6 +25,14 @@
 //! whose opener's view sees that device's directory under `/sys`: a
 //! view learns of no device its `/sys` does not show.
 //!
+//! Generic netlink (`NETLINK_GENERIC`): families found by name through
+//! its controller, of which there is `nl80211`, Wi-Fi's (`wireless.zig`,
+//! `net/genetlink.zig`, `net/nl80211.zig`). Requests are answered at
+//! once, as route netlink's; what they and the radios cause to be told
+//! goes to the sockets that joined the family's groups (`scan`, `mlme`,
+//! ...), or to one socket by its port (management frames). A socket's
+//! closing lets go of what its port held (`wireless.portClosed`).
+//!
 //! The messages themselves are `net/rtnetlink.zig`'s (no kernel
 //! dependencies, host-tested); what is here is the socket: its port (the
 //! number its answers carry, chosen at the first `send` or `bind`: the
@@ -40,8 +48,14 @@
 //! Reading needs nothing, as on Linux.
 //!
 //! The queue holds 32 KiB of answers at the most (Linux's default is
-//! 208 KiB); an answer that finds no room is lost and the next receive
-//! says `ENOBUFS`, once, as Linux's `netlink_overrun` does.
+//! 208 KiB). The answers to a request that find no room wait (`later`)
+//! and go into the queue as receives make room, so a dump bigger than
+//! the queue is read whole, as Linux goes on with a dump at each
+//! receive (`netlink_dump` from `netlink_recvmsg`). One request's
+//! answers wait at a time: while some do, the answers to another that
+//! find no room are lost, as an event that finds none always is, and
+//! the next receive says `ENOBUFS`, once, as Linux's `netlink_overrun`
+//! does.
 //!
 //! One spinlock (rank `condition`) covers every socket's queue and the
 //! list of ports; it is never held while the stack is asked (its picture
@@ -58,6 +72,9 @@ const rt = @import("net/rtnetlink.zig");
 const netgrant = @import("netgrant.zig");
 const bpf = @import("bpf.zig");
 const kview = @import("view.zig");
+const wireless = @import("wireless.zig");
+const links = @import("net/links.zig");
+const genl = wireless.genl;
 
 /// The bytes of answers a socket holds before more are lost.
 pub const QUEUE_MAX = 32 * 1024;
@@ -69,6 +86,7 @@ pub const Error = error{ Again, Interrupted, OutOfMemory, NoBuffers, InUse, Inva
 /// The families: `socket`'s protocol.
 pub const ROUTE: u32 = 0;
 pub const KOBJECT_UEVENT: u32 = 15;
+pub const GENERIC: u32 = 16;
 
 /// Who sent a message (`struct ucred`): the kernel's is all 0.
 pub const Creds = struct { pid: u32 = 0, uid: u32 = 0, gid: u32 = 0 };
@@ -108,6 +126,10 @@ pub const Netlink = struct {
     head: ?*Datagram = null,
     tail: ?*Datagram = null,
     queued: usize = 0,
+    /// A request's answers that found no room yet, oldest first: each
+    /// goes into the queue when a receive makes room for it.
+    later: ?*Datagram = null,
+    later_tail: ?*Datagram = null,
     /// Answers were lost for want of room: the next receive says so.
     overrun: bool = false,
     readers: io.Queue = .{},
@@ -155,7 +177,10 @@ pub fn create(admin: bool, protocol: u32, view: ?*kview.View) error{OutOfMemory}
     if (view) |v| kview.retain(v);
     // From the first socket on, the stack says when its configuration
     // changes (`configChanged`).
-    if (protocol == ROUTE and !hooked.swap(true, .acq_rel)) stack.setConfigHook(configChanged);
+    if (protocol == ROUTE and !hooked.swap(true, .acq_rel)) {
+        stack.setConfigHook(configChanged);
+        links.state_listener = linkChanged;
+    }
     return nl;
 }
 
@@ -186,6 +211,20 @@ pub fn configChanged(before: stack.Config, after: stack.Config) void {
 /// before the lock is taken (as many as listened a moment ago; a socket
 /// that came to listen since misses this one, as it would have a moment
 /// earlier).
+/// An interface beside the stack's (`net/links.zig`) came, went up or
+/// down, or its link did: an `RTM_NEWLINK` with its flags and which of
+/// them changed (`was`: its flags before) to `RTMGRP_LINK`. With no lock
+/// held.
+pub fn linkChanged(index: u32, was: u32) void {
+    var store: [rt.MAX_OTHERS]rt.Other = undefined;
+    const cfg = picture(&store);
+    const l = rt.findLink(&cfg, index, "") orelse return;
+    var buf: [256]u8 = undefined;
+    var w: rt.Writer = .{ .buf = &buf };
+    if (!rt.writeLinkChanged(&w, l, was ^ l.flags, 0, 0, 0)) return;
+    tell(rt.RTMGRP_LINK, buf[0..w.len]);
+}
+
 fn tell(group: u32, bytes: []const u8) void {
     var wanted: usize = 0;
     {
@@ -240,17 +279,26 @@ fn free(source: *readiness.Source) void {
 /// not read is let go of.
 pub fn destroy(nl: *Netlink) void {
     var left: ?*Datagram = null;
+    var closed_port: u32 = 0;
     {
         const held = lock.acquire();
         defer lock.release(held);
         unlist(nl);
+        closed_port = if (nl.protocol == GENERIC) nl.port else 0;
         left = nl.head;
         nl.head = null;
         nl.tail = null;
         nl.queued = 0;
+        if (nl.later_tail) |t| {
+            t.next = left;
+            left = nl.later;
+        }
+        nl.later = null;
+        nl.later_tail = null;
         _ = nl.readers.endAll(0);
     }
     freeList(left);
+    if (closed_port != 0) wireless.portClosed(closed_port);
     if (nl.view) |v| kview.release(v);
     nl.view = null;
     nl.source.retire(free);
@@ -431,6 +479,7 @@ pub fn send(nl: *Netlink, bytes: []const u8, who: Who) Error!void {
         autobindLocked(nl, who.pid);
     }
     const port = nl.port;
+    if (nl.protocol == GENERIC) return sendGeneric(nl, bytes, who, port);
     var answers: Answers = .{};
     var it: rt.Messages = .{ .bytes = bytes };
     while (it.next()) |m| {
@@ -446,15 +495,45 @@ pub fn send(nl: *Netlink, bytes: []const u8, who: Who) Error!void {
     if (answers.failed) return error.OutOfMemory;
 }
 
+/// A datagram on a generic netlink socket: its requests answered by the
+/// controller or `nl80211` (`wireless.request`), the answers queued.
+/// Who may change anything is Linux's rule (`CAP_NET_ADMIN`: the
+/// effective user 0, of the opener and the sender); a network grant
+/// covers addresses and routes, not Wi-Fi.
+fn sendGeneric(nl: *Netlink, bytes: []const u8, who: Who, port: u32) Error!void {
+    var out: genl.Out = .{ .allocator = heap.allocator };
+    defer out.deinit();
+    wireless.request(bytes, .{ .admin = allowedAtAll(nl, who) }, port, .{ .cap = nl.cap_ack, .ext = nl.ext_ack }, &out);
+    var answers: Answers = .{};
+    for (out.parts.items) |p| answers.add(p);
+    out.parts.clearRetainingCapacity();
+    queue(nl, answers.first);
+    if (answers.failed or out.failed) return error.OutOfMemory;
+}
+
+/// An event of a generic netlink family to the sockets that joined its
+/// group `group` (1 to 32; 0: none) or to the socket of `port` (0: none),
+/// from the kernel. With no lock held.
+pub fn genericEvent(group: u32, port: u32, bytes: []const u8) void {
+    _ = deliver(.{
+        .protocol = GENERIC,
+        .group = if (group == 0 or group > 32) 0 else @as(u32, 1) << @intCast(group - 1),
+        .port = port,
+        .exclude = null,
+        .devpath = null,
+    }, bytes, 0, .{});
+}
+
 /// Answer `m`. The error to acknowledge it with (0: none), or null if it
 /// was answered already.
 fn handle(nl: *Netlink, m: rt.Message, who: Who, port: u32, answers: *Answers) ?u16 {
     const seq = m.header.seq;
+    var store: [rt.MAX_OTHERS]rt.Other = undefined;
     switch (rt.classify(m, nl.strict)) {
         .skip => return 0,
         .fail => |e| return e,
         .dump => |d| {
-            const cfg = picture();
+            const cfg = picture(&store);
             if (!answers.newPart()) return null;
             var i: usize = 0;
             while (true) {
@@ -472,11 +551,17 @@ fn handle(nl: *Netlink, m: rt.Message, who: Who, port: u32, answers: *Answers) ?
             return null;
         },
         .get_link => |g| {
-            const l = rt.findLink(picture(), g.index, g.name) orelse return rt.E.NODEV;
+            const cfg = picture(&store);
+            const l = rt.findLink(&cfg, g.index, g.name) orelse return rt.E.NODEV;
             return one(answers, m, port, .{ .link = l });
         },
+        .set_link => |s| {
+            if (!allowedAtAll(nl, who)) return rt.E.PERM;
+            const cfg = picture(&store);
+            return applySetUp(rt.setUp(&cfg, s.index, s.name, s.up));
+        },
         .get_route => |g| {
-            const r = rt.lookup(picture(), g.dst) orelse return rt.E.NETUNREACH;
+            const r = rt.lookup(toPicture(stack.config()), g.dst) orelse return rt.E.NETUNREACH;
             return one(answers, m, port, .{ .route = r });
         },
         .unsupported_change => return if (allowedAtAll(nl, who)) rt.E.OPNOTSUPP else rt.E.PERM,
@@ -534,17 +619,57 @@ fn toPicture(c: stack.Config) rt.Config {
     };
 }
 
+/// The interfaces beside the stack's (`net/links.zig`) as route netlink
+/// tells them, copied into `store`.
+fn others(store: *[rt.MAX_OTHERS]rt.Other) []const rt.Other {
+    var all: [links.MAX]links.Link = undefined;
+    var n: usize = 0;
+    for (links.all(&all)) |l| {
+        if (n == rt.MAX_OTHERS) break;
+        store[n] = .{ .index = l.index, .mac = l.mac, .mtu = l.mtu, .up = l.up, .carrier = l.carrier, .name_len = @intCast(l.name_len) };
+        @memcpy(store[n].name[0..l.name_len], l.nameOf());
+        n += 1;
+    }
+    return store[0..n];
+}
+
 /// An interface's question through `ioctl` on any socket (`struct ifreq`
 /// in `r`, answered in it): 0, or an `rt.E` number.
 pub fn interfaceIoctl(request: u64, r: *[rt.IFREQ]u8) u16 {
-    return rt.ifreq(request, r, picture());
+    var store: [rt.MAX_OTHERS]rt.Other = undefined;
+    const cfg = picture(&store);
+    return rt.ifreq(request, r, &cfg);
+}
+
+/// `SIOCSIFFLAGS` (`struct ifreq` in `r`): an interface brought up or
+/// down; `admin` the caller may change the network (`EPERM` otherwise,
+/// asked first, as Linux's `dev_ioctl`). 0, or an `rt.E` number.
+pub fn setInterfaceFlags(r: *const [rt.IFREQ]u8, admin: bool) u16 {
+    if (!admin) return rt.E.PERM;
+    var store: [rt.MAX_OTHERS]rt.Other = undefined;
+    const cfg = picture(&store);
+    return applySetUp(rt.setFlags(r, &cfg));
+}
+
+pub const SIOCSIFFLAGS = rt.SIOCSIFFLAGS;
+
+fn applySetUp(what: rt.SetUp) u16 {
+    return switch (what) {
+        .done => 0,
+        .err => |e| e,
+        .other => |o| if (links.setUp(o.index, o.up)) 0 else rt.E.NODEV,
+    };
 }
 
 pub const isInterfaceIoctl = rt.isIfreq;
 pub const IFREQ = rt.IFREQ;
 
-fn picture() rt.Config {
-    return toPicture(stack.config());
+/// The network as route netlink tells it; the interfaces beside the
+/// stack's in `store`.
+fn picture(store: *[rt.MAX_OTHERS]rt.Other) rt.Config {
+    var cfg = toPicture(stack.config());
+    cfg.others = others(store);
+    return cfg;
 }
 
 /// `/proc/net/dev`: the interfaces and what has passed through them, in
@@ -552,8 +677,12 @@ fn picture() rt.Config {
 /// interface yet, so they are zero; the stack's own totals are not of one
 /// interface, and telling them as if they were would be a lie.
 pub fn procNetDev(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
-    var all: [2]rt.Link = undefined;
-    const list = rt.links(picture(), &all);
+    var all: [rt.MAX_LINKS]rt.Link = undefined;
+    var store: [rt.MAX_OTHERS]rt.Other = undefined;
+    const cfg = picture(&store);
+
+    const list = rt.links(&cfg, &all);
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator,
@@ -569,18 +698,28 @@ pub fn procNetDev(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Put the answers `first` in `nl`'s queue, each while there is room;
-/// those that find none are lost (`overrun`).
+/// Put the answers `first` to a request in `nl`'s queue while there is
+/// room; from the first that finds none on they wait (`later`), unless
+/// another request's answers wait already: then those that find none
+/// are lost (`overrun`).
 fn queue(nl: *Netlink, first: ?*Datagram) void {
     if (first == null) return;
     var lost: ?*Datagram = null;
     {
         const held = lock.acquire();
         defer lock.release(held);
+        const may_wait = nl.later == null;
+        var waiting = false;
         var it = first;
         while (it) |d| {
             it = d.next;
             d.next = null;
+            if (!waiting and may_wait and nl.head != null and nl.queued + d.bytes.len > QUEUE_MAX) waiting = true;
+            if (waiting) {
+                if (nl.later_tail) |t| t.next = d else nl.later = d;
+                nl.later_tail = d;
+                continue;
+            }
             if (nl.queued + d.bytes.len > QUEUE_MAX) {
                 nl.overrun = true;
                 d.next = lost;
@@ -635,11 +774,26 @@ pub fn recv(nl: *Netlink, buf: []u8, nonblock: bool, peek: bool) Error!Received 
                 nl.queued -= d.bytes.len;
                 d.next = null;
                 gone = d;
+                moveLater(nl);
             }
             return .{ .n = n, .full = size, .from = d.from, .group = d.group, .creds = d.creds };
         }
         if (nonblock) return error.Again;
         if (!io.waitKillable(&nl.readers, &lock)) return error.Interrupted;
+    }
+}
+
+/// A request's answers that wait go into the queue while there is room
+/// (the lock held); with the queue empty, one goes in whatever its size.
+fn moveLater(nl: *Netlink) void {
+    while (nl.later) |d| {
+        if (nl.head != null and nl.queued + d.bytes.len > QUEUE_MAX) return;
+        nl.later = d.next;
+        if (nl.later == null) nl.later_tail = null;
+        d.next = null;
+        if (nl.tail) |t| t.next = d else nl.head = d;
+        nl.tail = d;
+        nl.queued += d.bytes.len;
     }
 }
 

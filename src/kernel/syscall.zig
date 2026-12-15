@@ -17,6 +17,7 @@ const kbpf = @import("bpf.zig");
 const kuevent = @import("uevent.zig");
 const scm_creds = @import("scm_creds.zig");
 const knetlink = @import("netlink.zig");
+const kpacket = @import("packet_socket.zig");
 const blk_device = @import("block/device.zig");
 const devnode = @import("block/devnode.zig");
 const devices = @import("devices.zig");
@@ -1201,6 +1202,10 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
         .none => return missing(t.text, &t.walked),
         else => return err(.NOTDIR),
     };
+    const first = pivotTo(p, new.text, old.text);
+    // As a mount's (`mountCall`): tried once more when it found no room
+    // only because the mounts of ended views were not taken apart yet.
+    if (first != err(.NOSPC) or !blockfs.roomForMount()) return first;
     return pivotTo(p, new.text, old.text);
 }
 
@@ -1227,7 +1232,6 @@ fn pivotErrno(e: vfs.PivotError) u64 {
 /// directory of those that worked in the old one, and the old root's
 /// mounts taken out of the table (`proc.pivotEnd`).
 noinline fn pivotTo(p: *proc.Process, new: []const u8, put_old: []const u8) u64 {
-    blockfs.roomForMount();
     const top = heap.allocator.dupe(u8, kview.rootOf(viewNow())) catch return err(.NOMEM);
     defer heap.allocator.free(top);
     // Asked of the table as it is, before anything is made.
@@ -3152,6 +3156,12 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     }
     // The interfaces' questions, on any socket (`netlink.zig`): what
     // `if_nametoindex` and `if_indextoname` ask, and .NET with them.
+    if (kind == .socket and request == knetlink.SIOCSIFFLAGS) {
+        var r: [knetlink.IFREQ]u8 = undefined;
+        uaccess.copyFromUser(&r, arg) catch return err(.FAULT);
+        const e = knetlink.setInterfaceFlags(&r, netAdmin());
+        return if (e != 0) err(@fromBackingInt(@intCast(e))) else 0;
+    }
     if (kind == .socket and knetlink.isInterfaceIoctl(request)) {
         var r: [knetlink.IFREQ]u8 = undefined;
         uaccess.copyFromUser(&r, arg) catch return err(.FAULT);
@@ -6014,7 +6024,7 @@ fn writeKernel(of: *OpenFile, data: []const u8, at: ?u64) u64 {
 /// peer is gone is `EPIPE` and `SIGPIPE`. Netlink takes requests, not
 /// files: `EINVAL`.
 noinline fn socketSendKernel(of: *OpenFile, data: []const u8) u64 {
-    if (of.socket.netlink != null) return err(.INVAL);
+    if (of.socket.netlink != null or of.socket.packet != null) return err(.INVAL);
     if (of.socket.unix) |u| {
         if (u.kind == .dgram and data.len > kunix.DGRAM_MAX) return err(.MSGSIZE);
     }
@@ -8562,8 +8572,9 @@ fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
     // `inet_create`: `EPERM`), one with it that there are none.
     const raw_ask = domain == abi.AF.PACKET or (domain == abi.AF.INET and kind & abi.SOCK.TYPE_MASK == abi.SOCK.RAW and protocol < 263); // IPPROTO_MAX
     if (raw_ask and !kcred.capable(&thread.current().cred, .net_raw)) return err(.PERM);
-    if (domain != abi.AF.INET and domain != abi.AF.UNIX and domain != abi.AF.NETLINK) return err(.AFNOSUPPORT);
+    if (domain != abi.AF.INET and domain != abi.AF.UNIX and domain != abi.AF.NETLINK and domain != abi.AF.PACKET) return err(.AFNOSUPPORT);
     if (domain == abi.AF.NETLINK) return netlinkSocket(kind, protocol);
+    if (domain == abi.AF.PACKET) return packetSocket(kind, protocol);
     if (domain == abi.AF.UNIX) {
         if (protocol != 0) return err(.PROTONOSUPPORT);
         const u = kunix.create(unixKind(kind) orelse return err(.PROTONOSUPPORT)) catch return err(.NOMEM);
@@ -8828,13 +8839,13 @@ fn netlinkWho() knetlink.Who {
     return .{ .admin = netAdmin(), .grant = @atomicLoad(?*knetgrant.Grant, &p.net, .acquire), .pid = @intCast(p.pid) };
 }
 
-/// `socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM, NETLINK_ROUTE or
-/// NETLINK_KOBJECT_UEVENT)`; the socket remembers whether its opener
-/// could change the network, and the opener's view.
+/// `socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM, NETLINK_ROUTE,
+/// NETLINK_KOBJECT_UEVENT or NETLINK_GENERIC)`; the socket remembers
+/// whether its opener could change the network, and the opener's view.
 fn netlinkSocket(kind: u64, protocol: u64) u64 {
     const t = kind & abi.SOCK.TYPE_MASK;
     if (t != abi.SOCK.RAW and t != abi.SOCK.DGRAM) return err(.SOCKTNOSUPPORT);
-    if (protocol != abi.NETLINK.ROUTE and protocol != abi.NETLINK.KOBJECT_UEVENT) return err(.PROTONOSUPPORT);
+    if (protocol != abi.NETLINK.ROUTE and protocol != abi.NETLINK.KOBJECT_UEVENT and protocol != abi.NETLINK.GENERIC) return err(.PROTONOSUPPORT);
     const n = knetlink.create(netAdmin(), @intCast(protocol), viewNow()) catch return err(.NOMEM);
     n.raw = t == abi.SOCK.RAW;
     const sock = ksocket.wrapNetlink(n) catch return err(.NOMEM);
@@ -9074,6 +9085,163 @@ fn netlinkGetOpt(n: *knetlink.Netlink, level: u64, name: u64) ?u32 {
     };
 }
 
+// Packet sockets (`packet_socket.zig`): Ethernet frames on the
+// interfaces of `net/links.zig`. Their address is a `struct sockaddr_ll`.
+
+/// `socket(AF_PACKET, SOCK_RAW or SOCK_DGRAM, htons(protocol))` (the
+/// caller has `CAP_NET_RAW`).
+fn packetSocket(kind: u64, protocol: u64) u64 {
+    const t = kind & abi.SOCK.TYPE_MASK;
+    if (t != abi.SOCK.RAW and t != abi.SOCK.DGRAM) return err(.SOCKTNOSUPPORT);
+    // Frames as they are reach any address: only within a grant that
+    // reaches every one (`EACCES`, as the grant's other refusals).
+    if (!proc.netAllowsLink()) return err(.ACCES);
+    const p = kpacket.create(t == abi.SOCK.DGRAM, @byteSwap(@as(u16, @truncate(protocol)))) catch return err(.NOMEM);
+    const sock = ksocket.wrapPacket(p) catch return err(.NOMEM);
+    return installSocket(sock, kind & abi.SOCK.NONBLOCK != 0, kind & abi.SOCK.CLOEXEC != 0);
+}
+
+fn packetError(e: kpacket.Error) u64 {
+    return err(switch (e) {
+        error.Again => .AGAIN,
+        error.Interrupted => .INTR,
+        error.OutOfMemory => .NOMEM,
+        error.NoDevice => .NODEV,
+        error.NotSupported => .OPNOTSUPP,
+        error.Invalid => .INVAL,
+        error.NoAddress => .NXIO,
+        error.TooLong => .MSGSIZE,
+        error.Down, error.NotReady => .NETDOWN,
+    });
+}
+
+/// The `struct sockaddr_ll` at `ptr`: `EINVAL` if short or of another
+/// family (as Linux's `packet_bind`), `EFAULT`.
+fn packetAddress(ptr: u64, len: u64) union(enum) { name: abi.SockaddrLl, err: u64 } {
+    if (len < @sizeOf(abi.SockaddrLl)) return .{ .err = err(.INVAL) };
+    const a = fromUser(abi.SockaddrLl, ptr) orelse return .{ .err = err(.FAULT) };
+    if (a.family != abi.AF.PACKET) return .{ .err = err(.INVAL) };
+    return .{ .name = a };
+}
+
+/// A `struct sockaddr_ll` stored at `ptr`, as far as `*len_ptr` bytes go;
+/// its length (up to the hardware address's end) in `*len_ptr`.
+fn packetNameToUser(a: abi.SockaddrLl, ptr: u64, len_ptr: u64) bool {
+    if (ptr == 0) return true;
+    const room = fromUser(u32, len_ptr) orelse return false;
+    const bytes = std.mem.asBytes(&a);
+    uaccess.copyToUser(ptr, bytes[0..@min(room, bytes.len)]) catch return false;
+    return toUser(len_ptr, @as(u32, @offsetOf(abi.SockaddrLl, "addr") + a.halen));
+}
+
+fn packetBind(p: *kpacket.Packet, addr: u64, len: u64) u64 {
+    const a = switch (packetAddress(addr, len)) {
+        .name => |x| x,
+        .err => |e| return e,
+    };
+    kpacket.bind(p, std.mem.bigToNative(u16, a.protocol), @bitCast(a.ifindex)) catch |e| return packetError(e);
+    return 0;
+}
+
+/// One frame, `count` bytes at `ptr` or gathered from `iov`'s pieces,
+/// through the interface `addr` names (0: the one the socket is bound
+/// to). The length sent.
+fn packetSend(p: *kpacket.Packet, ptr: u64, count: u64, iov: ?abi.MsgHdr, addr: u64, addr_len: u64) u64 {
+    var to: kpacket.Dest = .{};
+    if (addr != 0) {
+        const a = switch (packetAddress(addr, addr_len)) {
+            .name => |x| x,
+            .err => |e| return e,
+        };
+        if (addr_len < @offsetOf(abi.SockaddrLl, "addr") + @as(u64, a.halen)) return err(.INVAL);
+        to.ifindex = @bitCast(a.ifindex);
+        to.protocol = std.mem.bigToNative(u16, a.protocol);
+        if (a.halen >= 6) to.addr = a.addr[0..6].*;
+    }
+    var total: u64 = count;
+    if (iov) |msg| {
+        total = 0;
+        for (0..@intCast(msg.iov_len)) |i| {
+            const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+            total = std.math.add(u64, total, v.len) catch return err(.MSGSIZE);
+        }
+    }
+    if (total > 65536) return err(.MSGSIZE);
+    const data = heap.allocator.alloc(u8, @intCast(@max(total, 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    if (iov) |msg| {
+        var at: usize = 0;
+        for (0..@intCast(msg.iov_len)) |i| {
+            const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+            if (v.len > total - at) return err(.FAULT);
+            uaccess.copyFromUser(data[at..][0..@intCast(v.len)], v.base) catch return err(.FAULT);
+            at += @intCast(v.len);
+        }
+        total = at;
+    } else {
+        uaccess.copyFromUser(data[0..@intCast(total)], ptr) catch return err(.FAULT);
+    }
+    kpacket.send(p, data[0..@intCast(total)], to) catch |e| return packetError(e);
+    return total;
+}
+
+/// The next frame into the program's memory (`room` bytes at `ptr` or in
+/// `iov`'s pieces); the rest of one that does not fit is lost
+/// (`MSG_TRUNC` in `msg_flags`; the flag `MSG_TRUNC` answers its whole
+/// length). Where it came from stored at `addr`.
+fn packetRecv(of: *OpenFile, p: *kpacket.Packet, ptr: u64, count: u64, iov: ?abi.MsgHdr, flags: u64, addr: u64, len_ptr: u64, msg_flags: ?*i32) u64 {
+    var room: u64 = count;
+    if (iov) |msg| {
+        room = 0;
+        for (0..@intCast(msg.iov_len)) |i| {
+            const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+            if (!user_range.valid(v.base, v.len)) return err(.FAULT);
+            room +|= v.len;
+        }
+    } else if (!user_range.valid(ptr, room)) return err(.FAULT);
+    room = @min(room, 65536);
+    const data = heap.allocator.alloc(u8, @intCast(@max(room, 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    const got = kpacket.recv(p, data[0..@intCast(room)], nonblock, flags & abi.MSG.PEEK != 0) catch |e| return packetError(e);
+    if (iov) |msg| {
+        var at: usize = 0;
+        for (0..@intCast(msg.iov_len)) |i| {
+            if (at == got.n) break;
+            const v = readIoVec(msg.iov, i) orelse return err(.FAULT);
+            const part: usize = @intCast(@min(v.len, got.n - at));
+            uaccess.copyToUser(v.base, data[at..][0..part]) catch return err(.FAULT);
+            at += part;
+        }
+    } else uaccess.copyToUser(ptr, data[0..got.n]) catch return err(.FAULT);
+    if (!packetNameToUser(got.from, addr, len_ptr)) return err(.FAULT);
+    if (msg_flags) |f| {
+        if (got.full > got.n) f.* |= abi.MSG.TRUNC;
+    }
+    return if (flags & abi.MSG.TRUNC != 0) got.full else got.n;
+}
+
+fn packetRecvMsg(of: *OpenFile, p: *kpacket.Packet, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
+    var msg_flags: i32 = 0;
+    const got = packetRecv(of, p, 0, 0, msg, flags, msg.name, msg_ptr + @offsetOf(abi.MsgHdr, "name_len"), &msg_flags);
+    if (got > abi.MAX_RW_COUNT) return got; // an error
+    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "control_len"), @as(u64, 0))) return err(.FAULT);
+    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "flags"), msg_flags)) return err(.FAULT);
+    return got;
+}
+
+fn packetGetOpt(p: *kpacket.Packet, level: u64, name: u64) ?u32 {
+    if (level != abi.SOL.SOCKET) return null;
+    return switch (name) {
+        abi.SO.TYPE => if (p.dgram) abi.SOCK.DGRAM else abi.SOCK.RAW,
+        abi.SO.DOMAIN => abi.AF.PACKET,
+        abi.SO.PROTOCOL => @byteSwap(p.protocol),
+        abi.SO.ERROR, abi.SO.ACCEPTCONN => 0,
+        abi.SO.SNDBUF, abi.SO.RCVBUF => kpacket.QUEUE_MAX,
+        else => null,
+    };
+}
+
 /// `SO_ATTACH_FILTER` on a netlink socket: the classic BPF program of the
 /// `struct sock_fprog` at `ptr` (`len` its size), checked as Linux checks
 /// it (`bpf.check`: `EINVAL`), chooses what the socket gets from now on.
@@ -9140,6 +9308,7 @@ fn sysBind(fd: u64, addr: u64, len: u64) u64 {
     defer putFile(of);
     if (of.socket.unix) |u| return unixBind(u, addr, len);
     if (of.socket.netlink) |n| return netlinkBind(n, addr, len);
+    if (of.socket.packet) |p| return packetBind(p, addr, len);
     const name = switch (sockaddrFromUser(addr, len)) {
         .name => |n| n,
         .err => |e| return e,
@@ -9158,7 +9327,7 @@ fn sysListen(fd: u64, backlog: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
-    if (of.socket.netlink != null) return err(.OPNOTSUPP);
+    if (of.socket.netlink != null or of.socket.packet != null) return err(.OPNOTSUPP);
     if (of.socket.unix != null) return if (ksocket.listen(of.socket, backlog)) |e| err(e) else 0;
     // A socket that was bound is a capability (its `bind` was checked, or
     // it was handed over bound); one that was not gets its address here.
@@ -9178,7 +9347,7 @@ fn sysAccept(fd: u64, addr: u64, len_ptr: u64, flags: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
-    if (of.socket.netlink != null) return err(.OPNOTSUPP);
+    if (of.socket.netlink != null or of.socket.packet != null) return err(.OPNOTSUPP);
     // (`SO_RCVTIMEO` is how long it waits for a connection, too.)
     const deadline = socketDeadline(of, 0, of.socket.recv_timeout_ms);
     const sock = while (true) {
@@ -9211,6 +9380,7 @@ fn sysConnect(fd: u64, addr: u64, len: u64) u64 {
     };
     defer putFile(of);
     if (of.socket.netlink) |n| return netlinkConnect(n, addr, len);
+    if (of.socket.packet != null) return err(.OPNOTSUPP);
     if (of.socket.unix) |u| {
         var target: kunix.Target = undefined;
         const failed = unixTarget(addr, len, &target);
@@ -9375,6 +9545,7 @@ fn seqpacketSend(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64
 
 fn socketSendNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     if (of.socket.netlink) |n| return netlinkSend(n, ptr, count, null, 0, 0);
+    if (of.socket.packet) |p| return packetSend(p, ptr, count, null, 0, 0);
     if (ksocket.isDatagram(of.socket)) return datagramSend(of, ptr, count, null);
     // A datagram of the Unix domain goes whole, or not at all.
     if (of.socket.unix) |u| {
@@ -9431,6 +9602,7 @@ fn seqpacketRecv(of: *OpenFile, u: *kunix.Unix, ptr: u64, len: u64, flags: u64) 
 fn socketRecvNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
     if (of.socket.netlink) |n| return netlinkRecv(of, n, ptr, len, null, flags, 0, 0, null, null);
+    if (of.socket.packet) |p| return packetRecv(of, p, ptr, len, null, flags, 0, 0, null);
     if (of.socket.unix) |u| {
         if (u.kind == .dgram) return unixRecvFrom(of, u, ptr, count, flags, 0, 0);
         if (u.seqpacket) return seqpacketRecv(of, u, ptr, len, flags);
@@ -9526,6 +9698,7 @@ fn sysSendTo(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64
 /// `sendto` on the socket `of`.
 fn sendOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, addr_len: u64) u64 {
     if (of.socket.netlink) |n| return netlinkSend(n, ptr, count, null, addr, addr_len);
+    if (of.socket.packet) |p| return packetSend(p, ptr, count, null, addr, addr_len);
     if (of.socket.unix) |u| {
         // (Every datagram here, also one to the peer: an empty one is a
         // datagram too, which the stream's way would not send.)
@@ -9559,6 +9732,7 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
 /// `recvfrom` on the socket `of`.
 fn recvOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
     if (of.socket.netlink) |n| return netlinkRecv(of, n, ptr, @min(count, abi.MAX_RW_COUNT), null, flags, addr, len_ptr, null, null);
+    if (of.socket.packet) |p| return packetRecv(of, p, ptr, @min(count, abi.MAX_RW_COUNT), null, flags, addr, len_ptr, null);
     if (of.socket.unix) |u| {
         if (u.kind == .dgram) return unixRecvFrom(of, u, ptr, count, flags, addr, len_ptr);
         return socketRecv(of, ptr, count, flags);
@@ -9583,7 +9757,7 @@ fn recvOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr
 /// Whether `of` is a socket of datagrams (of the network or of the Unix
 /// domain): a message is one datagram, whole.
 fn sendsDatagrams(of: *OpenFile) bool {
-    if (of.socket.netlink != null) return true;
+    if (of.socket.netlink != null or of.socket.packet != null) return true;
     if (of.socket.unix) |u| return u.kind == .dgram or u.seqpacket;
     return ksocket.isDatagram(of.socket);
 }
@@ -9601,6 +9775,7 @@ fn sendMsgOnNow(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     // (Control messages are not looked at: none means anything here.)
     if (of.socket.netlink) |n| return netlinkSend(n, 0, 0, msg, msg.name, msg.name_len);
+    if (of.socket.packet) |p| return packetSend(p, 0, 0, msg, msg.name, msg.name_len);
     // (Each way of sending in a function of its own: what one needs is
     // not in the frame under the others, which go deep into the network
     // stack.)
@@ -9780,6 +9955,7 @@ fn netControl(of: *OpenFile, control: u64, len: u64) union(enum) { src: knet.Ip,
 fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     if (of.socket.netlink) |n| return netlinkRecvMsg(of, n, msg_ptr, msg, flags);
+    if (of.socket.packet) |p| return packetRecvMsg(of, p, msg_ptr, msg, flags);
     const name_len_ptr = msg_ptr + @offsetOf(abi.MsgHdr, "name_len");
     var n: u64 = 0;
     var control_len: u64 = 0;
@@ -10196,7 +10372,7 @@ fn sysShutdown(fd: u64, how: u64) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
-    if (of.socket.netlink != null) return err(.OPNOTSUPP); // (as Linux's `sock_no_shutdown`)
+    if (of.socket.netlink != null or of.socket.packet != null) return err(.OPNOTSUPP); // (as Linux's `sock_no_shutdown`)
     return if (ksocket.shutdown(of.socket, how)) |e| err(e) else 0;
 }
 
@@ -10207,6 +10383,11 @@ fn sysSockName(fd: u64, addr: u64, len_ptr: u64, peer: bool) u64 {
         .err => |e| return e,
     };
     defer putFile(of);
+    if (of.socket.packet) |p| {
+        if (peer) return err(.NOTCONN);
+        if (addr == 0) return err(.FAULT);
+        return if (packetNameToUser(kpacket.name(p), addr, len_ptr)) 0 else err(.FAULT);
+    }
     if (of.socket.netlink) |n| {
         // (The peer of one never connected is the kernel, as on Linux.)
         const names = knetlink.names(n);
@@ -10262,6 +10443,11 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
     if (len < 4) return err(.INVAL);
     const value = fromUser(u32, value_ptr) orelse return err(.FAULT);
     if (of.socket.netlink) |n| return netlinkSetOpt(n, level, name, value);
+    if (of.socket.packet != null) {
+        if (level == abi.SOL.SOCKET and (name == abi.SO.SNDBUF or name == abi.SO.RCVBUF)) return 0;
+        return err(.NOPROTOOPT);
+    }
+
     if (of.socket.unix) |u| {
         // Who sent what is read comes with it.
         if (level == abi.SOL.SOCKET and name == abi.SO.PASSCRED) {
@@ -10372,6 +10558,11 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
         else => {},
     };
     if (room < 4) return err(.INVAL);
+    if (of.socket.packet) |p| {
+        const answer = packetGetOpt(p, level, name) orelse return err(.NOPROTOOPT);
+        if (!toUser(value_ptr, answer)) return err(.FAULT);
+        return if (toUser(len_ptr, @as(u32, 4))) 0 else err(.FAULT);
+    }
     if (of.socket.netlink) |n| {
         const answer = netlinkGetOpt(n, level, name) orelse return err(.NOPROTOOPT);
         if (!toUser(value_ptr, answer)) return err(.FAULT);
@@ -12224,9 +12415,15 @@ noinline fn vfatOwners(data: u64, out: *fat32.Owners) ?u64 {
 /// `MS_BIND`, `MS_MOVE` or a propagation flag, of a mount there is or of
 /// the caller's table (`mountChange`), which reads no type.
 fn mountCall(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
+    const first = mountOnce(source_ptr, target_ptr, type_ptr, flags, data);
+    // Slots that only wait to be emptied count as free: emptied, and the
+    // mount tried once more, when it found no room.
+    if (first != err(.NOSPC) or !blockfs.roomForMount()) return first;
+    return mountOnce(source_ptr, target_ptr, type_ptr, flags, data);
+}
+
+fn mountOnce(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
     const asked = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
-    // Slots that only wait to be emptied count as free.
-    blockfs.roomForMount();
     if (asked & abi.MS.CHANGES != 0) return mountChange(source_ptr, target_ptr, asked);
     return sysMount(source_ptr, target_ptr, type_ptr, flags, data);
 }

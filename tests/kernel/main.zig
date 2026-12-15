@@ -29,6 +29,8 @@ const crash_record = @import("crash_record.zig");
 const fb_cases = @import("fb_cases.zig");
 const input_cases = @import("input_cases.zig");
 const drm_cases = @import("drm_cases.zig");
+const wifi_cases = @import("wifi_cases.zig");
+const link_cases = @import("link_cases.zig");
 
 const log = std.log.scoped(.tests);
 
@@ -536,6 +538,103 @@ fn netlinkProgram() TestError!void {
     try check(code == 0);
     try check(kept);
     try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
+/// Wi-Fi's `nl80211` from ring 3 (`/test/nl80211`): the family through
+/// the controller, the wiphy dump split, interfaces made and taken away,
+/// a scan of the test's radio and what it found, errors with extended ack.
+/// The radio comes before and goes after; the memory is given back.
+fn nl80211Program() TestError!void {
+    // (A warm-up first: the heap may grow.)
+    const warm = wifi_cases.plugIn() orelse return error.Failed;
+    _ = helpers.runProgram("/test/nl80211");
+    try check(wifi_cases.unplug(warm));
+    const memory = helpers.footprint();
+    const scans = wifi_cases.scansMade();
+    const idx = wifi_cases.plugIn() orelse return error.Failed;
+    const code = helpers.runProgram("/test/nl80211") orelse return error.Failed;
+    if (code != 0) report("/test/nl80211 failed check", code);
+    const gone = wifi_cases.unplug(idx);
+    try check(code == 0);
+    try check(gone);
+    try check(wifi_cases.scansMade() == scans + 1);
+    try expectFootprint(memory);
+}
+
+/// Joining Wi-Fi networks from ring 3 (`/test/wifi_join`): the station
+/// layer on the virtual radio pair's first radio (`wlan0`), the test's
+/// access point on the second through `hwsim0`, in a process of its own.
+/// WPA2 (PSK), WPA3 (SAE, management frames protected), and WPA2 with
+/// another passphrase, which the AP turns down. No frame lost on the
+/// air; the memory is given back.
+fn wifiJoinProgram() TestError!void {
+    try check(interfaceNumbersOwn());
+    // (A warm-up first: the heap may grow, the air's threads start.)
+    inline for (.{ "wpa2", "wpa3", "wrong" }) |m| _ = joinOnce(m);
+    const memory = helpers.footprint();
+    const lost = root.kernel.hwsim.stats.lost;
+    inline for (.{ "wpa2", "wpa3", "wrong" }) |m| try check(joinOnce(m));
+    try check(root.kernel.hwsim.stats.lost == lost);
+    try expectFootprint(memory);
+}
+
+/// `wlan0` and `hwsim0` plugged and unplugged 48 times: each time each
+/// has a number of its own, none another's, and no number is given
+/// twice (two interfaces with one number take each other's frames).
+fn interfaceNumbersOwn() bool {
+    const kernel = root.kernel;
+    var last: u32 = 0;
+    for (0..48) |_| {
+        const idx = kernel.wlan.plugVirtual() orelse return false;
+        const wlan0 = kernel.wireless.firstInterface(idx);
+        const ok = kernel.hwsim.plugMonitor(.{ 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 }, 2412);
+        const hwsim0 = kernel.hwsim.monitorIndex();
+        if (ok) kernel.hwsim.unplugMonitor();
+        _ = kernel.wlan.unplug();
+        if (!ok or wlan0 == hwsim0 or wlan0 <= last or hwsim0 <= wlan0) {
+            report("interface numbers: wlan0", wlan0);
+            report("interface numbers: hwsim0", hwsim0);
+            return false;
+        }
+        last = hwsim0;
+    }
+    return true;
+}
+
+/// One run of `/test/wifi_join` with `mode`: whether it passed.
+fn joinOnce(comptime mode: []const u8) bool {
+    _ = root.kernel.wlan.plugVirtual() orelse return false;
+    if (!root.kernel.hwsim.plugMonitor(.{ 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 }, 2412)) {
+        _ = root.kernel.wlan.unplug();
+        return false;
+    }
+    const code = helpers.runProgramArgs("/test/wifi_join", &.{ "wifi_join", mode }, &.{});
+    root.kernel.hwsim.unplugMonitor();
+    const gone = root.kernel.wlan.unplug();
+    if (code != 0) report("/test/wifi_join " ++ mode ++ " failed check", code orelse 999);
+    return code == 0 and gone;
+}
+
+/// Packet sockets and an interface beside the stack's from ring 3
+/// (`/test/packet`), on `test0`, which answers every frame sent through
+/// it: the interface through `ioctl` and route netlink, brought up;
+/// frames sent and taken by raw and datagram sockets. The interface
+/// comes before and goes after; the memory is given back.
+fn packetProgram() TestError!void {
+    // (A warm-up first: the heap may grow.)
+    try check(link_cases.plugIn());
+    _ = helpers.runProgram("/test/packet");
+    _ = link_cases.unplug();
+    const memory = helpers.footprint();
+    const sent = link_cases.sent.load(.acquire);
+    try check(link_cases.plugIn());
+    const code = helpers.runProgram("/test/packet") orelse return error.Failed;
+    if (code != 0) report("/test/packet failed check", code);
+    const was_up = link_cases.unplug();
+    try check(code == 0);
+    try check(was_up);
+    try check(link_cases.sent.load(.acquire) == sent + 3);
     try expectFootprint(memory);
 }
 
@@ -1600,7 +1699,43 @@ fn parentDeathSignal() TestError!void {
     if (code != 0) report("/test/pdeathsig failed check", code);
     try check(code == 0);
     try check(helpers.runPair("/test/pdeathsig"));
+    try check(orphanGetsDeathSignal());
     try expectFootprint(memory);
+}
+
+/// `/test/pdeathsig orphan`: a process with no parent (started here)
+/// ends after its child asked for `SIGKILL`; the child, which goes to
+/// nobody, must get it and be gone. One still there after two seconds
+/// did not get it: killed here, so that it is not left running.
+fn orphanGetsDeathSignal() bool {
+    const proc = root.kernel.process;
+    const p = proc.spawnPath("/test/pdeathsig", .{ .argv = &.{ "pdeathsig", "orphan" } }) catch return false;
+    const first = p.pid;
+    const code = helpers.waitUntilGone(p);
+    if (code != 0) report("/test/pdeathsig orphan failed check", code);
+    const deadline = helpers.nanos() + 2 * std.time.ns_per_s;
+    while (true) {
+        const left = leftChild(first) orelse return code == 0;
+        if (helpers.nanos() >= deadline) {
+            report("pdeathsig: the orphan's child lives on, pid", left);
+            _ = proc.signalPid(left, 9);
+            return false;
+        }
+        root.kernel.thread.yield();
+    }
+}
+
+/// A live process of `/test/pdeathsig` with an ID above `after`.
+fn leftChild(after: u64) ?u64 {
+    const proc = root.kernel.process;
+    var pid = after;
+    while (proc.pidAfter(pid)) |next| : (pid = next) {
+        const held = proc.tree_lock.acquire();
+        defer proc.tree_lock.release(held);
+        const q = proc.byPidLocked(next) orelse continue;
+        if (q.exit_code == null and std.mem.endsWith(u8, q.name, "pdeathsig")) return next;
+    }
+    return null;
 }
 
 /// `PR_SET_CHILD_SUBREAPER` from ring 3: what a process leaves when it
@@ -2791,6 +2926,20 @@ fn bindMounts() TestError!void {
     try mountsGone(before);
     try check(vfs.dirs.count() == held_before);
     try expectFootprint(memory);
+    // Once more with the releaser not taking apart the mounts of the
+    // ended processes, as on a busy machine where it has not run yet: each
+    // mount that needs their room takes them apart itself.
+    const blockfs = root.kernel.fs.blockfs;
+    blockfs.releaserReaps(false);
+    const late = helpers.runProgram("/test/binds") orelse {
+        blockfs.releaserReaps(true);
+        return error.Failed;
+    };
+    blockfs.releaserReaps(true);
+    if (late != 0) report("/test/binds, its mounts left to take apart, failed check", late);
+    _ = vfs.reapGone();
+    try check(late == 0);
+    try mountsGone(before);
 }
 
 /// A mount table, a root, a working directory and a creation mask of one
@@ -6450,6 +6599,10 @@ fn runCases() noreturn {
         .{ .name = "the card's link down and up: told by interrupt, ARP forgotten, a datagram reported sent and lost, a TCP connection sending again at once and living on, the lease renewed", .func = networkLinkChange },
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "route netlink: links, addresses and routes dumped; errors; the address and default route taken away and set, sockets following; who may not (ring 3)", .func = netlinkProgram },
+        .{ .name = "nl80211: the family by name, the wiphy dump split, interfaces, a scan and its results, errors with extended ack (ring 3)", .func = nl80211Program },
+        .{ .name = "packet sockets: an interface beside the stack's through ioctl and route netlink, raw and datagram frames sent and answered (ring 3)", .func = packetProgram },
+        .{ .name = "Wi-Fi: WPA2 and WPA3 (SAE) networks joined on the virtual radio pair, keys, data, leaving; another passphrase turned down (ring 3)", .func = wifiJoinProgram },
+
         .{ .name = "the machine's interfaces seen by musl's and glibc's getifaddrs and if_nameindex", .func = interfacesSeen },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },
         .{ .name = "messages in pieces and several at once: sendmsg, recvmsg, sendmmsg, recvmmsg, FIONREAD, recvmmsg's timeout, MSG_TRUNC, IP_PKTINFO (ring 3)", .func = socketMessages },

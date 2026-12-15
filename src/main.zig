@@ -128,8 +128,13 @@ pub const kernel = struct {
         pub const netdev = @import("kernel/net/netdev.zig");
         pub const stack = @import("kernel/net/stack.zig");
         pub const packet = @import("kernel/net/packet.zig");
+        pub const links = @import("kernel/net/links.zig");
     };
     pub const netlink = @import("kernel/netlink.zig");
+    pub const wireless = @import("kernel/wireless.zig");
+    pub const wlan = @import("kernel/wlan.zig");
+    pub const hwsim = @import("kernel/net/hwsim.zig");
+    pub const wifi = @import("wifi");
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");
     pub const thread = @import("kernel/thread.zig");
@@ -186,6 +191,8 @@ pub const kernel = struct {
         /// myfs volumes mounted in the VFS (`myfsfs.zig`; myfs itself is
         /// the module `myfs`).
         pub const myfsfs = @import("kernel/fs/myfsfs.zig");
+        /// What the filesystems on block devices share once mounted.
+        pub const blockfs = @import("kernel/fs/blockfs.zig");
     };
 
     /// Input devices as Linux's evdev makes them (`/dev/input/event<n>`).

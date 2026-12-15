@@ -410,3 +410,53 @@ pub fn dataToEthernet(frame: []const u8) Error!Ethernet {
     const llc = parseLlcSnap(frame[h.len..]) orelse return error.Unsupported;
     return .{ .da = h.da(), .sa = h.sa(), .ethertype = llc.ethertype, .payload = llc.payload };
 }
+
+// The AP's side: what an access point sends (the test's access point,
+// a program on the virtual radio pair, uses these).
+
+/// A beacon (`subtype` Mgmt.beacon, to broadcast) or a probe response
+/// (Mgmt.probe_resp, to the station that asked) of BSS `bssid`.
+pub fn buildBeacon(buf: []u8, subtype: u4, da: Addr, bssid: Addr, seq: u12, timestamp: u64, interval: u16, capability: u16, ies: []const u8) Error![]u8 {
+    std.debug.assert(subtype == Mgmt.beacon or subtype == Mgmt.probe_resp);
+    var w: Writer = .{ .buf = buf };
+    try putHeader(&w, .make(.management, subtype, 0), da, bssid, bssid, seq);
+    try w.u64le(timestamp);
+    try w.u16le(interval);
+    try w.u16le(capability);
+    try w.put(ies);
+    return w.written();
+}
+
+/// An authentication frame from the AP `bssid` to station `da`.
+pub fn buildAuthReply(buf: []u8, da: Addr, bssid: Addr, seq: u12, alg: u16, transaction: u16, status: u16, rest: []const u8) Error![]u8 {
+    var w: Writer = .{ .buf = buf };
+    try putHeader(&w, .make(.management, Mgmt.auth, 0), da, bssid, bssid, seq);
+    try w.u16le(alg);
+    try w.u16le(transaction);
+    try w.u16le(status);
+    try w.put(rest);
+    return w.written();
+}
+
+/// An association response to station `da`: its status and, on success,
+/// its association id (sent with the two top bits set).
+pub fn buildAssocResp(buf: []u8, da: Addr, bssid: Addr, seq: u12, capability: u16, status: u16, aid: u14, ies: []const u8) Error![]u8 {
+    var w: Writer = .{ .buf = buf };
+    try putHeader(&w, .make(.management, Mgmt.assoc_resp, 0), da, bssid, bssid, seq);
+    try w.u16le(capability);
+    try w.u16le(status);
+    try w.u16le(@as(u16, aid) | 0xC000);
+    try w.put(ies);
+    return w.written();
+}
+
+/// A data frame from the AP to station `da` (From DS), from `sa` behind
+/// the AP, the payload behind an LLC/SNAP header naming `ethertype`.
+pub fn buildDataFromAp(buf: []u8, da: Addr, bssid: Addr, sa: Addr, seq: u12, ethertype: u16, payload: []const u8) Error![]u8 {
+    var w: Writer = .{ .buf = buf };
+    try putHeader(&w, .make(.data, DataSub.data, FC_FROM_DS), da, bssid, sa, seq);
+    try w.put(&snap_prefix);
+    try w.u16be(ethertype);
+    try w.put(payload);
+    return w.written();
+}

@@ -15,10 +15,11 @@
 //! padded to 4). Numbers are the machine's own order (x86-64: little
 //! endian), addresses in the network's.
 //!
-//! What there is to tell, MyOS's network as it is: two interfaces, the
-//! loopback one (`lo`, number 1, 127.0.0.1/8) and the card (`eth0`,
-//! number 2, when there is one) with at most one IPv4 address, its subnet
-//! and one gateway (the default route). So the routes are the subnet's,
+//! What there is to tell, MyOS's network as it is: the loopback interface
+//! (`lo`, number 1, 127.0.0.1/8), the card (`eth0`, number 2, when there
+//! is one) with at most one IPv4 address, its subnet and one gateway (the
+//! default route), and the interfaces beside the stack (`Config.others`:
+//! a Wi-Fi station's), which carry no address. So the routes are the subnet's,
 //! the default one, and the local ones the addresses make. A change is
 //! checked against that picture (`apply`) and gives a new one, or the
 //! error Linux gives for it; what the picture cannot hold (a second
@@ -63,6 +64,8 @@ pub const NLM_F_CAPPED: u16 = 0x100;
 
 pub const RTM_NEWLINK = 16;
 pub const RTM_GETLINK = 18;
+pub const RTM_SETLINK = 19;
+
 pub const RTM_NEWADDR = 20;
 pub const RTM_DELADDR = 21;
 pub const RTM_GETADDR = 22;
@@ -153,6 +156,9 @@ pub const GOODSIZE = 3776;
 
 pub const LOOPBACK_INDEX = 1;
 pub const CARD_INDEX = 2;
+/// Interfaces beside the stack's at the most (`net/links.zig`).
+pub const MAX_OTHERS = 4;
+pub const MAX_LINKS = 2 + MAX_OTHERS;
 
 // The picture of the network the answers are made from.
 
@@ -164,9 +170,29 @@ pub const Card = struct {
     mtu: u32 = 1500,
 };
 
+/// An interface beside the stack's (a Wi-Fi station's): its number, name
+/// and address, whether a program brought it up and whether its link is
+/// there.
+pub const Other = struct {
+    index: u32,
+    name: [16]u8 = @splat(0),
+    name_len: u8 = 0,
+    mac: [6]u8,
+    mtu: u32 = 1500,
+    up: bool = false,
+    carrier: bool = false,
+
+    pub fn nameOf(o: *const Other) []const u8 {
+        return o.name[0..o.name_len];
+    }
+};
+
 /// What the machine's network is set to: the picture every answer is
 /// made from, and what a change is applied to.
 pub const Config = struct {
+    /// The interfaces beside the stack's, in order of their numbers (the
+    /// caller's).
+    others: []const Other = &.{},
     /// The card, if there is one (`eth0`).
     card: ?Card = null,
     /// The card's address (host order; 0: none), its prefix length and
@@ -372,6 +398,9 @@ pub const Request = union(enum) {
     get_link: struct { index: u32, name: []const u8 },
     /// The route to `dst` (`ip route get`).
     get_route: struct { dst: u32 },
+    /// An interface brought up or down (`RTM_NEWLINK`, `RTM_SETLINK` with
+    /// `IFF_UP` in `ifi_change`, as `ip link set ... up`): for who may.
+    set_link: struct { index: u32, name: []const u8, up: bool },
     /// A change: only for who may (`EPERM` otherwise), and only what
     /// `apply` takes.
     change: Change,
@@ -437,6 +466,22 @@ pub fn classify(m: Message, strict: bool) Request {
 fn classifyChange(m: Message, family: u8) Request {
     const flags = m.header.flags;
     switch (m.header.type) {
+        RTM_NEWLINK, RTM_SETLINK => {
+            if (m.body.len < 16) return .{ .fail = E.INVAL };
+            const p = parse(m.body, 16) catch return .{ .fail = E.INVAL };
+            const index = std.mem.readInt(u32, m.body[4..8], .little);
+            const ifi_flags = std.mem.readInt(u32, m.body[8..12], .little);
+            const change = std.mem.readInt(u32, m.body[12..16], .little);
+            const name = p.get(IFLA_IFNAME) orelse "";
+            const cut = std.mem.indexOfScalar(u8, name, 0) orelse name.len;
+            // (Making an interface, and changing anything but whether it
+            // is up, is not here.)
+            if (flags & NLM_F_CREATE != 0 or change & ~IFF_UP != 0) return .unsupported_change;
+            if (change & IFF_UP == 0) return .unsupported_change;
+            if (index == 0 and cut == 0) return .{ .fail = E.INVAL };
+            return .{ .set_link = .{ .index = index, .name = name[0..cut], .up = ifi_flags & IFF_UP != 0 } };
+        },
+
         RTM_NEWADDR, RTM_DELADDR => {
             if (m.body.len < 8) return .{ .fail = E.INVAL };
             if (family != AF_INET) return .unsupported_change;
@@ -727,8 +772,36 @@ pub const Link = struct {
     operstate: u8,
 };
 
-/// The interfaces, in order of their numbers.
-pub fn links(cfg: Config, out: *[2]Link) []Link {
+/// The flags of an interface beside the stack's.
+pub fn otherFlags(o: *const Other) u32 {
+    var f: u32 = IFF_BROADCAST | IFF_MULTICAST;
+    if (o.up) f |= IFF_UP;
+    if (o.up and o.carrier) f |= IFF_RUNNING | IFF_LOWER_UP;
+    return f;
+}
+
+/// The interfaces, in order of their numbers. Their names are `cfg`'s.
+pub fn links(cfg: *const Config, out: *[MAX_LINKS]Link) []Link {
+    const n = stackLinks(cfg, out[0..2]);
+    var k: usize = n;
+    for (cfg.others[0..@min(cfg.others.len, MAX_OTHERS)]) |*o| {
+        out[k] = .{
+            .index = o.index,
+            .name = o.nameOf(),
+            .type = ARPHRD_ETHER,
+            .flags = otherFlags(o),
+            .mtu = o.mtu,
+            .mac = o.mac,
+            .broadcast = @splat(0xFF),
+            .operstate = if (o.up and o.carrier) IF_OPER_UP else IF_OPER_DOWN,
+        };
+        k += 1;
+    }
+    return out[0..k];
+}
+
+/// The loopback interface and the card: their number.
+fn stackLinks(cfg: *const Config, out: *[2]Link) usize {
     out[0] = .{
         .index = LOOPBACK_INDEX,
         .name = "lo",
@@ -740,7 +813,7 @@ pub fn links(cfg: Config, out: *[2]Link) []Link {
         // (Linux's loopback says it does not know.)
         .operstate = IF_OPER_UNKNOWN,
     };
-    const card = cfg.card orelse return out[0..1];
+    const card = cfg.card orelse return 1;
     out[1] = .{
         .index = CARD_INDEX,
         .name = "eth0",
@@ -751,7 +824,7 @@ pub fn links(cfg: Config, out: *[2]Link) []Link {
         .broadcast = @splat(0xFF),
         .operstate = if (card.carrier) IF_OPER_UP else IF_OPER_DOWN,
     };
-    return out[0..2];
+    return 2;
 }
 
 /// An `RTM_NEWLINK` message for `l` (in a dump: `NLM_F_MULTI`), as
@@ -942,11 +1015,11 @@ pub fn changes(before: Config, after: Config, buf: *[TOLD_BYTES]u8, out: *[TOLD_
         }
     }.f;
 
-    // The link.
+    // The card's link.
     var old_links: [2]Link = undefined;
     var new_links: [2]Link = undefined;
-    const lb = links(before, &old_links);
-    const la = links(after, &new_links);
+    const lb = old_links[0..stackLinks(&before, &old_links)];
+    const la = new_links[0..stackLinks(&after, &new_links)];
     if (la.len == 2) {
         const was: u32 = if (lb.len == 2) lb[1].flags else 0;
         if (lb.len != 2 or was != la[1].flags) add(&w, out, &n, RTMGRP_LINK, writeLinkChanged(&w, la[1], was ^ la[1].flags, 0, 0, 0));
@@ -999,8 +1072,8 @@ pub const Step = enum {
 pub fn dumpStep(d: Dump, cfg: Config, i: usize, w: *Writer, seq: u32, port: u32) Step {
     switch (d.kind) {
         .link => {
-            var all: [2]Link = undefined;
-            const list = links(cfg, &all);
+            var all: [MAX_LINKS]Link = undefined;
+            const list = links(&cfg, &all);
             if (i >= list.len) return .end;
             return if (writeLink(w, list[i], NLM_F_MULTI, seq, port)) .written else .no_room;
         },
@@ -1024,9 +1097,10 @@ pub fn dumpStep(d: Dump, cfg: Config, i: usize, w: *Writer, seq: u32, port: u32)
     }
 }
 
-/// The one link `get` names; null if there is none (`ENODEV`).
-pub fn findLink(cfg: Config, index: u32, name: []const u8) ?Link {
-    var all: [2]Link = undefined;
+/// The one link `get` names; null if there is none (`ENODEV`). Its name
+/// is `cfg`'s.
+pub fn findLink(cfg: *const Config, index: u32, name: []const u8) ?Link {
+    var all: [MAX_LINKS]Link = undefined;
     for (links(cfg, &all)) |l| {
         if (index != 0 and l.index != index) continue;
         if (name.len != 0 and !std.mem.eql(u8, name, l.name)) continue;
@@ -1051,6 +1125,36 @@ pub const SIOCGIFTXQLEN = 0x8942;
 /// `sizeof(struct ifreq)`: a name of 16 bytes and a union of 24.
 pub const IFREQ = 40;
 
+/// Setting an interface's flags (`dev_change_flags`): only `IFF_UP` is
+/// looked at.
+pub const SIOCSIFFLAGS = 0x8914;
+
+/// What bringing an interface up or down comes to.
+pub const SetUp = union(enum) {
+    /// Nothing to do: it is as asked already.
+    done,
+    /// An interface beside the stack's, to be brought up or down.
+    other: struct { index: u32, up: bool },
+    /// An `E` number: `ENODEV` for none, `EOPNOTSUPP` for the loopback or
+    /// the card taken down (the stack keeps them up).
+    err: u16,
+};
+
+/// The interface numbered `index` (0: the one named `name`) up or down.
+pub fn setUp(cfg: *const Config, index: u32, name: []const u8, up: bool) SetUp {
+    const l = findLink(cfg, index, name) orelse return .{ .err = E.NODEV };
+    if (l.index == LOOPBACK_INDEX or l.index == CARD_INDEX) return if (up) .done else .{ .err = E.OPNOTSUPP };
+    return .{ .other = .{ .index = l.index, .up = up } };
+}
+
+/// `SIOCSIFFLAGS` in `r` (a `struct ifreq`: the name, then the flags).
+pub fn setFlags(r: *const [IFREQ]u8, cfg: *const Config) SetUp {
+    const cut = std.mem.indexOfScalar(u8, r[0..16], 0) orelse 16;
+    if (cut == 0) return .{ .err = E.NODEV };
+    const flags = std.mem.readInt(u16, r[16..18], .little);
+    return setUp(cfg, 0, r[0..cut], flags & IFF_UP != 0);
+}
+
 /// Whether `request` is one of the questions `ifreq` answers.
 pub fn isIfreq(request: u64) bool {
     return switch (request) {
@@ -1063,8 +1167,8 @@ pub fn isIfreq(request: u64) bool {
 /// `dev_ifsioc_locked` does: the interface named in it (by number for
 /// `SIOCGIFNAME`). 0, or an `E` number: `ENODEV` for none,
 /// `EADDRNOTAVAIL` for an address it does not have.
-pub fn ifreq(request: u64, r: *[IFREQ]u8, cfg: Config) u16 {
-    var all: [2]Link = undefined;
+pub fn ifreq(request: u64, r: *[IFREQ]u8, cfg: *const Config) u16 {
+    var all: [MAX_LINKS]Link = undefined;
     const list = links(cfg, &all);
     const l: Link = blk: {
         if (request == SIOCGIFNAME) {
@@ -1093,7 +1197,7 @@ pub fn ifreq(request: u64, r: *[IFREQ]u8, cfg: Config) u16 {
         },
         SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR => {
             var addrs_: [2]Addr = undefined;
-            const a = for (addrs(cfg, &addrs_)) |one| {
+            const a = for (addrs(cfg.*, &addrs_)) |one| {
                 if (one.index == l.index) break one;
             } else return E.ADDRNOTAVAIL;
             const v: u32 = switch (request) {

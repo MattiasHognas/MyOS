@@ -100,6 +100,9 @@ pub fn main() noreturn {
         }) == 0, 11);
         const ok = socket(abi.SOCK.STREAM);
         expect(connect(ok, LOOPBACK, open_port) == 0, 12);
+        // Frames as they are would reach any address: no packet socket.
+        expect(lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.RAW, 0) == lib.err(.ACCES), 32);
+        expect(lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.DGRAM, 0) == lib.err(.ACCES), 33);
         // Not allowed: said at once, and not by the network (there is a
         // listener there, and elsewhere there is nobody to refuse).
         const no = socket(abi.SOCK.STREAM);
@@ -152,6 +155,9 @@ pub fn main() noreturn {
     expect(lib.read(before_peer, &buf) == 5 and std.mem.eql(u8, buf[0..5], "still"), 41);
     const s = socket(abi.SOCK.STREAM);
     expect(connect(s, LOOPBACK, closed_port) == 0, 42);
+    const pk = lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.RAW, 0);
+    expect(!lib.isError(pk), 43);
+    _ = lib.close(pk);
 
     // Sockets that carry what may be done with them (`myos_socket_net`):
     // made here, where everything is allowed, narrowed to the one port,

@@ -620,8 +620,11 @@ pub const E = enum(u16) {
     ADDRINUSE = 98,
     /// The address is not one of this machine's.
     ADDRNOTAVAIL = 99,
+    /// The interface is down.
+    NETDOWN = 100,
     /// No way to that network.
     NETUNREACH = 101,
+
     /// The peer reset the connection.
     CONNRESET = 104,
     /// No buffer room for it (a control message longer than one may be).
@@ -1687,6 +1690,8 @@ pub const NETLINK = struct {
     pub const ROUTE = 0;
     /// Devices coming and going (`uevent`s), and udev's own messages.
     pub const KOBJECT_UEVENT = 15;
+    /// Generic netlink: families found by name (`nl80211`).
+    pub const GENERIC = 16;
     pub const ADD_MEMBERSHIP = 1;
     pub const DROP_MEMBERSHIP = 2;
     pub const NO_ENOBUFS = 5;
@@ -1703,6 +1708,32 @@ pub const SockaddrNl = extern struct {
     pid: u32 = 0,
     groups: u32 = 0,
 };
+
+/// `struct sockaddr_ll`: a packet socket's address (`AF_PACKET`): the
+/// protocol (an EtherType, big-endian), the interface's number, its
+/// hardware type, what kind of packet it was, and the hardware address.
+pub const SockaddrLl = extern struct {
+    family: u16 = AF.PACKET,
+    protocol: u16 = 0,
+    ifindex: i32 = 0,
+    hatype: u16 = 0,
+    pkttype: u8 = 0,
+    halen: u8 = 0,
+    addr: [8]u8 = @splat(0),
+};
+
+/// Packet sockets: the protocols that are not one EtherType, and the
+/// kinds of packet `sll_pkttype` tells.
+pub const ETH_P_ALL = 0x0003;
+pub const PACKET = struct {
+    pub const HOST = 0;
+    pub const BROADCAST = 1;
+    pub const MULTICAST = 2;
+    pub const OTHERHOST = 3;
+    pub const OUTGOING = 4;
+};
+/// `ARPHRD_ETHER`: an Ethernet interface's hardware type.
+pub const ARPHRD_ETHER = 1;
 
 /// Socket options of `SOL_SOCKET`.
 pub const SO = struct {

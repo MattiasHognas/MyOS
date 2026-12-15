@@ -34,6 +34,7 @@ const readiness = @import("readiness.zig");
 const stack = @import("net/stack.zig");
 const kunix = @import("unix.zig");
 const knetlink = @import("netlink.zig");
+const kpacket = @import("packet_socket.zig");
 const netgrant = @import("netgrant.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const packet = @import("net/packet.zig");
@@ -87,6 +88,8 @@ pub const Socket = struct {
     unix: ?*kunix.Unix = null,
     /// For a netlink socket: the socket itself (`netlink.zig`).
     netlink: ?*knetlink.Netlink = null,
+    /// For a packet socket: the socket itself (`packet_socket.zig`).
+    packet: ?*kpacket.Packet = null,
     /// What may still be done with it (where it may connect, send and
     /// bind), if it carries that itself (`narrowGrant`); null: what the
     /// process doing it may (`netgrant.zig`). Replaced only by a narrower
@@ -204,9 +207,20 @@ pub fn wrapNetlink(n: *knetlink.Netlink) error{OutOfMemory}!*Socket {
     return s;
 }
 
+/// A packet socket around `p` (which it owns from here on).
+pub fn wrapPacket(p: *kpacket.Packet) error{OutOfMemory}!*Socket {
+    const s = create() catch {
+        kpacket.destroy(p);
+        return error.OutOfMemory;
+    };
+    s.packet = p;
+    return s;
+}
+
 /// What `poll` and `epoll` wait on for `s`, and its edges so far.
 pub fn sourceOf(s: *Socket) *readiness.Source {
     if (s.netlink) |n| return &n.source;
+    if (s.packet) |p| return &p.source;
     return if (s.unix) |u| &u.source else &s.source;
 }
 
@@ -214,6 +228,7 @@ pub fn sourceOf(s: *Socket) *readiness.Source {
 pub fn versionOf(s: *Socket) struct { in: u64, out: u64 } {
     if (s.unix) |u| return .{ .in = u.in_version.load(.monotonic), .out = u.out_version.load(.monotonic) };
     if (s.netlink) |n| return .{ .in = n.in_version.load(.monotonic), .out = n.out_version.load(.monotonic) };
+    if (s.packet) |p| return .{ .in = p.in_version.load(.monotonic), .out = p.out_version.load(.monotonic) };
     return .{ .in = s.in_version.load(.monotonic), .out = s.out_version.load(.monotonic) };
 }
 
@@ -259,6 +274,8 @@ pub fn destroy(s: *Socket) void {
     if (s.unix) |u| kunix.destroy(u);
     if (s.netlink) |n| knetlink.destroy(n);
     s.netlink = null;
+    if (s.packet) |p| kpacket.destroy(p);
+    s.packet = null;
     s.unix = null;
     s.conn = null;
     s.listener = null;
@@ -273,7 +290,7 @@ pub fn destroy(s: *Socket) void {
 /// wait: Linux's `inet_release` does not look at `O_NONBLOCK`.
 pub fn lingerBeforeClose(s: *Socket) void {
     if (!s.linger_on or s.linger_s == 0) return;
-    if (s.unix != null or s.udp != null or s.netlink != null) return;
+    if (s.unix != null or s.udp != null or s.netlink != null or s.packet != null) return;
     settle(s);
     if (s.state.load(.acquire) != .connected) return;
     const cn = s.conn orelse return;
@@ -763,7 +780,7 @@ pub fn peerName(s: *Socket) ?Name {
 /// failure (a reset, a timeout; Unix: the peer closed with bytes unread):
 /// told once.
 pub fn takeError(s: *Socket) u16 {
-    if (s.netlink != null) return 0;
+    if (s.netlink != null or s.packet != null) return 0;
     if (s.unix) |u| return if (kunix.takeError(u)) @backingInt(E.CONNRESET) else 0;
     if (s.udp) |u| return if (stack.udpPendingError(u, true)) @backingInt(E.CONNREFUSED) else 0;
     settle(s);
@@ -848,6 +865,8 @@ pub const Ready = struct {
 /// of a stream what has come, of a datagram socket the next datagram's.
 pub fn pending(s: *Socket) usize {
     if (s.netlink) |n| return knetlink.pending(n);
+    if (s.packet) |p| return kpacket.pending(p);
+
     if (s.unix) |u| return kunix.readableBytes(u);
     if (s.udp) |u| return stack.udpPending(u);
     settle(s);
@@ -862,6 +881,7 @@ pub fn pending(s: *Socket) usize {
 /// so is a TCP socket that is not connected; `POLLERR` while there is an
 /// error no call has told yet.
 pub fn ready(s: *Socket) Ready {
+    if (s.packet) |p| return .{ .in = kpacket.readable(p), .out = true };
     if (s.netlink) |n| {
         const r = knetlink.ready(n);
         return .{ .in = r.in, .out = true, .err = r.err };

@@ -179,9 +179,25 @@ pub const Gtk = struct {
     }
 };
 
+/// The integrity group key of protected management frames (clause
+/// 12.7.2, the IGTK KDE): its key id (4 or 5), its packet number to
+/// start from (IPN, as the frame carries it, least significant octet
+/// first) and the key.
+pub const Igtk = struct {
+    id: u16,
+    ipn: [6]u8,
+    key: [32]u8,
+    len: usize,
+
+    pub fn bytes(g: *const Igtk) []const u8 {
+        return g.key[0..g.len];
+    }
+};
+
 pub const KeyData = struct {
     rsn: ?[]const u8 = null,
     gtk: ?Gtk = null,
+    igtk: ?Igtk = null,
     pmkid: ?[16]u8 = null,
 };
 
@@ -215,6 +231,14 @@ pub fn parseKeyData(data: []const u8) Error!KeyData {
                     if (kde.len != 16) return error.BadKeyData;
                     kd.pmkid = kde[0..16].*;
                 },
+                KDE_IGTK => {
+                    if (kde.len != 8 + 16 and kde.len != 8 + 32) return error.BadKeyData;
+                    const key_id = std.mem.readInt(u16, kde[0..2], .little);
+                    if (key_id != 4 and key_id != 5) return error.BadKeyData;
+                    var g: Igtk = .{ .id = key_id, .ipn = kde[2..8].*, .key = @splat(0), .len = kde.len - 8 };
+                    @memcpy(g.key[0..g.len], kde[8..]);
+                    kd.igtk = g;
+                },
                 else => {},
             }
         }
@@ -234,6 +258,20 @@ pub fn putGtkKde(buf: []u8, g: *const Gtk) Error![]u8 {
     buf[6] = @as(u8, g.id) | (if (g.tx) @as(u8, 0x04) else 0);
     buf[7] = 0;
     @memcpy(buf[8..][0..g.len], g.bytes());
+    return buf[0..len];
+}
+
+/// Writes an IGTK KDE.
+pub fn putIgtkKde(buf: []u8, g: *const Igtk) Error![]u8 {
+    const len = 2 + 4 + 8 + g.len;
+    if (buf.len < len) return error.NoSpace;
+    buf[0] = 0xDD;
+    buf[1] = @intCast(4 + 8 + g.len);
+    std.mem.writeInt(u24, buf[2..5], ie.OUI_IEEE, .big);
+    buf[5] = KDE_IGTK;
+    std.mem.writeInt(u16, buf[6..8], g.id, .little);
+    buf[8..14].* = g.ipn;
+    @memcpy(buf[14..][0..g.len], g.bytes());
     return buf[0..len];
 }
 
@@ -261,6 +299,8 @@ pub const Install = struct {
     gtk: ?Gtk = null,
     /// The group key's receive sequence counter, from the frame.
     gtk_rsc: [8]u8 = @splat(0),
+    /// The integrity group key, where management frames are protected.
+    igtk: ?Igtk = null,
 };
 
 pub const Step = struct {
@@ -358,7 +398,7 @@ pub const Supplicant = struct {
         });
         try sign(s.akm, &s.ptk.kck, f);
         if (again) return .{ .reply = f };
-        return .{ .reply = f, .install = .{ .ptk = s.ptk, .gtk = kd.gtk, .gtk_rsc = k.rsc } };
+        return .{ .reply = f, .install = .{ .ptk = s.ptk, .gtk = kd.gtk, .gtk_rsc = k.rsc, .igtk = kd.igtk } };
     }
 
     fn groupMessage1(s: *Supplicant, k: *const Key) Error!Step {
@@ -386,5 +426,111 @@ pub const Supplicant = struct {
         const out = plain[0 .. k.data.len - 8];
         kdf.aesUnwrap(16, &s.ptk.kek, k.data, out) catch return error.BadKeyData;
         return parseKeyData(out);
+    }
+};
+
+// The authenticator.
+
+/// What the authenticator's side of a handshake gives back.
+pub const AuthStep = struct {
+    /// The next frame to send, if any.
+    reply: ?[]const u8 = null,
+    /// The pairwise key, once the fourth message is taken.
+    ptk: ?kdf.Ptk = null,
+};
+
+/// The AP's side of the 4-way handshake with one station (clause
+/// 12.7.6): the first message, then the third once the second's MIC
+/// shows the station has the same PMK, then the keys once the fourth
+/// comes. The ANonce is the caller's, from a random source. Frames that
+/// fail a check change nothing; a second message with a wrong MIC is
+/// `error.BadMic` (the wrong passphrase).
+pub const Authenticator = struct {
+    akm: ie.Suite,
+    pairwise: ie.Suite,
+    pmk: [32]u8,
+    aa: [6]u8,
+    spa: [6]u8,
+    anonce: [32]u8,
+    /// The RSN element of the AP's beacons, and the one the station sent
+    /// in its association request.
+    own_rsn: []const u8,
+    sta_rsn: []const u8,
+    gtk: Gtk,
+    gtk_rsc: [8]u8 = @splat(0),
+    igtk: ?Igtk = null,
+
+    state: enum { start, wait_msg2, wait_msg4, done } = .start,
+    replay: u64 = 0,
+    ptk: kdf.Ptk = undefined,
+    out: [max_frame]u8 = undefined,
+
+    /// The first message (again, if it was lost: with a new replay
+    /// counter).
+    pub fn start(a: *Authenticator) Error![]const u8 {
+        if (a.state == .wait_msg4 or a.state == .done) return error.Unexpected;
+        const ver = try descriptorVersion(a.akm);
+        a.replay += 1;
+        a.state = .wait_msg2;
+        return build(&a.out, .{
+            .info = ver | KI_PAIRWISE | KI_ACK,
+            .key_len = @intCast(kdf.tkLen(a.pairwise) orelse return error.UnsupportedSuite),
+            .replay = a.replay,
+            .nonce = a.anonce,
+        });
+    }
+
+    pub fn receive(a: *Authenticator, f: []const u8) Error!AuthStep {
+        const k = try parse(f);
+        const ver = try descriptorVersion(a.akm);
+        if (k.info & KI_VERSION_MASK != ver) return error.BadDescriptor;
+        if (!k.has(KI_PAIRWISE) or !k.has(KI_MIC) or k.has(KI_ACK) or k.has(KI_REQUEST) or k.has(KI_ERROR)) return error.Unexpected;
+        if (k.replay != a.replay) return error.Replay;
+        return switch (a.state) {
+            .wait_msg2 => a.message2(&k),
+            .wait_msg4 => a.message4(&k),
+            else => error.Unexpected,
+        };
+    }
+
+    fn message2(a: *Authenticator, k: *const Key) Error!AuthStep {
+        if (k.has(KI_SECURE)) return error.Unexpected;
+        const ptk = try kdf.derivePtk(a.akm, a.pairwise, &a.pmk, a.aa, a.spa, a.anonce, k.nonce);
+        try verify(a.akm, &ptk.kck, k);
+        if (!std.mem.eql(u8, k.data, a.sta_rsn)) return error.RsnMismatch;
+        a.ptk = ptk;
+        // The key data: the AP's RSN element, the group key and the
+        // integrity group key, padded and wrapped.
+        var plain: [224]u8 = undefined;
+        defer crypto.secureZero(u8, &plain);
+        if (a.own_rsn.len > 64) return error.NoSpace;
+        var len: usize = 0;
+        @memcpy(plain[0..a.own_rsn.len], a.own_rsn);
+        len += a.own_rsn.len;
+        len += (try putGtkKde(plain[len..], &a.gtk)).len;
+        if (a.igtk) |*g| len += (try putIgtkKde(plain[len..], g)).len;
+        len = try padKeyData(&plain, len);
+        var wrapped: [232]u8 = undefined;
+        kdf.aesWrap(16, &a.ptk.kek, plain[0..len], wrapped[0 .. len + 8]) catch return error.BadKeyData;
+        const ver = try descriptorVersion(a.akm);
+        a.replay += 1;
+        const f = try build(&a.out, .{
+            .info = ver | KI_PAIRWISE | KI_INSTALL | KI_ACK | KI_MIC | KI_SECURE | KI_ENCRYPTED,
+            .key_len = @intCast(a.ptk.tk_len),
+            .replay = a.replay,
+            .nonce = a.anonce,
+            .rsc = a.gtk_rsc,
+            .data = wrapped[0 .. len + 8],
+        });
+        try sign(a.akm, &a.ptk.kck, f);
+        a.state = .wait_msg4;
+        return .{ .reply = f };
+    }
+
+    fn message4(a: *Authenticator, k: *const Key) Error!AuthStep {
+        if (!k.has(KI_SECURE)) return error.Unexpected;
+        try verify(a.akm, &a.ptk.kck, k);
+        a.state = .done;
+        return .{ .ptk = a.ptk };
     }
 };

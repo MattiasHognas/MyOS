@@ -2212,6 +2212,36 @@ without the system D-Bus, which is not planned. Both need generic
 netlink with `nl80211`, which MyOS builds either way
 ([research](research.md#wi-fi)).
 
+### Wi-Fi's station layer is in the kernel
+
+What Linux's mac80211 does for a station (joining, keys, the data
+path with CCMP and GCMP, the control port) is in the kernel
+(`src/kernel/net/station.zig`, `wlan.zig`), behind `nl80211` as Linux
+has it, and not in the card's driver process. Every program's Wi-Fi
+data passes through it, and the network device it gives is the
+kernel's, as the IP stack is; a card's driver process is to hand it
+802.11 frames as they are, as the virtual radio pair does now
+([Devices and drivers](#every-driver-is-to-be-a-process)). The
+supplicant's work (SAE, the 4-way handshake) stays in the supplicant,
+as with mac80211.
+
+Its AES is its own (`src/net/wifi/aes.zig`), not std.crypto's:
+std.crypto's software AES, CCM and GCM keep wide batches on the stack,
+4 to 17 KiB a frame in a Debug kernel, over the kernel's 16 KiB stack
+and its frame limit. Its own is constant-time: no table indexed by a
+key or by data (a table's cache lines tell them; Linux's
+`lib/crypto/aes.c` only makes that harder by reading the whole table),
+the S-box computed for a block's 16 octets at once by Boyar and
+Peralta's circuit of logic gates (bitsliced, as BearSSL's `aes_ct`),
+GHASH multiplied with masks; every frame a few hundred bytes. It is
+checked against FIPS 197's, RFC 3610's and the GCM specification's
+vectors, IEEE 802.11's CCMP and GCMP MPDUs, and std.crypto on random
+inputs. AES-NI would be faster, but the kernel keeps no vector state of
+its own: using it means saving and restoring a thread's around every
+use, as Linux's `kernel_fpu_begin` does, and measuring that; it comes
+when Wi-Fi's speed asks for it.
+
+
 ## The display and the desktop
 
 ### The desktop, as decided 2026-12-01

@@ -5,7 +5,9 @@
 //! This process (A) adopts what its descendants leave
 //! (`PR_SET_CHILD_SUBREAPER`), so it can collect C: its child B starts C,
 //! C asks for `SIGTERM` and says so, B ends, and C must end by `SIGTERM`.
-//! Exits with 0, or with the number of the first failing check.
+//! With the argument `orphan`, what a child of a process without a
+//! parent gets (`orphan`). Exits with 0, or with the number of the first
+//! failing check.
 
 const lib = @import("lib");
 pub const panic = lib.panic;
@@ -45,7 +47,28 @@ fn sleepMs(ms: u64) void {
     _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
 }
 
+/// `orphan`: this process, which has no parent (the kernel's test
+/// started it), starts C, which asks for `SIGKILL` and then waits
+/// forever; this one ends once C has asked. The kernel's test looks for
+/// C to be gone.
+fn orphan() noreturn {
+    var pfd: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe2, @intFromPtr(&pfd), 0, 0) == 0, 30);
+    const c = fork();
+    expect(!lib.isError(c), 31);
+    if (c == 0) {
+        if (prctl(PR.SET_PDEATHSIG, 9) != 0) lib.exit(1);
+        _ = lib.syscall(Sys.write, @intCast(pfd[1]), @intFromPtr("c"), 1);
+        while (true) sleepMs(1000);
+    }
+    var b: [1]u8 = undefined;
+    expect(lib.read(@intCast(pfd[0]), &b) == 1, 32);
+    lib.exit(0);
+}
+
 pub fn main() noreturn {
+    const args = lib.argv();
+    if (args.len == 2 and args[1][0] == 'o') orphan();
     expect(deathSignal() == 0, 1);
     expect(prctl(PR.GET_PDEATHSIG, 8) == lib.err(.FAULT), 2);
     expect(prctl(PR.SET_PDEATHSIG, 65) == lib.err(.INVAL), 3);

@@ -10,6 +10,7 @@ const testing = std.testing;
 const expect = testing.expect;
 const expectEqual = testing.expectEqual;
 const expectEqualSlices = testing.expectEqualSlices;
+const expectEqualStrings = testing.expectEqualStrings;
 
 fn ip(a: u8, b: u8, c: u8, d: u8) u32 {
     return @as(u32, a) << 24 | @as(u32, b) << 16 | @as(u32, c) << 8 | d;
@@ -82,8 +83,8 @@ test "musl's, glibc's and Go's dump requests" {
 test "a link, byte for byte" {
     var out: [512]u8 = undefined;
     var w: rt.Writer = .{ .buf = &out };
-    var links: [2]rt.Link = undefined;
-    const list = rt.links(qemu, &links);
+    var links: [rt.MAX_LINKS]rt.Link = undefined;
+    const list = rt.links(&qemu, &links);
     try expectEqual(@as(usize, 2), list.len);
     try expect(rt.writeLink(&w, list[0], rt.NLM_F_MULTI, 1, 0x1234));
     const lo = [_]u8{
@@ -112,11 +113,11 @@ test "a link, byte for byte" {
     // No cable: not running, and down.
     var unplugged = qemu;
     unplugged.card.?.carrier = false;
-    const l = rt.links(unplugged, &links)[1];
+    const l = rt.links(&unplugged, &links)[1];
     try expectEqual(rt.IFF_UP | rt.IFF_BROADCAST | rt.IFF_MULTICAST, l.flags);
     try expectEqual(@as(u8, rt.IF_OPER_DOWN), l.operstate);
     // No card: the loopback interface alone.
-    try expectEqual(@as(usize, 1), rt.links(.{}, &links).len);
+    try expectEqual(@as(usize, 1), rt.links(&rt.Config{}, &links).len);
 }
 
 test "an address, byte for byte, and one from DHCP" {
@@ -307,9 +308,9 @@ test "what is asked: not requests, unknown types, questions there are no answers
     @memcpy(body[16..24], &[_]u8{ 7, 0, rt.IFLA_IFNAME, 0, 'l', 'o', 0, 0 });
     const by_name = rt.classify(only(request(&buf, rt.RTM_GETLINK, rt.NLM_F_REQUEST, 1, &body)), false).get_link;
     try expectEqualSlices(u8, "lo", by_name.name);
-    try expectEqual(@as(u32, 1), rt.findLink(qemu, 0, by_name.name).?.index);
-    try expect(rt.findLink(qemu, 3, "") == null);
-    try expect(rt.findLink(qemu, 0, "wlan0") == null);
+    try expectEqual(@as(u32, 1), rt.findLink(&qemu, 0, by_name.name).?.index);
+    try expect(rt.findLink(&qemu, 3, "") == null);
+    try expect(rt.findLink(&qemu, 0, "wlan0") == null);
     try expectEqual(@as(u16, rt.E.INVAL), rt.classify(only(request(&buf, rt.RTM_GETLINK, rt.NLM_F_REQUEST, 1, body[0..16])), false).fail); // neither
     try expectEqual(@as(u16, rt.E.INVAL), rt.classify(only(request(&buf, rt.RTM_GETLINK, rt.NLM_F_REQUEST, 1, body[0..8])), false).fail); // short
 }
@@ -530,7 +531,8 @@ test "mutated requests never read or write past their buffers" {
                     };
                     try expect(w.len <= small);
                 },
-                .get_link => |g| _ = rt.findLink(cfg, g.index, g.name),
+                .get_link => |g| _ = rt.findLink(&cfg, g.index, g.name),
+                .set_link => |l| _ = rt.setUp(&cfg, l.index, l.name, l.up),
                 .get_route => |g| _ = rt.lookup(cfg, g.dst),
                 .fail => |e| try expect(e != 0),
                 .skip, .unsupported_change => {},
@@ -548,28 +550,28 @@ test "mutated requests never read or write past their buffers" {
 test "interfaces through ioctl: numbers, names, flags, addresses" {
     var r: [rt.IFREQ]u8 = @splat(0);
     @memcpy(r[0..4], "eth0");
-    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFINDEX, &r, qemu));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFINDEX, &r, &qemu));
     try expectEqual(@as(u32, 2), std.mem.readInt(u32, r[16..20], .little));
-    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFADDR, &r, qemu));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFADDR, &r, &qemu));
     try expectEqualSlices(u8, &.{ 2, 0, 0, 0, 10, 0, 2, 15 }, r[16..24]);
-    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFNETMASK, &r, qemu));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFNETMASK, &r, &qemu));
     try expectEqualSlices(u8, &.{ 255, 255, 255, 0 }, r[20..24]);
-    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFHWADDR, &r, qemu));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFHWADDR, &r, &qemu));
     try expectEqualSlices(u8, &(.{ 1, 0 } ++ MAC), r[16..24]);
-    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFMTU, &r, qemu));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFMTU, &r, &qemu));
     try expectEqual(@as(u32, 1500), std.mem.readInt(u32, r[16..20], .little));
-    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFFLAGS, &r, qemu));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFFLAGS, &r, &qemu));
     try expectEqual(@as(u16, 0x1043), std.mem.readInt(u16, r[16..18], .little));
-    try expectEqual(@as(u16, rt.E.ADDRNOTAVAIL), rt.ifreq(rt.SIOCGIFADDR, &r, .{ .card = .{ .mac = MAC } }));
+    try expectEqual(@as(u16, rt.E.ADDRNOTAVAIL), rt.ifreq(rt.SIOCGIFADDR, &r, &rt.Config{ .card = .{ .mac = MAC } }));
     // By number: the name; none: ENODEV, as for a name there is none of.
     @memset(&r, 0xAA);
     std.mem.writeInt(u32, r[16..20], 1, .little);
-    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFNAME, &r, qemu));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFNAME, &r, &qemu));
     try expectEqualSlices(u8, "lo\x00\x00", r[0..4]);
     std.mem.writeInt(u32, r[16..20], 3, .little);
-    try expectEqual(@as(u16, rt.E.NODEV), rt.ifreq(rt.SIOCGIFNAME, &r, qemu));
+    try expectEqual(@as(u16, rt.E.NODEV), rt.ifreq(rt.SIOCGIFNAME, &r, &qemu));
     @memset(&r, 'x'); // a name with no NUL in its 16 bytes
-    try expectEqual(@as(u16, rt.E.NODEV), rt.ifreq(rt.SIOCGIFINDEX, &r, qemu));
+    try expectEqual(@as(u16, rt.E.NODEV), rt.ifreq(rt.SIOCGIFINDEX, &r, &qemu));
     try expect(rt.isIfreq(rt.SIOCGIFINDEX) and !rt.isIfreq(0x5421));
 }
 
@@ -640,4 +642,72 @@ test "a change told: nothing for none; the link down and up; an address replaced
     try expectEqual(@as(usize, 1 + 3), told.len);
     try expectEqual(rt.RTM_DELADDR, toldKind(told[0]));
     for (told[1..]) |t| try expectEqual(rt.RTM_DELROUTE, toldKind(t));
+}
+
+/// The picture with a Wi-Fi station's interface beside the card (its
+/// storage `store`).
+fn withWlan(store: *[1]rt.Other, up: bool, carrier: bool) rt.Config {
+    var c = qemu;
+    store[0] = .{ .index = 3, .mac = .{ 0x02, 0x4d, 0x79, 0x4f, 0x53, 0x00 }, .up = up, .carrier = carrier, .name_len = 5 };
+    @memcpy(store[0].name[0..5], "wlan0");
+    c.others = store;
+    return c;
+}
+
+test "an interface beside the stack's: listed, asked for, brought up" {
+    var links: [rt.MAX_LINKS]rt.Link = undefined;
+    var s1: [1]rt.Other = undefined;
+    var s2: [1]rt.Other = undefined;
+    var s3: [1]rt.Other = undefined;
+    const down = withWlan(&s1, false, false);
+    const list = rt.links(&down, &links);
+    try expectEqual(@as(usize, 3), list.len);
+    try expectEqualStrings("wlan0", list[2].name);
+    try expectEqual(rt.IFF_BROADCAST | rt.IFF_MULTICAST, list[2].flags);
+    try expectEqual(@as(u8, rt.IF_OPER_DOWN), list[2].operstate);
+    const joined = withWlan(&s2, true, true);
+    try expectEqual(rt.IFF_UP | rt.IFF_BROADCAST | rt.IFF_MULTICAST | rt.IFF_RUNNING | rt.IFF_LOWER_UP, rt.links(&joined, &links)[2].flags);
+    // Up, but no link yet: up and not running.
+    const alone = withWlan(&s3, true, false);
+
+    try expectEqual(rt.IFF_UP | rt.IFF_BROADCAST | rt.IFF_MULTICAST, rt.links(&alone, &links)[2].flags);
+    // In a dump, after the card.
+    var buf: [1024]u8 = undefined;
+    const n = dumpAll(.{ .kind = .link, .family = 0 }, down, &buf, 1, 1);
+    var it: rt.Messages = .{ .bytes = buf[0..n] };
+    var seen: usize = 0;
+    while (it.next()) |m| : (seen += 1) {
+        if (m.header.type == rt.NLMSG_DONE) break;
+        if (seen == 2) try expectEqual(@as(u32, 3), std.mem.readInt(u32, m.body[4..8], .little));
+    }
+    try expectEqual(@as(usize, 3), seen);
+    // Through ioctl.
+    var r: [rt.IFREQ]u8 = @splat(0);
+    @memcpy(r[0..5], "wlan0");
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFINDEX, &r, &down));
+    try expectEqual(@as(u32, 3), std.mem.readInt(u32, r[16..20], .little));
+    try expectEqual(@as(u16, 0), rt.ifreq(rt.SIOCGIFHWADDR, &r, &down));
+    try expectEqualSlices(u8, &.{ 1, 0, 0x02, 0x4d, 0x79, 0x4f, 0x53, 0x00 }, r[16..24]);
+    try expectEqual(@as(u16, rt.E.ADDRNOTAVAIL), rt.ifreq(rt.SIOCGIFADDR, &r, &down));
+    // Brought up by SIOCSIFFLAGS, by number or name through route netlink.
+    std.mem.writeInt(u16, r[16..18], @intCast(rt.IFF_UP), .little);
+    const set = rt.setFlags(&r, &down);
+    try expectEqual(@as(u32, 3), set.other.index);
+    try expect(set.other.up);
+    try expectEqual(rt.SetUp.done, rt.setUp(&down, rt.CARD_INDEX, "", true));
+    try expectEqual(@as(u16, rt.E.OPNOTSUPP), rt.setUp(&down, rt.LOOPBACK_INDEX, "", false).err);
+    try expectEqual(@as(u16, rt.E.NODEV), rt.setUp(&down, 9, "", true).err);
+    @memcpy(r[0..5], "wlan9");
+    try expectEqual(@as(u16, rt.E.NODEV), rt.setFlags(&r, &down).err);
+    var body: [16]u8 = @splat(0);
+    std.mem.writeInt(u32, body[4..8], 3, .little);
+    std.mem.writeInt(u32, body[8..12], rt.IFF_UP, .little);
+    std.mem.writeInt(u32, body[12..16], rt.IFF_UP, .little);
+    var req: [64]u8 = undefined;
+    const s = rt.classify(only(request(&req, rt.RTM_NEWLINK, rt.NLM_F_REQUEST | rt.NLM_F_ACK, 1, &body)), false).set_link;
+    try expectEqual(@as(u32, 3), s.index);
+    try expect(s.up);
+    // Anything but up or down is not here.
+    std.mem.writeInt(u32, body[12..16], rt.IFF_UP | 0x100, .little);
+    try expectEqual(rt.Request.unsupported_change, rt.classify(only(request(&req, rt.RTM_SETLINK, rt.NLM_F_REQUEST, 1, &body)), false));
 }

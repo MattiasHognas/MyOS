@@ -24,7 +24,7 @@ needed*.
 
 - The drivers in the kernel moved out to processes, one at a time (HW-18)
 - The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
-- Wi-Fi: generic netlink and nl80211, the station layer, a virtual radio and an access point for CI, protected management frames, the regulatory domain, wpa_supplicant; then the card, with me at it (NET-30, NET-31, TEST-32, NET-32, NET-33, NET-34, HW-3)
+- Wi-Fi: protected management frames, the regulatory domain, IP over a second card, wpa_supplicant; then the card, with me at it (NET-32, NET-33, NET-36, NET-34, HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
 - A person logs in, and the desktop runs as them (DESK-9)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -1413,39 +1413,20 @@ Next free id: FS-174
 
 ## Networking
 
-Next free id: NET-36
+Next free id: NET-40
 
 *Planned*
 
-- [ ] **NET-30 Generic netlink and nl80211's station commands**:
-  `NETLINK_GENERIC` with `CTRL_CMD_GETFAMILY`, and the `nl80211` family
-  as `wpa_supplicant` uses it for a station: `GET_PROTOCOL_FEATURES`,
-  `GET_WIPHY` split dumps (bands, channels, ciphers, `FEATURE_SAE`),
-  `GET`/`NEW`/`DEL`/`SET_INTERFACE`, `TRIGGER_SCAN` and `GET_SCAN` with
-  their events, `AUTHENTICATE` (with SAE's data), `ASSOCIATE`,
-  `DEAUTHENTICATE`, `DISCONNECT`, `NEW`/`SET`/`DEL_KEY`, `SET_STATION`
-  (authorized), `CONTROL_PORT_FRAME`, `REGISTER_FRAME`/`FRAME`,
-  `GET_STATION`, `GET_REG`, and the `config`, `scan`, `mlme` and
-  `regulatory` groups.
-  - *Done when*: host tests hold the messages against `nl80211.h`'s
-    layouts, and a ring-3 test scans and joins on the virtual radio
-    (TEST-32).
-- [ ] **NET-31 The 802.11 station layer**, on `src/net/wifi/`: a radio
-  below (send and receive a frame, set the channel and keys, scan in
-  hardware or software) and a station's network device above it in the
-  stack: joining, the data path through LLC/SNAP, CCMP and GCMP in
-  software where the radio has none, replay checks. In the kernel or in
-  the driver's process, decided here. Its AAD for protected management
-  frames checked against Linux's `mac80211` (the published GCMP vector
-  leaves the Protected bit out).
-  - *Done when*: on the virtual radio a station scans, authenticates
-    (open, and SAE through `wpa_supplicant`), associates and passes
-    data.
-- [ ] **NET-32 Protected management frames**, which WPA3 requires:
-  BIP-CMAC-128, the IGTK in message 3, protected deauthentication and
-  disassociation; and SAE's anti-clogging token and rejected groups.
+- [ ] **NET-32 The rest of protected management frames and SAE**: BIP
+  (BIP-CMAC-128, and GMAC where the AP chooses it) over group-addressed
+  management frames, with the IGTK the station layer keeps already and
+  its IPN replay check; an unprotected deauthentication or
+  disassociation that is not believed answered by the SA Query, as
+  mac80211 does, rather than only dropped; and SAE's anti-clogging
+  token and rejected groups in the test's access point.
   - *Done when*: host tests pass (against a published BIP vector if
-    one is found) and the CI access point (TEST-32) requires them.
+    one is found), and the ring-3 join test sees a broadcast
+    deauthentication under BIP taken and a forged one dropped.
 - [ ] **NET-33 The regulatory domain**: the world domain built in,
   passive scanning where `NO-IR` holds, an access point's Country
   element only ever narrowing it, `GET_REG` and its events
@@ -1456,9 +1437,17 @@ Next free id: NET-36
   WPA3 networks (it needs no D-Bus and does its own cryptography;
   `iwd` would need both D-Bus and `AF_ALG`). The `wpasupplicant`
   package needs my yes when it is added.
-  - *Needs* NET-30, NET-31, NET-32, NET-33, TEST-32. *Done when*: in a
+  - *Needs* NET-32, NET-33. *Done when*: in a
     CI scenario `wpa_supplicant` joins a WPA2-PSK and a WPA3-SAE network
     on the virtual radio, pings across, and a wrong passphrase fails.
+- [ ] **NET-36 IP over a second network device**: the stack has one card
+  and its address; `wlan0` carries frames only through packet sockets.
+  Addresses, routes and the neighbour table per device, as Linux's
+  `ip addr`/`ip route` set them through rtnetlink, so DHCP and traffic
+  run over `wlan0` beside or instead of `eth0`.
+  - *Done when*: in the Wi-Fi test, `wlan0` gets its address by DHCP
+    from the access point's side and a TCP connection runs over it
+    while `eth0` is up with an address of its own.
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
   ([decisions](decisions.md#a-tcp-stack-of-myoss-own-in-the-kernel)). Needs a virtio-net
@@ -1491,8 +1480,21 @@ Next free id: NET-36
 - [ ] **NET-35 Wi-Fi beyond a station's first join**: roaming and fast
   transition, 6 GHz, multi-link (MLO), power save beyond the
   firmware's, wake on wireless, an access point of MyOS's own with
-  `hostapd`, enterprise EAP, A-MSDU, `iwd` (D-Bus and `AF_ALG`).
+  `hostapd`, enterprise EAP, A-MSDU, QoS (WMM), the control port's
+  transmit status, `iwd` (D-Bus and `AF_ALG`).
   - *Done when*: each is a task of its own when something needs it.
+- [ ] **NET-37 Packet sockets beyond `wlan0`'s needs**: packet sockets on
+  `eth0` and `lo`, `PACKET_OUTGOING`, `PACKET_ADD_MEMBERSHIP`, the
+  mapped rings and socket filters on them, `/proc/net/dev`'s counters,
+  the other `RTM_NEWLINK` changes, and what `myos_socket_net` means on a
+  packet socket (refused, or a filter by address).
+  - *Done when*: each is a task of its own when a program needs it.
+- [ ] **NET-39 AES-NI for Wi-Fi's ciphers**: CCMP and GCMP use a
+  constant-time bitsliced AES, as the kernel keeps no vector state; the
+  CPU's AES instructions with the vector state saved around them (as
+  Linux's `kernel_fpu_begin`), measured against it.
+  - *Done when*: the Wi-Fi test passes with AES-NI, and the bench shows
+    the cost per frame of both.
 - [ ] **NET-29 Where Unix and netlink sockets still answer otherwise
   than Linux's**: a stream socket connecting to a `SOCK_SEQPACKET`
   listener gets `ECONNREFUSED` (Linux: `EPROTOTYPE`); a netlink
@@ -2783,8 +2785,8 @@ Next free id: HW-26
     *Done when*: the machine reaches the shell from the ISO, the suite's
     cases that can run there have run, and every failure is a task.
 - [ ] **HW-3 The RTL8922AE, the test machine's Wi-Fi**, as a driver
-  process (Linux's `rtw89`; soft-MAC: the 802.11 layer is MyOS's,
-  NET-31): through its device node and VT-d as the e1000e, its firmware
+  process (Linux's `rtw89`; soft-MAC: the 802.11 layer is MyOS's
+  station layer in the kernel): through its device node and VT-d as the e1000e, its firmware
   from Debian's `firmware-realtek` loaded by the process; the PCIe
   rings, the firmware's download, the MAC's power-on, its H2C/C2H
   commands, scanning by the firmware, the security CAM, channel
@@ -2946,14 +2948,6 @@ Next free id: TEST-35
 
 *Planned*
 
-- [ ] **TEST-32 A virtual radio pair and an access point for CI**: two
-  radios with a virtual air between them (Linux's `mac80211_hwsim` as
-  the idea), one of them an access point run by a small authenticator
-  on `src/net/wifi/` (beacons, open and SAE authentication,
-  association, the authenticator's 4-way handshake and group key) with
-  a DHCP server or a fixed address.
-  - *Done when*: a CI scenario joins a WPA2-PSK and a WPA3-SAE network
-    through it and pings across, and a wrong passphrase fails.
 - [ ] **TEST-17 "I/O stress" stopped by the watchdog, once**: in CI
   (2026-12-13, the four-CPU suite under UEFI, Debug) the case's second
   run on the FAT32 volume, which takes under a second, was not done
