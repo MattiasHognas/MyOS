@@ -125,10 +125,22 @@ fn spinABit() void {
     for (0..20_000) |i| s.* +%= i *% 2654435761;
 }
 
-/// Loop in the program until `ns` of wall time have passed.
+/// Loop in the program until `ns` of wall time have passed. The clock is
+/// looked at between bursts that grow until one takes 5 ms: reading it is
+/// a system call, and a slow one where the clock is an emulated device
+/// (the HPET under an emulator), which would otherwise be a good part of
+/// the loop's time, and rightly counted as system time.
 fn spinWall(ns: u64) void {
     const from = mono();
-    while (mono() - from < ns) spinABit();
+    var last = from;
+    var burst: usize = 1;
+    while (true) {
+        for (0..burst) |_| spinABit();
+        const now = mono();
+        if (now - from >= ns) return;
+        if (now - last < 5 * MS and burst < 1 << 16) burst *= 2;
+        last = now;
+    }
 }
 
 /// Loop in the program until `clock` has advanced by `ns`, or exit with
