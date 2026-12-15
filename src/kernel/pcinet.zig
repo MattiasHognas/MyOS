@@ -152,7 +152,7 @@ fn attached(c: *Card) bool {
     return @atomicLoad(?*pcidev.Claim, &c.claim, .acquire) != null;
 }
 
-fn header(c: *Card) *uapi.NetHeader {
+pub fn header(c: *Card) *uapi.NetHeader {
     return @ptrCast(@alignCast(pmm.physToVirt(c.pages[0])));
 }
 

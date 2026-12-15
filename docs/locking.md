@@ -160,6 +160,7 @@ What follows from them:
 | Page-cache lock | `page_cache` | One CPU's cache of free pages; taken by that CPU, and by another only when memory runs out elsewhere | `pmm.zig` |
 | Page-allocator lock | `page_allocator` | The page bitmaps | `pmm.zig` |
 | Random-generator lock | `random` | The generator's state | `random.zig` |
+| PCI configuration lock | `pci_config` | The configuration ports, address then data, for one access | `drivers/pci.zig` |
 | Console lock | `console` | The serial port and the framebuffer console | `main.zig` |
 
 The rank is the lock's place in the lock order (`sync/lock_order.zig`); every
@@ -212,7 +213,8 @@ above it or of its own rank.
 26. `page_cache`: a CPU's cache of free pages' lock (never two of them)
 27. `page_allocator`: the page-allocator lock
 28. `random`: the random-generator lock
-29. `console`: the console lock
+29. `pci_config`: the PCI configuration lock
+30. `console`: the console lock
 
 `tests/host/lock_order_test.zig` holds the ranks to this order.
 

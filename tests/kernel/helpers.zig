@@ -3103,7 +3103,10 @@ pub fn networkNoAddress() u32 {
     if (stack.address != ip(10, 0, 2, 15) or stack.netmask != ip(255, 255, 255, 0) or stack.gateway != host) return 10;
     if (!loopbackWorks()) return 11;
     const card = netdev.first() != null;
-    if (card and !stack.ping(host, 0x4d59, 21, 2000)) return 12;
+    if (card and !stack.ping(host, 0x4d59, 21, 2000)) {
+        printNetState();
+        return 12;
+    }
     // A neighbour that does not answer ARP (an address nobody has): the
     // datagram is lost and reported sent, as on Linux; not "no route".
     if (card) {
@@ -9706,4 +9709,26 @@ pub fn ioRequests() u32 {
         else => return 19,
     }
     return 0;
+}
+
+/// The network's counters, printed when a check over a card fails: the
+/// stack's, and for each card whose driver is a process its own and its
+/// rings' counters, so a frame that went nowhere shows where it stopped.
+pub fn printNetState() void {
+    const stack = kernel_root.kernel.net.stack;
+    const pcinet = kernel_root.kernel.pcinet;
+    const s = stack.stats;
+    kernel_root.print("  stack: received {d} dropped {d} sent {d} arp_asked {d}\n", .{ s.received, s.dropped, s.sent, s.arp_asked });
+    for (pcinet.all()) |*c| {
+        if (c.claim == null) continue;
+        const h = pcinet.header(c);
+        kernel_root.print("  card: {any}\n  rings: tx {d}/{d} rx {d}/{d} up {}\n", .{
+            c.stats,
+            @atomicLoad(u32, &h.tx_head, .acquire),
+            @atomicLoad(u32, &h.tx_tail, .acquire),
+            @atomicLoad(u32, &h.rx_head, .acquire),
+            @atomicLoad(u32, &h.rx_tail, .acquire),
+            pcinet.isUp(c),
+        });
+    }
 }
