@@ -17,11 +17,12 @@ const Mutex = @import("sync/mutex.zig").Mutex;
 const clock = @import("clock.zig");
 const netlink = @import("netlink.zig");
 pub const nl80211 = @import("net/nl80211.zig");
+const links = @import("net/links.zig");
 pub const genl = nl80211.genl;
 pub const radio = nl80211.radio;
 
 var gate: Mutex = .{};
-var cfg: nl80211.Cfg = .{ .allocator = heap.allocator };
+var cfg: nl80211.Cfg = .{ .allocator = heap.allocator, .new_ifindex = links.newIndex };
 
 /// The events a change made, sent to their sockets (no lock held).
 fn tell(ev: *nl80211.Events) void {

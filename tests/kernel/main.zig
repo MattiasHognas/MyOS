@@ -569,6 +569,7 @@ fn nl80211Program() TestError!void {
 /// another passphrase, which the AP turns down. No frame lost on the
 /// air; the memory is given back.
 fn wifiJoinProgram() TestError!void {
+    try check(interfaceNumbersOwn());
     // (A warm-up first: the heap may grow, the air's threads start.)
     inline for (.{ "wpa2", "wpa3", "wrong" }) |m| _ = joinOnce(m);
     const memory = helpers.footprint();
@@ -576,6 +577,29 @@ fn wifiJoinProgram() TestError!void {
     inline for (.{ "wpa2", "wpa3", "wrong" }) |m| try check(joinOnce(m));
     try check(root.kernel.hwsim.stats.lost == lost);
     try expectFootprint(memory);
+}
+
+/// `wlan0` and `hwsim0` plugged and unplugged 48 times: each time each
+/// has a number of its own, none another's, and no number is given
+/// twice (two interfaces with one number take each other's frames).
+fn interfaceNumbersOwn() bool {
+    const kernel = root.kernel;
+    var last: u32 = 0;
+    for (0..48) |_| {
+        const idx = kernel.wlan.plugVirtual() orelse return false;
+        const wlan0 = kernel.wireless.firstInterface(idx);
+        const ok = kernel.hwsim.plugMonitor(.{ 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 }, 2412);
+        const hwsim0 = kernel.hwsim.monitorIndex();
+        if (ok) kernel.hwsim.unplugMonitor();
+        _ = kernel.wlan.unplug();
+        if (!ok or wlan0 == hwsim0 or wlan0 <= last or hwsim0 <= wlan0) {
+            report("interface numbers: wlan0", wlan0);
+            report("interface numbers: hwsim0", hwsim0);
+            return false;
+        }
+        last = hwsim0;
+    }
+    return true;
 }
 
 /// One run of `/test/wifi_join` with `mode`: whether it passed.
@@ -1675,7 +1699,43 @@ fn parentDeathSignal() TestError!void {
     if (code != 0) report("/test/pdeathsig failed check", code);
     try check(code == 0);
     try check(helpers.runPair("/test/pdeathsig"));
+    try check(orphanGetsDeathSignal());
     try expectFootprint(memory);
+}
+
+/// `/test/pdeathsig orphan`: a process with no parent (started here)
+/// ends after its child asked for `SIGKILL`; the child, which goes to
+/// nobody, must get it and be gone. One still there after two seconds
+/// did not get it: killed here, so that it is not left running.
+fn orphanGetsDeathSignal() bool {
+    const proc = root.kernel.process;
+    const p = proc.spawnPath("/test/pdeathsig", .{ .argv = &.{ "pdeathsig", "orphan" } }) catch return false;
+    const first = p.pid;
+    const code = helpers.waitUntilGone(p);
+    if (code != 0) report("/test/pdeathsig orphan failed check", code);
+    const deadline = helpers.nanos() + 2 * std.time.ns_per_s;
+    while (true) {
+        const left = leftChild(first) orelse return code == 0;
+        if (helpers.nanos() >= deadline) {
+            report("pdeathsig: the orphan's child lives on, pid", left);
+            _ = proc.signalPid(left, 9);
+            return false;
+        }
+        root.kernel.thread.yield();
+    }
+}
+
+/// A live process of `/test/pdeathsig` with an ID above `after`.
+fn leftChild(after: u64) ?u64 {
+    const proc = root.kernel.process;
+    var pid = after;
+    while (proc.pidAfter(pid)) |next| : (pid = next) {
+        const held = proc.tree_lock.acquire();
+        defer proc.tree_lock.release(held);
+        const q = proc.byPidLocked(next) orelse continue;
+        if (q.exit_code == null and std.mem.endsWith(u8, q.name, "pdeathsig")) return next;
+    }
+    return null;
 }
 
 /// `PR_SET_CHILD_SUBREAPER` from ring 3: what a process leaves when it
@@ -2866,6 +2926,20 @@ fn bindMounts() TestError!void {
     try mountsGone(before);
     try check(vfs.dirs.count() == held_before);
     try expectFootprint(memory);
+    // Once more with the releaser not taking apart the mounts of the
+    // ended processes, as on a busy machine where it has not run yet: each
+    // mount that needs their room takes them apart itself.
+    const blockfs = root.kernel.fs.blockfs;
+    blockfs.releaserReaps(false);
+    const late = helpers.runProgram("/test/binds") orelse {
+        blockfs.releaserReaps(true);
+        return error.Failed;
+    };
+    blockfs.releaserReaps(true);
+    if (late != 0) report("/test/binds, its mounts left to take apart, failed check", late);
+    _ = vfs.reapGone();
+    try check(late == 0);
+    try mountsGone(before);
 }
 
 /// A mount table, a root, a working directory and a creation mask of one

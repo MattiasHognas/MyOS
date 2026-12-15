@@ -175,7 +175,8 @@ pub fn quiet() bool {
 
 const links = @import("links.zig");
 
-pub const MONITOR_INDEX: u32 = 41;
+/// `hwsim0`'s interface number while it is there (`links.newIndex`).
+var monitor_index: u32 = 0;
 var monitor_ctx: u8 = 0;
 
 fn monitorSend(_: *anyopaque, frame: []const u8) links.SendError!void {
@@ -183,33 +184,39 @@ fn monitorSend(_: *anyopaque, frame: []const u8) links.SendError!void {
 }
 
 fn monitorSetUp(_: *anyopaque, up: bool) bool {
-    links.setState(MONITOR_INDEX, up, up);
+    links.setState(monitor_index, up, up);
     return true;
 }
 
 fn monitorHeard(_: *anyopaque, frame: []const u8, freq: u32, signal_dbm: i8) void {
     _ = freq;
     _ = signal_dbm;
-    links.deliver(MONITOR_INDEX, frame);
+    links.deliver(monitor_index, frame);
 }
 
 /// `hwsim0` comes, the second radio on `freq`, with address `mac`: false
 /// if it could not.
 pub fn plugMonitor(mac: Addr, freq: u32) bool {
     setChannel(1, freq);
-    var l: links.Link = .{ .index = MONITOR_INDEX, .mac = mac, .mtu = 2304, .ctx = &monitor_ctx, .send = monitorSend, .set_up = monitorSetUp, .name_len = 6 };
+    var l: links.Link = .{ .index = links.newIndex(), .mac = mac, .mtu = 2304, .ctx = &monitor_ctx, .send = monitorSend, .set_up = monitorSetUp, .name_len = 6 };
     @memcpy(l.name[0..6], "hwsim0");
+    monitor_index = l.index;
     if (!links.add(l)) return false;
     if (!attach(1, monitorHeard, &monitor_ctx)) {
-        links.remove(MONITOR_INDEX);
+        links.remove(monitor_index);
         return false;
     }
-    links.setState(MONITOR_INDEX, true, true);
+    links.setState(monitor_index, true, true);
     return true;
+}
+
+/// `hwsim0`'s interface number (while it is there).
+pub fn monitorIndex() u32 {
+    return monitor_index;
 }
 
 /// `hwsim0` goes.
 pub fn unplugMonitor() void {
     detach(1);
-    links.remove(MONITOR_INDEX);
+    links.remove(monitor_index);
 }

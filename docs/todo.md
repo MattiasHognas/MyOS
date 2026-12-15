@@ -1489,10 +1489,6 @@ Next free id: NET-40
   the other `RTM_NEWLINK` changes, and what `myos_socket_net` means on a
   packet socket (refused, or a filter by address).
   - *Done when*: each is a task of its own when a program needs it.
-- [ ] **NET-38 nl80211's large dumps in parts**: a dump is written whole
-  into the socket's 32 KiB queue when it is asked for; Linux writes it as
-  it is read. A scan of many networks could fail with `ENOBUFS`.
-  - *Done when*: a dump of 300 networks is read whole by a ring-3 check.
 - [ ] **NET-39 AES-NI for Wi-Fi's ciphers**: CCMP and GCMP use a
   constant-time bitsliced AES, as the kernel keeps no vector state; the
   CPU's AES instructions with the vector state saved around them (as

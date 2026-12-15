@@ -8,7 +8,8 @@ const kernel_root = @import("root");
 const links = kernel_root.kernel.net.links;
 const heap = kernel_root.kernel.heap;
 
-pub const INDEX: u32 = 40;
+/// Its interface number while it is there (`links.newIndex`).
+var index: u32 = 0;
 pub const MAC: [6]u8 = .{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x40 };
 
 var ctx_byte: u8 = 0;
@@ -23,18 +24,19 @@ fn send(_: *anyopaque, frame: []const u8) links.SendError!void {
     @memcpy(a[0..6], frame[6..12]);
     @memcpy(a[6..12], frame[0..6]);
     _ = sent.fetchAdd(1, .acq_rel);
-    links.deliver(INDEX, a);
+    links.deliver(index, a);
 }
 
 fn setUp(_: *anyopaque, on: bool) bool {
     up.store(on, .release);
-    links.setState(INDEX, on, on);
+    links.setState(index, on, on);
     return true;
 }
 
 /// `test0` comes, down.
 pub fn plugIn() bool {
-    var l: links.Link = .{ .index = INDEX, .mac = MAC, .ctx = &ctx_byte, .send = send, .set_up = setUp, .name_len = 5 };
+    index = links.newIndex();
+    var l: links.Link = .{ .index = index, .mac = MAC, .ctx = &ctx_byte, .send = send, .set_up = setUp, .name_len = 5 };
     @memcpy(l.name[0..5], "test0");
     up.store(false, .release);
     return links.add(l);
@@ -42,6 +44,6 @@ pub fn plugIn() bool {
 
 /// `test0` goes; whether a program had brought it up.
 pub fn unplug() bool {
-    links.remove(INDEX);
+    links.remove(index);
     return up.load(.acquire);
 }

@@ -580,7 +580,11 @@ pub fn main() noreturn {
     child = lib.syscall6(Sys.clone, CLONE_NEWNS | SIGCHLD, 0, 0, 0, 0, 0);
     expect(!lib.isError(child), 6);
     if (child == 0) {
-        if (mountOf(src, new, MS.BIND) != 0) lib.exit(90);
+        const r = mountOf(src, new, MS.BIND);
+        if (r != 0) {
+            lib.print("  binds: the bind in the table clone made: error {d}\n", .{-%r});
+            lib.exit(90);
+        }
         if (!there(own(45, "/new/file"))) lib.exit(91);
         lib.exit(0);
     }

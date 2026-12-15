@@ -20,7 +20,8 @@ comptime {
 const abi = lib.abi;
 const Sys = lib.Sys;
 
-const INDEX = 40;
+/// `test0`'s interface number, as `SIOCGIFINDEX` tells it.
+var test0_index: i32 = 0;
 const MAC = [6]u8{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x40 };
 const PEER = [6]u8{ 0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE };
 const PROTO: u16 = 0x88B5; // IEEE's local experimental EtherType
@@ -88,7 +89,10 @@ fn run() void {
 
     // The interface through ioctl: its number, address and flags, down.
     var r = named("test0");
-    expect(ifreq(udp, SIOCGIFINDEX, &r) == 0 and std.mem.readInt(u32, r[16..20], .little) == INDEX, 2);
+    expect(ifreq(udp, SIOCGIFINDEX, &r) == 0, 2);
+    // A number after the stack's own (`lo` 1, `eth0` 2).
+    test0_index = std.mem.readInt(i32, r[16..20], .little);
+    expect(test0_index > 2, 2);
     r = named("test0");
     expect(ifreq(udp, SIOCGIFHWADDR, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) == 1 and std.mem.eql(u8, r[18..24], &MAC), 3);
     r = named("test0");
@@ -97,7 +101,7 @@ fn run() void {
     // A socket while it is down: sending is ENETDOWN.
     const raw = packetSocket(abi.SOCK.RAW, abi.ETH_P_ALL);
     expect(!lib.isError(raw), 10);
-    expect(bindTo(raw, abi.ETH_P_ALL, INDEX) == 0, 11);
+    expect(bindTo(raw, abi.ETH_P_ALL, test0_index) == 0, 11);
     var buf: [256]u8 = undefined;
     const f1 = frame(&buf, PROTO, "first");
     expect(lib.syscall6(Sys.sendto, raw, @intFromPtr(f1.ptr), f1.len, 0, 0, 0) == lib.err(.NETDOWN), 12);
@@ -120,7 +124,7 @@ fn run() void {
     // answer, whole, with where it came from.
     const sock2 = packetSocket(abi.SOCK.RAW, PROTO);
     expect(!lib.isError(sock2), 30);
-    expect(bindTo(sock2, 0, INDEX) == 0, 31); // (the socket's protocol kept)
+    expect(bindTo(sock2, 0, test0_index) == 0, 31); // (the socket's protocol kept)
     const other = packetSocket(abi.SOCK.RAW, OTHER);
     expect(!lib.isError(other), 32);
     expect(!readable(raw, 0), 33);
@@ -132,7 +136,7 @@ fn run() void {
     const n = lib.syscall6(Sys.recvfrom, raw, @intFromPtr(&got), got.len, 0, @intFromPtr(&from), @intFromPtr(&from_len));
     expect(n == f1.len, 36);
     expect(std.mem.eql(u8, got[0..6], &PEER) and std.mem.eql(u8, got[6..12], &MAC) and std.mem.eql(u8, got[14..19], "first"), 37);
-    expect(from_len == 18 and from.family == abi.AF.PACKET and from.protocol == htons(PROTO) and from.ifindex == INDEX, 38);
+    expect(from_len == 18 and from.family == abi.AF.PACKET and from.protocol == htons(PROTO) and from.ifindex == test0_index, 38);
     expect(from.hatype == abi.ARPHRD_ETHER and from.halen == 6 and std.mem.eql(u8, from.addr[0..6], &MAC), 39);
     // To PEER's address, not test0's: another host's.
     expect(from.pkttype == abi.PACKET.OTHERHOST, 40);
@@ -154,8 +158,8 @@ fn run() void {
     // takes it off what comes.
     const dgram = packetSocket(abi.SOCK.DGRAM, PROTO);
     expect(!lib.isError(dgram), 60);
-    expect(bindTo(dgram, PROTO, INDEX) == 0, 61);
-    var to: abi.SockaddrLl = .{ .protocol = htons(PROTO), .ifindex = INDEX, .halen = 6 };
+    expect(bindTo(dgram, PROTO, test0_index) == 0, 61);
+    var to: abi.SockaddrLl = .{ .protocol = htons(PROTO), .ifindex = test0_index, .halen = 6 };
     @memcpy(to.addr[0..6], &PEER);
     expect(lib.syscall6(Sys.sendto, dgram, @intFromPtr("second"), 6, 0, @intFromPtr(&to), @sizeOf(abi.SockaddrLl)) == 6, 62);
     expect(readable(dgram, 1000), 63);
@@ -171,7 +175,7 @@ fn run() void {
     var name: abi.SockaddrLl = .{};
     var name_len: u32 = @sizeOf(abi.SockaddrLl);
     expect(lib.syscall(Sys.getsockname, dgram, @intFromPtr(&name), @intFromPtr(&name_len)) == 0, 68);
-    expect(name.protocol == htons(PROTO) and name.ifindex == INDEX and std.mem.eql(u8, name.addr[0..6], &MAC), 69);
+    expect(name.protocol == htons(PROTO) and name.ifindex == test0_index and std.mem.eql(u8, name.addr[0..6], &MAC), 69);
     var opt: u32 = 0;
     var opt_len: u32 = 4;
     expect(lib.syscall6(Sys.getsockopt, dgram, abi.SOL.SOCKET, abi.SO.TYPE, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == 0 and opt == abi.SOCK.DGRAM, 70);
@@ -196,7 +200,7 @@ fn run() void {
     for ([_]u64{ raw, sock2, other, dgram, udp }) |fd| expect(lib.syscall(Sys.close, fd, 0, 0) == 0, 99);
 }
 
-/// Whether route netlink's dump of the links has `test0`, numbered 40,
+/// Whether route netlink's dump of the links has `test0`, with its number,
 /// last.
 fn listed() bool {
     const fd = lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.RAW | abi.SOCK.CLOEXEC, abi.NETLINK.ROUTE);
@@ -219,7 +223,7 @@ fn listed() bool {
             const len = std.mem.readInt(u32, buf[at..][0..4], .little);
             const kind = std.mem.readInt(u16, buf[at..][4..6], .little);
             if (len < 16 or len > n - at) return false;
-            if (kind == 3) return last == INDEX and name_ok; // NLMSG_DONE
+            if (kind == 3) return last == @as(u32, @intCast(test0_index)) and name_ok; // NLMSG_DONE
             if (kind == 16 and len >= 32) {
                 last = std.mem.readInt(u32, buf[at + 20 ..][0..4], .little);
                 name_ok = std.mem.indexOf(u8, buf[at..][0..len], "test0\x00") != null;

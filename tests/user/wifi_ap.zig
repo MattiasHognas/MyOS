@@ -50,6 +50,8 @@ pub const Counters = struct {
     deauths_rx: u32 = 0,
     protected_deauths_rx: u32 = 0,
     rx_dropped: u32 = 0,
+    /// SAE commits that came again, answered with the same commit.
+    commits_again: u32 = 0,
 };
 
 const Stage = enum { none, committed, authenticated, associated, keyed };
@@ -98,7 +100,8 @@ var ap: Ap = .{};
 var fd: u64 = 0;
 
 /// Run the AP on the packet socket `sock` (bound to `hwsim0`) with `ssid`
-/// and `passphrase` until `stop` (a pipe) is readable: its counters then.
+/// and `passphrase` until `stop` (a pipe) is readable and the station,
+/// if one is there, has left: its counters then.
 /// Null if it could not start.
 pub fn run(sock: u64, stop: u64, ready: u64, mode: Mode, ssid: []const u8, passphrase: []const u8, freq: u32) ?Counters {
     ap = .{ .mode = mode, .freq = freq };
@@ -116,8 +119,13 @@ pub fn run(sock: u64, stop: u64, ready: u64, mode: Mode, ssid: []const u8, passp
     var next_beacon: u64 = 0;
     var beacon_seq: u12 = 0;
     var buf: [2400]u8 = undefined;
+    // Told to stop: from then on it waits for the station to leave (its
+    // deauthentication, sent before the stop, may still be on the air,
+    // which brings frames on a thread of its own), a while at most.
+    var leave_by: ?u64 = null;
     while (true) {
         const now = nowUs();
+        if (leave_by) |end| if (ap.stage == .none or now >= end) return ap.counters;
         if (now >= next_beacon) {
             beacon_seq +%= 1;
             const f = frame.buildBeacon(&buf, frame.Mgmt.beacon, frame.broadcast, BSSID, beacon_seq, now, 100, CAPABILITY, ap.ies[0..ap.ies_len]) catch unreachable;
@@ -129,23 +137,19 @@ pub fn run(sock: u64, stop: u64, ready: u64, mode: Mode, ssid: []const u8, passp
             .{ .fd = @intCast(stop), .events = abi.POLL.IN, .revents = 0 },
         };
         const wait_ms: u64 = (next_beacon -| nowUs()) / 1000 + 1;
-        const n = lib.syscall(Sys.poll, @intFromPtr(&p), 2, wait_ms);
+        const n = lib.syscall(Sys.poll, @intFromPtr(&p), if (leave_by == null) 2 else 1, wait_ms);
         if (lib.isError(n)) return null;
-        if (p[1].revents != 0) {
-            // Frames already there when told to stop (the station's
-            // deauthentication, sent before the stop) are heard first.
-            while (true) {
-                const got = lib.syscall6(Sys.recvfrom, sock, @intFromPtr(&buf), buf.len, abi.MSG.DONTWAIT, 0, 0);
-                if (lib.isError(got)) return ap.counters;
-                heard(buf[0..got]);
-            }
-        }
+        if (leave_by == null and p[1].revents != 0) leave_by = nowUs() + LEAVE_WAIT_US;
         if (p[0].revents & abi.POLL.IN == 0) continue;
         const got = lib.syscall6(Sys.recvfrom, sock, @intFromPtr(&buf), buf.len, abi.MSG.DONTWAIT, 0, 0);
         if (lib.isError(got)) continue;
         heard(buf[0..got]);
     }
 }
+
+/// How long a stopped AP waits for the station to leave: only a station
+/// that never does (a failing test) waits it out.
+const LEAVE_WAIT_US = 10 * 1_000_000;
 
 fn nowUs() u64 {
     var ts: abi.TimeSpec = undefined;
@@ -277,9 +281,21 @@ fn authFrame(sta: Addr, a: frame.Auth) void {
 
 /// SAE's commit from the station: the AP's own commit back.
 fn saeCommit(sta: Addr, fields: []const u8) void {
+    if (fields.len < sae.COMMIT_LEN) return;
+    // The same commit again (the station tried again before this AP's
+    // answer came): answered with the same commit, as `hostapd` does,
+    // not with a new one, which would not be the one the station's
+    // confirm is made with. Past the commit, it is old: dropped.
+    if (ap.stage != .none and std.mem.eql(u8, &sta, &ap.sta) and std.mem.eql(u8, fields[0..sae.COMMIT_LEN], &ap.peer_bytes)) {
+        if (ap.stage != .committed) return;
+        ap.counters.commits_again += 1;
+        var again: [sae.COMMIT_LEN]u8 = undefined;
+        ap.own_commit.encode(&again);
+        const r = frame.buildAuthReply(&ap.buf, sta, BSSID, ap.nextSeq(), frame.AuthAlg.sae, 1, 0, &again) catch return;
+        return send(r);
+    }
     forget();
     ap.sta = sta;
-    if (fields.len < sae.COMMIT_LEN) return;
     @memcpy(&ap.peer_bytes, fields[0..sae.COMMIT_LEN]);
     ap.peer_commit = sae.parseCommit(&ap.peer_bytes) catch {
         const r = frame.buildAuthReply(&ap.buf, sta, BSSID, ap.nextSeq(), frame.AuthAlg.sae, 1, frame.Status.finite_cyclic_group_not_supported, &.{ 19, 0 }) catch return;

@@ -41,6 +41,11 @@ pub const MAX_ETH = 1514;
 /// `IEEE80211_AUTH_TIMEOUT` and `IEEE80211_AUTH_MAX_TRIES`).
 pub const TIMEOUT_NS: u64 = 200 * std.time.ns_per_ms;
 pub const MAX_TRIES = 3;
+/// The same for an SAE frame (mac80211's `IEEE80211_AUTH_TIMEOUT_SAE`,
+/// on a radio that reports no transmit status, as the virtual pair):
+/// the AP answers a commit only once it has worked out its own, which
+/// takes long, and a commit sent again before is answered again.
+pub const SAE_TIMEOUT_NS: u64 = 2 * std.time.ns_per_s;
 
 /// `NL80211_AUTHTYPE_*` the station layer does.
 pub const AUTHTYPE_OPEN = 0;
@@ -147,6 +152,11 @@ pub const Station = struct {
     ssid: [32]u8 = undefined,
     ssid_len: usize = 0,
     auth_type: u32 = 0,
+    /// The authentication transaction an answer may have: SAE's below
+    /// the frame last sent are old (an answer to a commit sent again,
+    /// come after the confirm) and dropped, as mac80211's
+    /// `expected_transaction`.
+    expected_transaction: u16 = 2,
     /// The frame tried again on a timeout, and how often it has been.
     retry_buf: [MAX_FRAME]u8 = undefined,
     retry_len: usize = 0,
@@ -208,7 +218,8 @@ pub const Station = struct {
 
     fn sendAgain(s: *Station, out: *Out, now: u64) void {
         s.tries += 1;
-        s.deadline = now + TIMEOUT_NS;
+        const sae = s.state == .authenticating and s.auth_type == AUTHTYPE_SAE;
+        s.deadline = now + if (sae) SAE_TIMEOUT_NS else TIMEOUT_NS;
         out.tx = s.retry_buf[0..s.retry_len];
     }
 
@@ -246,6 +257,7 @@ pub const Station = struct {
         @memcpy(s.ssid[0..ssid.len], ssid);
         s.ssid_len = ssid.len;
         s.auth_type = auth_type;
+        s.expected_transaction = if (auth_type == AUTHTYPE_SAE) transaction else 2;
         const f = frame.buildAuth(&s.retry_buf, s.own, bssid, s.nextSeq(), alg, transaction, status, rest) catch return error.Invalid;
         s.retry_len = f.len;
         s.tries = 0;
@@ -443,6 +455,7 @@ pub const Station = struct {
                 const want: u16 = if (s.auth_type == AUTHTYPE_SAE) frame.AuthAlg.sae else frame.AuthAlg.open;
                 if (a.algorithm != want) return;
                 if (s.auth_type == AUTHTYPE_OPEN and a.transaction != 2) return;
+                if (s.auth_type == AUTHTYPE_SAE and (a.transaction < s.expected_transaction or a.transaction > 2)) return;
                 out.event(.{ .auth = out.keep(f) });
                 // The AP answered: no more tries of this frame.
                 s.deadline = null;

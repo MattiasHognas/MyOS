@@ -39,10 +39,36 @@ pub const Link = struct {
 var lock: SpinLock = .{};
 var table: [MAX]?Link = @splat(null);
 
-/// Add `l`; false without room.
+/// The next interface number not given before, for any interface that
+/// comes (a Wi-Fi station's, through `nl80211`, and the test kernel's
+/// own): numbers go up and are not used again, as Linux's
+/// `dev_new_index` gives them, so an interface that goes and another
+/// that comes are never taken for each other.
+pub fn newIndex() u32 {
+    const held = lock.acquire();
+    defer lock.release(held);
+    while (true) {
+        const n = next_index;
+        next_index +%= 1;
+        if (next_index < FIRST_INDEX) next_index = FIRST_INDEX;
+        const used = for (table) |s| {
+            if (s) |x| if (x.index == n) break true;
+        } else false;
+        if (!used) return n;
+    }
+}
+
+/// The first number after the stack's own (`lo` 1, `eth0` 2).
+const FIRST_INDEX: u32 = 3;
+var next_index: u32 = FIRST_INDEX;
+
+/// Add `l`; false without room, or if its number is another's.
 pub fn add(l: Link) bool {
     const held = lock.acquire();
     defer lock.release(held);
+    // (A number is one interface's: two with one would take each other's
+    // frames.)
+    for (table) |s| if (s) |x| if (x.index == l.index) return false;
     for (&table) |*s| if (s.* == null) {
         s.* = l;
         return true;

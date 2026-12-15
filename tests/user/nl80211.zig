@@ -1,12 +1,13 @@
 //! `/test/nl80211`: generic netlink and `nl80211` from ring 3, as
 //! `wpa_supplicant` and `iw` use them, against the test kernel's radio
-//! (one wiphy, 2.4 and 5 GHz, a scan that finds two networks). The
-//! family found by name through the controller, its groups joined; the
-//! protocol's features; the wiphy dump split, with its bands, ciphers and
-//! features; the interfaces, one made, changed and taken away, each told
-//! on `config`; a scan asked for, told on `scan` as begun and as done,
-//! and its results dumped; errors with extended ack; and a sender who may
-//! not change anything (`EPERM`).
+//! (one wiphy, 2.4 and 5 GHz, a scan that finds two networks and a
+//! crowd). The family found by name through the controller, its groups
+//! joined; the protocol's features; the wiphy dump split, with its
+//! bands, ciphers and features; the interfaces, one made, changed and
+//! taken away, each told on `config`; a scan asked for, told on `scan`
+//! as begun and as done, and its results dumped, more than the socket's
+//! queue holds, none lost; errors with extended ack; and a sender who
+//! may not change anything (`EPERM`).
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -463,15 +464,26 @@ fn run() void {
         expect(u32Of(find(done, ATTR_IFINDEX) orelse return expect(false, 97)) == ifindex, 98);
     }
 
-    // What it found.
+    // What it found: asked on another socket, closed with most of the
+    // dump still waiting (the test kernel checks its memory came back),
     a = .{};
     a.u32_(ATTR_IFINDEX, ifindex);
+    {
+        const other = lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.RAW | abi.SOCK.CLOEXEC, abi.NETLINK.GENERIC);
+        expect(!lib.isError(other), 114);
+        expect(ask(other, family, F_DUMP, 11, CMD_GET_SCAN, a.bytes()) == 20 + a.bytes().len, 115);
+        expect(lib.syscall(Sys.close, other, 0, 0) == 0, 116);
+    }
+    // and on this one, read.
     _ = ask(fd, family, F_DUMP, 11, CMD_GET_SCAN, a.bytes());
     {
         var found: u32 = 0;
+        var crowd: u32 = 0;
+        var bytes: usize = 0;
         var done = false;
         while (!done) {
             const g = recv(fd, &big) orelse return expect(false, 100);
+            bytes += g.n;
             var w: Walk = .{ .b = big[0..g.n] };
             while (w.next()) |m| {
                 if (m.seq != 11) continue;
@@ -488,9 +500,14 @@ fn run() void {
                 const freq = u32Of(find(bss, BSS_FREQUENCY) orelse return expect(false, 106));
                 if (std.mem.eql(u8, ssid, "myos-home") and freq == 2437) found |= 1;
                 if (std.mem.eql(u8, ssid, "myos-office") and freq == 5180) found |= 2;
+                if (std.mem.eql(u8, ssid, "myos-crowd") and freq == 2412) crowd += 1;
             }
         }
         expect(found == 3, 107);
+        // Every one of the crowd, though the dump was more than the
+        // socket's queue (32 KiB) holds: its datagrams waited for room.
+        expect(crowd == 60, 108);
+        expect(bytes > 32 * 1024, 109);
     }
 
     // Who may not change anything: another effective user.

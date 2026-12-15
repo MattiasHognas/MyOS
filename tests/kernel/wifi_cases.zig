@@ -1,6 +1,7 @@
 //! Kernel test cases of Wi-Fi's `nl80211` (`src/kernel/wireless.zig`):
 //! a radio of the test's own, with 2.4 and 5 GHz, the ciphers a station
-//! uses and SAE, whose scan finds two networks the test puts on the air;
+//! uses and SAE, whose scan finds the networks the test puts on the air
+//! (two, and a crowd whose results are more than a socket's queue holds);
 //! `/test/nl80211` drives it from ring 3.
 
 const std = @import("std");
@@ -35,6 +36,21 @@ const office_ies = [_]u8{ 0, 11 } ++ "myos-office".*;
 const heard = [_]radio.BssReport{
     .{ .bssid = .{ 0x02, 0, 0, 0, 0, 0x01 }, .freq = 2437, .tsf = 1000, .capability = 0x0411, .signal_mbm = -4500, .ies = &home_ies },
     .{ .bssid = .{ 0x02, 0, 0, 0, 0, 0x02 }, .freq = 5180, .tsf = 2000, .capability = 0x0011, .signal_mbm = -6000, .ies = &office_ies, .probe_response = true },
+} ++ crowd;
+
+/// And a crowd: `CROWD` networks named "myos-crowd" on 2.4 GHz, each with
+/// three vendor elements of 200 bytes, so that the scan's results are
+/// more than a netlink socket's queue holds (`netlink.QUEUE_MAX`).
+pub const CROWD = 60;
+const crowd_ies = blk: {
+    var b: []const u8 = &([_]u8{ 0, 10 } ++ "myos-crowd".*);
+    for (0..3) |_| b = b ++ [_]u8{ 221, 200, 0x02, 0x00, 0x00 } ++ @as([197]u8, @splat(0x5A));
+    break :blk b[0..b.len].*;
+};
+const crowd = blk: {
+    var c: [CROWD]radio.BssReport = undefined;
+    for (&c, 0..) |*b, i| b.* = .{ .bssid = .{ 0x02, 0, 0, 0, 1, i }, .freq = 2412, .tsf = 3000, .capability = 0x0411, .signal_mbm = -7000, .ies = &crowd_ies };
+    break :blk c;
 };
 
 var wiphy: u32 = 0;

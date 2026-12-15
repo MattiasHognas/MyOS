@@ -48,8 +48,14 @@
 //! Reading needs nothing, as on Linux.
 //!
 //! The queue holds 32 KiB of answers at the most (Linux's default is
-//! 208 KiB); an answer that finds no room is lost and the next receive
-//! says `ENOBUFS`, once, as Linux's `netlink_overrun` does.
+//! 208 KiB). The answers to a request that find no room wait (`later`)
+//! and go into the queue as receives make room, so a dump bigger than
+//! the queue is read whole, as Linux goes on with a dump at each
+//! receive (`netlink_dump` from `netlink_recvmsg`). One request's
+//! answers wait at a time: while some do, the answers to another that
+//! find no room are lost, as an event that finds none always is, and
+//! the next receive says `ENOBUFS`, once, as Linux's `netlink_overrun`
+//! does.
 //!
 //! One spinlock (rank `condition`) covers every socket's queue and the
 //! list of ports; it is never held while the stack is asked (its picture
@@ -120,6 +126,10 @@ pub const Netlink = struct {
     head: ?*Datagram = null,
     tail: ?*Datagram = null,
     queued: usize = 0,
+    /// A request's answers that found no room yet, oldest first: each
+    /// goes into the queue when a receive makes room for it.
+    later: ?*Datagram = null,
+    later_tail: ?*Datagram = null,
     /// Answers were lost for want of room: the next receive says so.
     overrun: bool = false,
     readers: io.Queue = .{},
@@ -279,6 +289,12 @@ pub fn destroy(nl: *Netlink) void {
         nl.head = null;
         nl.tail = null;
         nl.queued = 0;
+        if (nl.later_tail) |t| {
+            t.next = left;
+            left = nl.later;
+        }
+        nl.later = null;
+        nl.later_tail = null;
         _ = nl.readers.endAll(0);
     }
     freeList(left);
@@ -682,18 +698,28 @@ pub fn procNetDev(allocator: std.mem.Allocator) error{OutOfMemory}![]u8 {
     return out.toOwnedSlice(allocator);
 }
 
-/// Put the answers `first` in `nl`'s queue, each while there is room;
-/// those that find none are lost (`overrun`).
+/// Put the answers `first` to a request in `nl`'s queue while there is
+/// room; from the first that finds none on they wait (`later`), unless
+/// another request's answers wait already: then those that find none
+/// are lost (`overrun`).
 fn queue(nl: *Netlink, first: ?*Datagram) void {
     if (first == null) return;
     var lost: ?*Datagram = null;
     {
         const held = lock.acquire();
         defer lock.release(held);
+        const may_wait = nl.later == null;
+        var waiting = false;
         var it = first;
         while (it) |d| {
             it = d.next;
             d.next = null;
+            if (!waiting and may_wait and nl.head != null and nl.queued + d.bytes.len > QUEUE_MAX) waiting = true;
+            if (waiting) {
+                if (nl.later_tail) |t| t.next = d else nl.later = d;
+                nl.later_tail = d;
+                continue;
+            }
             if (nl.queued + d.bytes.len > QUEUE_MAX) {
                 nl.overrun = true;
                 d.next = lost;
@@ -748,11 +774,26 @@ pub fn recv(nl: *Netlink, buf: []u8, nonblock: bool, peek: bool) Error!Received 
                 nl.queued -= d.bytes.len;
                 d.next = null;
                 gone = d;
+                moveLater(nl);
             }
             return .{ .n = n, .full = size, .from = d.from, .group = d.group, .creds = d.creds };
         }
         if (nonblock) return error.Again;
         if (!io.waitKillable(&nl.readers, &lock)) return error.Interrupted;
+    }
+}
+
+/// A request's answers that wait go into the queue while there is room
+/// (the lock held); with the queue empty, one goes in whatever its size.
+fn moveLater(nl: *Netlink) void {
+    while (nl.later) |d| {
+        if (nl.head != null and nl.queued + d.bytes.len > QUEUE_MAX) return;
+        nl.later = d.next;
+        if (nl.later == null) nl.later_tail = null;
+        d.next = null;
+        if (nl.tail) |t| t.next = d else nl.head = d;
+        nl.tail = d;
+        nl.queued += d.bytes.len;
     }
 }
 

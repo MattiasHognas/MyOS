@@ -116,6 +116,13 @@ test "SAE: the supplicant's commit and confirm sent as they are, the AP's told" 
     var a = try frame.parseAuth(out.tx.?[h.len..]);
     try expect(a.algorithm == frame.AuthAlg.sae and a.transaction == 1);
     try expectEqualSlices(u8, &.{ 19, 0, 0xAA }, a.rest);
+    // Tried again after SAE's longer wait, not open's.
+    try expectEqual(@as(?u64, station.SAE_TIMEOUT_NS), s.deadline);
+    out.reset();
+    s.tick(station.TIMEOUT_NS, &out);
+    try expect(out.tx == null);
+    s.tick(station.SAE_TIMEOUT_NS, &out);
+    try expect(out.tx != null);
     out.reset();
     s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.sae, 1, 0, &.{ 19, 0, 0xBB }), -30, 1, &out);
     try expectEqualSlices(std.meta.Tag(station.Event), &.{.auth}, kinds());
@@ -127,7 +134,13 @@ test "SAE: the supplicant's commit and confirm sent as they are, the AP's told" 
     h = try frame.parseHeader(out.tx.?);
     a = try frame.parseAuth(out.tx.?[h.len..]);
     try expect(a.transaction == 2);
+    try expectEqual(@as(?u64, 2 + station.SAE_TIMEOUT_NS), s.deadline);
     out.reset();
+    // The AP's commit again (an answer to the commit sent again, come
+    // after the confirm): old, not told.
+    s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.sae, 1, 0, &.{ 19, 0, 0xBB }), -30, 3, &out);
+    try expectEqual(@as(usize, 0), out.n_events);
+    try expectEqual(station.State.authenticating, s.state);
     s.receive(try frame.buildAuthReply(&buf, OWN, AP, 2, frame.AuthAlg.sae, 2, 0, &.{ 1, 0 }), -30, 3, &out);
     try expectEqual(station.State.authenticated, s.state);
     // An authentication type it does not do.

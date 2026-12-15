@@ -191,6 +191,8 @@ pub const kernel = struct {
         /// myfs volumes mounted in the VFS (`myfsfs.zig`; myfs itself is
         /// the module `myfs`).
         pub const myfsfs = @import("kernel/fs/myfsfs.zig");
+        /// What the filesystems on block devices share once mounted.
+        pub const blockfs = @import("kernel/fs/blockfs.zig");
     };
 
     /// Input devices as Linux's evdev makes them (`/dev/input/event<n>`).

@@ -949,7 +949,8 @@ then a dwell), a thread for the deadlines, one that tells `nl80211`
 what happened (never from within a call it made), and the station's
 network device `wlan0` beside the stack's card (`net/links.zig`: route
 netlink, the interface `ioctl`s and packet sockets see it; its carrier
-is the open port). The IP stack has one card, so there is no IP over
+is the open port; each interface beside the stack's gets the next
+number, none given twice, as Linux's `dev_new_index`). The IP stack has one card, so there is no IP over
 `wlan0` yet; packet sockets carry its frames. Its radio is the virtual
 pair's first (`net/hwsim.zig`, as Linux's `mac80211_hwsim`: an air
 between two radios, a frame heard by the other radio on the same

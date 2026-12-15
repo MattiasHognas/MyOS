@@ -39,6 +39,8 @@ const FREQ = 2412;
 const AP_IP = [4]u8{ 192, 168, 50, 1 };
 const OWN_IP = [4]u8{ 192, 168, 50, 2 };
 const ETH_P_LOCAL: u16 = 0x88B5;
+/// Scans made at the most before the network is taken as not there.
+const SCANS = 20;
 
 const NLMSG_ERROR = 2;
 const NLMSG_DONE = 3;
@@ -126,8 +128,20 @@ const SIOCGIFINDEX = 0x8933;
 const IFF_UP = 0x1;
 const IFF_RUNNING = 0x40;
 
+/// The access point's process (0 in the AP itself, and once it is
+/// collected).
+var ap_child: u64 = 0;
+
+/// A failing check ends the test, and its AP first: killed and
+/// collected, so that nothing of this run is left on the air for the
+/// next.
 fn expect(ok: bool, check: u64) void {
-    if (!ok) _ = lib.syscall(Sys.exit_group, check, 0, 0);
+    if (ok) return;
+    if (ap_child != 0) {
+        _ = lib.syscall(Sys.kill, ap_child, 9, 0); // SIGKILL
+        _ = lib.syscall6(Sys.wait4, ap_child, 0, 0, 0, 0, 0);
+    }
+    _ = lib.syscall(Sys.exit_group, check, 0, 0);
 }
 
 const Mode = enum { wpa2, wpa3, wrong };
@@ -358,6 +372,7 @@ pub fn main() noreturn {
         _ = lib.syscall(Sys.prctl, 1, 9, 0); // PR_SET_PDEATHSIG, SIGKILL
         accessPoint(if (mode == .wpa3) .wpa3 else .wpa2, @intCast(stop[0]), @intCast(ready[1]), @intCast(result[1]));
     }
+    ap_child = child;
     // The access point set up before the scan (in a Debug build its key
     // takes a while; a scan before it would find nothing).
     _ = lib.syscall(Sys.close, @intCast(ready[1]), 0, 0);
@@ -371,12 +386,15 @@ pub fn main() noreturn {
     var c: ap.Counters = undefined;
     expect(lib.syscall(Sys.read, @intCast(result[0]), @intFromPtr(&c), @sizeOf(ap.Counters)) == @sizeOf(ap.Counters), 143);
     var status: i32 = 0;
-    expect(lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0) == child and status == 0, 144);
+    const waited = lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0);
+    if (waited == child) ap_child = 0;
+    expect(waited == child and status == 0, 144);
     expect(c.auths == 1 and c.assocs == 1, 145);
     switch (mode) {
         .wpa2, .wpa3 => {
             expect(c.handshakes == 1 and c.arps == 1 and c.echoes == 1, 146);
-            expect(c.deauths_rx == 1 and c.rx_dropped == 0, 147);
+            expect(c.deauths_rx == 1, 147);
+            expect(c.rx_dropped == 0, 137);
             // Protected with WPA3, not with WPA2.
             expect(c.protected_deauths_rx == @intFromBool(mode == .wpa3), 148);
         },
@@ -442,26 +460,29 @@ fn run(mode: Mode) void {
     r = named("wlan0");
     expect(ifreq(udp, SIOCGIFFLAGS, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) & (IFF_UP | IFF_RUNNING) == IFF_UP, 16);
 
-    // A scan for the network on its channel, and its results.
-    a = .{};
-    a.u32_(ATTR_IFINDEX, ifindex);
-    const ss = a.open(ATTR_SCAN_SSIDS);
-    a.put(1, SSID);
-    a.close(ss);
-    const sf = a.open(ATTR_SCAN_FREQUENCIES);
-    a.u32_(0, FREQ);
-    a.close(sf);
-    expect(ackOf(ask(family, 0, CMD_TRIGGER_SCAN, a.bytes())) == 0, 20);
+    // A scan for the network on its channel, and its results; again
+    // while it is not among them, as `wpa_supplicant` scans again: a
+    // scan listens a few milliseconds after its probe, and the AP, a
+    // process, may not have run in them on a busy machine.
     var ev_buf: [4096]u8 = undefined;
-    _ = event(&.{CMD_NEW_SCAN_RESULTS}, &ev_buf) orelse return expect(false, 21);
     var bssid: [6]u8 = undefined;
     var bss_ies: [512]u8 = undefined;
     var bss_ies_len: usize = 0;
-    {
+    var found = false;
+    for (0..SCANS) |_| {
+        a = .{};
+        a.u32_(ATTR_IFINDEX, ifindex);
+        const ss = a.open(ATTR_SCAN_SSIDS);
+        a.put(1, SSID);
+        a.close(ss);
+        const sf = a.open(ATTR_SCAN_FREQUENCIES);
+        a.u32_(0, FREQ);
+        a.close(sf);
+        expect(ackOf(ask(family, 0, CMD_TRIGGER_SCAN, a.bytes())) == 0, 20);
+        _ = event(&.{CMD_NEW_SCAN_RESULTS}, &ev_buf) orelse return expect(false, 21);
         a = .{};
         a.u32_(ATTR_IFINDEX, ifindex);
         const seq = ask(family, F_DUMP, CMD_GET_SCAN, a.bytes());
-        var found = false;
         var done = false;
         while (!done) {
             const b = recvAll() orelse return expect(false, 22);
@@ -486,8 +507,9 @@ fn run(mode: Mode) void {
                 found = true;
             }
         }
-        expect(found, 26);
+        if (found) break;
     }
+    expect(found, 26);
     const ap_rsn_elem = blk: {
         const e = ie.find(bss_ies[0..bss_ies_len], ie.Id.rsn) orelse return expect(false, 27);
         const at = @intFromPtr(e.data.ptr) - @intFromPtr(&bss_ies) - 2;
@@ -808,8 +830,14 @@ fn saeJoin(ifindex: u32, bssid: [6]u8, passphrase: []const u8) [32]u8 {
             expect(false, 34);
             unreachable;
         };
-        const f = find(e.attrs, ATTR_FRAME) orelse unreachable;
-        const au = wframe.parseAuth(f[24..]) catch unreachable;
+        const f = find(e.attrs, ATTR_FRAME) orelse {
+            expect(false, 49); // timed out
+            unreachable;
+        };
+        const au = wframe.parseAuth(f[24..]) catch {
+            expect(false, 63);
+            unreachable;
+        };
         expect(au.algorithm == wframe.AuthAlg.sae and au.transaction == 1 and au.status == 0 and au.rest.len >= sae.COMMIT_LEN, 35);
         @memcpy(&peer_bytes, au.rest[0..sae.COMMIT_LEN]);
     }
@@ -833,15 +861,26 @@ fn saeJoin(ifindex: u32, bssid: [6]u8, passphrase: []const u8) [32]u8 {
     a.u32_(ATTR_AUTH_TYPE, AUTHTYPE_SAE);
     a.put(ATTR_AUTH_DATA, &cdata);
     expect(ackOf(ask(family, 0, CMD_AUTHENTICATE, a.bytes())) == 0, 38);
-    {
+    while (true) {
         const e = event(&.{CMD_AUTHENTICATE}, &ev_buf) orelse {
             expect(false, 39);
             unreachable;
         };
-        const f = find(e.attrs, ATTR_FRAME) orelse unreachable;
-        const au = wframe.parseAuth(f[24..]) catch unreachable;
+        const f = find(e.attrs, ATTR_FRAME) orelse {
+            expect(false, 48); // timed out
+            unreachable;
+        };
+        const au = wframe.parseAuth(f[24..]) catch {
+            expect(false, 64);
+            unreachable;
+        };
+        // The AP's commit again (it answered the commit the station
+        // layer sent again while the AP was still working out its own),
+        // told before the confirm went: the same one, nothing new.
+        if (au.transaction == 1 and au.status == 0 and au.rest.len >= sae.COMMIT_LEN and std.mem.eql(u8, au.rest[0..sae.COMMIT_LEN], &peer_bytes)) continue;
         expect(au.transaction == 2 and au.status == 0, 46);
         sae.checkConfirm(&keys, &commit, &peer, au.rest) catch expect(false, 47);
+        break;
     }
     return keys.pmk;
 }

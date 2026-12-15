@@ -589,6 +589,10 @@ pub const Cfg = struct {
     next_wiphy: u32 = 0,
     /// The number the next interface gets, after the stack's own.
     next_ifindex: u32 = 3,
+    /// Where interface numbers come from in the kernel, shared with its
+    /// other interfaces (`links.newIndex`); null: `next_ifindex` (the host
+    /// tests).
+    new_ifindex: ?*const fn () u32 = null,
 
     pub fn deinit(c: *Cfg) void {
         for (&c.wiphys) |*w| if (w.*) |*x| if (x.scan) |s| {
@@ -666,7 +670,7 @@ pub const Cfg = struct {
             addr[5] +%= @truncate(w.made);
         }
         w.made += 1;
-        slot.* = .{ .wiphy = w.idx, .identifier = w.next_wdev, .ifindex = c.next_ifindex, .iftype = iftype, .addr = addr, .owner_port = owner };
+        slot.* = .{ .wiphy = w.idx, .identifier = w.next_wdev, .ifindex = if (c.new_ifindex) |f| f() else c.next_ifindex, .iftype = iftype, .addr = addr, .owner_port = owner };
         w.next_wdev += 1;
         c.next_ifindex += 1;
         const i = &slot.*.?;
