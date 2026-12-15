@@ -2697,7 +2697,14 @@ fn userDriver() TestError!void {
     const faults_before = slot.faults;
     const domains_before = root.drivers.iommu.domainsInUse();
     const path = slot.path[0..slot.path_len];
-    const code = helpers.runProgramArgs("/test/pcidev", &.{ "/test/pcidev", path }, &.{}) orelse return error.Failed;
+    // Under QEMU's `amd-iommu` the program allows for its telling
+    // neither a fault's address nor its kind (`qemu_amd` there). Only
+    // the host's scenario says so, through fw_cfg, which only QEMU has:
+    // on a real machine every check is made.
+    var said: [8]u8 = undefined;
+    const amd = root.drivers.iommu.vendor() == .amdvi and fw_cfg.readFile("opt/myos/qemu-amd-iommu", &said) != null;
+    const args: []const []const u8 = if (amd) &.{ "/test/pcidev", path, "qemu-amd" } else &.{ "/test/pcidev", path };
+    const code = helpers.runProgramArgs("/test/pcidev", args, &.{}) orelse return error.Failed;
     if (code != 0) report("/test/pcidev failed check", code);
     try check(code == 0);
     try check(slot.claim == null);

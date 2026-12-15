@@ -789,6 +789,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "pagecache", "src/kernel/pagecache_core.zig" },
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },
         .{ "vtd_core", "src/drivers/vtd_core.zig" },
+        .{ "amdvi_core", "src/drivers/amdvi_core.zig" },
         .{ "mkgpt", "tools/mkgpt/image.zig" },
         .{ "fat32", "src/kernel/fs/fat32.zig" },
         .{ "mkfat", "tools/mkfat/image.zig" },

@@ -201,7 +201,7 @@ above it or of its own rank.
 14. `net_stack`: the network stack's lock
 15. `net_loop`: a CPU's loopback queue's lock; a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
 16. `condition`: a condition's lock (including a mutex's internal lock and an epoll instance's)
-17. `condition_nested`: a second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first; the IOMMU's lock (`drivers/iommu.zig`), taken while a handed-out device's is held
+17. `condition_nested`: a second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first; the IOMMU's lock (`drivers/vtd.zig`, `drivers/amdvi.zig`), taken while a handed-out device's is held
 18. `readiness`: an object's pollers' lock (`readiness.zig`)
 19. `epoll_ready`: an epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock
 20. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
