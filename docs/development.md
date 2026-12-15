@@ -474,8 +474,24 @@ run of 1000, 300 and 100 sleeps, the median and the 99th percentile):
 | 5 ms | 381 µs (p99 520) | 71 µs (p99 75) |
 
 Both wait their timer slack, 50 µs, past the time asked. MyOS's sleeps
-of a few milliseconds and more end some 300 µs later than Linux's,
-under the emulator too.
+of a few milliseconds and more end some 300 µs later than Linux's, and
+the time is not lost in MyOS. The kernel sets the TSC deadline for the
+sleep's deadline exactly; from the timer interrupt to the thread back
+in its system call takes MyOS about 7 µs. The interrupt itself comes
+late: in most 5 ms sleeps some 325 µs after the deadline, in the rest
+about 45 µs. That is the host waking up. The host core of the sleeping
+virtual CPU goes to its deepest idle state on every 5 ms sleep under
+both guests alike (the host's C3, which says 350 µs to leave it), but
+under MyOS the other virtual CPUs sleep too, with no tick (CPU 0 wakes
+once a second), and the whole host package goes deep; under Linux the
+other virtual CPUs wake some 50 to 100 times a second each, which keeps
+the package from it. With one idle MyOS CPU, not the sleeper's, woken
+every 2 ms (an experiment, not how MyOS runs), `sleep_late_5ms` is 72
+to 105 µs. It is the same without `cpuidle-haltpoll` in Linux's guest
+(74 µs), and with KVM's own halt polling turned off for MyOS's virtual
+CPUs (379 µs). A sleep of 1 ms or less is too short for the host to go
+that deep. On a host whose idle states are shallower, or that is busy,
+the two kernels come out alike.
 
 `futex_pingpong` keeps both threads to one CPU, so that each hand-off
 is a sleep, a wake-up and a switch on both kernels. Left free on two

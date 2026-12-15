@@ -22,7 +22,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- What a desktop's programs meet: a sleep of some milliseconds as punctual as a short one (MEM-25)
 - The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, HW-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
 - Wi-Fi (HW-3)
@@ -1576,7 +1575,7 @@ Next free id: NET-30
 
 ## Memory and scheduling
 
-Next free id: MEM-27
+Next free id: MEM-28
 
 *Planned*
 
@@ -1597,16 +1596,6 @@ Next free id: MEM-27
     [development](development.md#where-things-stand), and with what
     it led to `http_go` with 4 and 8 copies waits under 5% of the CPU
     time for the lock, with one copy no slower.
-- [ ] **MEM-25 A sleep of some milliseconds ends 350 µs late**: a
-  sleep of 1 ms or less ends about 60 µs after its time, as on Linux,
-  and one of 3 ms or more about 350 µs after (Linux: 71 µs;
-  `sleep_late_5ms`), under KVM and under TCG alike. The timer is set
-  by the TSC's deadline and the clock is the TSC, so the time is lost
-  between the interrupt and the thread running: find where a halted
-  CPU's wake-up for a timer some milliseconds away loses it (the idle
-  loop's polling before it halts, the way out of the halt, the wake of
-  a thread whose CPU sleeps). A compositor times its frames so.
-  - *Done when*: `sleep_late_5ms` is within 1.5 times Linux's.
 - [ ] **MEM-26 An idle CPU 0 wakes once a second**, for the test
   kernel's watchdog (`IDLE_MAX_NS`).
   - *Done when*: outside the test kernel an idle machine takes no
@@ -1625,6 +1614,18 @@ Next free id: MEM-27
     2 GiB, and running out is still a clean `EAGAIN`.
 *When needed*
 
+- [ ] **MEM-27 A short sleep on an idle virtual machine, early by what
+  the host takes to wake**: under KVM a sleep of a few milliseconds
+  ends about 325 µs late (`sleep_late_5ms` 381 µs, Linux 71 µs) because
+  the host's package goes to a deep idle state while every virtual CPU
+  idles; Linux's figure is lower only because its other virtual CPUs
+  wake often. A per-CPU average of how late the timer interrupt comes
+  after a long halt (1 ms or more) would let the timer be set that
+  much earlier for such halts, with polling and a short halt for the
+  rest: up to about 300 µs of CPU per long sleep, a power cost Linux
+  does not pay.
+  - *Done when*: `sleep_late_5ms` is within 1.5 times Linux's on an
+    idle host, and an idle machine burns no more than that per timer.
 - [ ] **MEM-24 Mappings where LTP found Linux's answer another**: a
   `MAP_GROWSDOWN` mapping does not grow (a touch below it is
   `SIGSEGV`; old thread libraries and some runtimes' stacks ask for
