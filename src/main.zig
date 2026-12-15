@@ -49,7 +49,6 @@ pub const drivers = struct {
     pub const rtc = @import("drivers/rtc.zig");
     pub const nvme = @import("drivers/nvme.zig");
     pub const nvme_block = @import("drivers/nvme_block.zig");
-    pub const virtio_net = @import("drivers/virtio_net.zig");
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
@@ -652,7 +651,6 @@ noinline fn initRest() void {
     // devices found that it matches, so nothing here has to know which
     // drivers the machine has.
     pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
-    pci.register(.{ .match = drivers.virtio_net.MATCH, .probe = drivers.virtio_net.probe });
     pci.register(.{ .match = drivers.virtio_input.MATCH, .probe = drivers.virtio_input.probe });
     pci.register(.{ .match = drivers.virtio_gpu.MATCH, .probe = drivers.virtio_gpu.probe });
     pci.register(.{ .match = .{ .class = .{ .class = 0x0c, .subclass = 0x03, .progif = 0x30 } }, .probe = drivers.xhci.probe });

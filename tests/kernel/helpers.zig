@@ -3308,7 +3308,50 @@ pub fn tcpEchoPort(buf: *[16]u8) ?[:0]const u8 {
     return buf[0..text.len :0];
 }
 
-const virtio_net = kernel_root.drivers.virtio_net;
+const driver_programs = kernel_root.kernel.driver_programs;
+const pcinet = kernel_root.kernel.pcinet;
+const NetCounters = @TypeOf(pcinet.counters(undefined).?);
+/// What the virtio-net driver takes in one round at most
+/// (`drivers/virtio_net.zig`, `BUDGET`: Linux's NAPI weight).
+const RX_BUDGET = 64;
+
+/// The virtio-net card and the driver program over it: null when the
+/// machine has none whose driver runs, attached, its link up.
+const DriverCard = struct { r: *driver_programs.Running, c: *pcinet.Card };
+
+fn virtioCard() ?DriverCard {
+    for (driver_programs.all()) |*r| {
+        if (!std.mem.eql(u8, r.name, "virtio_net")) continue;
+        const c = r.card orelse continue;
+        if (!driver_programs.waitCards(10_000)) return null;
+        return .{ .r = r, .c = c };
+    }
+    return null;
+}
+
+/// What the card's driver says it did (zero when it is not attached).
+fn cardCounters(v: DriverCard) NetCounters {
+    return pcinet.counters(v.c) orelse .{};
+}
+
+/// Signal `sig` to the card's driver process: false when none runs.
+fn signalDriver(v: DriverCard, sig: u32) bool {
+    const pid = v.r.pid.load(.acquire);
+    return pid != 0 and process.signalPid(pid, sig) == .sent;
+}
+
+/// The driver's thread (its process's only one) kept to the CPUs of
+/// `mask`; the CPUs it had, or null when no driver runs.
+fn driverAffinity(v: DriverCard, mask: u64) ?u64 {
+    const pid = v.r.pid.load(.acquire);
+    if (pid == 0) return null;
+    const p = process.findRetained(pid) orelse return null;
+    defer process.release(p);
+    const before = process.threadAffinity(p, pid, null) orelse return null;
+    _ = process.threadAffinity(p, pid, mask);
+    return before;
+}
+
 /// The buffers of the cases below (static: the test thread's kernel stack
 /// has no room for them).
 var flood_chunk: [2048]u8 = undefined;
@@ -3326,65 +3369,76 @@ fn floodIn(_: kernel_root.kernel.net.packet.Ip, _: u16, data: []const u8) void {
     if (data.len == FLOOD_SIZE) _ = flood_got.fetchAdd(1, .monotonic);
 }
 
-/// A thread kept to the card's thread's CPU that only counts its turns,
-/// and notes when it ran while frames waited for the card's thread, which
-/// had the queue: that thread let it run in the middle of a flood.
+/// A thread kept to the driver's CPU that only counts its turns, and
+/// notes when it ran while the driver had the receive queue (its
+/// interrupt off) after a round: the driver let it run in the middle of
+/// a flood.
 var flood_stop: std.atomic.Value(bool) = .init(false);
 var flood_turns: std.atomic.Value(u64) = .init(0);
 var flood_seen_mid: std.atomic.Value(bool) = .init(false);
-/// The card's thread's rounds when it was let go (the most there is until then).
+/// The driver's rounds when it was let go (the most there is until then).
 var flood_rounds_from: std.atomic.Value(u64) = .init(std.math.maxInt(u64));
+var flood_card: ?*pcinet.Card = null;
 var flood_done: usize = 0;
 var flood_waiter: WaitQueue = .{};
 
 fn floodSpinner() void {
-    while (!flood_stop.load(.acquire)) {
+    var n: u64 = 0;
+    while (!flood_stop.load(.acquire)) : (n += 1) {
         _ = flood_turns.fetchAdd(1, .monotonic);
-        if (virtio_net.waiting() != 0 and !virtio_net.interruptOn() and
-            @atomicLoad(u64, &virtio_net.stats.rounds, .monotonic) > flood_rounds_from.load(.acquire)) flood_seen_mid.store(true, .release);
+        // (The counters now and then: they are read under the card's lock.)
+        if (n % 64 == 0) if (flood_card) |c| if (pcinet.counters(c)) |k| {
+            if (k.irq_off > k.irq_on and k.rounds > flood_rounds_from.load(.acquire)) flood_seen_mid.store(true, .release);
+        };
         std.atomic.spinLoopHint();
     }
     _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
     signalDone(&flood_done, &flood_waiter);
 }
 
-/// The spinner started on CPU 0, with the card's thread kept there too;
-/// the card's thread's CPUs before, for `floodSpinnerStop`.
-fn floodSpinnerStart() ?u64 {
-    const rx = virtio_net.rx_thread orelse return null;
+/// The spinner started on CPU 0, with the driver's thread kept there too;
+/// the driver's CPUs before, for `floodSpinnerStop`.
+fn floodSpinnerStart(v: DriverCard) ?u64 {
     flood_stop.store(false, .release);
     flood_seen_mid.store(false, .release);
     flood_rounds_from.store(std.math.maxInt(u64), .release);
     flood_turns.store(0, .release);
+    flood_card = v.c;
     flood_done = 0;
-    const spinner = thread.create(floodSpinner, null) catch return null;
+    const before = driverAffinity(v, 1) orelse return null;
+    const spinner = thread.create(floodSpinner, null) catch {
+        _ = driverAffinity(v, before);
+        return null;
+    };
     spinner.affinity = 1;
-    const before = thread.affinityOf(rx);
-    thread.setAffinity(rx, 1);
     thread.start(spinner);
     return before;
 }
 
-fn floodSpinnerStop(rx_affinity: u64) void {
+fn floodSpinnerStop(v: DriverCard, affinity: u64) void {
     flood_stop.store(true, .release);
     waitForDone(&flood_done, 1, &flood_waiter);
-    if (virtio_net.rx_thread) |rx| thread.setAffinity(rx, rx_affinity);
+    flood_card = null;
+    _ = driverAffinity(v, affinity);
 }
 
-/// NAPI on the card's receive queue (`virtio_net.napiPoll`), with a flood
-/// of datagrams from the host. While the card's thread is held (as on a
-/// CPU busy with other work) frames wait in the ring, and only the first
-/// interrupts; let go, it takes them `BUDGET` a round, more than one
-/// round, and a thread of its CPU runs between rounds while frames still
-/// wait; each interrupt-off has its interrupt-on, and the interrupt is on
-/// at the end (a ping's reply comes by it). Few interrupts for many
-/// frames, and the datagrams arrive (UDP may lose some on the host: nine
-/// tenths at least). 0 if there is no card or no peer on the host.
+/// NAPI on the card's receive queue, in its driver process
+/// (`drivers/virtio_net.zig`, `pollLoop`), with a flood of datagrams from
+/// the host. While the driver is stopped (`SIGSTOP`, as a CPU busy with
+/// other work would hold it) frames wait in the device's ring; let go
+/// (`SIGCONT`), it takes them `RX_BUDGET` a round, more than one round,
+/// and a thread of its CPU runs between rounds while it still has the
+/// queue; each interrupt-off has its interrupt-on at the end (a ping's
+/// reply comes by it). Few interrupts for many frames, and the datagrams
+/// arrive (UDP may lose some on the host: nine tenths at least). The
+/// counts are those the driver keeps where the kernel reads them
+/// (`pcinet.counters`). 0 if there is no such card or no peer on the
+/// host.
 pub fn networkRxFlood() u32 {
     var text: [16]u8 = undefined;
     const port_text = tcpEchoPort(&text) orelse return 0;
     const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
-    if (virtio_net.rx_thread == null) return 0;
+    const v = virtioCard() orelse return 0;
     useQemuAddress();
     const stack = kernel_root.kernel.net.stack;
     const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
@@ -3393,29 +3447,47 @@ pub fn networkRxFlood() u32 {
     stack.udpBind(FLOOD_PORT, floodIn) catch return 3;
     defer stack.udpUnbind(FLOOD_PORT);
 
-    const before = virtio_net.stats;
-    virtio_net.hold.store(true, .release);
+    // The request goes out through the driver; once it has handed it to
+    // the device, the driver is stopped (on its way out of the kernel),
+    // most likely before the flood is back; what it took of it before it
+    // stopped is counted, not checked.
+    const before = cardCounters(v);
     var request: [32]u8 = undefined;
-    stack.udpSend(host, FLOOD_PORT, port, std.fmt.bufPrint(&request, "flood {d} {d}", .{ FLOOD_COUNT, FLOOD_SIZE }) catch unreachable) catch {
-        virtio_net.hold.store(false, .release);
-        return 4;
-    };
+    stack.udpSend(host, FLOOD_PORT, port, std.fmt.bufPrint(&request, "flood {d} {d}", .{ FLOOD_COUNT, FLOOD_SIZE }) catch unreachable) catch return 4;
+    const sent_by = clock.nanos() + 2 * std.time.ns_per_s;
+    while (cardCounters(v).sent == before.sent and clock.nanos() < sent_by) std.atomic.spinLoopHint();
+    if (!signalDriver(v, abi.SIGSTOP)) return 5;
     // Frames come in and wait (the ring holds 128; QEMU keeps the rest).
+    // Each batch raises the device's interrupt, which no driver turns off
+    // now (the local APIC makes one of those that come while one is
+    // pending): waited for until none has come for 20 ticks.
     const filled_by = clock.nanos() + 3 * std.time.ns_per_s;
-    while (virtio_net.waiting() < 100 and clock.nanos() < filled_by) timer.sleepTicks(1);
-    const queued = virtio_net.waiting();
-    const held_interrupts = virtio_net.stats.interrupts - before.interrupts;
-    const rx_affinity = floodSpinnerStart() orelse {
-        virtio_net.hold.store(false, .release);
-        return 5;
+    var raised = pcinet.unreadInterrupts(v.c);
+    var quiet: usize = 0;
+    while (clock.nanos() < filled_by and quiet < 20) {
+        timer.sleepTicks(1);
+        const now = pcinet.unreadInterrupts(v.c);
+        quiet = if (now == raised) quiet + 1 else 0;
+        raised = now;
+    }
+    const held = cardCounters(v);
+    // Stopped: it takes nothing in over 5 more ticks.
+    timer.sleepTicks(5);
+    const still_held = cardCounters(v);
+    const rx_affinity = floodSpinnerStart(v) orelse {
+        _ = signalDriver(v, abi.SIGCONT);
+        return 6;
     };
-    // (Seen in the middle only once the card's thread has taken a round:
-    // before that it is still asleep in its hold.)
-    flood_rounds_from.store(@atomicLoad(u64, &virtio_net.stats.rounds, .monotonic), .release);
-    virtio_net.hold.store(false, .release);
+    // (Seen in the middle only once the driver has taken a round: before
+    // that it is still stopped.)
+    flood_rounds_from.store(held.rounds, .release);
+    if (!signalDriver(v, abi.SIGCONT)) {
+        floodSpinnerStop(v, rx_affinity);
+        return 7;
+    }
     // Taken in: all of it, or nothing more over 50 sleeps of a tick (half
     // a second, counted in sleeps: a stretch the host holds the guest up
-    // is one of them, not all); the card's thread idle again.
+    // is one of them, not all); the driver idle again.
     const until = clock.nanos() + 10 * std.time.ns_per_s;
     var last = flood_got.load(.acquire);
     var still: usize = 0;
@@ -3427,38 +3499,34 @@ pub fn networkRxFlood() u32 {
             last = got;
             still = 0;
         }
-        if (!virtio_net.interruptOn()) continue;
+        const k = cardCounters(v);
+        if (k.irq_off != k.irq_on) continue;
         if (got >= FLOOD_COUNT or still > 50) break;
     }
-    floodSpinnerStop(rx_affinity);
-    // The counts are read with the card's thread at rest, and the offs
-    // and ons compared as they stand since boot, not since `before`: the
-    // thread may have been in the middle of a round when `before` was
-    // read (the reply to the ping above had just come in: its interrupt
-    // off, and not yet on again), and then one more on than off follows
-    // however long one waits (check 15, one run in seven under KVM on a
-    // busy machine, 2026-11-30). At rest the two are equal.
-    var after = virtio_net.stats;
+    floodSpinnerStop(v, rx_affinity);
+    // The counts read with the driver at rest, the offs and ons compared
+    // as they stand since its start: at rest the two are equal.
+    var after = cardCounters(v);
     const settled_by = clock.nanos() + 2 * std.time.ns_per_s;
     while (clock.nanos() < settled_by) {
-        if (virtio_net.interruptOn() and after.irq_off == after.irq_on) break;
+        if (after.irq_off == after.irq_on) break;
         timer.sleepTicks(1);
-        after = virtio_net.stats;
+        after = cardCounters(v);
     }
     const frames = after.frames - before.frames;
     const interrupts = after.interrupts - before.interrupts;
-    kernel_root.print("  flood: {d} of {d} datagrams, {d} frames, {d} interrupts ({d} while {d} frames waited), {d} rounds, {d} at the budget, {d} found after the interrupt was on\n", .{
-        flood_got.load(.acquire),     FLOOD_COUNT,                              frames,                                   interrupts, held_interrupts, queued,
+    kernel_root.print("  flood: {d} of {d} datagrams, {d} frames ({d} before the driver stopped), {d} interrupts handled ({d} raised while it was stopped), {d} rounds, {d} at the budget, {d} found after the interrupt was on\n", .{
+        flood_got.load(.acquire),     FLOOD_COUNT,                              frames,                                   held.frames - before.frames, interrupts, raised,
         after.rounds - before.rounds, after.budget_spent - before.budget_spent, after.rearmed_busy - before.rearmed_busy,
     });
-    if (queued <= virtio_net.BUDGET) return 10; // too few waited for a round to use its budget
-    if (held_interrupts * 8 > queued) return 11; // an interrupt for each frame, though the thread had the queue
+    if (after.frames - held.frames <= RX_BUDGET) return 10; // too few came for a round to use its budget
+    if (still_held.frames != held.frames) return 11; // the driver took frames in while it was stopped
     if (after.budget_spent == before.budget_spent) return 12; // no round stopped at the budget
-    if (after.most_in_round > virtio_net.BUDGET) return 13;
-    if (after.rounds - before.rounds < frames / virtio_net.BUDGET) return 14;
+    if (after.most_in_round > RX_BUDGET) return 13;
+    if (after.rounds - before.rounds < frames / RX_BUDGET) return 14;
     if (after.irq_off != after.irq_on) return 15; // an off with no on
     if (after.irq_off == before.irq_off) return 16;
-    if (!virtio_net.interruptOn()) return 17;
+    if (after.irq_on == before.irq_on) return 17; // the interrupt never on again
     if (interrupts * 4 > frames) return 18; // not fewer interrupts than frames
     if (!flood_seen_mid.load(.acquire)) return 19; // nothing else ran on its CPU while frames waited
     if (flood_got.load(.acquire) < FLOOD_COUNT * 9 / 10) return 20;
@@ -3468,14 +3536,14 @@ pub fn networkRxFlood() u32 {
 }
 
 /// A stream from the host (the peer's source: 256 KiB on one connection)
-/// while a thread kept to the card's thread's CPU spins: every byte comes,
+/// while a thread kept to the driver's CPU spins: every byte comes,
 /// in order, and the spinner gets turns all the while. 0 if there is no
-/// card or no peer on the host.
+/// virtio-net card whose driver runs, or no peer on the host.
 pub fn networkRxStream() u32 {
     var text: [16]u8 = undefined;
     const port_text = tcpEchoPort(&text) orelse return 0;
     const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
-    if (virtio_net.rx_thread == null) return 0;
+    const v = virtioCard() orelse return 0;
     useQemuAddress();
     const stack = kernel_root.kernel.net.stack;
     const host = kernel_root.kernel.net.packet.ip(10, 0, 2, 2);
@@ -3484,8 +3552,8 @@ pub fn networkRxStream() u32 {
     defer stack.tcp_config = .{};
     const cn = stack.tcpConnect(host, port, 5000) catch return 2;
     defer stack.tcpClose(cn);
-    const rx_affinity = floodSpinnerStart() orelse return 3;
-    const frames = virtio_net.stats.frames;
+    const rx_affinity = floodSpinnerStart(v) orelse return 3;
+    const frames = cardCounters(v).frames;
     const total = 4 * 65536;
     var failed: u32 = 0;
     // "source", and a byte for each 64 KiB.
@@ -3512,26 +3580,27 @@ pub fn networkRxStream() u32 {
         got += n;
     }
     const turns = flood_turns.load(.acquire) - turns_before;
-    floodSpinnerStop(rx_affinity);
+    floodSpinnerStop(v, rx_affinity);
     if (failed != 0) return failed;
     if (turns == 0) return 9; // the spinner had no turn while the stream came
-    if (virtio_net.stats.frames - frames < total / 1460) return 10;
+    if (cardCounters(v).frames - frames < total / 1460) return 10;
     return 0;
 }
 
 /// The cable out and in again (`tools/net-peer` asks QEMU's monitor): the
-/// device's configuration interrupt says so each time and the stack
+/// device's configuration interrupt tells its driver each time and the stack
 /// knows; while it is out ARP has forgotten the host, a datagram is
 /// reported sent at once (as on Linux) and is lost, and what is written
 /// on a TCP connection is lost on the way. When it is back the connection
 /// sends again at once (not when its backed-off timer says): everything
 /// comes back from the echo server and the connection lives on; and the
-/// lease DHCP gave is renewed. 0 if there is no card or no peer.
+/// lease DHCP gave is renewed. 0 if there is no virtio-net card whose
+/// driver runs, or no peer.
 pub fn networkLinkChange() u32 {
     var text: [16]u8 = undefined;
     const port_text = tcpEchoPort(&text) orelse return 0;
     const port = std.fmt.parseInt(u16, port_text, 10) catch return 1;
-    if (virtio_net.rx_thread == null) return 0;
+    const v = virtioCard() orelse return 0;
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     const host = ip(10, 0, 2, 2);
@@ -3546,7 +3615,7 @@ pub fn networkLinkChange() u32 {
     defer stack.tcp_config = .{};
     const cn = stack.tcpConnect(host, port, 5000) catch return 5;
     defer stack.tcpClose(cn);
-    const changes = virtio_net.stats.link_changes;
+    const changes = cardCounters(v).link_changes;
     const link_resends = cn.link_resends;
     // A netlink socket that listens for links (`RTMGRP_LINK`, what .NET's
     // NetworkChange opens): told when the link goes down, and when it is
@@ -3561,8 +3630,8 @@ pub fn networkLinkChange() u32 {
     var until = clock.nanos() + 5 * std.time.ns_per_s;
     while (stack.linkIsUp() and clock.nanos() < until) timer.sleepTicks(1);
     if (stack.linkIsUp()) return 7;
-    if (virtio_net.linkUp()) return 8;
-    if (virtio_net.stats.link_changes != changes + 1) return 9;
+    if (pcinet.isUp(v.c)) return 8;
+    if (cardCounters(v).link_changes != changes + 1) return 9;
     if (stack.knows(host)) return 10; // ARP forgot what it knew
     // A datagram: sent, as Linux says, and lost; at once, with no wait for
     // ARP.
@@ -3594,13 +3663,13 @@ pub fn networkLinkChange() u32 {
     }
     if (!stack.linkIsUp()) return 16;
     const up_ms = clock.nanos() / std.time.ns_per_ms;
-    if (virtio_net.stats.link_changes != changes + 2) return 17;
+    if (cardCounters(v).link_changes != changes + 2) return 17;
     // The listener was told of both: two RTM_NEWLINK for eth0, the first
     // without IFF_RUNNING, the second with it, each saying that it and
     // IFF_LOWER_UP changed.
     for ([_]bool{ false, true }) |running| {
         var message: [128]u8 = undefined;
-        // Told on the card's thread after the change is counted, which
+        // Told on the driver's thread after the change is counted, which
         // on another CPU may be a moment after this one saw the count.
         const told_by = clock.nanos() + std.time.ns_per_s;
         const got_told = while (true) {
@@ -3977,6 +4046,25 @@ pub fn networkDhcpLease() u32 {
     stack.setAddress(by_hand, ip(255, 255, 255, 0), ip(10, 0, 2, 2));
     if (stack.keepAddress(&keeper, 200) != .waited or stack.address != by_hand or stack.lease != null) return 66;
     if (!stack.configure(3000) or stack.address != qemu) return 67;
+    // With the link down nothing is asked: the keeper waits for the link
+    // (here 100 ms), and asks as soon as it comes up.
+    const dev = netdev.first() orelse return 68;
+    stack.clearAddress();
+    stack.link_wait_ms = 100;
+    defer stack.link_wait_ms = 60_000;
+    stack.linkChanged(dev, false);
+    keeper = .{};
+    const sent = stack.stats.sent;
+    if (stack.keepAddress(&keeper, 200) != .waited or keeper.unanswered != 0) {
+        stack.linkChanged(dev, true);
+        return 69;
+    }
+    if (stack.stats.sent != sent) {
+        stack.linkChanged(dev, true);
+        return 70; // no ask went out
+    }
+    stack.linkChanged(dev, true);
+    if (stack.keepAddress(&keeper, 3000) != .address or stack.address != qemu) return 71;
     return 0;
 }
 
@@ -9716,7 +9804,6 @@ pub fn ioRequests() u32 {
 /// rings' counters, so a frame that went nowhere shows where it stopped.
 pub fn printNetState() void {
     const stack = kernel_root.kernel.net.stack;
-    const pcinet = kernel_root.kernel.pcinet;
     const s = stack.stats;
     kernel_root.print("  stack: received {d} dropped {d} sent {d} arp_asked {d}\n", .{ s.received, s.dropped, s.sent, s.arp_asked });
     for (pcinet.all()) |*c| {

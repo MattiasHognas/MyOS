@@ -50,7 +50,7 @@ pub const Rank = enum(u8) {
     /// `epoll_ctl`, the close of an open file and of an epoll instance,
     /// before the instance's own lock.
     epoll_registry,
-    /// A network card's receive queue (`virtio_net.zig`): held while it
+    /// A network card's receive queue (`pcinet.zig`): held while it
     /// gives a frame to the stack.
     net_rx,
     /// One TCP connection (`net/stack.zig`): its protocol state and

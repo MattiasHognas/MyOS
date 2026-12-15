@@ -81,9 +81,8 @@ fn err(e: E) u64 {
 
 /// The most devices handed out: a machine's few, more than any test has.
 const MAX_SLOTS = 8;
-/// The most separate allocations of DMA memory one claim makes: a
-/// network card's rings and buffers, a page each, are some 70.
-const MAX_DMA = 128;
+/// The most separate allocations of DMA memory one claim makes.
+const MAX_DMA = uapi.DMA_PAGES;
 
 /// A device that can be handed out, and its claim if it has one.
 pub const Slot = struct {
@@ -94,9 +93,10 @@ pub const Slot = struct {
     path_len: usize = 0,
     lock: SpinLock = .{ .rank = .condition },
     claim: ?*Claim = null,
-    /// The vector its interrupts come on, given the first time (0: none
-    /// yet); kept for good, its handler finding the slot by it.
-    vector: u8 = 0,
+    /// The vector each of its interrupts comes on (MSI, or an MSI-X
+    /// entry), given the first time (0: none yet); kept for good, its
+    /// handler finding the slot and the entry by it.
+    vectors: [uapi.IRQ_ENTRIES]u8 = @splat(0),
     /// Its MSI-X table, mapped the first time it is used.
     msix_table: ?msix.Table = null,
     /// The IOMMU's faults for it, ever (a claim counts its own too).
@@ -112,8 +112,10 @@ pub const Slot = struct {
 
 var slots: [MAX_SLOTS]Slot = undefined;
 var n_slots: usize = 0;
-/// The slot each vector given out serves (`MAX_SLOTS`: none).
+/// The slot each vector given out serves (`MAX_SLOTS`: none), and which
+/// of its interrupts it is.
 var vector_slot: [256]u8 = @splat(MAX_SLOTS);
+var vector_entry: [256]u8 = @splat(0);
 
 const Bar = struct { phys: u64 = 0, size: u64 = 0, io: bool = false, is64: bool = false };
 
@@ -143,9 +145,10 @@ pub const Claim = struct {
     n_dma: usize = 0,
     next_iova: u64 = uapi.DMA_BASE,
     dma_bytes: u64 = 0,
-    /// Interrupts not yet read, whether they are on, its readers and
-    /// pollers, and what moves with each (for edge-triggered `epoll`).
-    irqs: u64 = 0,
+    /// Interrupts not yet read, by entry, whether they are on, its
+    /// readers and pollers, and what moves with each (for edge-triggered
+    /// `epoll`).
+    irqs: [uapi.IRQ_ENTRIES]u64 = @splat(0),
     irq_on: bool = false,
     readers: io.Queue = .{},
     source: readiness.Source = .{},
@@ -525,21 +528,32 @@ fn dmaAlloc(c: *Claim, arg: u64) u64 {
     return if (toUser(arg, req)) 0 else err(.FAULT);
 }
 
-fn irqEnable(c: *Claim, kind: u64) u64 {
+fn irqEnable(c: *Claim, arg: u64) u64 {
     const s = c.slot;
     const d = s.dev;
+    const kind = arg & 0xFF;
+    const entry_wide = arg >> 8;
+    if (entry_wide >= uapi.IRQ_ENTRIES) return err(.INVAL);
+    const entry: u8 = @intCast(entry_wide);
     const has_msix = pci.findCap(d, 0x11, 0) != null;
-    if (s.vector == 0) {
+    const msi_cap = msi.find(d);
+    const use_msi = msi_cap != null and !(kind == uapi.IRQ_MSIX and has_msix);
+    // Only MSI-X has more than one interrupt here.
+    if (entry != 0 and (use_msi or !has_msix)) return err(.INVAL);
+    if (!use_msi and has_msix) {
+        if (s.msix_table == null) s.msix_table = msix.find(d);
+        if (entry >= s.msix_table.?.size) return err(.INVAL);
+    }
+    if (s.vectors[entry] == 0) {
         const v = idt.claimVector(onIrq) orelse return err(.NOSPC);
         vector_slot[v] = @intCast((@intFromPtr(s) - @intFromPtr(&slots[0])) / @sizeOf(Slot));
-        s.vector = v;
+        vector_entry[v] = entry;
+        s.vectors[entry] = v;
     }
-    const msi_cap = msi.find(d);
-    if (msi_cap != null and !(kind == uapi.IRQ_MSIX and has_msix)) {
-        msi.route(d, msi_cap.?, s.vector, apic.id());
+    if (use_msi) {
+        msi.route(d, msi_cap.?, s.vectors[0], apic.id());
     } else if (has_msix) {
-        if (s.msix_table == null) s.msix_table = msix.find(d);
-        msix.route(s.msix_table.?, 0, s.vector, apic.id());
+        msix.route(s.msix_table.?, entry, s.vectors[entry], apic.id());
         msix.enable(s.msix_table.?);
     } else return err(.NODEV); // INTx is not handed out
     // A message is a write of the device's: it needs bus mastering, as
@@ -551,8 +565,8 @@ fn irqEnable(c: *Claim, kind: u64) u64 {
     return 0;
 }
 
-/// A handed-out device's interrupt: counted for its claim, its readers
-/// ended, its pollers told.
+/// A handed-out device's interrupt: counted for its claim, by entry, its
+/// readers ended, its pollers told.
 fn onIrq(frame: *idt.Frame) void {
     const index = vector_slot[frame.vector];
     if (index >= n_slots) return;
@@ -560,7 +574,7 @@ fn onIrq(frame: *idt.Frame) void {
     const held = s.lock.acquire();
     defer s.lock.release(held);
     const c = s.claim orelse return;
-    c.irqs += 1;
+    c.irqs[vector_entry[frame.vector]] += 1;
     changedLocked(c);
 }
 
@@ -593,33 +607,48 @@ fn onFault(f: iommu.Fault) void {
     }
 }
 
-/// `read`: 8 bytes, how many interrupts came since the last read,
-/// waiting while none has (`EAGAIN` with `nonblock`). `EINVAL` for less
-/// than 8 bytes or before the interrupt is on.
+/// `read`: how many interrupts came since the last read, waiting while
+/// none has (`EAGAIN` with `nonblock`): 8 bytes, all of them; 16 or more,
+/// each entry's (`uapi.IRQ_ENTRIES` words at most). `EINVAL` for less
+/// than 8 bytes or before an interrupt is on.
 pub fn read(c: *Claim, ptr: u64, count: u64, nonblock: bool) u64 {
     if (count < 8) return err(.INVAL);
     const s = c.slot;
-    const n = blk: {
+    var counts: [uapi.IRQ_ENTRIES]u64 = undefined;
+    {
         const held = s.lock.acquire();
         defer s.lock.release(held);
         if (!c.irq_on) return err(.INVAL);
-        while (c.irqs == 0 and c.net_events == 0) {
+        while (pendingLocked(c) == 0 and c.net_events == 0) {
             if (nonblock) return err(.AGAIN);
             if (!io.waitKillable(&c.readers, &s.lock)) return err(.INTR);
         }
-        const n = c.irqs;
-        c.irqs = 0;
+        counts = c.irqs;
+        c.irqs = @splat(0);
         c.net_events = 0;
-        break :blk n;
-    };
-    return if (toUser(ptr, n)) 8 else err(.FAULT);
+    }
+    if (count < 16) {
+        var n: u64 = 0;
+        for (counts) |k| n += k;
+        return if (toUser(ptr, n)) 8 else err(.FAULT);
+    }
+    const len: usize = @as(usize, @intCast(@min(count / 8, uapi.IRQ_ENTRIES))) * 8;
+    uaccess.copyToUser(ptr, std.mem.sliceAsBytes(&counts)[0..len]) catch return err(.FAULT);
+    return len;
+}
+
+/// The interrupts not yet read, of every entry. Under the slot's lock.
+pub fn pendingLocked(c: *const Claim) u64 {
+    var n: u64 = 0;
+    for (c.irqs) |k| n += k;
+    return n;
 }
 
 /// Whether an interrupt waits to be read.
 pub fn readable(c: *Claim) bool {
     const held = c.slot.lock.acquire();
     defer c.slot.lock.release(held);
-    return c.irqs != 0 or c.net_events != 0;
+    return pendingLocked(c) != 0 or c.net_events != 0;
 }
 
 pub fn sourceOf(c: *Claim) *readiness.Source {

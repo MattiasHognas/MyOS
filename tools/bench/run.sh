@@ -204,19 +204,25 @@ for m in drivers/nvme/common/nvme-keyring drivers/nvme/common/nvme-auth drivers/
 done
 (cd "$cpio_dir" && find . | cpio -o -H newc --quiet) >"$out/linux-initramfs.cpio"
 
-# MyOS's network card: virtio-net, or with BENCH_NIC=e1000e the e1000e,
-# whose driver runs as a process behind VT-d (QEMU's intel-iommu, which
-# must come before the other devices and wants the interrupt controller
-# split). The Linux guest has no card either way.
+# MyOS's network card: virtio-net, or with BENCH_NIC=e1000e the e1000e.
+# Either driver is a process, which drives a device only behind an
+# IOMMU: MyOS's machine has QEMU's intel-iommu, before the card (virtio
+# takes its DMA's way when it is plugged in), and virtio-net sends its
+# DMA through it (`iommu_platform=on`, which a modern-only device has).
+# The e1000e's run has interrupt remapping too, which wants the
+# interrupt controller split. The Linux guest has neither a card nor an
+# IOMMU.
 nic=${BENCH_NIC:-virtio-net-pci}
 machine=q35
-first_devices=()
+nic_device="$nic,disable-legacy=on,iommu_platform=on"
+myos_iommu=(-device intel-iommu,intremap=off)
 if [[ "$nic" == e1000e ]]; then
     machine=q35,kernel-irqchip=split
-    first_devices=(-device intel-iommu,intremap=on)
+    nic_device="$nic"
+    myos_iommu=(-device intel-iommu,intremap=on)
 fi
 
-qemu_common=(-machine "$machine" "${first_devices[@]}" -enable-kvm -cpu host,+invtsc -smp "$cpus" -m "$memory"
+qemu_common=(-machine "$machine" -enable-kvm -cpu host,+invtsc -smp "$cpus" -m "$memory"
     -display none -monitor none -serial stdio -no-reboot
     -pidfile "$out/qemu.pid"
     -drive file="$disk",if=none,id=disk,format=raw,cache=none,aio=native
@@ -336,11 +342,11 @@ run_myos() { # $1: the output file
         if [[ -s "$out/peer.ports" ]]; then
             local echo_port
             read -r echo_port _ <"$out/peer.ports"
-            net=(-netdev user,id=net0,ipv6=off -device "$nic",netdev=net0
+            net=(-netdev user,id=net0,ipv6=off -device "$nic_device,netdev=net0"
                 -fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port")
         fi
     fi
-    start_qemu "$1" \
+    start_qemu "$1" "${myos_iommu[@]}" \
         -cdrom zig-out/test/os.iso -boot d \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="bench${only:+:$only}" \

@@ -2823,7 +2823,7 @@ Next free id: HW-26
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
 
-- [ ] **HW-18 The other drivers moved out, one at a time**: virtio-net,
+- [ ] **HW-18 The other drivers moved out, one at a time**:
   NVMe, xHCI with the keyboards and mice, virtio's input devices, the
   PS/2 keyboard and mouse, and the display. Each is one change with its
   own measurement, the disk's last: NVMe is under every read and write
@@ -2970,15 +2970,6 @@ Next free id: TEST-35
   so `/test/pcidev` stops taking address 0 under QEMU's `amd-iommu`. The
   events' read and write flags are still wrong there.
   - *Done when*: CI runs 11.2.0 and the allowance for address 0 is gone.
-- [ ] **TEST-33 The first ping after a driver process attaches, unanswered
-  once**: in CI's UEFI Debug job the e1000e scenario's first ping after
-  the e1000e's driver attached got no answer in 2 s, and the next case's
-  ping did; 44 runs here (QEMU 11.1.3 and 11.1.4, one and two host CPUs)
-  did not show it again. PCI configuration reads had no lock then, which
-  is fixed. The check prints the stack's and the card's counters if it
-  fails again.
-  - *Done when*: it is seen again and its cause found and fixed, or
-    a month of CI runs shows no recurrence.
 - [ ] **TEST-31 The walk's own frames smaller, and setting times
   measured**: every path a system call walks has `Path.fromWalkInto`
   (its `Walking` is 424 bytes) and `vfs.walkGiven` (624) on the stack,

@@ -370,8 +370,14 @@ read -ra extra <<<"${MYOS_QEMU_EXTRA:-}"
 machine_opts=""
 # The network card of the machine being booted (set by `boot_scenario`):
 # virtio-net for every scenario but the e1000e one, which has the real
-# card's instead.
-nic_device=("-device" "virtio-net-pci,netdev=net0")
+# card's instead. Its driver is a process, which drives only a device
+# whose DMA the IOMMU holds: virtio's goes through the IOMMU only with
+# `iommu_platform=on` (VIRTIO_F_ACCESS_PLATFORM).
+nic_device=("-device" "virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on")
+# The machine's IOMMU (set by `boot_scenario`): Intel's for every
+# scenario, without interrupt remapping (which wants a split irqchip),
+# but those that ask for it or for AMD's. Before the devices it holds.
+iommu_device=("-device" "intel-iommu,intremap=off")
 # Extra QEMU options for the scenario being booted (set by
 # `boot_scenario`): the usb scenario's controller and devices, and the
 # QMP socket the host injects keys through.
@@ -622,6 +628,7 @@ run_qemu() {
         -display none -monitor none -serial stdio \
         -no-reboot \
         "${ovmf_pflash[@]}" \
+        "${iommu_device[@]}" \
         -drive file="$disk",if=none,id=nvm,format=raw \
         -device nvme,serial=myos-test,drive=nvm \
         -netdev "user,id=net0,ipv6=off$forward" "${nic_device[@]}" \
@@ -675,11 +682,12 @@ install_boot() {
             -machine q35 -cpu max -smp 2 -m 1G \
             "${media[@]}" "${fw[@]}" \
             -display none -monitor none -serial stdio -no-reboot \
+            -device intel-iommu,intremap=off \
             -drive file="$install_disk",if=none,id=target,format=raw \
             -device "nvme,serial=myos-target,drive=target$boot_index" \
             -drive file="$install_other",if=none,id=other,format=raw \
             -device nvme,serial=myos-other,drive=other \
-            -netdev "user,id=net0,ipv6=off" -device virtio-net-pci,netdev=net0 \
+            -netdev "user,id=net0,ipv6=off" -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
             -fw_cfg name=opt/myos/scenario,string=system \
             "${extra[@]}" >"$raw" 2>&1
@@ -1199,7 +1207,8 @@ boot_scenario() {
     machine_opts=""
     scenario_args=()
     usb_qmp_port=""
-    nic_device=("-device" "virtio-net-pci,netdev=net0")
+    nic_device=("-device" "virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on")
+    iommu_device=("-device" "intel-iommu,intremap=off")
     iso="$out/os.iso"
     mem=512M
     case "$1" in
@@ -1404,7 +1413,7 @@ boot_scenario() {
         e1000e)
             nic_device=("-device" "e1000e,netdev=net0")
             machine_opts="kernel-irqchip=split"
-            scenario_args+=(-device intel-iommu,intremap=on)
+            iommu_device=(-device intel-iommu,intremap=on)
             scenario_args+=(-fw_cfg "name=opt/myos/cases,string=network card;network stack starts;gateway answers a ping;TCP with the host")
             boot e1000e
             ;;
@@ -1413,7 +1422,7 @@ boot_scenario() {
         # no split irqchip. The kernel is told `e1000e`.
         e1000e_amd)
             nic_device=("-device" "e1000e,netdev=net0")
-            scenario_args+=(-device amd-iommu,intremap=off,dma-remap=on)
+            iommu_device=(-device amd-iommu,intremap=off,dma-remap=on)
             scenario_args+=(-fw_cfg "name=opt/myos/cases,string=network card;network stack starts;gateway answers a ping;TCP with the host")
             boot e1000e_amd max 1 e1000e
             ;;
@@ -1442,7 +1451,8 @@ boot_scenario() {
         # QEMU's edu device behind VT-d, the driver cases alone.
         userdriver)
             machine_opts="kernel-irqchip=split"
-            scenario_args+=(-device intel-iommu,intremap=on -device edu
+            iommu_device=(-device intel-iommu,intremap=on)
+            scenario_args+=(-device edu
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
             boot userdriver
             ;;
@@ -1450,7 +1460,8 @@ boot_scenario() {
         # told it is QEMU's (`opt/myos/qemu-amd-iommu`), whose faults
         # /test/pcidev then takes without their address and kind.
         userdriver_amd)
-            scenario_args+=(-device amd-iommu,intremap=off,dma-remap=on -device edu
+            iommu_device=(-device amd-iommu,intremap=off,dma-remap=on)
+            scenario_args+=(-device edu
                 -fw_cfg "name=opt/myos/qemu-amd-iommu,string=1"
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
             boot userdriver_amd max 1 userdriver
@@ -1837,6 +1848,14 @@ run_scenario() {
                 expect_line 'info\(smp\): 1 of 1 CPUs online$'
             fi
             expect_line '^MyOS [^ ]+ booting$' # the banner names the version ("dev" unless -Dversion)
+            # The card's driver, a process the kernel starts behind the
+            # IOMMU, and started again after the case that kills it.
+            expect_line '^info\(drivers\): virtio_net started for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+\)$'
+            expect_line '^virtio_net: ([0-9a-f]{2}:){5}[0-9a-f]{2}, link up$'
+            expect_line '^info\(pcinet\): virtio_net0: driver attached, ([0-9a-f]{2}:){5}[0-9a-f]{2}$'
+            if [[ "$scenario" != tests_fxsave && -z "$cases_filter" ]]; then
+                expect_line '^info\(drivers\): virtio_net started again for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+, start 2\)$'
+            fi
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=[1-9][0-9]* failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi

@@ -33,6 +33,7 @@ const elf_image = @import("elf_image.zig");
 const tarfs = @import("fs/tarfs.zig");
 const pcidev = @import("pcidev.zig");
 const pcinet = @import("pcinet.zig");
+const uapi = @import("../drivers/pcidev_uapi.zig");
 const process = @import("process.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
@@ -40,7 +41,7 @@ const timer = @import("timer.zig");
 const log = std.log.scoped(.drivers);
 
 /// The driver programs there are, by name.
-const programs = [_][]const u8{"e1000e"};
+const programs = [_][]const u8{ "e1000e", "virtio_net" };
 /// Where they are in the initrd (without the leading slash, as the
 /// archive names them).
 const DIR = "usr/lib/myos/drivers/";
@@ -58,6 +59,8 @@ pub const Running = struct {
     /// been started.
     pid: std.atomic.Value(u64) = .init(0),
     starts: std.atomic.Value(u64) = .init(0),
+    /// The driver said its device cannot be driven as it is (`uapi.DRIVER_UNUSABLE`).
+    given_up: std.atomic.Value(bool) = .init(false),
 };
 
 var running: [MAX_RUNNING]Running = undefined;
@@ -183,6 +186,11 @@ fn watch() void {
         const status = process.wait(p);
         r.pid.store(0, .release);
         if (r.card) |c| pcinet.lost(c);
+        if (status == uapi.DRIVER_UNUSABLE) {
+            log.warn("{s} for {s} cannot drive the device as it is: not starting it again", .{ r.name, r.slot.nodeName() });
+            r.given_up.store(true, .release);
+            return;
+        }
         const ran_ms = (timer.now() - began) * (1000 / timer.HZ);
         pause_ms = if (ran_ms >= RAN_LONG_MS) RESTART_MIN_MS else @min(pause_ms * 2, RESTART_MAX_MS);
         log.warn("{s} for {s} ended (status {d}) after {d} ms: starting it again in {d} ms", .{ r.name, r.slot.nodeName(), status, ran_ms, pause_ms });
@@ -190,7 +198,8 @@ fn watch() void {
     }
 }
 
-/// Wait until every card with a driver has it attached and its link up,
+/// Wait until every card with a driver has it attached and its link up
+/// as the stack has it (told, not only said by the driver),
 /// for up to `ms` milliseconds: false if one has not by then. For the
 /// test kernel's network cases and benchmarks, which start as soon as
 /// the kernel has booted.
@@ -198,7 +207,7 @@ pub fn waitCards(ms: u64) bool {
     const until = timer.now() + ms * timer.HZ / 1000;
     while (true) {
         const up = for (running[0..n_running]) |*r| {
-            if (r.card) |c| if (!pcinet.isUp(c)) break false;
+            if (r.card) |c| if (!r.given_up.load(.acquire) and !pcinet.stackHasLink(c)) break false;
         } else true;
         if (up) return true;
         if (timer.now() >= until) return false;

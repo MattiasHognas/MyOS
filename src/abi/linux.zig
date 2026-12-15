@@ -939,6 +939,7 @@ pub const SIGKILL = 9;
 pub const SIGSEGV = 11;
 pub const SIGCHLD = 17;
 pub const SIGSTOP = 19;
+pub const SIGCONT = 18;
 /// A signal mask is this many bytes: one bit per signal.
 pub const SIGSET_SIZE = 8;
 

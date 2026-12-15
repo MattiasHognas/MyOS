@@ -1344,6 +1344,9 @@ var link_came: bool = false;
 /// doubles with each ask that goes unanswered, to sixteen times
 /// (`discoverWaitMs`). Tests shorten it.
 pub var discover_wait_ms: u64 = 4000;
+/// How long `keepAddress` waits for a link that is down before it looks
+/// again (the tests make it short).
+pub var link_wait_ms: u64 = 60_000;
 
 /// How long to wait before asking DHCP again from scratch, after `tries`
 /// asks in a row that nobody answered: 4 s, doubling to 64 (the backoff of
@@ -1395,12 +1398,23 @@ pub fn keepAddress(k: *Keeper, ms: u64) Kept {
         if ((event == .expired or event == .refused) and !hasLease()) k.unanswered = 1;
         return .{ .lease = event };
     }
-    const State = enum { no_card, by_hand, none };
+    const State = enum { no_card, by_hand, down, none };
     const state: State = blk: {
         const held = lock.acquire();
         defer unlock(held);
         if (device == null) break :blk .no_card;
         const s: State = if (address != 0) .by_hand else .none;
+        // With the link down nothing is asked: an ask would go nowhere,
+        // and its answer be waited for in vain while the link comes up
+        // (a card whose driver is a process attaches after the boot has
+        // started asking). The link coming up ends the wait.
+        if (s == .none and !carrier.load(.acquire) and !link_came) {
+            _ = io.waitTimeoutKillable(&lease_waiters, &lock, timer.msToTicks(link_wait_ms));
+            if (!link_came) break :blk .down;
+            k.unanswered = 0;
+            link_came = false;
+            break :blk if (address != 0) .by_hand else .none;
+        }
         // Not at once after an ask that went unanswered, and not at all
         // while an address is there by hand (looked at again now and
         // then); the link coming up ends the wait.
@@ -1418,7 +1432,7 @@ pub fn keepAddress(k: *Keeper, ms: u64) Kept {
     };
     switch (state) {
         .no_card => return .no_card,
-        .by_hand => return .waited,
+        .by_hand, .down => return .waited,
         .none => {},
     }
     if (configure(ms)) {

@@ -68,6 +68,21 @@ fn entries(dir: []const u8) usize {
     return n;
 }
 
+/// Every file in the directory `dir` unlinked, whatever it holds (the
+/// driver programs, which grow as drivers move out of the kernel). False
+/// if one cannot be, or one unlinked is still listed.
+fn unlinkAll(dir: []const u8) bool {
+    var buf: [vfs.NAME_MAX]u8 = undefined;
+    var path: [256]u8 = undefined;
+    for (0..64) |_| {
+        var cookie: u64 = 0;
+        const e = vfs.next(dir, &cookie, &buf) orelse return true;
+        const p = std.fmt.bufPrint(&path, "{s}/{s}", .{ dir, e.name }) catch return false;
+        vfs.unlink(p) catch return false;
+    }
+    return false;
+}
+
 /// Whether the link at `path` points to `target`.
 fn linksTo(path: []const u8, target: []const u8) bool {
     var buf: [64]u8 = undefined;
@@ -273,7 +288,7 @@ noinline fn overlayDirs() ?u32 {
     vfs.unlink("/mnt/usr/lib/myos/profiles") catch return 35;
     inline for (.{ "BOOTX64.EFI", "limine-bios.sys", "limine-bios-hdd.bin" }) |f| vfs.unlink("/mnt/usr/lib/myos/boot/" ++ f) catch return 35;
     vfs.rmdir("/mnt/usr/lib/myos/boot") catch return 35;
-    inline for (.{"e1000e"}) |f| vfs.unlink("/mnt/usr/lib/myos/drivers/" ++ f) catch return 35;
+    if (!unlinkAll("/mnt/usr/lib/myos/drivers")) return 35;
     vfs.rmdir("/mnt/usr/lib/myos/drivers") catch return 35;
     vfs.unlink("/mnt/usr/lib/myos/note") catch return 36;
     vfs.rmdir("/mnt/usr/lib/myos") catch return 37;

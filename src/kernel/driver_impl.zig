@@ -45,6 +45,8 @@ pub const api: driver.Api = .{
     .netdev_register = &netdevRegister,
     .netdev_deliver = &netdevDeliver,
     .netdev_link_changed = &netdevLinkChanged,
+    .pci_config_read = &pciConfigRead,
+    .netdev_counters = &netdevCounters,
 };
 
 fn pciBar(d: pci.Device, idx: u8) callconv(.c) u64 {
@@ -221,4 +223,21 @@ fn netdevDeliver(card: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) 
 
 fn netdevLinkChanged(card: ?*anyopaque, up: bool) callconv(.c) void {
     if (card) |c| netdev.linkChanged(@ptrCast(@alignCast(c)), up);
+}
+
+fn pciConfigRead(d: pci.Device, offset: u16, size: u8) callconv(.c) u32 {
+    if (offset >= 256 or offset % @max(size, 1) != 0) return 0xFFFF_FFFF;
+    const off: u8 = @intCast(offset);
+    return switch (size) {
+        1 => pci.read8(d, off),
+        2 => pci.read16(d, off),
+        4 => pci.read32(d, off),
+        else => 0xFFFF_FFFF,
+    };
+}
+
+/// A driver in the kernel's ring keeps its counters where it likes: the
+/// kernel reads those of the drivers that are processes only.
+fn netdevCounters(_: ?*anyopaque) callconv(.c) ?*driver.NetCounters {
+    return null;
 }

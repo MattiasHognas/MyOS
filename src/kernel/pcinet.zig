@@ -26,6 +26,7 @@ const std = @import("std");
 const abi = @import("abi");
 const E = abi.E;
 const uapi = @import("../drivers/pcidev_uapi.zig");
+const driver = @import("../drivers/driver.zig");
 const netdev = @import("net/netdev.zig");
 const memfd = @import("memfd.zig");
 const pmm = @import("pmm.zig");
@@ -63,6 +64,9 @@ pub const Card = struct {
     link: std.atomic.Value(bool) = .init(false),
     /// What the stack was last told of the link.
     link_told: std.atomic.Value(bool) = .init(false),
+    /// The link as the stack has it: set once `netdev.linkChanged` has
+    /// returned, so a waiter knows the stack itself has the change.
+    link_known: std.atomic.Value(bool) = .init(false),
     rx_lock: SpinLock = .{ .rank = .net_rx },
     /// Under the receive lock: a frame received, copied out of its slot.
     rx_frame: [uapi.NET_BUF]u8 = undefined,
@@ -262,7 +266,10 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
     // A link the stack still has up is the last driver's, whose end it
     // was not told of yet: down first, so the link coming up is a change
     // (TCP sends again at once what was lost).
-    if (c.link_told.swap(false, .acq_rel)) netdev.linkChanged(c.dev, false);
+    if (c.link_told.swap(false, .acq_rel)) {
+        netdev.linkChanged(c.dev, false);
+        c.link_known.store(false, .release);
+    }
     tellLink(c);
     req.size = uapi.NET_SIZE;
     req.offset = uapi.NET_OFFSET;
@@ -291,7 +298,10 @@ pub fn setLink(claim: *pcidev.Claim, up: u64) u64 {
 /// last told. With no lock held: the stack takes its own.
 fn tellLink(c: *Card) void {
     const up = c.link.load(.acquire) and attached(c);
-    if (c.link_told.swap(up, .acq_rel) != up) netdev.linkChanged(c.dev, up);
+    if (c.link_told.swap(up, .acq_rel) != up) {
+        netdev.linkChanged(c.dev, up);
+        c.link_known.store(up, .release);
+    }
 }
 
 /// The claim is let go of (`pcidev.release`): its card has no driver from
@@ -315,4 +325,36 @@ pub fn lost(c: *Card) void {
 /// Whether the card has a driver attached and its link is up.
 pub fn isUp(c: *Card) bool {
     return c.link.load(.acquire) and attached(c);
+}
+
+/// Whether the card is up as the stack has it: its link told and taken
+/// in, so a frame sent now goes out (`driver_programs.waitCards`).
+pub fn stackHasLink(c: *Card) bool {
+    return isUp(c) and c.link_known.load(.acquire);
+}
+
+/// The counters the card's driver keeps in the memory the two share
+/// (`driver.NetCounters`): what the driver says it did, for the tests and
+/// the benchmarks only; null while no driver is attached. Read without a
+/// lock: a driver that ends takes them with it, so they are copied out.
+pub fn counters(c: *Card) ?driver.NetCounters {
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    if (c.claim == null) return null;
+    const words = &header(c).counters;
+    var out: driver.NetCounters = .{};
+    const n = @sizeOf(driver.NetCounters) / 8;
+    const dst: *[n]u64 = @ptrCast(&out);
+    for (dst, words[0..n]) |*d, *w| d.* = @atomicLoad(u64, w, .monotonic);
+    return out;
+}
+
+/// The card's driver process's raw interrupts not yet read (what a driver
+/// that is stopped has not taken: one for each frame its device put in
+/// while its interrupt was on), for the tests.
+pub fn unreadInterrupts(c: *Card) u64 {
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    const claim = c.claim orelse return 0;
+    return pcidev.pendingLocked(claim);
 }

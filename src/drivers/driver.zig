@@ -12,8 +12,10 @@
 //! it to be added and `VERSION` raised; a driver checks the version it
 //! is given and refuses an interface it was not written for.
 
-/// The version of the interface this file describes.
-pub const VERSION: u32 = 1;
+/// The version of the interface this file describes. 2: a word of the
+/// device's configuration space (`pci_config_read`), and a network
+/// card's counters (`netdev_counters`).
+pub const VERSION: u32 = 2;
 
 /// A PCI device the PCI core found: its bus address and its IDs.
 pub const Device = extern struct {
@@ -133,6 +135,42 @@ pub const Api = extern struct {
     netdev_deliver: *const fn (card: ?*anyopaque, data: [*]const u8, len: usize) callconv(.c) void,
     /// The card's link went down (`up` false) or came up.
     netdev_link_changed: *const fn (card: ?*anyopaque, up: bool) callconv(.c) void,
+
+    /// `size` (1, 2 or 4) bytes of the device's configuration space at
+    /// `offset` (below 256, aligned to its size): where a device says
+    /// what it has (its capabilities). Reads only.
+    pci_config_read: *const fn (d: Device, offset: u16, size: u8) callconv(.c) u32,
+    /// Where the card whose handle came from `netdev_register` keeps its
+    /// counters (`NetCounters`), which the kernel reads for its tests and
+    /// benchmarks and never relies on: null when it has no such place.
+    netdev_counters: *const fn (card: ?*anyopaque) callconv(.c) ?*NetCounters,
+};
+
+/// What a network card's driver did, counted from its start, kept where
+/// the kernel can read it (`netdev_counters`). Each driver counts what
+/// its device has; a driver whose device has no such thing leaves it 0.
+pub const NetCounters = extern struct {
+    /// Interrupts its handler was run for.
+    interrupts: u64 = 0,
+    /// Frames taken from the device's receive ring.
+    frames: u64 = 0,
+    /// Rounds of at most its budget of frames, and those that used all
+    /// of it (more was waiting); the most frames one round took.
+    rounds: u64 = 0,
+    budget_spent: u64 = 0,
+    most_in_round: u64 = 0,
+    /// The receive queue's interrupt turned off (the driver's thread
+    /// given the queue) and on again (the ring empty): equal when the
+    /// thread is idle.
+    irq_off: u64 = 0,
+    irq_on: u64 = 0,
+    /// Frames found in the ring just after the interrupt came back on.
+    rearmed_busy: u64 = 0,
+    /// Times the link went down or came up.
+    link_changes: u64 = 0,
+    /// Frames sent, and refused for a full ring.
+    sent: u64 = 0,
+    send_busy: u64 = 0,
 };
 
 /// Magic in the first field of a driver descriptor: `MYOS`, little

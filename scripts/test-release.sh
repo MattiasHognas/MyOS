@@ -126,9 +126,10 @@ run() {
     : >"$log.raw"
     timeout "${run_limit}s" qemu-system-x86_64 \
         -machine q35 -cpu max -smp 2 -m "$run_mem" "${media[@]}" \
+        -device intel-iommu,intremap=off \
         -drive file="$disk",if=none,id=target,format=raw \
         -device "nvme,serial=myos-target,drive=target${index[0]}" \
-        -netdev user,id=net0,ipv6=off -device virtio-net-pci,netdev=net0 \
+        -netdev user,id=net0,ipv6=off -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on \
         -display none -monitor none -serial stdio -no-reboot <"$keys" >"$log.raw" 2>&1 &
     pid=$!
     exec 3>"$keys"

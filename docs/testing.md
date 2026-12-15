@@ -317,6 +317,14 @@ Limits in seconds, each with a variable:
 
 ### What every boot has
 
+Every boot has Intel's IOMMU (`-device intel-iommu,intremap=off`, or
+what its scenario names instead), and every boot with virtio-net has it
+modern-only with its DMA through the IOMMU (`disable-legacy=on,
+iommu_platform=on`): its driver is a process, which drives a device
+only behind an IOMMU. The card's driver started, attached and (in a
+whole run of the suites) started again after the case that kills it
+are in the boot log, which the script checks.
+
 The suites have a network card on QEMU's user networking, and a peer on
 the host (`tools/net-peer`, started by the script for each suite boot;
 built by `zig build`): an echo server the kernel connects to, whose port it is
