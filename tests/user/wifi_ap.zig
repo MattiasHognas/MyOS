@@ -100,7 +100,7 @@ var fd: u64 = 0;
 /// Run the AP on the packet socket `sock` (bound to `hwsim0`) with `ssid`
 /// and `passphrase` until `stop` (a pipe) is readable: its counters then.
 /// Null if it could not start.
-pub fn run(sock: u64, stop: u64, mode: Mode, ssid: []const u8, passphrase: []const u8, freq: u32) ?Counters {
+pub fn run(sock: u64, stop: u64, ready: u64, mode: Mode, ssid: []const u8, passphrase: []const u8, freq: u32) ?Counters {
     ap = .{ .mode = mode, .freq = freq };
     fd = sock;
     @memcpy(ap.ssid[0..ssid.len], ssid);
@@ -110,6 +110,9 @@ pub fn run(sock: u64, stop: u64, mode: Mode, ssid: []const u8, passphrase: []con
     ap.psk = kdf.pmkFromPassphrase(passphrase, ssid) catch return null;
     buildElements();
     newGroupKeys();
+    // Set up (the passphrase's key takes a while in a Debug build): the
+    // station may scan now.
+    _ = lib.syscall(Sys.write, ready, @intFromPtr("r"), 1);
     var next_beacon: u64 = 0;
     var beacon_seq: u12 = 0;
     var buf: [2400]u8 = undefined;
@@ -128,7 +131,15 @@ pub fn run(sock: u64, stop: u64, mode: Mode, ssid: []const u8, passphrase: []con
         const wait_ms: u64 = (next_beacon -| nowUs()) / 1000 + 1;
         const n = lib.syscall(Sys.poll, @intFromPtr(&p), 2, wait_ms);
         if (lib.isError(n)) return null;
-        if (p[1].revents != 0) return ap.counters;
+        if (p[1].revents != 0) {
+            // Frames already there when told to stop (the station's
+            // deauthentication, sent before the stop) are heard first.
+            while (true) {
+                const got = lib.syscall6(Sys.recvfrom, sock, @intFromPtr(&buf), buf.len, abi.MSG.DONTWAIT, 0, 0);
+                if (lib.isError(got)) return ap.counters;
+                heard(buf[0..got]);
+            }
+        }
         if (p[0].revents & abi.POLL.IN == 0) continue;
         const got = lib.syscall6(Sys.recvfrom, sock, @intFromPtr(&buf), buf.len, abi.MSG.DONTWAIT, 0, 0);
         if (lib.isError(got)) continue;

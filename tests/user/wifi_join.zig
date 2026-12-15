@@ -348,14 +348,21 @@ pub fn main() noreturn {
     // The access point, in a child of its own (gone with this process).
     var stop: [2]i32 = undefined;
     var result: [2]i32 = undefined;
+    var ready: [2]i32 = undefined;
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&stop), abi.O.CLOEXEC, 0) == 0, 140);
     expect(lib.syscall(Sys.pipe2, @intFromPtr(&result), abi.O.CLOEXEC, 0) == 0, 141);
+    expect(lib.syscall(Sys.pipe2, @intFromPtr(&ready), abi.O.CLOEXEC, 0) == 0, 138);
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     expect(!lib.isError(child), 142);
     if (child == 0) {
         _ = lib.syscall(Sys.prctl, 1, 9, 0); // PR_SET_PDEATHSIG, SIGKILL
-        accessPoint(if (mode == .wpa3) .wpa3 else .wpa2, @intCast(stop[0]), @intCast(result[1]));
+        accessPoint(if (mode == .wpa3) .wpa3 else .wpa2, @intCast(stop[0]), @intCast(ready[1]), @intCast(result[1]));
     }
+    // The access point set up before the scan (in a Debug build its key
+    // takes a while; a scan before it would find nothing).
+    _ = lib.syscall(Sys.close, @intCast(ready[1]), 0, 0);
+    var r: [1]u8 = undefined;
+    expect(lib.syscall(Sys.read, @intCast(ready[0]), @intFromPtr(&r), 1) == 1, 139);
 
     run(mode);
 
@@ -381,7 +388,7 @@ pub fn main() noreturn {
 
 /// The child: the AP on `hwsim0` until `stop` is readable, its counters
 /// then written to `result`.
-fn accessPoint(mode: ap.Mode, stop: u64, result: u64) noreturn {
+fn accessPoint(mode: ap.Mode, stop: u64, ready: u64, result: u64) noreturn {
     const pk = lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.RAW | abi.SOCK.CLOEXEC, htons(abi.ETH_P_ALL));
     if (lib.isError(pk)) lib.exit(150);
     const udp = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM | abi.SOCK.CLOEXEC, 0);
@@ -389,7 +396,7 @@ fn accessPoint(mode: ap.Mode, stop: u64, result: u64) noreturn {
     if (ifreq(udp, SIOCGIFINDEX, &r) != 0) lib.exit(151);
     const ll: abi.SockaddrLl = .{ .protocol = htons(abi.ETH_P_ALL), .ifindex = std.mem.readInt(i32, r[16..20], .little) };
     if (lib.syscall(Sys.bind, pk, @intFromPtr(&ll), @sizeOf(abi.SockaddrLl)) != 0) lib.exit(152);
-    const c = ap.run(pk, stop, mode, SSID, PASSPHRASE, FREQ) orelse lib.exit(153);
+    const c = ap.run(pk, stop, ready, mode, SSID, PASSPHRASE, FREQ) orelse lib.exit(153);
     _ = lib.syscall(Sys.write, result, @intFromPtr(&c), @sizeOf(ap.Counters));
     lib.exit(0);
 }
