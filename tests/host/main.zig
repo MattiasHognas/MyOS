@@ -87,4 +87,8 @@ test {
     std.testing.refAllDecls(@import("drm_test.zig"));
     std.testing.refAllDecls(@import("edid_test.zig"));
     std.testing.refAllDecls(@import("virtio_gpu_test.zig"));
+    std.testing.refAllDecls(@import("wifi_frame_test.zig"));
+    std.testing.refAllDecls(@import("wifi_keys_test.zig"));
+    std.testing.refAllDecls(@import("wifi_cipher_test.zig"));
+    std.testing.refAllDecls(@import("wifi_sae_test.zig"));
 }

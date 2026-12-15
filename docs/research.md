@@ -1037,6 +1037,206 @@ covering it), IOVAs chosen by the driver, and seL4's virtualisers (the
 kernel's network stack and block layer stay where they are). Not done
 yet: interrupt remapping, access control services, AMD's IOMMU.
 
+## Wi-Fi
+
+Read for a machine with no cable: the test machine's card is a Realtek
+RTL8922AE (Wi-Fi 7, two streams, PCIe, Bluetooth on the same chip),
+which Linux drives with `rtw89`. Sources: Linux's tree (rtw89, mac80211,
+cfg80211, `nl80211.h`), iwd 3.8's and hostapd's sources, IEEE Std
+802.11-2020; lines counted with `wc -l` on Linux's master of December
+2026, sizes from its tree listing.
+
+### How much the RTL8922AE's firmware does (rtw89)
+
+*Claims:* `rtw89` is a soft-MAC driver: it registers with mac80211, so
+the 802.11 state machine of a station (authentication, association,
+deauthentication, the management frames themselves, block-ack
+sessions, A-MPDU reordering, keys handed down) runs on the host, in
+mac80211 and cfg80211. The firmware is large and does much below that,
+by commands the driver sends it (H2C) and reports it sends back (C2H):
+
+- **Scanning**: offloaded (`hw_scan`): the driver hands over the
+  channels and probe requests, the firmware hops and reports.
+- **Rate control**: the firmware's (`HAS_RATE_CONTROL`, so mac80211's
+  minstrel is off); the driver sets a rate mask per station.
+- **Encryption**: in hardware, keys written into a security CAM by the
+  driver (CCMP, GCMP, BIP; management frame protection is offered).
+- **RF calibration**: for the 8922A the driver asks the firmware for
+  each step (DACK, RX DCK, IQK, DPK, TSSI) and waits; its own
+  calibration file is 381 lines, against 3,000 to 4,500 for the older
+  AX chips that calibrate in the driver.
+- **Tables**: the baseband and radio register tables, the power
+  sequences, the TX power by rate and the power limits by regulation
+  come inside the firmware file (`rtw89/rtw8922a_fw*.bin`) as
+  "elements", where the older chips carry them in the driver (1.8 MB
+  of C for the 8852C's tables alone).
+- **Power save, connection monitoring, Bluetooth coexistence**: shared
+  between firmware and driver (`SUPPORTS_PS`, `CONNECTION_MONITOR`;
+  `coex.c`, 14,496 lines, the driver's largest file).
+
+What stays with the host: the PCIe DMA rings and descriptors, the
+firmware download, the MAC's power-on and init, channel switching,
+the H2C/C2H protocol, the TX and RX descriptors, and all of 802.11's
+MLME, as mac80211 does it. No supplicant work is in the firmware:
+SAE and the 4-way handshake are the supplicant's (no `SAE_OFFLOAD`, no
+`4WAY_HANDSHAKE_STA_PSK` among its features).
+
+*For MyOS:* a driver of its own for this card is a soft-MAC driver
+under an 802.11 layer of MyOS's own; the firmware takes the hard radio
+parts (calibration, tables, rate control, scan timing), so what the
+driver must do is mostly a protocol with the firmware and the DMA
+rings. Firmware: Debian's `firmware-realtek` (non-free-firmware) has
+the files, under Realtek's redistribution licence.
+
+### What iwd asks of the kernel, and wpa_supplicant
+
+*Claims (iwd 3.8's source):* with a soft-MAC card (one that takes
+`NL80211_CMD_AUTHENTICATE` and `CMD_ASSOCIATE` and has `FEATURE_SAE`),
+iwd runs SAE and the 4-way handshake itself and asks the kernel only
+to send and receive. The commands its sources use are those of
+`nl80211` for: the wiphy and interface dumps (`GET_WIPHY` split,
+`GET_INTERFACE`, `NEW_INTERFACE`, `DEL_INTERFACE`, `SET_INTERFACE`),
+scanning (`TRIGGER_SCAN`, `GET_SCAN`, the `NEW_SCAN_RESULTS` and
+`SCAN_ABORTED` events), joining (`AUTHENTICATE` with the SAE fields,
+`ASSOCIATE` with the RSN element, `DEAUTHENTICATE`, `DISCONNECT`, and
+the events of each), keys (`NEW_KEY`, `SET_KEY`, `GET_KEY`), the port
+(`SET_STATION` with the authorized flag), EAPOL over `CONTROL_PORT_FRAME`
+when the wiphy has `EXT_FEATURE_CONTROL_PORT_OVER_NL80211`, otherwise a
+packet socket for `ETH_P_PAE`; management frames (`REGISTER_FRAME`,
+`FRAME`, `FRAME_TX_STATUS`) for neighbour reports and roaming;
+`GET_STATION`, `SET_CQM` and `NOTIFY_CQM` for signal; `GET_REG` and the
+regulatory events; the multicast groups `config`, `scan`, `mlme` and
+`regulatory`. Optional ones (`REMAIN_ON_CHANNEL`, `SET_REKEY_OFFLOAD`,
+`SET_PMKSA`, `START_SCHED_SCAN`, `SET_POWER_SAVE`) it does without when
+the wiphy does not offer them. `CMD_CONNECT` is its path for full-MAC
+cards only.
+
+iwd does no cryptography of its own: ell asks the kernel through
+`AF_ALG` sockets (hashes and HMACs: SHA-1, SHA-256, SHA-512, MD5; AES
+and CMAC; ciphers: AES-ECB and CBC, DES) and refuses to start without
+them; `keyctl` (Diffie-Hellman, asymmetric keys) is needed only for WPS
+and the enterprise methods. It serves over the system D-Bus
+(`net.connman.iwd`) and quits when the bus goes. wpa_supplicant needs
+the same `nl80211` part, does its cryptography in its own process
+(OpenSSL in Debian's build), and runs without D-Bus (its control
+socket and `wpa_cli`).
+
+*For MyOS:* the kernel side either supplicant needs is generic netlink
+with an `nl80211` family of the commands above, an interface type for
+stations, and either the control port over `nl80211` or `AF_PACKET`
+(neither exists yet). iwd needs `AF_ALG` besides, which std.crypto can
+stand behind, and a system bus; wpa_supplicant needs neither. Which is
+the first is the choice between those two costs: wpa_supplicant, which
+asks for neither (decisions: [Wi-Fi's supplicant](decisions.md#wi-fis-supplicant-is-wpa_supplicant)).
+
+### Testing without a radio
+
+*Claims:* Linux's `mac80211_hwsim` is a driver of simulated radios
+under mac80211: frames sent by one reach the others in the kernel, or
+go out through its own generic netlink family to a program
+(`wmediumd`) that models loss and distance. hostapd's and iwd's own
+test suites run on it, an access point (hostapd) and a station on two
+radios of one machine. QEMU has no Wi-Fi device; the real card can be
+given to a guest with VFIO, or a USB adapter with USB passthrough.
+
+*For MyOS:* **adopt** the idea: a virtual radio of MyOS's own under
+the same 802.11 layer as the real driver, two of them in one machine,
+one the station and one an access point, so CI tests scanning,
+joining, SAE and the 4-way handshake, data and leaving without any
+hardware. The access point need not be hostapd (that needs `nl80211`'s
+AP side as well): a small authenticator of MyOS's own, built from the
+same pure code, is enough for the station's tests; hostapd on the
+radio is a later check. The parts with no radio at all are tested on
+the host already (below).
+
+### The regulatory domain
+
+*Claims:* Linux's cfg80211 starts in the world domain ("00"), which
+forbids initiating radiation (active scanning, `NO-IR`) on channels 12
+to 14 and most of 5 and 6 GHz until a beacon has been heard there. The
+rules per country come from wireless-regdb's `regulatory.db`, loaded
+as firmware and checked against a signature built into the kernel. A
+country is set by the user (`iw reg set`), hinted by the access
+point's Country element (802.11d), or by the driver: rtw89 reads one
+from the chip's efuse and maps countries to its own power-limit
+tables, which come in the firmware file. Transmit power limits are
+then the driver's and the firmware's; the channel and `NO-IR` rules are
+cfg80211's.
+
+*For MyOS:* **adopt** the same split, smallest first: the world
+domain built in, scanning passively wherever it forbids probing, no
+access point mode; a country from the access point's Country element
+taken only as a narrowing of the world rules; wireless-regdb's
+database (ISC licence) read later, checked the same way.
+
+### Where the driver runs
+
+*Claims:* the decision that every driver is to be a process, and the
+e1000e being moved to one first. A Wi-Fi card does DMA with descriptor
+rings like a wired card, takes MSI or MSI-X, and must have its
+firmware loaded and its events (C2H) read. Linux's soft-MAC drivers
+call into mac80211 from interrupt and work-queue context and back.
+
+*For MyOS:* **adopt**: the driver is a process from its first line,
+through the device node and VT-d as the e1000e is; there is no kernel
+Wi-Fi driver to move later. The 802.11 layer above it can stay in the
+kernel at first (as the network stack does), or go with the driver
+into the process: the pure code below is written so either can take
+it. The firmware file is read by the process, not by the kernel.
+
+### How large a driver of MyOS's own would be, and the other ways
+
+*Claims, counted:* the C an RTL8922AE build of `rtw89` compiles is about
+125,000 lines (core, MAC, PHY, firmware, PCIe, coexistence, channel
+contexts, the 8922A's own files; 3.75 MB), of which debugfs, WoWLAN,
+LEDs and USB are about 9,000. Much of the rest is shared with the
+older AX chips and carries both paths. Above it, mac80211 is 2.6 MB of
+C and cfg80211 1.6 MB. For comparison: MediaTek's `mt76` with the
+MT7925 (Wi-Fi 7) is about 1.3 MB with its shared code; Intel's
+`iwlwifi` for its newest chips (the `mld` op-mode, `fw`, `pcie` and the
+shared files) over 1.8 MB; `mac80211_hwsim` with `virt_wifi` 0.3 MB.
+
+*For MyOS (an estimate, not a count):* a driver for the one chip, as a
+station only, on one link (no multi-link operation), Bluetooth left to
+the firmware's default, no WoWLAN and no debug interface: on the order
+of 15,000 to 25,000 lines of Zig, most of it the firmware's command
+formats, the MAC's init and the DMA rings, with the register
+definitions taken as used. The 802.11 station layer and `nl80211` are
+of the same order again. The other ways:
+
+- **A card whose firmware does more.** Full-MAC cards with SAE and the
+  4-way handshake in firmware (Broadcom's `brcmfmac`) are rare in PCs'
+  M.2 slots; the cards found there (Intel, MediaTek, Realtek, Qualcomm)
+  are all soft-MAC with heavy firmware. A MediaTek MT7925 would be a
+  smaller driver (about a third of the bytes) but a card swap; it does
+  not avoid the 802.11 layer.
+- **A USB adapter.** The same drivers (`rtw89` has a USB variant of the
+  8922A; `mt76` of the MT7921 and MT7925) over USB bulk transfers, which
+  the xHCI driver does not do yet. It can be handed to QEMU by USB
+  passthrough, simpler than VFIO, but adds the USB stack to the path.
+- **Linux's driver behind a layer of Linux's kernel interfaces.**
+  FreeBSD runs Linux's `iwlwifi`, `rtw88` and `rtw89` through LinuxKPI
+  and a shim from mac80211 to its own net80211 (with `rtw89` behind
+  `iwlwifi` in what works; *unverified*, from memory). **Not for us**:
+  hundreds of thousands of lines of GPL C, a C toolchain in the build,
+  and the emulation (sk_buffs, work queues, RCU, timers, mac80211's
+  calls) tracking each Linux release, which is what FreeBSD's
+  maintainers report as its cost.
+
+### What exists: the parts that need no radio
+
+*For MyOS:* built, as pure Zig with no allocation and no randomness of
+its own, and tested on the host against published vectors
+([architecture](architecture.md#subsystems)): the frames and
+elements a station reads and sends, WPA2's key derivations and the
+supplicant's 4-way and group key handshakes, SAE over P-256 by both
+password-element methods, and CCMP and GCMP. The AES modes, hashes,
+PBKDF2 and the curve are std.crypto's; AES key wrap and 802.11's PRF
+and KDF are built on them. What is still to do, in order: generic
+netlink and `nl80211`'s station commands with a virtual radio pair
+under them, the supplicant chosen and run unmodified against them in
+CI, then the card's driver as a process with me at the machine.
+
 ## Not looked at
 
 - EuroSys 2026: the list of accepted papers could not be loaded.
@@ -1073,6 +1273,14 @@ Papers:
 - [Atmosphere, SOSP 2025](https://mars-research.github.io/doc/2025-sosp-atmo.pdf)
 - [FuzzNG, NDSS 2023](https://research.redhat.com/?p=243910)
 - [Biscuit, OSDI 2018](https://www.usenix.org/conference/osdi18/presentation/cutler)
+
+Wi-Fi:
+
+- [rtw89 in Linux's tree](https://github.com/torvalds/linux/tree/master/drivers/net/wireless/realtek/rtw89) (`core.c`, `mac80211.c`, `fw.h`, `phy.c`, `rtw8922a.c`, `regd.c`), [mac80211](https://github.com/torvalds/linux/tree/master/net/mac80211), [cfg80211](https://github.com/torvalds/linux/tree/master/net/wireless), [nl80211.h](https://github.com/torvalds/linux/blob/master/include/uapi/linux/nl80211.h), [mac80211_hwsim](https://github.com/torvalds/linux/tree/master/drivers/net/wireless/virtual), [mt76](https://github.com/torvalds/linux/tree/master/drivers/net/wireless/mediatek/mt76), [iwlwifi](https://github.com/torvalds/linux/tree/master/drivers/net/wireless/intel/iwlwifi)
+- iwd 3.8 as Debian ships it ([sources](https://sources.debian.org/src/iwd/3.8-2/): `README`, `src/main.c`, `src/wiphy.c`, `src/netdev.c`, `src/scan.c`, `src/manager.c`, `src/frame-xchg.c`, `src/station.c`)
+- hostapd's test vectors ([w1.fi](https://w1.fi/cgit/hostap/): `wlantest/test_vectors.c`, `src/crypto/crypto_module_tests.c`, `src/common/common_module_tests.c`) and its `src/common/sae.c`, `ccmp.c`, `gcmp.c` for the details of SAE's and the ciphers' encodings
+- IEEE Std 802.11-2020: clauses 9 (frames), 12.4 (SAE), 12.5 (CCMP, GCMP), 12.7 (keys and the handshakes), Annex J (test vectors), as quoted by the sources above; RFC 3394 (AES key wrap)
+- FreeBSD's LinuxKPI 802.11 support, from memory (*unverified*)
 
 Drivers as processes:
 

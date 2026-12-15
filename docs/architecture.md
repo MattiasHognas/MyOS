@@ -829,6 +829,29 @@ protocol, tested on the host and with packetdrill scripts),
 `src/kernel/socket.zig`, `unix.zig`, `netlink.zig`, `netgrant.zig`,
 `uevent.zig`, `bpf.zig`.
 
+**Wi-Fi without a radio.** The parts of a Wi-Fi station that need no
+card, as pure code over byte buffers with no allocation and no
+randomness of its own (the caller gives the nonces and SAE's random
+values), so that the kernel or a driver process can take it as it is;
+nothing uses it yet. 802.11's MAC headers in every addressing form,
+the management frames a station reads and sends (beacon, probe,
+authentication, association, deauthentication), elements with the RSN
+element as hostapd accepts it, a scan result summed up from a beacon,
+and data frames to and from Ethernet through LLC/SNAP. WPA2's keys: the
+PMK from a passphrase, the PTK by the SHA-1 PRF or the SHA-256 KDF, AES
+key wrap, EAPOL-Key frames with their MICs, and the supplicant's side
+of the 4-way and group key handshakes, which checks the replay counter
+and the MIC before it uses a frame, refuses an RSN element other than
+the beacon's, and answers a resent third message without installing
+the keys again. SAE over P-256: the password element by hunting and
+pecking (all 40 rounds run) or by hash-to-element, the commit, the KCK,
+PMK and PMKID, and the confirms. CCMP-128 and -256 and GCMP-128 and
+-256 over a whole MPDU, with the AAD and nonce from its header and a
+replay counter per TID. AES-CCM and -GCM, the hashes, HMAC, CMAC,
+PBKDF2 and the curve are std.crypto's. Read: `src/net/wifi/` (`frame.zig`,
+`ie.zig`, `kdf.zig`, `eapol.zig`, `sae.zig`, `cipher.zig`), and
+[research](research.md#wi-fi) for what the rest of Wi-Fi needs.
+
 **Views and rights.** What a process may name and do is narrowed, never
 widened: a view lists the paths and the abstract socket names it sees,
 each descriptor carries what may be done with it, and a socket carries
