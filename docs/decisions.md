@@ -841,7 +841,7 @@ fallback (`timer.zig`, `apic.zig`).
 A program's wait ends at its time and the thread's timer slack after it
 (50 µs, Linux's default, `PR_SET_TIMERSLACK`), not earlier: waking more
 precisely than Linux would only take more interrupts. Timers a program
-set (timerfd, `setitimer`) have no slack, as on Linux.
+set (timerfd, `setitimer`, `timer_settime`) have no slack, as on Linux.
 
 A program's thread that runs alone still has its timer every 100 ms,
 for its user and system time to be told apart, and one whose process

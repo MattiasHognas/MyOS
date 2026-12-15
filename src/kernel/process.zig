@@ -123,6 +123,7 @@ const vm_regions = @import("vm_regions.zig");
 const timer = @import("timer.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
 const signal = @import("signal.zig");
+const posix_timer = @import("posix_timer.zig");
 const kpidfd = @import("pidfd.zig");
 const vdso = @import("vdso.zig");
 const abi = @import("abi");
@@ -469,6 +470,11 @@ pub const Process = struct {
     /// to a child.
     itimer_virt: cputime.Timer = .{},
     itimer_prof: cputime.Timer = .{},
+    /// Its POSIX timers (`posix_timer.zig`), and the ID the next one is
+    /// given if it is free. Under `signal_lock`. Not given to a child,
+    /// deleted by `execve`.
+    posix_timers: ?*posix_timer.PosixTimer = null,
+    posix_timer_id: i32 = 0,
     children_max_pages: u64 = 0,
     /// The most pages it has had (`getrusage`'s `ru_maxrss`), kept at
     /// least as high as `pages` when it is looked at and when it ends.
@@ -653,6 +659,11 @@ pub fn cpuTotal(p: *Process) u64 {
 pub fn cpuClock(p: *Process, tid: ?u64, which: cputime.Which) ?u64 {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
+    return cpuClockLocked(p, tid, which);
+}
+
+/// `cpuClock` with the tree lock held.
+pub fn cpuClockLocked(p: *Process, tid: ?u64, which: cputime.Which) ?u64 {
     const split: cputime.Split = if (tid) |id| blk: {
         var t = p.thread_list;
         while (t) |one| : (t = one.proc_next) {
@@ -732,6 +743,7 @@ fn cpuTimersDue(p: *Process) void {
             signal.sendProcessLocked(p, signal.SIG.XCPU);
         },
     }
+    posix_timer.cpuTimersDueLocked(p);
     rearmCpuTimersLocked(p);
 }
 
@@ -745,9 +757,24 @@ fn rearmCpuTimersLocked(p: *Process) void {
     const limit_at = if (at_ns == std.math.maxInt(u64)) at_ns else cputime.nsToCycles(at_ns, kclock.cycleHz());
     const prof_at = if (p.itimer_prof.expires != 0) p.itimer_prof.expires else std.math.maxInt(u64);
     const virt_at = if (p.itimer_virt.expires != 0) p.itimer_virt.expires else std.math.maxInt(u64);
-    p.next_prof.store(@min(limit_at, prof_at), .monotonic);
-    p.next_virt.store(virt_at, .monotonic);
-    p.cpu_watch.store(p.next_prof.load(.monotonic) != std.math.maxInt(u64) or virt_at != std.math.maxInt(u64), .monotonic);
+    // The POSIX timers' too, under the signal lock, which a timer set
+    // again as its signal is taken holds to bring them sooner.
+    const held = p.signal_lock.acquire();
+    defer p.signal_lock.release(held);
+    const posix = posix_timer.cpuTriggersLocked(p);
+    const next_prof = @min(@min(limit_at, prof_at), posix.prof);
+    const next_virt = @min(virt_at, posix.virt);
+    p.next_prof.store(next_prof, .monotonic);
+    p.next_virt.store(next_virt, .monotonic);
+    p.cpu_watch.store(next_prof != std.math.maxInt(u64) or next_virt != std.math.maxInt(u64) or posix.active, .monotonic);
+}
+
+/// The POSIX timers of `p` on its CPU time were set or deleted: its time
+/// is watched for them, or no longer. Tree lock held.
+pub fn cpuTimersChangedLocked(p: *Process) void {
+    watchCpuLocked(p);
+    rearmCpuTimersLocked(p);
+    kickCpuTimersLocked(p);
 }
 
 /// Start counting the time of `p` for its CPU-time timers and limit, if
@@ -1336,6 +1363,9 @@ pub fn exit(code: u64) noreturn {
     }
     while (p.thread_count > 1) p.threads_gone.wait(&tree_lock);
     tree_lock.drop();
+    // Its POSIX timers, now that no thread makes more: they are in the
+    // heap, and their callbacks look at the process.
+    posix_timer.deleteAll(p);
 
     // No thread of it writes to memory any more: no longer a mapper of the
     // files it mapped shared (`filemap.zig`), before its memory goes.
@@ -4493,6 +4523,8 @@ noinline fn commitExecCred(p: *Process, me: *thread.Thread, cred: *const Cred) v
 /// state and alternate stack, and a waiting `vfork` parent. Not inlined.
 noinline fn resetForExec(p: *Process, me: *thread.Thread) void {
     closeOnExec(p);
+    posix_timer.deleteAll(p); // as Linux: a new program has none
+
     {
         const held = p.signal_lock.acquire();
         defer p.signal_lock.release(held);

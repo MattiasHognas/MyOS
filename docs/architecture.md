@@ -394,8 +394,15 @@ interrupted gets the time since the last sample), as Linux's default
 accounting does, and the whole is divided in the samples' proportion,
 never telling a part smaller than before; the entries to the kernel
 read no clock. The CPU-time interval timers and `RLIMIT_CPU` are looked
-at in each tick. Read: [concurrency and locking](locking.md),
-`src/kernel/sync/`, `src/kernel/timer.zig`, `src/kernel/cputime.zig`.
+at in each tick. POSIX timers (`timer_create`) are a process's own: on a
+clock of time a kernel timer due at its nanosecond; on a CPU-time clock
+looked at in the tick, as the interval timers. Each sends its signal with
+an entry of its own, queued once at a time, and counts against
+`RLIMIT_SIGPENDING`; a repeating one is set again when its signal is
+taken, counting what it missed as overruns, as Linux's. Read:
+[concurrency and locking](locking.md), `src/kernel/sync/`,
+`src/kernel/timer.zig`, `src/kernel/cputime.zig`,
+`src/kernel/posix_timer.zig`.
 
 **Processes.** Who owns what, what is freed when, the process tree, and
 per-process limits. Read: `src/kernel/process.zig`.

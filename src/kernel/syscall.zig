@@ -9,6 +9,7 @@
 const std = @import("std");
 const kinotify = @import("inotify.zig");
 const ktimerfd = @import("timerfd.zig");
+const kposix_timer = @import("posix_timer.zig");
 const kshm = @import("shm.zig");
 const ksocket = @import("socket.zig");
 const kunix = @import("unix.zig");
@@ -8110,7 +8111,8 @@ fn sysSignalfd(fd: u64, mask_ptr: u64, size: u64, flags: u64) u64 {
 
 /// The record `read` of a signalfd gives for one taken signal: a child's
 /// end (`SIGCHLD` from the kernel) has its own layout: who, and its
-/// status where the others have a value. Its own function, not inlined:
+/// status where the others have a value; so has a POSIX timer's (its
+/// ID and overruns where the others have who). Its own function, not inlined:
 /// the layouts' temporaries stay out of the frame that waits for the next
 /// signal.
 noinline fn signalfdRecord(sig: u32, info: signal.SigInfo) abi.SignalfdSiginfo {
@@ -8123,6 +8125,15 @@ noinline fn signalfdRecord(sig: u32, info: signal.SigInfo) abi.SignalfdSiginfo {
         .status = std.mem.readInt(i32, info.fields[8..12], .little),
         .utime = std.mem.readInt(u64, info.fields[16..24], .little),
         .stime = std.mem.readInt(u64, info.fields[24..32], .little),
+    } else if (info.code == kposix_timer.SI_TIMER) .{
+        // A POSIX timer's: which timer, its overruns and its value.
+        .signo = sig,
+        .errno = info.errno,
+        .code = info.code,
+        .tid = std.mem.readInt(u32, info.fields[0..4], .little),
+        .overrun = std.mem.readInt(u32, info.fields[4..8], .little),
+        .int = std.mem.readInt(i32, info.fields[8..12], .little),
+        .ptr = std.mem.readInt(u64, info.fields[8..16], .little),
     } else .{
         .signo = sig,
         .errno = info.errno,
@@ -10274,6 +10285,104 @@ fn sysTimerfdGettime(fd: u64, ptr: u64) u64 {
     return if (toUser(ptr, itimerSpecOf(ktimerfd.get(of.timerfd)))) 0 else err(.FAULT);
 }
 
+/// `timer_create(clock, sevp, timerid)`: a POSIX timer of the calling
+/// process on `clock`, not set (`posix_timer.zig`); its ID at `timerid`.
+/// No `sevp`: `SIGALRM` to the process, with the ID as its value.
+/// `EINVAL` for a clock there is not, a CPU-time clock of another
+/// process, a `sigevent` Linux would not take (a signal out of 1 to 64, a
+/// thread not of the process, another kind); `EOPNOTSUPP` for a clock
+/// without timers (the raw and coarse ones), `EPERM` for an alarm clock
+/// without `CAP_WAKE_ALARM`; `EAGAIN` at `RLIMIT_SIGPENDING`; `EFAULT`.
+/// In Linux's order.
+fn sysTimerCreate(clock_arg: u64, sevp: u64, id_ptr: u64) u64 {
+    const me = thread.current();
+    const p = me.process orelse return err(.NOSYS);
+    const clock_id: i32 = @bitCast(@as(u32, @truncate(clock_arg)));
+    var event: kposix_timer.Event = .{ .notify = .process, .sigev_notify = kposix_timer.SIGEV_SIGNAL, .signo = signal.SIG.ALRM, .value_is_id = true };
+    var given: ?abi.SigEvent = null;
+    if (sevp != 0) given = fromUser(abi.SigEvent, sevp) orelse return err(.FAULT);
+    const which = kposix_timer.clockOf(clock_id, p.pid, me.id) catch |e| return switch (e) {
+        error.Invalid => err(.INVAL),
+        error.NotSupported => err(.OPNOTSUPP),
+    };
+    if (given) |sev| {
+        event = .{ .notify = .process, .sigev_notify = sev.notify, .signo = 0, .value = sev.value };
+        switch (sev.notify) {
+            kposix_timer.SIGEV_NONE => event.notify = .none,
+            kposix_timer.SIGEV_SIGNAL, kposix_timer.SIGEV_THREAD, kposix_timer.SIGEV_SIGNAL | kposix_timer.SIGEV_THREAD_ID => {
+                if (!kposix_timer.validSignal(sev.signo)) return err(.INVAL);
+                if (sev.notify == kposix_timer.SIGEV_THREAD_ID) {
+                    if (sev.tid <= 0) return err(.INVAL);
+                    event.notify = .thread;
+                    event.tid = @intCast(sev.tid);
+                }
+            },
+            else => return err(.INVAL),
+        }
+        // (Kept with `SIGEV_NONE` too, as Linux shows it.)
+        if (sev.signo > 0) event.signo = @intCast(sev.signo);
+    }
+    if (which.alarm and !kcred.capable(&me.cred, .wake_alarm)) return err(.PERM);
+    const id = kposix_timer.create(p, clock_id, which.clock, event) catch |e| return switch (e) {
+        error.Again => err(.AGAIN),
+        error.Invalid => err(.INVAL),
+    };
+    if (!toUser(id_ptr, id)) {
+        _ = kposix_timer.delete(p, id);
+        return err(.FAULT);
+    }
+    return 0;
+}
+
+/// The ID of a POSIX timer, as the system calls take it (`timer_t`, an
+/// `int` to the kernel).
+fn timerIdOf(arg: u64) i32 {
+    return @bitCast(@as(u32, @truncate(arg)));
+}
+
+fn posixSpecOf(s: kposix_timer.Setting) abi.ITimerSpec {
+    return .{ .interval = timeSpec(s.interval), .value = timeSpec(s.value) };
+}
+
+/// `timer_settime(timerid, flags, new, old)`: the timer set to `new`
+/// (with `TIMER_ABSTIME` at that time of its clock), and what it was at
+/// `old` if that is not null (`EFAULT` there leaves the new setting
+/// made). `EINVAL` for a timer there is not, a null `new` or a time that
+/// is not valid; other flags are not looked at, as on Linux.
+fn sysTimerSettime(id_arg: u64, flags: u64, new_ptr: u64, old_ptr: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    if (new_ptr == 0) return err(.INVAL);
+    const nv = fromUser(abi.ITimerSpec, new_ptr) orelse return err(.FAULT);
+    const value = ktimerfd.nanosOf(nv.value.sec, nv.value.nsec) orelse return err(.INVAL);
+    const interval = ktimerfd.nanosOf(nv.interval.sec, nv.interval.nsec) orelse return err(.INVAL);
+    const before = kposix_timer.set(p, timerIdOf(id_arg), value, interval, flags & abi.SIGEV.TIMER_ABSTIME != 0) orelse return err(.INVAL);
+    if (old_ptr != 0 and !toUser(old_ptr, posixSpecOf(before))) return err(.FAULT);
+    return 0;
+}
+
+/// `timer_gettime(timerid, curr)`: the time to the timer's next
+/// expiration (0: not set) and its interval.
+fn sysTimerGettime(id_arg: u64, ptr: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    const s = kposix_timer.get(p, timerIdOf(id_arg)) orelse return err(.INVAL);
+    return if (toUser(ptr, posixSpecOf(s))) 0 else err(.FAULT);
+}
+
+/// `timer_getoverrun(timerid)`: the expirations the timer's last signal
+/// came too late for.
+fn sysTimerGetoverrun(id_arg: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    const n = kposix_timer.getOverrun(p, timerIdOf(id_arg)) orelse return err(.INVAL);
+    return @intCast(n);
+}
+
+/// `timer_delete(timerid)`: the timer stopped and gone, its signal with
+/// it if still pending.
+fn sysTimerDelete(id_arg: u64) u64 {
+    const p = thread.current().process orelse return err(.NOSYS);
+    return if (kposix_timer.delete(p, timerIdOf(id_arg))) 0 else err(.INVAL);
+}
+
 /// `read` of a timerfd: its expirations since the last read, 8 bytes.
 /// `EINVAL` for a buffer shorter than that.
 fn timerfdRead(of: *OpenFile, ptr: u64, len: u64) u64 {
@@ -10501,7 +10610,9 @@ const NS_PER_SEC: u64 = 1_000_000_000;
 fn clockNanos(clock: u64) ?u64 {
     return switch (clock) {
         abi.CLOCK.MONOTONIC, abi.CLOCK.MONOTONIC_RAW, abi.CLOCK.MONOTONIC_COARSE, abi.CLOCK.BOOTTIME => futex.monotonicNanos(),
-        abi.CLOCK.REALTIME, abi.CLOCK.REALTIME_COARSE => kclock.wallNanos(),
+        // `CLOCK_TAI`: the real-time clock and Linux's offset until one is
+        // set (`adjtimex`), 0.
+        abi.CLOCK.REALTIME, abi.CLOCK.REALTIME_COARSE, abi.CLOCK.TAI => kclock.wallNanos(),
         else => null,
     };
 }
@@ -10569,12 +10680,13 @@ fn sysClockGetRes(clock: u64, ptr: u64) u64 {
     return if (toUser(ptr, res)) 0 else err(.FAULT);
 }
 
-/// `clock_nanosleep` on a CPU-time clock: until the process has had the
-/// time at `request` (or with `absolute` until its clock reads that), by
-/// looking at every tick. A thread's clock: `EINVAL`, as Linux has it
-/// for the caller's own.
+/// `clock_nanosleep` on a CPU-time clock: until the process (or another
+/// thread of the caller's) has had the time at `request` (or with
+/// `absolute` until its clock reads that), by looking at every tick. The
+/// caller's own thread clock: `EINVAL`, as Linux has it (it would never
+/// move); a thread that ends meanwhile ends the sleep.
 fn sleepOnCpuClock(c: cputime.CpuClock, absolute: bool, request: u64, remaining: u64) u64 {
-    if (c.thread) return err(.INVAL);
+    if (c.thread and (c.pid == 0 or c.pid == thread.current().id)) return err(.INVAL);
     const start = cpuClockNanos(c) orelse return err(.INVAL);
     const ns = switch (userNanos(request)) {
         .ns => |n| n,
@@ -12531,6 +12643,11 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.timerfd_create => sysTimerfdCreate(f.rdi, f.rsi),
         Sys.timerfd_settime => sysTimerfdSettime(f.rdi, f.rsi, f.rdx, f.r10),
         Sys.timerfd_gettime => sysTimerfdGettime(f.rdi, f.rsi),
+        Sys.timer_create => sysTimerCreate(f.rdi, f.rsi, f.rdx),
+        Sys.timer_settime => sysTimerSettime(f.rdi, f.rsi, f.rdx, f.r10),
+        Sys.timer_gettime => sysTimerGettime(f.rdi, f.rsi),
+        Sys.timer_getoverrun => sysTimerGetoverrun(f.rdi),
+        Sys.timer_delete => sysTimerDelete(f.rdi),
         Sys.shmget => kshm.sysGet(f.rdi, f.rsi, f.rdx),
         Sys.shmat => kshm.sysAttach(f.rdi, f.rsi, f.rdx),
         Sys.shmdt => kshm.sysDetach(f.rdi),

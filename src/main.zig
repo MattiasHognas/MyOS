@@ -115,6 +115,7 @@ pub const kernel = struct {
     pub const reclock = @import("kernel/reclock.zig");
     pub const inotify = @import("kernel/inotify.zig");
     pub const timerfd = @import("kernel/timerfd.zig");
+    pub const posix_timer = @import("kernel/posix_timer.zig");
     pub const shm = @import("kernel/shm.zig");
     pub const readiness = @import("kernel/readiness.zig");
     pub const io = @import("kernel/io.zig");

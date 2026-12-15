@@ -2416,6 +2416,50 @@ fn hrtimers() TestError!void {
     try expectProgram("/test/hrtimer");
 }
 
+/// POSIX timers (`/test/posixtimer`): what is refused, IDs, one shot and
+/// repeating on each clock, overruns, `SIGEV_NONE`, `SIGEV_THREAD_ID`,
+/// CPU-time clocks, signals taken back, deletion while firing on several
+/// CPUs, a process ending with timers firing, `fork`, `execve`,
+/// `RLIMIT_SIGPENDING`, `/proc/self/timers`. No kernel timer of one left,
+/// nor a process, nor memory.
+fn posixTimers() TestError!void {
+    _ = helpers.runProgram("/test/posixtimer"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const processes = helpers.processCount();
+    const code = helpers.runProgram("/test/posixtimer") orelse return error.Failed;
+    if (code != 0) report("/test/posixtimer failed check", code);
+    try checkAt(@src(), code == 0);
+    try checkAt(@src(), root.kernel.posix_timer.pendingKernelTimers() == 0);
+    try checkAt(@src(), helpers.processCount() == processes);
+    try expectFootprint(memory);
+}
+
+/// POSIX timers through the C libraries' own `timer_create`: a handler
+/// with `SI_TIMER`, and `SIGEV_THREAD`, which glibc and musl each do
+/// with a thread that waits for a signal of their own.
+fn posixTimersC() TestError!void {
+    var ran = false;
+    if (helpers.haveFixtures(&.{"musl-posix-timers-static"})) {
+        const code = helpers.runProgramArgs("/fixtures/musl-posix-timers-static", &.{"posix-timers"}, &.{}) orelse return error.Failed;
+        if (code != 0) report("posix-timers (musl) exit status", code);
+        try check(code == 0);
+        ran = true;
+    }
+    if (helpers.haveFixtures(&.{"glibc-posix-timers-dynamic"})) {
+        if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
+            root.print("  skipped for glibc: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
+        } else {
+            helpers.traceUnknownSyscalls(true);
+            defer helpers.traceUnknownSyscalls(false);
+            const code = helpers.runProgramArgs("/fixtures/glibc-posix-timers-dynamic", &.{"posix-timers"}, &.{}) orelse return error.Failed;
+            if (code != 0) report("posix-timers (glibc) exit status", code);
+            try check(code == 0);
+            ran = true;
+        }
+    }
+    if (ran) try check(root.kernel.posix_timer.pendingKernelTimers() == 0);
+}
+
 /// What real programs found missing, each on its own (`/test/compat_abi`):
 /// descriptor arguments read as `int`s, `/dev/zero`, `close_range`, a
 /// blocked `SIGCHLD` kept for a signalfd with how the child ended.
@@ -6201,6 +6245,8 @@ fn runCases() noreturn {
         .{ .name = "interval timers: alarm, setitimer, getitimer, SIGALRM, kept by execve (ring 3)", .func = itimers },
         .{ .name = "CPU time: clocks, getrusage, times, /proc stat, CPU-time timers, RLIMIT_CPU (ring 3)", .func = cpuTime },
         .{ .name = "timers at their time: sleeps, poll, epoll, futex, timerfd, setitimer, slack (ring 3)", .func = hrtimers },
+        .{ .name = "POSIX timers: one shot, repeating, overruns, SIGEV_NONE, SIGEV_THREAD_ID, CPU-time clocks, deleted while firing, fork, execve, RLIMIT_SIGPENDING, /proc timers (ring 3)", .func = posixTimers },
+        .{ .name = "POSIX timers through musl's and glibc's timer_create: SIGEV_SIGNAL and SIGEV_THREAD", .func = posixTimersC, .fxsave = true },
         .{ .name = "the terminal: line editing, Ctrl+D, raw keys, settings, Ctrl+C ends the foreground (ring 3)", .func = terminal },
         .{ .name = "a writable filesystem at /tmp: files, directories, rename, a program run from it (ring 3)", .func = writableFiles },
         .{ .name = "a .NET Native AOT program built for Linux runs (runtime, managed threads, GC)", .func = dotnetHello, .fxsave = true },
