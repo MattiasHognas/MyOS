@@ -750,23 +750,22 @@ pub fn releaserReaps(on: bool) void {
 
 var reaper_off: std.atomic.Value(bool) = .init(false);
 
-/// Room in the mount table for the mounts about to be made: the mounts
-/// no table holds any more (those of processes that ended a moment ago)
-/// taken apart here first, by the caller, as the releaser would, rather
-/// than left for it. The releaser may not have run yet on a busy
-/// machine, and a bind of a tree, several mounts at once, or one mount
-/// into a table full of such slots would be `ENOSPC` then. One still in
-/// use is looked at again a moment later, while the table is full, for
-/// as long as the releaser would. Called before a mount is made, with no
-/// mounter's lock held (taking a mount apart takes them).
-pub fn roomForMount() void {
-    if (!vfs.goneWaiting()) return;
+/// Room in the mount table for a mount that found none (`ENOSPC`): the
+/// mounts no table holds any more (those of processes that ended a
+/// moment ago) taken apart here, by the caller, as the releaser would,
+/// rather than left for it. The releaser may not have run yet on a busy
+/// machine, and their slots are as good as empty. One still in use is
+/// looked at again a moment later, for as long as the releaser would.
+/// Whether any were waiting: the mount is worth trying once more then.
+/// Only after a mount failed for room, so that a mount that has room
+/// does none of this work. Called with no mounter's lock held (taking a
+/// mount apart takes them).
+pub fn roomForMount() bool {
+    if (!vfs.goneWaiting()) return false;
     // The holds first: a mapping gone a moment ago keeps no volume busy.
     drainLater();
-    var tries: u32 = 0;
-    while (vfs.reapGone() != 0 and vfs.slotsInUse() >= vfs.MAX_MOUNTS and tries < REAP_TRIES) : (tries += 1) {
-        timer.sleepMs(REAP_WAIT_MS);
-    }
+    reapGoneMounts();
+    return true;
 }
 
 fn releaser() void {

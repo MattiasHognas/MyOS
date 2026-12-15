@@ -427,8 +427,9 @@ every view as its other mounts), and FAT32, EROFS and myfs volumes that `mount(2
 directory. The mount table has 32 slots (a boot from the disk takes 10,
 a Debian tree with `/proc`, `/sys`, `/dev`, `/dev/pts` and `/dev/shm`
 mounted in it 5 more; one more than fit is `ENOSPC`, as Linux's limit
-gives, once the mounts no table holds any more are taken apart:
-`blockfs.roomForMount`) and no lock. Whether a path is a mount point, which a walk asks of every name
+gives, once the mounts no table holds any more are taken apart: a
+mount that finds no room while some wait takes them apart itself and
+is tried once more, `blockfs.roomForMount`) and no lock. Whether a path is a mount point, which a walk asks of every name
 it comes to, is said by one cache line for the whole table
 (`mountpoints.zig`): a filter of 256 bits, in which each mount point
 sets the bit a hash of its path's length and last eight bytes chooses,

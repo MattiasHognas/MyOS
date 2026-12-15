@@ -1202,6 +1202,10 @@ fn sysPivotRoot(new_ptr: u64, old_ptr: u64) u64 {
         .none => return missing(t.text, &t.walked),
         else => return err(.NOTDIR),
     };
+    const first = pivotTo(p, new.text, old.text);
+    // As a mount's (`mountCall`): tried once more when it found no room
+    // only because the mounts of ended views were not taken apart yet.
+    if (first != err(.NOSPC) or !blockfs.roomForMount()) return first;
     return pivotTo(p, new.text, old.text);
 }
 
@@ -1228,7 +1232,6 @@ fn pivotErrno(e: vfs.PivotError) u64 {
 /// directory of those that worked in the old one, and the old root's
 /// mounts taken out of the table (`proc.pivotEnd`).
 noinline fn pivotTo(p: *proc.Process, new: []const u8, put_old: []const u8) u64 {
-    blockfs.roomForMount();
     const top = heap.allocator.dupe(u8, kview.rootOf(viewNow())) catch return err(.NOMEM);
     defer heap.allocator.free(top);
     // Asked of the table as it is, before anything is made.
@@ -12412,9 +12415,15 @@ noinline fn vfatOwners(data: u64, out: *fat32.Owners) ?u64 {
 /// `MS_BIND`, `MS_MOVE` or a propagation flag, of a mount there is or of
 /// the caller's table (`mountChange`), which reads no type.
 fn mountCall(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
+    const first = mountOnce(source_ptr, target_ptr, type_ptr, flags, data);
+    // Slots that only wait to be emptied count as free: emptied, and the
+    // mount tried once more, when it found no room.
+    if (first != err(.NOSPC) or !blockfs.roomForMount()) return first;
+    return mountOnce(source_ptr, target_ptr, type_ptr, flags, data);
+}
+
+fn mountOnce(source_ptr: u64, target_ptr: u64, type_ptr: u64, flags: u64, data: u64) u64 {
     const asked = if (flags & abi.MS.MGC_MASK == abi.MS.MGC_VAL) flags & ~@as(u64, abi.MS.MGC_MASK) else flags;
-    // Slots that only wait to be emptied count as free.
-    blockfs.roomForMount();
     if (asked & abi.MS.CHANGES != 0) return mountChange(source_ptr, target_ptr, asked);
     return sysMount(source_ptr, target_ptr, type_ptr, flags, data);
 }

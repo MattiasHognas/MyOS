@@ -303,14 +303,16 @@ find what a new program still needs.
 
 A session file is typed a line at a time, each when the shell's prompt
 is there. `#wait N` pauses, `#until TEXT` waits for what a command says,
-and `#screendump NAME` takes a picture of the screen.
+and `#screendump NAME` takes a picture of the screen. Each boot that
+types a session prints how long it took (`  SCENARIO, boot NAME: N s`),
+so that a run that passes but has grown slower shows where.
 
 Limits in seconds, each with a variable:
 
 | Variable | Default | What it limits |
 | --- | --- | --- |
 | `MYOS_QEMU_TIMEOUT` | 600 | A boot of any scenario without a limit of its own: ended as hung |
-| `MYOS_PROMPT_TIMEOUT` | 60; 300 in `seed`, 420 in `userland`'s boots with `dpkg`, 600 in `modetest`, 900 in `apt`, 1800 in `debian` | How long a prompt, or an `#until`, is waited for (in `seed` the first prompt comes when the seed is unpacked) |
+| `MYOS_PROMPT_TIMEOUT` | 60; 300 in `seed`, 420 in `userland`'s boots with `dpkg`, 600 in `modetest`, 900 in `apt`, 1800 in `debian` | How long a prompt, or an `#until`, is waited for (in `seed` the first prompt comes when the seed is unpacked); the line is typed anyway then, and a `note:` line on the output names the scenario, the boot, what was waited for, how long, and the line |
 | `MYOS_USERLAND_TIMEOUT` | 600; 1200 in `modetest` | A boot of `userland` with `dpkg`, and `modetest`'s |
 | `MYOS_APT_TIMEOUT` | 1800 | A boot of `apt` |
 | `MYOS_DEBIAN_TIMEOUT` | 3600 | A boot of `debian` |

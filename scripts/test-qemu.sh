@@ -525,9 +525,20 @@ boot() {
 
     set +e
     if [[ -n "$session" ]]; then
-        type_session "$session" "$raw" | run_qemu
+        # How long the boot took, and every wait of the session that
+        # gave up, on the output (CI's log keeps it, a passing run's
+        # serial logs are not kept): a wait that runs to its limit makes
+        # a run that passes minutes slower.
+        local started=$SECONDS
+        rm -f "$dir/gave-up.txt"
+        type_session "$session" "$raw" "$dir/gave-up.txt" | run_qemu
         local codes=("${PIPESTATUS[@]}")
         status=${codes[1]}
+        echo "  ${booting:-$scenario}, boot $scenario: $((SECONDS - started)) s"
+        if [[ -s "$dir/gave-up.txt" ]]; then
+            local wait_line
+            while IFS= read -r wait_line; do echo "note: ${booting:-$scenario}, boot $scenario: $wait_line"; done <"$dir/gave-up.txt"
+        fi
     else
         run_qemu </dev/null
         status=$?
@@ -578,9 +589,12 @@ wait_for_prompt() {
 # the display through its VNC server (`tools/vnc-resize`), "#keys DEVICE KEY..."
 # and "#keys-seen DEVICE KEY..." have QEMU's input devices press keys
 # (`inject_keys`); "# " lines are
-# comments; \xNN in a line is a control character.
+# comments; \xNN in a line is a control character. A wait that gives up
+# (a prompt or an "#until" text that did not come in time) is written to
+# the file $3 as a line saying what was waited for, for how long, and
+# what was typed then (`boot` prints them).
 type_session() {
-    local line raw="$2" typed_at=0
+    local line raw="$2" gave_up="${3:-/dev/null}" typed_at=0 since
     while IFS= read -r line; do
         case "$line" in
             "#wait "*) sleep "${line#\#wait }" ;;
@@ -589,7 +603,9 @@ type_session() {
                 # text, in what came since the last line was typed), or
                 # the time a prompt is waited for is over.
                 local tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
+                since=$SECONDS
                 while ((tries-- > 0)) && ! tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -aqF -- "${line#\#until }"; do sleep 0.05; done
+                if ((tries < 0)); then echo "gave up after $((SECONDS - since)) s waiting for \"${line#\#until }\"" >>"$gave_up"; fi
                 ;;
             "#screendump "*) screen_dump ${line#\#screendump } ;;
             "#vnc-resize "*)
@@ -605,7 +621,9 @@ type_session() {
                     typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
                     printf '%b' "$line"
                 else
-                    wait_for_prompt "$raw" "$typed_at"
+                    since=$SECONDS
+                    wait_for_prompt "$raw" "$typed_at" ||
+                        echo "gave up after $((SECONDS - since)) s waiting for the prompt, then typed: $line" >>"$gave_up"
                     typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
                     printf '%b\r' "$line"
                 fi
@@ -1239,6 +1257,8 @@ virtio_gpu_watch() {
 
 # Boot scenario $1 on the machine it is for (`boot`).
 boot_scenario() {
+    # (The scenario a boot is of, for what `boot` prints.)
+    booting="$1"
     machine_opts=""
     scenario_args=()
     usb_qmp_port=""
