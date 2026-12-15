@@ -602,6 +602,14 @@ pub const Volume = struct {
         return v.sb.generation;
     }
 
+    /// The generation of the next commit to begin: everything changed so
+    /// far is in it or in one before it. Asked with no change being made
+    /// and no `commitBegin` running (the caller's lock keeps them out); a
+    /// commit in flight that lets changes in has the generation before.
+    pub fn nextGeneration(v: *const Volume) u64 {
+        return v.sb.generation + 1 + @intFromBool(v.lettingIn());
+    }
+
     /// Whether anything changed since the last commit.
     pub fn isChanged(v: *const Volume) bool {
         return v.changed;

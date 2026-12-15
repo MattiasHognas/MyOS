@@ -161,7 +161,13 @@ and nothing of it changed since (myfs keeps which inodes changed), so it
 is on the medium already, and other files' changes since are not its to
 commit. A file renamed is changed (its inode is stamped), so an `fsync`
 of it after the `rename` commits the rename. A directory's `fsync`,
-`syncfs` and `sync` always commit.
+`syncfs` and `sync` always commit, or share a commit as below.
+
+Several `fsync`s share a commit, as a journal's group commit does. One
+that has to wait for a commit in flight takes the next one that begins
+after its own writes: if another `fsync` made that commit while this
+one waited, it is on the medium already, and this one returns without
+committing what was changed since.
 
 On a file kept in memory (the system image, `/tmp`) `fsync` has nothing
 to put anywhere and returns 0.
@@ -923,6 +929,18 @@ share costs a commit, never misses one), and the kernel looks for pages
 of the file not yet written back. `dpkg` syncs every file it unpacks,
 one after another with a rename between, and the first commit has them
 all.
+
+Commits are made one at a time (`commit_lock`), and changes go on while
+one flushes, into the next. Every `fsync`, `syncfs` and `sync` notes the
+generation of the next commit to begin once its pages are written into
+the volume (`Volume.nextGeneration`), and when it has `commit_lock`,
+commits only if the volume's last commit is older than that. So with
+several programs each appending to a file of its own and syncing it,
+those that came while a commit flushed wait for it, one of them makes
+the next commit for all, and the rest find their writes in it, with
+changes made since left for the next. With four such programs an
+`fsync` takes about the time of two commits (the one in flight when it
+came, and the next), not of four.
 
 ### Versions and features
 

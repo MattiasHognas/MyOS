@@ -511,7 +511,7 @@ Reads and writes:
 | `native_seq_write` | 137 µs | 12.2 µs | 11.21 | 156 µs | 29.8 µs | 5.22 |
 | `native_rand_write` | 4.91 µs | 5.17 µs | 0.95 | 28.7 µs | 20.5 µs | 1.40 |
 | `native_rand_write_cold` | 19.7 µs | 8.61 µs | 2.29 | | | |
-| `native_fsync_append` | 707 µs | 661 µs | 1.07 | 3.06 ms | 1.22 ms | 2.51 |
+| `native_fsync_append` (four copies after `fsync`s came to share a commit, on a42e8ab) | 707 µs | 661 µs | 1.07 | 1.36 ms | 1.22 ms | 1.11 |
 | `erofs_seq_read` | 1.24 µs | 1.01 µs | 1.23 | 1.41 µs | 931 ns | 1.52 |
 | `erofs_seq_read_cold` | 27.6 µs | 9.91 µs | 2.78 | 56.0 µs | 22.3 µs | 2.51 |
 | `erofs_rand_read` | 206 ns | 184 ns | 1.12 | 413 ns | 248 ns | 1.66 |

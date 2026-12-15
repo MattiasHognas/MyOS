@@ -662,7 +662,9 @@ meanwhile. Then it lets go of both and waits for the device (its flush
 and its superblock, milliseconds) holding `commit_lock` only, so that
 changes go on too, into the next transaction
 ([persistence](persistence.md#changes-while-a-commit-flushes)), and
-takes `change` again to end it. Writing the dirty nodes changes only
+takes `change` again to end it. A caller that waited for `commit_lock`
+commits only if no commit begun after its own changes is on the medium
+by then ([persistence](persistence.md#fsync)). Writing the dirty nodes changes only
 what a reader does not look at (a node's `dirty` and `block`, a child's
 pointer on the disk for a child that is in memory), and the nodes stay
 in memory after the commit, clean, with their new blocks.

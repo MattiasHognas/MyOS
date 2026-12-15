@@ -1371,8 +1371,13 @@ test "myfs: a commit in two halves: the inodes it has stay changed until it is o
     _ = try v.write(b, 0, "b, first");
     const x = try v.create(ROOT, "x", .{});
     _ = try v.write(x, 0, "x");
+    // What is changed now is the next commit's: the one after the last.
+    const gen0 = v.generation();
+    try expectEqual(gen0 + 1, v.nextGeneration());
     try expect(try v.commitBegin(true));
     try expect(v.lettingIn() and !v.isChanged());
+    // A change let in now is in the commit after this one.
+    try expectEqual(gen0 + 2, v.nextGeneration());
     // Still changed: the commit that has them is not on the medium.
     try expect(v.changedSince(a) and v.changedSince(b) and v.changedSince(x));
     // Changes let in: `b` written again, `c` made, `a` removed (its blocks,
@@ -1391,6 +1396,8 @@ test "myfs: a commit in two halves: the inodes it has stay changed until it is o
     v.commitEnd();
     try flushed;
     try expect(!v.lettingIn());
+    try expectEqual(gen0 + 1, v.generation());
+    try expectEqual(gen0 + 2, v.nextGeneration());
     // On the medium now: `a` and `b` as the commit had them.
     try expect(v.changedSince(b) and v.changedSince(c) and v.changedSince(a));
     // `x`, in that commit and not changed since, is not (unless its bit

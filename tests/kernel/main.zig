@@ -4487,6 +4487,14 @@ fn myfsCommitLetsIn() TestError!void {
     try expectChecks("myfs commit lets changes in", myfs_cases.onThread(myfs_cases.commitLetsIn));
 }
 
+/// Several `fsync`s waiting for a commit share the next one
+/// (`myfs_cases.groupCommit`).
+fn myfsGroupCommit() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("myfs group commit", myfs_cases.onThread(myfs_cases.groupCommit));
+}
+
 /// What a crash left on the orphan list is freed by the next mount, by
 /// the committer (`myfs_cases.crashOrphans`).
 fn myfsCrashOrphans() TestError!void {
@@ -5891,6 +5899,7 @@ fn runCases() noreturn {
         .{ .name = "myfs: the committer commits after its time and when much is waiting", .func = myfsCommitter },
         .{ .name = "myfs: fsync on a disk with Force Unit Access is one flush and the superblock written with it after the flush", .func = myfsFuaCommit },
         .{ .name = "myfs: a commit lets changes in once it has written the tree, and they are the next commit's", .func = myfsCommitLetsIn },
+        .{ .name = "myfs: fsyncs that wait for a commit share the next one, and each file is on the medium", .func = myfsGroupCommit },
         .{ .name = "myfs: files left open and nameless by a crash are freed by the next mount, read cold, on the committer's stack", .func = myfsCrashOrphans },
         .{ .name = "myfs: files unlinked while open give their room back at the last close, to statfs and to a write, whether the descriptor only looked the file up or read it", .func = myfsRoomAtClose },
         .{ .name = "myfs: a failing disk: the error sticks to every fsync, and the last commit mounts again", .func = myfsFailing },
