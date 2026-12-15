@@ -65,7 +65,7 @@ const open_file = @import("open_file.zig");
 const readiness = @import("readiness.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const io = @import("io.zig");
-const timer = @import("timer.zig");
+const clock = @import("clock.zig");
 
 /// Bytes a stream socket's end holds before its peer's writes wait.
 pub const STREAM_BUFFER = 64 * 1024;
@@ -595,7 +595,7 @@ pub fn listen(u: *Unix) Error!void {
 
 /// `connect`. A stream socket: to the listener at `target`, made at once
 /// and queued for its `accept` (waiting for room in the queue unless
-/// `nonblock`, and until `deadline` at the latest: ticks of the timer,
+/// `nonblock`, and until `deadline` at the latest: `clock.nanos`,
 /// `SO_SNDTIMEO`; then `error.Again`, as on Linux). A datagram socket:
 /// `target` becomes where `send` goes.
 pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!void {
@@ -636,13 +636,12 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
             if (s.* == null) break s;
         } else {
             if (nonblock) return error.Again;
-            const now = timer.now();
-            if (deadline) |d| if (now >= d) return error.Again;
+            if (deadline) |d| if (clock.nanos() >= d) return error.Again;
             // Until an `accept` makes room. The listener may be gone by
             // then: looked up again.
             listener.refs += 1;
             const woken = if (deadline) |d|
-                io.waitTimeoutKillable(&listener.writers, &lock, d - now) != .interrupted
+                io.waitUntilKillable(&listener.writers, &lock, d) != .interrupted
             else
                 io.waitKillable(&listener.writers, &lock);
             if (release(listener)) {

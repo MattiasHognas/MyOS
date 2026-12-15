@@ -298,9 +298,9 @@ pub fn unwatch(h: *Hook) void {
 pub const Outcome = enum { changed, timed_out, interrupted };
 
 /// Wait until one of `w`'s objects has changed since `w.arm()`, until the
-/// tick `deadline` (null: for ever). A signal or the end of the process
-/// ends the wait (`interrupted`). A change that came as the wait gave up
-/// counts as one.
+/// clock reaches `deadline` (nanoseconds, `clock.nanos`; null: for ever).
+/// A signal or the end of the process ends the wait (`interrupted`). A
+/// change that came as the wait gave up counts as one.
 pub fn wait(w: *Waiter, deadline: ?u64) Outcome {
     return switch (w.w.waitAlone(deadline, .signal)) {
         .ended => .changed,

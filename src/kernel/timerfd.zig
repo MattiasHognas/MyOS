@@ -20,9 +20,9 @@
 //! `TFD_TIMER_CANCEL_ON_SET` is taken and never has anything to cancel),
 //! so every timer is kept as a monotonic deadline, in nanoseconds.
 //!
-//! The timer is a kernel timer (`timer.zig`), whose resolution is the
-//! tick: a timer expires at the first tick at or after its time, up to a
-//! tick (10 ms) late; never early.
+//! The timer is a kernel timer (`timer.zig`) due at the nanosecond the
+//! timer expires, with no slack, as Linux's: it expires as soon after its
+//! time as the CPU's timer interrupt comes; never early.
 //!
 //! The descriptor is an open file like any other: `dup`, `fork` and
 //! `SCM_RIGHTS` share one timer, and `execve` keeps it unless it was made
@@ -150,13 +150,11 @@ fn cancelLocked(t: *TimerFd) void {
     if (timer.cancel(&t.kernel_timer)) _ = t.inflight.fetchSub(1, .release);
 }
 
-/// Arm the kernel timer for `t.next`: the first tick at or after it.
-/// Under the lock, with the kernel timer not in the queue.
+/// Arm the kernel timer for `t.next`. Under the lock, with the kernel
+/// timer not in the queue.
 fn armLocked(t: *TimerFd) void {
-    const due_tick = t.next / timer.NS_PER_TICK + @intFromBool(t.next % timer.NS_PER_TICK != 0);
-    const now_tick = timer.now();
     _ = t.inflight.fetchAdd(1, .acquire);
-    timer.add(&t.kernel_timer, if (due_tick > now_tick) due_tick - now_tick else 1);
+    timer.addAt(&t.kernel_timer, t.next);
 }
 
 /// It expires now: one more expiration counted, its readers and pollers
@@ -178,7 +176,7 @@ fn fired(kt: *timer.Timer) void {
     // arming was taken out of the queue to run; or already expired.
     if (t.dead or kt.armed or !t.armed or t.expired) return;
     if (monoNow() < t.next) {
-        // (Not before its tick: only if the clock and the tick disagree.)
+        // (Not before its time: the timer's interrupt came early.)
         armLocked(t);
         return;
     }

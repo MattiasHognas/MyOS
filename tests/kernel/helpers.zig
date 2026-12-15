@@ -4409,15 +4409,16 @@ pub fn preemptWhileHalted() u32 {
     return 0;
 }
 
-/// What `firstTimerBody` found: 0 all well, 1 not on CPU 1, 2 CPU 0's
-/// timer not set for the new first timer in time, 3 CPU 0 interrupted
-/// again for timers no earlier than the one its timer is set for.
+/// What `ownTimerBody` found: 0 all well, 1 not on CPU 1, 2 CPU 1's timer
+/// not set for a new first timer armed there, 3 the timer not fired by
+/// CPU 1's own interrupt set for it, 4 a first timer cancelled left CPU
+/// 1's timer set for it (an interrupt for nothing).
 var first_timer_state: u32 = 0;
 var first_timer_done: usize = 0;
 var first_timer_waiter: WaitQueue = .{};
 
-/// Where `firstTimerBody`'s timer fired, and what that CPU's interrupt
-/// was set for (`PerCpu.timer_came_for`).
+/// Where `ownTimerBody`'s timer fired, and what that CPU's interrupt was
+/// set for (`PerCpu.timer_came_for`).
 var first_timer_fired: Atomic(bool) = .init(false);
 var first_timer_fired_on: usize = 0;
 var first_timer_came_for: u64 = 0;
@@ -4429,81 +4430,74 @@ fn firstTimerNothing(_: *timer.Timer) void {
     first_timer_fired.store(true, .release);
 }
 
-fn firstTimerBody() void {
+fn ownTimerBody() void {
     defer signalDone(&first_timer_done, &first_timer_waiter);
     thread.setAffinity(thread.current(), 1 << 1);
     thread.moveIfNotAllowed();
-    const flags = cpu.saveAndDisableInterrupts();
-    defer cpu.restoreInterrupts(flags);
-    if (percpu.current().id != 1) {
-        first_timer_state = 1;
-        return;
-    }
-    const zero = percpu.get(0);
     var t: timer.Timer = .{ .callback = firstTimerNothing };
-    // The first timer of all, three ticks on (nothing in the tests is due
-    // sooner for long): CPU 0, if its timer was set for later, is told,
-    // and sets it for this one.
-    const DELAY = 3;
-    first_timer_fired.store(false, .release);
-    const woken_before = timer.zeroWoken();
-    timer.add(&t, DELAY);
-    defer _ = timer.cancel(&t);
-    const due = t.deadline * timer.NS_PER_TICK;
-    // Told: unless its timer was set early enough already, CPU 0 was sent
-    // the interrupt by the `add` itself (the kernel's part, exact). How
-    // soon it then sets its timer is the host's, which may hold CPU 0 up
-    // for more than the tick this waited before: so up to half a second
-    // (less than the second after which an idle CPU 0 sets its timer
-    // anyway, untold). A timer that is due by then counts as set for
-    // its deadline (`timer.arm`).
-    const told = @atomicLoad(u64, &zero.timer_deadline, .seq_cst) <= due or timer.zeroWoken() != woken_before;
-    if (!told) {
+    // Three milliseconds on: sooner than anything else of the kernel's
+    // on this CPU, as a rule; looked at again a few times if not.
+    var due: u64 = 0;
+    for (0..5) |_| {
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        const c = percpu.current();
+        if (c.id != 1) {
+            first_timer_state = 1;
+            return;
+        }
+        first_timer_fired.store(false, .release);
+        due = clock.nanos() + 3 * std.time.ns_per_ms;
+        timer.addAt(&t, due);
+        if (c.timer_deadline <= due) break;
+        _ = timer.cancel(&t);
+        due = 0;
+    }
+    if (due == 0) {
         first_timer_state = 2;
         return;
     }
-    const until = clock.nanos() + std.time.ns_per_s / 2;
-    // (If it has fired meanwhile, on CPU 0, that CPU's interrupt says
-    // what it was set for; fired on another, it says nothing of CPU 0:
-    // this CPU, held up, missed the moment.)
-    while (@atomicLoad(u64, &zero.timer_deadline, .seq_cst) > due) {
-        if (first_timer_fired.load(.acquire)) {
-            if (first_timer_fired_on == 0 and first_timer_came_for > due) {
-                first_timer_state = 2;
-                return;
-            }
-            break;
-        }
-        if (clock.nanos() > until) {
-            first_timer_state = 2;
-            return;
-        }
-        ipi.poll();
-        std.atomic.spinLoopHint();
+    // Fired by this CPU's interrupt, set for it (how much later it came is
+    // the host's), within a second.
+    const until = clock.nanos() + std.time.ns_per_s;
+    while (!first_timer_fired.load(.acquire) and clock.nanos() < until) std.atomic.spinLoopHint();
+    if (!first_timer_fired.load(.acquire)) {
+        _ = timer.cancel(&t);
+        first_timer_state = 3;
+        return;
     }
-    // Set again and again, as TCP's thread does at each of its rounds: no
-    // earlier than before, and never out of the queue (`timer.set`), so
-    // CPU 0 is left alone. (A few are let pass: an earlier timer of
-    // someone else's may come and go meanwhile.)
-    const before = timer.zeroWoken();
-    const ROUNDS = 200;
-    for (0..ROUNDS) |_| timer.set(&t, DELAY);
-    if (timer.zeroWoken() - before > ROUNDS / 10) first_timer_state = 3;
+    if (first_timer_fired_on != 1 or first_timer_came_for > due) {
+        first_timer_state = 3;
+        return;
+    }
+    // Armed and cancelled before it is due: the CPU's timer is set anew,
+    // not left to come for nothing. (Where another timer of the kernel's
+    // came first, the CPU was not set for this one: tried again.)
+    for (0..5) |_| {
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        const c = percpu.current();
+        const at = clock.nanos() + 5 * std.time.ns_per_ms;
+        timer.addAt(&t, at);
+        const set_for_it = c.timer_deadline == at;
+        _ = timer.cancel(&t);
+        if (!set_for_it) continue;
+        if (c.timer_deadline == at) first_timer_state = 4;
+        return;
+    }
 }
 
-/// A timer that becomes the first of all interrupts CPU 0, which keeps
-/// the timers, only if CPU 0's own timer is set for later
-/// (`timer.addLocked`): from CPU 1, a first timer is added (CPU 0's timer
-/// must be set for it within a tick) and then set again 200 times, for
-/// which CPU 0 must not be interrupted each time. It used to be, whenever
-/// it idled or ran a thread alone, and did nothing else while TCP's
-/// thread was at its rounds. Needs two CPUs (0 without them). Returns 0,
-/// or 10 plus what the thread found.
-pub fn firstTimerWakesCpuZero() u32 {
+/// A timer is armed on the CPU that arms it, and that CPU's own timer
+/// interrupt fires it (Linux's high-resolution timers, per CPU): from
+/// CPU 1, a timer 3 ms on sets CPU 1's timer for it at once, and fires
+/// in CPU 1's interrupt set for its deadline; one cancelled before its
+/// time has CPU 1's timer set anew, so it costs no interrupt. Needs two
+/// CPUs (0 without them). Returns 0, or 10 plus what the thread found.
+pub fn timerOnItsCpu() u32 {
     if (percpu.count() < 2 or thread.isParked(1)) return 0;
     first_timer_done = 0;
     first_timer_state = 0;
-    _ = thread.spawn(firstTimerBody, null) catch return 1;
+    _ = thread.spawn(ownTimerBody, null) catch return 1;
     waitForDone(&first_timer_done, 1, &first_timer_waiter);
     return if (first_timer_state != 0) 10 + first_timer_state else 0;
 }
@@ -4932,9 +4926,9 @@ const OwnSleep = struct {
         const c = percpu.current();
         self.came_for = c.timer_came_for;
         self.fired_on = c.id;
-        // (In the sleeper's CPU's own interrupt: counted already, as it
-        // is counted after the timers run.)
-        self.ticks_at_fire = @atomicLoad(u64, &self.on.ticks, .monotonic) + @intFromBool(c == self.on);
+        // (This interrupt is counted already: the count is made before
+        // the timers run.)
+        self.ticks_at_fire = @atomicLoad(u64, &self.on.ticks, .monotonic);
         self.fired.store(true, .release);
         thread.wake(self.sleeper);
         self.finished.store(true, .release);
@@ -5032,7 +5026,7 @@ pub fn sleepSeen(n: u64) SleepSeen {
     }
     return .{
         .took_ns = took,
-        .due_ns = s.timer.deadline * timer.NS_PER_TICK,
+        .due_ns = s.timer.deadline,
         .came_for_ns = s.came_for,
         .fired_on = s.fired_on,
         .ticks_to_run = if (here == on) ticks_now -% s.ticks_at_fire else null,
@@ -5054,7 +5048,7 @@ fn untilBlocked(t: *const thread.Thread) bool {
 // State of the timer test.
 var tm_order: [8]u8 = undefined;
 var tm_ticks: [8]u64 = undefined;
-/// The tick each was armed for (`Timer.deadline`).
+/// The tick each was armed for (`Timer.deadline`, in ticks).
 var tm_due: [8]u64 = undefined;
 var tm_len: usize = 0;
 
@@ -5063,7 +5057,7 @@ fn tmFired(t: *timer.Timer) void {
     if (tm_len < tm_order.len) {
         tm_order[tm_len] = @intCast(t.context);
         tm_ticks[tm_len] = timer.now();
-        tm_due[tm_len] = t.deadline;
+        tm_due[tm_len] = t.deadline / timer.NS_PER_TICK;
     }
     tm_len += 1;
 }

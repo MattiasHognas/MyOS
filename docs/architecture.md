@@ -376,11 +376,16 @@ for using them and for several CPUs. I/O waits are requests that end in a
 callback (the completion core, `src/kernel/io_core.zig`, `io.zig`): a call
 on a pipe, a socket, the terminal, `poll`, `epoll_wait` or the disk hands
 the object a request and waits for it to end ([concurrency and
-locking](locking.md#requests-and-completions)). Each CPU's timer is one-shot: at most
-a tick away while it runs threads, every 100 ms while a program's thread
-runs alone on it (not at all for a kernel thread alone), every tick
-again for a program with CPU-time timers or `RLIMIT_CPU`, and at the
-first kernel timer while it idles (CPU 0 keeps the kernel's timers). The
+locking](locking.md#requests-and-completions)). Kernel timers are due at
+a nanosecond of the clock, and each CPU keeps those armed on it, which
+its own interrupt fires. Each CPU's timer is one-shot, set for the first
+of its timers and for its tick, whichever comes first: the tick comes
+every 10 ms while it runs threads that share it, every 100 ms while a
+program's thread runs alone on it (not at all for a kernel thread
+alone), every 10 ms again for a program with CPU-time timers or
+`RLIMIT_CPU`, and not at all while it idles (CPU 0's timer comes once a
+second then). A program's sleep or wait with a timeout ends at its time
+and its timer slack after it (50 µs, as Linux's). The
 clock is the TSC where it is invariant, else the HPET; a vDSO lets
 programs read it without a system call. CPU time: a thread's run time
 is exact, added at each switch and read to the moment; how it divides

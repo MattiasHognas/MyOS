@@ -24,6 +24,7 @@
 //!   /proc/stat               the machine's counters and what the CPUs did
 //!                           (`top` reads it; nothing keeps CPU time
 //!                           system-wide yet, so the counts are zero)
+//!   /proc/interrupts         the timer interrupts each CPU has taken
 //!   /proc/sys/net/ipv4/ip_local_port_range
 //!                           the ports given when nobody asked for one
 //!   /proc/sys/kernel/*       what the kernel tells of itself, as `uname`
@@ -113,6 +114,10 @@ pub const File = enum {
     /// Linux's format (`top` reads it). Nothing keeps CPU time system-wide
     /// yet, so the counts are zero but the one the clock knows (`btime`).
     system_stat,
+    /// `/proc/interrupts`: the timer interrupts each CPU has taken, as
+    /// Linux's `LOC` line says them (the only line: the other interrupts
+    /// are not counted).
+    interrupts,
     /// `/proc/sys/kernel/*`: what the kernel tells of itself (`sysctl`
     /// reads them), as `uname` says it.
     sys_ostype,
@@ -191,7 +196,7 @@ pub fn find(name: []const u8, per_process: bool) ?File {
     const table = if (per_process)
         &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts } }
     else
-        &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts }, .{ "cmdline", .boot_cmdline } };
+        &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts }, .{ "cmdline", .boot_cmdline }, .{ "interrupts", .interrupts } };
     for (table) |entry| {
         if (std.mem.eql(u8, name, entry[0])) return entry[1];
     }
@@ -656,6 +661,37 @@ noinline fn statText() error{OutOfMemory}![]u8 {
     return out.toOwnedSlice(heap.allocator);
 }
 
+/// `/proc/uptime`: seconds since boot, and seconds the CPUs idled (not
+/// kept: 0). Not inlined, as `statText`.
+noinline fn uptimeText() error{OutOfMemory}![]u8 {
+    const cs = clock.nanos() / 10_000_000;
+    return std.fmt.allocPrint(heap.allocator, "{d}.{d:0>2} 0.00\n", .{ cs / 100, cs % 100 });
+}
+
+/// `/proc/loadavg`. Not inlined, as `statText`.
+noinline fn loadavgText() error{OutOfMemory}![]u8 {
+    const counts = proc.counts();
+    return std.fmt.allocPrint(heap.allocator, "0.00 0.00 0.00 1/{d} {d}\n", .{ counts.alive, counts.newest });
+}
+
+/// `/proc/interrupts`, in Linux's format: a heading with the CPUs, then
+/// the timer interrupts of each (`PerCpu.ticks`). Not inlined, as
+/// `statText`.
+noinline fn interruptsText() error{OutOfMemory}![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(heap.allocator);
+    var cell: [32]u8 = undefined;
+    try out.appendSlice(heap.allocator, "           "); // as wide as "LOC: " and a count
+    for (0..percpu.count()) |i| try out.appendSlice(heap.allocator, std.fmt.bufPrint(&cell, "CPU{d:<8}", .{i}) catch unreachable);
+    try out.appendSlice(heap.allocator, "\nLOC: ");
+    for (0..percpu.count()) |i| {
+        const n = @atomicLoad(u64, &percpu.get(i).ticks, .monotonic);
+        try out.appendSlice(heap.allocator, std.fmt.bufPrint(&cell, "{d:>10} ", .{n}) catch unreachable);
+    }
+    try out.appendSlice(heap.allocator, "  Local timer interrupts\n");
+    return out.toOwnedSlice(heap.allocator);
+}
+
 /// The signals `p` ignores and catches, as `/proc/<pid>/status` shows
 /// them (bit `n - 1` for signal `n`).
 fn signalSets(p: *proc.Process) struct { ignored: u64, caught: u64 } {
@@ -761,15 +797,9 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             return std.fmt.allocPrint(heap.allocator, "{d} {d} 0 0 0 {d} 0\n", .{ size_pages, p.pages, p.pages });
         },
         .system_stat => return statText(),
-        .uptime => {
-            // Seconds since boot, and seconds the CPUs idled (not kept: 0).
-            const cs = clock.nanos() / 10_000_000;
-            return std.fmt.allocPrint(heap.allocator, "{d}.{d:0>2} 0.00\n", .{ cs / 100, cs % 100 });
-        },
-        .loadavg => {
-            const counts = proc.counts();
-            return std.fmt.allocPrint(heap.allocator, "0.00 0.00 0.00 1/{d} {d}\n", .{ counts.alive, counts.newest });
-        },
+        .interrupts => return interruptsText(),
+        .uptime => return uptimeText(),
+        .loadavg => return loadavgText(),
         .version => return heap.allocator.dupe(u8, "Linux version 6.1.0-myos (myos@myos) MyOS\n"),
         .sys_ostype => return heap.allocator.dupe(u8, "Linux\n"),
         .sys_osrelease => return heap.allocator.dupe(u8, "6.1.0-myos\n"),
