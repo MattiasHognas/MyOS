@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
-- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-15, DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
+- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - Wi-Fi (HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -2194,7 +2194,7 @@ more.
   installed, with the actions Linux has (`ALLOW`, `ERRNO`, `KILL`,
   `TRAP`, `LOG`; `USER_NOTIF` and `TRACE` when something asks). When a
   package needs it (`bwrap`, which the portals and GTK's image loaders
-  run, or a browser: about DESK-11 or DESK-15).
+  run, or a browser: about DESK-11 or DESK-42).
   - *Done when*: OpenSSH's filter and
     `bwrap`'s run as on Linux in QEMU, and a host test runs filters
     against a model of the interpreter.
@@ -3132,7 +3132,7 @@ Next free id: TEST-32
 
 ## Desktop
 
-Next free id: DESK-42
+Next free id: DESK-43
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3197,19 +3197,13 @@ them, and a graphical terminal runs.
     imported by another and by another process (passed over a Unix
     socket) and both see the same pixels, and closing every handle and
     descriptor frees it.
-- [ ] **DESK-15 Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
-  programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a
-  kernel device (Linux's `udmabuf`).
-  - *Done when*: a GTK4 program and Ghostty draw
-    under the compositor as their reference screens show, and
-    `vkcube` and `glmark2` run on the CPU's renderers.
 - [ ] **DESK-16 virtio-gpu, the 3D side**: Linux's `virtgpu` uAPI (about a dozen
   ioctls), GEM handles, `dma-buf`, sync objects and `sync_file`s
   (explicit sync first; the implicit side only as far as Mesa needs it),
   so Mesa's virgl, Venus (and Zink on it) and DRM native contexts run
   unmodified. Find out whether CI can test it without a GPU
   (virglrenderer on the host's lavapipe).
-  - *Needs* DESK-15, DESK-31. *Done when*: `glmark2` and `vkcube` say
+  - *Needs* DESK-31. *Done when*: `glmark2` and `vkcube` say
     they render through virgl and Venus, not the CPU, and the
     compositor itself renders with the GPU.
 - [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
@@ -3252,7 +3246,7 @@ them, and a graphical terminal runs.
   not allow (screen capture, global grabs, virtual input, surfaces over
   everything) and draws a mark no client can on prompts and the chooser.
   - *Needs* VIEW-2. *Done when*:
-    the `desktop` scenario and DESK-15 pass on it in place of
+    the `desktop` scenario (with vkcube and glmark2) passes on it in place of
     Debian's, one of River's window managers runs on it, and a program
     whose profile does not allow a screen capture is refused one.
 - [ ] **DESK-21 The file chooser as a powerbox**: a trusted chooser that adds the
@@ -3310,6 +3304,16 @@ them, and a graphical terminal runs.
   timings.
   - *Done when*: a host test reads an EDID with VICs into the modes
     Linux's `drm_edid.c` gives for it.
+- [ ] **DESK-42 GTK4 programs and Ghostty on Mesa's CPU renderers**: a
+  GTK4 program (`gtk4-demo`) and Ghostty under sway on llvmpipe. Ghostty
+  hands GTK its frames as `dma-buf`s exported through EGL; Mesa's
+  llvmpipe and lavapipe make those only through `/dev/udmabuf` (Linux's
+  `udmabuf`: `UDMABUF_CREATE` on a sealed memfd), which MyOS lacks.
+  Ghostty is not in Debian trixie; GTK4's demos bring
+  `dbus-user-session`, `libpam-systemd` and `systemd-sysv` (32 packages,
+  14.7 MiB).
+  - *Done when*: a GTK4 program and Ghostty draw under the compositor
+    as their reference screens show.
 - [ ] **DESK-37 Virtual terminals for the seat**: Linux's VT calls
   (`VT_GETSTATE`, `VT_ACTIVATE`, `VT_WAITACTIVE`, `VT_SETMODE`,
   `KDSETMODE`, `KDGKBMODE`/`KDSKBMODE`) on `/dev/tty0` and

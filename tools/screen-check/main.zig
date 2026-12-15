@@ -1,8 +1,8 @@
 //! `screen-check`: a picture of the screen, taken by QEMU's `screendump`
 //! (a binary PPM), held to what libdrm's `modetest` shows, made again
 //! from libdrm's rules for the picture's size (`screen.zig`). What the
-//! QEMU scenario `modetest` (`scripts/test-qemu.sh`) checks its pictures
-//! with.
+//! QEMU scenarios `modetest` and `desktop` (`scripts/test-qemu.sh`) check
+//! their pictures with.
 //!
 //!   screen-check smpte PICTURE      every pixel the SMPTE pattern's
 //!                                   (`modetest -s`)
@@ -30,6 +30,13 @@
 //!   screen-check drm PICTURE K W H  a picture of W by H whose every pixel
 //!                                   is the DRM test programs' picture K
 //!                                   (`tests/user/drm_virtio.zig`)
+//!   screen-check frame PICTURE NEXT
+//!                                   a frame a client rendered in sway's
+//!                                   focused window (`desktop.zig`): 64
+//!                                   colours or more inside it, and in
+//!                                   NEXT, a later picture, a later
+//!                                   frame, other in one pixel in a
+//!                                   hundred or more
 //!
 //! Says what it found on standard output; exits with 0 if the picture is
 //! what it should be, 1 if not, 2 for wrong arguments or a file that is
@@ -81,7 +88,7 @@ fn picture(path: []const u8) ?screen.Image {
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     if (argv.len < 3) {
-        out("usage: screen-check smpte|flipping PICTURE, screen-check panic PICTURE FONT, or screen-check desktop PICTURE WINDOWS [echo]", .{});
+        out("usage: screen-check smpte|flipping PICTURE, screen-check panic PICTURE FONT, screen-check desktop PICTURE WINDOWS [echo], or screen-check frame PICTURE NEXT", .{});
         return 2;
     }
     const what = std.mem.span(argv[1]);
@@ -162,6 +169,27 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         }
         out("{s}: {d}x{d}, every pixel picture {d}'s", .{ path, img.width, img.height, k });
         return 0;
+    }
+    if (std.mem.eql(u8, what, "frame")) {
+        if (argv.len != 4) return 2;
+        const img = picture(path) orelse return 2;
+        const next_path = std.mem.span(argv[3]);
+        const next = picture(next_path) orelse return 2;
+        const f = desktop.examine(img);
+        const a = desktop.inside(img, f) orelse {
+            out("{s}: {d}x{d}, no focused window", .{ path, img.width, img.height });
+            return 1;
+        };
+        const n = desktop.colours(img, a);
+        out("{s}: {d}x{d}, the focused window's inside {d}x{d} at ({d}, {d}), {d}{s} colours in it", .{
+            path, img.width, img.height, a.x1 - a.x0, a.y1 - a.y0, a.x0, a.y0, n, if (n == desktop.MAX_COLOURS) " or more" else "",
+        });
+        const moved = desktop.changed(img, next, a);
+        const all = (a.x1 - a.x0) * (a.y1 - a.y0);
+        out("{s}: {d} of its {d} pixels other than in {s}", .{ next_path, moved, all, path });
+        const ok = f.bar_height != 0 and n >= desktop.FRAME_COLOURS and moved * desktop.FRAME_MOVED >= all;
+        if (!ok) out("no frame a client rendered in the focused window, and another after it", .{});
+        return if (ok) 0 else 1;
     }
     out("unknown check: {s}", .{what});
     return 2;

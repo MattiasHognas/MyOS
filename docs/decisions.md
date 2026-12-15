@@ -2158,10 +2158,14 @@ and a newer `libc6` from a later snapshot of trixie (2026-12-13);
 `wayland-utils`, `wlr-randr`, `grim`, `wtype` and `evtest`, the first
 desktop's (2026-12-15: 92 packages, 55.5 MiB, among them Mesa's
 drivers and LLVM, which come with the EGL and GBM wlroots links and
-which rendering with pixman does not load);
+which rendering with pixman does not load); Mesa's GL, EGL and Vulkan
+drivers for clients (`libgl1-mesa-dri`, `libegl-mesa0`, `libegl1`,
+`libgles2`, `mesa-vulkan-drivers`, `libvulkan1`), `glmark2-es2-wayland`
+and `vulkan-tools` (2026-12-15: 5 packages more, 20.4 MiB);
 each with what it needs. Not approved: `libinput-tools` (it needs GTK 3,
 Python and D-Bus, 87 packages more), `labwc`, `weston`,
-`dbus-user-session`, `systemd-sysv`, `libpam-systemd`, and anything only
+`dbus-user-session`, `systemd-sysv`, `libpam-systemd`, GTK4 programs
+and Ghostty (not yet), and anything only
 recommended.
 
 ## Versions

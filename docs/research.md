@@ -918,9 +918,17 @@ its own and hands frames to GTK as `dma-buf`s.
 *For MyOS:* pseudo-terminals (`/dev/ptmx`, `devpts`) are needed before any
 desktop (ssh, tmux, `script`, test harnesses, every terminal emulator),
 and are there (`pty.zig`). The target: foot as the first graphical
-terminal (no GPU needed), Ghostty once GTK4 and GL run. Not known:
-whether Ghostty under llvmpipe needs a kernel DRM device for its
-`dma-buf`s (Linux has `udmabuf`).
+terminal (no GPU needed), Ghostty once GTK4 and GL run. GL and Vulkan
+clients already run on llvmpipe and lavapipe under sway with nothing
+more of the kernel (they hand sway their frames in `wl_shm` memory).
+Ghostty's `dma-buf`s are another matter: Ghostty opens no device for
+them itself, it asks EGL to export its frames, and Mesa's CPU
+renderers can make their memory a `dma-buf` only through Linux's
+`udmabuf` (Debian's `libgallium` and `libvulkan_lvp.so` both open
+`/dev/udmabuf`, which MyOS does not have; without it they offer no
+`dma-buf` export). So under llvmpipe Ghostty's way of handing frames
+to GTK needs `udmabuf`, or a way around it in Ghostty or GTK; which of
+the two it is, is not known until Ghostty runs.
 
 ### What was decided
 

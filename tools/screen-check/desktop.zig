@@ -5,7 +5,9 @@
 //! bars below it (the focused one's and the others'), the lines of text
 //! in the focused window, and whether a line's text is drawn again in an
 //! earlier line at another place, pixel for pixel (a command typed and
-//! what it printed: `echo WORDS | tee FILE` shows WORDS twice).
+//! what it printed: `echo WORDS | tee FILE` shows WORDS twice); and for
+//! `screen-check frame`, whether the focused window holds a frame a
+//! client rendered (some colours, and a later picture another frame).
 //!
 //! No kernel or host dependencies: tested on the host
 //! (`tests/host/screen_check_test.zig`).
@@ -137,6 +139,80 @@ pub fn examine(img: anytype) Found {
         }
     }
     return f;
+}
+
+/// The focused window's inside: below its title bar, within its borders,
+/// as `[x0, x1)` by `[y0, y1)`; null where `examine` found no focused
+/// window.
+pub const Area = struct { x0: u32, x1: u32, y0: u32, y1: u32 };
+
+/// sway's focused border (`client.focused`'s border, #4c7899), drawn
+/// around the title bar.
+const focused_border = 0x4c7899;
+
+pub fn inside(img: anytype, f: Found) ?Area {
+    if (f.x1 == 0 or f.x1 - f.x0 < 16) return null;
+    // Down the middle of the title bar (its text is at its left) past
+    // its colour and its border's.
+    const mid = f.x0 + (f.x1 - f.x0) / 2;
+    var y = f.title_row;
+    while (y < img.height and (img.at(mid, y) == color.focused or img.at(mid, y) == focused_border)) y += 1;
+    // Within the window's borders (two pixels, as Debian's sway draws
+    // them), and above the bottom one.
+    if (y + 4 >= img.height) return null;
+    return .{ .x0 = f.x0 + 2, .x1 = f.x1 - 2, .y0 = y, .y1 = img.height - 2 };
+}
+
+/// The most colours `colours` counts.
+pub const MAX_COLOURS = 1024;
+
+/// What `screen-check frame` holds a frame to: this many colours or
+/// more (not one plain colour; a grey model shaded has some 250, a
+/// terminal with a few lines some 150, so colours alone tell no frame
+/// from text), and a later picture with one pixel in this many of the
+/// area or more other (the scene moves; a terminal stays as it is).
+pub const FRAME_COLOURS = 64;
+pub const FRAME_MOVED = 100;
+
+/// How many colours the area has (counted up to `MAX_COLOURS`): a frame
+/// a client rendered has its gradients' and textures' many, a terminal
+/// its background and the shades of its text's edges, an empty window
+/// one.
+pub fn colours(img: anytype, a: Area) u32 {
+    // A table of the colours seen, open addressed, four times as large
+    // as it may get full; a slot holds a colour plus one (0: empty).
+    const SLOTS = 4 * MAX_COLOURS;
+    var seen: [SLOTS]u32 = @splat(0);
+    var n: u32 = 0;
+    var y = a.y0;
+    while (y < a.y1) : (y += 1) {
+        var x = a.x0;
+        while (x < a.x1) : (x += 1) {
+            const c = img.at(x, y) + 1;
+            var i = (c *% 2654435761) % SLOTS;
+            while (seen[i] != 0 and seen[i] != c) i = (i + 1) % SLOTS;
+            if (seen[i] == c) continue;
+            seen[i] = c;
+            n += 1;
+            if (n == MAX_COLOURS) return n;
+        }
+    }
+    return n;
+}
+
+/// How many pixels of the area differ between two pictures of the same
+/// size: a client that draws one frame after another moves them.
+pub fn changed(a_img: anytype, b_img: anytype, a: Area) u32 {
+    if (a_img.width != b_img.width or a_img.height != b_img.height) return (a.x1 - a.x0) * (a.y1 - a.y0);
+    var n: u32 = 0;
+    var y = a.y0;
+    while (y < a.y1) : (y += 1) {
+        var x = a.x0;
+        while (x < a.x1) : (x += 1) {
+            if (a_img.at(x, y) != b_img.at(x, y)) n += 1;
+        }
+    }
+    return n;
 }
 
 /// The longest run of `c` in row `y`, as `[x0, x1)`.
