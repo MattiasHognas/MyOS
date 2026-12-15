@@ -133,6 +133,32 @@ pub fn compare(img: Image, pattern: Pattern) Compared {
     return c;
 }
 
+/// The picture `k` the DRM test programs draw (`tests/user/drm.zig`,
+/// `drm_virtio.zig`): a pixel of its own at every place.
+pub fn drmPicture(x: u32, y: u32, k: u32) u32 {
+    const r = (x *% 7 +% y *% 13 +% k *% 0x55) & 0xFF;
+    const g = (x ^ y ^ (k *% 0x3C)) & 0xFF;
+    const b = (y +% k *% 31 +% (x >> 3)) & 0xFF;
+    return r << 16 | g << 8 | b;
+}
+
+/// How a picture compares with the DRM test programs' picture `k`.
+pub fn compareDrm(img: Image, k: u32) Compared {
+    var c: Compared = .{};
+    for (0..img.height) |yy| {
+        const y: u32 = @intCast(yy);
+        for (0..img.width) |xx| {
+            const x: u32 = @intCast(xx);
+            const got = img.at(x, y);
+            const want = drmPicture(x, y, k);
+            if (got == want) continue;
+            c.differ += 1;
+            if (c.first == null) c.first = .{ .x = x, .y = y, .got = got, .want = want };
+        }
+    }
+    return c;
+}
+
 /// A console font: 8 pixels wide, `height` high, a glyph of `height`
 /// bytes for each of the first 256 characters (what the console draws
 /// a byte with).

@@ -27,6 +27,9 @@
 //!                                   again, pixel for pixel, further
 //!                                   right in an earlier line (a command
 //!                                   and what it printed)
+//!   screen-check drm PICTURE K W H  a picture of W by H whose every pixel
+//!                                   is the DRM test programs' picture K
+//!                                   (`tests/user/drm_virtio.zig`)
 //!
 //! Says what it found on standard output; exits with 0 if the picture is
 //! what it should be, 1 if not, 2 for wrong arguments or a file that is
@@ -141,6 +144,24 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         if (echo) ok = ok and f.echo != null and f.echo.?.shift > 0;
         if (!ok) out("not sway's screen with {d} windows side by side{s}", .{ want, if (echo) " and a line's text echoed in the focused one" else "" });
         return if (ok) 0 else 1;
+    }
+    if (std.mem.eql(u8, what, "drm")) {
+        if (argv.len != 6) return 2;
+        const img = picture(path) orelse return 2;
+        const k = std.fmt.parseInt(u32, std.mem.span(argv[3]), 10) catch return 2;
+        const w = std.fmt.parseInt(u32, std.mem.span(argv[4]), 10) catch return 2;
+        const h = std.fmt.parseInt(u32, std.mem.span(argv[5]), 10) catch return 2;
+        if (img.width != w or img.height != h) {
+            out("{s}: {d}x{d}, not {d}x{d}", .{ path, img.width, img.height, w, h });
+            return 1;
+        }
+        const c = screen.compareDrm(img, k);
+        if (c.first) |m| {
+            out("{s}: {d}x{d}, {d} pixels not picture {d}'s; the first at ({d}, {d}): #{x:0>6}, not #{x:0>6}", .{ path, img.width, img.height, c.differ, k, m.x, m.y, m.got, m.want });
+            return 1;
+        }
+        out("{s}: {d}x{d}, every pixel picture {d}'s", .{ path, img.width, img.height, k });
+        return 0;
     }
     out("unknown check: {s}", .{what});
     return 2;

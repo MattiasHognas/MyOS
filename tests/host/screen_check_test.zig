@@ -223,3 +223,27 @@ test "sway's screen: the bar, two windows, a line's text echoed in the focused o
     try expectEqual(@as(u32, 0), b.bar_height);
     try expectEqual(@as(u32, 0), b.windows);
 }
+
+const Drm = struct {
+    k: u32,
+    fn at(d: Drm, x: u32, y: u32, _: u32, _: u32) u32 {
+        return screen.drmPicture(x, y, d.k);
+    }
+};
+
+test "a picture of the DRM test programs', and one with a pixel wrong" {
+    const bytes = try ppm(40, 30, Drm{ .k = 3 });
+    defer testing.allocator.free(bytes);
+    const img = try screen.parsePpm(bytes);
+    try expectEqual(@as(u64, 0), screen.compareDrm(img, 3).differ);
+    // Another picture's: most of its pixels differ.
+    try testing.expect(screen.compareDrm(img, 4).differ > 40 * 30 / 2);
+    const header_len = bytes.len - 40 * 30 * 3;
+    bytes[header_len + (7 * 40 + 5) * 3] ^= 0xFF;
+    const c = screen.compareDrm(try screen.parsePpm(bytes), 3);
+    try expectEqual(@as(u64, 1), c.differ);
+    try expectEqual(@as(u32, 5), c.first.?.x);
+    try expectEqual(@as(u32, 7), c.first.?.y);
+    // As /test/drm_virtio draws it.
+    try expectEqual(@as(u32, 0x55 << 16 | 0x3C << 8 | 31), screen.drmPicture(0, 0, 1));
+}

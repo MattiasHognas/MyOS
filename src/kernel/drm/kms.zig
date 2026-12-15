@@ -40,13 +40,26 @@
 
 const std = @import("std");
 pub const uapi = @import("uapi.zig");
+pub const edid = @import("edid.zig");
 const E = @import("abi").E;
 
-/// The screen: the firmware's framebuffer, in pixels.
+/// The screen: the firmware's framebuffer, in pixels; or, with
+/// `any_size`, an output of virtio-gpu, which takes a mode of any size
+/// between `ANY_MIN` and `ANY_MAX` (its width and height then what the
+/// host says the output is).
 pub const Screen = struct {
     width: u32,
     height: u32,
+    any_size: bool = false,
 };
+
+/// The least and the most a mode or a framebuffer of virtio-gpu may be
+/// (Linux's `XRES_MIN`, `XRES_MAX`; the same for heights).
+pub const ANY_MIN = 32;
+pub const ANY_MAX = 8192;
+
+/// The most outputs a card has here (virtio-gpu's most scanouts).
+pub const MAX_HEADS = 16;
 
 /// The objects' numbers. Linux gives them from one space, the lowest
 /// free, in the order they are made: the standard properties
@@ -94,6 +107,62 @@ pub const ID = struct {
     pub const FIRST_FREE = 36;
 };
 
+/// The objects of output `head` of a card of several (virtio-gpu's):
+/// the first output's are the numbers above, the plane's formats blob
+/// the one all planes share; each other output's plane, CRTC, encoder
+/// and connector follow in that order, four numbers each, before
+/// framebuffers and blobs (`firstFree`). Linux numbers virtio-gpu's in
+/// the order its driver makes them, output by output, with a cursor
+/// plane each: there are no cursor planes here, so the numbers differ
+/// from Linux's past the first output.
+pub fn planeId(head: usize) u32 {
+    return if (head == 0) ID.PLANE else @intCast(ID.FIRST_FREE + (head - 1) * 4);
+}
+pub fn crtcId(head: usize) u32 {
+    return if (head == 0) ID.CRTC else @intCast(ID.FIRST_FREE + (head - 1) * 4 + 1);
+}
+pub fn encoderId(head: usize) u32 {
+    return if (head == 0) ID.ENCODER else @intCast(ID.FIRST_FREE + (head - 1) * 4 + 2);
+}
+pub fn connectorId(head: usize) u32 {
+    return if (head == 0) ID.CONNECTOR else @intCast(ID.FIRST_FREE + (head - 1) * 4 + 3);
+}
+
+/// The first number a framebuffer or a blob may have on a card of
+/// `heads` outputs.
+pub fn firstFree(heads: usize) u32 {
+    return @intCast(ID.FIRST_FREE + (heads - 1) * 4);
+}
+
+/// The type and the output of the fixed object numbered `id` on a card
+/// of `heads` outputs (a property's and the formats blob's output is 0);
+/// null for another number.
+pub const Fixed = struct { type: u32, head: u8 };
+
+pub fn fixedOf(id: u32, heads: usize) ?Fixed {
+    if (fixedType(id)) |t| return .{ .type = t, .head = 0 };
+    if (id < ID.FIRST_FREE or id >= firstFree(heads)) return null;
+    const k = id - ID.FIRST_FREE;
+    const types = [4]u32{ uapi.OBJECT.PLANE, uapi.OBJECT.CRTC, uapi.OBJECT.ENCODER, uapi.OBJECT.CONNECTOR };
+    return .{ .type = types[k % 4], .head = @intCast(k / 4 + 1) };
+}
+
+/// What a driver says of itself (`DRM_IOCTL_VERSION`), and the name of
+/// its device (`DRM_IOCTL_GET_UNIQUE`).
+pub const Driver = struct {
+    name: []const u8,
+    date: []const u8,
+    desc: []const u8,
+    major: i32,
+    minor: i32,
+    patchlevel: i32 = 0,
+};
+
+pub const simpledrm: Driver = .{ .name = DRIVER_NAME, .date = DRIVER_DATE, .desc = DRIVER_DESC, .major = DRIVER_MAJOR, .minor = DRIVER_MINOR };
+
+/// Linux's virtio-gpu (`virtgpu_drv.h`).
+pub const virtio_gpu: Driver = .{ .name = "virtio_gpu", .date = "0", .desc = "virtio GPU", .major = 0, .minor = 1, .patchlevel = 0 };
+
 /// What `simpledrm` calls itself (`DRM_IOCTL_VERSION`), and the name of
 /// its device (`DRM_IOCTL_GET_UNIQUE`: the platform device's).
 pub const DRIVER_NAME = "simpledrm";
@@ -117,16 +186,16 @@ pub const plane_modifiers = [_]u64{uapi.FORMAT_MOD_LINEAR};
 pub const SHADOW_MAX = 4096;
 
 pub fn minWidth(s: Screen) u32 {
-    return s.width;
+    return if (s.any_size) ANY_MIN else s.width;
 }
 pub fn maxWidth(s: Screen) u32 {
-    return @max(s.width, SHADOW_MAX);
+    return if (s.any_size) ANY_MAX else @max(s.width, SHADOW_MAX);
 }
 pub fn minHeight(s: Screen) u32 {
-    return s.height;
+    return if (s.any_size) ANY_MIN else s.height;
 }
 pub fn maxHeight(s: Screen) u32 {
-    return @max(s.height, SHADOW_MAX);
+    return if (s.any_size) ANY_MAX else @max(s.height, SHADOW_MAX);
 }
 
 /// The screen's size in millimetres, taken at 96 dots per inch, as
@@ -600,6 +669,9 @@ pub fn checkLegacyMode(m: *const uapi.ModeInfo, aspect_ratio: bool) ?E {
 /// `drm_crtc_helper_mode_valid_fixed`): only the screen's size, whatever
 /// its timings.
 pub fn modeFits(m: *const uapi.ModeInfo, s: Screen) bool {
+    // virtio-gpu's (`virtio_gpu_conn_mode_valid` as Linux 6.1 has it):
+    // any size within its bounds.
+    if (s.any_size) return m.hdisplay >= ANY_MIN and m.vdisplay >= ANY_MIN and m.hdisplay <= ANY_MAX and m.vdisplay <= ANY_MAX;
     return m.hdisplay == s.width and m.vdisplay == s.height;
 }
 
@@ -729,6 +801,11 @@ pub const ClientCaps = struct {
 /// caller's master the device's name (`unique` set true: `drm_set_busid`,
 /// before the driver's version is checked, as on Linux).
 pub fn setVersion(v: *uapi.SetVersion, unique: *bool) ?E {
+    return setVersionOf(v, unique, &simpledrm);
+}
+
+/// `setVersion` of the driver `d`.
+pub fn setVersionOf(v: *uapi.SetVersion, unique: *bool, d: *const Driver) ?E {
     var e: ?E = null;
     if (v.drm_di_major != -1) {
         if (v.drm_di_major != IF_MAJOR or v.drm_di_minor < 0 or v.drm_di_minor > IF_MINOR) {
@@ -736,9 +813,9 @@ pub fn setVersion(v: *uapi.SetVersion, unique: *bool) ?E {
         } else if (v.drm_di_minor >= 1) unique.* = true;
     }
     if (e == null and v.drm_dd_major != -1) {
-        if (v.drm_dd_major != DRIVER_MAJOR or v.drm_dd_minor < 0 or v.drm_dd_minor > DRIVER_MINOR) e = .INVAL;
+        if (v.drm_dd_major != d.major or v.drm_dd_minor < 0 or v.drm_dd_minor > d.minor) e = .INVAL;
     }
-    v.* = .{ .drm_di_major = IF_MAJOR, .drm_di_minor = IF_MINOR, .drm_dd_major = DRIVER_MAJOR, .drm_dd_minor = DRIVER_MINOR };
+    v.* = .{ .drm_di_major = IF_MAJOR, .drm_di_minor = IF_MINOR, .drm_dd_major = d.major, .drm_dd_minor = d.minor };
     return e;
 }
 
@@ -809,6 +886,12 @@ pub const State = struct {
     /// set, and what `DRM_IOCTL_MODE_SETPROPERTY` made it.
     dpms: u64 = uapi.DPMS.OFF,
 
+    /// Which output of the card this is the state of (its objects'
+    /// numbers: `planeId` and the rest), and the blob of its connector's
+    /// EDID (0: none), which the driver changes and no commit does.
+    head: u8 = 0,
+    edid_blob: u32 = 0,
+
     /// The first pixel of the framebuffer that is on the screen.
     pub fn srcX(s: *const State) u32 {
         return @intCast(s.src.x1 >> 16);
@@ -823,9 +906,10 @@ pub const State = struct {
 pub fn propValue(s: *const State, obj_type: u32, prop: u32) u64 {
     return switch (obj_type) {
         uapi.OBJECT.CONNECTOR => switch (prop) {
+            ID.PROP_EDID => s.edid_blob,
             ID.PROP_DPMS => s.dpms,
             ID.PROP_LINK_STATUS => uapi.LINK_STATUS.GOOD,
-            ID.PROP_CRTC_ID => if (s.conn_crtc) ID.CRTC else 0,
+            ID.PROP_CRTC_ID => if (s.conn_crtc) crtcId(s.head) else 0,
             else => 0,
         },
         uapi.OBJECT.CRTC => switch (prop) {
@@ -838,7 +922,7 @@ pub fn propValue(s: *const State, obj_type: u32, prop: u32) u64 {
             ID.PROP_TYPE => uapi.PLANE_TYPE.PRIMARY,
             ID.PROP_FB_ID => s.fb,
             ID.PROP_IN_FENCE_FD => MINUS_ONE,
-            ID.PROP_CRTC_ID => if (s.plane_crtc) ID.CRTC else 0,
+            ID.PROP_CRTC_ID => if (s.plane_crtc) crtcId(s.head) else 0,
             ID.PROP_CRTC_X => @bitCast(@as(i64, s.crtc_x)),
             ID.PROP_CRTC_Y => @bitCast(@as(i64, s.crtc_y)),
             ID.PROP_CRTC_W => s.crtc_w,
@@ -866,6 +950,12 @@ fn typeIs(p: *const Prop, t: u32) bool {
 /// `objects` answers `fb(id) ?FbInfo` and `blob(id) ?[]const u8`. As on
 /// Linux, an object's or a blob's number is the value's low 32 bits.
 pub fn valueValid(p: *const Prop, value: u64, objects: anytype) bool {
+    return valueValidOn(p, value, objects, 0);
+}
+
+/// `valueValid` for an object of output `head`: a CRTC it names must be
+/// that output's, the only one its plane and its connector can be on.
+pub fn valueValidOn(p: *const Prop, value: u64, objects: anytype, head: u8) bool {
     if (p.flags & P.IMMUTABLE != 0) return false;
     if (typeIs(p, P.RANGE)) return value >= p.values[0] and value <= p.values[1];
     if (typeIs(p, P.SIGNED_RANGE)) {
@@ -878,7 +968,7 @@ pub fn valueValid(p: *const Prop, value: u64, objects: anytype) bool {
         const id: u32 = @truncate(value);
         return switch (p.values[0]) {
             uapi.OBJECT.FB => objects.fb(id) != null,
-            uapi.OBJECT.CRTC => id == ID.CRTC,
+            uapi.OBJECT.CRTC => id == crtcId(head),
             else => false,
         };
     }
@@ -987,7 +1077,7 @@ pub const Commit = struct {
     /// sync file).
     pub fn set(c: *Commit, obj_type: u32, prop_id: u32, value: u64, objects: anytype) ?E {
         const p = propById(prop_id) orelse return .INVAL;
-        if (!valueValid(p, value, objects)) return .INVAL;
+        if (!valueValidOn(p, value, objects, c.new.head)) return .INVAL;
         const n = &c.new;
         const id: u32 = @truncate(value);
         switch (obj_type) {
@@ -1398,7 +1488,44 @@ pub const SysFile = enum(u8) {
     platform_uevent = 7,
     platform_modalias = 8,
     connector_uevent = 9,
+    /// The connector's EDID, as the display gave it (empty: none).
+    edid = 10,
+    /// The PCI device a virtio-gpu is (`pci-sysfs.c`'s attributes), and
+    /// the virtio device on it (`virtio.c`'s).
+    pci_uevent = 11,
+    pci_vendor = 12,
+    pci_device = 13,
+    pci_subsystem_vendor = 14,
+    pci_subsystem_device = 15,
+    pci_class = 16,
+    pci_revision = 17,
+    virtio_uevent = 18,
+    virtio_vendor = 19,
+    virtio_device = 20,
+    /// A file of the connector of an output past the first
+    /// (`connectorFile`).
+    _,
 };
+
+/// The files every connector has, in a listing's order.
+pub const connector_kinds = [_]SysFile{ .dpms, .edid, .enabled, .modes, .status, .connector_uevent };
+const connector_names = [_][]const u8{ "dpms", "edid", "enabled", "modes", "status", "uevent" };
+
+/// The file `kind` of the connector of output `head`: the first's by its
+/// own number, another's as `0x80 | head << 3 | ` its place in
+/// `connector_kinds`.
+pub fn connectorFile(kind: SysFile, head: usize) SysFile {
+    if (head == 0) return kind;
+    const k = std.mem.indexOfScalar(SysFile, &connector_kinds, kind).?;
+    return @fromBackingInt(@intCast(0x80 | @as(u8, @intCast(head)) << 3 | @as(u8, @intCast(k))));
+}
+
+/// What `connectorFile` made: the kind and the output.
+pub fn fileOf(f: SysFile) struct { kind: SysFile, head: u8 } {
+    const v = @backingInt(f);
+    if (v < 0x80) return .{ .kind = f, .head = 0 };
+    return .{ .kind = connector_kinds[v & 7], .head = @intCast((v >> 3) & 0xF) };
+}
 
 /// What a path below `/sys` is, of the card's.
 pub const SysNode = union(enum) {
@@ -1486,8 +1613,15 @@ const connector_files = [_]struct { []const u8, SysFile }{
 /// (`present` false) nothing is the card's but `/sys/class/drm/version`,
 /// which DRM has without one.
 pub fn sysFind(path: []const u8, present: bool) error{NotFound}!?SysNode {
+    return sysFindIn(path, present, null);
+}
+
+/// `sysFind` of the card laid out as `pci` has it if it is not null (a
+/// virtio-gpu), as `simpledrm`'s if it is.
+pub fn sysFindIn(path: []const u8, present: bool, pci: ?*const PciCard) error{NotFound}!?SysNode {
     if (same(path, "/sys/class/drm/version")) return .{ .file = .version };
     if (!present) return null;
+    if (pci) |p| return p.find(path);
     for (sys_nodes) |n| {
         if (same(path, n[0])) return n[1];
     }
@@ -1547,9 +1681,16 @@ const class_entries = [_]SysEntry{
 /// platform bus's directories the card's entries are among others: the
 /// caller lists those besides.
 pub fn sysNext(dir: []const u8, at: *u64, present: bool) ?SysEntry {
+    return sysNextIn(dir, at, present, null);
+}
+
+/// `sysNext` of the card laid out as `pci` has it, if it is not null.
+pub fn sysNextIn(dir: []const u8, at: *u64, present: bool, pci: ?*const PciCard) ?SysEntry {
     const entries: []const SysEntry = blk: {
-        if (same(dir, "/sys/class/drm")) break :blk if (present) &class_entries else class_entries[0..1];
+        if (!present and same(dir, "/sys/class/drm")) break :blk class_entries[0..1];
         if (!present) return null;
+        if (pci) |p| break :blk p.listing(dir) orelse return null;
+        if (same(dir, "/sys/class/drm")) break :blk &class_entries;
         for (sys_listings) |l| {
             if (same(dir, l[0])) break :blk l[1];
         }
@@ -1575,3 +1716,256 @@ fn same(a: []const u8, b: []const u8) bool {
 fn begins(text: []const u8, prefix: []const u8) bool {
     return text.len >= prefix.len and same(text[0..prefix.len], prefix);
 }
+
+// A card on PCI: virtio-gpu.
+
+/// What a PCI device says of itself in its configuration space.
+pub const PciIds = struct {
+    vendor: u16,
+    device: u16,
+    subsystem_vendor: u16,
+    subsystem_device: u16,
+    /// Class, subclass and programming interface.
+    class: u24,
+    revision: u8,
+};
+
+/// A virtio-gpu card in `/sys`, as Linux lays it out on a PC: the PCI
+/// device (`/sys/devices/pci0000:00/0000:00:<slot>.<function>`), the
+/// virtio device on it (`virtio<n>`), the card in that (`drm/card0`)
+/// and a connector for each output (`card0-Virtual-<n>`), with the
+/// links to them: `/sys/class/drm`, `/sys/dev/char/226:0`, the PCI bus's
+/// and the virtio bus's `devices` and `drivers`. libdrm finds the card's
+/// bus by its `device` (virtio, then the PCI device above it) and reads
+/// the PCI device's IDs from its files; udev finds the card's PCI parent
+/// the same way. Made once, when the card is found (`build`): its paths
+/// and link targets are in `arena`, so nothing is formatted in a walk.
+pub const PciCard = struct {
+    heads: u8 = 0,
+    ids: PciIds = undefined,
+    /// "0000:00:04.0".
+    slot: []const u8 = "",
+    arena: [12 * 1024]u8 = undefined,
+    used: usize = 0,
+    nodes: [96]Node = undefined,
+    n_nodes: usize = 0,
+    listings: [24]Listing = undefined,
+    n_listings: usize = 0,
+    entries: [160]SysEntry = undefined,
+    n_entries: usize = 0,
+    /// Each connector's directory, with a slash after it.
+    conn_dirs: [MAX_HEADS][]const u8 = undefined,
+    /// Each connector's name ("Virtual-1").
+    conn_names: [MAX_HEADS][]const u8 = undefined,
+    /// The directories below `/sys` of the PCI device, the virtio
+    /// device, the card and each connector (their `DEVPATH`).
+    devpath_pci: []const u8 = "",
+    devpath_virtio: []const u8 = "",
+    devpath_card: []const u8 = "",
+    devpath_conn: [MAX_HEADS][]const u8 = undefined,
+    /// Paths below which everything is the card's.
+    owned: [3][]const u8 = undefined,
+
+    const Node = struct { path: []const u8, node: SysNode };
+    const Listing = struct { dir: []const u8, entries: []const SysEntry };
+
+    pub const Error = error{NoRoom};
+
+    fn str(c: *PciCard, parts: []const []const u8) Error![]const u8 {
+        const start = c.used;
+        for (parts) |p| {
+            if (c.used + p.len > c.arena.len) return error.NoRoom;
+            @memcpy(c.arena[c.used..][0..p.len], p);
+            c.used += p.len;
+        }
+        return c.arena[start..c.used];
+    }
+
+    fn print(c: *PciCard, comptime fmt: []const u8, args: anytype) Error![]const u8 {
+        const out = std.fmt.bufPrint(c.arena[c.used..], fmt, args) catch return error.NoRoom;
+        c.used += out.len;
+        return out;
+    }
+
+    fn add(c: *PciCard, path: []const u8, node: SysNode) Error!void {
+        if (c.n_nodes == c.nodes.len) return error.NoRoom;
+        c.nodes[c.n_nodes] = .{ .path = path, .node = node };
+        c.n_nodes += 1;
+    }
+
+    fn list(c: *PciCard, dir: []const u8, entries: []const SysEntry) Error!void {
+        if (c.n_listings == c.listings.len or c.n_entries + entries.len > c.entries.len) return error.NoRoom;
+        const at = c.n_entries;
+        @memcpy(c.entries[at..][0..entries.len], entries);
+        c.n_entries += entries.len;
+        c.listings[c.n_listings] = .{ .dir = dir, .entries = c.entries[at..c.n_entries] };
+        c.n_listings += 1;
+    }
+
+    /// Lay the card out: the PCI device at `bus`:`slot`.`function` with
+    /// `ids`, the virtio device numbered `virtio`, `heads` outputs.
+    pub fn build(c: *PciCard, bus: u8, slot: u8, function: u8, ids: PciIds, virtio: u32, heads: u8) Error!void {
+        c.* = .{ .heads = heads, .ids = ids };
+        c.slot = try c.print("0000:{x:0>2}:{x:0>2}.{x}", .{ bus, slot, function });
+        const vname = try c.print("virtio{d}", .{virtio});
+        const dev = try c.str(&.{ "/sys/devices/pci0000:00/", c.slot });
+        const vdev = try c.str(&.{ dev, "/", vname });
+        const card = try c.str(&.{ vdev, "/drm/card0" });
+        const to_card = try c.str(&.{ "devices/pci0000:00/", c.slot, "/", vname, "/drm/card0" });
+        c.devpath_pci = dev["/sys".len..];
+        c.devpath_virtio = vdev["/sys".len..];
+        c.devpath_card = card["/sys".len..];
+        const pci_driver = "/sys/bus/pci/drivers/virtio-pci";
+        const virtio_driver = "/sys/bus/virtio/drivers/virtio_gpu";
+        c.owned = .{ try c.str(&.{ dev, "/" }), pci_driver ++ "/", virtio_driver ++ "/" };
+
+        // Each part in a function of its own, so that no one frame holds
+        // the lists of all of them.
+        try c.addBuses(vname);
+        try c.addPciDevice(dev, vname);
+        try c.addVirtioDevice(vdev);
+        try c.addCard(card, vname, to_card, heads);
+    }
+
+    /// The buses, and the device and its driver on each.
+    noinline fn addBuses(c: *PciCard, vname: []const u8) Error!void {
+        const pci_driver = "/sys/bus/pci/drivers/virtio-pci";
+        const virtio_driver = "/sys/bus/virtio/drivers/virtio_gpu";
+        for ([_][]const u8{ "/sys/devices/pci0000:00", "/sys/bus/pci", "/sys/bus/pci/devices", "/sys/bus/pci/drivers", pci_driver, "/sys/bus/virtio", "/sys/bus/virtio/devices", "/sys/bus/virtio/drivers", virtio_driver }) |d| try c.add(d, .directory);
+        try c.add(try c.str(&.{ "/sys/bus/pci/devices/", c.slot }), .{ .link = try c.str(&.{ "../../../devices/pci0000:00/", c.slot }) });
+        try c.add(try c.str(&.{ pci_driver, "/", c.slot }), .{ .link = try c.str(&.{ "../../../../devices/pci0000:00/", c.slot }) });
+        try c.add(try c.str(&.{ "/sys/bus/virtio/devices/", vname }), .{ .link = try c.str(&.{ "../../../devices/pci0000:00/", c.slot, "/", vname }) });
+        try c.add(try c.str(&.{ virtio_driver, "/", vname }), .{ .link = try c.str(&.{ "../../../../devices/pci0000:00/", c.slot, "/", vname }) });
+        try c.list("/sys/devices", &.{.{ .name = "pci0000:00", .kind = .directory }});
+        try c.list("/sys/devices/pci0000:00", &.{.{ .name = c.slot, .kind = .directory }});
+        try c.list("/sys/bus", &.{ .{ .name = "pci", .kind = .directory }, .{ .name = "virtio", .kind = .directory } });
+        try c.list("/sys/bus/pci", &.{ .{ .name = "devices", .kind = .directory }, .{ .name = "drivers", .kind = .directory } });
+        try c.list("/sys/bus/pci/devices", &.{.{ .name = c.slot, .kind = .link }});
+        try c.list("/sys/bus/pci/drivers", &.{.{ .name = "virtio-pci", .kind = .directory }});
+        try c.list(pci_driver, &.{.{ .name = c.slot, .kind = .link }});
+        try c.list("/sys/bus/virtio", &.{ .{ .name = "devices", .kind = .directory }, .{ .name = "drivers", .kind = .directory } });
+        try c.list("/sys/bus/virtio/devices", &.{.{ .name = vname, .kind = .link }});
+        try c.list("/sys/bus/virtio/drivers", &.{.{ .name = "virtio_gpu", .kind = .directory }});
+        try c.list(virtio_driver, &.{.{ .name = vname, .kind = .link }});
+    }
+
+    /// The PCI device.
+    noinline fn addPciDevice(c: *PciCard, dev: []const u8, vname: []const u8) Error!void {
+        try c.add(dev, .directory);
+        const pci_files = [_]struct { []const u8, SysFile }{
+            .{ "class", .pci_class },
+            .{ "device", .pci_device },
+            .{ "revision", .pci_revision },
+            .{ "subsystem_device", .pci_subsystem_device },
+            .{ "subsystem_vendor", .pci_subsystem_vendor },
+            .{ "uevent", .pci_uevent },
+            .{ "vendor", .pci_vendor },
+        };
+        for (pci_files) |f| try c.add(try c.str(&.{ dev, "/", f[0] }), .{ .file = f[1] });
+        try c.add(try c.str(&.{ dev, "/subsystem" }), .{ .link = "../../../bus/pci" });
+        try c.add(try c.str(&.{ dev, "/driver" }), .{ .link = "../../../bus/pci/drivers/virtio-pci" });
+        try c.list(dev, &.{
+            .{ .name = "class", .kind = .file },
+            .{ .name = "device", .kind = .file },
+            .{ .name = "driver", .kind = .link },
+            .{ .name = "revision", .kind = .file },
+            .{ .name = "subsystem", .kind = .link },
+            .{ .name = "subsystem_device", .kind = .file },
+            .{ .name = "subsystem_vendor", .kind = .file },
+            .{ .name = "uevent", .kind = .file },
+            .{ .name = "vendor", .kind = .file },
+            .{ .name = vname, .kind = .directory },
+        });
+    }
+
+    /// The virtio device.
+    noinline fn addVirtioDevice(c: *PciCard, vdev: []const u8) Error!void {
+        try c.add(vdev, .directory);
+        try c.add(try c.str(&.{ vdev, "/device" }), .{ .file = .virtio_device });
+        try c.add(try c.str(&.{ vdev, "/vendor" }), .{ .file = .virtio_vendor });
+        try c.add(try c.str(&.{ vdev, "/uevent" }), .{ .file = .virtio_uevent });
+        try c.add(try c.str(&.{ vdev, "/subsystem" }), .{ .link = "../../../../bus/virtio" });
+        try c.add(try c.str(&.{ vdev, "/driver" }), .{ .link = "../../../../bus/virtio/drivers/virtio_gpu" });
+        try c.add(try c.str(&.{ vdev, "/drm" }), .directory);
+        try c.list(vdev, &.{
+            .{ .name = "device", .kind = .file },
+            .{ .name = "driver", .kind = .link },
+            .{ .name = "drm", .kind = .directory },
+            .{ .name = "subsystem", .kind = .link },
+            .{ .name = "uevent", .kind = .file },
+            .{ .name = "vendor", .kind = .file },
+        });
+        try c.list(try c.str(&.{ vdev, "/drm" }), &.{.{ .name = "card0", .kind = .directory }});
+    }
+
+    /// The card, and its connectors.
+    noinline fn addCard(c: *PciCard, card: []const u8, vname: []const u8, to_card: []const u8, heads: u8) Error!void {
+        try c.add(card, .directory);
+        try c.add(try c.str(&.{ card, "/dev" }), .{ .file = .card_dev });
+        try c.add(try c.str(&.{ card, "/uevent" }), .{ .file = .card_uevent });
+        try c.add(try c.str(&.{ card, "/device" }), .{ .link = try c.str(&.{ "../../../", vname }) });
+        try c.add(try c.str(&.{ card, "/subsystem" }), .{ .link = "../../../../../../class/drm" });
+        try c.add("/sys/class/drm/card0", .{ .link = try c.str(&.{ "../../", to_card }) });
+        try c.add("/sys/dev/char/226:0", .{ .link = try c.str(&.{ "../../", to_card }) });
+        try c.list("/sys/dev/char", &.{.{ .name = "226:0", .kind = .link }});
+        var card_entries: [MAX_HEADS + 4]SysEntry = undefined;
+        var class: [MAX_HEADS + 2]SysEntry = undefined;
+        class[0] = .{ .name = "version", .kind = .file };
+        class[1] = .{ .name = "card0", .kind = .link };
+        for (0..heads) |h| {
+            const dir_name = try c.addConnector(card, to_card, h);
+            card_entries[h] = .{ .name = dir_name, .kind = .directory };
+            class[2 + h] = .{ .name = dir_name, .kind = .link };
+        }
+        card_entries[heads] = .{ .name = "dev", .kind = .file };
+        card_entries[heads + 1] = .{ .name = "device", .kind = .link };
+        card_entries[heads + 2] = .{ .name = "subsystem", .kind = .link };
+        card_entries[heads + 3] = .{ .name = "uevent", .kind = .file };
+        try c.list(card, card_entries[0 .. heads + 4]);
+        try c.list("/sys/class/drm", class[0 .. heads + 2]);
+    }
+
+    /// Output `h`'s connector: its directory's name.
+    noinline fn addConnector(c: *PciCard, card: []const u8, to_card: []const u8, h: usize) Error![]const u8 {
+        const name = try c.print("{s}-{d}", .{ connector_type_names[uapi.CONNECTOR_VIRTUAL], h + 1 });
+        c.conn_names[h] = name;
+        const dir_name = try c.str(&.{ "card0-", name });
+        const dir = try c.str(&.{ card, "/", dir_name });
+        c.conn_dirs[h] = try c.str(&.{ dir, "/" });
+        c.devpath_conn[h] = dir["/sys".len..];
+        try c.add(dir, .directory);
+        try c.add(try c.str(&.{ dir, "/device" }), .{ .link = "../../card0" });
+        try c.add(try c.str(&.{ dir, "/subsystem" }), .{ .link = "../../../../../../../class/drm" });
+        try c.add(try c.str(&.{ "/sys/class/drm/", dir_name }), .{ .link = try c.str(&.{ "../../", to_card, "/", dir_name }) });
+        var conn: [connector_names.len + 2]SysEntry = undefined;
+        for (connector_names, 0..) |n, k| conn[k] = .{ .name = n, .kind = .file };
+        conn[connector_names.len] = .{ .name = "device", .kind = .link };
+        conn[connector_names.len + 1] = .{ .name = "subsystem", .kind = .link };
+        try c.list(dir, &conn);
+        return dir_name;
+    }
+
+    /// `sysFind`, of this card.
+    pub fn find(c: *const PciCard, path: []const u8) error{NotFound}!?SysNode {
+        for (c.nodes[0..c.n_nodes]) |n| {
+            if (same(path, n.path)) return n.node;
+        }
+        for (c.conn_dirs[0..c.heads], 0..) |dir, h| {
+            if (!begins(path, dir)) continue;
+            for (connector_names, connector_kinds) |n, kind| {
+                if (same(path[dir.len..], n)) return .{ .file = connectorFile(kind, h) };
+            }
+            return error.NotFound;
+        }
+        for (c.owned) |o| if (begins(path, o)) return error.NotFound;
+        return null;
+    }
+
+    /// The card's entries of the directory `dir`, or null for none.
+    pub fn listing(c: *const PciCard, dir: []const u8) ?[]const SysEntry {
+        for (c.listings[0..c.n_listings]) |l| {
+            if (same(dir, l.dir)) return l.entries;
+        }
+        return null;
+    }
+};

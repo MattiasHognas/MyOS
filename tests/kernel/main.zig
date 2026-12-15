@@ -5851,6 +5851,7 @@ noinline fn pickScenario() void {
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run and
         !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb") and
         !std.mem.eql(u8, scenario, "input") and
+        !std.mem.eql(u8, scenario, "virtio_gpu") and
         !std.mem.eql(u8, scenario, "e1000e") and !std.mem.eql(u8, scenario, "userdriver"))
         panicFmt("unknown test scenario '{s}'", .{scenario});
 }
@@ -6043,6 +6044,14 @@ fn inputInjected() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("injected input", input_cases.injected());
+}
+
+/// The display through virtio-gpu from ring 3 (`drm_cases.virtioGpu`): the
+/// `virtio_gpu` scenario only.
+fn drmVirtioGpu() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("virtio-gpu", drm_cases.virtioGpu());
 }
 
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
@@ -6422,6 +6431,7 @@ fn runCases() noreturn {
         .{ .name = "DRM: modes, dumb buffers, page flips and their events, master, a panic over the picture, nothing left after a kill (ring 3)", .func = drmDisplay },
         .{ .name = "DRM: atomic commits as a compositor makes them, tested and refused ones changing nothing, blobs, the legacy calls on the same state (ring 3)", .func = drmAtomic },
         .{ .name = "DRM: PRIME, a dumb buffer out as a dma-buf and back in another file, shown (ring 3)", .func = drmPrime },
+        .{ .name = "virtio-gpu: two outputs, their modes from EDID, commits shown on each, and outputs the host turns on and resizes (ring 3)", .func = drmVirtioGpu },
     };
 
     // A test runs with every CPU taking threads, so its threads and the

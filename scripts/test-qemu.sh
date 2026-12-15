@@ -32,6 +32,12 @@
 #          wants `kernel-irqchip=split`), driven by /test/pcidev from ring
 #          3: its interrupt, its DMA, DMA outside its memory stopped by
 #          the IOMMU, the driver killed and the device taken back
+#   virtio_gpu  a virtio-gpu of two outputs beside the VGA the console
+#          is on: /test/drm_virtio sets modes and flips on its card,
+#          then the host turns the second output on and resizes the
+#          first (tools/vnc-resize, through a VNC server of each output,
+#          as a viewer's window resized asks), and the hotplug event and
+#          the outputs' new modes are checked, and both outputs set to them
 #   panic  fail a subsystem assertion; must print a symbolized backtrace
 #   panic_smp  panic on a machine with four CPUs that are all printing;
 #          the report must come out whole, with nothing after it
@@ -490,6 +496,11 @@ boot() {
         input_watch "$raw" "$usb_qmp_port" &
         watcher_pid=$!
     fi
+    # The virtio_gpu scenario's: when /test/drm_virtio asks.
+    if [[ "$told" == virtio_gpu ]]; then
+        virtio_gpu_watch "$raw" "$dir" &
+        watcher_pid=$!
+    fi
 
     set +e
     if [[ -n "$session" ]]; then
@@ -541,7 +552,9 @@ wait_for_prompt() {
 # comes before it. "#wait N" pauses N seconds (for a program to be
 # running, or to end), "#until TEXT" until the program that runs has said
 # TEXT, "#screendump NAME" has QEMU write what the screen shows into
-# NAME.ppm beside the boot's log (`screen_dump`), "#keys DEVICE KEY..."
+# NAME.ppm beside the boot's log (`screen_dump`) (with "DEVICE HEAD" after it,
+# that display's output), "#vnc-resize HEAD W H" resizes output HEAD of
+# the display through its VNC server (`tools/vnc-resize`), "#keys DEVICE KEY..."
 # and "#keys-seen DEVICE KEY..." have QEMU's input devices press keys
 # (`inject_keys`); "# " lines are
 # comments; \xNN in a line is a control character.
@@ -557,7 +570,12 @@ type_session() {
                 local tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
                 while ((tries-- > 0)) && ! tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -aqF -- "${line#\#until }"; do sleep 0.05; done
                 ;;
-            "#screendump "*) screen_dump "${line#\#screendump }" ;;
+            "#screendump "*) screen_dump ${line#\#screendump } ;;
+            "#vnc-resize "*)
+                local head w h
+                read -r head w h <<<"${line#\#vnc-resize }"
+                timeout 20 zig-out/bin/vnc-resize "$screen_dir/vnc$head.sock" "$w" "$h" >>"$screen_dir/vnc-resize.log" 2>&1 || true
+                ;;
             "#keys "*) inject_keys ${line#\#keys } ;;
             "#keys-seen "*) inject_keys --seen ${line#\#keys-seen } ;;
             "# "* | "#") ;;
@@ -980,16 +998,18 @@ qmp_once() {
 # Have QEMU write what the screen shows into $screen_dir/$1.ppm (QMP's
 # `screendump`, a binary PPM, through the socket at $screen_qmp_port),
 # and wait until it has: the command answers when the file is written.
-# A failure leaves no file, which the scenario's checks find.
+# A failure leaves no file, which the scenario's checks find. With a
+# display device $2 and its output $3, that output's picture.
 screen_dump() {
-    local file="$screen_dir/$1.ppm" resp=""
+    local file="$screen_dir/$1.ppm" resp="" which=""
+    [[ -n "${2:-}" ]] && which=",\"device\":\"$2\",\"head\":$3"
     [[ -n "$screen_qmp_port" ]] || return 0
     rm -f "$file"
     exec 4<>/dev/tcp/127.0.0.1/"$screen_qmp_port" || return 0
     IFS= read -r -t 5 _greeting <&4 &&
         printf '{"execute":"qmp_capabilities"}\r\n' >&4 &&
         IFS= read -r -t 5 _capabilities <&4 &&
-        printf '{"execute":"screendump","arguments":{"filename":"%s"}}\r\n' "$PWD/$file" >&4 &&
+        printf '{"execute":"screendump","arguments":{"filename":"%s"%s}}\r\n' "$PWD/$file" "$which" >&4 &&
         IFS= read -r -t 30 resp <&4
     exec 4>&-
     [[ "$resp" == *'"return"'* ]] || echo "screendump $1: $resp" >&2
@@ -1121,6 +1141,33 @@ input_watch() {
     qmp_event "$port" '[{"type":"abs","data":{"axis":"x","value":100}},{"type":"abs","data":{"axis":"y","value":50}}]' video0
     qmp_event "$port" "[$(printf "$btn" true)]" video0
     qmp_event "$port" "[$(printf "$btn" false)]" video0
+}
+
+# The virtio_gpu scenario's host side: when /test/drm_virtio is ready
+# for it (its marker), turn on the second output at 800x600 and resize
+# the first to 1024x768, as a VNC viewer whose window was resized asks
+# QEMU to (`tools/vnc-resize`, through the VNC server of each output).
+virtio_gpu_watch() {
+    local raw="$1" dir="$2" tries=0
+    while ((tries < 1200)) && ! grep -q MYOS_VIRTIO_GPU_RESIZE "$raw" 2>/dev/null; do
+        sleep 0.25
+        tries=$((tries + 1))
+    done
+    grep -q MYOS_VIRTIO_GPU_RESIZE "$raw" 2>/dev/null || return 0
+    timeout 20 zig-out/bin/vnc-resize "$dir/vnc1.sock" 800 600 >>"$dir/vnc-resize.log" 2>&1 || true
+    timeout 20 zig-out/bin/vnc-resize "$dir/vnc0.sock" 1024 768 >>"$dir/vnc-resize.log" 2>&1 || true
+    # Then, when both outputs show their pictures, a picture of each as
+    # the host has it, and the second output resized once more: the
+    # program waits for that to go on.
+    tries=0
+    while ((tries < 1200)) && ! grep -q MYOS_VIRTIO_GPU_SHOWN "$raw" 2>/dev/null; do
+        sleep 0.25
+        tries=$((tries + 1))
+    done
+    grep -q MYOS_VIRTIO_GPU_SHOWN "$raw" 2>/dev/null || return 0
+    screen_dump head0 gpu0 0
+    screen_dump head1 gpu0 1
+    timeout 20 zig-out/bin/vnc-resize "$dir/vnc1.sock" 640 480 >>"$dir/vnc-resize.log" 2>&1 || true
 }
 
 # Boot scenario $1 on the machine it is for (`boot`).
@@ -1262,6 +1309,45 @@ boot_scenario() {
                 magick "$out/desktop/desktop.ppm" "$out/desktop/desktop.png" 2>/dev/null || true
             fi
             ;;
+        # As the desktop scenario, on a virtio-gpu of two outputs (the
+        # console on the VGA beside it), each output with a VNC server of
+        # its own on a socket, which the session resizes outputs through
+        # (`#vnc-resize`), as a viewer's window resized asks. A virtio
+        # keyboard and tablet: with the PS/2 devices alone libinput finds
+        # none, and sway does not start (as on the desktop scenario's
+        # machine, which has them too).
+        desktop_virtio)
+            iso="$out/os-seed.iso"
+            mem=1G
+            local dv_cpu="${MYOS_USERLAND_CPU:-}"
+            if [[ -z "$dv_cpu" ]]; then
+                dv_cpu=max
+                [[ -w /dev/kvm ]] && dv_cpu=host
+            fi
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-600}"
+            local timeout_s="${MYOS_USERLAND_TIMEOUT:-1200}"
+            local d="$out/desktop_virtio"
+            local served="$d/archive" serve_pid port_file="$d/serve.port"
+            rm -f "$d/state.img" "$port_file" "$d/serve.log" "$d"/*.ppm "$d"/vnc*.sock
+            zig-out/bin/mkgpt --size 1G "$d/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$d/state.img" >/dev/null
+            zig-out/bin/net-peer --serve "$served" "$port_file" "$d/serve.log" &
+            serve_pid=$!
+            local waited=0
+            while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
+            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-desktop-virtio.txt >"$d/session.txt"
+            screen_qmp_port=$(usb_find_port) || screen_qmp_port=49782
+            screen_dir="$d"
+            scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
+                -device virtio-gpu-pci,max_outputs=2,id=gpu0
+                -vnc "unix:$d/vnc0.sock,id=vnc0,display=gpu0,head=0"
+                -vnc "unix:$d/vnc1.sock,id=vnc1,display=gpu0,head=1"
+                -device virtio-keyboard-pci -device virtio-tablet-pci)
+            boot desktop_virtio "$dv_cpu" 2 desktop "$d/session.txt" "$d/state.img"
+            screen_qmp_port=""
+            kill "$serve_pid" 2>/dev/null || true
+            wait "$serve_pid" 2>/dev/null || true
+            ;;
         # The image alone (no seed), an empty state volume of 1 GiB and
         # the network outside: `userland install debian` as a person
         # types it, from Debian's own archive; then a restart, into the
@@ -1323,6 +1409,23 @@ boot_scenario() {
             scenario_args+=(-device intel-iommu,intremap=on -device edu
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
             boot userdriver
+            ;;
+        # A virtio-gpu of two outputs beside the VGA the console is on,
+        # each output with a VNC server of its own on a socket (only
+        # the host's scenario talks to them), and the virtio-gpu case
+        # alone.
+        virtio_gpu)
+            mkdir -p "$out/virtio_gpu"
+            screen_qmp_port=$(usb_find_port) || screen_qmp_port=49781
+            screen_dir="$out/virtio_gpu"
+            rm -f "$out/virtio_gpu/vnc0.sock" "$out/virtio_gpu/vnc1.sock" "$out/virtio_gpu/vnc-resize.log"
+            scenario_args+=(-device virtio-gpu-pci,max_outputs=2,id=gpu0
+                -vnc "unix:$out/virtio_gpu/vnc0.sock,id=vnc0,display=gpu0,head=0"
+                -vnc "unix:$out/virtio_gpu/vnc1.sock,id=vnc1,display=gpu0,head=1"
+                -qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
+                -fw_cfg "name=opt/myos/cases,string=virtio-gpu")
+            boot virtio_gpu
+            screen_qmp_port=""
             ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         # Twice, the second time with the disk the first left: what the
@@ -1512,7 +1615,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | modetest | desktop | apt | debian | install) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | shell | seed | userland | modetest | desktop | desktop_virtio | apt | debian | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -1549,7 +1652,7 @@ run_scenario() {
     # The image with the seed is made only where there is a seed
     # (scripts/fetch-seed.sh, or MYOS_SEED): skipped without one, unless
     # MYOS_SEED_REQUIRED=1 says it must be there.
-    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest || "$scenario" == desktop) && ! -f "$out/os-seed.iso" ]]; then
+    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio) && ! -f "$out/os-seed.iso" ]]; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
             fail "there is no image with the seed ($out/os-seed.iso): run scripts/fetch-seed.sh before packaging"
         else
@@ -1619,7 +1722,7 @@ run_scenario() {
     # the same ways: under UEFI (the BIOS run has them), on purpose
     # (MYOS_USERLAND_APT=0), and without an archive, which with
     # MYOS_SEED_REQUIRED=1 is a failure once one is pinned.
-    if [[ "$scenario" == modetest || "$scenario" == desktop ]]; then
+    if [[ "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio ]]; then
         if ((uefi)); then
             skip "under UEFI (the BIOS run has it)"
             return
@@ -1750,6 +1853,31 @@ run_scenario() {
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             if grep -q '  skipped: no edu device' "$log"; then fail "the edu device was not offered"; fi
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            ;;
+        virtio_gpu)
+            # The virtio-gpu case alone: the card, its two outputs, the
+            # host turning on the second and resizing the first.
+            expect_status 1
+            expect_line '^info\(virtio_gpu\): 2 output\(s\), EDID yes$'
+            expect_line '^MYOS_VIRTIO_GPU_RESIZE$'
+            expect_line '^MYOS_VIRTIO_GPU_RESIZED$'
+            expect_line '^MYOS_VIRTIO_GPU_SHOWN$'
+            expect_line '^MYOS_VIRTIO_GPU_DUMPED$'
+            # What each output showed, as the device has it: the
+            # pictures /test/drm_virtio drew last, at the sizes the host
+            # asked for.
+            local shot name k w h
+            for shot in head0:3:1024:768 head1:5:800:600; do
+                IFS=: read -r name k w h <<<"$shot"
+                if [[ ! -s "$out/virtio_gpu/$name.ppm" ]]; then
+                    fail "no picture of $name (QMP screendump)"
+                elif ! zig-out/bin/screen-check drm "$out/virtio_gpu/$name.ppm" "$k" "$w" "$h" >"$out/virtio_gpu/$name.txt"; then
+                    fail "$name: $(cat "$out/virtio_gpu/$name.txt")"
+                fi
+            done
+            expect_line '^MYOS_TEST_PASS$'
+            expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'
+            if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             ;;
         usb)
             # The usb case alone: the controller, the devices, and the
@@ -1928,6 +2056,58 @@ run_scenario() {
                 fi
             done
             if [[ -f "$out/desktop/desktop.png" ]]; then echo "note: sway's screen: $out/desktop/desktop.png"; fi
+            ;;
+        desktop_virtio)
+            expect_status 1
+            expect_line '^MYOS_SEED_HELD before=1$'
+            expect_line '^desktop-update=0$'
+            expect_line '^desktop-install=0$'
+            expect_line '^udevd=0$'
+            expect_line '^settle=0$'
+            # udev finds the card on its PCI device, as on Linux.
+            expect_line '^card DEVNAME=/dev/dri/card0 ID_PATH=pci-0000:00:[0-9a-f]{2}\.0$'
+            expect_line '^runtime=0$'
+            expect_line '^seatd=0$'
+            expect_line '^sway=0$'
+            # sway on the one output the host shows, at its size; then
+            # the second the host turned on, added on the hotplug event.
+            expect_line '^outputs-first Virtual-1=1280x800$'
+            expect_line '^foot-one=0$'
+            expect_line '^outputs-two=0$'
+            expect_line '^outputs-second Virtual-1=1280x800 Virtual-2=800x600$'
+            expect_line '^connected$'
+            expect_line '^foot-two=0$'
+            # Each output named as its EDID says (wlroots reads it).
+            expect_line '^Virtual-1 "Red Hat, Inc\. QEMU Monitor \(Virtual-1\)"$'
+            expect_line '^Virtual-2 "Red Hat, Inc\. QEMU Monitor \(Virtual-2\)"$'
+            expect_line '^wlr-randr=0$'
+            expect_line '^focus=0$'
+            # The first output resized by the host: the kernel prefers
+            # the new size; sway keeps the mode it set, as wlroots does
+            # on Linux (it looks again at a connector only when it
+            # connects or goes), until told to take the new one.
+            expect_line '^kernel-preferred=0 1024x768$'
+            expect_line '^outputs-after-resize Virtual-1=1280x800 Virtual-2=800x600$'
+            expect_line '^mode-set=0$'
+            expect_line '^outputs-resized Virtual-1=1024x768 Virtual-2=800x600$'
+            expect_line '^sway-exit=0$'
+            expect_line '^ended$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the desktop_virtio boot"
+            if grep -q '^waited out: ' "$log"; then fail "a wait in the session ran out: $(grep -m1 '^waited out: ' "$log")"; fi
+            # Each output's picture as the device has it: sway's bar
+            # and one window, on each output, and on the first again at
+            # its new size.
+            local shot
+            for shot in first second resized; do
+                if [[ ! -f "$out/desktop_virtio/$shot.ppm" ]]; then
+                    fail "no picture of the output: $shot"
+                elif ! zig-out/bin/screen-check desktop "$out/desktop_virtio/$shot.ppm" 1 >"$out/desktop_virtio/$shot.txt"; then
+                    fail "the output is not sway's as it should be: $(tr '\n' ' ' <"$out/desktop_virtio/$shot.txt")"
+                else
+                    sed 's/^/note: /' "$out/desktop_virtio/$shot.txt"
+                fi
+            done
             ;;
         panic)
             expect_status 3
@@ -3177,7 +3357,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input userdriver panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input userdriver virtio_gpu panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

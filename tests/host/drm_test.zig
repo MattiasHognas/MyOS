@@ -1543,3 +1543,156 @@ test "the card's directories in /sys listed" {
     try S.expectEqualStrings("", sysListing(D, false, &buf));
     try S.expectEqualStrings("", sysListing("/sys/block", true, &buf));
 }
+
+// A card of several outputs: virtio-gpu's.
+
+test "several outputs: the objects' numbers, the first's simpledrm's" {
+    try expectEqual(@as(u32, kms.ID.PLANE), kms.planeId(0));
+    try expectEqual(@as(u32, kms.ID.CONNECTOR), kms.connectorId(0));
+    try expectEqual(@as(u32, kms.ID.FIRST_FREE), kms.firstFree(1));
+    // The second's four after the first's, then framebuffers and blobs.
+    try expectEqual(@as(u32, 36), kms.planeId(1));
+    try expectEqual(@as(u32, 37), kms.crtcId(1));
+    try expectEqual(@as(u32, 38), kms.encoderId(1));
+    try expectEqual(@as(u32, 39), kms.connectorId(1));
+    try expectEqual(@as(u32, 40), kms.firstFree(2));
+    for (0..3) |h| {
+        try expectEqual(kms.Fixed{ .type = uapi.OBJECT.PLANE, .head = @intCast(h) }, kms.fixedOf(kms.planeId(h), 3).?);
+        try expectEqual(kms.Fixed{ .type = uapi.OBJECT.CRTC, .head = @intCast(h) }, kms.fixedOf(kms.crtcId(h), 3).?);
+        try expectEqual(kms.Fixed{ .type = uapi.OBJECT.ENCODER, .head = @intCast(h) }, kms.fixedOf(kms.encoderId(h), 3).?);
+        try expectEqual(kms.Fixed{ .type = uapi.OBJECT.CONNECTOR, .head = @intCast(h) }, kms.fixedOf(kms.connectorId(h), 3).?);
+    }
+    // Past the outputs there are, and on a card of one, nothing.
+    try expectEqual(@as(?kms.Fixed, null), kms.fixedOf(kms.planeId(3), 3));
+    try expectEqual(@as(?kms.Fixed, null), kms.fixedOf(36, 1));
+    try expectEqual(kms.Fixed{ .type = uapi.OBJECT.PROPERTY, .head = 0 }, kms.fixedOf(kms.ID.PROP_EDID, 2).?);
+}
+
+test "several outputs: each state names its own CRTC, and only its own may be set" {
+    var s: kms.State = .{ .head = 2, .plane_crtc = true, .conn_crtc = true, .edid_blob = 99 };
+    try expectEqual(@as(u64, kms.crtcId(2)), kms.propValue(&s, uapi.OBJECT.PLANE, kms.ID.PROP_CRTC_ID));
+    try expectEqual(@as(u64, kms.crtcId(2)), kms.propValue(&s, uapi.OBJECT.CONNECTOR, kms.ID.PROP_CRTC_ID));
+    try expectEqual(@as(u64, 99), kms.propValue(&s, uapi.OBJECT.CONNECTOR, kms.ID.PROP_EDID));
+    s = .{ .head = 1 };
+    const o = struct {
+        pub fn fb(_: @This(), _: u32) ?kms.FbInfo {
+            return null;
+        }
+        pub fn blob(_: @This(), _: u32) ?[]const u8 {
+            return null;
+        }
+    }{};
+    var c = kms.Commit.init(&s);
+    try expectEqual(E.INVAL, c.set(uapi.OBJECT.PLANE, kms.ID.PROP_CRTC_ID, kms.crtcId(0), o).?);
+    try expectEqual(@as(?E, null), c.set(uapi.OBJECT.PLANE, kms.ID.PROP_CRTC_ID, kms.crtcId(1), o));
+}
+
+test "virtio-gpu's outputs take a mode of any size within its bounds" {
+    const any: kms.Screen = .{ .width = 1280, .height = 800, .any_size = true };
+    var m = kms.mode(.{ .width = 1024, .height = 768 });
+    try testing.expect(kms.modeFits(&m, any));
+    m = kms.mode(.{ .width = 8193, .height = 600 });
+    try testing.expect(!kms.modeFits(&m, any));
+    m = kms.mode(.{ .width = 31, .height = 600 });
+    try testing.expect(!kms.modeFits(&m, any));
+    try expectEqual(@as(u32, 32), kms.minWidth(any));
+    try expectEqual(@as(u32, 8192), kms.maxHeight(any));
+    // A framebuffer smaller than the host's size is one.
+    var cmd: uapi.FbCmd2 = .{ .width = 640, .height = 480, .pixel_format = uapi.FORMAT.XRGB8888 };
+    cmd.handles[0] = 1;
+    cmd.pitches[0] = 640 * 4;
+    try expectEqual(@as(?E, null), kms.checkFb(&cmd, any));
+}
+
+test "virtio-gpu's version" {
+    var v: uapi.SetVersion = .{ .drm_di_major = -1, .drm_di_minor = -1, .drm_dd_major = 0, .drm_dd_minor = 1 };
+    var named = false;
+    try expectEqual(@as(?E, null), kms.setVersionOf(&v, &named, &kms.virtio_gpu));
+    try expectEqual(@as(i32, 0), v.drm_dd_major);
+    v = .{ .drm_di_major = -1, .drm_di_minor = -1, .drm_dd_major = 1, .drm_dd_minor = 0 };
+    try expectEqual(E.INVAL, kms.setVersionOf(&v, &named, &kms.virtio_gpu).?);
+}
+
+test "a connector's files of each output, numbered and back" {
+    for (0..16) |h| for (kms.connector_kinds) |k| {
+        const f = kms.connectorFile(k, h);
+        const back = kms.fileOf(f);
+        try expectEqual(k, back.kind);
+        try expectEqual(@as(u8, @intCast(h)), back.head);
+    };
+    try expectEqual(kms.SysFile.status, kms.connectorFile(.status, 0));
+}
+
+var test_card: kms.PciCard = .{};
+
+fn pciListing(c: *const kms.PciCard, dir: []const u8, out: []u8) []const u8 {
+    var at: u64 = 0;
+    var n: usize = 0;
+    while (kms.sysNextIn(dir, &at, true, c)) |e| {
+        const s = std.fmt.bufPrint(out[n..], "{s}{s} ", .{ e.name, switch (e.kind) {
+            .directory => "/",
+            .link => "@",
+            .file => "",
+        } }) catch unreachable;
+        n += s.len;
+    }
+    return out[0..n];
+}
+
+test "a virtio-gpu card in /sys, as Linux lays it out on PCI" {
+    const S = std.testing;
+    const c = &test_card;
+    try c.build(0, 4, 0, .{ .vendor = 0x1af4, .device = 0x1050, .subsystem_vendor = 0x1af4, .subsystem_device = 0x1100, .class = 0x038000, .revision = 1 }, 0, 2);
+    const P = "/sys/devices/pci0000:00/0000:00:04.0";
+    const C = P ++ "/virtio0/drm/card0";
+    try S.expectEqualStrings("0000:00:04.0", c.slot);
+    try S.expectEqualStrings(C["/sys".len..], c.devpath_card);
+    const find = struct {
+        fn f(card: *const kms.PciCard, p: []const u8) !?kms.SysNode {
+            return kms.sysFindIn(p, true, card);
+        }
+    }.f;
+    // What libdrm and udev follow: the card, its device (virtio), the
+    // PCI device above it and its IDs.
+    try S.expectEqualStrings("../../devices/pci0000:00/0000:00:04.0/virtio0/drm/card0", (try find(c, "/sys/dev/char/226:0")).?.link);
+    try S.expectEqualStrings("../../devices/pci0000:00/0000:00:04.0/virtio0/drm/card0", (try find(c, "/sys/class/drm/card0")).?.link);
+    try S.expectEqualStrings("../../../virtio0", (try find(c, C ++ "/device")).?.link);
+    try S.expectEqualStrings("../../../../bus/virtio", (try find(c, P ++ "/virtio0/subsystem")).?.link);
+    try S.expectEqualStrings("../../../bus/pci", (try find(c, P ++ "/subsystem")).?.link);
+    try expectEqual(kms.SysFile.pci_vendor, (try find(c, P ++ "/vendor")).?.file);
+    try expectEqual(kms.SysFile.pci_subsystem_device, (try find(c, P ++ "/subsystem_device")).?.file);
+    try expectEqual(kms.SysFile.card_uevent, (try find(c, C ++ "/uevent")).?.file);
+    // The connectors, each its files.
+    try S.expectEqualStrings("../../devices/pci0000:00/0000:00:04.0/virtio0/drm/card0/card0-Virtual-2", (try find(c, "/sys/class/drm/card0-Virtual-2")).?.link);
+    try expectEqual(kms.SysFile.modes, (try find(c, C ++ "/card0-Virtual-1/modes")).?.file);
+    try expectEqual(kms.connectorFile(.edid, 1), (try find(c, C ++ "/card0-Virtual-2/edid")).?.file);
+    try S.expectError(error.NotFound, find(c, C ++ "/card0-Virtual-2/x"));
+    try S.expectError(error.NotFound, find(c, P ++ "/power"));
+    try expectEqual(@as(?kms.SysNode, null), try find(c, "/sys/class/input"));
+    // simpledrm's are not there.
+    try expectEqual(@as(?kms.SysNode, null), try find(c, "/sys/devices/platform/simple-framebuffer.0"));
+
+    var buf: [512]u8 = undefined;
+    try S.expectEqualStrings("version card0@ card0-Virtual-1@ card0-Virtual-2@ ", pciListing(c, "/sys/class/drm", &buf));
+    try S.expectEqualStrings("card0-Virtual-1/ card0-Virtual-2/ dev device@ subsystem@ uevent ", pciListing(c, C, &buf));
+    try S.expectEqualStrings("dpms edid enabled modes status uevent device@ subsystem@ ", pciListing(c, C ++ "/card0-Virtual-2", &buf));
+    try S.expectEqualStrings("pci/ virtio/ ", pciListing(c, "/sys/bus", &buf));
+    // Every entry listed is found, as what it was listed as.
+    for ([_][]const u8{ "/sys/class/drm", "/sys/dev/char", "/sys/devices", "/sys/devices/pci0000:00", P, P ++ "/virtio0", P ++ "/virtio0/drm", C, C ++ "/card0-Virtual-1", "/sys/bus/pci", "/sys/bus/pci/devices", "/sys/bus/pci/drivers", "/sys/bus/pci/drivers/virtio-pci", "/sys/bus/virtio", "/sys/bus/virtio/devices", "/sys/bus/virtio/drivers", "/sys/bus/virtio/drivers/virtio_gpu" }) |dir| {
+        var at: u64 = 0;
+        var seen: usize = 0;
+        while (kms.sysNextIn(dir, &at, true, c)) |e| {
+            seen += 1;
+            if (std.mem.eql(u8, dir, "/sys/class/drm") and std.mem.eql(u8, e.name, "version")) continue;
+            var path_buf: [160]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, e.name });
+            const node = (try find(c, path)) orelse return error.TestUnexpectedResult;
+            try expectEqual(@as(@TypeOf(e.kind), switch (node) {
+                .directory => .directory,
+                .file => .file,
+                .link => .link,
+            }), e.kind);
+        }
+        try testing.expect(seen != 0);
+    }
+}

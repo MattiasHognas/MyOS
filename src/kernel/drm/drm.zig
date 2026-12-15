@@ -1,8 +1,11 @@
 //! The display through Linux's DRM uAPI: `/dev/dri/card0`, a mode-setting
 //! device whose one output is the firmware's framebuffer, as Linux's
-//! `simpledrm` makes one of it. What a compositor's DRM backend and
-//! libdrm's `modetest` call is here: the device's objects (one plane,
-//! one CRTC, one encoder, one connector with one mode: the screen's),
+//! `simpledrm` makes one of it, or whose outputs are a virtio-gpu's, as
+//! Linux's `virtio_gpu` makes them (the driver: `drivers/virtio_gpu.zig`;
+//! a plane, a CRTC, an encoder and a connector for each output, with the
+//! modes of its EDID). What a compositor's DRM backend and libdrm's
+//! `modetest` call is here: the device's objects (for the firmware's
+//! screen one plane, one CRTC, one encoder, one connector with one mode),
 //! their properties, dumb buffers mapped into programs, framebuffers made
 //! of them, property blobs, atomic commits (`DRM_IOCTL_MODE_ATOMIC`) and
 //! the legacy calls beside them (`SETCRTC`, `PAGE_FLIP`, `SETPLANE`,
@@ -12,7 +15,7 @@
 //!
 //! ## One state, changed by commits
 //!
-//! What the device shows is one state (`state`, a `kms.State`). An
+//! What each output shows is one state (`states`, a `kms.State` each). An
 //! atomic commit builds the state it wants beside it, has it checked
 //! whole, and only then puts it in its place (`commit`): a commit that
 //! is refused, or only tested (`DRM_MODE_ATOMIC_TEST_ONLY`), has changed
@@ -42,6 +45,14 @@
 //! and a dumb buffer's pages are write-back in the program's mapping as
 //! in the direct map. A page never has two memory types.
 //!
+//! A virtio-gpu's output is shown as Linux's driver shows it, with no
+//! copy: each dumb buffer is a resource of the device's, its pages (all
+//! made, and held while it is) the resource's memory, and a commit has
+//! the output show the framebuffer's resource, the host take the part
+//! of it the commit says was written and show that (`showVirtio`). So a
+//! framebuffer there has its buffer's rows and lies inside it, and dumb
+//! buffers are of 32 bits a pixel, as on Linux.
+//!
 //! Two things are drawn otherwise than Linux 6.1's `simpledrm` draws
 //! them. A CRTC that is not active (`ACTIVE` 0, `DPMS` off) shows black
 //! here, where Linux leaves the last picture on a screen it cannot turn
@@ -51,6 +62,9 @@
 //! that part, where Linux's copy goes by the wrong rectangle.
 //!
 //! ## The console and DRM share the screen
+//!
+//! (The firmware's screen only: a virtio-gpu's outputs are DRM's alone,
+//! and the console stays on the firmware's screen.)
 //!
 //! The screen is DRM's while a file is master and the plane has a
 //! framebuffer; otherwise it is the console's. When DRM takes it, the
@@ -111,6 +125,8 @@ const console = @import("../console.zig");
 const kcred = @import("../cred.zig");
 const user_memory = @import("../user_memory.zig");
 const limine = @import("../../boot/limine.zig");
+const pmm = @import("../pmm.zig");
+const uevent = @import("../uevent.zig");
 
 const log = std.log.scoped(.drm);
 
@@ -130,6 +146,13 @@ pub const Gem = struct {
     size: u64,
     /// What `MAP_DUMB` gives for it: the offset `mmap` maps it at.
     offset: u64,
+    /// On a virtio-gpu, the device's resource it is (0: none yet), of
+    /// `res_width` by `res_height` pixels in rows of `res_width * 4`
+    /// bytes, and the pages of its memory, held for the device.
+    resource: u32 = 0,
+    res_width: u32 = 0,
+    res_height: u32 = 0,
+    pinned: []u64 = &.{},
 };
 
 const Handle = struct { id: u32, gem: *Gem };
@@ -176,15 +199,30 @@ const Blob = struct {
     /// `lock`.
     refs: u32,
     data: []u8,
+    /// A connector's EDID, which the kernel holds while it is.
+    edid: bool = false,
 };
 
-// The device. There is one, made at boot from the firmware's
-// framebuffer (`init`).
+// The device. There is one: made at boot from the firmware's
+// framebuffer (`init`), and made a virtio-gpu instead if one is found
+// (`useVirtioGpu`).
+
+/// What shows the device's pictures: the firmware's framebuffer, as
+/// `simpledrm`; or virtio-gpu, whose driver takes them (`VirtioOps`).
+const Backend = enum { firmware, virtio };
 
 var present = false;
+var backend: Backend = .firmware;
+/// The firmware's framebuffer: its size, its pixels.
 var screen: kms.Screen = .{ .width = 0, .height = 0 };
 var pixels: [*]u8 = undefined;
 var screen_pitch: usize = 0;
+
+/// What the driver says it is and its device's name (`GET_UNIQUE`).
+var driver: *const kms.Driver = &kms.simpledrm;
+var unique_name: []const u8 = kms.UNIQUE;
+/// How many outputs it has: one plane, CRTC, encoder and connector each.
+var heads: u8 = 1;
 
 var lock: Mutex = .{};
 var master: kms.Master = .{};
@@ -195,11 +233,62 @@ var fbs: std.ArrayListUnmanaged(*Fb) = .empty;
 var blobs: std.ArrayListUnmanaged(*Blob) = .empty;
 var next_offset: u64 = OFFSET_START;
 
-/// What the device shows. Changed by `commit` alone (and the
-/// connector's `DPMS` in it by the legacy call that sets it).
-var state: kms.State = .{};
-/// Whether DRM has the screen now (the console has left it).
+/// What each output shows. Changed by `commit` alone (and the
+/// connector's `DPMS` in it by the legacy call that sets it, and its
+/// EDID by the driver).
+var states: [kms.MAX_HEADS]kms.State = blk: {
+    var s: [kms.MAX_HEADS]kms.State = undefined;
+    for (&s, 0..) |*one, i| one.* = .{ .head = i };
+    break :blk s;
+};
+/// Whether DRM has the firmware's screen now (the console has left it).
 var showing = false;
+
+/// What the driver of a virtio-gpu says of an output: whether something
+/// is on it, the size the host gives it, its modes (its EDID's, or those
+/// made without one), and the EDID.
+pub const Output = struct {
+    connected: bool = false,
+    width: u32 = 0,
+    height: u32 = 0,
+    mm_width: u32 = 0,
+    mm_height: u32 = 0,
+    /// The kernel's memory, the device's: replaced whole by `outputsChanged`.
+    modes: []uapi.ModeInfo = &.{},
+    edid: []u8 = &.{},
+};
+var outputs: [kms.MAX_HEADS]Output = @splat(.{});
+
+/// A rectangle of a resource, in pixels.
+pub const Rect = struct { x: u32 = 0, y: u32 = 0, width: u32 = 0, height: u32 = 0 };
+
+/// What DRM asks of a virtio-gpu's driver, under `lock`. As Linux's
+/// driver has it, each dumb buffer is a resource of the device's with the
+/// buffer's pages as its memory, and an output shows a framebuffer's
+/// resource itself: nothing is copied.
+pub const VirtioOps = struct {
+    /// A resource of `width` by `height` (`XRGB8888`, rows of `width`
+    /// pixels) whose memory is the pages at `pages` (physical, in
+    /// order, held while it is). Its number, or 0 if it could not be made.
+    create: *const fn (width: u32, height: u32, pages: []const u64) u32,
+    /// Resource `id` gone; no output shows it.
+    destroy: *const fn (id: u32) void,
+    /// Output `head` to show the rectangle `r` of resource `id` (0: nothing).
+    scanout: *const fn (head: u8, id: u32, r: Rect) void,
+    /// The rectangle `r` of resource `id` (rows of `stride` bytes) from
+    /// its memory to the host's picture of it.
+    transfer: *const fn (id: u32, r: Rect, stride: u32) void,
+    /// The rectangle `r` of resource `id` shown anew wherever it is shown.
+    flush: *const fn (id: u32, r: Rect) void,
+};
+
+var virtio_ops: ?*const VirtioOps = null;
+/// What each output of a virtio-gpu shows: the resource (0: none) and
+/// the rectangle of it, and the buffer it is.
+const Scanned = struct { id: u32 = 0, r: Rect = .{}, gem: ?*Gem = null };
+var scanned: [kms.MAX_HEADS]Scanned = @splat(.{});
+/// The card in `/sys`, for a virtio-gpu.
+var pci_card: kms.PciCard = .{};
 
 /// Make the device of the firmware's framebuffer `f` (a 32-bit
 /// `XRGB8888` one: what QEMU and firmware give; another is no device).
@@ -216,45 +305,130 @@ pub fn init(f: *const limine.Framebuffer) void {
     present = true;
 }
 
+/// The device a virtio-gpu, the firmware's framebuffer left to the
+/// console (as Linux's virtio-gpu takes the place of `simpledrm`): with
+/// `n` outputs as `ops` drives them, the PCI device at `bus`:`slot`.
+/// `function` with `ids`, the virtio device numbered `virtio`. At boot,
+/// before any program runs; `outputsChanged` then says what the
+/// outputs are.
+pub fn useVirtioGpu(ops: *const VirtioOps, n: u8, bus: u8, slot: u8, function: u8, ids: kms.PciIds, virtio: u32) bool {
+    lock.lock();
+    defer lock.unlock();
+    pci_card.build(bus, slot, function, ids, virtio, n) catch return false;
+    virtio_ops = ops;
+    heads = n;
+    backend = .virtio;
+    driver = &kms.virtio_gpu;
+    unique_name = pci_card.slot;
+    present = true;
+    return true;
+}
+
+/// What a virtio-gpu's outputs are now (`list`, one for each; their
+/// modes and EDIDs are the kernel's memory, and DRM's from here on):
+/// connected or not, their modes and EDIDs replaced. With no lock held.
+/// With `announce` (a change, from the driver's thread), the card's
+/// hotplug event is sent then, as Linux's `drm_kms_helper_hotplug_event`
+/// sends it, for the compositor to look again.
+pub fn outputsChanged(list: []const Output, announce: bool) void {
+    {
+        lock.lock();
+        defer lock.unlock();
+        for (list[0..@min(list.len, heads)], 0..) |o, h| {
+            const old = outputs[h];
+            heap.allocator.free(old.modes);
+            heap.allocator.free(old.edid);
+            outputs[h] = o;
+            // The connector's `EDID` property: a blob of the kernel's.
+            const s = &states[h];
+            if (blobById(s.edid_blob)) |b| putBlob(b);
+            s.edid_blob = 0;
+            if (o.edid.len != 0) {
+                if (createBlob(null, o.edid.len)) |b| {
+                    @memcpy(b.data, o.edid);
+                    b.refs = 1;
+                    b.edid = true;
+                    s.edid_blob = b.id;
+                } else |_| {}
+            }
+        }
+    }
+    if (announce) hotplugEvent();
+}
+
+/// `drm_sysfs_hotplug_event`: the card changed, `HOTPLUG=1`.
+fn hotplugEvent() void {
+    const devpath = if (backend == .virtio) pci_card.devpath_card else kms.DEVPATH_CARD;
+    const card = std.fmt.comptimePrint("MAJOR={d}\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n", .{MAJOR});
+    uevent.send(.{ .action = .change, .devpath = devpath, .subsystem = "drm", .synth = "HOTPLUG=1\x00", .device = card, .seqnum = 0 }) catch |e| log.warn("the hotplug event was not sent: {s}", .{@errorName(e)});
+    _ = @atomicRmw(u64, &hotplugs, .Add, 1, .release);
+}
+
+/// How many hotplug events have been sent (tests).
+pub var hotplugs: u64 = 0;
+
 /// Whether there is a device (its node, its entries in `/sys`).
 pub fn isPresent() bool {
     return present;
 }
 
-/// The screen's size, for the connector's `modes` in `/sys`.
+/// The firmware's screen's size (tests).
 pub fn screenSize() kms.Screen {
     return screen;
 }
 
-/// The connector's DPMS state's name, for its `dpms` in `/sys`.
-pub fn dpmsName() []const u8 {
-    lock.lock();
-    defer lock.unlock();
-    return if (state.dpms == uapi.DPMS.ON) "On" else "Off";
+/// What output `head` may show: the firmware's one size, or any size of
+/// virtio-gpu's (`kms.Screen.any_size`), the host's size of the output
+/// the one it prefers.
+fn screenOf(head: usize) kms.Screen {
+    if (backend == .firmware) return screen;
+    return .{ .width = outputs[head].width, .height = outputs[head].height, .any_size = true };
 }
 
-/// Whether the connector is on the CRTC, for its `enabled` in `/sys`.
-pub fn enabled() bool {
+/// Output `head`'s connector's DPMS state's name, for its `dpms` in `/sys`.
+pub fn dpmsName(head: usize) []const u8 {
     lock.lock();
     defer lock.unlock();
-    return state.conn_crtc;
+    return if (states[head].dpms == uapi.DPMS.ON) "On" else "Off";
+}
+
+/// Whether output `head`'s connector is on its CRTC, for its `enabled`
+/// in `/sys`.
+pub fn enabled(head: usize) bool {
+    lock.lock();
+    defer lock.unlock();
+    return states[head].conn_crtc;
+}
+
+/// Whether something is on output `head`'s connector.
+fn connected(head: usize) bool {
+    return backend == .firmware or outputs[head].connected;
 }
 
 /// The text of a file of the card's in `/sys` (`kms.SysFile`, by its
 /// number): DRM's version, the card's device number and its `uevent`,
-/// its connector's state, and the platform device's `uevent` and
-/// `modalias`, as Linux's sysfs has them.
+/// each connector's state, and the platform device's `uevent` and
+/// `modalias`, or the PCI device's and the virtio device's files, as
+/// Linux's sysfs has them.
 pub fn sysText(which: u8) error{OutOfMemory}![]u8 {
     const a = heap.allocator;
-    const file = std.enums.fromInt(kms.SysFile, which) orelse return a.dupe(u8, "");
-    return switch (file) {
+    const f = kms.fileOf(@fromBackingInt(@intCast(which)));
+    const h = f.head;
+    if (h >= heads) return a.dupe(u8, "");
+    const ids = pci_card.ids;
+    return switch (f.kind) {
         .version => a.dupe(u8, "drm 1.1.0 20060810\n"),
         .card_dev => std.fmt.allocPrint(a, "{d}:0\n", .{MAJOR}),
         .card_uevent => std.fmt.allocPrint(a, "MAJOR={d}\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n", .{MAJOR}),
-        .status => a.dupe(u8, if (present) "connected\n" else "disconnected\n"),
-        .enabled => a.dupe(u8, if (enabled()) "enabled\n" else "disabled\n"),
-        .dpms => std.fmt.allocPrint(a, "{s}\n", .{dpmsName()}),
-        .modes => if (present) std.fmt.allocPrint(a, "{d}x{d}\n", .{ screen.width, screen.height }) else a.dupe(u8, ""),
+        .status => a.dupe(u8, if (present and connected(h)) "connected\n" else "disconnected\n"),
+        .enabled => a.dupe(u8, if (enabled(h)) "enabled\n" else "disabled\n"),
+        .dpms => std.fmt.allocPrint(a, "{s}\n", .{dpmsName(h)}),
+        .modes => modesText(h),
+        .edid => blk: {
+            lock.lock();
+            defer lock.unlock();
+            break :blk a.dupe(u8, outputs[h].edid);
+        },
         // What the driver core and the platform bus say of the device
         // (`dev_uevent`, `platform_uevent`): its driver, and the alias
         // a module for it is found by, which libdrm takes the device's
@@ -263,19 +437,76 @@ pub fn sysText(which: u8) error{OutOfMemory}![]u8 {
         .platform_modalias => a.dupe(u8, "platform:" ++ kms.PLATFORM_DRIVER ++ "\n"),
         // A connector has no device number: only its type (`drm_sysfs.c`).
         .connector_uevent => a.dupe(u8, "DEVTYPE=drm_connector\n"),
+        // The PCI device's (`pci_uevent`, `pci-sysfs.c`), and the virtio
+        // device's (`virtio_uevent`, `virtio.c`).
+        .pci_uevent => std.fmt.allocPrint(a, "DRIVER=virtio-pci\nPCI_CLASS={X}\nPCI_ID={X:0>4}:{X:0>4}\nPCI_SUBSYS_ID={X:0>4}:{X:0>4}\nPCI_SLOT_NAME={s}\nMODALIAS=pci:v{X:0>8}d{X:0>8}sv{X:0>8}sd{X:0>8}bc{X:0>2}sc{X:0>2}i{X:0>2}\n", .{
+            ids.class,                     ids.vendor, ids.device,           ids.subsystem_vendor, ids.subsystem_device,                pci_card.slot,
+            ids.vendor,                    ids.device, ids.subsystem_vendor, ids.subsystem_device, @as(u8, @truncate(ids.class >> 16)), @as(u8, @truncate(ids.class >> 8)),
+            @as(u8, @truncate(ids.class)),
+        }),
+        .pci_vendor => std.fmt.allocPrint(a, "0x{x:0>4}\n", .{ids.vendor}),
+        .pci_device => std.fmt.allocPrint(a, "0x{x:0>4}\n", .{ids.device}),
+        .pci_subsystem_vendor => std.fmt.allocPrint(a, "0x{x:0>4}\n", .{ids.subsystem_vendor}),
+        .pci_subsystem_device => std.fmt.allocPrint(a, "0x{x:0>4}\n", .{ids.subsystem_device}),
+        .pci_class => std.fmt.allocPrint(a, "0x{x:0>6}\n", .{ids.class}),
+        .pci_revision => std.fmt.allocPrint(a, "0x{x:0>2}\n", .{ids.revision}),
+        // The virtio device's ID (16, a GPU) and its vendor's.
+        .virtio_uevent => std.fmt.allocPrint(a, "DRIVER=virtio_gpu\nMODALIAS=virtio:d{X:0>8}v{X:0>8}\n", .{ VIRTIO_ID_GPU, ids.vendor }),
+        .virtio_vendor => std.fmt.allocPrint(a, "0x{x:0>4}\n", .{ids.vendor}),
+        .virtio_device => std.fmt.allocPrint(a, "0x{x:0>4}\n", .{VIRTIO_ID_GPU}),
+        _ => a.dupe(u8, ""),
     };
+}
+
+/// virtio's number for a GPU.
+const VIRTIO_ID_GPU = 16;
+
+/// A connector's `modes` in `/sys`: one line for each, its name.
+fn modesText(h: usize) error{OutOfMemory}![]u8 {
+    const a = heap.allocator;
+    if (!present) return a.dupe(u8, "");
+    if (backend == .firmware) return std.fmt.allocPrint(a, "{d}x{d}\n", .{ screen.width, screen.height });
+    lock.lock();
+    defer lock.unlock();
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    if (outputs[h].connected) for (outputs[h].modes) |m| {
+        try out.appendSlice(a, std.mem.sliceTo(&m.name, 0));
+        try out.append(a, '\n');
+    };
+    return out.toOwnedSlice(a);
 }
 
 /// What `path` is below `/sys` of the card's (`kms.sysFind`); with no
 /// device, only DRM's version.
 pub fn sysFind(path: []const u8) error{NotFound}!?kms.SysNode {
-    return kms.sysFind(path, present);
+    return kms.sysFindIn(path, present, if (backend == .virtio) &pci_card else null);
 }
 
 /// The next of the card's entries of the directory `dir` of `/sys`
 /// (`kms.sysNext`).
 pub fn sysNext(dir: []const u8, at: *u64) ?kms.SysEntry {
-    return kms.sysNext(dir, at, present);
+    return kms.sysNextIn(dir, at, present, if (backend == .virtio) &pci_card else null);
+}
+
+/// The device's directory below `/sys` of the file `which` (its
+/// `DEVPATH`), and its subsystem, for a write of its `uevent`; null for
+/// a file that is no device's `uevent`.
+pub fn ueventDevice(which: u8) ?struct { devpath: []const u8, subsystem: []const u8 } {
+    const f = kms.fileOf(@fromBackingInt(@intCast(which)));
+    if (backend == .firmware) return switch (f.kind) {
+        .card_uevent => .{ .devpath = kms.DEVPATH_CARD, .subsystem = "drm" },
+        .connector_uevent => .{ .devpath = kms.DEVPATH_CONNECTOR, .subsystem = "drm" },
+        .platform_uevent => .{ .devpath = kms.DEVPATH_PLATFORM, .subsystem = "platform" },
+        else => null,
+    };
+    return switch (f.kind) {
+        .card_uevent => .{ .devpath = pci_card.devpath_card, .subsystem = "drm" },
+        .connector_uevent => if (f.head < heads) .{ .devpath = pci_card.devpath_conn[f.head], .subsystem = "drm" } else null,
+        .pci_uevent => .{ .devpath = pci_card.devpath_pci, .subsystem = "pci" },
+        .virtio_uevent => .{ .devpath = pci_card.devpath_virtio, .subsystem = "virtio" },
+        else => null,
+    };
 }
 
 pub const OpenError = error{ NoDevice, OutOfMemory };
@@ -336,13 +567,16 @@ fn freeFile(s: *readiness.Source) void {
 }
 
 /// How many files, buffers, framebuffers and blobs there are (tests:
-/// none are left once their programs have ended).
+/// none are left once their programs have ended). The connectors' EDIDs,
+/// which are the kernel's, are not counted.
 pub const Counts = struct { files: usize, gems: usize, fbs: usize, blobs: usize };
 
 pub fn counts() Counts {
     lock.lock();
     defer lock.unlock();
-    return .{ .files = files.items.len, .gems = gems.items.len, .fbs = fbs.items.len, .blobs = blobs.items.len };
+    var n: usize = 0;
+    for (blobs.items) |b| n += @intFromBool(!b.edid);
+    return .{ .files = files.items.len, .gems = gems.items.len, .fbs = fbs.items.len, .blobs = n };
 }
 
 /// Whether DRM has the screen.
@@ -353,9 +587,32 @@ pub fn isShowing() bool {
 /// The pixel at (`x`, `y`) of the screen (tests). Slow: the
 /// framebuffer is write-combining.
 pub fn pixelAt(x: u32, y: u32) u32 {
-    if (!present or x >= screen.width or y >= screen.height) return 0;
+    if (!present or backend != .firmware or x >= screen.width or y >= screen.height) return 0;
     const p: *const volatile u32 = @ptrCast(@alignCast(pixels + y * screen_pitch + @as(usize, x) * 4));
     return p.*;
+}
+
+/// The pixel at (`x`, `y`) of what virtio-gpu's output `head` shows
+/// (tests: the memory of the resource the host is told to show, where
+/// the host reads it), and the size of it, width in the low half; 0 for
+/// an output that shows nothing.
+pub fn outputPixel(head: u8, x: u32, y: u32) u32 {
+    lock.lock();
+    defer lock.unlock();
+    const s = scanned[head];
+    const g = s.gem orelse return 0;
+    if (x >= s.r.width or y >= s.r.height) return 0;
+    const at = @as(u64, s.r.y + y) * g.res_width * 4 + @as(u64, s.r.x + x) * 4;
+    const page = g.pinned[@intCast(at / 4096)];
+    return @as(*const u32, @ptrCast(@alignCast(pmm.physToVirt(page) + at % 4096))).*;
+}
+
+pub fn outputSize(head: u8) u64 {
+    lock.lock();
+    defer lock.unlock();
+    const s = scanned[head];
+    if (s.id == 0) return 0;
+    return s.r.width | @as(u64, s.r.height) << 32;
 }
 
 /// Show again what DRM shows (tests, after drawing over it as a panic
@@ -374,10 +631,11 @@ pub fn redraw() void {
 
 // The screen.
 
-/// Whether DRM should have the screen: a master, and a plane that has a
-/// framebuffer.
+/// Whether DRM should have the firmware's screen: a master, and a plane
+/// that has a framebuffer. A virtio-gpu's outputs are never the
+/// console's.
 fn wantsScreen() bool {
-    return master.holder != null and state.fb != 0;
+    return backend == .firmware and master.holder != null and states[0].fb != 0;
 }
 
 /// Give the screen to DRM or to the console as `wantsScreen` says, and
@@ -398,10 +656,11 @@ fn takeOrGive() bool {
     return want;
 }
 
-/// After a commit: the screen changes hands if it should, and what the
-/// commit says is drawn anew (`what`), all of it if DRM has only now
-/// taken the screen. Under `lock`.
-fn show(what: kms.Commit.Draw) void {
+/// After a commit of output `head`: what the commit says is drawn anew
+/// (`what`). On the firmware's screen, which changes hands first if it
+/// should, all of it if DRM has only now taken it. Under `lock`.
+fn show(head: u8, what: kms.Commit.Draw) void {
+    if (backend == .virtio) return showVirtio(head, what);
     const had = showing;
     if (!takeOrGive()) return;
     if (!had) return scanout(0, 0, screen.width, screen.height);
@@ -413,7 +672,7 @@ fn show(what: kms.Commit.Draw) void {
             var i: usize = 0;
             while (i + size <= data.len) : (i += size) {
                 const r = std.mem.bytesToValue(uapi.ModeRect, data[i..][0..size]);
-                const a = kms.damageArea(&state, r) orelse continue;
+                const a = kms.damageArea(&states[0], r) orelse continue;
                 scanout(a.x0, a.y0, @min(a.x1, screen.width), @min(a.y1, screen.height));
             }
         },
@@ -425,6 +684,7 @@ fn show(what: kms.Commit.Draw) void {
 /// on the screen), if DRM has the screen. Under `lock`.
 fn scanout(x0: u32, y0: u32, x1: u32, y1: u32) void {
     if (!showing or x0 >= x1 or y0 >= y1) return;
+    const state = &states[0];
     const fb = fbById(state.fb) orelse return;
     const lit = state.active and state.visible;
     const node = memfd.node(fb.gem.mem);
@@ -441,6 +701,122 @@ fn scanout(x0: u32, y0: u32, x1: u32, y1: u32) void {
     }
     // Out of the CPU's write-combining buffers, onto the screen.
     asm volatile ("sfence" ::: .{ .memory = true });
+}
+
+/// After a commit of virtio-gpu's output `head`, as Linux's
+/// `virtio_gpu_primary_plane_update`: if its CRTC is active and its plane
+/// on it, the part of the framebuffer's resource the commit says sent to
+/// the host (all of it for another framebuffer or rectangle than
+/// before), the output told to show that resource if it showed another,
+/// and the part flushed; if not, the output shows nothing. Whatever
+/// master there is or is not. Under `lock`.
+fn showVirtio(head: u8, what: kms.Commit.Draw) void {
+    const ops = virtio_ops orelse return;
+    const s = &states[head];
+    const fb = fbById(s.fb);
+    if (!s.enable or !s.active or !s.visible or fb == null or fb.?.gem.resource == 0) {
+        if (scanned[head].id != 0) ops.scanout(head, 0, .{});
+        scanned[head] = .{};
+        return;
+    }
+    const g = fb.?.gem;
+    const stride = g.res_width * 4;
+    // Where the framebuffer begins in its buffer, and the part of it shown.
+    const r: Rect = .{
+        .x = (fb.?.offset % stride) / 4 + s.srcX(),
+        .y = fb.?.offset / stride + s.srcY(),
+        .width = s.mode.hdisplay,
+        .height = s.mode.vdisplay,
+    };
+    const now: Scanned = .{ .id = g.resource, .r = r, .gem = g };
+    const changed = !std.meta.eql(scanned[head], now);
+    if (changed or what == .all) {
+        ops.transfer(g.resource, r, stride);
+    } else switch (what) {
+        .nothing => return,
+        .all => {},
+        .damage => |data| {
+            const size = @sizeOf(uapi.ModeRect);
+            var i: usize = 0;
+            while (i + size <= data.len) : (i += size) {
+                const d = std.mem.bytesToValue(uapi.ModeRect, data[i..][0..size]);
+                const a = kms.damageArea(s, d) orelse continue;
+                const x1 = @min(a.x1, r.width);
+                const y1 = @min(a.y1, r.height);
+                if (a.x0 >= x1 or a.y0 >= y1) continue;
+                const part: Rect = .{ .x = r.x + a.x0, .y = r.y + a.y0, .width = x1 - a.x0, .height = y1 - a.y0 };
+                ops.transfer(g.resource, part, stride);
+                ops.flush(g.resource, part);
+            }
+            return;
+        },
+    }
+    if (changed) {
+        ops.scanout(head, g.resource, r);
+        scanned[head] = now;
+    }
+    ops.flush(g.resource, r);
+}
+
+/// Make buffer `g` a resource of the virtio-gpu's of `width` by `height`
+/// pixels, its pages (all made now, as Linux's driver pins a dumb
+/// buffer's) its memory. Whether it was made. Under `lock`.
+fn makeResource(g: *Gem, width: u32, height: u32) bool {
+    const ops = virtio_ops orelse return false;
+    const n: usize = @intCast(std.math.divCeil(u64, g.size, 4096) catch unreachable);
+    const pages = heap.allocator.alloc(u64, n) catch return false;
+    memfd.pinPages(g.mem, pages) catch {
+        heap.allocator.free(pages);
+        return false;
+    };
+    const id = ops.create(width, height, pages);
+    if (id == 0) {
+        memfd.unpinPages(pages);
+        heap.allocator.free(pages);
+        return false;
+    }
+    g.resource = id;
+    g.res_width = width;
+    g.res_height = height;
+    g.pinned = pages;
+    return true;
+}
+
+/// Buffer `g`'s resource gone, taken off any output that shows it first,
+/// and its pages let go of. Under `lock`.
+fn dropResource(g: *Gem) void {
+    if (g.resource == 0) return;
+    const ops = virtio_ops.?;
+    for (&scanned, 0..) |*s, h| {
+        if (s.id != g.resource) continue;
+        ops.scanout(@intCast(h), 0, .{});
+        s.* = .{};
+    }
+    ops.destroy(g.resource);
+    memfd.unpinPages(g.pinned);
+    heap.allocator.free(g.pinned);
+    g.resource = 0;
+    g.pinned = &.{};
+}
+
+/// Whether framebuffer `cmd` on buffer `g` can be shown by a virtio-gpu:
+/// its rows the resource's, and all of it in the resource. A buffer
+/// that has no resource (one made anew around a `dma-buf`'s memory) is
+/// made one, its rows the framebuffer's. Under `lock`.
+fn fbOnResource(cmd: *const uapi.FbCmd2, g: *Gem) bool {
+    const pitch = cmd.pitches[0];
+    const offset = cmd.offsets[0];
+    if (pitch % 4 != 0 or offset % 4 != 0) return false;
+    if (g.resource == 0) {
+        const rows: u64 = g.size / pitch;
+        if (rows == 0 or rows > std.math.maxInt(u32)) return false;
+        if (!makeResource(g, pitch / 4, @intCast(rows))) return false;
+    }
+    const stride = g.res_width * 4;
+    if (pitch != stride) return false;
+    const x = (offset % stride) / 4;
+    const y = offset / stride;
+    return @as(u64, x) + cmd.width <= g.res_width and @as(u64, y) + cmd.height <= g.res_height;
 }
 
 // Objects.
@@ -477,6 +853,7 @@ fn putGem(g: *Gem) void {
     g.refs -= 1;
     if (g.refs != 0) return;
     if (std.mem.indexOfScalar(*Gem, gems.items, g)) |at| _ = gems.orderedRemove(at);
+    dropResource(g);
     memfd.release(g.mem);
     heap.allocator.destroy(g);
 }
@@ -510,7 +887,7 @@ fn freeId() error{OutOfMemory}!u32 {
     try used.ensureTotalCapacity(heap.allocator, fbs.items.len + blobs.items.len);
     for (fbs.items) |fb| used.appendAssumeCapacity(fb.id);
     for (blobs.items) |b| used.appendAssumeCapacity(b.id);
-    return kms.lowestFree(used.items, kms.ID.FIRST_FREE);
+    return kms.lowestFree(used.items, kms.firstFree(heads));
 }
 
 /// A new blob of `len` bytes, not yet filled: `owner`'s, or the
@@ -552,31 +929,38 @@ const Objects = struct {
 /// only tested, put the state it makes in place and show it. Its error
 /// if it is refused: then nothing has changed. Under `lock`.
 fn commit(c: *kms.Commit, test_only: bool) ?E {
-    if (c.check(screen, Objects{})) |e| return e;
+    if (c.check(screenOf(c.new.head), Objects{})) |e| return e;
     if (test_only) return null;
-    const what = c.draw();
-    const old_blob = state.mode_blob;
-    const next = c.applied();
-    state = next;
-    if (state.mode_blob != old_blob) {
-        if (blobById(state.mode_blob)) |b| b.refs += 1;
-        if (blobById(old_blob)) |b| putBlob(b);
-    }
-    show(what);
+    apply(c);
     return null;
 }
 
-/// The framebuffer at `at` taken away (`RMFB`, its file closed). If the
-/// plane shows it, the plane is turned off, and as this device's CRTC is
-/// never enabled without its plane, all of it with the plane
+/// Put the state a checked commit makes in its output's place, and show
+/// it. Under `lock`.
+fn apply(c: *kms.Commit) void {
+    const h = c.new.head;
+    const what = c.draw();
+    const old_blob = states[h].mode_blob;
+    states[h] = c.applied();
+    if (states[h].mode_blob != old_blob) {
+        if (blobById(states[h].mode_blob)) |b| b.refs += 1;
+        if (blobById(old_blob)) |b| putBlob(b);
+    }
+    show(h, what);
+}
+
+/// The framebuffer at `at` taken away (`RMFB`, its file closed). On each
+/// output whose plane shows it, the plane is turned off, and as a CRTC
+/// is never enabled without its plane, all of that output with the plane
 /// (`atomic_remove_fb`, which tries the plane alone first).
 fn removeFb(at: usize) void {
     const fb = fbs.items[at];
-    if (state.fb == fb.id) {
-        var plane = kms.Commit.init(&state);
+    for (states[0..heads]) |*s| {
+        if (s.fb != fb.id) continue;
+        var plane = kms.Commit.init(s);
         plane.disablePlane(false);
         if (commit(&plane, false) != null) {
-            var all = kms.Commit.init(&state);
+            var all = kms.Commit.init(s);
             all.allOff();
             _ = commit(&all, false);
         }
@@ -588,13 +972,24 @@ fn removeFb(at: usize) void {
 
 /// The type of the object numbered `id`, or null for none.
 fn typeOf(id: u32) ?u32 {
-    if (kms.fixedType(id)) |t| return t;
+    if (kms.fixedOf(id, heads)) |o| return o.type;
     if (fbById(id) != null) return uapi.OBJECT.FB;
     return if (blobById(id) != null) uapi.OBJECT.BLOB else null;
 }
 
-fn findCrtc(id: u32) bool {
-    return id == kms.ID.CRTC;
+/// The output whose object of type `t` is numbered `id`, or null.
+fn headOf(id: u32, t: u32) ?u8 {
+    const o = kms.fixedOf(id, heads) orelse return null;
+    return if (o.type == t) o.head else null;
+}
+
+/// The output of the fixed object numbered `id`; 0 for another.
+fn anyHead(id: u32) u8 {
+    return if (kms.fixedOf(id, heads)) |o| o.head else 0;
+}
+
+fn findCrtc(id: u32) ?u8 {
+    return headOf(id, uapi.OBJECT.CRTC);
 }
 
 // The calls.
@@ -696,7 +1091,7 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
     const n = uapi.nrOf;
     return switch (nr) {
         n(R.VERSION) => version(as(uapi.Version, k)),
-        n(R.GET_UNIQUE) => unique(as(uapi.Unique, k), if (f.opener.unique) kms.UNIQUE else ""),
+        n(R.GET_UNIQUE) => unique(as(uapi.Unique, k), if (f.opener.unique) unique_name else ""),
         n(R.GET_MAGIC) => getMagic(f, as(uapi.Auth, k)),
         n(R.AUTH_MAGIC) => authMagic(as(uapi.Auth, k).magic),
         n(R.GET_CAP) => blk: {
@@ -710,7 +1105,7 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
         },
         n(R.SET_VERSION) => blk: {
             var named = false;
-            const e = kms.setVersion(as(uapi.SetVersion, k), &named);
+            const e = kms.setVersionOf(as(uapi.SetVersion, k), &named, driver);
             // The caller's master is named, in every file of it.
             if (named) for (files.items) |o| {
                 if (o.opener.group == f.opener.group) o.opener.unique = true;
@@ -737,17 +1132,17 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
         n(R.MODE_CURSOR2) => cursor(as(uapi.Cursor2, k).flags, as(uapi.Cursor2, k).crtc_id),
         n(R.MODE_GETGAMMA) => blk: {
             const v = as(uapi.CrtcLut, k);
-            if (!findCrtc(v.crtc_id)) break :blk .NOENT;
+            if (findCrtc(v.crtc_id) == null) break :blk .NOENT;
             break :blk if (v.gamma_size != 0) .INVAL else null;
         },
-        n(R.MODE_SETGAMMA) => if (!findCrtc(as(uapi.CrtcLut, k).crtc_id)) .NOENT else .NOSYS,
+        n(R.MODE_SETGAMMA) => if (findCrtc(as(uapi.CrtcLut, k).crtc_id) == null) .NOENT else .NOSYS,
         n(R.MODE_GETENCODER) => blk: {
             const v = as(uapi.GetEncoder, k);
-            if (v.encoder_id != kms.ID.ENCODER) break :blk .NOENT;
-            v.crtc_id = if (state.conn_crtc) kms.ID.CRTC else 0;
-            v.encoder_type = uapi.ENCODER_NONE;
-            v.possible_crtcs = 1;
-            v.possible_clones = 1;
+            const h = headOf(v.encoder_id, uapi.OBJECT.ENCODER) orelse break :blk .NOENT;
+            v.crtc_id = if (states[h].conn_crtc) kms.crtcId(h) else 0;
+            v.encoder_type = if (backend == .virtio) uapi.ENCODER_VIRTUAL else uapi.ENCODER_NONE;
+            v.possible_crtcs = @as(u32, 1) << @intCast(h);
+            v.possible_clones = @as(u32, 1) << @intCast(h);
             break :blk null;
         },
         n(R.MODE_GETCONNECTOR) => getConnector(f, as(uapi.GetConnector, k)),
@@ -764,7 +1159,7 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
             const v = as(uapi.ObjGetProperties, k);
             const t = typeOf(v.obj_id) orelse break :blk .NOENT;
             if (!kms.typeMatches(v.obj_type, t)) break :blk .NOENT;
-            break :blk properties(f, t, v.props_ptr, v.prop_values_ptr, &v.count_props);
+            break :blk properties(f, t, anyHead(v.obj_id), v.props_ptr, v.prop_values_ptr, &v.count_props);
         },
         n(R.MODE_GETPROPBLOB) => blk: {
             const v = as(uapi.GetBlob, k);
@@ -821,17 +1216,19 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
             const v = as(uapi.GetPlaneRes, k);
             // Only overlay planes for a file that has not asked for the
             // others: this device has none.
-            const count: u32 = if (f.caps.universal_planes) 1 else 0;
-            if (count != 0 and v.count_planes >= 1) if (put(u32, v.plane_id_ptr, 0, kms.ID.PLANE)) |e| break :blk e;
+            const count: u32 = if (f.caps.universal_planes) heads else 0;
+            if (v.count_planes >= count) for (0..count) |h| {
+                if (put(u32, v.plane_id_ptr, h, kms.planeId(h))) |e| break :blk e;
+            };
             v.count_planes = count;
             break :blk null;
         },
         n(R.MODE_GETPLANE) => blk: {
             const v = as(uapi.GetPlane, k);
-            if (v.plane_id != kms.ID.PLANE) break :blk .NOENT;
-            v.crtc_id = if (state.plane_crtc) kms.ID.CRTC else 0;
-            v.fb_id = state.fb;
-            v.possible_crtcs = 1;
+            const h = headOf(v.plane_id, uapi.OBJECT.PLANE) orelse break :blk .NOENT;
+            v.crtc_id = if (states[h].plane_crtc) kms.crtcId(h) else 0;
+            v.fb_id = states[h].fb;
+            v.possible_crtcs = @as(u32, 1) << @intCast(h);
             v.gamma_size = 0;
             if (v.count_format_types >= kms.plane_formats.len) {
                 uaccess.copyToUser(v.format_type_ptr, std.mem.sliceAsBytes(&kms.plane_formats)) catch break :blk .FAULT;
@@ -902,12 +1299,12 @@ fn copyField(text: []const u8, len: *u64, ptr: u64) ?E {
 }
 
 fn version(v: *uapi.Version) ?E {
-    v.version_major = kms.DRIVER_MAJOR;
-    v.version_minor = kms.DRIVER_MINOR;
-    v.version_patchlevel = 0;
-    if (copyField(kms.DRIVER_NAME, &v.name_len, v.name)) |e| return e;
-    if (copyField(kms.DRIVER_DATE, &v.date_len, v.date)) |e| return e;
-    return copyField(kms.DRIVER_DESC, &v.desc_len, v.desc);
+    v.version_major = driver.major;
+    v.version_minor = driver.minor;
+    v.version_patchlevel = driver.patchlevel;
+    if (copyField(driver.name, &v.name_len, v.name)) |e| return e;
+    if (copyField(driver.date, &v.date_len, v.date)) |e| return e;
+    return copyField(driver.desc, &v.desc_len, v.desc);
 }
 
 /// `drm_getunique`: the name the caller's master was given, empty until
@@ -957,21 +1354,24 @@ fn resources(f: *File, v: *uapi.CardRes) ?E {
         count += 1;
     }
     v.count_fbs = count;
-    v.min_width = kms.minWidth(screen);
-    v.max_width = kms.maxWidth(screen);
-    v.min_height = kms.minHeight(screen);
-    v.max_height = kms.maxHeight(screen);
-    if (v.count_crtcs >= 1) if (put(u32, v.crtc_id_ptr, 0, kms.ID.CRTC)) |e| return e;
-    v.count_crtcs = 1;
-    if (v.count_encoders >= 1) if (put(u32, v.encoder_id_ptr, 0, kms.ID.ENCODER)) |e| return e;
-    v.count_encoders = 1;
-    if (v.count_connectors >= 1) if (put(u32, v.connector_id_ptr, 0, kms.ID.CONNECTOR)) |e| return e;
-    v.count_connectors = 1;
+    const s = screenOf(0);
+    v.min_width = kms.minWidth(s);
+    v.max_width = kms.maxWidth(s);
+    v.min_height = kms.minHeight(s);
+    v.max_height = kms.maxHeight(s);
+    // Each list is copied only if all of it fits (`drm_mode_getresources`).
+    if (v.count_crtcs >= heads) for (0..heads) |h| if (put(u32, v.crtc_id_ptr, h, kms.crtcId(h))) |e| return e;
+    v.count_crtcs = heads;
+    if (v.count_encoders >= heads) for (0..heads) |h| if (put(u32, v.encoder_id_ptr, h, kms.encoderId(h))) |e| return e;
+    v.count_encoders = heads;
+    if (v.count_connectors >= heads) for (0..heads) |h| if (put(u32, v.connector_id_ptr, h, kms.connectorId(h))) |e| return e;
+    v.count_connectors = heads;
     return null;
 }
 
 fn getCrtc(f: *File, v: *uapi.Crtc) ?E {
-    if (!findCrtc(v.crtc_id)) return .NOENT;
+    const h = findCrtc(v.crtc_id) orelse return .NOENT;
+    const state = &states[h];
     v.gamma_size = 0;
     v.fb_id = state.fb;
     v.x = state.src_x >> 16;
@@ -989,7 +1389,8 @@ fn getCrtc(f: *File, v: *uapi.Crtc) ?E {
 /// A commit, with what the call itself checks before it.
 fn setCrtc(f: *File, v: *uapi.Crtc) ?E {
     if (v.x & 0xffff0000 != 0 or v.y & 0xffff0000 != 0) return .RANGE;
-    if (!findCrtc(v.crtc_id)) return .NOENT;
+    const h = findCrtc(v.crtc_id) orelse return .NOENT;
+    const state = &states[h];
     var fb: ?*Fb = null;
     const on = v.mode_valid != 0;
     if (on) {
@@ -1001,13 +1402,16 @@ fn setCrtc(f: *File, v: *uapi.Crtc) ?E {
     }
     if (v.count_connectors == 0 and on) return .INVAL;
     if (v.count_connectors > 0 and !on) return .INVAL;
-    if (v.count_connectors > 1) return .INVAL; // more than the device has
+    // Each CRTC has its one connector: more is more than it can drive.
+    if (v.count_connectors > 1) return .INVAL;
     if (v.count_connectors == 1) {
         var id: u32 = 0;
         uaccess.copyFromUser(std.mem.asBytes(&id), v.set_connectors_ptr) catch return .FAULT;
-        if (id != kms.ID.CONNECTOR) return .NOENT;
+        const ch = headOf(id, uapi.OBJECT.CONNECTOR) orelse return .NOENT;
+        // Another output's connector: its encoder cannot reach this CRTC.
+        if (ch != h) return .INVAL;
     }
-    var c = kms.Commit.init(&state);
+    var c = kms.Commit.init(state);
     var made: ?*Blob = null;
     if (on) {
         // The mode as a blob, for `MODE_ID` to name: the one there is,
@@ -1033,43 +1437,64 @@ fn cursor(flags: u32, crtc_id: u32) ?E {
     const BO = 1;
     const MOVE = 2;
     if (flags == 0 or flags & ~@as(u32, BO | MOVE) != 0) return .INVAL;
-    if (!findCrtc(crtc_id)) return .NOENT;
+    if (findCrtc(crtc_id) == null) return .NOENT;
     if (flags & BO != 0) return .NXIO;
     return .FAULT; // a move without a cursor to move, as Linux answers it
 }
 
+/// `GETCONNECTOR` (`drm_mode_getconnector`): `simpledrm`'s one connector
+/// with its one mode, or a virtio-gpu's of output `h`: of type
+/// `Virtual`, connected while the host shows the output, with its modes
+/// then (`outputsChanged`) and none while not.
 fn getConnector(f: *File, v: *uapi.GetConnector) ?E {
-    if (v.connector_id != kms.ID.CONNECTOR) return .NOENT;
-    if (v.count_encoders >= 1) if (put(u32, v.encoders_ptr, 0, kms.ID.ENCODER)) |e| return e;
+    const h = headOf(v.connector_id, uapi.OBJECT.CONNECTOR) orelse return .NOENT;
+    if (v.count_encoders >= 1) if (put(u32, v.encoders_ptr, 0, kms.encoderId(h))) |e| return e;
     v.count_encoders = 1;
-    v.connector_type = kms.CONNECTOR_TYPE;
-    v.connector_type_id = kms.CONNECTOR_TYPE_ID;
-    v.mm_width = kms.millimetres(screen.width);
-    v.mm_height = kms.millimetres(screen.height);
     v.subpixel = 0; // `SubPixelUnknown`
-    v.connection = uapi.CONNECTED;
-    if (v.count_modes >= 1) {
-        var m = kms.mode(screen);
-        if (!f.caps.aspect_ratio) m.flags &= ~uapi.MODE_FLAG.PIC_AR_MASK;
-        uaccess.copyToUser(v.modes_ptr, std.mem.asBytes(&m)) catch return .FAULT;
+    if (backend == .firmware) {
+        v.connector_type = kms.CONNECTOR_TYPE;
+        v.connector_type_id = kms.CONNECTOR_TYPE_ID;
+        v.mm_width = kms.millimetres(screen.width);
+        v.mm_height = kms.millimetres(screen.height);
+        v.connection = uapi.CONNECTED;
+        if (v.count_modes >= 1) {
+            var m = kms.mode(screen);
+            if (!f.caps.aspect_ratio) m.flags &= ~uapi.MODE_FLAG.PIC_AR_MASK;
+            uaccess.copyToUser(v.modes_ptr, std.mem.asBytes(&m)) catch return .FAULT;
+        }
+        v.count_modes = 1;
+    } else {
+        const o = &outputs[h];
+        v.connector_type = uapi.CONNECTOR_VIRTUAL;
+        v.connector_type_id = h + 1;
+        v.connection = if (o.connected) uapi.CONNECTED else uapi.DISCONNECTED;
+        const list: []const uapi.ModeInfo = if (o.connected) o.modes else &.{};
+        v.mm_width = if (o.connected) o.mm_width else 0;
+        v.mm_height = if (o.connected) o.mm_height else 0;
+        // All of them, or none if they do not all fit.
+        if (v.count_modes >= list.len) for (list, 0..) |mode, i| {
+            var m = mode;
+            if (!f.caps.aspect_ratio) m.flags &= ~uapi.MODE_FLAG.PIC_AR_MASK;
+            if (put(uapi.ModeInfo, v.modes_ptr, i, m)) |e| return e;
+        };
+        v.count_modes = @intCast(list.len);
     }
-    v.count_modes = 1;
-    v.encoder_id = if (state.conn_crtc) kms.ID.ENCODER else 0;
-    return properties(f, uapi.OBJECT.CONNECTOR, v.props_ptr, v.prop_values_ptr, &v.count_props);
+    v.encoder_id = if (states[h].conn_crtc) kms.encoderId(h) else 0;
+    return properties(f, uapi.OBJECT.CONNECTOR, h, v.props_ptr, v.prop_values_ptr, &v.count_props);
 }
 
-/// The properties of the object of type `t` that `f` is shown (the
-/// atomic ones only if it asked for atomic commits) and their values, as
-/// many as `count` has room for; `count` then says how many there are.
-/// `EINVAL` for an object that has none.
-fn properties(f: *const File, t: u32, ids_ptr: u64, values_ptr: u64, count: *u32) ?E {
+/// The properties of the object of type `t` of output `h` that `f` is
+/// shown (the atomic ones only if it asked for atomic commits) and their
+/// values, as many as `count` has room for; `count` then says how many
+/// there are. `EINVAL` for an object that has none.
+fn properties(f: *const File, t: u32, h: u8, ids_ptr: u64, values_ptr: u64, count: *u32) ?E {
     const list = kms.propsOf(t) orelse return .INVAL;
     var n: u32 = 0;
     for (list) |prop| {
         if (!kms.listed(prop, f.caps.atomic != 0)) continue;
         if (n < count.*) {
             if (put(u32, ids_ptr, n, prop)) |e| return e;
-            if (put(u64, values_ptr, n, kms.propValue(&state, t, prop))) |e| return e;
+            if (put(u64, values_ptr, n, kms.propValue(&states[h], t, prop))) |e| return e;
         }
         n += 1;
     }
@@ -1110,7 +1535,8 @@ fn setProperty(obj: u32, obj_type: u32, prop_id: u32, value: u64) ?E {
     const t = typeOf(obj) orelse return .NOENT;
     if (!kms.typeMatches(obj_type, t)) return .NOENT;
     if (!kms.hasProp(t, prop_id)) return .INVAL;
-    var c = kms.Commit.init(&state);
+    const state = &states[anyHead(obj)];
+    var c = kms.Commit.init(state);
     if (prop_id != kms.ID.PROP_DPMS) {
         if (c.set(t, prop_id, value, Objects{})) |e| return e;
         return commit(&c, false);
@@ -1118,7 +1544,7 @@ fn setProperty(obj: u32, obj_type: u32, prop_id: u32, value: u64) ?E {
     const before = state.dpms;
     state.dpms = if (value == uapi.DPMS.ON) uapi.DPMS.ON else uapi.DPMS.OFF;
     if (!state.conn_crtc) return null;
-    c = kms.Commit.init(&state);
+    c = kms.Commit.init(state);
     c.setActive(state.dpms == uapi.DPMS.ON);
     if (commit(&c, false)) |e| {
         state.dpms = before;
@@ -1147,14 +1573,20 @@ fn atomic(f: *File, v: *uapi.Atomic) ?E {
     const event = v.flags & uapi.PAGE_FLIP.EVENT != 0;
     if (test_only and event) return .INVAL;
 
-    var c = kms.Commit.init(&state);
-    c.allow_modeset = v.flags & A.ALLOW_MODESET != 0;
+    // A commit for each output; the objects it names say whose.
+    const cs = heap.allocator.alloc(kms.Commit, heads) catch return .NOMEM;
+    defer heap.allocator.free(cs);
+    for (cs, 0..) |*c, h| {
+        c.* = kms.Commit.init(&states[h]);
+        c.allow_modeset = v.flags & A.ALLOW_MODESET != 0;
+    }
     var at: u64 = 0; // how many properties have been read
     for (0..v.count_objs) |i| {
         var obj: u32 = 0;
         uaccess.copyFromUser(std.mem.asBytes(&obj), v.objs_ptr + i * 4) catch return .FAULT;
         const t = typeOf(obj) orelse return .NOENT;
         if (kms.propsOf(t) == null) return .NOENT;
+        const c = &cs[anyHead(obj)];
         var count: u32 = 0;
         uaccess.copyFromUser(std.mem.asBytes(&count), v.count_props_ptr + i * 4) catch return .FAULT;
         for (0..count) |_| {
@@ -1167,14 +1599,26 @@ fn atomic(f: *File, v: *uapi.Atomic) ?E {
             at += 1;
         }
     }
-    // `prepare_signaling`: the event is the CRTC's.
+    // `prepare_signaling`: an event for each CRTC in the commit.
+    var crtcs: usize = 0;
+    for (cs) |*c| crtcs += @intFromBool(c.crtc);
     if (event) {
-        if (!c.crtc) return .INVAL;
-        if (!eventRoom(f)) return .NOMEM;
-        c.event = true;
+        if (crtcs == 0) return .INVAL;
+        if (!eventRoomFor(f, crtcs)) return .NOMEM;
+        for (cs) |*c| c.event = c.crtc;
     }
-    if (commit(&c, test_only)) |e| return e;
-    if (event) sendEvent(f, kms.flipEvent(v.user_data, kms.ID.CRTC, clock.nanos()));
+    // All checked before any is put in place: all or nothing.
+    for (cs) |*c| {
+        if (!c.plane and !c.crtc and !c.connector) continue;
+        if (c.check(screenOf(c.new.head), Objects{})) |e| return e;
+    }
+    if (test_only) return null;
+    for (cs) |*c| {
+        if (c.plane or c.crtc or c.connector) apply(c);
+    }
+    if (event) for (cs, 0..) |*c, h| {
+        if (c.crtc) sendEvent(f, kms.flipEvent(v.user_data, kms.crtcId(h), clock.nanos()));
+    };
     return null;
 }
 
@@ -1231,9 +1675,11 @@ fn getFb2(f: *File, v: *uapi.FbCmd2) ?E {
 /// `ADDFB2` (and `ADDFB` through it): a framebuffer of `f`'s, of the
 /// buffer of its handle.
 fn addFb(f: *File, cmd: *uapi.FbCmd2) ?E {
-    if (kms.checkFb(cmd, screen)) |e| return e;
+    if (kms.checkFb(cmd, screenOf(0))) |e| return e;
     const g = gemOf(f, cmd.handles[0]) orelse return .NOENT;
     if (!kms.bufferHolds(cmd, g.size)) return .INVAL;
+    // A virtio-gpu shows the buffer's resource itself.
+    if (backend == .virtio and !fbOnResource(cmd, g)) return .INVAL;
     const fb = heap.allocator.create(Fb) catch return .NOMEM;
     fb.* = .{
         .id = freeId() catch {
@@ -1265,7 +1711,8 @@ fn addFb(f: *File, cmd: *uapi.FbCmd2) ?E {
 /// `EINVAL` for a CRTC that is not active.
 fn pageFlip(f: *File, v: *uapi.CrtcPageFlip) ?E {
     if (kms.checkFlip(v.flags, v.reserved)) |e| return e;
-    if (!findCrtc(v.crtc_id)) return .NOENT;
+    const h = findCrtc(v.crtc_id) orelse return .NOENT;
+    const state = &states[h];
     const shown = fbById(state.fb) orelse return .BUSY;
     const fb = fbById(v.fb_id) orelse return .NOENT;
     if (kms.checkSrc(state.src_x, state.src_y, state.src_w, state.src_h, fb.width, fb.height)) |e| return e;
@@ -1273,19 +1720,24 @@ fn pageFlip(f: *File, v: *uapi.CrtcPageFlip) ?E {
     const event = v.flags & uapi.PAGE_FLIP.EVENT != 0;
     // Room for the event first: no flip without it.
     if (event and !eventRoom(f)) return .NOMEM;
-    var c = kms.Commit.init(&state);
+    var c = kms.Commit.init(state);
     if (c.pageFlip(fb.id, event)) |e| return e;
     if (commit(&c, false)) |e| return e;
-    if (event) sendEvent(f, kms.flipEvent(v.user_data, kms.ID.CRTC, clock.nanos()));
+    if (event) sendEvent(f, kms.flipEvent(v.user_data, kms.crtcId(h), clock.nanos()));
     return null;
 }
 
 /// Whether `f` has room for another event. Under `lock`, which every
 /// event is sent under: the room stays.
 fn eventRoom(f: *File) bool {
+    return eventRoomFor(f, 1);
+}
+
+/// Whether `f` has room for `n` more events.
+fn eventRoomFor(f: *File, n: usize) bool {
     const held = f.ev_lock.acquire();
     defer f.ev_lock.release(held);
-    return f.events.count < f.events.ring.len;
+    return f.events.count + n <= f.events.ring.len;
 }
 
 fn sendEvent(f: *File, e: uapi.EventVblank) void {
@@ -1318,9 +1770,14 @@ fn dirtyFb(v: *uapi.FbDirtyCmd) ?E {
         uaccess.copyFromUser(std.mem.asBytes(&clip), v.clips_ptr + i * step * @sizeOf(uapi.ClipRect)) catch return .FAULT;
         r.* = .{ .x1 = clip.x1, .y1 = clip.y1, .x2 = clip.x2, .y2 = clip.y2 };
     }
-    var c = kms.Commit.init(&state);
-    if (state.fb == fb.id) c.dirty(if (rects.len != 0) std.mem.sliceAsBytes(rects) else null);
-    return commit(&c, false);
+    // Each plane that shows it.
+    for (states[0..heads]) |*s| {
+        if (s.fb != fb.id) continue;
+        var c = kms.Commit.init(s);
+        c.dirty(if (rects.len != 0) std.mem.sliceAsBytes(rects) else null);
+        if (commit(&c, false)) |e| return e;
+    }
+    return null;
 }
 
 fn createDumb(f: *File, v: *uapi.CreateDumb) ?E {
@@ -1331,13 +1788,23 @@ fn createDumb(f: *File, v: *uapi.CreateDumb) ?E {
     v.handle = 0;
     v.pitch = 0;
     v.size = 0;
+    // Linux's virtio-gpu makes dumb buffers of 32 bits a pixel alone.
+    if (backend == .virtio and v.bpp != 32) return .INVAL;
     const mem = memfd.createAnonymous(d.size) catch return .NOMEM;
     const g = heap.allocator.create(Gem) catch {
         memfd.release(mem);
         return .NOMEM;
     };
     g.* = .{ .mem = mem, .size = d.size, .offset = next_offset, .refs = 0 };
+    // On a virtio-gpu each dumb buffer is a resource of the device's, as
+    // Linux's `virtio_gpu_mode_dumb_create` makes it.
+    if (backend == .virtio and !makeResource(g, v.width, v.height)) {
+        memfd.release(mem);
+        heap.allocator.destroy(g);
+        return .NOMEM;
+    }
     gems.append(heap.allocator, g) catch {
+        dropResource(g);
         memfd.release(mem);
         heap.allocator.destroy(g);
         return .NOMEM;
@@ -1359,15 +1826,16 @@ fn createDumb(f: *File, v: *uapi.CreateDumb) ?E {
 /// a commit of the plane, so only the whole screen, unscaled, on a CRTC
 /// that is enabled, and turned off only when the CRTC is.
 fn setPlane(v: *uapi.SetPlane) ?E {
-    if (v.plane_id != kms.ID.PLANE) return .NOENT;
-    var c = kms.Commit.init(&state);
+    const h = headOf(v.plane_id, uapi.OBJECT.PLANE) orelse return .NOENT;
+    var c = kms.Commit.init(&states[h]);
     if (v.fb_id == 0) {
         c.disablePlane(true);
         return commit(&c, false);
     }
     const fb = fbById(v.fb_id) orelse return .NOENT;
-    if (!findCrtc(v.crtc_id)) return .NOENT;
-    // `__setplane_check`.
+    const ch = findCrtc(v.crtc_id) orelse return .NOENT;
+    // `__setplane_check`: a plane only on its own output's CRTC.
+    if (ch != h) return .INVAL;
     if (!kms.planeTakes(fb.format, uapi.FORMAT_MOD_LINEAR)) return .INVAL;
     if (kms.checkCrtcCoords(v.crtc_x, v.crtc_y, v.crtc_w, v.crtc_h)) |e| return e;
     if (kms.checkSrc(v.src_x, v.src_y, v.src_w, v.src_h, fb.width, fb.height)) |e| return e;

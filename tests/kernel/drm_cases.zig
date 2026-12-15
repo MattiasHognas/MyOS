@@ -10,6 +10,7 @@ const console = kernel_root.kernel.console;
 const cpu = kernel_root.arch.x86_64.cpu;
 const arch_syscall = kernel_root.arch.x86_64.syscall;
 const abi = kernel_root.abi;
+const helpers = @import("helpers.zig");
 
 const SYS_SCREEN = abi.Sys.PRIVATE_BASE + 0x120;
 var before: ?arch_syscall.Handler = null;
@@ -46,6 +47,13 @@ fn screenHook(f: *arch_syscall.Frame) void {
         },
         5 => rowHash(@truncate(f.rsi)),
         6 => screenHash(),
+        // virtio-gpu's outputs: 8 the pixel of output (second) at
+        // (third's low half, its high half) of the picture it was last
+        // given; 9 that picture's size, width in the low half (0: it
+        // shows none); 10 how many hotplug events the card has sent.
+        8 => drm.outputPixel(@truncate(f.rsi), @truncate(f.rdx), @truncate(f.rdx >> 32)),
+        9 => drm.outputSize(@truncate(f.rsi)),
+        10 => @atomicLoad(u64, &drm.hotplugs, .acquire),
         7 => {
             kernel_root.firmware.power.hold_before_exit = true;
             kernel_root.kernel.debug.panic.panicFmt("forced while DRM shows a picture: {d} DRM files open", .{drm.counts().files});
@@ -131,5 +139,34 @@ pub fn leftBehind() u32 {
     if (drm.isShowing()) return 4;
     if (!console.isOnScreen()) return 5;
     if (@atomicLoad(u64, &asked, .monotonic) < 100) return 6;
+    return 0;
+}
+
+/// The display through virtio-gpu (`/test/drm_virtio`), on a machine
+/// with one of two outputs (the `virtio_gpu` scenario, whose host
+/// resizes the outputs when the program asks: `tools/vnc-resize`).
+/// Skipped on a machine without one. 0, or the number of the first
+/// check that failed (100 and on: the program's).
+pub fn virtioGpu() u32 {
+    if (!kernel_root.drivers.virtio_gpu.isPresent()) {
+        kernel_root.print("  skipped: no virtio-gpu\n", .{});
+        return 0;
+    }
+    setScreenCall(true);
+    defer setScreenCall(false);
+    const code = helpers.runProgram("/test/drm_virtio") orelse return 1;
+    if (code != 0) return @intCast(100 + code);
+    const c = drm.counts();
+    if (c.files != 0 or c.gems != 0 or c.fbs != 0 or c.blobs != 0) return 2;
+    // Nothing shown once the program has gone: its framebuffers went
+    // with it, and the outputs are off.
+    for (0..2) |h| {
+        if (drm.outputSize(@intCast(h)) != 0) return 3;
+    }
+    if (kernel_root.drivers.virtio_gpu.errors != 0) return 4;
+    // Each of its dumb buffers was a resource of the device's, and none
+    // is left.
+    if (kernel_root.drivers.virtio_gpu.resources != 0) return 5;
+    if (kernel_root.drivers.virtio_gpu.resources_made < 6) return 6;
     return 0;
 }

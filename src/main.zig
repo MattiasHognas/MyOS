@@ -58,6 +58,7 @@ pub const drivers = struct {
     pub const msi = @import("drivers/msi.zig");
     pub const hid = @import("drivers/hid.zig");
     pub const virtio_input = @import("drivers/virtio_input.zig");
+    pub const virtio_gpu = @import("drivers/virtio_gpu.zig");
     pub const ps2_mouse = @import("drivers/ps2_mouse.zig");
 };
 
@@ -664,6 +665,7 @@ noinline fn initRest() void {
     pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
     pci.register(.{ .match = drivers.virtio_net.MATCH, .probe = drivers.virtio_net.probe });
     pci.register(.{ .match = drivers.virtio_input.MATCH, .probe = drivers.virtio_input.probe });
+    pci.register(.{ .match = drivers.virtio_gpu.MATCH, .probe = drivers.virtio_gpu.probe });
     // The e1000e is a binary of its own: the loader reads it from the
     // initrd, maps and relocates it into the driver window, and the PCI core
     // binds it through the trampoline above. A machine without that card

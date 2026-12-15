@@ -808,8 +808,12 @@ dumb buffers, the firmware framebuffer as `simpledrm` (mapped
 write-combining,
 [decisions](decisions.md#linuxs-pat-the-framebuffer-write-combining-and-a-console-that-does-not-read-the-screen)),
 what a framebuffer shows copied into the screen as `simpledrm`'s shadow
-plane does, and panics drawn over it. Not there: `dma-buf` export,
-virtio-gpu, and the devices given by a profile.
+plane does, and panics drawn over it; PRIME (`dma-buf` export and
+import of dumb buffers); virtio-gpu's 2D side, its outputs, their
+modes from EDID and the hotplug event when the host changes them, each
+dumb buffer a resource of the device's shown with no copy, as Linux's
+driver shows it. Not there: virtio-gpu's 3D side,
+and the devices given by a profile.
 
 ### Input: evdev, virtio-input
 
@@ -839,7 +843,7 @@ over virtio (amdgpu: virglrenderer 1.1, Mesa 25 in the guest).
 Collabora's 2025 review: synchronization between guest and host is where
 the cost and instability still are.
 
-*For MyOS:* **adopt**, as a target (no virtio-gpu driver today): the
+*For MyOS:* **adopt**, as a target (virtio-gpu's 2D side is there, not its 3D side): the
 most acceleration for the least kernel code, where MyOS runs. Before it,
 Mesa's CPU renderers (llvmpipe for OpenGL 4.5, lavapipe for Vulkan),
 which need nothing of the kernel and were Redox's and Haiku's first

@@ -528,7 +528,9 @@ pub const OBJECT = struct {
 };
 
 pub const CONNECTOR_UNKNOWN = 0;
+pub const CONNECTOR_VIRTUAL = 15;
 pub const ENCODER_NONE = 0;
+pub const ENCODER_VIRTUAL = 5;
 pub const CONNECTED = 1;
 pub const DISCONNECTED = 2;
 

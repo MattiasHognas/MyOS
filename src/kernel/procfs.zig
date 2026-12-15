@@ -392,14 +392,8 @@ pub fn ueventDevice(file: File, arg: u8, buf: []u8) ?struct { devpath: []const u
             return .{ .devpath = devpath, .subsystem = "input" };
         },
         .drm_sys => {
-            const kms = @import("drm/kms.zig");
-            const which = std.enums.fromInt(kms.SysFile, arg) orelse return null;
-            return switch (which) {
-                .card_uevent => .{ .devpath = kms.DEVPATH_CARD, .subsystem = "drm" },
-                .connector_uevent => .{ .devpath = kms.DEVPATH_CONNECTOR, .subsystem = "drm" },
-                .platform_uevent => .{ .devpath = kms.DEVPATH_PLATFORM, .subsystem = "platform" },
-                else => null,
-            };
+            const d = @import("drm/drm.zig").ueventDevice(arg) orelse return null;
+            return .{ .devpath = d.devpath, .subsystem = d.subsystem };
         },
         else => return null,
     }
