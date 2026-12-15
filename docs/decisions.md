@@ -1696,11 +1696,14 @@ which drivers the machine has.
 
 ### Every driver is to be a process
 
-Decided 2026-12-14; a target, and not built. Today every driver runs
-in ring 0: most are compiled into the kernel, and the e1000e is a
-binary of its own that is loaded into it
-([below](#a-driver-can-be-a-binary-of-its-own)). Before, only drivers
-for real GPUs were to be processes.
+Decided 2026-12-14; a target. Every driver of the machine's own devices
+still runs in ring 0: most are compiled into the kernel, and the
+e1000e is a binary of its own that is loaded into it
+([below](#a-driver-can-be-a-binary-of-its-own)). What a driver in a
+process needs is there
+([below](#a-device-is-handed-to-a-process-through-its-node)), and so
+far drives a test device. Before, only drivers for real GPUs were to be
+processes.
 
 A driver is the code of a kernel most likely to be wrong and the
 largest part of Linux, where a fault in any of them is a fault of the
@@ -1720,6 +1723,76 @@ the port the kernel's own messages go to) is named with its reason.
 Chosen over new drivers only as processes with the existing ones left
 in the kernel (the smaller change, which keeps today's speed on the
 disk and the network), and over deciding driver by driver.
+
+### A device is handed to a process through its node
+
+Decided 2026-12-15 (`kernel/pcidev.zig`, `drivers/iommu.zig`,
+`drivers/pcidev_uapi.zig`, `drivers/driver_proc.zig`), after reading
+what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
+([research](research.md#what-others-do-sel4-fuchsia-minix-3-vfio-and-uio-redox-sud)).
+
+- **A device file, not system calls of its own.** Each device that can
+  be handed out has a node, `/dev/bus/pci/<address>`, and opening it
+  claims the device for the open file: the descriptor is the right to
+  the device. So what every descriptor has comes with it: a profile or a
+  view can give a program the node or not, a right can be taken off
+  the descriptor, it can be passed to another process, `poll` and
+  `epoll` wait on it, and its end (a `close`, the process's end) is
+  where the device is taken back. The calls on it are `mmap`, `read` and
+  MyOS's own `ioctl` requests, under a type byte no Linux device uses;
+  the node's major is one Linux keeps for local use (240). New system
+  calls would have needed a handle of their own for all of that, and
+  their numbers outside Linux's range besides.
+- **Which devices.** Those no driver in the kernel took, that are no
+  bridge and no display (the kernel draws on the firmware's framebuffer
+  in its BAR), and that an IOMMU covers: a device whose DMA cannot be
+  held is never handed out. The node is root's 0600, and opening it
+  needs `CAP_SYS_RAWIO` too.
+- **Registers, I/O ports.** BARs are mapped by offset, uncached, as a
+  region of their own kind that a child of `fork` does not get; the
+  pages of the MSI-X table never are. I/O ports are a call each.
+  Configuration space is read only: its BARs, MSI and command register
+  are the kernel's.
+- **Interrupts as events.** MSI or MSI-X entry 0 on a vector of the
+  kernel's, whose handler counts the interrupt for the claim, ends the
+  requests of the readers waiting on the completion core's queue and
+  tells its pollers. `read` gives the count since the last, as uio's.
+  The legacy line is not handed out: it is shared and level-triggered.
+- **DMA.** Memory for DMA is the kernel's: a memory object whose pages
+  are made at once, mapped in the device's IOMMU domain at bus
+  addresses the kernel gives out, a page left unmapped after each, and
+  mapped by the process by an offset. The process never chooses a bus
+  address and never learns a physical one. Up to 8 MiB a device, as
+  Linux's default `RLIMIT_MEMLOCK`.
+- **The IOMMU.** Intel's VT-d, in its legacy mode, its tables
+  invalidated through registers. Translation is turned on the first
+  time a device is handed out; until then nothing changes. A device
+  handed out is a domain of its own; every other device is passed
+  through untranslated (Linux's `iommu=pt`): the drivers in the kernel
+  are not confined by it today. Interrupts are not remapped, so a
+  handed-out device can still write an interrupt message of its own;
+  that is why the node also needs `CAP_SYS_RAWIO`. A fault is logged and
+  counted for its device, which the claim can read.
+- **When the driver dies.** The claim is held by the open file and by
+  each mapping of the registers; when the last goes, a killed process's
+  too, the device is stopped (MSI and MSI-X, bus mastering and decoding
+  off), its domain taken down, its DMA memory freed, and its
+  configuration header written back as before the claim; then another
+  process can claim it. A function-level reset of the device is not
+  done yet, and starting the driver again is whoever started it.
+- **The interface.** A driver written against the driver interface
+  (`drivers/driver.zig`) runs on these calls unchanged
+  (`drivers/driver_proc.zig`): `pci_bar` gives the BAR's offset,
+  `alloc_page` the bus address, and `msix_setup`'s handler is run from
+  `wait_while`, the one place such a driver waits. One thread, one
+  device, no network device yet.
+
+Chosen over VFIO's groups and containers (one device is one domain
+here) and over letting the driver choose its bus addresses (Fuchsia's
+BTIs give them out too). Not done yet: interrupt remapping, PCIe's
+access control services against DMA from one device into another's
+registers, AMD's IOMMU, a reset of the function, and the disk the
+system starts from driven by a process.
 
 ### One versioned interface is the only way a driver reaches the kernel
 

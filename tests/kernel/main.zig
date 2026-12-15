@@ -2631,6 +2631,50 @@ fn inodeNumbers() TestError!void {
     try check(code == 0);
 }
 
+/// A node of a PCI device that cannot be handed to a process
+/// (`/test/pcidev none`).
+fn pcidevNone() TestError!void {
+    const code = helpers.runProgramArgs("/test/pcidev", &.{ "/test/pcidev", "none" }, &.{}) orelse return error.Failed;
+    if (code != 0) report("/test/pcidev none failed check", code);
+    try check(code == 0);
+}
+
+/// The `userdriver` scenario's: QEMU's `edu` device behind VT-d, driven
+/// by `/test/pcidev` from ring 3 (what it checks is said there). Around
+/// it: the device's configuration header and MSI as they were before
+/// (the command register, the BARs, the interrupt line), the device not
+/// claimed after, its IOMMU domain given back, and the faults its DMA
+/// outside its memory made seen here too. Skipped where there is no such
+/// device (every other scenario).
+fn userDriver() TestError!void {
+    const pcidev = root.kernel.pcidev;
+    const pci = root.drivers.pci;
+    const slot = for (pcidev.all()) |*s| {
+        if (s.dev.vendor == 0x1234 and s.dev.device == 0x11e8) break s;
+    } else {
+        root.print("  skipped: no edu device behind an IOMMU\n", .{});
+        return;
+    };
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    var before: [16]u32 = undefined;
+    for (&before, 0..) |*w, i| w.* = pci.read32(slot.dev, @intCast(i * 4));
+    const msi_cap = root.drivers.msi.find(slot.dev) orelse return error.Failed;
+    const msi_before = pci.read16(slot.dev, msi_cap + 2);
+    const faults_before = slot.faults;
+    const domains_before = root.drivers.iommu.domainsInUse();
+    const path = slot.path[0..slot.path_len];
+    const code = helpers.runProgramArgs("/test/pcidev", &.{ "/test/pcidev", path }, &.{}) orelse return error.Failed;
+    if (code != 0) report("/test/pcidev failed check", code);
+    try check(code == 0);
+    try check(slot.claim == null);
+    try check(pci.read16(slot.dev, 0x04) == @as(u16, @truncate(before[1])));
+    for (before[2..], 2..) |w, i| try check(pci.read32(slot.dev, @intCast(i * 4)) == w);
+    try check(pci.read16(slot.dev, msi_cap + 2) == msi_before);
+    try check(slot.faults >= faults_before + 2);
+    try check(root.drivers.iommu.domainsInUse() == domains_before);
+}
+
 /// Devices as nodes of the tree (`/test/devnodes`): `/dev`'s nodes, a
 /// node opening the device of its number wherever it is made and
 /// whatever it is named, `mknod`'s rules, `/dev` mounted again.
@@ -5807,7 +5851,7 @@ noinline fn pickScenario() void {
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run and
         !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb") and
         !std.mem.eql(u8, scenario, "input") and
-        !std.mem.eql(u8, scenario, "e1000e"))
+        !std.mem.eql(u8, scenario, "e1000e") and !std.mem.eql(u8, scenario, "userdriver"))
         panicFmt("unknown test scenario '{s}'", .{scenario});
 }
 
@@ -6264,6 +6308,8 @@ fn runCases() noreturn {
         .{ .name = "directories, /proc/self, /dev/null, a growing descriptor table, scheduling calls (ring 3)", .func = filesAndProc },
         .{ .name = "every name of the tree: no two with one device and inode, a listing's numbers as stat's, a device a mount (ring 3)", .func = inodeNumbers },
         .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again, a disk written only when not in use (ring 3)", .func = deviceNodes },
+        .{ .name = "driver processes: a node of a device that cannot be handed out is ENXIO (ring 3)", .func = pcidevNone },
+        .{ .name = "driver processes: the edu device driven from ring 3, its interrupt, DMA, IOMMU faults, a killed driver (ring 3)", .func = userDriver },
         .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, the disks of /sys/block, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
         .{ .name = "a mount table for each view: two views mounting at one place see their own, EBUSY under a held directory, twenty in one view, the machine's unmounted in a view alone, a volume closed when its view ends, read-only, nodev, noexec and nosuid per mount, nothing left once the views end (ring 3)", .func = viewMounts },
         .{ .name = "mounts in a table of the caller's own: unshare -m and mount's calls, bwrap's whole sequence with a tmpfs as its base and both its pivot_roots, unshare -m and chroot, mount -t tmpfs with its options, clone with CLONE_NEWNS, seen by no other process; no mount, no memory and no held directory left once the processes end (ring 3)", .func = bindMounts },

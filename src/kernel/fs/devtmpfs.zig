@@ -8,7 +8,8 @@
 //! `stdin`, `stdout` and `stderr`, and a node for each block device and
 //! partition of the block layer's registry, and for one it adds later
 //! (`added`), and the input devices' event devices in `input`
-//! (`inputAdded`). Everything in it is root's, with the modes Linux's
+//! (`inputAdded`), and the PCI devices that can be handed to a process
+//! in `bus/pci` (`pcidev.zig`). Everything in it is root's, with the modes Linux's
 //! devtmpfs gives. Programs change it as any filesystem in memory:
 //! `mknod`, `unlink`, `rename`, `mkdir`, `symlink`, `chmod`, `chown`;
 //! regular files can be made too (not mapped shared: `/dev/shm` is the
@@ -36,6 +37,8 @@ const table = @import("../block/table.zig");
 const registry = @import("../block/registry.zig");
 const devnode = @import("../block/devnode.zig");
 const evdev = @import("../input/evdev.zig");
+const pcidev = @import("../pcidev.zig");
+const pcidev_uapi = @import("../../drivers/pcidev_uapi.zig");
 const blockfs = @import("blockfs.zig");
 
 /// The device number `stat` gives everything in it: the one `/dev` has
@@ -115,6 +118,7 @@ fn fill() void {
     var it = registry.iterator();
     while (it.next()) |d| devices.addBlock(&fs, d.name, @intCast(devnode.number(d))) catch {};
     for (0..evdev.deviceCount()) |i| devices.addInput(&fs, @intCast(i)) catch {};
+    for (pcidev.all()) |*s| devices.addPci(&fs, s.nodeName(), pcidev_uapi.minorOf(s.dev.bus, s.dev.dev, s.dev.func)) catch {};
     filled = true;
     registry.on_added = added;
     evdev.on_added = inputAdded;

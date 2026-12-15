@@ -27,6 +27,11 @@
 #          to the display (`display=video0`), so that what is addressed to
 #          it reaches them and the rest the PS/2 devices; /test/evdev reads
 #          each from its /dev/input/event<n>
+#   userdriver  a driver that runs as a process: QEMU's `edu` device
+#          behind Intel's IOMMU (`-device intel-iommu,intremap=on`, which
+#          wants `kernel-irqchip=split`), driven by /test/pcidev from ring
+#          3: its interrupt, its DMA, DMA outside its memory stopped by
+#          the IOMMU, the driver killed and the device taken back
 #   panic  fail a subsystem assertion; must print a symbolized backtrace
 #   panic_smp  panic on a machine with four CPUs that are all printing;
 #          the report must come out whole, with nothing after it
@@ -1312,6 +1317,13 @@ boot_scenario() {
                 -fw_cfg "name=opt/myos/cases,string=input devices")
             boot input
             ;;
+        # QEMU's edu device behind VT-d, the driver cases alone.
+        userdriver)
+            machine_opts="kernel-irqchip=split"
+            scenario_args+=(-device intel-iommu,intremap=on -device edu
+                -fw_cfg "name=opt/myos/cases,string=driver processes")
+            boot userdriver
+            ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         # Twice, the second time with the disk the first left: what the
         # first session put in /etc and /root is there after a restart.
@@ -1720,6 +1732,24 @@ run_scenario() {
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=2 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
+            ;;
+        userdriver)
+            # The units found, the device offered, translation turned on
+            # with the first claim, the two faults the driver provokes,
+            # the device taken back after the killed driver and after the
+            # last.
+            expect_status 1
+            expect_line '^info\(iommu\): VT-d at 0x[0-9a-f]+: (39|48)-bit bus addresses, [0-9]+ domains, pass-through'
+            expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(1234:11e8\) can be handed to a process$'
+            expect_line '^info\(iommu\): translation on: '
+            expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] writing 0x'
+            expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] reading 0xf000000: '
+            expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] taken back$'
+            expect_line '^MYOS_TEST_PASS$'
+            expect_line '^MYOS_TEST_SUMMARY passed=2 failed=0$'
+            if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
+            if grep -q '  skipped: no edu device' "$log"; then fail "the edu device was not offered"; fi
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             ;;
         usb)
             # The usb case alone: the controller, the devices, and the
@@ -3147,7 +3177,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e usb input userdriver panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

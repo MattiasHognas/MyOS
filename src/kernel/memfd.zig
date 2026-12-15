@@ -297,6 +297,18 @@ pub fn pageForMapping(o: *Object, offset: u64) FaultError!u64 {
     return page;
 }
 
+/// Every page of the object made now, zeroed, for a device to be told
+/// where they are (`pcidev.zig`): their physical addresses into `out`
+/// (as many as the object has pages). The object keeps them until it
+/// goes; nothing else takes a page from an object that is not truncated.
+/// False if memory ran out (the pages made so far stay the object's).
+pub fn makeAll(o: *Object, out: []u64) bool {
+    const held = o.lock.acquire();
+    defer o.lock.release(held);
+    for (out, 0..) |*phys, i| phys.* = pageAtLocked(o, i) orelse return false;
+    return true;
+}
+
 /// Whether a shared mapping that may write can be made: not with a seal
 /// against writing.
 pub fn mayMapWritable(o: *Object) bool {

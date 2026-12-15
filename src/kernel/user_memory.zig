@@ -89,6 +89,7 @@ const vfs = @import("vfs.zig");
 const vdso = @import("vdso.zig");
 const memfd = @import("memfd.zig");
 const shm = @import("shm.zig");
+const pcidev = @import("pcidev.zig");
 const filemap = @import("filemap.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
@@ -486,6 +487,19 @@ noinline fn sharedFault(p: *Process, region: *const vm_regions.Region, page: u64
     return false;
 }
 
+/// `faultLocked` for a page of a device's registers (`pcidev.zig`):
+/// uncached, and marked as no page of the process's own, so that
+/// unmapping it frees nothing. Past the registers' end: `PastEnd`.
+noinline fn deviceFault(p: *Process, region: *const vm_regions.Region, page: u64) FaultError!void {
+    const phys = pcidev.pageOf(region.backing.file[1], region.fileOffset(page)) orelse return error.PastEnd;
+    var tables: usize = 0;
+    vmm.mapCounting(p.root, page, phys, pteFlags(region.prot) | vmm.SHARED | vmm.PCD | vmm.PWT, &tables) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.AlreadyMapped => {},
+    };
+    p.pages += tables;
+}
+
 /// `faultLocked` for a page of the vDSO.
 noinline fn vdsoFault(p: *Process, region: *const vm_regions.Region, page: u64) FaultError!void {
     const index = (page - region.start) / PAGE + @as(u64, if (region.kind == .vdso) 1 else 0);
@@ -536,6 +550,12 @@ fn faultUnderLock(p: *Process, addr: u64, access: Access, fresh: *?u64, read: *D
     // A shared mapping of a memory object: the object's own page, one
     // more owner of it; counted against the process like any it maps.
     if (region.kind == .shared) return sharedFault(p, region, page, access, read);
+
+    // A device's registers: its own addresses, not memory.
+    if (region.kind == .device) {
+        try deviceFault(p, region, page);
+        return false;
+    }
 
     // The vDSO's pages: the ones every process shares, not a page of its
     // own; not counted against its limit.
@@ -1069,7 +1089,14 @@ fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_nod
         // The file's own pages, from where in it the offset says (0 for
         // anonymous memory).
         const backing: vm_regions.Backing = .{ .file = .{ n.size, n.ctx, @intFromPtr(n.ops) }, .offset = if (file) |f| f.offset else 0, .counted = true, .may_write = may_write };
-        p.mem.regions.addBacked(heap.allocator, addr, len, prot, .shared, backing) catch |e| return mapError(e);
+        // A device's registers are a region of their own kind, which a
+        // child made by `fork` does not get: the device is one process's.
+        const device = n.ops == &pcidev.region_ops;
+        p.mem.regions.addBacked(heap.allocator, addr, len, prot, if (device) .device else .shared, backing) catch |e| return mapError(e);
+        if (device) p.mem.regions.setDontFork(heap.allocator, addr, len, true) catch |e| {
+            unmapLocked(p, addr, len) catch {};
+            return mapError(e);
+        };
     } else if (anonymous) {
         p.mem.regions.add(heap.allocator, addr, len, prot, .anon) catch |e| return mapError(e);
     } else {
@@ -1176,6 +1203,9 @@ pub fn mremap(p: *Process, addr: u64, old_length: u64, new_length: u64, flags: u
     if (fixed) waitRetired(p, new_addr, new_addr + new_len, &held);
     const region = p.mem.regions.find(addr) orelse return abi.err(.FAULT);
     if (region.end - addr < old_len) return abi.err(.FAULT);
+    // A device's registers stay where they were mapped, at their size
+    // (Linux: its `VM_DONTEXPAND` and `VM_PFNMAP`).
+    if (region.kind == .device) return abi.err(.INVAL);
     // A locked mapping that grows is counted again (Linux's
     // `vma_to_resize`: `EAGAIN` past `RLIMIT_MEMLOCK`).
     if (region.locked and new_len > old_len) {
@@ -1302,7 +1332,7 @@ pub fn describe(p: *Process) error{OutOfMemory}![]u8 {
                     @as(u8, if (r.prot.read) 'r' else '-'),
                     @as(u8, if (r.prot.write) 'w' else '-'),
                     @as(u8, if (r.prot.exec) 'x' else '-'),
-                    @as(u8, if (r.kind == .shared) 's' else 'p'),
+                    @as(u8, if (r.kind == .shared or r.kind == .device) 's' else 'p'),
                     if (r.hasOffset()) r.backing.offset else 0,
                     switch (r.kind) {
                         .stack => "                         [stack]",
@@ -1310,9 +1340,10 @@ pub fn describe(p: *Process) error{OutOfMemory}![]u8 {
                         .vvar => "                         [vvar]",
                         .vdso => "                         [vdso]",
                         .shared => if (object_name.len != 0) "                         /" else if (in_memory) "                         /dev/zero" else "",
+                        .device => "                         ",
                         .image, .anon, .file => "",
                     },
-                    object_name,
+                    if (r.kind == .device) pcidev.pathOf(r.backing.file[1]) else object_name,
                     if (in_memory) " (deleted)" else "",
                 }) catch break :blk false;
                 len += line.len;
@@ -1437,6 +1468,9 @@ pub fn mprotect(p: *Process, addr: u64, length: u64, prot_bits: u64) u64 {
             if (!(r.start < addr + len and addr < r.end)) continue;
             if (r.kind == .vvar or r.kind == .vdso) return abi.err(.ACCES);
             if (r.kind == .shared and !r.backing.may_write) return abi.err(.ACCES);
+            // A device's registers made writable again: not (their
+            // entries are not the process's, and are not changed back).
+            if (r.kind == .device) return abi.err(.ACCES);
         }
     }
     splitFor(p, addr, addr + len, false) catch return abi.err(.NOMEM);

@@ -1,0 +1,542 @@
+//! A PCI device handed to a process, for a driver that runs in ring 3:
+//! the kernel's side of `/dev/bus/pci/<address>` (what its calls take and
+//! give is `drivers/pcidev_uapi.zig`).
+//!
+//! **Which devices.** Those no driver in the kernel matched, that are no
+//! bridge, and that an IOMMU unit covers (`drivers/iommu.zig`): a device
+//! whose DMA cannot be confined is never handed out. Each has a node in
+//! `/dev/bus/pci`, root's 0600, and opening it needs `CAP_SYS_RAWIO` too:
+//! the device's DMA is held to its memory, but without interrupt
+//! remapping a device can still write an interrupt message of its own.
+//!
+//! **A claim.** Opening the node claims the device for the open file
+//! (`EBUSY` while it is claimed): its configuration space's header is
+//! kept, its BARs' sizes are found, and it becomes an IOMMU domain of its
+//! own with nothing mapped, its bus mastering off. The claim is held by
+//! the open file and by every mapping of the device's registers; when
+//! the last of them goes (`close`, `munmap`, the process's end, a kill
+//! among them), the device is taken back (`release`).
+//!
+//! **What the process gets.** Its BARs mapped (`mmap`), uncached;
+//! memory for DMA, a memory object (`memfd.zig`) whose pages are all
+//! made at once and mapped in the domain at bus addresses the kernel
+//! gives out one after the other, which the process maps and tells the
+//! device; its interrupt (MSI, or MSI-X entry 0) on a vector of the
+//! kernel's whose handler counts it and ends the open file's waiting
+//! readers (a request on the completion core, `io.zig`) and tells its
+//! pollers (`readiness.zig`), so `read`, `poll` and `epoll` wait for it
+//! as for any other descriptor; reads of its configuration space, never
+//! writes (its BARs, MSI and command register are the kernel's); its I/O
+//! ports through a call; and the IOMMU's faults for it.
+//!
+//! **Taken back.** The device is stopped (MSI and MSI-X off, memory, I/O
+//! and bus mastering off), its domain taken down (its DMA stopped and
+//! recorded from then on), its DMA memory freed, and its header written
+//! back as it was before the claim; then it can be claimed again. Its
+//! own state, which only a reset of the function would clear, is not
+//! touched: no function-level reset is done yet.
+//!
+//! Nothing here sleeps but `read`: a claim is let go of from wherever its
+//! last holder goes, under a process's address-space lock too.
+
+const std = @import("std");
+
+const abi = @import("abi");
+const E = abi.E;
+const uapi = @import("../drivers/pcidev_uapi.zig");
+const pci = @import("../drivers/pci.zig");
+const msi = @import("../drivers/msi.zig");
+const msix = @import("../drivers/msix.zig");
+const iommu = @import("../drivers/iommu.zig");
+const vtd = @import("../drivers/vtd_core.zig");
+const idt = @import("../arch/x86_64/idt.zig");
+const apic = @import("../arch/x86_64/apic.zig");
+const cpu = @import("../arch/x86_64/cpu.zig");
+const heap = @import("heap.zig");
+const memfd = @import("memfd.zig");
+const vfs = @import("vfs.zig");
+const io = @import("io.zig");
+const readiness = @import("readiness.zig");
+const uaccess = @import("uaccess.zig");
+const user_memory = @import("user_memory.zig");
+const SpinLock = @import("sync/spinlock.zig").SpinLock;
+
+const log = std.log.scoped(.pcidev);
+
+fn err(e: E) u64 {
+    return abi.err(e);
+}
+
+/// The most devices handed out: a machine's few, more than any test has.
+const MAX_SLOTS = 8;
+/// The most separate allocations of DMA memory one claim makes.
+const MAX_DMA = 16;
+
+/// A device that can be handed out, and its claim if it has one.
+pub const Slot = struct {
+    dev: pci.Device,
+    /// Its node's name in `/dev/bus/pci`, and its path.
+    name: [12]u8 = undefined,
+    path: [32]u8 = undefined,
+    path_len: usize = 0,
+    lock: SpinLock = .{ .rank = .condition },
+    claim: ?*Claim = null,
+    /// The vector its interrupts come on, given the first time (0: none
+    /// yet); kept for good, its handler finding the slot by it.
+    vector: u8 = 0,
+    /// Its MSI-X table, mapped the first time it is used.
+    msix_table: ?msix.Table = null,
+    /// The IOMMU's faults for it, ever (a claim counts its own too).
+    faults: u64 = 0,
+
+    pub fn nodeName(s: *const Slot) []const u8 {
+        return s.name[0..12];
+    }
+};
+
+var slots: [MAX_SLOTS]Slot = undefined;
+var n_slots: usize = 0;
+/// The slot each vector given out serves (`MAX_SLOTS`: none).
+var vector_slot: [256]u8 = @splat(MAX_SLOTS);
+
+const Bar = struct { phys: u64 = 0, size: u64 = 0, io: bool = false, is64: bool = false };
+
+const Dma = struct { iova: u64, len: u64, mem: *memfd.Object };
+
+/// A device claimed by an open file.
+pub const Claim = struct {
+    slot: *Slot,
+    /// The open file and each mapping of the registers.
+    refs: std.atomic.Value(u32) = .init(1),
+    /// The first 64 bytes of its configuration space, as before.
+    saved: [16]u32 = undefined,
+    bars: [6]Bar = @splat(.{}),
+    domain: iommu.Domain,
+    /// Under the slot's lock: the DMA memory, and the next bus address.
+    dma: [MAX_DMA]Dma = undefined,
+    n_dma: usize = 0,
+    next_iova: u64 = uapi.DMA_BASE,
+    dma_bytes: u64 = 0,
+    /// Interrupts not yet read, whether they are on, its readers and
+    /// pollers, and what moves with each (for edge-triggered `epoll`).
+    irqs: u64 = 0,
+    irq_on: bool = false,
+    readers: io.Queue = .{},
+    source: readiness.Source = .{},
+    version: u64 = 0,
+    faults: uapi.Faults = .{},
+};
+
+/// What a mapping of the registers holds: the claim, through its node.
+pub const region_ops = vfs.Ops{
+    .read = noRead,
+    .map_page = noPage,
+    .hold_map = holdMap,
+};
+
+fn noRead(_: *const vfs.Node, _: u64, _: []u8) usize {
+    return 0;
+}
+
+fn noPage(_: *const vfs.Node, _: u64) vfs.MapError!u64 {
+    return error.PastEnd; // (a device's region is faulted by `pageOf`)
+}
+
+fn holdMap(n: *const vfs.Node, take: bool, _: bool) void {
+    const c: *Claim = @ptrFromInt(n.ctx);
+    if (take) _ = c.refs.fetchAdd(1, .monotonic) else put(c);
+}
+
+/// The devices that can be handed out found, and the IOMMU's faults
+/// routed here. After the PCI drivers are bound and the IOMMU's units
+/// found, before `/dev` is first mounted.
+pub fn init() void {
+    iommu.on_fault = &onFault;
+    for (pci.devices()) |d| {
+        if (n_slots == MAX_SLOTS) break;
+        // Not a bridge, nor a display: the kernel draws on the firmware's
+        // framebuffer, which is in the display's BAR.
+        if (pci.isBound(d) or d.class == 0x06 or d.class == 0x03) continue;
+        if (pci.read8(d, 0x0E) & 0x7F != 0) continue; // only an endpoint's header
+        if (!iommu.covers(d)) continue;
+        const s = &slots[n_slots];
+        s.* = .{ .dev = d };
+        _ = std.fmt.bufPrint(&s.name, "0000:{x:0>2}:{x:0>2}.{d}", .{ d.bus, d.dev, d.func }) catch unreachable;
+        s.path_len = (std.fmt.bufPrint(&s.path, "/dev/bus/pci/{s}", .{s.nodeName()}) catch unreachable).len;
+        n_slots += 1;
+        log.info("{s} ({x:0>4}:{x:0>4}) can be handed to a process", .{ s.nodeName(), d.vendor, d.device });
+    }
+}
+
+/// The devices that can be handed out, for their nodes.
+pub fn all() []Slot {
+    return slots[0..n_slots];
+}
+
+fn slotOf(minor: u32) ?*Slot {
+    for (slots[0..n_slots]) |*s| {
+        if (uapi.minorOf(s.dev.bus, s.dev.dev, s.dev.func) == minor) return s;
+    }
+    return null;
+}
+
+pub const OpenError = error{ NoDevice, Busy, OutOfMemory };
+
+/// The device of `minor` claimed, for a new open file.
+pub fn open(minor: u32) OpenError!*Claim {
+    const s = slotOf(minor) orelse return error.NoDevice;
+    const c = heap.allocator.create(Claim) catch return error.OutOfMemory;
+    {
+        const held = s.lock.acquire();
+        defer s.lock.release(held);
+        if (s.claim != null) {
+            heap.allocator.destroy(c);
+            return error.Busy;
+        }
+        const d = s.dev;
+        c.* = .{ .slot = s, .domain = undefined };
+        for (&c.saved, 0..) |*w, i| w.* = pci.read32(d, @intCast(i * 4));
+        // Bus mastering off until the process asks: the domain is empty
+        // anyway.
+        pci.write16(d, 0x04, pci.read16(d, 0x04) & ~@as(u16, 1 << 2));
+        var i: u8 = 0;
+        while (i < 6) : (i += 1) {
+            const b = pci.barSize(d, i);
+            if (b.size != 0) c.bars[i] = .{ .phys = if (b.io) pci.read32(d, 0x10 + i * 4) & 0xFFFF_FFFC else pci.bar(d, i), .size = b.size, .io = b.io, .is64 = b.is64 };
+            if (b.is64) i += 1;
+        }
+        c.domain = iommu.attach(d) catch |e| {
+            heap.allocator.destroy(c);
+            log.warn("{s}: no IOMMU domain: {s}", .{ s.nodeName(), @errorName(e) });
+            return error.OutOfMemory;
+        };
+        s.claim = c;
+    }
+    return c;
+}
+
+/// The open file is closed: its hold on the claim given up.
+pub fn close(c: *Claim) void {
+    put(c);
+}
+
+fn put(c: *Claim) void {
+    if (c.refs.fetchSub(1, .acq_rel) == 1) release(c);
+}
+
+/// The device taken back: nothing holds the claim any more.
+fn release(c: *Claim) void {
+    const s = c.slot;
+    const d = s.dev;
+    // Stopped: no messages, no DMA, no decoding.
+    msi.disableAll(d);
+    pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
+    iommu.detach(&c.domain, d);
+    for (c.dma[0..c.n_dma]) |m| memfd.release(m.mem);
+    // The header as it was: the BARs and the rest first, the command
+    // register last (its word holds the status, whose bits are cleared by
+    // writing ones: the old status is not written back).
+    var off: u8 = 0x08;
+    while (off < 0x40) : (off += 4) pci.write32(d, off, c.saved[off / 4]);
+    pci.write16(d, 0x04, @truncate(c.saved[1]));
+    {
+        // Free to be claimed again, as it was; the interrupt handler and
+        // the fault handler find no claim from here on.
+        const held = s.lock.acquire();
+        defer s.lock.release(held);
+        s.claim = null;
+    }
+    log.info("{s} taken back", .{s.nodeName()});
+    c.source.retire(free);
+}
+
+fn free(src: *readiness.Source) void {
+    const c: *Claim = @fieldParentPtr("source", src);
+    heap.allocator.destroy(c);
+}
+
+/// The physical address of the page at `offset` of the device's
+/// registers, for a fault in a mapping of them (`user_memory.zig`); null
+/// past a BAR's end.
+pub fn pageOf(ctx: u64, offset: u64) ?u64 {
+    const c: *Claim = @ptrFromInt(ctx);
+    const index = offset >> uapi.REGION_SHIFT;
+    if (index < 1 or index > 6) return null;
+    const b = c.bars[index - 1];
+    const at = offset & ((@as(u64, 1) << uapi.REGION_SHIFT) - 1);
+    if (b.io or at >= std.mem.alignForward(u64, b.size, 4096)) return null;
+    return b.phys + at;
+}
+
+/// The node's path, for `/proc/<pid>/maps`.
+pub fn pathOf(ctx: u64) []const u8 {
+    const c: *Claim = @ptrFromInt(ctx);
+    return c.slot.path[0..c.slot.path_len];
+}
+
+/// `mmap` of the device's descriptor: a BAR's registers or DMA memory,
+/// by the offset (`uapi.barOffset`, `DmaAlloc.offset`), shared only.
+pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
+    if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
+    if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+    if (offset >= uapi.DMA_OFFSET) {
+        const iova = offset - uapi.DMA_OFFSET;
+        const mem, const at = blk: {
+            const held = c.slot.lock.acquire();
+            defer c.slot.lock.release(held);
+            for (c.dma[0..c.n_dma]) |m| {
+                if (iova >= m.iova and iova - m.iova < m.len) {
+                    if (length > m.len - (iova - m.iova)) return err(.INVAL);
+                    memfd.retain(m.mem);
+                    break :blk .{ m.mem, iova - m.iova };
+                }
+            }
+            return err(.INVAL);
+        };
+        defer memfd.release(mem);
+        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = at, .writable = writable });
+    }
+    const index = offset >> uapi.REGION_SHIFT;
+    if (index < 1 or index > 6) return err(.INVAL);
+    const b = c.bars[index - 1];
+    const at = offset & ((@as(u64, 1) << uapi.REGION_SHIFT) - 1);
+    const span = std.mem.alignForward(u64, b.size, 4096);
+    if (b.size == 0 or b.io or at >= span or length > span - at) return err(.INVAL);
+    // The MSI-X table is the kernel's: written by the process, it could
+    // send any interrupt it liked.
+    if (msixTableIn(c.slot.dev, @intCast(index - 1), at, length)) return err(.PERM);
+    const node: vfs.Node = .{ .size = 0, .ctx = @intFromPtr(c), .ops = &region_ops };
+    return user_memory.mmap(p, hint, length, prot, flags, .{ .node = node, .offset = offset, .writable = writable });
+}
+
+/// Whether `[at, at + len)` of BAR `bar` touches a page of the device's
+/// MSI-X table or its pending bits.
+fn msixTableIn(d: pci.Device, bar: u8, at: u64, len: u64) bool {
+    const cap = pci.findCap(d, 0x11, 0) orelse return false;
+    const size: u64 = (@as(u64, pci.read16(d, cap + 2) & 0x7FF) + 1) * 16;
+    inline for (.{ 4, 8 }) |where| {
+        const w = pci.read32(d, cap + where);
+        if (w & 7 == bar) {
+            const start = std.mem.alignBackward(u64, w & ~@as(u32, 7), 4096);
+            const end = std.mem.alignForward(u64, (w & ~@as(u32, 7)) + size, 4096);
+            if (at < end and start < at + len) return true;
+        }
+    }
+    return false;
+}
+
+/// `ioctl` on the device's descriptor.
+pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
+    const r: u32 = @truncate(request);
+    return switch (r) {
+        uapi.INFO => info(c, arg),
+        uapi.DMA_ALLOC => dmaAlloc(c, arg),
+        uapi.IRQ_ENABLE => irqEnable(c),
+        uapi.BUS_MASTER => blk: {
+            pci.enableBusMaster(c.slot.dev);
+            break :blk 0;
+        },
+        uapi.CONFIG_READ => configRead(c, arg),
+        uapi.FAULTS => blk: {
+            const f = f: {
+                const held = c.slot.lock.acquire();
+                defer c.slot.lock.release(held);
+                break :f c.faults;
+            };
+            break :blk if (toUser(arg, f)) 0 else err(.FAULT);
+        },
+        uapi.PORT => port(c, arg),
+        else => err(.NOTTY),
+    };
+}
+
+fn toUser(arg: u64, v: anytype) bool {
+    uaccess.copyToUser(arg, std.mem.asBytes(&v)) catch return false;
+    return true;
+}
+
+fn info(c: *Claim, arg: u64) u64 {
+    const d = c.slot.dev;
+    var out: uapi.Info = .{
+        .vendor = d.vendor,
+        .device = d.device,
+        .class = d.class,
+        .subclass = d.subclass,
+        .progif = d.progif,
+        .bus = d.bus,
+        .dev = d.dev,
+        .func = d.func,
+        .irq = if (msi.find(d) != null) 1 else if (pci.findCap(d, 0x11, 0) != null) 2 else 0,
+        .bars = undefined,
+    };
+    for (c.bars, &out.bars) |b, *o| {
+        o.* = .{ .size = b.size, .flags = if (b.size == 0) 0 else if (b.io) uapi.BAR_IO else uapi.BAR_MEM | (if (b.is64) uapi.BAR_64 else 0) };
+    }
+    return if (toUser(arg, out)) 0 else err(.FAULT);
+}
+
+fn dmaAlloc(c: *Claim, arg: u64) u64 {
+    var req: uapi.DmaAlloc = undefined;
+    uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
+    if (req.size == 0) return err(.INVAL);
+    if (req.size > uapi.DMA_MAX) return err(.NOMEM);
+    const len = std.mem.alignForward(u64, req.size, 4096);
+    const pages = heap.allocator.alloc(u64, @intCast(len / 4096)) catch return err(.NOMEM);
+    defer heap.allocator.free(pages);
+    const mem = memfd.createAnonymous(len) catch return err(.NOMEM);
+    if (!memfd.makeAll(mem, pages)) {
+        memfd.release(mem);
+        return err(.NOMEM);
+    }
+    // The bus addresses taken, under the lock; mapped after it.
+    const iova = blk: {
+        const held = c.slot.lock.acquire();
+        defer c.slot.lock.release(held);
+        if (c.n_dma == MAX_DMA or c.dma_bytes + len > uapi.DMA_MAX) {
+            memfd.release(mem);
+            return err(.NOMEM);
+        }
+        const at = c.next_iova;
+        c.next_iova += len + 4096; // a page apart: an overrun faults
+        c.dma[c.n_dma] = .{ .iova = at, .len = len, .mem = mem };
+        c.n_dma += 1;
+        c.dma_bytes += len;
+        break :blk at;
+    };
+    for (pages, 0..) |phys, i| {
+        iommu.map(&c.domain, iova + i * 4096, phys, true) catch return err(.NOMEM);
+    }
+    req.iova = iova;
+    req.offset = uapi.DMA_OFFSET + iova;
+    return if (toUser(arg, req)) 0 else err(.FAULT);
+}
+
+fn irqEnable(c: *Claim) u64 {
+    const s = c.slot;
+    const d = s.dev;
+    if (s.vector == 0) {
+        const v = idt.claimVector(onIrq) orelse return err(.NOSPC);
+        vector_slot[v] = @intCast((@intFromPtr(s) - @intFromPtr(&slots[0])) / @sizeOf(Slot));
+        s.vector = v;
+    }
+    if (msi.find(d)) |cap| {
+        msi.route(d, cap, s.vector, apic.id());
+    } else if (pci.findCap(d, 0x11, 0) != null) {
+        if (s.msix_table == null) s.msix_table = msix.find(d);
+        msix.route(s.msix_table.?, 0, s.vector, apic.id());
+        msix.enable(s.msix_table.?);
+    } else return err(.NODEV); // INTx is not handed out
+    // A message is a write of the device's: it needs bus mastering, as
+    // DMA does (which the IOMMU holds to the device's memory).
+    pci.enableBusMaster(d);
+    const held = s.lock.acquire();
+    defer s.lock.release(held);
+    c.irq_on = true;
+    return 0;
+}
+
+/// A handed-out device's interrupt: counted for its claim, its readers
+/// ended, its pollers told.
+fn onIrq(frame: *idt.Frame) void {
+    const index = vector_slot[frame.vector];
+    if (index >= n_slots) return;
+    const s = &slots[index];
+    const held = s.lock.acquire();
+    defer s.lock.release(held);
+    const c = s.claim orelse return;
+    c.irqs += 1;
+    changedLocked(c);
+}
+
+fn changedLocked(c: *Claim) void {
+    c.version +%= 1;
+    _ = c.readers.endAll(0);
+    c.source.changed();
+}
+
+/// A fault the IOMMU recorded, counted for the device that made it.
+fn onFault(f: vtd.Fault) void {
+    for (slots[0..n_slots]) |*s| {
+        if (vtd.sourceId(s.dev.bus, s.dev.dev, s.dev.func) != f.source) continue;
+        const held = s.lock.acquire();
+        defer s.lock.release(held);
+        s.faults += 1;
+        if (s.claim) |c| {
+            c.faults.count += 1;
+            c.faults.address = f.address;
+            c.faults.reason = f.reason;
+            c.faults.write = @intFromBool(f.write);
+        }
+    }
+}
+
+/// `read`: 8 bytes, how many interrupts came since the last read,
+/// waiting while none has (`EAGAIN` with `nonblock`). `EINVAL` for less
+/// than 8 bytes or before the interrupt is on.
+pub fn read(c: *Claim, ptr: u64, count: u64, nonblock: bool) u64 {
+    if (count < 8) return err(.INVAL);
+    const s = c.slot;
+    const n = blk: {
+        const held = s.lock.acquire();
+        defer s.lock.release(held);
+        if (!c.irq_on) return err(.INVAL);
+        while (c.irqs == 0) {
+            if (nonblock) return err(.AGAIN);
+            if (!io.waitKillable(&c.readers, &s.lock)) return err(.INTR);
+        }
+        const n = c.irqs;
+        c.irqs = 0;
+        break :blk n;
+    };
+    return if (toUser(ptr, n)) 8 else err(.FAULT);
+}
+
+/// Whether an interrupt waits to be read.
+pub fn readable(c: *Claim) bool {
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    return c.irqs != 0;
+}
+
+pub fn sourceOf(c: *Claim) *readiness.Source {
+    return &c.source;
+}
+
+pub fn versionOf(c: *Claim) u64 {
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    return c.version;
+}
+
+fn configRead(c: *Claim, arg: u64) u64 {
+    var req: uapi.ConfigRead = undefined;
+    uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
+    if (req.offset >= 256 or (req.size != 1 and req.size != 2 and req.size != 4) or req.offset % req.size != 0) return err(.INVAL);
+    const d = c.slot.dev;
+    const off: u8 = @intCast(req.offset);
+    req.value = switch (req.size) {
+        1 => pci.read8(d, off),
+        2 => pci.read16(d, off),
+        else => pci.read32(d, off),
+    };
+    return if (toUser(arg, req)) 0 else err(.FAULT);
+}
+
+fn port(c: *Claim, arg: u64) u64 {
+    var req: uapi.Port = undefined;
+    uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
+    if (req.bar >= 6 or (req.size != 1 and req.size != 2 and req.size != 4) or req.offset % req.size != 0) return err(.INVAL);
+    const b = c.bars[req.bar];
+    if (!b.io or req.offset >= b.size or req.size > b.size - req.offset) return err(.INVAL);
+    const at: u16 = @intCast(b.phys + req.offset);
+    if (req.write != 0) switch (req.size) {
+        1 => cpu.outb(at, @truncate(req.value)),
+        2 => cpu.outw(at, @truncate(req.value)),
+        else => cpu.outl(at, req.value),
+    } else req.value = switch (req.size) {
+        1 => cpu.inb(at),
+        2 => cpu.inw(at),
+        else => cpu.inl(at),
+    };
+    return if (toUser(arg, req)) 0 else err(.FAULT);
+}

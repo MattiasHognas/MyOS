@@ -104,6 +104,9 @@ pub const OpenFile = struct {
     input: *@import("input/evdev.zig").Client = undefined,
     /// The open file of the DRM device, for its descriptors (`drm/drm.zig`).
     drm: *@import("drm/drm.zig").File = undefined,
+    /// The claim of a PCI device handed to a process, for `pcidev`
+    /// (`pcidev.zig`).
+    pcidev: *@import("pcidev.zig").Claim = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -247,6 +250,9 @@ pub const Kind = enum {
     /// `/dev/dri/card0`: the display, through Linux's DRM ioctls, readable
     /// when an event is there (`drm/drm.zig`).
     drm,
+    /// `/dev/bus/pci/<address>`: a PCI device claimed by the open file,
+    /// readable when an interrupt came (`pcidev.zig`).
+    pcidev,
     /// A name and nothing opened (`O_PATH` of what is neither a directory
     /// nor a file of a filesystem: a symbolic link itself, a device's
     /// node, a FIFO, a socket's name, a text the kernel makes): the path
@@ -301,6 +307,7 @@ pub fn destroy(of: *OpenFile) void {
         .pidfd => @import("pidfd.zig").put(of.pidfd),
         .timerfd => @import("timerfd.zig").destroy(of.timerfd),
         .drm => @import("drm/drm.zig").close(of.drm),
+        .pcidev => @import("pcidev.zig").close(of.pcidev),
         .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd, .path => {},
     }
     freeContents(of);

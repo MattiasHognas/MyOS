@@ -71,6 +71,10 @@ pub const Kind = enum(u8) {
     /// A shared mapping of a memory object (`MAP_SHARED`, `memfd.zig`):
     /// its pages are the object's own, the same for every mapping of it.
     shared,
+    /// A device's registers, handed to the process (`pcidev.zig`): the
+    /// device's own addresses, uncached, never the process's pages,
+    /// never given to a child made by `fork`.
+    device,
 };
 
 /// Where a file-backed region reads its pages from.
@@ -125,7 +129,7 @@ pub const Region = struct {
     /// The file offset of the page at `addr`, which is in this region.
     /// Whether the region has a file offset: a file's or an object's.
     pub fn hasOffset(r: *const Region) bool {
-        return r.kind == .file or r.kind == .shared;
+        return r.kind == .file or r.kind == .shared or r.kind == .device;
     }
 
     /// Where in the file the page at `addr` of a file's region is.

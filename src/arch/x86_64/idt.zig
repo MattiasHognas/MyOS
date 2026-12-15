@@ -645,6 +645,18 @@ pub fn setHandler(vector: u8, h: ?Handler) void {
     handlers[vector] = h;
 }
 
+/// A vector of its own for a device's interrupts, with `h` installed on
+/// it: the first at or above 64 that has no handler (the kernel's fixed
+/// vectors, the timer's, the IPIs' and the cards', are below it). Taken
+/// with a compare-and-swap, so two callers never get the same one; never
+/// given back. Null when none is left.
+pub fn claimVector(h: Handler) ?u8 {
+    for (64..256) |v| {
+        if (@cmpxchgStrong(?Handler, &handlers[v], null, h, .acq_rel, .monotonic) == null) return @intCast(v);
+    }
+    return null;
+}
+
 /// The handler installed for hardware interrupt `vector`, if any. Tests use
 /// it to wrap a handler and put it back.
 pub fn registered(vector: u8) ?Handler {
