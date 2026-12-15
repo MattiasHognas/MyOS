@@ -1248,7 +1248,7 @@ boot_scenario() {
                 # (`make_debian_archive` unpacked it), the lines that have
                 # `apt` install from it, and in them, where the host
                 # answers with TLS (`serve_tls`), the ones that fetch
-                # so. It has `apt` configure some ninety packages more,
+                # so. It has `apt` configure some 190 packages more,
                 # so its limits are twice the other boots'. Debian is
                 # marked to be removed at its end (the lines of
                 # session-userland-mark.txt at #mark), or with the
@@ -2387,6 +2387,23 @@ run_scenario() {
                 expect_line '^held-apt=0$'
                 expect_line '^free-curl=0$'
                 expect_line '^debian-audit=0$'
+                expect_line '^debian-install-took [0-9]+ s$'
+                expect_line '^debian-volume [0-9]+ [0-9]+$'
+                # The first desktop's packages: each program runs, sway's
+                # libraries are all found and Mesa's driver and LLVM are
+                # not among them, and what the packages' scripts make
+                # (fontconfig's, shared-mime-info's and gdk-pixbuf's
+                # caches, seatd's run-level links) is there.
+                expect_line '^foot version: [0-9.]+ '
+                expect_line '^sway version [0-9.]+$'
+                expect_line '^seatd version [0-9.]+$'
+                expect_line '^evtest [0-9.]+$'
+                expect_line '^Usage: grim '
+                expect_line '^Usage: wayland-info '
+                expect_line '^Usage: wtype '
+                expect_line '^failed to connect to display$' # (wlr-randr, with no compositor)
+                expect_line '^sway-libraries [1-9][0-9]* not-found 0 llvm 0 libEGL\.so\.1 libgbm\.so\.1 libwlroots-0\.18\.so$'
+                expect_line '^desktop-caches [1-9][0-9]* 2 2$'
                 # Debian's set-user-ID `su`: alice (not user 0) to user 0
                 # and to bob with their passwords, refused with a wrong
                 # one; user 0 to alice and back with root's password.
