@@ -1412,7 +1412,7 @@ Next free id: FS-174
 
 ## Networking
 
-Next free id: NET-29
+Next free id: NET-30
 
 *Planned*
 
@@ -1445,6 +1445,15 @@ Next free id: NET-29
 
 *When needed*
 
+- [ ] **NET-29 Where Unix and netlink sockets still answer otherwise
+  than Linux's**: a stream socket connecting to a `SOCK_SEQPACKET`
+  listener gets `ECONNREFUSED` (Linux: `EPROTOTYPE`); a netlink
+  message to a port whose queue is full is dropped with `ENOBUFS` at
+  the receiver (Linux makes the sender wait); `SO_RCVBUFFORCE` is
+  taken but the queue stays 32 KiB; the parent-death signal is the
+  process's, where Linux keeps one per thread and sends it when the
+  thread that set it ends.
+  - *Done when*: each answers as Linux's, with a ring-3 check for it.
 - [ ] **NET-28 Socket calls where LTP found Linux's answer another**:
   `getsockname`, `getpeername`, `recvfrom` and `recvmsg` take an
   address length Linux refuses with `EINVAL`; `MSG_OOB` and
@@ -1554,9 +1563,9 @@ Next free id: NET-29
 - [ ] **NET-20 IPv6**: addresses, neighbour discovery, ICMPv6, and TCP
   and UDP over it, with what route netlink says of it (NET-17). When a
   network without IPv4, or a program that will not do without, is met.
-- [ ] **NET-18 Netlink between programs** (a message to another socket's port, to
-  a group) and other netlink families (`NETLINK_KOBJECT_UEVENT`,
-  `NETLINK_AUDIT`, ...): `ECONNREFUSED`, `EPERM` and `EPROTONOSUPPORT` now.
+- [ ] **NET-18 Route netlink between programs** (a message to another socket's
+  port, to a group; device events have it) and other netlink families
+  (`NETLINK_AUDIT`, ...): `ECONNREFUSED`, `EPERM` and `EPROTONOSUPPORT` now.
 - [ ] **NET-26 Raw and packet sockets**: `socket(AF_INET, SOCK_RAW)` and
   `AF_PACKET` are `EPERM` without `CAP_NET_RAW`, as on Linux, and with
   it there are none (`EPROTONOSUPPORT`, `EAFNOSUPPORT`). `ping` needs
@@ -2565,19 +2574,6 @@ Next free id: PROG-61
     `nr_open` with `CAP_SYS_RESOURCE` (`EPERM` without), the table holds
     what the limit allows, and those two cases of `test-dbus-daemon`
     pass instead of being skipped.
-- [ ] **PROG-38 `PR_SET_PDEATHSIG`**: a signal a process asks for when
-  the thread that made it ends (cleared by a change of identity and by
-  an `execve` that starts secure, as Linux). `PR_GET_PDEATHSIG` says 0
-  today, which is true while none can be set (`setpriv --dump` asks);
-  `setpriv --pdeathsig`, `systemd` and browsers' helpers set one.
-  `udevadm` sets one for the pager it starts when it writes to a
-  terminal: `udevadm info /dev/dri/card0` says "Failed to set death
-  signal: Invalid argument" and ends with status 141, with nothing
-  shown (2026-12-14); with `--no-pager` it shows the device, which is
-  how the scenario `modetest` asks. That step is to lose its
-  `--no-pager` with this task.
-  - *Done when*: a child that asked for `SIGTERM` gets it when its
-    parent ends, from ring 3 and with `setpriv --pdeathsig`.
 - [ ] **PROG-23 A boot entry in the firmware (`efibootmgr`)**: the
   installed disk starts under UEFI through the fallback path
   (`EFI/BOOT/BOOTX64.EFI`), which every firmware tries for a disk with
@@ -3126,7 +3122,7 @@ Next free id: TEST-31
 
 ## Desktop
 
-Next free id: DESK-35
+Next free id: DESK-37
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3332,6 +3328,30 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-35 Devices plugged in and out while MyOS runs**: xHCI's
+  port changes are not handled, so a USB device there at boot is the
+  only one there will be, and an input device never goes away: no
+  `remove` event, its `/dev` node and `/sys` entries stay. A keyboard
+  or mouse plugged in later is not seen by libinput or the compositor.
+  Includes the `add` and `remove` device events for `inputN`, `eventN`
+  and the USB device, a descriptor still open on a removed device
+  answering `ENODEV` (as Linux's `EVIOCREVOKE` leaves it), and the
+  input slot used again.
+  - *Done when*: in QEMU, `device_add usb-kbd` and `device_del` from
+    the monitor show `add` and `remove` in `udevadm monitor --kernel
+    --udev`, the compositor takes keys from the new keyboard, and a
+    program holding the removed device's node gets `ENODEV`.
+- [ ] **DESK-36 `/dev/uinput`**: input devices made by programs, Linux's
+  uinput (`UI_DEV_SETUP`, `UI_SET_EVBIT` and its kin,
+  `UI_DEV_CREATE`, `UI_DEV_DESTROY`, events written to it), each an
+  evdev device with its `add` and `remove` events. `ydotool`,
+  `evemu`, `libevdev`'s uinput calls, input remappers and remote
+  desktop servers use it, and tests could inject input without QEMU's
+  monitor. User 0's, mode 0600 as the other input nodes.
+  - *Needs* DESK-35. *Done when*: `evemu-device`, or a ring-3 test
+    through the same calls, makes a keyboard that `udevadm info` shows
+    with `ID_INPUT_KEYBOARD=1`, events written to it reach a reader of
+    its `/dev/input/eventN`, and destroying it sends `remove`.
 - [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
   - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
     (GTK3 on X11) show and take keys under the compositor, in a screen

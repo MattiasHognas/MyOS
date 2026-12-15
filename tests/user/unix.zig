@@ -159,7 +159,7 @@ pub fn main() noreturn {
     var buf: [64]u8 = undefined;
 
     // What is refused.
-    expect(lib.syscall(Sys.socket, AF.UNIX, 5, 0) == lib.err(.PROTONOSUPPORT), 1); // SOCK_SEQPACKET: not yet
+    expect(lib.syscall(Sys.socket, AF.UNIX, 3, 0) == lib.err(.PROTONOSUPPORT), 1); // SOCK_RAW: none, as on Linux
     expect(lib.syscall(Sys.socket, AF.UNIX, SOCK.STREAM, 6) == lib.err(.PROTONOSUPPORT), 2);
     var fds: [2]i32 = undefined;
     expect(lib.syscall6(Sys.socketpair, AF.INET, SOCK.STREAM, 0, @intFromPtr(&fds), 0, 0) == lib.err(.OPNOTSUPP), 3);

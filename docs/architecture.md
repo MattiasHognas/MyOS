@@ -713,7 +713,8 @@ proc at `/proc` (`fs/proc.zig`), sysfs at `/sys` and cgroup2 at
 `procfs.sys_tree` describes, with the disks of the block registry in
 `/sys/block`: each a directory with its `size` and `device/model`, no
 partitions; and the input devices' directories, `/sys/class/input` and
-`/sys/dev/char`, by `input/evdev.zig`), each with the device and `statfs` magic
+`/sys/dev/char`, by `input/evdev.zig`; a device's `uevent` file, written,
+sends its event, `uevent.zig`), each with the device and `statfs` magic
 Linux's has (0:20 and 0x9fa0, 0:21 and 0x62656572, 0:22 and 0x63677270)
 wherever it is mounted, so `mount -t proc` puts `/proc` into a tree a
 process enters with `chroot`. Nothing of them is kept in the cache of
@@ -764,13 +765,17 @@ for again while nobody answers), and a TCP of MyOS's own: SACK with
 RACK and D-SACK, PRR, delayed acknowledgments and Nagle, SYN cookies,
 keepalive, a lock per connection, loopback taken in on the sending CPU,
 local ports chosen as Linux chooses them (RFC 6056, a walk per peer).
-Sockets: TCP, UDP, ICMP echo, Unix domain (with descriptors passed, and
+Sockets: TCP, UDP, ICMP echo, Unix domain (stream, datagram and
+`SOCK_SEQPACKET`, with descriptors passed, and
 who is at the other end and who sent a message as Linux tells them:
-`SO_PEERCRED`, `SO_PEERGROUPS`, `SO_PASSCRED`, `SCM_CREDENTIALS`) and
-route netlink. A process reaches the network only within its grant
+`SO_PEERCRED`, `SO_PEERGROUPS`, `SO_PASSCRED`, `SCM_CREDENTIALS`),
+route netlink, and device events (`NETLINK_KOBJECT_UEVENT`: the
+kernel's, and udev's messages between programs, chosen by a socket's
+classic BPF filter). A process reaches the network only within its grant
 (`myos_net`). Read: `src/kernel/net/stack.zig`, `net/tcp.zig` (the
 protocol, tested on the host and with packetdrill scripts),
-`src/kernel/socket.zig`, `unix.zig`, `netlink.zig`, `netgrant.zig`.
+`src/kernel/socket.zig`, `unix.zig`, `netlink.zig`, `netgrant.zig`,
+`uevent.zig`, `bpf.zig`.
 
 **Views and rights.** What a process may name and do is narrowed, never
 widened: a view lists the paths and the abstract socket names it sees,

@@ -89,7 +89,7 @@ leaves out):
 | --- | --- | --- |
 | `seed` | Three boots of the image with Debian's first tree beside it and an empty state volume: the seed is unpacked into `/var/lib/myos/userlands/debian` and laid over the tree, and `session-seed.txt` is typed in Debian's `dash`; then a boot without the command line's words (MyOS's own prompt, the tree at its place); then one into the linked tree | Exit code 1 in all three; the unpacking said and the seed's memory given back; `dpkg`, `dash` and `bash` at work, a setuid program's mode, the mounts; the stack peak under its limit; `fsck-myfs` clean |
 | `userland` | `userland install debian` and `userland remove debian` at MyOS's prompt and under Debian, against an archive the host serves: with three tiny packages, then with the seed's 69 packages made into `.deb` files again, then (with the pinned archive) Debian's own `apt` installing and running real programs, the first desktop's packages among them | Exit code 1 in every boot; each refusal, fetch, cut-off, removal and restart as listed [below](#the-debian-scenarios); the stack peak under its limit; `fsck-myfs` clean |
-| `modetest` | libdrm's own programs on the display: the seed unpacked, `apt` installs `libdrm-tests` and `udev` from the served archive, and `session-modetest.txt` runs `drmdevice`, `udevadm info`, `modetest` listing the device, setting a mode and flipping pages, then a panic forced over the picture | Exit code 3 (the panic); the programs' output; QEMU's pictures of the screen held pixel for pixel to libdrm's patterns by `tools/screen-check`, and the panic's text read off the last one |
+| `modetest` | libdrm's own programs on the display: the seed unpacked, `apt` installs `libdrm-tests` and `udev` from the served archive, and `session-modetest.txt` runs `drmdevice`, Debian's `udevd` with every device triggered and `udevadm monitor` listening, `udevadm info` on the input devices and the card, `modetest` listing the device, setting a mode and flipping pages, then a panic forced over the picture | Exit code 3 (the panic); the programs' output; QEMU's pictures of the screen held pixel for pixel to libdrm's patterns by `tools/screen-check`, and the panic's text read off the last one |
 | `apt` | Run only when named: Debian's `dpkg` and `apt` on the seed's tree against Debian's own archive on the network (`session-apt-seed.txt`, `session-apt.txt`, `session-apt-reboot.txt`) | Exit code 1 in all three boots; every step's exit status 0, the installed programs run, and all of it there after a restart |
 | `debian` | Run only when named: Debian installed from MyOS's prompt as a person does it, from `snapshot.debian.org`, then booted (`session-debian-install.txt`, `session-debian.txt`) | Exit code 1 in both boots; 69 packages fetched and set up, the userland laid over the tree, `apt-get install` of a package that runs |
 
@@ -209,10 +209,19 @@ http method said of the first fetches that failed is printed: apt never
 tries an address again in a run once its connection failed, so its later
 errors say only "Unable to connect".
 
-**`modetest`.** `udevadm info --no-pager /dev/dri/card0` is udev's own
-look at the card: systemd walks its path in `/sys` with each part opened
-by `O_PATH` and no link followed (`--no-pager` because the pager is
-started with `PR_SET_PDEATHSIG`, which is not there). `modetest -M
+**`modetest`.** The machine has a virtio keyboard and tablet and a USB
+keyboard and mouse besides the display. Debian's `systemd-udevd` is
+started with `--daemon` (MyOS's `init` never starts it), `udevadm
+trigger` asks for every subsystem's and device's `add` event, and
+`udevadm settle` waits until its workers have handled them; two
+`udevadm monitor`s listen meanwhile, one for the kernel's events and
+udev's, one for the drm subsystem alone (its socket filter). Each event
+device's `ID_INPUT` properties are printed, and `udevadm info
+/dev/dri/card0` is udev's own look at the card: systemd walks its path
+in `/sys` with each part opened by `O_PATH` and no link followed, and
+starts its pager with `PR_SET_PDEATHSIG` (`SYSTEMD_PAGER=tee`: the
+console is a terminal, and a pager that waits for a key would hold the
+session). `modetest -M
 simpledrm -s 35@33:<mode>` is held until Enter while the host takes
 QEMU's picture of the screen (`#screendump` in a session: QMP's
 `screendump`, a PPM); then the same with `-v` (page flips), then in the
@@ -790,6 +799,7 @@ Processes, threads, signals and time:
 | `signals`, `sigqueue` | Signal delivery as a program sees it; real-time signals in order with their values, `rt_sigtimedwait`, `signalfd` |
 | `jobs` | Stopping and continuing processes as job control does, with `wait4`'s reports and `SIGCHLD` |
 | `subreaper` | `PR_SET_CHILD_SUBREAPER`: the nearest ancestor that asked adopts what its descendants leave |
+| `pdeathsig` | `PR_SET_PDEATHSIG`: a child gets the signal it asked for when its parent ends; not inherited, cleared by a change of identity |
 | `pidfd` | Descriptors that refer to a process: `pidfd_open`, `poll` on one, `pidfd_send_signal`, `waitid(P_PIDFD)` |
 | `recurse` | A program that starts itself until the kernel refuses: `ENOMEM` when memory runs out, `EAGAIN` at the descendant limit |
 | `open_count`, `run_many` | The descriptor limit; children that have exited no longer count against the descendant limit |
@@ -868,7 +878,9 @@ The terminal, the network and devices:
 | `sockets`, `sockopts`, `linger`, `timeouts`, `reuseport` | TCP over loopback with a forked child; keepalive times and the backlog; `SO_LINGER`; `SO_RCVTIMEO` and `SO_SNDTIMEO`; listeners that share a port |
 | `messages` | `sendmsg`, `recvmsg`, `sendmmsg`, `recvmmsg` and `FIONREAD` on the three kinds of socket |
 | `unix` | Unix-domain sockets |
+| `seqpacket` | Unix-domain `SOCK_SEQPACKET` sockets, as udev's control socket uses them: messages kept apart and cut, a listener, `SO_PASSCRED` |
 | `netlink` | Route netlink: the dumps of links, addresses and routes as `getifaddrs` and `ip` read them |
+| `uevent` | Device events as udev and libudev use them: the kernel's for writes to the card's `uevent` file, programs' messages to group 2 and to a port with who sent them, who may send, BPF filters, views |
 | `dns` | A name server on the loopback address, beside which the kernel's test runs programs that call `getaddrinfo` |
 | `dotnetdiag` | The .NET runtime's diagnostics port, spoken to as `dotnet-counters` does |
 | `evdev` | Input devices through `/dev/input/event<n>`, as libevdev and libinput use them |
@@ -1024,8 +1036,8 @@ tests. By area:
 | The VFS | `vfs`, `walk`, `names`, `dirs`, `mountpoints`, `mounttable`, `procfs`, `devices`, `tmpfs_options`, `ramfs`, `tar` | The VFS over a fake filesystem, the path walk and its mount table, the cache of names, held directories, the mount points' index and the mount tables, `/proc`'s paths and handles, device numbers, `mount -t tmpfs`'s options, the filesystem in memory, the initrd's archive |
 | Filesystems on a disk | `myfs`, `myfs_damage`, `overlay`, `erofs`, `erofs_z`, `lz4`, `fat32`, `fat32_write`, `crash_replay`, `persist_plan` | [How the filesystems are tested](#how-the-filesystems-are-tested): myfs against a model and in every crash state, the overlay, the EROFS reader and `tools/mkerofs` with compressed files and Linux's `mkfs.erofs` and `fsck.erofs` where the host has them, the LZ4 decoder, FAT32 read and written, the crash replay and the promises the `persist` scenario holds programs to |
 | Users, views and rights | `cred`, `scm_creds`, `viewids`, `viewmoves`, `netgrant`, `profiles` | Credentials, capabilities and permissions over every state of a small set, against models written from the manual pages; who a sender may say it is; the identities a view allows; views that move; the network grant's rules; profiles: their words, files that are wrong, the table and what applying one gives, the ready profiles |
-| The network | `net`, `reassembly`, `tcp`, `tcp_wire`, `tcp_script` (with the runner `tcp_script.zig`), `rtnetlink` | Packets and checksums, IPv4 reassembly, TCP step by step and over a lossy wire, segments as they come off the wire and damaged, the [TCP scripts](#tcp-scripts), route netlink's messages |
-| The display and input | `drm`, `evdev`, `screen_check` | DRM's ioctl numbers and structures against Linux's headers and the rules of its mode-setting core; the input devices' core and key tables; `tools/screen-check` |
+| The network | `net`, `reassembly`, `tcp`, `tcp_wire`, `tcp_script` (with the runner `tcp_script.zig`), `rtnetlink`, `bpf` | Packets and checksums, IPv4 reassembly, TCP step by step and over a lossy wire, segments as they come off the wire and damaged, the [TCP scripts](#tcp-scripts), route netlink's messages, classic BPF's checker and interpreter (socket filters) |
+| The display and input | `drm`, `evdev`, `uevent`, `screen_check` | DRM's ioctl numbers and structures against Linux's headers and the rules of its mode-setting core; the input devices' core and key tables; device events' form and what a write to a `uevent` file asks for; `tools/screen-check` |
 | `/proc`, logs and the profiler | `cpuinfo`, `log_format`, `profile_sort` | `/proc/cpuinfo` built from `cpuid`, log formatting, the profiler's sort |
 | MyOS's programs | `sh_words`, `env_file`, `util`, `deb`, `untar`, `http_get`, `dns_text`, `net_text`, `disk_layout`, `net_peer` | How the shell splits a line, how `init` reads `/etc/environment`, what the programs share, `userland`'s reading of Debian's packages and its HTTP client, `seed`'s tar unpacker, name lookups and the network programs' text, what `myos-install` puts on a disk, what `net-peer --serve` answers |
 

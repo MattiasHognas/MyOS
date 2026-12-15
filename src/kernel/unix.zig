@@ -81,6 +81,27 @@ pub const NAME_MAX = 108;
 /// A stream socket (a connection) or a datagram one.
 pub const Kind = enum { stream, dgram };
 
+/// What a socket is made as (`socket`'s type): a stream, datagrams, or a
+/// connection whose messages are kept apart (`SOCK_SEQPACKET`): a stream
+/// socket (`Kind.stream`) that is `seqpacket`.
+pub const Type = enum { stream, dgram, seqpacket };
+
+/// The messages a `SOCK_SEQPACKET` end holds unread; a sender of one more
+/// waits, as for room (Linux counts each message's memory against the
+/// buffer, and an empty one costs some).
+const MESSAGES = 64;
+/// Where each message not read yet ends in a `SOCK_SEQPACKET` stream
+/// (a count of bytes ever put in its buffer, as `Unix.written`).
+const Ends = struct {
+    items: [MESSAGES]u64 = undefined,
+    first: usize = 0,
+    count: usize = 0,
+
+    fn front(e: *const Ends) u64 {
+        return e.items[e.first];
+    }
+};
+
 /// A socket's address as `sun_path` has it: a path, or an abstract name
 /// (its first byte is 0, and every byte of `len` counts). `len` 0: none.
 pub const Name = struct {
@@ -171,7 +192,7 @@ pub const Creds = struct {
 /// end asked for them (`SO_PASSCRED`), as Linux's `maybe_add_creds`.
 fn credsFor(said: ?Creds, from: *const Unix, to: *const Unix) Creds {
     if (said) |c| return c;
-    return if (from.passcred or to.passcred) Creds.now() else .{};
+    return if (from.passcred or to.passcred or to.unaccepted) Creds.now() else .{};
 }
 
 /// Where in a stream the sender changes (`Creds`): the bytes from `at`
@@ -246,6 +267,11 @@ fn dropParcels(first: ?*Parcel) void {
 /// buffer, and the files passed with what is in it.
 pub const Unix = struct {
     kind: Kind,
+    /// `SOCK_SEQPACKET` (a stream socket): each write is a message, sent
+    /// whole or not at all, and a read ends at its end (what does not fit
+    /// is lost). `ends` says where the unread ones end.
+    seqpacket: bool = false,
+    ends: ?*Ends = null,
     /// Under the lock: its descriptor's, and its peer's while connected.
     refs: u32 = 1,
     state: State = .fresh,
@@ -292,6 +318,11 @@ pub const Unix = struct {
     peer_cred: ?Peer = null,
     /// `SO_PASSCRED`: what it reads comes with who sent it.
     passcred: bool = false,
+    /// A connection's end in a listener's queue, not yet accepted: what
+    /// is sent to it comes with who sent it, as the program that accepts
+    /// it may ask (Linux's `unix_passcred_enabled`, for a socket with no
+    /// `sk_socket` yet).
+    unaccepted: bool = false,
     /// Stream: where in what is unread the sender changes (null until
     /// one does), who sent the last byte put in `buf`, and who sent the
     /// byte at `taken`.
@@ -349,6 +380,7 @@ fn free(source: *readiness.Source) void {
     const u: *Unix = @fieldParentPtr("source", source);
     if (u.peer_cred) |c| c.release();
     if (u.marks) |m| heap.allocator.destroy(m);
+    if (u.ends) |e| heap.allocator.destroy(e);
     heap.allocator.free(u.buf);
     heap.allocator.destroy(u);
 }
@@ -385,10 +417,11 @@ const Gone = struct {
     }
 };
 
-/// A new socket of `kind`.
-pub fn create(kind: Kind) error{OutOfMemory}!*Unix {
+/// A new socket of the type `t`.
+pub fn create(t: Type) error{OutOfMemory}!*Unix {
+    const kind: Kind = if (t == .dgram) .dgram else .stream;
     const u = try heap.allocator.create(Unix);
-    u.* = .{ .kind = kind };
+    u.* = .{ .kind = kind, .seqpacket = t == .seqpacket };
     // A datagram socket can be sent to from the start.
     if (kind == .dgram) {
         u.buf = heap.allocator.alloc(u8, DGRAM_BUFFER) catch {
@@ -401,10 +434,11 @@ pub fn create(kind: Kind) error{OutOfMemory}!*Unix {
 
 /// Two sockets connected to each other (`socketpair`), each telling the
 /// other is the caller.
-pub fn pair(kind: Kind) error{OutOfMemory}![2]*Unix {
-    const a = try create(kind);
+pub fn pair(t: Type) error{OutOfMemory}![2]*Unix {
+    const kind: Kind = if (t == .dgram) .dgram else .stream;
+    const a = try create(t);
     errdefer destroy(a);
-    const b = try create(kind);
+    const b = try create(t);
     errdefer destroy(b);
     if (kind == .stream) {
         a.buf = try heap.allocator.alloc(u8, STREAM_BUFFER);
@@ -536,10 +570,10 @@ pub const Target = union(enum) {
     abstract: struct { name: Name, from: ?*const kview.View },
 };
 
-fn findLocked(target: Target, kind: Kind) ?*Unix {
+fn findLocked(target: Target, kind: Kind, seqpacket: bool) ?*Unix {
     var other = bound_list;
     while (other) |one| : (other = one.next) {
-        if (one.kind != kind) continue;
+        if (one.kind != kind or one.seqpacket != seqpacket) continue;
         switch (target) {
             .fs_id => |id| if (one.fs_id == id and id != 0) return one,
             .abstract => |want| if (one.name.abstract() and std.mem.eql(u8, one.name.slice(), want.name.slice())) {
@@ -604,7 +638,7 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
         defer gone.finish();
         const held = lock.acquire();
         defer lock.release(held);
-        const to = findLocked(target, .dgram) orelse return error.Refused;
+        const to = findLocked(target, .dgram, false) orelse return error.Refused;
         dropPeerLocked(u, &gone, false);
         u.peer = to;
         to.refs += 1;
@@ -613,7 +647,7 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
     }
     // The server's end, made before the lock is taken: it may not be
     // needed (nobody listening), and is then freed.
-    const end = try create(.stream);
+    const end = try create(if (u.seqpacket) .seqpacket else .stream);
     end.peer_cred = Peer.now(); // the client, as it is now
     var used = false;
     defer if (!used) destroy(end);
@@ -630,7 +664,7 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
             .connected => return error.IsConnected,
             else => return error.Invalid,
         }
-        const listener = findLocked(target, .stream) orelse return error.Refused;
+        const listener = findLocked(target, .stream, u.seqpacket) orelse return error.Refused;
         if (listener.state != .listening) return error.Refused;
         const slot = for (&listener.backlog) |*s| {
             if (s.* == null) break s;
@@ -666,6 +700,7 @@ pub fn connect(u: *Unix, target: Target, nonblock: bool, deadline: ?u64) Error!v
         end.refs += 1;
         u.peer_cred = if (listener.peer_cred) |c| c.copy() else null;
         u.state = .connected;
+        end.unaccepted = true;
         slot.* = end; // the queue holds `end`'s first reference until `accept`
         used = true;
         _ = listener.readers.endAll(0);
@@ -686,6 +721,7 @@ pub fn accept(l: *Unix, nonblock: bool) Error!*Unix {
             slot.* = null;
             _ = l.writers.endAll(0); // room in the queue
             end.passcred = l.passcred; // the listener's, as it is now (Linux's `unix_sock_inherit_flags`)
+            end.unaccepted = false;
             return end;
         }
         if (nonblock) return error.Again;
@@ -738,6 +774,7 @@ pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel, sa
     const held = lock.acquire();
     defer lock.release(held);
     if (u.kind != .stream) return error.Invalid;
+    if (u.seqpacket) return sendMessageLocked(u, data, nonblock, parcel, said);
     if (parcel != null and data.len == 0) return error.Invalid;
     var done: usize = 0;
     while (done < data.len) {
@@ -773,16 +810,66 @@ pub fn sendWith(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel, sa
     return done;
 }
 
+/// `sendWith` of a `SOCK_SEQPACKET` end: `data` as one message, put in
+/// whole once the peer has room for all of it and for one more message
+/// (`MESSAGES`), waiting for that unless `nonblock`. `error.TooLong` for
+/// one longer than the peer's buffer (`EMSGSIZE`). One of no bytes is a
+/// message too. With the lock.
+fn sendMessageLocked(u: *Unix, data: []const u8, nonblock: bool, parcel: ?*Parcel, said: ?Creds) Error!usize {
+    if (data.len > STREAM_BUFFER) return error.TooLong;
+    while (true) {
+        if (u.state != .connected) return error.NotConnected;
+        const p = u.peer orelse return error.Broken;
+        if (u.shut_write or u.broken) return error.Broken;
+        const ends = p.ends orelse blk: {
+            const e = heap.allocator.create(Ends) catch return error.OutOfMemory;
+            e.* = .{};
+            p.ends = e;
+            break :blk e;
+        };
+        const fits = p.buf.len - p.len >= data.len and ends.count < MESSAGES;
+        const marked = fits and (markLocked(p, credsFor(said, u, p)) catch return error.OutOfMemory);
+        if (!marked) {
+            if (nonblock) return error.Again;
+            if (!io.waitKillable(&p.writers, &lock)) return error.Interrupted;
+            continue;
+        }
+        if (parcel) |pc| {
+            pc.at = p.written;
+            pc.next = null;
+            if (p.parcels_last) |last| last.next = pc else p.parcels = pc;
+            p.parcels_last = pc;
+        }
+        p.put(p.head + p.len, data);
+        p.len += data.len;
+        p.written += data.len;
+        ends.items[(ends.first + ends.count) % MESSAGES] = p.written;
+        ends.count += 1;
+        _ = p.readers.endAll(0);
+        moved(p, true, false);
+        return data.len;
+    }
+}
+
 /// Read from a stream socket: what has come, up to `buf.len`; 0 at the
 /// end (the peer closed or shut down its writing, or we shut down our
 /// reading). Waits for something unless `nonblock`. With `peek` it is
 /// left there.
+/// `recv` of a `SOCK_SEQPACKET` socket: the next message, up to
+/// `buf.len` of it; `full` its whole length.
+pub fn recvMessage(u: *Unix, buf: []u8, nonblock: bool, peek: bool, full: *usize) Error!usize {
+    var parcel: ?*Parcel = null;
+    defer dropParcels(parcel);
+    var creds: ?Creds = null;
+    return recvWith(u, buf, nonblock, peek, &parcel, &creds, full);
+}
+
 pub fn recv(u: *Unix, buf: []u8, nonblock: bool, peek: bool) Error!usize {
     // Files that came with what is read here are not received: let go of.
     var parcel: ?*Parcel = null;
     defer dropParcels(parcel);
     var creds: ?Creds = null;
-    return recvWith(u, buf, nonblock, peek, &parcel, &creds);
+    return recvWith(u, buf, nonblock, peek, &parcel, &creds, null);
 }
 
 /// `recv`, and the files that were passed along with what it reads
@@ -791,14 +878,16 @@ pub fn recv(u: *Unix, buf: []u8, nonblock: bool, peek: bool) Error!usize {
 /// files of two messages are never mixed up; one that only looks
 /// (`peek`) gets none. With `SO_PASSCRED` on `u`, `creds` is who sent
 /// what it reads (all 0 if nothing), and a read ends where the sender
-/// changes; without, it is null.
-pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parcel, creds: *?Creds) Error!usize {
+/// changes; without, it is null. Of a `SOCK_SEQPACKET` end, one message
+/// (`recvMessageLocked`), whose whole length goes to `full`.
+pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parcel, creds: *?Creds, full: ?*usize) Error!usize {
     const held = lock.acquire();
     defer lock.release(held);
     parcel.* = null;
     // With nothing read, Linux's are all 0 (its `scm_cookie` as cleared).
     creds.* = if (u.passcred) Creds{ .pid = 0, .uid = 0, .gid = 0 } else null;
     if (u.kind != .stream) return error.Invalid;
+    if (u.seqpacket) return recvMessageLocked(u, buf, nonblock, peek, parcel, creds, full);
     while (true) {
         if (u.state != .connected and u.state != .closed) return error.NotConnected;
         if (u.len != 0 and buf.len != 0) {
@@ -849,6 +938,47 @@ pub fn recvWith(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parc
     }
 }
 
+/// `recvWith` of a `SOCK_SEQPACKET` end: the next message, as much of it
+/// as `buf` holds, the rest lost unless only looked at (`peek`); its
+/// whole length in `full`. With the lock.
+fn recvMessageLocked(u: *Unix, buf: []u8, nonblock: bool, peek: bool, parcel: *?*Parcel, creds: *?Creds, full: ?*usize) Error!usize {
+    while (true) {
+        if (u.state != .connected and u.state != .closed) return error.NotConnected;
+        if (u.ends) |e| if (e.count != 0) {
+            const size: usize = @intCast(e.front() - u.taken);
+            const n = @min(buf.len, size);
+            passMarksLocked(u);
+            if (u.passcred) creds.* = u.read_creds;
+            if (full) |f| f.* = size;
+            u.get(u.head, buf[0..n]);
+            if (!peek) {
+                if (u.parcels) |first| if (first.at == u.taken) {
+                    u.parcels = first.next;
+                    if (u.parcels == null) u.parcels_last = null;
+                    first.next = null;
+                    parcel.* = first;
+                };
+                u.taken += size;
+                passMarksLocked(u);
+                u.head = (u.head + size) % u.buf.len;
+                u.len -= size;
+                e.first = (e.first + 1) % MESSAGES;
+                e.count -= 1;
+                _ = u.writers.endAll(0);
+                if (u.peer) |p| moved(p, false, true);
+            }
+            return n;
+        };
+        if (u.reset) {
+            u.reset = false;
+            return error.Reset;
+        }
+        if (u.eof or u.shut_read) return 0;
+        if (nonblock) return error.Again;
+        if (!io.waitKillable(&u.readers, &lock)) return error.Interrupted;
+    }
+}
+
 /// The error `u` has for `SO_ERROR` (`ECONNRESET`: `Unix.reset`), told once.
 pub fn takeError(u: *Unix) bool {
     const held = lock.acquire();
@@ -865,6 +995,10 @@ const RECORD = 3;
 pub fn readableBytes(u: *Unix) usize {
     const held = lock.acquire();
     defer lock.release(held);
+    if (u.seqpacket) {
+        const e = u.ends orelse return 0;
+        return if (e.count == 0) 0 else @intCast(e.front() - u.taken);
+    }
     if (u.len == 0) return 0;
     if (u.kind == .stream) return u.len;
     var record: [RECORD]u8 = undefined;
@@ -898,7 +1032,7 @@ pub fn sendToWith(u: *Unix, target: ?Target, data: []const u8, nonblock: bool, p
     if (u.kind != .dgram) return error.Invalid;
     while (true) {
         if (u.shut_write) return error.Broken;
-        const to = if (target) |t| findLocked(t, .dgram) orelse return error.Refused else u.peer orelse return error.NotConnected;
+        const to = if (target) |t| findLocked(t, .dgram, false) orelse return error.Refused else u.peer orelse return error.NotConnected;
         if (to.state == .closed) return error.Refused;
         // A connected socket hears only its peer.
         if (to.peer) |only| {
@@ -1060,8 +1194,9 @@ pub fn ready(u: *Unix) Ready {
             const room = if (u.peer) |p| p.buf.len - p.len != 0 else true;
             const no_more_in = u.eof or u.shut_read;
             const no_more_out = u.broken or u.shut_write;
+            const messages = if (u.ends) |e| e.count != 0 else false;
             return .{
-                .in = u.len != 0 or no_more_in,
+                .in = u.len != 0 or messages or no_more_in,
                 .out = room,
                 .rdhup = no_more_in,
                 .hup = no_more_in and no_more_out,

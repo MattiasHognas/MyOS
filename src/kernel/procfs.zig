@@ -369,6 +369,40 @@ fn blockText(file: File, index: u8) error{OutOfMemory}![]u8 {
     return heap.allocator.dupe(u8, "");
 }
 
+/// The device whose `uevent` file is the generated file `file` of
+/// argument `arg` in `/sys`: its directory below `/sys` (written into
+/// `buf`) and its subsystem. Null for any other file.
+pub fn ueventDevice(file: File, arg: u8, buf: []u8) ?struct { devpath: []const u8, subsystem: []const u8 } {
+    switch (file) {
+        .input_a, .input_b, .input_c => {
+            const group: u2 = switch (file) {
+                .input_a => 0,
+                .input_b => 1,
+                else => 2,
+            };
+            const which = evdev.attrOf(group, arg) orelse return null;
+            const i = which.index;
+            const devpath = switch (which.attr) {
+                .uevent => std.fmt.bufPrint(buf, "/devices/virtual/input/input{d}", .{i}),
+                .event_uevent => std.fmt.bufPrint(buf, "/devices/virtual/input/input{d}/event{d}", .{ i, i }),
+                else => return null,
+            } catch return null;
+            return .{ .devpath = devpath, .subsystem = "input" };
+        },
+        .drm_sys => {
+            const kms = @import("drm/kms.zig");
+            const which = std.enums.fromInt(kms.SysFile, arg) orelse return null;
+            return switch (which) {
+                .card_uevent => .{ .devpath = kms.DEVPATH_CARD, .subsystem = "drm" },
+                .connector_uevent => .{ .devpath = kms.DEVPATH_CONNECTOR, .subsystem = "drm" },
+                .platform_uevent => .{ .devpath = kms.DEVPATH_PLATFORM, .subsystem = "platform" },
+                else => null,
+            };
+        },
+        else => return null,
+    }
+}
+
 /// A file of an input device's directory, by its kind and argument.
 fn inputText(file: File, arg: u8) error{OutOfMemory}![]u8 {
     const group: u2 = switch (file) {

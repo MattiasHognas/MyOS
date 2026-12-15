@@ -1764,6 +1764,40 @@ under `/sys/devices/virtual`, no keyboard repeats keys by itself, the
 keymap cannot be changed, there is no multi-touch, a device never goes
 away. The nodes are root's, [as above](#device-nodes).
 
+### Device events and udev
+
+Decided 2026-12-15 (`netlink.zig`, `uevent.zig`, `bpf.zig`). Devices
+are found and told of as on Linux: the kernel's events on a
+`NETLINK_KOBJECT_UEVENT` socket, a `uevent` file in each device's
+directory in `/sys`, and Debian's own `systemd-udevd` (package `udev`)
+making of them the properties and links programs look for. Chosen over
+`libudev-zero`, the plan before `apt` kept the tree: Debian has no `libudev-zero` in any release, libinput,
+wlroots and sway depend on systemd's `libudev1`, and libinput takes
+only the devices udev has given properties (`ID_INPUT`,
+`ID_INPUT_KEYBOARD`...), which only `udevd` writes.
+
+- `udevd` runs with no systemd: the Debian side starts it
+  (`systemd-udevd --daemon`, `udevadm trigger` for the subsystems and
+  the devices, `udevadm settle`), as whatever starts a desktop will.
+  MyOS's `init` does not, and nothing of MyOS's own needs it
+  ([Debian comes off whole](#debian-is-a-way-to-the-desktop-not-part-of-myos-and-it-comes-off-whole)).
+- What a view sees of device events: a message that names a device
+  (`DEVPATH=`, the kernel's and udev's alike) goes only to a socket
+  whose opener's view shows that device's directory under its `/sys`.
+  A view learns of no device its `/sys` does not show; messages that
+  name none pass, as sending needs `CAP_NET_ADMIN` anyway.
+- A socket's filter is classic BPF, checked as Linux checks it, so
+  every program it lets through ends; the interpreter is its own module
+  for seccomp to use too.
+- Left out, compared to Linux: devices that come and go while the
+  system runs (every device is there from boot: a USB port's change is
+  not handled and an input device never goes away), so the only events
+  after boot are the ones `uevent` writes ask for. `/proc/<pid>/root`
+  is not there: systemd's test for a chroot then says there is none,
+  which is what udev's tools need in Debian's tree (with the link, they
+  would find their root is not init's and do nothing, unless
+  `SYSTEMD_IN_CHROOT=0`).
+
 ## The display and the desktop
 
 ### The desktop, as decided 2026-12-01

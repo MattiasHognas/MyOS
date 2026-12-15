@@ -1425,6 +1425,13 @@ pub const PLATFORM_DRIVER = "simple-framebuffer";
 const CONNECTOR_DIR = "card0-" ++ CONNECTOR_NAME;
 const DEVICE_DIR = "/sys/devices/platform/" ++ PLATFORM_DEVICE;
 const CARD_DIR = DEVICE_DIR ++ "/drm/card0";
+
+/// The directories of the platform device, the card and the connector
+/// below `/sys` (their `DEVPATH` in a device event), and the subsystem
+/// of each.
+pub const DEVPATH_PLATFORM = DEVICE_DIR["/sys".len..];
+pub const DEVPATH_CARD = CARD_DIR["/sys".len..];
+pub const DEVPATH_CONNECTOR = DEVPATH_CARD ++ "/" ++ CONNECTOR_DIR;
 const DRIVER_DIR = "/sys/bus/platform/drivers/" ++ PLATFORM_DRIVER;
 const TO_CARD = "devices/platform/" ++ PLATFORM_DEVICE ++ "/drm/card0";
 

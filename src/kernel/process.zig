@@ -342,6 +342,12 @@ pub const Process = struct {
     /// (`PR_SET_CHILD_SUBREAPER`; `reparentChildren`). Not inherited by a
     /// child, kept across `execve`, as on Linux. Under the tree lock.
     child_subreaper: bool = false,
+    /// The signal it gets when its parent ends (`PR_SET_PDEATHSIG`; 0 for
+    /// none). The process's, where Linux keeps one for each thread and
+    /// sends it when the thread that made it ends. Not inherited by a
+    /// child; cleared by a change of identity and by an `execve` that
+    /// changes it.
+    pdeath_signal: std.atomic.Value(u8) = .init(0),
     /// The ID programs know the process by (`getpid`): its first thread's.
     pid: usize = 0,
     /// Its threads, linked through `Thread.proc_next`, and how many there
@@ -1254,6 +1260,9 @@ fn reparentChildren(p: *Process) ?*Process {
         }
         setParentLocked(child, adopter);
         linkChild(child);
+        // What it asked to be told by when its parent ends.
+        const pdeath = child.pdeath_signal.load(.acquire);
+        if (pdeath != 0) signal.sendProcessLocked(child, pdeath);
         // The adopter collects them (`waitChild`); an orphan that ended
         // already is news for it.
         if (adopter) |a| _ = a.children_changed.wakeAll();
@@ -1274,6 +1283,16 @@ pub fn isChildSubreaper(p: *Process) bool {
     const held = tree_lock.acquire();
     defer tree_lock.release(held);
     return p.child_subreaper;
+}
+
+/// `PR_SET_PDEATHSIG`: the signal `p` gets when its parent ends, 0 for none.
+pub fn setPdeathSignal(p: *Process, sig: u8) void {
+    p.pdeath_signal.store(sig, .release);
+}
+
+/// `PR_GET_PDEATHSIG`.
+pub fn pdeathSignal(p: *Process) u8 {
+    return p.pdeath_signal.load(.acquire);
 }
 
 /// The `siginfo` of the signal `sig` (`SIGCHLD`, mostly) a parent is sent
@@ -3372,7 +3391,10 @@ pub fn changeOwnCred(c: Cred, groups: ?*cred_mod.Groups) error{NotPermitted}!voi
     defer p.files_lock.release(held);
     const new_groups = groups orelse me.groups;
     if (!kview.allowsIds(viewSlot(p, me).*, heldIds(&c, new_groups))) return error.NotPermitted;
-    if (cred_mod.identityChanged(&me.cred, &c)) p.dumpable.store(0, .release);
+    if (cred_mod.identityChanged(&me.cred, &c)) {
+        p.dumpable.store(0, .release);
+        setPdeathSignal(p, 0);
+    }
     me.cred = c;
     if (groups) |g| {
         old_groups = me.groups;
@@ -4457,6 +4479,7 @@ noinline fn commitExecCred(p: *Process, me: *thread.Thread, cred: *const Cred) v
     const new = cred.*;
     const dumpable = cred_mod.dumpableAfterExec(&me.cred) and !cred_mod.identityChanged(&me.cred, &new);
     p.dumpable.store(@intFromBool(dumpable), .release);
+    if (cred_mod.identityChanged(&me.cred, &new)) setPdeathSignal(p, 0);
     me.cred = new;
     p.cred = new;
     p.main_tid = if (me.id == p.pid) 0 else me.id;

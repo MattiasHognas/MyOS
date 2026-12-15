@@ -28,6 +28,7 @@ const readiness = @import("../readiness.zig");
 const clock = @import("../clock.zig");
 const uaccess = @import("../uaccess.zig");
 const SpinLock = @import("../sync/spinlock.zig").SpinLock;
+const uevent = @import("../uevent.zig");
 
 const log = std.log.scoped(.input);
 
@@ -131,7 +132,26 @@ pub fn register(desc: *const Description) ?*Device {
     };
     log.info("event{d}: {s}", .{ index, d.name });
     if (on_added) |f| f(index);
+    announce(d.index, .add);
     return d;
+}
+
+/// The device events of the device `index` (`uevent.zig`): its own
+/// (`inputN`), then its event device's (`eventN`), as Linux's input core
+/// and evdev send theirs (for a removal the other way round).
+fn announce(index: u8, action: uevent.core.Action) void {
+    var top_path: [48]u8 = undefined;
+    var event_path: [64]u8 = undefined;
+    const top = std.fmt.bufPrint(&top_path, "/devices/virtual/input/input{d}", .{index}) catch return;
+    const event = std.fmt.bufPrint(&event_path, "{s}/event{d}", .{ top, index }) catch return;
+    const pairs = [2]struct { []const u8, Attr }{ .{ top, .uevent }, .{ event, .event_uevent } };
+    for (0..2) |k| {
+        const p = if (action == .remove) pairs[1 - k] else pairs[k];
+        const text = sysText(p[1], index) catch continue;
+        defer heap.allocator.free(text);
+        uevent.send(.{ .action = action, .devpath = p[0], .subsystem = "input", .device = text, .seqnum = 0 }) catch |e|
+            log.warn("no {s} event for {s}: {s}", .{ action.name(), p[0], @errorName(e) });
+    }
 }
 
 /// The time now, by the clocks events are stamped with.
