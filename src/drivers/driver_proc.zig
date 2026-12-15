@@ -25,8 +25,11 @@
 //! frames the driver receives are put in it and told of in batches,
 //! and frames the kernel put in are handed to the driver's `send` each
 //! time the driver comes to wait, after which it looks once at what it
-//! received (the driver's `poll`). Freestanding: it makes its own system
-//! calls and imports nothing but the two files beside it.
+//! received (the driver's `poll`). An input device it registers is the
+//! kernel's event device for it, behind a page the two share: its events
+//! are put in and told of together each time the driver comes to wait.
+//! Freestanding: it makes its own system calls and imports nothing but
+//! the two files beside it.
 
 /// The interface, and the device's calls, for the driver that uses this.
 pub const driver = @import("driver.zig");
@@ -140,6 +143,8 @@ pub const api: driver.Api = .{
     .netdev_link_changed = &netdevLinkChanged,
     .pci_config_read = &pciConfigRead,
     .netdev_counters = &netdevCounters,
+    .input_register = &inputRegister,
+    .input_report = &inputReport,
 };
 
 fn pciBar(_: driver.Device, idx: u8) callconv(.c) u64 {
@@ -222,6 +227,7 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
         // What the driver received told of, and what the kernel gave it to
         // send handed to it, before it waits.
         netService();
+        tellInput();
         if (check(arg)) return;
         // Each entry's interrupts since the last read.
         var counts: [uapi.IRQ_ENTRIES]u64 = @splat(0);
@@ -238,6 +244,7 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
 
 fn threadYield() callconv(.c) void {
     netService();
+    tellInput();
     _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 }
 
@@ -427,6 +434,64 @@ fn netService() void {
 fn answerSoon() void {
     if (net_poll) |poll| poll();
     tellReceived();
+}
+
+// An input device: the kernel's input layer, the driver behind the
+// shared page.
+
+/// The shared page (null: no device registered), and the events put in
+/// and not yet told of (`INPUT_KICK`).
+var input: ?*uapi.InputHeader = null;
+var input_untold: u32 = 0;
+
+/// What the input device did, counted from its start.
+pub var input_stats: struct {
+    /// Events put in, `INPUT_KICK`s that told of them, events dropped
+    /// because the kernel had not taken the ring in.
+    events: u64 = 0,
+    kicks: u64 = 0,
+    dropped: u64 = 0,
+} = .{};
+
+fn inputRegister(desc: *const driver.InputDescription) callconv(.c) ?*anyopaque {
+    if (input != null) return null; // one device
+    var req: uapi.InputAttach = .{ .description = @intFromPtr(desc) };
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.INPUT_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
+    const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared
+    if (failed(at)) return null;
+    input = @ptrFromInt(at);
+    return @ptrCast(&input);
+}
+
+/// An event put in the ring for the kernel: told of the next time the
+/// driver waits (a packet's events go together), or now when the ring is
+/// full.
+fn inputReport(_: ?*anyopaque, typ: u16, code: u16, value: i32) callconv(.c) void {
+    const h = input orelse return;
+    const head = @atomicLoad(u32, &h.head, .monotonic);
+    if (inputFull(h, head)) {
+        tellInput();
+        if (inputFull(h, head)) {
+            input_stats.dropped += 1;
+            return;
+        }
+    }
+    h.events[head % uapi.INPUT_SLOTS] = .{ .type = typ, .code = code, .value = value };
+    @atomicStore(u32, &h.head, head +% 1, .release);
+    input_untold += 1;
+    input_stats.events += 1;
+}
+
+fn inputFull(h: *uapi.InputHeader, head: u32) bool {
+    const n = uapi.inputFilled(head, @atomicLoad(u32, &h.tail, .acquire)) orelse return true;
+    return n >= uapi.INPUT_SLOTS;
+}
+
+fn tellInput() void {
+    if (input_untold == 0) return;
+    input_untold = 0;
+    input_stats.kicks += 1;
+    _ = syscall6(SYS_IOCTL, fd, uapi.INPUT_KICK, 0, 0, 0, 0);
 }
 
 /// What a driver program's entry does with the stack the kernel started

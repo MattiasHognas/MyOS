@@ -32,7 +32,9 @@
 //! For a network card the kernel made a card of its own for
 //! (`pcinet.zig`), the claim can attach to it as its driver: memory it
 //! shares with the kernel's network stack, mapped through the same
-//! descriptor, whose `read` also ends when there are frames to send.
+//! descriptor, whose `read` also ends when there are frames to send. For
+//! an input device (`pcinput.zig`), likewise with the input layer: a
+//! page of events from the driver to the kernel.
 //!
 //! **Taken back.** The device is stopped (MSI and MSI-X off, memory, I/O
 //! and bus mastering off), its domain taken down (its DMA stopped and
@@ -71,6 +73,8 @@ const readiness = @import("readiness.zig");
 const uaccess = @import("uaccess.zig");
 const user_memory = @import("user_memory.zig");
 const pcinet = @import("pcinet.zig");
+const pcinput = @import("pcinput.zig");
+const clock = @import("clock.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 
 const log = std.log.scoped(.pcidev);
@@ -104,6 +108,9 @@ pub const Slot = struct {
     /// The kernel's network device for it, when it is a card whose driver
     /// is a process (`pcinet.zig`).
     card: ?*pcinet.Card = null,
+    /// Its input device, when it is one whose driver is a process
+    /// (`pcinput.zig`).
+    input: ?*pcinput.Input = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
@@ -159,6 +166,13 @@ pub const Claim = struct {
     /// `read` (under the slot's lock).
     net_mem: ?*memfd.Object = null,
     net_events: u64 = 0,
+    /// For an input device's driver (`pcinput.zig`): the page it shares
+    /// with the kernel; and, under the slot's lock, when the first
+    /// interrupt not yet taken in came, by the monotonic clock and the
+    /// wall clock (0: none).
+    input_mem: ?*memfd.Object = null,
+    irq_mono: u64 = 0,
+    irq_real: u64 = 0,
 };
 
 /// What a mapping of the registers holds: the claim, through its node.
@@ -308,11 +322,13 @@ fn stop(c: *Claim) void {
     // No driver for its card from here on: nothing is sent into the
     // memory that is freed below.
     pcinet.detach(c);
+    pcinput.detach(c);
     msi.disableAll(d);
     pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
     iommu.detach(&c.domain, d);
     for (c.dma[0..c.n_dma]) |m| memfd.release(m.mem);
     if (c.net_mem) |m| memfd.release(m);
+    if (c.input_mem) |m| memfd.release(m);
 }
 
 /// The open file is taken back (`revoke.zig`): the device is stopped at
@@ -374,11 +390,12 @@ pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u6
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
     if (offset >= uapi.NET_OFFSET) {
-        if (offset != uapi.NET_OFFSET or length > uapi.NET_SIZE) return err(.INVAL);
+        const input = offset >= uapi.INPUT_OFFSET;
+        if (offset != (if (input) uapi.INPUT_OFFSET else uapi.NET_OFFSET) or length > (if (input) uapi.INPUT_SIZE else uapi.NET_SIZE)) return err(.INVAL);
         const mem = blk: {
             const held = c.slot.lock.acquire();
             defer c.slot.lock.release(held);
-            const m = c.net_mem orelse return err(.INVAL);
+            const m = (if (input) c.input_mem else c.net_mem) orelse return err(.INVAL);
             memfd.retain(m);
             break :blk m;
         };
@@ -463,6 +480,8 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.NET_ATTACH => pcinet.attach(c, arg),
         uapi.NET_KICK => pcinet.kick(c),
         uapi.NET_LINK => pcinet.setLink(c, arg),
+        uapi.INPUT_ATTACH => pcinput.attach(c, arg),
+        uapi.INPUT_KICK => pcinput.kick(c),
         else => err(.NOTTY),
     };
 }
@@ -575,6 +594,11 @@ fn onIrq(frame: *idt.Frame) void {
     defer s.lock.release(held);
     const c = s.claim orelse return;
     c.irqs[vector_entry[frame.vector]] += 1;
+    // When an input device's events came (`pcinput.zig`).
+    if (s.input != null and c.irq_mono == 0) {
+        c.irq_mono = clock.nanos();
+        c.irq_real = clock.wallNanos();
+    }
     changedLocked(c);
 }
 
@@ -582,6 +606,16 @@ fn changedLocked(c: *Claim) void {
     c.version +%= 1;
     _ = c.readers.endAll(0);
     c.source.changed();
+}
+
+/// When the first interrupt the claim's driver has not taken in yet came
+/// (`pcinput.zig`), and none from here on: null if none came.
+pub fn takeIrqTime(c: *Claim) ?struct { mono: u64, real: u64 } {
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    if (c.irq_mono == 0) return null;
+    defer c.irq_mono = 0;
+    return .{ .mono = c.irq_mono, .real = c.irq_real };
 }
 
 /// A card's driver is told of frames to send (`pcinet.zig`, under the

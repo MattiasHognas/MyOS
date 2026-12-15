@@ -1787,6 +1787,8 @@ which drivers the machine has.
 Decided 2026-12-14; a target. The network cards' drivers, the e1000e's
 and virtio-net's, run as processes
 ([below](#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)),
+and virtio's input devices'
+([below](#an-input-devices-driver-is-a-process-the-input-layer-across-a-shared-ring)),
 on what a driver in a process is given
 ([below](#a-device-is-handed-to-a-process-through-its-node)); every
 other driver of the machine's own devices is still compiled into the
@@ -1806,7 +1808,9 @@ that has none today, most of all for the disk. So each driver is moved
 alone and measured before it replaces the one in the kernel, and the
 cost that is accepted is written down in numbers. What stays in the
 kernel (the timers, the interrupt controllers, the bus's enumeration,
-the port the kernel's own messages go to) is named with its reason.
+the port the kernel's own messages go to, the PS/2 controller:
+[below](#the-ps2-keyboard-and-mouse-stay-in-the-kernel)) is named with its
+reason.
 
 Chosen over new drivers only as processes with the existing ones left
 in the kernel (the smaller change, which keeps today's speed on the
@@ -1977,6 +1981,81 @@ anyway), over a thread of the kernel's taking in what the driver put
 in (a wake-up more for each batch), and over system calls of its own
 for each frame. Not done yet: more than one queue a card, and checksum
 and segmentation offloads.
+
+### An input device's driver is a process, the input layer across a shared ring
+
+Decided 2026-12-15 (`kernel/pcinput.zig`, `drivers/pcidev_uapi.zig`,
+`drivers/driver_proc.zig`, `drivers/virtio_input_main.zig`). The
+virtio keyboard, mouse and tablet are each driven by a process, the
+same driver that ran in ring 0 written against the interface, which
+has two calls more for it (`input_register`, `input_report`, version
+3). The input layer, evdev, stays the kernel's: it is what programs
+open, and its rules are Linux's.
+
+- **The event device stays the kernel's.** Only the driver can say what
+  the device is (its configuration), so the event device is made at the
+  first driver's attach (`INPUT_ATTACH`, with the description), and kept
+  for as long as the kernel runs. A driver started again attaches to
+  the same one and must describe the same device; programs that had it
+  open read on. A driver's end lets go of every key it had down, as
+  Linux does when a device goes, so no key is held down while no driver
+  runs. The boot waits (up to 3 s) for the first attach of each before
+  it starts the first program, so it finds the devices there as before.
+- **One ring, a page the two share,** as a network card's receive ring:
+  256 events of 8 bytes, the process the producer, the kernel the
+  consumer, with free-running counters. The driver tells of what it put
+  in once on its way back to waiting (`INPUT_KICK`), a packet's events
+  together, and the kernel gives them to evdev in that call on the
+  driver's thread. The kernel loads each event in one read before it
+  looks at it, checks the counters, and evdev drops what the device did
+  not say it reports. Nothing goes the other way: the keyboard's lights
+  are not set on any device yet.
+- **Stamped with the interrupt's time.** The kernel notes when the
+  device's interrupt came and stamps the events it takes in with that,
+  as a driver in ring 0 stamps them in its interrupt handler: the time
+  a program reads in each event is when the key was pressed, not when
+  the driver's process came to run, which pointer acceleration and key
+  repeat go by.
+
+What it costs: a key takes some 11 µs more from the interrupt to the
+program under KVM (a median of 37 µs against 26 µs in ring 0), the
+thread's wake and the device's notify through the emulated IOMMU;
+well below a frame's 16,700 µs at 60 Hz (`docs/development.md`, "An
+input device whose driver is a process").
+
+### The PS/2 keyboard and mouse stay in the kernel
+
+Decided 2026-12-15 (`drivers/ps2_keyboard.zig`, `drivers/ps2_mouse.zig`).
+The i8042 controller and the keyboard and mouse behind it are named
+among what stays in ring 0, with these reasons:
+
+- **The kernel's console keyboard.** The PS/2 keyboard gives the
+  kernel's terminal its characters from the first moment of the boot,
+  before any process runs and when none can (no `init`, a driver
+  program that cannot start), as the serial port carries the kernel's
+  own messages. A machine's last way to be talked to is not to depend
+  on a process being scheduled.
+- **The controller is also the machine's reset line.** The i8042's
+  command port (0x64) takes the command that pulses the CPU's reset
+  (0xFE, which MyOS's reboot uses) and, on real machines, writes to its
+  output port (the A20 gate and the reset line). The CPU's I/O
+  permission bitmap grants a port whole, so a process given the
+  controller could reset the machine; only the kernel reading every
+  command would hold it to the keyboard's and mouse's, which is most of
+  the driver left in the kernel anyway. The data port is shared by the
+  keyboard and the mouse, so neither could be a process alone.
+- **Nothing to confine with an IOMMU.** The controller does no DMA: a
+  fault in its driver is a wrong byte, not a write to any memory. What
+  a process would hold is the I/O ports and two ISA interrupts (1 and
+  12, edge-triggered through the I/O APIC), for which nothing is handed
+  to processes today.
+
+Chosen over a process given ports 0x60 and 0x64 through its TSS's I/O
+bitmap (as Linux's `ioperm`, scoped to those two ports) with IRQ 1 and
+12 as events, and over a port call each through the kernel that
+refuses the reset and output-port commands. The PS/2 keyboard and
+mouse are on few real machines today and on QEMU's; the USB ones,
+xHCI's, are to move out as their own step.
 
 ### The kernel starts the driver programs and starts them again
 

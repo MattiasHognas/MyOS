@@ -900,6 +900,41 @@ untold.)
   doorbell from the sender's system call would save the 0.5 µs of the
   driver's wake, and would put the device's queues in the kernel.
 
+### An input device whose driver is a process
+
+The `input` scenario times keys from the device's interrupt to the
+program's read: `/test/evdev` asks for the monotonic clock's stamps
+(`EVIOCSCLOCKID`), the host presses and lets go of a key 20 times
+(0.03 s apart) on the PS/2 keyboard and then on the virtio keyboard,
+and for each of the 40 events the program takes its stamp from the
+time it read it. Under KVM (`MYOS_INPUT_CPU=host MYOS_INPUT_CPUS=1
+scripts/test-qemu.sh input`), one CPU, three runs each; "ring 0" is
+the tree before the move, whose virtio keyboard is not behind the
+IOMMU:
+
+| Keyboard | Ring 0: least / median / most | Ring 3: least / median / most |
+| --- | --- | --- |
+| virtio, run 1 | 22 / 26 / 55 µs | 29 / 37 / 73 µs |
+| virtio, run 2 | 21 / 27 / 56 µs | 33 / 59 / 83 µs |
+| virtio, run 3 | 22 / 29 / 57 µs | 28 / 38 / 76 µs |
+| PS/2 (in the kernel in both) | 14 / 28 to 31 / 61 µs | 12 / 31 to 36 / 67 µs |
+
+A key takes some 11 µs more, well below what a person notices (a frame
+at 60 Hz is 16,700 µs). Where they go, timed in one run with stamps
+in the kernel and in the driver (medians of 40 interrupts):
+
+- The interrupt to the driver's thread back from its wait: 13 µs. In
+  ring 0 the handler read the ring at once; here the kernel wakes the
+  thread and switches to the process.
+- The used ring read and the events put in the shared ring: 0.8 µs.
+- The device told of the buffers given back (its queue's notify
+  register written): 9.3 µs, a VM exit in which QEMU reads the queue
+  through its emulated IOMMU. Ring 0 wrote it too, without the IOMMU.
+- With one CPU the program reads only once the driver's thread has
+  gone back to waiting, so the notify is on the way. Telling the
+  kernel at the packet's end, before the notify, brought the driver's
+  part from 13 to 3.6 µs but the key's time stayed at 38 µs.
+
 ## Room on the kernel stack
 
 A kernel stack is 16 KiB
@@ -978,9 +1013,9 @@ that copies a link of the image up through the overlay into myfs
 | `src/abi/linux.zig` | The user/kernel ABI (Linux's syscall numbers, error values and flags), imported by the kernel and by user programs (see [syscalls](syscalls.md)) |
 | `src/arch/x86_64/` | GDT/TSS with the double-fault, NMI, debug and machine-check emergency stacks, IDT and interrupt entry, APIC, paging (`vmm`), context switch, syscall entry and the `sysretq`/`iretq` choice (`syscall`, `sysret`), per-CPU data behind the GS base (`percpu`), starting the other CPUs (`smp`), requests between CPUs (`ipi`), x87/SSE/AVX state (`fpu`), fault-tolerant user copies and UMIP/SMEP/SMAP (`usercopy`), speculation guards (`nospec`), the Meltdown check (`meltdown`), port I/O |
 | `src/boot/limine.zig` | Limine boot protocol requests and responses |
-| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI (`msi`) and MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against and the same interface for a driver that runs as a process (`driver_proc`, over the calls of `pcidev_uapi`), the IOMMU (`iommu`, over Intel's `vtd`, its tables and registers `vtd_core`, and AMD's `amdvi`, its tables, commands and events `amdvi_core`), NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net, the e1000e (and `e1000e_main`, its program: it runs as a process), USB (`xhci`, `hid`) |
+| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI (`msi`) and MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against and the same interface for a driver that runs as a process (`driver_proc`, over the calls of `pcidev_uapi`), the IOMMU (`iommu`, over Intel's `vtd`, its tables and registers `vtd_core`, and AMD's `amdvi`, its tables, commands and events `amdvi_core`), NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net, the e1000e (and `e1000e_main`, its program: it runs as a process), virtio-input (and `virtio_input_main`: likewise), USB (`xhci`, `hid`) |
 | `src/firmware/acpi.zig` | ACPI table discovery and MADT parsing |
-| `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`), the drivers that are processes, started and started again (`driver_programs`), a PCI device handed to a process (`pcidev`) and a network card whose driver is one (`pcinet`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
+| `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`), the drivers that are processes, started and started again (`driver_programs`), a PCI device handed to a process (`pcidev`), a network card whose driver is one (`pcinet`) and an input device whose driver is one (`pcinput`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
 | `src/kernel/block/` | The block layer: devices and their registry, GPT partitions, nodes in `/dev`, a disk in memory, the recorder of writes for the crash replay |
 | `src/kernel/net/` | The network stack (`stack`), TCP (`tcp`), packets, DHCP, fragment reassembly, route netlink's messages |
 | `src/kernel/sync/` | Spinlocks, wait queues, mutexes and the timer queue; `src/kernel/timer.zig` drives the timers and provides sleep |
@@ -1048,7 +1083,10 @@ The kernel reads the descriptor from the initrd's file before it starts
 the program, and refuses one written for another interface version. A
 network card's driver registers its card through the interface
 (`netdev_register`) and is the kernel's card for the device from then
-on, across the memory the two share.
+on, across the memory the two share. An input device's driver registers
+its device (`input_register`, with what it is) and reports its events
+(`input_report`), which reach the kernel's event device for it in a
+page the two share.
 
 ### Waiting, locking and time in kernel code
 

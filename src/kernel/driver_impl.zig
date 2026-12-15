@@ -22,6 +22,8 @@ const thread = @import("../kernel/thread.zig");
 const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
 const lock_order = @import("../kernel/sync/lock_order.zig");
 const netdev = @import("../kernel/net/netdev.zig");
+const evdev = @import("../kernel/input/evdev.zig");
+const pcinput = @import("../kernel/pcinput.zig");
 
 const log = std.log.scoped(.driver);
 
@@ -47,6 +49,8 @@ pub const api: driver.Api = .{
     .netdev_link_changed = &netdevLinkChanged,
     .pci_config_read = &pciConfigRead,
     .netdev_counters = &netdevCounters,
+    .input_register = &inputRegister,
+    .input_report = &inputReport,
 };
 
 fn pciBar(d: pci.Device, idx: u8) callconv(.c) u64 {
@@ -240,4 +244,14 @@ fn pciConfigRead(d: pci.Device, offset: u16, size: u8) callconv(.c) u32 {
 /// kernel reads those of the drivers that are processes only.
 fn netdevCounters(_: ?*anyopaque) callconv(.c) ?*driver.NetCounters {
     return null;
+}
+
+/// An input device of a driver in the kernel's ring: the input layer's,
+/// as a process's is made (`pcinput.register`).
+fn inputRegister(desc: *const driver.InputDescription) callconv(.c) ?*anyopaque {
+    return pcinput.register(desc);
+}
+
+fn inputReport(dev: ?*anyopaque, typ: u16, code: u16, value: i32) callconv(.c) void {
+    if (dev) |d| evdev.report(@ptrCast(@alignCast(d)), typ, code, value);
 }

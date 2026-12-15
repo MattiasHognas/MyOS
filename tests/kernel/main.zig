@@ -5440,6 +5440,10 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
     {
         const irq = helpers.enableInterrupts();
         defer helpers.restoreInterrupts(irq);
+        // As the kernel's own boot does: the input drivers' devices
+        // attached first, and their lines written before the ones the
+        // host looks for here.
+        if (!root.kernel.driver_programs.waitInputs(3000)) log.warn("an input device's driver did not attach in 3 s", .{});
         const used = sysdisk.use(cmdline);
         if (!used.state)
             panicFmt("seed scenario: the disk's state partition cannot be laid over the root ({s})", .{cmdline});

@@ -1,6 +1,7 @@
-//! Host tests for the rings a network card's driver in a process shares
-//! with the kernel (`src/drivers/pcidev_uapi.zig`): their layout, the
-//! counters a consumer takes from, and when a producer tells.
+//! Host tests for the rings a network card's or an input device's driver
+//! in a process shares with the kernel (`src/drivers/pcidev_uapi.zig`):
+//! their layout, the counters a consumer takes from, and when a producer
+//! tells; and an input device's description (`driver.zig`).
 
 const std = @import("std");
 const uapi = @import("pcidev_uapi");
@@ -59,4 +60,39 @@ test "the driver's counters: in the header, on a cache line of their own, room f
     try expect(@offsetOf(uapi.NetHeader, "counters") >= @offsetOf(uapi.NetHeader, "rx_len") + uapi.NET_SLOTS * 4);
     try expect(@sizeOf(driver.NetCounters) <= uapi.NET_COUNTERS * 8);
     try expect(@sizeOf(driver.NetCounters) % 8 == 0);
+}
+
+test "the input ring: one page, its counters each on a cache line of their own, events of 8 bytes" {
+    try expect(@sizeOf(uapi.InputHeader) <= uapi.INPUT_SIZE);
+    try expectEqual(@as(usize, 8), @sizeOf(uapi.InputEvent));
+    try expect(@offsetOf(uapi.InputHeader, "tail") - @offsetOf(uapi.InputHeader, "head") >= 64);
+    try expect(@offsetOf(uapi.InputHeader, "events") - @offsetOf(uapi.InputHeader, "tail") >= 64);
+    // Each event is 8-aligned, so the kernel reads it in one load.
+    try expect(@offsetOf(uapi.InputHeader, "events") % 8 == 0);
+    // Its offsets apart from the network card's and the DMA memory's.
+    try expect(uapi.INPUT_OFFSET > uapi.NET_OFFSET + uapi.NET_SIZE);
+}
+
+test "what the kernel may take of the input ring: up to a full ring, across the wrap" {
+    try expectEqual(@as(?u32, 0), uapi.inputFilled(9, 9));
+    try expectEqual(@as(?u32, uapi.INPUT_SLOTS), uapi.inputFilled(uapi.INPUT_SLOTS, 0));
+    try expectEqual(@as(?u32, 3), uapi.inputFilled(1, 0xFFFF_FFFE));
+    try expectEqual(@as(?u32, null), uapi.inputFilled(uapi.INPUT_SLOTS + 1, 0));
+    try expectEqual(@as(?u32, null), uapi.inputFilled(4, 5));
+}
+
+test "an input device's description: Linux's evdev's bit maps, laid out for the C ABI" {
+    var d: driver.InputDescription = .{};
+    // As many bits as evdev's maps: keys to KEY_MAX (0x2ff), sound to
+    // SND_MAX, force feedback to FF_MAX (0x7f), axes to ABS_MAX (0x3f).
+    try expectEqual(@as(usize, 0x300), d.key.len * 64);
+    try expectEqual(@as(usize, 0x80), d.ff.len * 64);
+    try expectEqual(@as(usize, 64), d.absinfo.len);
+    driver.InputDescription.set(&d.key, 0x110); // BTN_LEFT
+    try expect(driver.InputDescription.has(&d.key, 0x110));
+    try expectEqual(@as(u64, 1) << 16, d.key[4]);
+    // A bit past the map is neither set nor had.
+    driver.InputDescription.set(&d.rel, 64);
+    try expect(!driver.InputDescription.has(&d.rel, 64));
+    try expectEqual(@as(u64, 0), d.rel[0]);
 }

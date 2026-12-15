@@ -15,7 +15,8 @@
 //! mouse and the virtio keyboard and tablet open, then
 //! `MYOS_INPUT_INJECT` printed, and the keys, clicks and moves the host
 //! injects then read from all four, each printed as evtest prints it,
-//! until all have come (`MYOS_INPUT_SEEN`).
+//! until all have come (`MYOS_INPUT_SEEN`); then how long the keys the
+//! host sends to the two keyboards take to reach it (`latency`).
 //!
 //! Exits with 0, or with the number of the first failing check.
 
@@ -454,5 +455,65 @@ fn injected() noreturn {
         }
     }
     lib.write("MYOS_INPUT_SEEN\n");
+    latency(wants[0].fd, wants[2].fd);
     lib.exit(0);
+}
+
+/// Key events the host sends to each keyboard for the latency: 20
+/// presses and their releases.
+const LATENCY_EVENTS = 40;
+
+fn monoNanos() u64 {
+    var ts: [2]i64 = undefined;
+    _ = lib.syscall(Sys.clock_gettime, abi.CLOCK.MONOTONIC, @intFromPtr(&ts), 0);
+    return @intCast(ts[0] * std.time.ns_per_s + ts[1]);
+}
+
+/// How long a key takes from its interrupt to a program: each event's
+/// stamp (the monotonic clock's, taken when the device's interrupt came)
+/// against the clock when `poll` and `read` gave it here, as a program
+/// waiting in `poll` as libinput does sees it. The host sends a key to
+/// the PS/2 keyboard and one to the virtio keyboard in turn after
+/// `MYOS_INPUT_LATENCY`; each keyboard's times are printed in
+/// microseconds, their least, median and most.
+fn latency(ps2_fd: u64, virtio_fd: u64) void {
+    const fds = [2]u64{ ps2_fd, virtio_fd };
+    const names = [2][]const u8{ "PS/2 keyboard", "virtio keyboard" };
+    var times: [2][LATENCY_EVENTS]u64 = undefined;
+    var counts = [2]usize{ 0, 0 };
+    var pfds: [2]abi.PollFd = undefined;
+    for (fds, &pfds) |fd, *p| {
+        var id: u32 = abi.CLOCK.MONOTONIC;
+        expect(ioctl(fd, EVIOCSCLOCKID, @intFromPtr(&id)) == 0, 140);
+        var out: [64]Event = undefined;
+        while (!lib.isError(readEvents(fd, &out))) {} // what came before
+        p.* = .{ .fd = @intCast(fd), .events = POLL.IN, .revents = 0 };
+    }
+    lib.write("MYOS_INPUT_LATENCY\n");
+    while (counts[0] < LATENCY_EVENTS or counts[1] < LATENCY_EVENTS) {
+        const n = lib.syscall(Sys.poll, @intFromPtr(&pfds), pfds.len, 10_000);
+        if (lib.isError(n) or n == 0) break;
+        for (&pfds, 0..) |*p, k| {
+            if (p.revents & POLL.IN == 0) continue;
+            var out: [64]Event = undefined;
+            const got = readEvents(fds[k], &out);
+            const now = monoNanos();
+            if (lib.isError(got)) continue;
+            for (out[0 .. got / @sizeOf(Event)]) |e| {
+                if (e.type != EV_KEY or counts[k] == LATENCY_EVENTS) continue;
+                const stamp: u64 = @intCast(e.sec * std.time.ns_per_s + e.usec * std.time.ns_per_us);
+                times[k][counts[k]] = (now -| stamp) / std.time.ns_per_us;
+                counts[k] += 1;
+            }
+        }
+    }
+    // (On a line of its own: the PS/2 keyboard's keys are echoed by the
+    // terminal.)
+    lib.write("\n");
+    for (0..2) |k| {
+        const t = times[k][0..counts[k]];
+        expect(t.len == LATENCY_EVENTS, 141 + k);
+        std.mem.sort(u64, t, {}, std.sort.asc(u64));
+        lib.print("evdev: latency of the {s}: {d} events, least {d} us, median {d} us, most {d} us\n", .{ names[k], t.len, t[0], t[t.len / 2], t[t.len - 1] });
+    }
 }

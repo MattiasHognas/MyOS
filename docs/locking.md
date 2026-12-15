@@ -1,3 +1,4 @@
+| An input device's ring lock | `input_rx` | An input device whose driver is a process: held while the events it told of are taken in (at most the ring's 256) and given to the input layer, whose device lock is a condition lock taken inside it, and while a driver attaches or detaches | `pcinput.zig` |
 # Concurrency and locking
 
 How kernel code stays correct when it can be interrupted, preempted and run
@@ -200,21 +201,22 @@ above it or of its own rank.
 13. `net_conn`: a TCP connection's lock (never two of them)
 14. `net_stack`: the network stack's lock
 15. `net_loop`: a CPU's loopback queue's lock; a connection's or the stack's is held while it sends through the card's transmit queue, a condition lock
-16. `condition`: a condition's lock (including a mutex's internal lock and an epoll instance's)
-17. `condition_nested`: a second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first; the IOMMU's lock (`drivers/vtd.zig`, `drivers/amdvi.zig`), taken while a handed-out device's is held
-18. `readiness`: an object's pollers' lock (`readiness.zig`)
-19. `epoll_ready`: an epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock
-20. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
-21. `nvme_queue`: an NVMe queue pair's lock (`drivers/nvme.zig`; never two of them), also taken by the interrupt handler of the queue's CPU and by a reset, one queue at a time; a thread waiting for a command sets a timer and is woken under it
-22. `timer`: a CPU's timer lock
-23. `scheduler`: the scheduler lock
-24. `heap_cache`: a CPU's heap-cache lock (never two of them)
-25. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
-26. `page_cache`: a CPU's cache of free pages' lock (never two of them)
-27. `page_allocator`: the page-allocator lock
-28. `random`: the random-generator lock
-29. `pci_config`: the PCI configuration lock
-30. `console`: the console lock
+16. `input_rx`: an input device's ring lock (`pcinput.zig`), held while it gives the input layer an event
+17. `condition`: a condition's lock (including a mutex's internal lock and an epoll instance's)
+18. `condition_nested`: a second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first; the IOMMU's lock (`drivers/vtd.zig`, `drivers/amdvi.zig`), taken while a handed-out device's is held
+19. `readiness`: an object's pollers' lock (`readiness.zig`)
+20. `epoll_ready`: an epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock
+21. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
+22. `nvme_queue`: an NVMe queue pair's lock (`drivers/nvme.zig`; never two of them), also taken by the interrupt handler of the queue's CPU and by a reset, one queue at a time; a thread waiting for a command sets a timer and is woken under it
+23. `timer`: a CPU's timer lock
+24. `scheduler`: the scheduler lock
+25. `heap_cache`: a CPU's heap-cache lock (never two of them)
+26. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
+27. `page_cache`: a CPU's cache of free pages' lock (never two of them)
+28. `page_allocator`: the page-allocator lock
+29. `random`: the random-generator lock
+30. `pci_config`: the PCI configuration lock
+31. `console`: the console lock
 
 `tests/host/lock_order_test.zig` holds the ranks to this order.
 

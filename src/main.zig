@@ -56,7 +56,6 @@ pub const drivers = struct {
     pub const iommu = @import("drivers/iommu.zig");
     pub const msi = @import("drivers/msi.zig");
     pub const hid = @import("drivers/hid.zig");
-    pub const virtio_input = @import("drivers/virtio_input.zig");
     pub const virtio_gpu = @import("drivers/virtio_gpu.zig");
     pub const ps2_mouse = @import("drivers/ps2_mouse.zig");
 };
@@ -120,6 +119,7 @@ pub const kernel = struct {
     pub const posix_timer = @import("kernel/posix_timer.zig");
     pub const pcidev = @import("kernel/pcidev.zig");
     pub const pcinet = @import("kernel/pcinet.zig");
+    pub const pcinput = @import("kernel/pcinput.zig");
     pub const driver_programs = @import("kernel/driver_programs.zig");
     pub const shm = @import("kernel/shm.zig");
     pub const readiness = @import("kernel/readiness.zig");
@@ -651,7 +651,6 @@ noinline fn initRest() void {
     // devices found that it matches, so nothing here has to know which
     // drivers the machine has.
     pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
-    pci.register(.{ .match = drivers.virtio_input.MATCH, .probe = drivers.virtio_input.probe });
     pci.register(.{ .match = drivers.virtio_gpu.MATCH, .probe = drivers.virtio_gpu.probe });
     pci.register(.{ .match = .{ .class = .{ .class = 0x0c, .subclass = 0x03, .progif = 0x30 } }, .probe = drivers.xhci.probe });
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
@@ -776,6 +775,10 @@ pub fn initArgs(line: []const u8, out: *[INIT_ARGS_MAX][]const u8) []const []con
 /// The end of boot in a kernel that is not the test kernel: the first
 /// program, then nothing more for the boot thread.
 fn startUserSpace() noreturn {
+    // The input devices whose drivers are processes given their event
+    // devices first (a moment after their drivers start), so that the
+    // first program finds every input device there.
+    if (!kernel.driver_programs.waitInputs(3000)) log.warn("an input device's driver did not attach in 3 s", .{});
     drivers.ps2_mouse.init();
     keyboard.init();
     // The system's image and state, if the command line names them.
