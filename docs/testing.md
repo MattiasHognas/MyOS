@@ -590,8 +590,8 @@ vary with the host's CPU, and the boots of the `userland` scenario go
 down other paths, so a threshold there would either print on every run or
 say nothing the KVM run does not.
 
-Where the peak stands, in a Debug build under KVM: 10384 bytes for the
-suite (10960 had the deepest allocation grown the heap) and 10872 for
+Where the peak stands, in a Debug build under KVM: 10336 bytes for the
+suite (10912 had the deepest allocation grown the heap) and 10824 for
 `userland`'s boot into Debian. A release build's frames are about half
 the size. Which path is deepest changes from run to run, by what is
 cached.
@@ -629,7 +629,10 @@ two levels, mounted again with the page cache emptied before each call:
   extent for it is in a leaf of the tree no lookup read, so the leaf is
   read through the device's pages in the cache below the file's. That is
   the path a library's page takes under Debian's `apt-get`, and the
-  deepest of the suite.
+  deepest of the suite. It also sets times with `utimensat` (`/test/exec
+  utimens`, `/test/utimes`) of the volume's files and of the image's,
+  which the overlay copies up first, with the directories above them:
+  the calls `dpkg` makes of every file it unpacks.
 - "myfs: files left open and nameless by a crash are freed by the next
   mount, read cold, on the committer's stack" (`myfs_cases.crashOrphans`:
   240 files opened and unlinked, the power cut, the mount; freeing them
@@ -696,7 +699,16 @@ a release build:
   own there, and a release build, whose frames are small, inlines them.
   `@call(.never_inline, ...)` is no way to say "only in Debug": a Debug
   build keeps the arguments' tuple as one more copy in the caller's
-  frame.
+  frame, with any modifier. Where a release build is to inline what a
+  Debug build calls, the call is written twice, plain under
+  `small_frames` and `@call(.always_inline, ...)` else (`Path.fromWalk`
+  and `fromWalkInto`, the walk's steps).
+- What a call through an overlay does before its deepest step is done
+  in a function that has returned by then: the directory a file or link
+  copied up goes into is made from a frame that holds nothing else
+  (`overlay.copyFile`, `copyLink`), and `utimensat` reads its arguments
+  and checks its permission in functions of their own (`Utimens.make`,
+  `utimensRefused`).
 - Where a large leaf of the standard library is at the bottom of a deep
   path, a loop stands in its place: in a Debug build alone for
   `names_core.sameBytes`, `tar.same` and `fatfs.NumberMap`, and in every
@@ -826,7 +838,7 @@ Processes, threads, signals and time:
 | Program | What it checks |
 | --- | --- |
 | `fork` | `fork` (copy-on-write), `wait4`, a child a signal ended, `vfork` |
-| `exec` | `execve` as Linux programs use it: arguments and environment, close-on-exec, signal handlers, scripts and interpreters; `mapped`: a path taken from a page of a mapped file |
+| `exec` | `execve` as Linux programs use it: arguments and environment, close-on-exec, signal handlers, scripts and interpreters; `mapped`: a path taken from a page of a mapped file; `utimens`: the times of a path set to now |
 | `threads` | Threads and futexes through the raw system calls |
 | `robust` | Futexes in shared memory and robust mutexes: a process that ends holding one leaves it marked as its owner having died, and its waiter is woken |
 | `rseq` | Restartable sequences: the CPU's number kept current, a signal inside a critical section, `fork` |
@@ -866,6 +878,7 @@ Files, names and filesystems:
 | `fat`, `fatwrite` | The test disk's FAT32 volume walked, and written |
 | `erofs` | The test disk's EROFS volume mounted and walked, compressed files among them |
 | `iostress` | File I/O from eight processes at once on `/tmp`, myfs or FAT32, and over TCP |
+| `utimes` | `utimensat` through an overlay over a myfs volume read cold (the case "system image: ... read cold"): times named, now and left out, on a file of the image's not copied up yet and once it is, a directory, a link's own and what the link leads to, each read back, the image's own times unchanged to the nanosecond, and the same at two looks some milliseconds apart |
 | `flock` | Advisory locks on whole files, shared and exclusive, waiting and not |
 | `fsize` | `RLIMIT_FSIZE`: a write cut at the limit, then `EFBIG` and `SIGXFSZ` (caught, ignored, and by default the end), from every call that writes or grows a regular file; a pipe, a socket and `/dev/null` not held to it |
 | `inotify` | Changes told as Linux tells them: files made, written, renamed (one cookie for both halves), removed |

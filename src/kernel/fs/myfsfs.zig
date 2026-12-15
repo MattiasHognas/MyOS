@@ -2085,8 +2085,17 @@ fn setTimesAt(ctx: *anyopaque, at: *const vfs.Name, atime: ?i64, mtime: ?i64) vf
     const v = volumeOf(ctx);
     changeBegin(v);
     defer changeEnd(v);
-    const ino = try changeAt(v, at, .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null });
+    var a: myfs.volume.Attr = undefined;
+    timesAttr(atime, mtime, &a);
+    const ino = try changeAt(v, at, a);
     if (mtime != null) mtimeSet(v, ino);
+}
+
+/// For `setTimesAt`: the change of `atime` and `mtime` (null: left as
+/// they are), into `out`. A function of its own: its temporaries are not
+/// in the frame that is under the name's lookup and the inode's change.
+noinline fn timesAttr(atime: ?i64, mtime: ?i64, out: *myfs.volume.Attr) void {
+    out.* = .{ .atime = if (atime) |t| timeOf(t) else null, .mtime = if (mtime) |t| timeOf(t) else null };
 }
 
 /// `vfs.Fs.sync`: a commit, with what was written to every file before it

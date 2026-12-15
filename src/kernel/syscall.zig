@@ -539,9 +539,19 @@ const Path = struct {
         // (The steps are part of this function in a release build, as
         // they were when nothing else made them: `again` makes them too,
         // and a function made in two places is not inlined by itself.)
-        var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
-        if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
-        if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
+        // (A Debug build makes the steps as plain calls: an `@call` there
+        // keeps a copy of its arguments' tuple in this frame, which is
+        // under the whole walk.)
+        var fail: u64 = undefined;
+        if (small_frames) {
+            fail = w.prepare(p, ptr);
+            if (fail == 0) fail = if (w.as_given) w.walkGiven() else w.walk();
+            if (fail == 0) fail = w.finish();
+        } else {
+            fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
+            if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
+            if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
+        }
         w.over();
         // A path from a held directory, with a directory renamed or
         // removed beside its walk: made and walked again (`again`). A
@@ -570,9 +580,19 @@ const Path = struct {
         const p = thread.current().process orelse return err(.NOSYS);
         const storage = getPathBuffer() orelse return err(.NOMEM);
         var w: Walking = .{ .storage = storage, .dirfd = fdArg(dirfd_arg), .follow = follow_last, .objects = objects, .given = given };
-        var fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
-        if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
-        if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
+        // (A Debug build makes the steps as plain calls: an `@call` there
+        // keeps a copy of its arguments' tuple in this frame, which is
+        // under the whole walk.)
+        var fail: u64 = undefined;
+        if (small_frames) {
+            fail = w.prepare(p, ptr);
+            if (fail == 0) fail = if (w.as_given) w.walkGiven() else w.walk();
+            if (fail == 0) fail = w.finish();
+        } else {
+            fail = @call(hot_call, Walking.prepare, .{ &w, p, ptr });
+            if (fail == 0) fail = if (w.as_given) @call(hot_call, Walking.walkGiven, .{&w}) else @call(hot_call, Walking.walk, .{&w});
+            if (fail == 0) fail = @call(hot_call, Walking.finish, .{&w});
+        }
         w.over();
         if (fail == AGAIN or w.relative and !vfs.dirs.steady(w.seen) or w.stale(fail)) fail = again(&w, p, ptr, follow_last);
         if (fail != 0) {
@@ -5684,7 +5704,7 @@ fn fileStat(node: *const vfs.Node, st: *abi.Stat) void {
     st.dev = devOfNode(node);
     st.ino = vfs.inoOf(node);
     // The times of the image are when the system started.
-    const boot: i64 = @intCast(kclock.wallNanos() -| kclock.nanos());
+    const boot: i64 = @intCast(kclock.bootWallNanos());
     st.atime = timeSpecOf(boot);
     st.mtime = st.atime;
     st.ctime = st.atime;
@@ -6151,38 +6171,75 @@ fn linkRefused(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
 /// state over the image, which copies the image's up first). `EROFS` for
 /// what has no times kept (the image's alone, `/tmp`'s directories),
 /// `EINVAL` for a bad nanosecond value or flag, `ENOENT`, `EFAULT`.
+///
+/// (This frame and the next ones are under the walk of the path and
+/// under the change, through an overlay into a filesystem on a disk read
+/// cold, which may copy a file of a lower layer up first, with the
+/// directories above it: as deep as a Debian boot goes. The arguments
+/// are read in a function of their own, and the rest is given them by a
+/// pointer.)
 fn sysUtimensat(dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
-    if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
-    const now: i64 = @intCast(kclock.wallNanos());
-    var atime: ?i64 = now;
-    var mtime: ?i64 = now;
-    // Times named (not both now): only by the owner (`timesRefused`).
-    var times_named = false;
-    if (times_ptr != 0) {
+    var t: Utimens = undefined;
+    const r = t.make(dirfd, path_ptr, times_ptr, flags);
+    if (r != AGAIN) return r;
+    return walkedTries(utimensTry, .{&t});
+}
+
+/// What `utimensat` is asked: of which path, and the times to set.
+const Utimens = struct {
+    dirfd: u64,
+    path_ptr: u64,
+    flags: u64,
+    /// Null: left as it is (`UTIME_OMIT`).
+    atime: ?i64 = null,
+    mtime: ?i64 = null,
+    /// Times named (not both now): only by the owner (`timesRefused`).
+    times_named: bool = false,
+
+    /// `u` made from the system call's arguments. `AGAIN`: the path is
+    /// to be walked; else the call's result (an error, or the times of
+    /// the descriptor itself set).
+    noinline fn make(u: *Utimens, dirfd: u64, path_ptr: u64, times_ptr: u64, flags: u64) u64 {
+        if (flags & ~@as(u64, abi.AT_SYMLINK_NOFOLLOW | abi.AT_EMPTY_PATH) != 0) return err(.INVAL);
+        u.* = .{ .dirfd = dirfd, .path_ptr = path_ptr, .flags = flags };
+        const failed = u.timesFrom(times_ptr);
+        if (failed != 0) return failed;
+        if (path_ptr == 0 or flags & abi.AT_EMPTY_PATH != 0) return u.ofDescriptor();
+        return AGAIN;
+    }
+
+    /// The times from the program's two `timespec`s at `times_ptr`
+    /// (null: both now); 0, or the error.
+    fn timesFrom(u: *Utimens, times_ptr: u64) u64 {
+        const now: i64 = @intCast(kclock.wallNanos());
+        u.atime = now;
+        u.mtime = now;
+        if (times_ptr == 0) return 0;
         var ts: [2]abi.TimeSpec = undefined;
         uaccess.copyFromUser(std.mem.sliceAsBytes(&ts), times_ptr) catch return err(.FAULT);
-        times_named = !(ts[0].nsec == abi.UTIME_NOW and ts[1].nsec == abi.UTIME_NOW);
-        const pick = struct {
-            fn one(t: abi.TimeSpec, current: i64) error{Invalid}!?i64 {
-                if (t.nsec == abi.UTIME_OMIT) return null;
-                if (t.nsec == abi.UTIME_NOW) return current;
-                if (t.nsec < 0 or t.nsec >= 1_000_000_000) return error.Invalid;
-                return t.sec *| 1_000_000_000 +| t.nsec;
-            }
-        };
-        atime = pick.one(ts[0], now) catch return err(.INVAL);
-        mtime = pick.one(ts[1], now) catch return err(.INVAL);
+        u.times_named = !(ts[0].nsec == abi.UTIME_NOW and ts[1].nsec == abi.UTIME_NOW);
+        u.atime = one(ts[0], now) catch return err(.INVAL);
+        u.mtime = one(ts[1], now) catch return err(.INVAL);
+        return 0;
     }
-    // A null path, or an empty one with `AT_EMPTY_PATH`: the descriptor
-    // itself (`futimens`).
-    if (path_ptr == 0) return futimens(dirfd, atime, mtime, times_named, false);
-    if (flags & abi.AT_EMPTY_PATH != 0) {
-        var first: [1]u8 = undefined;
-        uaccess.copyFromUser(&first, path_ptr) catch return err(.FAULT);
-        if (first[0] == 0) return futimens(dirfd, atime, mtime, times_named, true);
+
+    /// A null path, or an empty one with `AT_EMPTY_PATH`: the times of
+    /// the descriptor itself (`futimens`). `AGAIN` for a path that is
+    /// not empty, to be walked.
+    fn ofDescriptor(u: *const Utimens) u64 {
+        if (u.path_ptr == 0) return futimens(u.dirfd, u.atime, u.mtime, u.times_named, false);
+        const first = fromUser(u8, u.path_ptr) orelse return err(.FAULT);
+        if (first == 0) return futimens(u.dirfd, u.atime, u.mtime, u.times_named, true);
+        return AGAIN;
     }
-    return walkedTries(utimensTry, .{ dirfd, path_ptr, atime, mtime, flags, times_named });
-}
+
+    fn one(t: abi.TimeSpec, current: i64) error{Invalid}!?i64 {
+        if (t.nsec == abi.UTIME_OMIT) return null;
+        if (t.nsec == abi.UTIME_NOW) return current;
+        if (t.nsec < 0 or t.nsec >= 1_000_000_000) return error.Invalid;
+        return t.sec *| 1_000_000_000 +| t.nsec;
+    }
+};
 
 /// `utimensat` of the descriptor `fd` itself: an open file's node; an
 /// open directory where it is now, with no rename of a directory beside
@@ -6232,31 +6289,52 @@ noinline fn timesName(path: []const u8, atime: ?i64, mtime: ?i64, times_named: b
     return 0;
 }
 
-fn utimensTry(dirfd: u64, path_ptr: u64, atime: ?i64, mtime: ?i64, flags: u64, times_named: bool, by_path: bool) u64 {
-    var given = switch (Path.fromFollowing(dirfd, path_ptr, flags & abi.AT_SYMLINK_NOFOLLOW == 0)) {
-        .path => |p| p,
-        .fail => |e| return e,
-    };
+/// `utimensat` of the path `u` names, once (`walkedTries`). The path is
+/// made in place, and the rest done in `utimensNamed`: this frame, under
+/// the walk and the change, holds the path and nothing else.
+fn utimensTry(u: *const Utimens, by_path: bool) u64 {
+    var given: Path = undefined;
+    const failed = Path.fromWalkInto(&given, u.dirfd, u.path_ptr, u.flags & abi.AT_SYMLINK_NOFOLLOW == 0, false, null);
+    if (failed != 0) return failed;
     defer given.deinit();
-    const what = namedTry(&given, by_path);
+    return utimensNamed(&given, u, by_path);
+}
+
+/// For `utimensTry`: the times of what the walked path `given` names.
+noinline fn utimensNamed(given: *const Path, u: *const Utimens, by_path: bool) u64 {
+    const walked = answerOf(given, by_path);
+    const what = namedBy(given.text, walked);
     switch (what) {
-        .none => return missing(given.text, answerOf(&given, by_path)),
+        .none => return missing(given.text, walked),
         .file, .directory, .symlink => {
-            // Through a read-only mount: nothing (Linux's `vfs_utimes`
-            // asks `mnt_want_write` before the permission).
-            if (vfs.mountFlagsWalked(given.text, answerOf(&given, by_path)).read_only) return err(.ROFS);
-            if (timesRefusedAt(given.text, answerOf(&given, by_path), what, times_named)) |e| return e;
-            vfs.setTimesWalked(given.text, answerOf(&given, by_path), atime, mtime) catch |e| return changeError(e);
+            if (utimensRefused(given.text, walked, what, u.times_named)) |e| return e;
+            vfs.setTimesWalked(given.text, walked, u.atime, u.mtime) catch |e| return changeError(e);
         },
-        .exe_link => {
-            const node = fileAt(given.text) orelse return err(.NOENT);
-            defer vfs.release(&node);
-            vfs.setTimes(&node, atime, mtime) catch |e| return vfsError(e);
-        },
+        .exe_link => if (exeLinkTimes(given.text, u)) |e| return e,
         else => return err(.ROFS), // devices, /proc: no times kept
     }
     kinotify.notify(given.text, kinotify.IN.ATTRIB, 0, what == .directory);
     return 0;
+}
+
+/// For `utimensNamed`: whether the times of `path` (`what`, found by the
+/// walk `walked`) may not be set; null to go on. A function of its own,
+/// returned before the change is made: what it reads is not on the stack
+/// under the change.
+noinline fn utimensRefused(path: []const u8, walked: ?*const vfs.Walked, what: Named, times_named: bool) ?u64 {
+    // Through a read-only mount: nothing (Linux's `vfs_utimes` asks
+    // `mnt_want_write` before the permission).
+    if (vfs.mountFlagsWalked(path, walked).read_only) return err(.ROFS);
+    return timesRefusedAt(path, walked, what, times_named);
+}
+
+/// For `utimensNamed`: the times of the program `path` (`/proc/<pid>/exe`)
+/// leads to, by its node; null, or the error.
+noinline fn exeLinkTimes(path: []const u8, u: *const Utimens) ?u64 {
+    const node = fileAt(path) orelse return err(.NOENT);
+    defer vfs.release(&node);
+    vfs.setTimes(&node, u.atime, u.mtime) catch |e| return vfsError(e);
+    return null;
 }
 
 /// `newfstatat`: `stat` of the file at a path, or of the descriptor

@@ -681,7 +681,7 @@ noinline fn statText() error{OutOfMemory}![]u8 {
         const text = std.fmt.bufPrint(&line, "cpu{d} 0 0 0 0 0 0 0 0 0 0\n", .{i}) catch unreachable;
         try out.appendSlice(heap.allocator, text);
     }
-    const btime = (clock.wallNanos() -| clock.nanos()) / 1_000_000_000;
+    const btime = clock.bootWallNanos() / 1_000_000_000;
     var rest: [160]u8 = undefined;
     const text = std.fmt.bufPrint(&rest,
         \\intr 0
