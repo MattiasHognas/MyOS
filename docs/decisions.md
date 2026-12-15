@@ -1962,6 +1962,15 @@ only the devices udev has given properties (`ID_INPUT`,
   would find their root is not init's and do nothing, unless
   `SYSTEMD_IN_CHROOT=0`).
 
+### Wi-Fi's supplicant is wpa_supplicant
+
+The first supplicant MyOS runs unmodified is Debian's `wpa_supplicant`:
+it does its own cryptography and runs without D-Bus. `iwd` asks the
+kernel for its hashes and ciphers through `AF_ALG` and will not start
+without the system D-Bus, which is not planned. Both need generic
+netlink with `nl80211`, which MyOS builds either way
+([research](research.md#wi-fi)).
+
 ## The display and the desktop
 
 ### The desktop, as decided 2026-12-01

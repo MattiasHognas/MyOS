@@ -802,6 +802,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "keymap", "src/kernel/input/keymap.zig" },
         .{ "drm_kms", "src/kernel/drm/kms.zig" },
         .{ "virtio_gpu_cmd", "src/drivers/virtio_gpu_cmd.zig" },
+        .{ "wifi", "src/net/wifi/wifi.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

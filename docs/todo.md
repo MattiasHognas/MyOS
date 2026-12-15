@@ -24,7 +24,7 @@ needed*.
 
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
 - The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
-- Wi-Fi (HW-3)
+- Wi-Fi: generic netlink and nl80211, the station layer, a virtual radio and an access point for CI, protected management frames, the regulatory domain, wpa_supplicant; then the card, with me at it (NET-30, NET-31, TEST-32, NET-32, NET-33, NET-34, HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - What the desktops left: who may change the machine's network (VIEW-6)
@@ -1409,10 +1409,52 @@ Next free id: FS-174
 
 ## Networking
 
-Next free id: NET-30
+Next free id: NET-36
 
 *Planned*
 
+- [ ] **NET-30 Generic netlink and nl80211's station commands**:
+  `NETLINK_GENERIC` with `CTRL_CMD_GETFAMILY`, and the `nl80211` family
+  as `wpa_supplicant` uses it for a station: `GET_PROTOCOL_FEATURES`,
+  `GET_WIPHY` split dumps (bands, channels, ciphers, `FEATURE_SAE`),
+  `GET`/`NEW`/`DEL`/`SET_INTERFACE`, `TRIGGER_SCAN` and `GET_SCAN` with
+  their events, `AUTHENTICATE` (with SAE's data), `ASSOCIATE`,
+  `DEAUTHENTICATE`, `DISCONNECT`, `NEW`/`SET`/`DEL_KEY`, `SET_STATION`
+  (authorized), `CONTROL_PORT_FRAME`, `REGISTER_FRAME`/`FRAME`,
+  `GET_STATION`, `GET_REG`, and the `config`, `scan`, `mlme` and
+  `regulatory` groups.
+  - *Done when*: host tests hold the messages against `nl80211.h`'s
+    layouts, and a ring-3 test scans and joins on the virtual radio
+    (TEST-32).
+- [ ] **NET-31 The 802.11 station layer**, on `src/net/wifi/`: a radio
+  below (send and receive a frame, set the channel and keys, scan in
+  hardware or software) and a station's network device above it in the
+  stack: joining, the data path through LLC/SNAP, CCMP and GCMP in
+  software where the radio has none, replay checks. In the kernel or in
+  the driver's process, decided here. Its AAD for protected management
+  frames checked against Linux's `mac80211` (the published GCMP vector
+  leaves the Protected bit out).
+  - *Done when*: on the virtual radio a station scans, authenticates
+    (open, and SAE through `wpa_supplicant`), associates and passes
+    data.
+- [ ] **NET-32 Protected management frames**, which WPA3 requires:
+  BIP-CMAC-128, the IGTK in message 3, protected deauthentication and
+  disassociation; and SAE's anti-clogging token and rejected groups.
+  - *Done when*: host tests pass (against a published BIP vector if
+    one is found) and the CI access point (TEST-32) requires them.
+- [ ] **NET-33 The regulatory domain**: the world domain built in,
+  passive scanning where `NO-IR` holds, an access point's Country
+  element only ever narrowing it, `GET_REG` and its events
+  (wireless-regdb's signed database when needed).
+  - *Done when*: a host test holds channels and power to the world
+    domain, and a Country element narrows and never widens them.
+- [ ] **NET-34 `wpa_supplicant` unmodified** from Debian joins WPA2 and
+  WPA3 networks (it needs no D-Bus and does its own cryptography;
+  `iwd` would need both D-Bus and `AF_ALG`). The `wpasupplicant`
+  package needs my yes when it is added.
+  - *Needs* NET-30, NET-31, NET-32, NET-33, TEST-32. *Done when*: in a
+    CI scenario `wpa_supplicant` joins a WPA2-PSK and a WPA3-SAE network
+    on the virtual radio, pings across, and a wrong passphrase fails.
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
   ([decisions](decisions.md#a-tcp-stack-of-myoss-own-in-the-kernel)). Needs a virtio-net
@@ -1442,6 +1484,11 @@ Next free id: NET-30
 
 *When needed*
 
+- [ ] **NET-35 Wi-Fi beyond a station's first join**: roaming and fast
+  transition, 6 GHz, multi-link (MLO), power save beyond the
+  firmware's, wake on wireless, an access point of MyOS's own with
+  `hostapd`, enterprise EAP, A-MSDU, `iwd` (D-Bus and `AF_ALG`).
+  - *Done when*: each is a task of its own when something needs it.
 - [ ] **NET-29 Where Unix and netlink sockets still answer otherwise
   than Linux's**: a stream socket connecting to a `SOCK_SEQPACKET`
   listener gets `ECONNREFUSED` (Linux: `EPROTOTYPE`); a netlink
@@ -2731,37 +2778,21 @@ Next free id: HW-25
   - *Needs* HW-1 (for the network there; the boot itself does not).
     *Done when*: the machine reaches the shell from the ISO, the suite's
     cases that can run there have run, and every failure is a task.
-- [ ] **HW-3 Wi-Fi**: a machine with no cable must reach the network, or it
-  can install nothing. Three
-  parts, a stack of their own: the 802.11 layer (stations first:
-  scanning, authentication and association, the 4-way handshake's keys,
-  CCMP and GCMP, rate control, power save); Linux's `nl80211` over
-  netlink, so `iwd` or `wpa_supplicant` run unmodified and do WPA2 and
-  WPA3; and a first driver with its firmware loaded from the tree, the
-  test machine's Realtek RTL8922AE (Wi-Fi 7; Linux's `rtw89`), under the
-  driver interface as a binary of its own. Research first, into
-  [research](research.md): how much of 802.11 the card's firmware does
-  itself, what of `nl80211` `iwd` needs, whether QEMU can test any of
-  it in CI (Linux has `mac80211_hwsim`; a virtual radio of MyOS's own
-  under the same layer), the regulatory domain, and whether the driver
-  is in the kernel or a process as the GPU's will be.
-  - The research ends with my yes or no before any of it is built.
-    Linux's `rtw89` is among its largest wireless drivers; the research
-    says how large a driver of MyOS's own is, and what the other ways
-    cost (a card whose firmware does more, a USB adapter, Linux's
-    driver run behind a layer of its kernel's interfaces as FreeBSD's
-    LinuxKPI does).
-  - What needs no radio comes first and is tested on the host against
-    recorded exchanges: the 802.11 frames, and WPA's authentication
-    and keys. The driver is tried with the card given to QEMU (VFIO;
-    the wired port keeps the machine on the network), with me at it.
-  - It comes after the first compositor runs (in QEMU and on machines
-    with a cable) and before the desktop ISO is given out for laptops.
-  - *Needs* HW-2. Generic netlink and its `nl80211` family are this
-    task's own (NET-18 has the families nothing plans yet). *Done
-    when*: the research is written and its tasks stand here in this
-    one's place; at the end of them the test machine joins a WPA2 and
-    a WPA3 network with `iwd` unmodified and `apt` works over it.
+- [ ] **HW-3 The RTL8922AE, the test machine's Wi-Fi**, as a driver
+  process (Linux's `rtw89`; soft-MAC: the 802.11 layer is MyOS's,
+  NET-31): through its device node and VT-d as the e1000e, its firmware
+  from Debian's `firmware-realtek` loaded by the process; the PCIe
+  rings, the firmware's download, the MAC's power-on, its H2C/C2H
+  commands, scanning by the firmware, the security CAM, channel
+  switches, RF calibration through the firmware, Wi-Fi alone (no
+  Bluetooth coexistence). Tried with the card given to QEMU (VFIO; the
+  wired port keeps the machine on the network), with me at it;
+  [research](research.md#wi-fi) has what the card's firmware does and
+  how large a driver is.
+  - *Needs* HW-2, NET-34. *Done when*: the test machine joins a WPA2 and
+    a WPA3 network with `wpa_supplicant` unmodified and `apt` works over
+    it; in CI its code is built and its host tests (the registers'
+    order against a model of the card) pass.
 - [ ] **HW-8 SATA disks (AHCI)** and USB storage (the xHCI driver's bulk
   transfers and the mass-storage class, SCSI's few commands over it):
   NVMe is the only storage driver. Both under the block interface NVMe
@@ -2922,10 +2953,18 @@ Next free id: HW-25
 
 ## Testing, CI and observability
 
-Next free id: TEST-32
+Next free id: TEST-33
 
 *Planned*
 
+- [ ] **TEST-32 A virtual radio pair and an access point for CI**: two
+  radios with a virtual air between them (Linux's `mac80211_hwsim` as
+  the idea), one of them an access point run by a small authenticator
+  on `src/net/wifi/` (beacons, open and SAE authentication,
+  association, the authenticator's 4-way handshake and group key) with
+  a DHCP server or a fixed address.
+  - *Done when*: a CI scenario joins a WPA2-PSK and a WPA3-SAE network
+    through it and pings across, and a wrong passphrase fails.
 - [ ] **TEST-17 "I/O stress" stopped by the watchdog, once**: in CI
   (2026-12-13, the four-CPU suite under UEFI, Debug) the case's second
   run on the FAT32 volume, which takes under a second, was not done
