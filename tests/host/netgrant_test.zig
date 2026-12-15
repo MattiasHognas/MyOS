@@ -108,3 +108,22 @@ test "setting the network's addresses and routes is a right of its own" {
     const all = try g.narrow(null, &.{rule(g.CONFIGURE, .{ 0, 0, 0, 0 }, 0, 0, 0)});
     try expect(g.allowsConfigure(&all, 0, 0));
 }
+
+test "a profile's network is what both it and the grant before allow" {
+    var out: [g.MAX_RULES]g.Rule = undefined;
+    // With no grant before: the profile's rules as they are.
+    try expect(g.intersect(null, &.{rule(g.CONNECT, .{ 0, 0, 0, 0 }, 0, 0, 65535)}, &out) == 1);
+    // A grant of one network and some ports, a profile of any address
+    // and other ports: the network, the ports of both, the actions of both.
+    const before = try g.narrow(null, &.{rule(g.CONNECT | g.BIND, .{ 10, 0, 2, 0 }, 24, 80, 443)});
+    const n = g.intersect(&before, &.{rule(g.CONNECT, .{ 0, 0, 0, 0 }, 0, 400, 9000)}, &out);
+    try expect(n == 1);
+    const got: g.Grant = .{ .count = n, .rules = out };
+    try expect(g.allows(&got, g.CONNECT, ip(10, 0, 2, 2), 443));
+    try expect(!g.allows(&got, g.CONNECT, ip(10, 0, 2, 2), 80)); // not the profile's
+    try expect(!g.allows(&got, g.CONNECT, ip(10, 0, 3, 2), 443)); // not the grant's
+    try expect(!g.allows(&got, g.BIND, ip(10, 0, 2, 2), 443)); // the profile's actions alone
+    // No rule in common: nothing; none listed: nothing.
+    try expect(g.intersect(&before, &.{rule(g.CONNECT, .{ 192, 168, 0, 0 }, 16, 0, 65535)}, &out) == 0);
+    try expect(g.intersect(null, &.{}, &out) == 0);
+}

@@ -5,6 +5,7 @@
 # running before it is sent a key, or to have ended. Lines starting with
 # "# " are comments.
 echo hello world
+profiles status
 ls /bin | wc -l
 cat /etc/motd | wc -c
 echo one two three | wc -w

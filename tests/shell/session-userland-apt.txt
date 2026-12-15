@@ -9,7 +9,10 @@
 # packages installed by name with what they need (not what they only
 # recommend), and each run: Debian's curl against the host, python3, ssh,
 # vi changing a file, man (with its index made through `setpriv`), the
-# certificates; and dpkg finds nothing half
+# certificates; curl held to a profile of its own in
+# /etc/myos/profiles (the host's port only and the ready "command"
+# profile's files, even as user 0), then to another port only, while
+# apt, user 0's, reinstalls it; and dpkg finds nothing half
 # done. Then Debian's set-user-ID `su` (util-linux, PAM's pam_unix),
 # with users and passwords made by `useradd` and `chpasswd` (from
 # `passwd`, which the install brought): alice, not user 0, becomes user 0
@@ -86,6 +89,12 @@ echo one line > /tmp/vi.txt; vi -es -c 's/one/another/' -c 'wq' /tmp/vi.txt; cat
 man --version | cut -d' ' -f1
 echo setpriv-failed=$(grep -c 'setpriv' /tmp/debian-install.log); ls /var/cache/man/index.db
 echo certificates $(grep -c 'BEGIN CERTIFICATE' /etc/ssl/certs/ca-certificates.crt)
+mkdir -p /etc/myos/profiles/usr/bin /srv/held && echo kept-out >/srv/held/word && { echo 'use command'; echo 'net connect 10.0.2.2:@PORT@'; } >/etc/myos/profiles/usr/bin/curl && profiles load; echo profiles-load=$?
+curl -fsS http://10.0.2.2:@PORT@/file/good.list | head -1 | sed 's/^/held-curl: /'
+curl -fsS file:///srv/held/word >/dev/null 2>&1; echo held-read=$?; curl -fsS -o /srv/held/fetched http://10.0.2.2:@PORT@/file/good.list 2>/dev/null; echo held-write=$?
+{ echo 'use command'; echo 'net connect 10.0.2.2:1'; } >/etc/myos/profiles/usr/bin/curl && profiles load >/dev/null; curl -fsS -o /dev/null http://10.0.2.2:@PORT@/file/good.list 2>/dev/null; echo held-net=$?
+apt-get install -y -qq --reinstall curl >/tmp/reinstall.log 2>&1; s=$?; [ $s = 0 ] || grep -m5 '^[EW]:' /tmp/reinstall.log; echo held-apt=$s
+rm -r /etc/myos/profiles/usr /srv/held && profiles load; curl -fsS -o /dev/null http://10.0.2.2:@PORT@/file/good.list; echo free-curl=$?
 #tls
 dpkg --audit; echo debian-audit=$?
 useradd -m -s /bin/sh alice && useradd -s /bin/sh bob; echo useradd=$?

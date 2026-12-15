@@ -111,6 +111,9 @@ const kview = @import("view.zig");
 const viewids = @import("viewids.zig");
 const cred_mod = @import("cred.zig");
 const netgrant = @import("netgrant.zig");
+const profiles = @import("profiles.zig");
+const profile_apply = @import("profile_apply.zig");
+const profile_table = @import("profile_table.zig");
 const random = @import("random.zig");
 const startup_stack = @import("startup_stack.zig");
 const user_memory = @import("user_memory.zig");
@@ -2866,6 +2869,14 @@ const Following = struct {
     }
 };
 
+/// Whether the caller may change what is at `path` (the path it is): by
+/// its view's write limit (`view.mayChange`, a profile's); a kernel
+/// thread may (`vfs.useWriteLimit`).
+pub fn callerMayChange(path: []const u8) bool {
+    const p = thread.current().process orelse return true;
+    return kview.mayChange(viewOf(p), path);
+}
+
 /// The mount table of the caller (`vfs.useTables`): its process's view's
 /// (`view.tableOf`), the machine's for a process with no view and for
 /// the kernel's own threads.
@@ -4096,6 +4107,11 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
     // with the saved and filesystem ones made the effective ones
     // (`commitExecCred`).
     var after = execCred(p, me, files.setid);
+    // What a profile gives the program (`profile_apply.zig`), made now:
+    // if it cannot be, the program does not run, never unconfined.
+    var confined = try confineFor(p, me, files, req.path, &after.cred);
+    defer confined.drop();
+    var limits = limitedBy(p.limits, confined.limits);
     if (comptime build_options.is_test) execRaceWindow(p);
     // The files mapped from their objects (`elf.loadAt`): the process one
     // of their mappers before any of their pages is mapped in it (a
@@ -4104,19 +4120,22 @@ noinline fn loadAndRun(frame: *arch_syscall.Frame, files: *const ExecFiles, req:
     if (file.object) |fo| try filemap.addMapper(fo, p);
     if (files.interp_object) |fo| try filemap.addMapper(fo, p);
     while (true) {
-        buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object, .secure = after.secure }, &p.limits, after.cred.uid[0..3].*, after.cred.gid[0..3].*, &img) catch |e| return switch (e) {
+        buildImage(run_path, file.image, &.{ .argv = run_argv, .envp = envp, .interp_image = files.interp_image, .program_object = file.object, .interp_object = files.interp_object, .secure = after.secure }, &limits, after.cred.uid[0..3].*, after.cred.gid[0..3].*, &img) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.TooLarge => error.TooLarge,
             error.ArgumentsTooLong => error.ArgumentsTooLong,
             error.FileNotFound => error.FileNotFound,
             else => error.NotExecutable,
         };
-        execWith(frame, p, me, &img, &after.cred, &files.setid, req.path, req.name) catch |e| {
+        execWith(frame, p, me, &img, &after.cred, &files.setid, req.path, req.name, &confined, &limits) catch |e| {
             img.destroy();
             // The view answered otherwise once the other threads had
             // ended: the program built again for what it gives now.
             if (e == error.ViewChanged) {
                 after = execCred(p, me, files.setid);
+                confined.drop();
+                confined = try confineFor(p, me, files, req.path, &after.cred);
+                limits = limitedBy(p.limits, confined.limits);
                 continue;
             }
             return @errorCast(e);
@@ -4150,7 +4169,7 @@ fn setExeObject(p: *Process, object: ?*filemap.FileObject) void {
 /// process's view, asked again once no other thread of it runs, no longer
 /// gives `cred` from `setid`: `execCred`) it builds the program again,
 /// with the other threads ended already.
-noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, cred: *const Cred, setid: *const cred_mod.File, path: []const u8, name: []const u8) (ExecError || error{ViewChanged})!void {
+noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread, img: *const Image, cred: *const Cred, setid: *const cred_mod.File, path: []const u8, name: []const u8, confined: *profile_apply.Made, limits: *const Limits) (ExecError || error{ViewChanged})!void {
     const name_copy = try heap.allocator.dupe(u8, path);
     errdefer heap.allocator.free(name_copy);
     const exec_name = if (name.len != 0) try heap.allocator.dupe(u8, name) else &.{};
@@ -4176,6 +4195,9 @@ noinline fn execWith(frame: *arch_syscall.Frame, p: *Process, me: *thread.Thread
     // threads change its view: what the view says now holds for the
     // program, as Linux decides the credentials under `cred_guard_mutex`.
     if (!execCredStands(p, me, setid, cred)) return error.ViewChanged;
+    // The profile's view, grant and limits in, made from what the process
+    // has now, or made again (nothing after this fails).
+    if (!putConfined(p, me, confined, limits)) return error.ViewChanged;
 
     replaceProgram(p, img, name_copy, exec_name);
     adoptOwnFs(p, me);
@@ -4270,6 +4292,110 @@ fn execCred(p: *Process, me: *thread.Thread, file: cred_mod.File) cred_mod.Exec 
 noinline fn execCredStands(p: *Process, me: *thread.Thread, file: *const cred_mod.File, cred: *const Cred) bool {
     const now = execCred(p, me, file.*);
     return std.meta.eql(now.cred, cred.*);
+}
+
+/// What the table of profiles (`profiles.zig`) gives the program
+/// `execve` runs from `files`, at `path` (the path it is, links
+/// followed), to the calling thread `me` of `p` with the credentials
+/// `cred` it will have: the profile of the program; for a script with
+/// none, its interpreter's; else the default by who runs it, a person's
+/// (`profile_apply.zig`). Made from the view and grant the process has
+/// now; nothing where no table is loaded or nothing applies.
+/// `error.OutOfMemory`: the program does not run (never unconfined). Not
+/// inlined: its frame stays off the one the program is built under.
+noinline fn confineFor(p: *Process, me: *thread.Thread, files: *const ExecFiles, path: []const u8, cred: *const Cred) ExecError!profile_apply.Made {
+    const t = profiles.acquire() orelse return .{};
+    defer profiles.release(t);
+    const uid = cred.uid[Cred.EFFECTIVE];
+    const found = t.find(path) orelse scriptProfile(t, files);
+    const which: profile_apply.Which = if (found) |index|
+        .{ .program = index }
+    else if (profile_table.isPerson(uid) and t.system.len != 0)
+        .person
+    else
+        return .{};
+    var old_view: ?*kview.View = null;
+    var old_net: ?*netgrant.Grant = null;
+    {
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        old_view = viewSlot(p, me).*;
+        if (old_view) |v| kview.retain(v);
+        old_net = p.net;
+        if (old_net) |g| _ = g.refs.fetchAdd(1, .monotonic);
+    }
+    defer if (old_view) |v| kview.release(v);
+    defer if (old_net) |g| netgrant.release(g, heap.allocator);
+    return profile_apply.make(t, &which, uid, old_view, old_net) catch error.OutOfMemory;
+}
+
+/// The profile of the interpreter of the script `files` runs, the path
+/// it names followed to the file it is; null for a program that is no
+/// script, and an interpreter with none. Not inlined: the walk's frame
+/// stays off the path of every `execve`.
+noinline fn scriptProfile(t: *const profiles.Table, files: *const ExecFiles) ?u32 {
+    const interp = files.program.?.run_path orelse return null;
+    if (t.programs.len == 0) return null;
+    const at = Following.make(interp) catch return null;
+    defer at.deinit();
+    if (!at.walk()) return null;
+    return t.find(at.followed);
+}
+
+/// `l` with what a profile limits (`profile_table.Limits`; 0: as it is)
+/// made no larger than it says: the value enforced and the ceiling.
+fn limitedBy(l: Limits, by: profile_table.Limits) Limits {
+    var out = l;
+    if (by.files != 0) {
+        const n: u32 = @intCast(@min(by.files, MAX_FILES));
+        out.max_files = @min(out.max_files, n);
+        out.max_files_hard = @min(out.max_files_hard, n);
+    }
+    if (by.memory != 0) {
+        const n = @max(by.memory / pmm.PAGE_SIZE, 1);
+        out.max_pages = @min(out.max_pages, n);
+        out.max_pages_hard = @min(out.max_pages_hard, n);
+    }
+    if (by.processes != 0) {
+        out.max_descendants = @min(out.max_descendants, by.processes);
+        out.max_descendants_hard = @min(out.max_descendants_hard, by.processes);
+    }
+    return out;
+}
+
+/// The view and grant `made` (`confineFor`) put in as `p`'s, and
+/// `limits`, if what they were made from is still the process's (the
+/// calling thread `me`'s view); false if another thread or a `pivot_root`
+/// gave it another meanwhile: they are made again. `made` gives them up
+/// to the process.
+noinline fn putConfined(p: *Process, me: *thread.Thread, made: *profile_apply.Made, limits: *const Limits) bool {
+    var old_view: ?*kview.View = null;
+    var old_net: ?*netgrant.Grant = null;
+    {
+        kview.gate.lock(); // as `swapView`
+        defer kview.gate.unlock();
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        const slot = viewSlot(p, me);
+        if (made.view) |v| if (slot.* != v.parent) return false;
+        if (made.net) |g| if (p.net != g.parent) return false;
+        if (made.view) |v| {
+            // The new one holds the old (`view.applied`); the process's
+            // own reference to it is let go of below.
+            old_view = slot.*;
+            @atomicStore(?*kview.View, slot, v, .release);
+            made.view = null;
+        }
+        if (made.net) |g| {
+            old_net = p.net;
+            @atomicStore(?*netgrant.Grant, &p.net, g, .release);
+            made.net = null;
+        }
+        if (!std.meta.eql(made.limits, profile_table.Limits{})) p.limits = limits.*;
+    }
+    if (old_view) |v| kview.release(v);
+    if (old_net) |g| netgrant.release(g, heap.allocator);
+    return true;
 }
 
 /// In the test kernel: a narrowing of a view by one thread made to fall

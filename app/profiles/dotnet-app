@@ -1,0 +1,5 @@
+# A .NET program: what a command has, and the network to connect to.
+# The runtime keeps its own files in the home and /tmp, which a command
+# has already.
+use command
+net connect any

@@ -23,6 +23,10 @@
 //! and waits for it (`finishRemoval`); at every other boot it starts
 //! nothing.
 //!
+//! Then, at every boot, it runs `profiles load` (`/usr/lib/myos/profiles`)
+//! and waits for it: the kernel's table of profiles, which it applies
+//! at `execve` from then on (`loadProfiles`).
+//!
 //! Where no state volume is laid over the root (MyOS started from its
 //! ISO, or from a disk whose state is not there), it says before the
 //! first shell that MyOS runs from memory and nothing written is kept,
@@ -165,6 +169,18 @@ fn statusOf(raw: u32) u32 {
     return if (raw & 0x7F != 0) raw & 0x7F else (raw >> 8) & 0xFF;
 }
 
+const PROFILES = "/usr/lib/myos/profiles";
+
+/// The kernel's table of profiles (`profiles load`), loaded before the
+/// first shell and waited for: what the programs started after it are
+/// narrowed to (`docs/decisions.md`, "Profiles come before the first
+/// desktop"). After Debian's tree is in place, whose files it reads too.
+fn loadProfiles() void {
+    const argv = [_:null]?[*:0]const u8{ "profiles", "load" };
+    const raw = runFirst(PROFILES, &argv) orelse return;
+    if (raw != 0) u.print(2, "init: {s} load ended with status {d}: some profiles are not loaded\n", .{ PROFILES, statusOf(raw) });
+}
+
 const USERLAND = "/usr/lib/myos/userland";
 /// Where the userland trees are, as MyOS's own root sees the volume.
 const USERLANDS = "/var/lib/myos/userlands";
@@ -203,6 +219,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     }
     if (seed) unpackSeed();
     finishRemoval();
+    loadProfiles();
     if (!u.rootKept()) u.print(1, "MyOS runs from memory: nothing written here is kept when the machine stops. `myos-install` installs MyOS onto a disk.\n", .{});
     var shell = startShell();
     var quick_ends: u32 = 0;

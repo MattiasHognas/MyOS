@@ -123,12 +123,12 @@ A denial is a clean error, never a signal: `ENOENT` for what a view
 does not show, `EACCES` for what the grant refuses. A view that denies
 by default must still hold what every program opens at startup.
 
-Two parts of the model are the target and not built: profiles (a short
-declaration of a view, rights, limits and the grant, applied to a
-program at `execve` from outside it) and rights taken back from a
-running process. Today a process narrows itself, or its launcher
-narrows itself before `execve`, with the calls of MyOS's own
-([syscalls](syscalls.md)).
+Profiles (a short declaration of a view, limits and the grant, applied
+to a program at `execve` from outside it) are built
+([below](#profiles-come-before-the-first-desktop)). Rights taken back from a running process are the
+target and not built. Besides profiles, a process narrows itself, or
+its launcher narrows itself before `execve`, with the calls of MyOS's
+own ([syscalls](syscalls.md)).
 
 ### Two layers: Linux's access control as ABI, views around it
 
@@ -403,7 +403,9 @@ the mechanism and the profiles for programs that run today come first,
 and the "graphical app" and "compositor" profiles are written from
 what is known and corrected against the first session that runs.
 
-None of this is built; it is what a profile is to be. Decided so far:
+The mechanism is built (`src/kernel/profiles.zig`,
+`src/kernel/profile_apply.zig`, the loader `app/bin/profiles.zig`); how
+it works is under "How a profile works" below. What was decided:
 
 - **The kernel applies a profile, by the program's path, at `execve`**
   (2026-12-14): whoever starts the program, and with no way past it.
@@ -461,17 +463,98 @@ None of this is built; it is what a profile is to be. Decided so far:
   cannot change the system, and a narrower profile is added where one
   is written.
 - Beside the ready profiles for a .NET program, a Go server and a
-  command there is to be a "graphical app" profile (one Wayland
-  connection, made and tagged by the launcher through
-  `security-context-v1`; a render node only if the GPU is granted; no
-  input devices) and a "compositor" profile (the primary DRM node and
-  the input devices; no network), decided 2026-12-01
-  ([research](research.md#graphics-and-the-desktop)).
+  command there is a "graphical app" profile and a "compositor" profile
+  (the display and input devices; no network), decided 2026-12-01
+  ([research](research.md#graphics-and-the-desktop)). They are written
+  from what is known before a session has run: the "graphical app"
+  has the session's directory and no devices. Its target is one
+  Wayland connection, made and tagged by the launcher through
+  `security-context-v1`, and a render node only if the GPU is granted.
 - The system's tree is to be kept from a person's programs twice over
   (2026-12-07): their session's view has it read-only, and permissions
   are enforced, which they are today. A stand-in for `sudo` with a
   right of a profile is not built: the way in is Debian's own `sudo`,
   `su` and `pkexec` (2026-12-08).
+
+### How a profile works
+
+**The file.** A profile is a text file of lines; `#` starts a comment.
+The words:
+
+| Line | Meaning |
+| --- | --- |
+| `use NAME` | everything the ready profile `NAME` gives, and this file's lines with it |
+| `read PATH...` | these paths, and what is below them, can be seen, read and run |
+| `write PATH...` | these can be changed too (and so seen) |
+| `net none` | no network (also what `use` gave) |
+| `net connect TARGET...`, `net listen TARGET...` | connect to, or bind and listen at, `any`, `ADDR[/BITS][:PORT[-PORT]]` or `:PORT[-PORT]` |
+| `names PREFIX...` | the abstract socket names it may bind and reach |
+| `limit files N`, `limit memory N[K\|M\|G]`, `limit processes N` | ceilings on open files, memory and the processes it starts |
+
+A path is absolute and plain (no `.`, `..` or `//`), or `~` and one
+below it: the home of the user who runs the program, from
+`/etc/passwd` when the table was loaded. A profile without a `net`
+line has no network, without `names` no abstract names. `use` goes
+four deep at most; a file's own limits win over those it uses.
+
+**Where the files are.** A program's profile is in
+`/etc/myos/profiles` (the machine's) or `/usr/share/myos/profiles`
+(what packages bring) at the program's path below the directory:
+`/etc/myos/profiles/usr/bin/curl` for `/usr/bin/curl`. Where both
+have one, the machine's wins whole. The path is the one the kernel
+runs, links followed (`/bin/sh` is `/usr/bin/sh`'s). A file directly
+in one of the directories is a ready profile, named by its file name;
+the machine's wins there too. The ready ones are `command`,
+`dotnet-app`, `go-server`, `graphical-app` and `compositor`
+(`app/profiles`).
+
+**The loader and the kernel.** `profiles` (`/usr/lib/myos/profiles`,
+linked as `/usr/sbin/profiles`; `init` runs it at boot) reads both
+directories and gives the kernel one table with `myos_profiles`
+([syscalls](syscalls.md)): every program's profile with its `use`
+chain merged in, the homes of `/etc/passwd`'s users, and the entries
+of `/` but `/home`, `/root` and `/lost+found` (a person's system
+tree). The kernel checks the table all through and swaps it whole for
+the one it had; a program started after gets the new table's
+profiles, a running one keeps what it started with. Only user 0
+(`CAP_MAC_ADMIN`) loads, and not from a process a profile holds.
+Profiles are on once a table is loaded; `profiles off` loads an empty
+one, under which nothing is applied.
+
+**A wrong file.** The loader reads a file whole: a wrong line, a `use`
+of a ready profile there is none of, or a chain too deep leaves out
+that file only, said on standard error with its line and what is
+wrong (`profiles: /etc/myos/profiles/usr/bin/x: line 3: ...; left
+out`); the rest loads and the loader exits with status 2. A program
+whose file was left out runs as if it had none. The kernel refuses a
+table that is not one whole (`EINVAL`), and the one it had stays.
+
+**What the kernel applies, at `execve`.** After the set-ID bits are
+handled, the kernel looks up the program's path in the table; for a
+script with no profile of its own it looks up its interpreter's. With
+none, a program whose effective user ID is a person's (1000 to 59999)
+gets the default: the system tree and its home to see, its home,
+`/tmp`, `/var/tmp`, `/dev` and `/proc` to change, its network as it
+was. User 0's programs and the system's users' get no default; a
+profile of their own holds them as anyone's. What a profile gives is
+made from what the process had and is never wider:
+
+- the paths it may see are the intersection of the profile's `read`
+  and `write` paths with the view it had; the paths it may change the
+  intersection of its `write` paths with the write limit it had. A
+  path outside the write limit behaves as on a read-only mount
+  (`EROFS`), for the owner and user 0 too; a path outside the view is
+  not there (`ENOENT`).
+- its network grant is the intersection of the profile's rules with
+  the grant it had (`EACCES` outside it).
+- its limits are the smaller of the profile's and what it had.
+
+The same profile applied again (a program that runs itself) changes
+nothing. The set-ID bits work as before inside the view: a set-user-ID
+program run from a held process is held as much, and a profile cannot
+widen anything `no_new_privs` or a view set before. If what the
+profile gives cannot be made (no memory), `execve` fails and the
+program does not run; it never runs unconfined.
 
 ### No kernel page-table isolation
 

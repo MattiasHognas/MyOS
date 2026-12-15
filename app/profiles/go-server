@@ -1,0 +1,5 @@
+# A Go server: what a command has, ports to listen on, and the network to
+# connect to (its name server too).
+use command
+net listen any
+net connect any

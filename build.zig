@@ -143,13 +143,27 @@ pub fn build(b: *std.Build) void {
         .target = linux_target,
         .optimize = app_optimize,
     });
+    // The profiles a person writes, and the table the kernel takes, which
+    // `profiles` (app/bin/profiles.zig) reads and makes; tested on the host.
+    const profile_table = b.createModule(.{
+        .root_source_file = b.path("src/kernel/profile_table.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
+    const profile_text = b.createModule(.{
+        .root_source_file = b.path("app/profile_text.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
+    profile_text.addImport("profile_table", profile_table);
     http_get.addImport("util", util);
     http_get.addImport("net_text", net_text);
     util.addImport("dns_text", dns_text);
     inline for (.{
-        "sh", "init",  "echo", "cat",   "ls",     "pwd",      "mkdir", "rmdir",
-        "rm", "clear", "true", "false", "sleep",  "env",      "kill",  "ps",
-        "wc", "head",  "nc",   "ping",  "reboot", "poweroff", "seed",  "userland",
+        "sh",       "init",  "echo", "cat",   "ls",     "pwd",      "mkdir", "rmdir",
+        "rm",       "clear", "true", "false", "sleep",  "env",      "kill",  "ps",
+        "wc",       "head",  "nc",   "ping",  "reboot", "poweroff", "seed",  "userland",
+        "profiles",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -168,6 +182,8 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("untar", untar);
         exe.root_module.addImport("deb", deb);
         exe.root_module.addImport("http_get", http_get);
+        exe.root_module.addImport("profile_text", profile_text);
+        exe.root_module.addImport("profile_table", profile_table);
         // The list of the packages `userland install debian` fetches.
         if (comptime std.mem.eql(u8, name, "userland")) exe.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
@@ -256,6 +272,7 @@ pub fn build(b: *std.Build) void {
         "shm",        "evdev",       "perms",        "drm",            "viewmounts",
         "drm_atomic", "protect",     "binds",        "paths",          "threadfs",
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
+        "profiles",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -271,6 +288,12 @@ pub fn build(b: *std.Build) void {
         // A program for the test disk's EROFS volume to hold, which
         // `/test/erofs` runs from it.
         if (comptime std.mem.eql(u8, name, "hello")) hello_program = exe;
+        // The table of profiles, as the loader makes it.
+        if (comptime std.mem.eql(u8, name, "profiles")) exe.root_module.addImport("profile_table", b.createModule(.{
+            .root_source_file = b.path("src/kernel/profile_table.zig"),
+            .target = user_target,
+            .optimize = optimize,
+        }));
         // The DRM uAPI the kernel has, its structures and numbers.
         if (comptime std.mem.startsWith(u8, name, "drm")) exe.root_module.addImport("drm_uapi", b.createModule(.{
             .root_source_file = b.path("src/kernel/drm/uapi.zig"),
@@ -703,6 +726,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "net_text", "app/net_text.zig" },
         .{ "dns_text", "app/dns_text.zig" },
         .{ "env_file", "app/env_file.zig" },
+        .{ "profile_text", "app/profile_text.zig" },
+        .{ "profile_table", "src/kernel/profile_table.zig" },
         .{ "untar", "app/untar.zig" },
         .{ "deb", "app/deb.zig" },
         .{ "http_get", "app/http_get.zig" },
@@ -780,6 +805,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // the programs' own modules.
     imports.get("util").?.addImport("dns_text", imports.get("dns_text").?);
     imports.get("http_get").?.addImport("util", imports.get("util").?);
+    imports.get("profile_text").?.addImport("profile_table", imports.get("profile_table").?);
     imports.get("http_get").?.addImport("net_text", imports.get("net_text").?);
     // And `tools/mkgpt` the same block layer, so its devices are the tests'.
     imports.get("mkgpt").?.addImport("block", imports.get("block").?);
@@ -801,6 +827,18 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // `tools/mkerofs` writes with the constants of the EROFS reader the
     // tests read its images with.
     imports.get("mkerofs").?.addImport("erofs", imports.get("erofs").?);
+    // The ready profiles the image has (app/profiles), read as the loader
+    // reads them.
+    {
+        const ready = b.addWriteFiles();
+        var source: std.ArrayList(u8) = .empty;
+        for ([_][]const u8{ "command", "dotnet-app", "go-server", "graphical-app", "compositor" }) |name| {
+            _ = ready.addCopyFile(b.path(b.fmt("app/profiles/{s}", .{name})), name);
+            source.appendSlice(b.allocator, b.fmt(".{{ \"{s}\", @embedFile(\"{s}\") }},\n", .{ name, name })) catch @panic("out of memory");
+        }
+        const file = ready.add("ready.zig", b.fmt("pub const all = [_]struct {{ []const u8, []const u8 }}{{\n{s}}};\n", .{source.items}));
+        tests.root_module.addImport("ready_profiles", b.createModule(.{ .root_source_file = file }));
+    }
     return tests;
 }
 

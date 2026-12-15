@@ -453,6 +453,10 @@ pub const Sys = struct {
     /// the directory it is, one of them shown at `/` (the view's root,
     /// `view.rooted`), the others mounted below it (`vfs.bind`).
     pub const myos_view_move = 1030;
+    /// `myos_profiles(table, len)`: the table of profiles the kernel applies
+    /// at `execve` replaced whole by the `len` bytes at `table`; with both 0,
+    /// the number of programs of the table loaded (`profiles.zig`).
+    pub const myos_profiles = 1031;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;

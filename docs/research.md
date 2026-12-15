@@ -429,10 +429,10 @@ not `EPERM`).
 
 *For MyOS:* **adopt** for 1 to 4
 ([decisions](decisions.md#security-by-design-views-rights-and-the-network-grant)).
-Views, rights on descriptors and the network grant are there. Profiles
-are the target and not built: they come before the first desktop
-([decisions](decisions.md#profiles-come-before-the-first-desktop),
-[roadmap](todo.md#views-rights-and-profiles)). Not taken: point 5 as
+Views, rights on descriptors, the network grant and profiles are
+there; profiles are applied by the kernel at `execve` rather than by a
+launcher
+([decisions](decisions.md#profiles-come-before-the-first-desktop)). Not taken: point 5 as
 written, and "no users in the kernel". Linux's users, permissions,
 set-user-ID programs and capabilities are there as Linux has them, with
 views as a layer around them
@@ -892,8 +892,8 @@ does it through a FUSE filesystem of documents). Arcan: with client-side
 decorations a window can draw anything, so trust cannot be shown inside
 it.
 
-*For MyOS:* **adopt**, as a target with the profiles (neither is
-built). The launcher is the sandbox engine and the profile's name the app id; the
+*For MyOS:* **adopt**, as a target (not built; the profiles it builds
+on are). The launcher is the sandbox engine and the profile's name the app id; the
 compositor refuses what the profile does not allow (screen capture,
 global grabs, virtual input, surfaces over everything). A "graphical app"
 profile beside ".NET app", "Go server" and "command" holds one Wayland

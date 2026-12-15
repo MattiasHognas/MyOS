@@ -784,6 +784,17 @@ so a root never widens. Read:
 `src/kernel/view.zig`, `mounttable.zig`, `process.zig` (`Rights`),
 [decisions](decisions.md#security).
 
+**Profiles.** The kernel holds a table of profiles, loaded whole by
+user 0's loader (`profiles`, run by `init` at boot) from the files of
+`/etc/myos/profiles` and `/usr/share/myos/profiles`. At `execve`,
+after the set-ID bits, it finds the program's path there (a script
+with none: its interpreter's; a person's program with none: the
+default) and narrows the process's view, its write limit (paths outside
+it are as on a read-only mount), its network grant and its limits to
+what the profile gives. Read: `src/kernel/profiles.zig`,
+`profile_apply.zig`, `profile_table.zig`, `app/bin/profiles.zig`,
+[decisions](decisions.md#how-a-profile-works).
+
 **Diagnostics.** Log levels, assertions per subsystem, symbolized
 backtraces, and fault reports. Read: [debugging](debugging.md),
 `src/kernel/debug/`.

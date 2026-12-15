@@ -82,6 +82,15 @@ ln -s ../lib/myos/init "$initrd/usr/bin/init"
 # that name), with /usr/bin/userland the name it is called by.
 mv "$initrd/usr/bin/userland" "$initrd/usr/lib/myos/userland"
 ln -s ../lib/myos/userland "$initrd/usr/bin/userland"
+# `profiles`, which loads the kernel's table of profiles (init runs it at
+# every boot; user 0 again when one changed), beside them, with
+# /usr/sbin/profiles the name it is called by; the ready profiles MyOS
+# brings in /usr/share/myos/profiles, and the machine's own directory,
+# which wins, in /etc/myos/profiles.
+mv "$initrd/usr/bin/profiles" "$initrd/usr/lib/myos/profiles"
+ln -s ../lib/myos/profiles "$initrd/usr/sbin/profiles"
+mkdir -p "$initrd/usr/share/myos/profiles" "$initrd/etc/myos/profiles"
+cp -r app/profiles/. "$initrd/usr/share/myos/profiles/"
 
 # Limine, as `myos-install` puts it on a disk: its UEFI program, its
 # BIOS stages (limine-bios-hdd.bin: the boot sector and the second stage,
