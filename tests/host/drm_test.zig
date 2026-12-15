@@ -542,7 +542,7 @@ test "capabilities and SET_VERSION" {
     try expectEqual(1, kms.capability(uapi.CAP.DUMB_BUFFER).?);
     try expectEqual(24, kms.capability(uapi.CAP.DUMB_PREFERRED_DEPTH).?);
     try expectEqual(1, kms.capability(uapi.CAP.TIMESTAMP_MONOTONIC).?);
-    try expectEqual(0, kms.capability(uapi.CAP.PRIME).?);
+    try expectEqual(uapi.PRIME_CAP.IMPORT | uapi.PRIME_CAP.EXPORT, kms.capability(uapi.CAP.PRIME).?);
     try expectEqual(1, kms.capability(uapi.CAP.CRTC_IN_VBLANK_EVENT).?);
     try expectEqual(null, kms.capability(0x15)); // newer than 6.1
     var named = false;

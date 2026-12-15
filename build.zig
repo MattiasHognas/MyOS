@@ -273,7 +273,7 @@ pub fn build(b: *std.Build) void {
         "drm_atomic", "protect",     "binds",        "paths",          "threadfs",
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
-        "posixtimer",
+        "posixtimer", "drm_prime",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -734,6 +734,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "http_get", "app/http_get.zig" },
         .{ "userland_list", "tools/userland-list/list.zig" },
         .{ "screen_check", "tools/screen-check/screen.zig" },
+        .{ "screen_desktop", "tools/screen-check/desktop.zig" },
         .{ "seed_debs", "tools/seed-debs/debs.zig" },
         .{ "net_peer_served", "tools/net-peer/served.zig" },
         .{ "util", "app/util.zig" },

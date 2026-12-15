@@ -23,7 +23,6 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - What a desktop's programs meet: a sleep of some milliseconds as punctual as a short one (MEM-25)
-- A first desktop, without a GPU, as user 0: sway with a terminal in it, which is also what the tests use (DESK-4, DESK-23, DESK-6)
 - The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, HW-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
 - Wi-Fi (HW-3)
@@ -1843,12 +1842,12 @@ more.
 - [ ] **VIEW-59 The ready profiles corrected against a session that
   runs**: "graphical app" and "compositor" are written from what is
   known, and "command" lets a program read all of `/proc` and `/run`,
-  wider than it needs. With the first session (DESK-6): what a
+  wider than it needs. With the first session (sway, in the `desktop` scenario): what a
   compositor, its programs, D-Bus and a portal open and whom they
   start, a render node only where the GPU is granted, and a program
   held by a profile reaching the session's sockets, which a view of
   its own does not see today (abstract names bound in a wider view).
-  - *Needs* DESK-6. *Done when*: sway and foot run held by their
+  - *Done when*: sway and foot run held by their
     profiles, and each grant in the ready profiles is one a program
     was seen to need.
 - [ ] **VIEW-60 The table loaded again when people or the system's
@@ -2337,7 +2336,7 @@ Next free id: PROG-62
   EROFS image compressed with LZ4 under the changes, which are kept in
   memory (one more of the overlay's layers), and is copied to the state volume only when
   MyOS is installed (`myos-install`).
-  - *Needs* DESK-6, DESK-9. *Done when*: the ISO
+  - *Needs* DESK-9. *Done when*: the ISO
     boots in QEMU to the compositor with a terminal in it with no disk
     at all, a program is installed with `apt` in that session, and
     installed to a disk it comes up the same after a restart; its size
@@ -3118,7 +3117,7 @@ Next free id: TEST-31
 
 ## Desktop
 
-Next free id: DESK-37
+Next free id: DESK-39
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3128,48 +3127,6 @@ them, and a graphical terminal runs.
 
 *A first desktop, without a GPU*
 
-- [ ] **DESK-4 The seat and the devices found**: `seatd` and `libudev-zero`,
-  unmodified, the devices given to the compositor through its profile,
-  and devices coming and going announced as Linux does (a
-  `NETLINK_KOBJECT_UEVENT` socket, the `uevent` files; this takes that
-  family out of NET-18).
-  - To research first: `libudev-zero` was chosen before
-    `apt` owned the tree. Debian's wlroots and libinput bring systemd's
-    own `libudev1` as a dependency, a library put in its place is a
-    file of nobody's in a tree `dpkg` keeps, and libinput reads
-    properties that `udevd` writes. Find out whether Debian has
-    `libudev-zero` at all, whether its `udevd` runs with no systemd
-    beside it, and what each asks of the kernel; then decide.
-  - The compositor is started as user 0, held by a profile file for its
-    program that uses the ready "compositor" profile
-    ([decisions](decisions.md#how-a-profile-works)).
-  - *Done when*: `seatd` runs, a
-    program using libseat and libinput opens the display and the input
-    devices through it and through no other way, and a device plugged
-    in while it runs is seen.
-- [ ] **DESK-23 evtest and the compositor on the event devices**,
-  unmodified: the kernel side is there (`kernel/input/`,
-  [decisions](decisions.md#input-devices-are-evdev)). What
-  is left is running Debian's own programs on it: `evtest` from the
-  tree `apt` installs, on the `input` scenario's devices (PS/2, virtio,
-  and the `usb` scenario's), and the compositor's libinput, which takes
-  only devices udev has tagged (`ID_INPUT`, `ID_INPUT_KEYBOARD` and the
-  like), so it waits for the seat's choice between `udevd` and
-  `libudev-zero`. Not `libinput debug-events`: `libinput-tools` needs
-  GTK 3, Python and D-Bus (87 packages), and is not approved.
-  - *Needs* PROG-1, DESK-4. *Done when*: `evtest`, unmodified, shows
-    the keys and movements QEMU's monitor injects, the USB keyboard's
-    and mouse's too, and keys typed through them arrive in a terminal
-    under the compositor (DESK-6).
-- [ ] **DESK-6 sway running** with foot in it, on the KMS core and
-  evdev, rendering with pixman: started with `WLR_RENDERER=pixman`,
-  `LIBSEAT_BACKEND=seatd` (Debian's `seatd` running), `XDG_RUNTIME_DIR`
-  set, and sway's own `/etc/sway/config`. Tested by a scripted Wayland
-  client and `screendump`.
-  - *Needs* DESK-4. *Done when*: in QEMU the compositor comes
-    up, foot opens in it, text typed through the injected keyboard
-    shows in the screen dump as the reference has it, and a second
-    window can be opened, moved to and closed.
 - [ ] **DESK-34 niri running**, as the second desktop. Found by
   reading niri 26.04, Smithay and Mesa 25.0.7 (2026-12-15):
   - niri is in no Debian release, and is built from its source in a
@@ -3190,7 +3147,7 @@ them, and a graphical terminal runs.
     same handle back). No render node, no sync files.
   - It needs `XDG_RUNTIME_DIR`, the seat, udev and libinput as sway
     does, and writes its own configuration when there is none.
-  - *Needs* DESK-6, DESK-31, DESK-16. *Done when*: in QEMU niri comes up, a
+  - *Needs* DESK-31, DESK-16. *Done when*: in QEMU niri comes up, a
     terminal opens in it, text typed through the injected keyboard
     shows in the screen dump, and a second window scrolls into view
     beside the first.
@@ -3255,7 +3212,7 @@ them, and a graphical terminal runs.
 - [ ] **DESK-15 Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
   programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a
   kernel device (Linux's `udmabuf`).
-  - *Needs* DESK-6. *Done when*: a GTK4 program and Ghostty draw
+  - *Done when*: a GTK4 program and Ghostty draw
     under the compositor as their reference screens show, and
     `vkcube` and `glmark2` run on the CPU's renderers.
 - [ ] **DESK-16 virtio-gpu, the 3D side**: Linux's `virtgpu` uAPI (about a dozen
@@ -3305,8 +3262,8 @@ them, and a graphical terminal runs.
   host against reference images. It refuses what a program's profile does
   not allow (screen capture, global grabs, virtual input, surfaces over
   everything) and draws a mark no client can on prompts and the chooser.
-  - *Needs* DESK-6 (to compare with), VIEW-2. *Done when*:
-    the cases DESK-6, DESK-7 and DESK-15 pass on it in place of
+  - *Needs* VIEW-2. *Done when*:
+    the `desktop` scenario and DESK-15 pass on it in place of
     Debian's, one of River's window managers runs on it, and a program
     whose profile does not allow a screen capture is refused one.
 - [ ] **DESK-21 The file chooser as a powerbox**: a trusted chooser that adds the
@@ -3324,6 +3281,19 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-37 Virtual terminals for the seat**: Linux's VT calls
+  (`VT_GETSTATE`, `VT_ACTIVATE`, `VT_WAITACTIVE`, `VT_SETMODE`,
+  `KDSETMODE`, `KDGKBMODE`/`KDSKBMODE`) on `/dev/tty0` and
+  `/dev/ttyN`, so `seatd` runs as it does by default and sessions can
+  be switched with Ctrl+Alt+Fn. Today it runs with `SEATD_VTBOUND=0`.
+  - *Done when*: `seatd` without that setting runs sway, and switching
+    to another terminal and back gives sway its display and devices
+    back.
+- [ ] **DESK-38 An empty DRM lease**: `DRM_IOCTL_MODE_CREATE_LEASE`
+  answers `EINVAL`, where Linux grants a lease with no objects in it;
+  wlroots tries one and falls back to opening the card itself.
+  - *Done when*: an empty lease is granted and closed as Linux's, with
+    a ring-3 check.
 - [ ] **DESK-35 Devices plugged in and out while MyOS runs**: xHCI's
   port changes are not handled, so a USB device there at boot is the
   only one there will be, and an input device never goes away: no
@@ -3349,7 +3319,7 @@ them, and a graphical terminal runs.
     with `ID_INPUT_KEYBOARD=1`, events written to it reach a reader of
     its `/dev/input/eventN`, and destroying it sends `remove`.
 - [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
-  - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
+  - *Done when*: `xterm` and one toolkit program
     (GTK3 on X11) show and take keys under the compositor, in a screen
     dump; what X11 asks that Wayland's programs did not (System V
     shared memory for `MIT-SHM`, which is there; abstract sockets) is
@@ -3414,7 +3384,7 @@ them, and a graphical terminal runs.
   the kernel runs. A USB keyboard pulled out (or a virtio device
   removed) is to end as Linux ends one: its open files get `ENODEV`
   and `POLLHUP`, its node and its directory in `/sys` go, and its
-  `uevent` is sent (DESK-4); its number is given again.
+  `uevent` is sent; its number is given again.
 - [ ] **DESK-28 Multi-touch**: no device has multi-touch slots
   (`ABS_MT_SLOT` and the axes kept per slot, Linux's `input_mt`), so
   `EVIOCGMTSLOTS` is `EINVAL`. QEMU's `virtio-multitouch-pci` is one to

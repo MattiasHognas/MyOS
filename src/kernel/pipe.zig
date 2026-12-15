@@ -322,6 +322,14 @@ pub fn state(p: *Pipe) State {
     };
 }
 
+/// The bytes a read would find now (`FIONREAD`, which Linux answers for
+/// either end).
+pub fn available(p: *Pipe) usize {
+    const held = p.lock.acquire();
+    defer p.lock.release(held);
+    return p.len;
+}
+
 /// Threads asleep in `read` or `write`, for tests.
 pub fn waiting(p: *Pipe) usize {
     const held = p.lock.acquire();

@@ -654,8 +654,8 @@ pub fn checkFlip(flags: u32, reserved: u32) ?E {
 pub fn capability(cap: u64) ?u64 {
     return switch (cap) {
         uapi.CAP.TIMESTAMP_MONOTONIC => 1,
-        // Neither import nor export: `dma-buf` is not there yet.
-        uapi.CAP.PRIME => 0,
+        // A dumb buffer leaves as a `dma-buf` and comes back as a handle.
+        uapi.CAP.PRIME => uapi.PRIME_CAP.IMPORT | uapi.PRIME_CAP.EXPORT,
         uapi.CAP.SYNCOBJ, uapi.CAP.SYNCOBJ_TIMELINE => 0,
         uapi.CAP.DUMB_BUFFER => 1,
         uapi.CAP.VBLANK_HIGH_CRTC => 1,

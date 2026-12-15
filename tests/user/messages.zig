@@ -696,9 +696,9 @@ pub fn main() noreturn {
     passing();
     truncation();
     pktinfo();
-    // What is no socket has no such count (and a terminal has its own).
-    var fds: [2]i32 = undefined;
-    expect(lib.syscall(Sys.pipe2, @intFromPtr(&fds), 0, 0) == 0, 80);
-    expect(readable(@intCast(fds[0])) == null, 81);
+    // An eventfd has no such count (a pipe and a terminal have their own).
+    const efd = lib.syscall(Sys.eventfd2, 0, 0, 0);
+    expect(efd < 1 << 63, 80);
+    expect(readable(efd) == null, 81);
     lib.exit(0);
 }

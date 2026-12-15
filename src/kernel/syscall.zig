@@ -2981,6 +2981,57 @@ fn sysWritev(fd: u64, iov: u64, count: u64) u64 {
     return done;
 }
 
+/// The caller's descriptors as the DRM device's PRIME calls need them.
+const drm_descriptors: kdrm.Descriptors = .{ .dmabuf = drmDmabufOf, .install = drmInstallDmabuf };
+
+/// The memory of the `dma-buf` descriptor `fd` is, held (`EBADF` for no
+/// descriptor, `EINVAL` for one of anything else).
+fn drmDmabufOf(fd: i32) kdrm.Descriptors.Dmabuf {
+    if (fd < 0) return .{ .err = .BADF };
+    const of = getFile(@intCast(fd)) orelse return .{ .err = .BADF };
+    defer putFile(of);
+    const o = (if (of.kind == .file) memfd.fromNode(&of.node) else null) orelse return .{ .err = .INVAL };
+    if (!@atomicLoad(bool, &o.dmabuf, .acquire)) return .{ .err = .INVAL };
+    memfd.retain(o);
+    return .{ .mem = o };
+}
+
+/// A new descriptor of the `dma-buf` that is `mem`, taking its hold: a
+/// file of the memory, as a `memfd`'s is, so it maps, seeks to its size
+/// and is passed as any descriptor is.
+fn drmInstallDmabuf(mem: *memfd.Object, writable: bool, cloexec: bool) kdrm.Descriptors.Installed {
+    const p = thread.current().process orelse {
+        memfd.release(mem);
+        return .{ .err = .BADF };
+    };
+    const of = heap.allocator.create(OpenFile) catch {
+        memfd.release(mem);
+        return .{ .err = .NOMEM };
+    };
+    of.* = .{ .kind = .file, .node = memfd.node(mem), .readable = true, .writable = writable };
+    const fd = installFileFlags(p, of, 0, cloexec) orelse {
+        open_file.destroy(of);
+        return .{ .err = .MFILE };
+    };
+    return .{ .fd = @intCast(fd) };
+}
+
+/// `ioctl` on a `dma-buf`: `DMA_BUF_IOCTL_SYNC` (`dma_buf_ioctl`), whose
+/// flags are checked as Linux checks them (`EINVAL` for one unknown, or
+/// for neither reading nor writing named); `ENOTTY` for anything else.
+fn dmabufIoctl(request: u64, arg: u64) u64 {
+    const SYNC: u32 = 0x4008_6200; // _IOW('b', 0, struct dma_buf_sync)
+    const READ: u64 = 1;
+    const WRITE: u64 = 2;
+    const END: u64 = 4;
+    if (@as(u32, @truncate(request)) != SYNC) return err(.NOTTY);
+    var flags: u64 = 0;
+    uaccess.copyFromUser(std.mem.asBytes(&flags), arg) catch return err(.FAULT);
+    if (flags & ~(READ | WRITE | END) != 0) return err(.INVAL);
+    if (flags & (READ | WRITE) == 0) return err(.INVAL);
+    return 0;
+}
+
 /// Entry `index` of the `iovec` array at the user address `iov`, or null
 /// if it cannot be read.
 fn readIoVec(iov: u64, index: usize) ?abi.IoVec {
@@ -2991,7 +3042,7 @@ fn readIoVec(iov: u64, index: usize) ?abi.IoVec {
 }
 
 /// `ioctl`: the terminal's requests on the console (attributes, window
-/// size, the foreground group, what is typed), `FIONREAD` on a socket,
+/// size, the foreground group, what is typed), `FIONREAD` on a socket or a pipe,
 /// the interface requests of `netlink.zig` on any socket, and a block
 /// device's size. Anything else on an open descriptor is `ENOTTY` ("not a
 /// terminal", which is how a C library asks whether to buffer its output
@@ -3003,6 +3054,9 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     // A socket has one: how much there is to read (glibc's resolver asks
     // before it reads an answer).
     const pending: usize = if (kind == .socket and request == abi.TIOC.FIONREAD) ksocket.pending(of.socket) else 0;
+    // A pipe or FIFO too, at either end (`pipe_ioctl`): swaybar asks how
+    // much its status command has written before it reads.
+    const in_pipe: usize = if ((kind == .pipe_read or kind == .pipe_write or kind == .pipe_both) and request == abi.TIOC.FIONREAD) kpipe.available(of.pipe) else 0;
     // A block device says how large it is: its bytes (`BLKGETSIZE64`),
     // its blocks of 512 bytes (`BLKGETSIZE`), its block (`BLKSSZGET`).
     const disk: ?*const blk_device.Device = if (kind == .file) devnode.of(&of.node) else null;
@@ -3016,9 +3070,14 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     }
     if (kind == .drm) {
         defer putFile(of);
-        return kdrm.ioctl(of.drm, request, arg);
+        return kdrm.ioctl(of.drm, request, arg, drm_descriptors);
     }
+    // A `dma-buf` (a DRM buffer's memory, `drm.zig`): its one request,
+    // `DMA_BUF_IOCTL_SYNC`, which has nothing to do here, the CPU being
+    // the only one to touch the memory.
+    const dmabuf = kind == .file and if (memfd.fromNode(&of.node)) |o| @atomicLoad(bool, &o.dmabuf, .acquire) else false;
     putFile(of);
+    if (dmabuf) return dmabufIoctl(request, arg);
     if (disk) |d| switch (request) {
         0x8008_1272 => return if (toUser(arg, devnode.bytes(d))) 0 else err(.FAULT),
         0x1260 => return if (toUser(arg, @as(u64, devnode.bytes(d) / 512))) 0 else err(.FAULT),
@@ -3035,6 +3094,9 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
         },
         else => return err(.NOTTY),
     };
+    if ((kind == .pipe_read or kind == .pipe_write or kind == .pipe_both) and request == abi.TIOC.FIONREAD) {
+        return if (toUser(arg, @as(i32, @intCast(in_pipe)))) 0 else err(.FAULT);
+    }
     if (kind == .socket and request == abi.TIOC.FIONREAD) {
         return if (toUser(arg, @as(i32, @intCast(@min(pending, std.math.maxInt(i32)))))) 0 else err(.FAULT);
     }

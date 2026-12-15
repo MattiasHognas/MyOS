@@ -1,6 +1,7 @@
 //! Host tests of `tools/screen-check`: the patterns of libdrm's
 //! `modetest` made again, a picture of the screen held to them, and the
-//! console's text read off a picture where a panic drew it over one.
+//! console's text read off a picture where a panic drew it over one;
+//! sway's screen as `desktop.zig` finds it.
 
 const std = @import("std");
 const testing = std.testing;
@@ -155,4 +156,70 @@ test "a PSF font: version 1, version 2, and what is none" {
     std.mem.writeInt(u32, v2[28..32], 9, .little);
     try expectEqual(@as(?screen.Font, null), screen.Font.ofPsf(&v2));
     try expectEqual(@as(?screen.Font, null), screen.Font.ofPsf("not a font"));
+}
+
+const desktop = @import("screen_desktop");
+
+/// sway's screen as `desktop.examine` knows it, made small: the bar, two
+/// windows side by side, the right one focused, with lines of text in
+/// it: `glyphs` at (170, 40) and (220, 40), and at (170, 50) the same
+/// unless `differ`.
+const Sway = struct {
+    differ: bool = false,
+
+    fn glyphs(x: u32, y: u32) ?u32 {
+        if (x >= 36 or y >= 6) return null;
+        return if ((x * 7 + y * 3) % 5 < 2) 0xffffff else if ((x + y) % 3 == 0) 0x9a9a9a else null;
+    }
+
+    fn at(s: Sway, x: u32, y: u32, w: u32, h: u32) u32 {
+        if (y < 20) return if (x >= 2 and x < 20 and y > 2 and y < 18) desktop.color.focused else desktop.color.bar;
+        if (y >= h - 2) return if (x >= w / 2) desktop.color.focused else desktop.color.unfocused;
+        if (x == w / 2) return 0x4c7899;
+        if (y < 34) return if (x > w / 2) desktop.color.focused else desktop.color.unfocused;
+        if (x < w / 2) return desktop.color.terminal;
+        if (x <= w / 2 + 1 or x >= w - 2) return desktop.color.focused;
+        if (y >= 40 and y < 46) {
+            if (x >= 170 and x < 206) if (glyphs(x - 170, y - 40)) |c| return c;
+            if (x >= 220 and x < 256) if (glyphs(x - 220, y - 40)) |c| return c;
+        }
+        if (y >= 50 and y < 56 and x >= 170 and x < 206) {
+            if (s.differ and x == 175 and y == 52) return 0x123456;
+            if (glyphs(x - 170, y - 50)) |c| return c;
+        }
+        return desktop.color.terminal;
+    }
+};
+
+test "sway's screen: the bar, two windows, a line's text echoed in the focused one" {
+    const bytes = try ppm(320, 200, Sway{});
+    defer testing.allocator.free(bytes);
+    const f = desktop.examine(try screen.parsePpm(bytes));
+    try expectEqual(@as(u32, 20), f.bar_height);
+    try testing.expect(f.workspace_button);
+    try expectEqual(@as(u32, 20), f.title_row);
+    try expectEqual(@as(u32, 161), f.x0);
+    try expectEqual(@as(u32, 320), f.x1);
+    try expectEqual(@as(u32, 2), f.windows);
+    try expectEqual(@as(u32, 2), f.lines);
+    const e = f.echo orelse return error.NoEcho;
+    try expectEqual(@as(u32, 0), e.earlier);
+    try expectEqual(@as(u32, 1), e.later);
+    try expectEqual(@as(i32, 50), e.shift);
+    // One pixel otherwise, and it is no copy.
+    const other = try ppm(320, 200, Sway{ .differ = true });
+    defer testing.allocator.free(other);
+    const g = desktop.examine(try screen.parsePpm(other));
+    try expectEqual(@as(u32, 2), g.lines);
+    try expectEqual(@as(?desktop.Echo, null), g.echo);
+    // A screen of one colour is none of it.
+    const blank = try ppm(320, 200, struct {
+        fn at(_: @This(), _: u32, _: u32, _: u32, _: u32) u32 {
+            return 0;
+        }
+    }{});
+    defer testing.allocator.free(blank);
+    const b = desktop.examine(try screen.parsePpm(blank));
+    try expectEqual(@as(u32, 0), b.bar_height);
+    try expectEqual(@as(u32, 0), b.windows);
 }

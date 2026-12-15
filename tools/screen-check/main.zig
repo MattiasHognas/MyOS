@@ -17,6 +17,16 @@
 //!                                   draws it; the text is printed, a
 //!                                   line for each row of cells that has
 //!                                   any of it
+//!   screen-check desktop PICTURE N [echo]
+//!                                   sway's screen (`desktop.zig`): its
+//!                                   bar at the top with the focused
+//!                                   workspace's button, N windows side
+//!                                   by side with the focused one's share
+//!                                   of the width; with `echo`, a line of
+//!                                   text in the focused window drawn
+//!                                   again, pixel for pixel, further
+//!                                   right in an earlier line (a command
+//!                                   and what it printed)
 //!
 //! Says what it found on standard output; exits with 0 if the picture is
 //! what it should be, 1 if not, 2 for wrong arguments or a file that is
@@ -26,6 +36,7 @@
 const std = @import("std");
 const linux = std.os.linux;
 const screen = @import("screen.zig");
+const desktop = @import("desktop.zig");
 
 const gpa = std.heap.page_allocator;
 
@@ -67,7 +78,7 @@ fn picture(path: []const u8) ?screen.Image {
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     if (argv.len < 3) {
-        out("usage: screen-check smpte|flipping PICTURE, or screen-check panic PICTURE FONT", .{});
+        out("usage: screen-check smpte|flipping PICTURE, screen-check panic PICTURE FONT, or screen-check desktop PICTURE WINDOWS [echo]", .{});
         return 2;
     }
     const what = std.mem.span(argv[1]);
@@ -112,6 +123,24 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             out("row {d}: {s}", .{ row, std.mem.trimEnd(u8, line, ".") });
         }
         return if (o.other == 0 and o.picture != 0 and o.console != 0) 0 else 1;
+    }
+    if (std.mem.eql(u8, what, "desktop")) {
+        if (argv.len != 4 and argv.len != 5) return 2;
+        const img = picture(path) orelse return 2;
+        const want = std.fmt.parseInt(u32, std.mem.span(argv[3]), 10) catch return 2;
+        const echo = argv.len == 5 and std.mem.eql(u8, std.mem.span(argv[4]), "echo");
+        const f = desktop.examine(img);
+        out("{s}: {d}x{d}, a bar of {d} rows{s}, {d} windows, the focused one's title in row {d} from {d} to {d}, {d} lines of text in it", .{
+            path, img.width, img.height, f.bar_height, if (f.workspace_button) " with the focused workspace's button" else " without the focused workspace's button", f.windows, f.title_row, f.x0, f.x1, f.lines,
+        });
+        if (f.echo) |e| out("the text of line {d} ({d}x{d} pixels) is drawn again in line {d}, {d} pixels to the right", .{ e.later + 1, e.width, e.height, e.earlier + 1, e.shift });
+        var ok = f.bar_height >= 12 and f.bar_height <= 48 and f.workspace_button and f.windows == want;
+        // Side by side, each window has its share of the width, less the
+        // borders.
+        ok = ok and f.x1 - f.x0 + 8 >= img.width / want and f.x1 - f.x0 <= img.width / want;
+        if (echo) ok = ok and f.echo != null and f.echo.?.shift > 0;
+        if (!ok) out("not sway's screen with {d} windows side by side{s}", .{ want, if (echo) " and a line's text echoed in the focused one" else "" });
+        return if (ok) 0 else 1;
     }
     out("unknown check: {s}", .{what});
     return 2;

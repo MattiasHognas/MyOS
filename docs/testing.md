@@ -90,6 +90,7 @@ leaves out):
 | `seed` | Three boots of the image with Debian's first tree beside it and an empty state volume: the seed is unpacked into `/var/lib/myos/userlands/debian` and laid over the tree, and `session-seed.txt` is typed in Debian's `dash`; then a boot without the command line's words (MyOS's own prompt, the tree at its place); then one into the linked tree | Exit code 1 in all three; the unpacking said and the seed's memory given back; `dpkg`, `dash` and `bash` at work, a setuid program's mode, the mounts; the stack peak under its limit; `fsck-myfs` clean |
 | `userland` | `userland install debian` and `userland remove debian` at MyOS's prompt and under Debian, against an archive the host serves: with three tiny packages, then with the seed's 69 packages made into `.deb` files again, then (with the pinned archive) Debian's own `apt` installing and running real programs, the first desktop's packages among them | Exit code 1 in every boot; each refusal, fetch, cut-off, removal and restart as listed [below](#the-debian-scenarios); the stack peak under its limit; `fsck-myfs` clean |
 | `modetest` | libdrm's own programs on the display: the seed unpacked, `apt` installs `libdrm-tests` and `udev` from the served archive, and `session-modetest.txt` runs `drmdevice`, Debian's `udevd` with every device triggered and `udevadm monitor` listening, `udevadm info` on the input devices and the card, `modetest` listing the device, setting a mode and flipping pages, then a panic forced over the picture | Exit code 3 (the panic); the programs' output; QEMU's pictures of the screen held pixel for pixel to libdrm's patterns by `tools/screen-check`, and the panic's text read off the last one |
+| `desktop` | The first desktop: the seed unpacked, `apt` installs sway, foot, seatd, udev and the tools to look with from the served archive, and `session-desktop.txt` starts `udevd`, `evtest` on three devices while QEMU presses keys and moves the mouse, `seatd` and sway; two foot windows opened through `swaymsg exec`, a command typed into one by QEMU's keyboard, `wlr-randr`, `wayland-info` and `grim`, the focus moved and a window closed | Exit code 1 (`exit` in the session); the programs' output; QEMU's pictures of the screen held by `tools/screen-check desktop` to sway's bar, its windows side by side, and the typed command drawn again as foot's output; the first picture kept as `desktop.png` |
 | `apt` | Run only when named: Debian's `dpkg` and `apt` on the seed's tree against Debian's own archive on the network (`session-apt-seed.txt`, `session-apt.txt`, `session-apt-reboot.txt`) | Exit code 1 in all three boots; every step's exit status 0, the installed programs run, and all of it there after a restart |
 | `debian` | Run only when named: Debian installed from MyOS's prompt as a person does it, from `snapshot.debian.org`, then booted (`session-debian-install.txt`, `session-debian.txt`) | Exit code 1 in both boots; 69 packages fetched and set up, the userland laid over the tree, `apt-get install` of a package that runs |
 
@@ -234,6 +235,39 @@ pattern's, of the second the SMPTE pattern's or the plain one's, and in
 the last every 8x16 cell is the pattern's untouched or the console's two
 colours, with at least ten rows of text read off it with the console's
 font, each a line of the serial log.
+
+**`desktop`** boots as `modetest` does, with the virtio keyboard and
+tablet bound to the display (`-vga none -device VGA,id=video0`, each
+with `display=video0`), so keys QMP addresses to the display reach
+them and the rest go to the USB keyboard and mouse; `#keys DEVICE
+KEY...` in a session presses keys by QEMU's names (`shift+KEY` with
+Shift held, `rel:x:N` a move). `evtest`, unmodified, shows a key on the virtio
+keyboard, Right Ctrl on the USB keyboard (a key with no character: the
+USB keyboard types into the console's terminal too) and a move of the
+USB mouse, each on its own device only. `seatd` runs with
+`SEATD_VTBOUND=0` and sway with `WLR_RENDERER=pixman` and
+`LIBSEAT_BACKEND=seatd`; each wait is a poll with a deadline. The
+command typed into foot (`echo typed in foot | tee /tmp/typed`) shows
+the keys went through libinput and sway to the focused window, and its
+file that the shell ran it. The keys are typed with `#keys-seen`: the
+second foot's shell reads through `tee` with the terminal not taking
+whole lines (`stty -icanon`), a loop in the serial shell says "seen N"
+as each character lands in `tee`'s file, and the host sends the next
+key only then. Typed faster than an emulated guest reads, the keys fill
+sway's ring of the device (64 events, 16 keys, as Linux sizes it for a
+keyboard), and the ring's overflow (`SYN_DROPPED`, which libinput
+answers by dropping events until it has resynchronized) loses a run of
+keys, as it would on Linux; that was seen under TCG with the guest
+busy. What arrived is checked whole, and an `evtest` beside sway must
+have every key pressed and let go with nothing dropped. `tools/screen-check desktop` needs no
+reference picture: it finds sway's bar at the top (its colour from
+Debian's configuration) with the focused workspace's button, counts
+the windows by their title bars, checks the focused window's width
+against the screen's share of one, and with `echo` finds a line of
+text in the focused terminal drawn again, pixel for pixel, further
+right in the line above it: the command's output under the command
+itself. The first picture is kept as `desktop.png` beside the log
+where the host has ImageMagick.
 
 **`apt`** has the test kernel's `apt` scenario: as `seed`, with the
 network configured by DHCP before `init`. Its session runs `dpkg
@@ -826,7 +860,7 @@ Files, names and filesystems:
 | Program | What it checks |
 | --- | --- |
 | `files` | Directories, the entries of `/proc` and `/dev`, a descriptor table that grows, the answers of a filesystem that cannot be changed; the scheduling calls a runtime makes |
-| `pipes`, `fifo` | The standard streams, duplicates and pipes (a write of up to `PIPE_BUF` whole among several writers, and what fits when it may not wait); FIFOs as Linux has them |
+| `pipes`, `fifo` | The standard streams, duplicates and pipes (a write of up to `PIPE_BUF` whole among several writers, what fits when it may not wait, and `FIONREAD` at either end); FIFOs as Linux has them |
 | `tmp` | A filesystem that can be written, at `/tmp` or at the mount point given (the same body for `/tmp` and a myfs volume): files, directories, renames, a program copied there and run |
 | `myfs`, `myfs_persist` | What only a disk has, on the test disk's myfs volume (`statfs`, `fsync`, many files, large files); the ring-3 half of the `persist` scenario |
 | `fat`, `fatwrite` | The test disk's FAT32 volume walked, and written |
@@ -885,7 +919,7 @@ The terminal, the network and devices:
 | `dns` | A name server on the loopback address, beside which the kernel's test runs programs that call `getaddrinfo` |
 | `dotnetdiag` | The .NET runtime's diagnostics port, spoken to as `dotnet-counters` does |
 | `evdev` | Input devices through `/dev/input/event<n>`, as libevdev and libinput use them |
-| `drm`, `drm_atomic` | The display through Linux's DRM uAPI as `modetest` and a compositor use it, with the pixels checked on the screen; atomic commits, every property and error |
+| `drm`, `drm_atomic`, `drm_prime` | The display through Linux's DRM uAPI as `modetest` and a compositor use it, with the pixels checked on the screen; atomic commits, every property and error; PRIME as wlroots uses it, a dumb buffer out as a `dma-buf` from one file and in as a handle in the master's, shown, and every error |
 
 The in-kernel side of the entry tests is a pair of probes in
 `tests/kernel/helpers.zig` (`installProbes`): they wrap the syscall handler
@@ -1038,7 +1072,7 @@ tests. By area:
 | Filesystems on a disk | `myfs`, `myfs_damage`, `overlay`, `erofs`, `erofs_z`, `lz4`, `fat32`, `fat32_write`, `crash_replay`, `persist_plan` | [How the filesystems are tested](#how-the-filesystems-are-tested): myfs against a model and in every crash state, the overlay, the EROFS reader and `tools/mkerofs` with compressed files and Linux's `mkfs.erofs` and `fsck.erofs` where the host has them, the LZ4 decoder, FAT32 read and written, the crash replay and the promises the `persist` scenario holds programs to |
 | Users, views and rights | `cred`, `scm_creds`, `viewids`, `viewmoves`, `netgrant`, `profiles` | Credentials, capabilities and permissions over every state of a small set, against models written from the manual pages; who a sender may say it is; the identities a view allows; views that move; the network grant's rules; profiles: their words, files that are wrong, the table and what applying one gives, the ready profiles |
 | The network | `net`, `reassembly`, `tcp`, `tcp_wire`, `tcp_script` (with the runner `tcp_script.zig`), `rtnetlink`, `bpf` | Packets and checksums, IPv4 reassembly, TCP step by step and over a lossy wire, segments as they come off the wire and damaged, the [TCP scripts](#tcp-scripts), route netlink's messages, classic BPF's checker and interpreter (socket filters) |
-| The display and input | `drm`, `evdev`, `uevent`, `screen_check` | DRM's ioctl numbers and structures against Linux's headers and the rules of its mode-setting core; the input devices' core and key tables; device events' form and what a write to a `uevent` file asks for; `tools/screen-check` |
+| The display and input | `drm`, `evdev`, `uevent`, `screen_check` | DRM's ioctl numbers and structures against Linux's headers and the rules of its mode-setting core; the input devices' core and key tables; device events' form and what a write to a `uevent` file asks for; `tools/screen-check`, sway's screen among its pictures |
 | `/proc`, logs and the profiler | `cpuinfo`, `log_format`, `profile_sort` | `/proc/cpuinfo` built from `cpuid`, log formatting, the profiler's sort |
 | MyOS's programs | `sh_words`, `env_file`, `util`, `deb`, `untar`, `http_get`, `dns_text`, `net_text`, `disk_layout`, `net_peer` | How the shell splits a line, how `init` reads `/etc/environment`, what the programs share, `userland`'s reading of Debian's packages and its HTTP client, `seed`'s tar unpacker, name lookups and the network programs' text, what `myos-install` puts on a disk, what `net-peer --serve` answers |
 
