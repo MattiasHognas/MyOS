@@ -38,8 +38,11 @@ needed*.
 - The desktop ISO (PROG-11)
 - A and B partitions for the system image (FS-3)
 - Hardening (HARD-6, HARD-1, HARD-2, HARD-3)
+- **Version 0.5: where MyOS was only slower, smaller or missing hardware, made good, and hardened.**
 - Decide where programs come from once Debian is gone, and who may change the system (PROG-60, VIEW-8)
-- MyOS's own compositor, if it is still wanted then (DESK-20, DESK-21, DESK-22)
+- **Version 0.6: programs from MyOS's own packages, Debian gone.**
+- MyOS's own compositor, in place of niri (DESK-20, DESK-21, DESK-22)
+- **Version 0.7: MyOS its own: its own compositor, and no other system underneath.**
 
 Beside these, whenever I am at the test machine: the test
 machine's network card, then the first boot on it, then MyOS
