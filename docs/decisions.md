@@ -1950,6 +1950,38 @@ firmware's framebuffer as Linux's `simpledrm` presents it.
   same buffer in any file of the card. It has nothing to synchronize,
   as the CPU is the only one that draws.
 
+### virtio-gpu's display: Linux's driver, no copy
+
+Decided 2026-12-15 (`src/drivers/virtio_gpu.zig`). Where the machine
+has a virtio-gpu, `/dev/dri/card0` is it, as Linux's `virtio_gpu`
+presents it: a `Virtual` connector, an encoder, a CRTC and a primary
+plane for each output, any mode from 32 to 8192 pixels a side, the
+modes those of each output's EDID (QEMU gives one), connected while
+the host shows the output. The console stays on the firmware's
+screen, which the machine keeps beside it.
+
+- **A change of the host's outputs is what Linux makes of it**: on the
+  device's configuration event the driver asks for the outputs and
+  their EDIDs again and the card sends one hotplug event
+  (`HOTPLUG=1`). It does not set a connector's `link-status` to bad,
+  which Linux's driver does not either. wlroots looks again only at
+  connectors that came or went, so sway takes an output the host turns
+  on, and keeps the mode of one the host resizes until told
+  (`swaymsg output ... mode`); on Linux it does the same.
+- **Each dumb buffer is a resource, shown itself**, as Linux's driver
+  has it: made with the buffer (its pages all made then and held,
+  given to the device as a list of the runs of pages next to each
+  other in memory), let go of with it. A commit has the output show
+  the framebuffer's resource, the host take the part written (all of
+  it for another framebuffer) and show it. The kernel keeps no picture
+  of its own: an output costs no memory besides the programs' buffers.
+  So dumb buffers are of 32 bits a pixel, as on Linux, and a
+  framebuffer has its buffer's rows and lies inside it (`ADDFB2`
+  refuses another, which Linux would show wrongly).
+- Commands wait for their answer by polling the control queue, with
+  the device's lock held; only the configuration event interrupts.
+- Left out, compared to Linux: the cursor plane, the 3D side.
+
 ### A desktop session is started from Debian's side
 
 Decided 2026-12-15. MyOS's `init` starts no desktop; Debian's side

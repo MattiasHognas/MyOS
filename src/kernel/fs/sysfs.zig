@@ -153,7 +153,7 @@ fn dirPath(i: *const Instance, handle: u64, buf: []u8) ?[]const u8 {
     for (&static_dirs) |*d| {
         if (d.hash == handle >> 5 and within(i, d.path)) return d.path;
     }
-    const roots: []const []const u8 = if (i == &sys) &.{ "/sys/devices/virtual/input", "/sys/devices/platform", "/sys/bus/platform/drivers", "/sys/block", i.prefix } else &.{i.prefix};
+    const roots: []const []const u8 = if (i == &sys) &.{ "/sys/devices/virtual/input", "/sys/devices/platform", "/sys/devices/pci0000:00", "/sys/bus/platform/drivers", "/sys/block", i.prefix } else &.{i.prefix};
     for (roots) |root| {
         if (root.len > buf.len) continue;
         @memcpy(buf[0..root.len], root);

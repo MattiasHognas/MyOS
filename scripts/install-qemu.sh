@@ -33,17 +33,20 @@ tar -xJf "$work/qemu.tar.xz" -C "$work"
 cd "$work/qemu-$version"
 # Everything optional is off, then what is used is named: TCG is what the
 # tests run on, KVM costs nothing to keep for local use, and slirp is the
-# user networking the tests' network card is on (libslirp's package).
+# user networking the tests' network card is on (libslirp's package),
+# and VNC, through which the virtio_gpu scenario resizes an output as a
+# viewer's window does (it needs no library).
 ./configure --prefix="$prefix" --target-list=x86_64-softmmu \
-    --without-default-features --enable-tcg --enable-kvm --enable-pixman --enable-slirp \
+    --without-default-features --enable-tcg --enable-kvm --enable-pixman --enable-slirp --enable-vnc \
     --disable-docs --disable-werror >/dev/null
 make -j"$(nproc)" >/dev/null
 make install >/dev/null
 rm -rf "${prefix:?}/share/doc" "${prefix:?}/share/man"
 # Firmware for other architectures is most of the install (and of the CI
-# cache). Keep what a PC needs: the BIOS, the VGA BIOSes and option ROMs.
+# cache). Keep what a PC needs: the BIOS, the VGA BIOSes and option ROMs,
+# and the keymaps VNC loads.
 find "${prefix:?}/share/qemu" -mindepth 1 -maxdepth 1 \
     ! -name 'bios*.bin' ! -name 'vgabios*.bin' ! -name '*.rom' \
-    ! -name 'kvmvapic.bin' ! -name 'linuxboot*.bin' ! -name 'multiboot*.bin' ! -name 'pvh.bin' \
+    ! -name 'kvmvapic.bin' ! -name 'linuxboot*.bin' ! -name 'multiboot*.bin' ! -name 'pvh.bin' ! -name 'keymaps' \
     -exec rm -rf {} +
 "$qemu" --version | head -n 1

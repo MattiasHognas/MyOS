@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
+- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-15, DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
 - Wi-Fi (HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
@@ -3133,7 +3133,7 @@ Next free id: TEST-32
 
 ## Desktop
 
-Next free id: DESK-39
+Next free id: DESK-42
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3221,10 +3221,6 @@ them, and a graphical terminal runs.
     imported by another and by another process (passed over a Unix
     socket) and both see the same pixels, and closing every handle and
     descriptor frees it.
-- [ ] **DESK-14 virtio-gpu, the display**: its 2D side under the KMS core, with
-  several outputs, a size that follows QEMU's window, EDID and hotplug.
-  - *Needs* nothing. *Done when*: the compositor runs on it with two
-    outputs, and follows a window of QEMU's that is resized.
 - [ ] **DESK-15 Mesa's CPU renderers for clients** (llvmpipe, lavapipe): GTK4
   programs and Ghostty. Find out whether Ghostty's `dma-buf`s need a
   kernel device (Linux's `udmabuf`).
@@ -3237,7 +3233,7 @@ them, and a graphical terminal runs.
   so Mesa's virgl, Venus (and Zink on it) and DRM native contexts run
   unmodified. Find out whether CI can test it without a GPU
   (virglrenderer on the host's lavapipe).
-  - *Needs* DESK-14, DESK-15, DESK-31. *Done when*: `glmark2` and `vkcube` say
+  - *Needs* DESK-15, DESK-31. *Done when*: `glmark2` and `vkcube` say
     they render through virgl and Venus, not the CPU, and the
     compositor itself renders with the GPU.
 - [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
@@ -3298,6 +3294,23 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-39 The PS/2 keyboard and mouse found by libinput**: on a
+  machine with only PS/2 input, libinput finds no device (their
+  `/dev/input/eventN` nodes are there; what udev or libinput misses on
+  them is not known), and sway 1.10.1 then crashes on its way out (it
+  destroys its backend twice).
+  - *Done when*: sway on a machine with only PS/2 input takes keys
+    from the PS/2 keyboard, in a scenario.
+- [ ] **DESK-40 virtio-gpu's cursor plane**: its cursor queue
+  (`UPDATE_CURSOR`, `MOVE_CURSOR`) behind a cursor plane, as Linux's
+  driver has; compositors draw the pointer into the picture today.
+  - *Done when*: sway uses the cursor plane on virtio-gpu, and the
+    host's screen dump shows the pointer where it was moved.
+- [ ] **DESK-41 CEA modes from an EDID's extension block**: the video
+  codes (VICs) of the CEA block are not read, only its detailed
+  timings.
+  - *Done when*: a host test reads an EDID with VICs into the modes
+    Linux's `drm_edid.c` gives for it.
 - [ ] **DESK-37 Virtual terminals for the seat**: Linux's VT calls
   (`VT_GETSTATE`, `VT_ACTIVATE`, `VT_WAITACTIVE`, `VT_SETMODE`,
   `KDSETMODE`, `KDGKBMODE`/`KDSKBMODE`) on `/dev/tty0` and

@@ -273,7 +273,7 @@ pub fn build(b: *std.Build) void {
         "drm_atomic", "protect",     "binds",        "paths",          "threadfs",
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
-        "posixtimer", "drm_prime",   "utimes",       "pcidev",
+        "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -434,6 +434,18 @@ pub fn build(b: *std.Build) void {
         }),
     });
     b.installArtifact(screen_check);
+
+    // A display of QEMU's resized from the host, as a VNC viewer's window
+    // resized asks (`tools/vnc-resize`): the QEMU scenarios with virtio-gpu.
+    const vnc_resize = b.addExecutable(.{
+        .name = "vnc-resize",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/vnc-resize/main.zig"),
+            .target = tool_target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    b.installArtifact(vnc_resize);
 
     // The seed's packages as `.deb` files again (`tools/seed-debs`): what
     // the QEMU scenario `userland` serves in place of Debian's archive.
@@ -788,6 +800,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "evdev_core", "src/kernel/input/evdev_core.zig" },
         .{ "keymap", "src/kernel/input/keymap.zig" },
         .{ "drm_kms", "src/kernel/drm/kms.zig" },
+        .{ "virtio_gpu_cmd", "src/drivers/virtio_gpu_cmd.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

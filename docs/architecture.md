@@ -769,10 +769,22 @@ besides) and mouse, virtio-input, and the USB keyboard and mouse
 [decisions](decisions.md#input-devices-are-evdev).
 
 **The display and a desktop session.** The screen is a KMS device
-with Linux's DRM uAPI, as `simpledrm` (`src/kernel/drm/`): dumb
+with Linux's DRM uAPI (`src/kernel/drm/`): dumb
 buffers, framebuffers, atomic commits, and PRIME, by which a dumb
 buffer leaves as a `dma-buf` and comes back as a handle in another
-file of the card. A desktop is Debian's, started from Debian's side as
+file of the card. Its driver is the firmware's framebuffer, as
+`simpledrm`, or, where the machine has one, virtio-gpu's 2D side
+(`src/drivers/virtio_gpu.zig`) as Linux's `virtio_gpu`: an output (a
+plane, a CRTC, an encoder and a `Virtual` connector) for each the
+device has, any size from 32 to 8192, the modes from each output's
+EDID; each dumb buffer is a resource of the device's over its own
+pages, and an output shows the framebuffer's resource itself, the part
+written sent to the host and flushed, with no copy. When the host
+changes an output (turned on or off, resized), the driver asks again
+and the card sends a hotplug event (`HOTPLUG=1`), as Linux's does; a
+compositor then looks again (wlroots, as on Linux, only at connectors
+that came or went: a resized output keeps its mode until the
+compositor is told). The console stays on the firmware's screen. A desktop is Debian's, started from Debian's side as
 user 0: `systemd-udevd` and `udevadm trigger` give the input devices
 and the card their properties, `seatd` (with no virtual terminal,
 `SEATD_VTBOUND=0`) opens them for the compositor, and sway draws with

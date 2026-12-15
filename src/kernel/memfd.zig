@@ -309,6 +309,33 @@ pub fn makeAll(o: *Object, out: []u64) bool {
     return true;
 }
 
+/// The pages of the first `out.len` pages of `o`, for a device that
+/// reads them itself (a virtio-gpu resource's memory, as Linux's
+/// `drm_gem_shmem_get_pages` pins a buffer's): each made (zeroed) where
+/// there is none, held once more so that no truncation frees it while
+/// the device has it, and its physical address put in `out`.
+/// `unpinPages` gives the holds back.
+pub fn pinPages(o: *Object, out: []u64) error{OutOfMemory}!void {
+    const held = o.lock.acquire();
+    defer o.lock.release(held);
+    for (out, 0..) |*p, i| {
+        const page = pageAtLocked(o, i) orelse {
+            unpinPages(out[0..i]);
+            return error.OutOfMemory;
+        };
+        if (!pmm.share(page)) {
+            unpinPages(out[0..i]);
+            return error.OutOfMemory;
+        }
+        p.* = page;
+    }
+}
+
+/// The holds `pinPages` took on `pages` given back.
+pub fn unpinPages(pages: []const u64) void {
+    for (pages) |p| pmm.release(p);
+}
+
 /// Whether a shared mapping that may write can be made: not with a seal
 /// against writing.
 pub fn mayMapWritable(o: *Object) bool {
