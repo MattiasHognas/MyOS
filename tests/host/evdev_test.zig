@@ -1,5 +1,5 @@
 //! Host tests for the input devices' core (`src/kernel/input/evdev_core.zig`)
-//! and the keyboards' key tables (`src/kernel/input/keymap.zig`): what a
+//! and the keyboards' key tables (`src/drivers/keymap.zig`): what a
 //! device passes on to its open files and when, the open files' rings as
 //! Linux's evdev keeps them (`SYN_DROPPED` on overflow, a type flushed,
 //! another clock, masks, a grab, a revoke), the request numbers, and the
@@ -7,7 +7,7 @@
 
 const std = @import("std");
 const core = @import("evdev_core");
-const keymap = @import("keymap");
+const keymap = @import("hid").keymap; // (the driver files are one module: hid.zig has the tables)
 const testing = std.testing;
 const expect = testing.expect;
 const expectEqual = testing.expectEqual;

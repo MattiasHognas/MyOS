@@ -1787,7 +1787,7 @@ which drivers the machine has.
 Decided 2026-12-14; a target. The network cards' drivers, the e1000e's
 and virtio-net's, run as processes
 ([below](#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)),
-and virtio's input devices'
+and the input devices' of virtio and of the xHCI USB controller
 ([below](#an-input-devices-driver-is-a-process-the-input-layer-across-a-shared-ring)),
 on what a driver in a process is given
 ([below](#a-device-is-handed-to-a-process-through-its-node)); every
@@ -1908,10 +1908,13 @@ system starts from driven by a process.
 Decided 2026-12-06 (`drivers/driver.zig`, `kernel/driver_impl.zig`):
 an `extern struct` of C-ABI functions in a file that imports nothing
 of the kernel. A driver written against it refuses an interface it was
-not written for. So far it holds what the e1000e and virtio-net use
-(version 2: a word of the configuration space, where virtio says where
-its registers are, and the counters a card's driver keeps for the
-kernel to read); the other drivers keep their kernel-side probes. For a
+not written for. So far it holds what the e1000e, virtio-net,
+virtio-input and xHCI use (version 2: a word of the configuration
+space, where virtio says where its registers are, and the counters a
+card's driver keeps for the kernel to read; 3: input devices; 4: the
+monotonic clock, for a driver that waits on its device within a
+deadline, as xHCI's commands do); the other drivers keep their
+kernel-side probes. For a
 driver that is a process, system calls stand behind it
 (`drivers/driver_proc.zig`).
 
@@ -1990,23 +1993,29 @@ virtio keyboard, mouse and tablet are each driven by a process, the
 same driver that ran in ring 0 written against the interface, which
 has two calls more for it (`input_register`, `input_report`, version
 3). The input layer, evdev, stays the kernel's: it is what programs
-open, and its rules are Linux's.
+open, and its rules are Linux's. The xHCI USB controller is driven the
+same way (`drivers/xhci_main.zig`), one process for the controller and
+the keyboards and mice on it, each its own input device.
 
 - **The event device stays the kernel's.** Only the driver can say what
-  the device is (its configuration), so the event device is made at the
-  first driver's attach (`INPUT_ATTACH`, with the description), and kept
-  for as long as the kernel runs. A driver started again attaches to
-  the same one and must describe the same device; programs that had it
-  open read on. A driver's end lets go of every key it had down, as
-  Linux does when a device goes, so no key is held down while no driver
-  runs. The boot waits (up to 3 s) for the first attach of each before
-  it starts the first program, so it finds the devices there as before.
-- **One ring, a page the two share,** as a network card's receive ring:
-  256 events of 8 bytes, the process the producer, the kernel the
-  consumer, with free-running counters. The driver tells of what it put
-  in once on its way back to waiting (`INPUT_KICK`), a packet's events
-  together, and the kernel gives them to evdev in that call on the
-  driver's thread. The kernel loads each event in one read before it
+  the device is (its configuration, a USB device's descriptors), so an
+  event device is made at the attach of a description the device that
+  was handed out has not had (`INPUT_ATTACH`), up to 8 for one device,
+  and kept for as long as the kernel runs. A driver started again
+  attaches to the same ones, found by their descriptions; programs that
+  had them open read on. A USB device the driver no longer finds keeps
+  its event device, with no driver and no keys down. A driver's end
+  lets go of every key it had down, as Linux does when a device goes, so
+  no key is held down while no driver runs. The boot waits (up to 3 s)
+  for each driver to say it has attached all it found (`INPUT_READY`,
+  which a driver program says once its probe is done) before it starts
+  the first program, so it finds the devices there as before.
+- **One ring for each device, a page the two share,** as a network
+  card's receive ring: 256 events of 8 bytes, the process the producer,
+  the kernel the consumer, with free-running counters. The driver tells
+  of what it put in all its devices' rings once on its way back to
+  waiting (`INPUT_KICK`), a packet's events together, and the kernel
+  gives them to evdev in that call on the driver's thread. The kernel loads each event in one read before it
   looks at it, checks the counters, and evdev drops what the device did
   not say it reports. Nothing goes the other way: the keyboard's lights
   are not set on any device yet.
@@ -2016,12 +2025,27 @@ open, and its rules are Linux's.
   a program reads in each event is when the key was pressed, not when
   the driver's process came to run, which pointer acceleration and key
   repeat go by.
+- **The console's characters from a USB keyboard.** A machine may have
+  no other keyboard, and the kernel's terminal is to be typed at: so the
+  kernel makes characters of the keys a USB keyboard's driver reports
+  (`kernel/input/console_keys.zig`, the US layout with Shift, Ctrl and
+  Caps Lock, as the PS/2 keyboard's), as Linux's virtual terminal takes
+  them from every keyboard's events. The virtio keyboard gives none, as
+  it never did. While no driver runs a USB keyboard types nothing; the
+  PS/2 keyboard stays in the kernel for that
+  ([below](#the-ps2-keyboard-and-mouse-stay-in-the-kernel)).
 
 What it costs: a key takes some 11 µs more from the interrupt to the
 program under KVM (a median of 37 µs against 26 µs in ring 0), the
 thread's wake and the device's notify through the emulated IOMMU;
-well below a frame's 16,700 µs at 60 Hz (`docs/development.md`, "An
-input device whose driver is a process").
+well below a frame's 16,700 µs at 60 Hz. A USB key takes some 28 µs
+more (medians of 52 to 86 µs against 42 to 58 µs in ring 0, four runs
+of each taken in turn): the thread's wake (15 µs), and the endpoint
+armed again and the event ring handed back before the driver waits
+(two writes of the controller's registers, 17 to 23 µs and 9 µs: after
+the first, QEMU reads the new request through its emulated IOMMU, which
+it did not for the controller in ring 0)
+([numbers](development.md#an-input-device-whose-driver-is-a-process)).
 
 ### The PS/2 keyboard and mouse stay in the kernel
 
@@ -2055,7 +2079,8 @@ bitmap (as Linux's `ioperm`, scoped to those two ports) with IRQ 1 and
 12 as events, and over a port call each through the kernel that
 refuses the reset and output-port commands. The PS/2 keyboard and
 mouse are on few real machines today and on QEMU's; the USB ones,
-xHCI's, are to move out as their own step.
+xHCI's, are processes
+([above](#an-input-devices-driver-is-a-process-the-input-layer-across-a-shared-ring)).
 
 ### The kernel starts the driver programs and starts them again
 
@@ -2122,13 +2147,13 @@ one card, one of them unconfined in ring 0).
 
 ### USB keyboards and mice are driven directly
 
-Decided 2026-12-06 (`drivers/xhci.zig`, `drivers/hid.zig`). Most
-machines have no PS/2 keyboard, and a firmware's emulation of one is
-not to be counted on. The xHCI driver drives only the interrupt
-endpoints of HID devices in the boot protocol, with its fixed reports,
-which is all a keyboard and a mouse need; Linux parses report
-descriptors to drive any device. The USB tablet, which needs that, is
-no input device here.
+Decided 2026-12-06 (`drivers/xhci.zig`, `drivers/hid.zig`; a process
+since 2026-12-15). Most machines have no PS/2 keyboard, and a
+firmware's emulation of one is not to be counted on. The xHCI driver
+drives only the interrupt endpoints of HID devices in the boot
+protocol, with its fixed reports, which is all a keyboard and a mouse
+need; Linux parses report descriptors to drive any device. The USB
+tablet, which needs that, is no input device here.
 
 ### Input devices are evdev
 

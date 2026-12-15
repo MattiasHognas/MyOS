@@ -6030,23 +6030,29 @@ fn caseMatches(filter: ?[]const u8, name: []const u8) bool {
     return false;
 }
 
-/// The `usb` scenario: the machine's xHCI controller, and the
-/// boot-protocol keyboard, mouse and tablet on it. The host injects
-/// keys and pointer events when it sees the marker below; the case
-/// checks the keyboard's characters reach the terminal, and that the
-/// mouse's and the tablet's reports arrive.
+/// The `usb` scenario: the machine's xHCI controller, whose driver is a
+/// process, and the boot-protocol keyboard, mouse and tablet on it. The
+/// host injects pointer events and keys when it sees the marker below;
+/// the case checks the keyboard's characters reach the terminal and its
+/// keys and the mouse's move the event devices (the tablet's report is
+/// the driver's line in the log, which the scenario checks). Then the
+/// driver is killed and started again, and the keys the host sends after
+/// that, timed by `/test/evdev`, reach the event device and the terminal.
 fn usbInput() TestError!void {
-    const xhci = root.drivers.xhci;
-    const hid = root.drivers.hid;
+    const programs = root.kernel.driver_programs;
     const tty = root.kernel.tty;
     const clock = root.kernel.clock;
     const timer = root.kernel.timer;
     // Only the `usb` scenario's machine has a controller and the
     // boot-protocol devices on it; every other scenario skips this case.
-    if (!xhci.isPresent() or !hid.keyboard_ready) {
-        root.print("  skipped: no USB keyboard on an xHCI controller\n", .{});
+    const r = for (programs.all()) |*one| {
+        if (std.mem.eql(u8, one.name, "xhci")) break one;
+    } else {
+        root.print("  skipped: no xHCI controller\n", .{});
         return;
-    }
+    };
+    try check(programs.waitInputs(10_000));
+    try check(root.kernel.pcinput.ready(r.inputs.?));
 
     // A raw terminal, so the injected keys come through as they are.
     tty.reset();
@@ -6057,31 +6063,44 @@ fn usbInput() TestError!void {
     // The keyboard and the mouse as event devices too, open before the
     // host injects.
     const watch = input_cases.watchUsb();
-    // The host injects a, b and c when it sees the marker, then clicks
-    // and moves the mouse and moves the tablet.
+    // The host moves the tablet when it sees the marker, then types a, b
+    // and c, then clicks and moves the mouse.
     serial.puts("MYOS_USB_KEYS\n");
     var buf: [3]u8 = undefined;
     var got: usize = 0;
     const until_keys = clock.nanos() + 20 * std.time.ns_per_s;
     while (clock.nanos() < until_keys) {
         if (tty.available() != 0 and got < buf.len) {
-            const r = tty.read(buf[got .. got + 1], true);
-            if (r == .bytes and r.bytes == 1) got += 1;
+            const res = tty.read(buf[got .. got + 1], true);
+            if (res == .bytes and res.bytes == 1) got += 1;
         }
-        // The host sends the keys first, then the mouse click and move,
-        // then the tablet move: wait for all three devices, not just the
-        // keys, or the case would end before the others arrive.
-        if (got >= buf.len and hid.mouse_reports != 0 and hid.generic_reports != 0) break;
+        // The keys, then the mouse: wait for its move too, or the case
+        // would go on before it arrives.
+        if (got >= buf.len and input_cases.usbMouseMoved(&watch)) break;
         // Sleep rather than spin: threads block with interrupts off and
         // the CPU takes a device interrupt only while it idles, so a
         // spinning thread would sit on the pending interrupt until the
         // case ended. Sleeping lets the CPU idle and deliver it.
         timer.sleepTicks(1);
     }
-    try check(got == buf.len);
-    try check(hid.mouse_reports != 0);
-    try check(hid.generic_reports != 0);
+    try check(got == buf.len and std.mem.eql(u8, &buf, "abc"));
     try expectChecks("usb as input devices", input_cases.usbSeen(&watch));
+    // The driver killed and started again: the devices are the same.
+    try expectChecks("usb driver restart", input_cases.usbRestart(r));
+    // How long the USB keyboard's keys take to reach a program, through
+    // the driver started again; each press is a 'c' on the terminal too.
+    tty.reset();
+    tty.setAttributes(attrs, true);
+    const code = helpers.runProgramArgs("/test/evdev", &.{ "evdev", "usb-latency" }, &.{}) orelse return error.Failed;
+    try expectChecks("usb keys' latency", @intCast(code));
+    var cs: usize = 0;
+    while (tty.available() != 0) {
+        var one: [1]u8 = undefined;
+        const res = tty.read(&one, true);
+        if (res != .bytes or res.bytes != 1) break;
+        if (one[0] == 'c') cs += 1;
+    }
+    try check(cs == 20);
 }
 
 /// The PS/2 keyboard and mouse as event devices (`input_cases.program`).

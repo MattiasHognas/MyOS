@@ -20,7 +20,7 @@ const idt = @import("../arch/x86_64/idt.zig");
 const SpinLock = @import("../kernel/sync/spinlock.zig").SpinLock;
 const tty = @import("../kernel/tty.zig");
 const evdev = @import("../kernel/input/evdev.zig");
-const keymap = @import("../kernel/input/keymap.zig");
+const keymap = @import("keymap.zig");
 const core = @import("../kernel/input/evdev_core.zig");
 
 // Scancode set 1, US layout, indexed by scancode 0x00-0x39. 0 = no character.

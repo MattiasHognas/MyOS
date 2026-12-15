@@ -52,10 +52,8 @@ pub const drivers = struct {
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
-    pub const xhci = @import("drivers/xhci.zig");
     pub const iommu = @import("drivers/iommu.zig");
     pub const msi = @import("drivers/msi.zig");
-    pub const hid = @import("drivers/hid.zig");
     pub const virtio_gpu = @import("drivers/virtio_gpu.zig");
     pub const ps2_mouse = @import("drivers/ps2_mouse.zig");
 };
@@ -652,7 +650,6 @@ noinline fn initRest() void {
     // drivers the machine has.
     pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
     pci.register(.{ .match = drivers.virtio_gpu.MATCH, .probe = drivers.virtio_gpu.probe });
-    pci.register(.{ .match = .{ .class = .{ .class = 0x0c, .subclass = 0x03, .progif = 0x30 } }, .probe = drivers.xhci.probe });
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
     // A queue pair for each CPU the bootloader found (they are started later).
     const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
@@ -716,12 +713,10 @@ noinline fn initRest() void {
     serial.initInput(kernel.tty.input);
     idt.register(apic.IRQ_BASE + 4, serialIrq);
     apic.route(4, apic.IRQ_BASE + 4);
-    // USB: the machine's xHCI controller, bound by the PCI core above,
-    // and the boot-protocol HID devices on it. The keyboard's characters
-    // go to the terminal like the PS/2 keyboard's.
-    if (drivers.xhci.isPresent()) drivers.hid.start();
     // The drivers that are processes, each started with its device's node
-    // and started again whenever it ends.
+    // and started again whenever it ends: among them USB's, whose
+    // keyboards give the terminal its characters as the PS/2 keyboard does
+    // (`kernel/pcinput.zig`).
     kernel.driver_programs.start();
 }
 

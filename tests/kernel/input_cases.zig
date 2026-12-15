@@ -3,7 +3,8 @@
 //! `/test/evdev` run on them; on the `input` scenario's machine the
 //! events the host injects (PS/2 and virtio-input) read by it; and on the
 //! `usb` scenario's, the USB keyboard's and mouse's events seen as the
-//! others are. Each returns 0, or the number of the first failing check.
+//! others are, and the USB controller's driver killed and started
+//! again. Each returns 0, or the number of the first failing check.
 
 const std = @import("std");
 const helpers = @import("helpers.zig");
@@ -69,13 +70,11 @@ pub fn injected() u32 {
 /// all is as it should be; else the number of the failing check.
 fn driverRestart() ?u32 {
     const programs = kernel_root.kernel.driver_programs;
-    const r = for (programs.all()) |*one| {
-        const i = one.input orelse continue;
-        const d = i.dev orelse continue;
-        if (std.mem.eql(u8, d.name, "QEMU Virtio Keyboard")) break one;
+    const r, const input = for (programs.all()) |*one| {
+        const g = one.inputs orelse continue;
+        if (kernel_root.kernel.pcinput.byName(g, "QEMU Virtio Keyboard")) |i| break .{ one, i };
     } else return 10;
-    const input = r.input.?;
-    const d = input.dev.?;
+    const d = input.dev;
     const client = evdev.open(d.index) catch return 11;
     defer evdev.close(client);
     // A key down, as from the device.
@@ -95,7 +94,7 @@ fn driverRestart() ?u32 {
     }
     // The same event device, the key let go of when the driver ended, and
     // the release read by the program that had the device open.
-    if (input.dev.? != d or d.dev.key.has(KEY_B)) return 16;
+    if (input.dev != d or d.dev.key.has(KEY_B)) return 16;
     if (input.stats.gone == 0) return 17;
     if (!saw(client, core.EV.KEY, KEY_B, 0)) return 18;
     kernel_root.print("  virtio keyboard's driver killed and started again (start {d})\n", .{r.starts.load(.acquire)});
@@ -151,5 +150,50 @@ pub fn usbSeen(w: *const UsbWatch) u32 {
     // made its first pointer, and the tablet is no input device yet: only
     // the motion, which the mouse alone takes, is certain to come here.)
     if (!saw(mouse, core.EV.REL, core.REL_X, 5) or !saw(mouse, core.EV.REL, core.REL_Y, 3)) return 6;
+    return 0;
+}
+
+/// Whether the mouse `watchUsb` opened has had the host's move.
+pub fn usbMouseMoved(w: *const UsbWatch) bool {
+    const mouse = w.mouse orelse return false;
+    return saw(mouse, core.EV.REL, core.REL_X, 5);
+}
+
+/// The USB controller's driver, a process, killed with a key of the USB
+/// keyboard down: the key let go of for the programs, the driver started
+/// again, and the keyboard and the mouse attached again to the same event
+/// devices, no new one made; a program had the keyboard open all along.
+/// 0 when all is as it should be; else the number of the failing check.
+pub fn usbRestart(r: *kernel_root.kernel.driver_programs.Running) u32 {
+    const pcinput = kernel_root.kernel.pcinput;
+    const g = r.inputs orelse return 1;
+    const kbd = pcinput.byName(g, "QEMU QEMU USB Keyboard") orelse return 2;
+    const mouse = pcinput.byName(g, "QEMU QEMU USB Mouse") orelse return 3;
+    const devices = g.all().len;
+    const event_devices = evdev.deviceCount();
+    const d = kbd.dev;
+    const client = evdev.open(d.index) catch return 4;
+    defer evdev.close(client);
+    evdev.report(d, core.EV.KEY, KEY_B, 1);
+    evdev.sync(d);
+    if (!d.dev.key.has(KEY_B)) return 5;
+    const pid = r.pid.load(.acquire);
+    const starts = r.starts.load(.acquire);
+    const attaches = kbd.stats.attaches;
+    if (pid == 0) return 6;
+    if (kernel_root.kernel.process.signalPid(pid, 9) != .sent) return 7;
+    const clock = kernel_root.kernel.clock;
+    const until = clock.nanos() + 10 * std.time.ns_per_s;
+    while (r.starts.load(.acquire) == starts or !pcinput.ready(g) or kbd.stats.attaches == attaches) {
+        if (clock.nanos() > until) return 8;
+        kernel_root.kernel.timer.sleepTicks(1);
+    }
+    // The same event devices, none new; the key let go of when the driver
+    // ended, and the release read by the program that had it open.
+    if (kbd.dev != d or !pcinput.attached(kbd) or !pcinput.attached(mouse)) return 9;
+    if (g.all().len != devices or evdev.deviceCount() != event_devices) return 10;
+    if (d.dev.key.has(KEY_B) or kbd.stats.gone == 0) return 11;
+    if (!saw(client, core.EV.KEY, KEY_B, 0)) return 12;
+    kernel_root.print("  xHCI's driver killed and started again (start {d})\n", .{r.starts.load(.acquire)});
     return 0;
 }

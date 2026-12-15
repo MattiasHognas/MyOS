@@ -15,8 +15,9 @@
 /// The version of the interface this file describes. 2: a word of the
 /// device's configuration space (`pci_config_read`), and a network
 /// card's counters (`netdev_counters`). 3: input devices
-/// (`input_register`, `input_report`).
-pub const VERSION: u32 = 3;
+/// (`input_register`, `input_report`). 4: the clock (`clock_ns`), for a
+/// driver that waits on its device within a deadline.
+pub const VERSION: u32 = 4;
 
 /// A PCI device the PCI core found: its bus address and its IDs.
 pub const Device = extern struct {
@@ -154,6 +155,10 @@ pub const Api = extern struct {
     /// `input_register`: an event, or the end of a packet (`EV_SYN`,
     /// `SYN_REPORT`), as Linux's `input_event` takes them.
     input_report: *const fn (dev: ?*anyopaque, type: u16, code: u16, value: i32) callconv(.c) void,
+
+    /// The monotonic clock, in nanoseconds since some moment of the boot:
+    /// for deadlines.
+    clock_ns: *const fn () callconv(.c) u64,
 };
 
 /// What an input device is, as its driver tells it (`input_register`):

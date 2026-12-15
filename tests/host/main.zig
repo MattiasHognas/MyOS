@@ -85,6 +85,7 @@ test {
     std.testing.refAllDecls(@import("persist_plan_test.zig"));
     std.testing.refAllDecls(@import("pat_test.zig"));
     std.testing.refAllDecls(@import("evdev_test.zig"));
+    std.testing.refAllDecls(@import("usb_hid_test.zig"));
     std.testing.refAllDecls(@import("drm_test.zig"));
     std.testing.refAllDecls(@import("edid_test.zig"));
     std.testing.refAllDecls(@import("virtio_gpu_test.zig"));

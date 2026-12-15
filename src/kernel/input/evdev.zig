@@ -15,9 +15,10 @@
 //! for `poll`; a write puts events in as if the device had reported
 //! them (Linux's `input_inject_event`).
 //!
-//! The kernel's console keeps its keyboard: the PS/2 and USB keyboard
-//! drivers give the terminal its characters as before and report keys
-//! here besides.
+//! The kernel's console keeps its keyboards: the PS/2 keyboard's driver
+//! gives the terminal its characters and reports keys here besides, and
+//! a USB keyboard's keys, which its driver (a process) reports, are made
+//! characters for the terminal by `pcinput.zig`.
 
 const std = @import("std");
 const abi = @import("abi");

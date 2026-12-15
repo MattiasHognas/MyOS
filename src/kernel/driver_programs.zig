@@ -12,8 +12,9 @@
 //! starts it again. A network card gets the kernel's network device
 //! before the first start (`pcinet.zig`), so the stack has its card from
 //! boot on, and the card's link is down while no driver runs.
-//! An input device gets its event device from its first driver
-//! (`pcinput.zig`), and keeps it while drivers come and go.
+//! Input devices (a virtio keyboard, a USB controller's keyboards and
+//! mice) get their event devices from their first driver
+//! (`pcinput.zig`), and keep them while drivers come and go.
 //!
 //! Starting again: a moment after the end, longer each time one ends
 //! soon after it started (a driver that cannot bring its device up must
@@ -34,6 +35,7 @@ const pci = @import("../drivers/pci.zig");
 const elf_image = @import("elf_image.zig");
 const tarfs = @import("fs/tarfs.zig");
 const pcidev = @import("pcidev.zig");
+const iommu = @import("../drivers/iommu.zig");
 const pcinet = @import("pcinet.zig");
 const pcinput = @import("pcinput.zig");
 const uapi = @import("../drivers/pcidev_uapi.zig");
@@ -43,8 +45,18 @@ const timer = @import("timer.zig");
 
 const log = std.log.scoped(.drivers);
 
+/// What a driver program drives: a network card, whose card the kernel
+/// makes before the driver's first start (`pcinet.zig`), or input
+/// devices, which its drivers make (`pcinput.zig`).
+const Kind = enum { net, input };
+
 /// The driver programs there are, by name.
-const programs = [_][]const u8{ "e1000e", "virtio_net", "virtio_input" };
+const programs = [_]struct { name: []const u8, kind: Kind }{
+    .{ .name = "e1000e", .kind = .net },
+    .{ .name = "virtio_net", .kind = .net },
+    .{ .name = "virtio_input", .kind = .input },
+    .{ .name = "xhci", .kind = .input },
+};
 /// Where they are in the initrd (without the leading slash, as the
 /// archive names them).
 const DIR = "usr/lib/myos/drivers/";
@@ -58,8 +70,8 @@ pub const Running = struct {
     image: []const u8,
     slot: *pcidev.Slot,
     card: ?*pcinet.Card,
-    /// The input device it drives, for an input driver (`pcinput.zig`).
-    input: ?*pcinput.Input = null,
+    /// The input devices it drives, for an input driver (`pcinput.zig`).
+    inputs: ?*pcinput.Group = null,
     /// The process now (0 while none runs), and how many times one has
     /// been started.
     pid: std.atomic.Value(u64) = .init(0),
@@ -113,7 +125,8 @@ pub fn matches(d: *const driver.Descriptor, dev: pci.Device) bool {
 /// handed out are found, before the network stack takes its card.
 pub fn find(tar: []const u8) void {
     var cards: usize = 0;
-    for (programs) |name| {
+    for (programs) |program| {
+        const name = program.name;
         var path_buf: [64]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, DIR ++ "{s}", .{name}) catch unreachable;
         const fs = tarfs.use(tar);
@@ -130,7 +143,7 @@ pub fn find(tar: []const u8) void {
             if (!matches(&desc, s.dev) or n_running == MAX_RUNNING) continue;
             const r = &running[n_running];
             r.* = .{ .name = name, .image = image, .slot = s, .card = null };
-            if (s.dev.class == 0x02) {
+            if (program.kind == .net) {
                 var card_name: [16]u8 = undefined;
                 const n = std.fmt.bufPrint(&card_name, "{s}{d}", .{ name, cards }) catch name;
                 r.card = pcinet.make(s, n) orelse {
@@ -139,10 +152,9 @@ pub fn find(tar: []const u8) void {
                 };
                 cards += 1;
             }
-            // An input device (class 9): its event device comes with its
-            // first driver.
-            if (s.dev.class == 0x09) {
-                r.input = pcinput.make(s) orelse {
+            // Input devices: their event devices come with the driver.
+            if (program.kind == .input) {
+                r.inputs = pcinput.make(s) orelse {
                     log.warn("{s}: no input for it", .{s.nodeName()});
                     continue;
                 };
@@ -156,7 +168,11 @@ pub fn find(tar: []const u8) void {
             const handed = for (pcidev.all()) |*s| {
                 if (s.dev.bus == d.bus and s.dev.dev == d.dev and s.dev.func == d.func) break true;
             } else false;
-            if (!handed) log.warn("{x:0>2}:{x:0>2}.{d} ({s}): no IOMMU holds its DMA, so no driver for it", .{ d.bus, d.dev, d.func, name });
+            if (!handed) log.warn("{x:0>2}:{x:0>2}.{d} ({s}) is left without a driver: {s}. " ++
+                "Enable the IOMMU in the firmware settings (AMD-Vi or VT-d, often named \"IOMMU\" or \"SVM/VT-d\")", .{
+                d.bus,                                                                            d.dev, d.func, name,
+                if (iommu.vendor() == .none) "no IOMMU is on" else "the IOMMU does not cover it",
+            });
         }
     }
 }
@@ -211,15 +227,16 @@ fn watch() void {
     }
 }
 
-/// Wait until every input device with a driver has had one attached (its
-/// event device made), for up to `ms` milliseconds: false if one has not
-/// by then. For the boot, so that the first program finds the input
-/// devices there as it finds the others, and for the test kernel.
+/// Wait until every driver of input devices has attached all it found at
+/// its start (`pcinput.ready`: their event devices made), for up to `ms`
+/// milliseconds: false if one has not by then. For the boot, so that the
+/// first program finds the input devices there as it finds the others,
+/// and for the test kernel.
 pub fn waitInputs(ms: u64) bool {
     const until = timer.now() + ms * timer.HZ / 1000;
     while (true) {
         const up = for (running[0..n_running]) |*r| {
-            if (r.input) |i| if (!r.given_up.load(.acquire) and !pcinput.attached(i)) break false;
+            if (r.inputs) |g| if (!r.given_up.load(.acquire) and !pcinput.ready(g)) break false;
         } else true;
         if (up) return true;
         if (timer.now() >= until) return false;

@@ -1,4 +1,4 @@
-| An input device's ring lock | `input_rx` | An input device whose driver is a process: held while the events it told of are taken in (at most the ring's 256) and given to the input layer, whose device lock is a condition lock taken inside it, and while a driver attaches or detaches | `pcinput.zig` |
+| An input device's ring lock | `input_rx` | An input device whose driver is a process: held while the events it told of are taken in (at most 32 at a time) and given to the input layer, whose device lock is a condition lock taken inside it, and while a driver attaches or detaches; the characters a USB keyboard gives the terminal go to it after the lock is let go of | `pcinput.zig` |
 # Concurrency and locking
 
 How kernel code stays correct when it can be interrupted, preempted and run
