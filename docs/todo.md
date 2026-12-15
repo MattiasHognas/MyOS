@@ -23,23 +23,22 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - What a desktop's programs meet: timers at their time, POSIX timers (MEM-13, PROG-51)
-- The rule profiles settle: who may change the machine's network (VIEW-6)
-- A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
-- **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
-- A second desktop: niri, drawn through Mesa on the CPU (DESK-31, DESK-34)
+- A first desktop, without a GPU, as user 0: sway with a terminal in it, which is also what the tests use (DESK-4, DESK-23, DESK-5, DESK-6)
+- The GPU: virtio-gpu's display and its 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-14, DESK-15, DESK-16, HW-16, VIEW-2, DESK-17, DESK-18, DESK-19)
+- The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
+- Wi-Fi (HW-3)
+- A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
+- **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
+- What the desktops left: who may change the machine's network (VIEW-6)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What other ordinary programs meet: a pipe as large as Linux's, more processes, threads under `/proc`, and three programs that wait for ever (IO-25, MEM-23, PROG-54, PROG-53, PROG-52)
-- Rights taken back from a running process (VIEW-2)
 - Changes in myfs side by side (FS-106)
 - What the measurements showed: the walk and `stat` cheaper, the image answering `stat` from memory, a connection found without the stack's lock, the scheduler's lock under servers (FS-172, FS-173, NET-1, MEM-6)
 - A file is an object, not its path, for what it makes right, not for speed (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
-- The session and sound (DESK-9, DESK-10, DESK-11, DESK-12, DESK-13)
-- Drivers as processes: the way of it, the first one, then the rest (HW-16, HW-17, HW-18)
+- A session at login, and sound (DESK-9, DESK-12)
 - The disks people have (HW-8)
 - The desktop ISO (PROG-11)
-- Wi-Fi (HW-3)
-- The GPU (DESK-14, DESK-15, DESK-16, DESK-17, DESK-18, DESK-19)
 - A and B partitions for the system image (FS-3)
 - Hardening (HARD-6, HARD-1, HARD-2, HARD-3)
 - Decide where programs come from once Debian is gone, and who may change the system (PROG-60, VIEW-8)
@@ -2770,6 +2769,10 @@ Next free id: HW-19
     cost (a card whose firmware does more, a USB adapter, Linux's
     driver run behind a layer of its kernel's interfaces as FreeBSD's
     LinuxKPI does).
+  - What needs no radio comes first and is tested on the host against
+    recorded exchanges: the 802.11 frames, and WPA's authentication
+    and keys. The driver is tried with the card given to QEMU (VFIO;
+    the wired port keeps the machine on the network), with me at it.
   - It comes after the first compositor runs (in QEMU and on machines
     with a cable) and before the desktop ISO is given out for laptops.
   - *Needs* HW-2. Generic netlink and its `nl80211` family are this
@@ -3193,34 +3196,19 @@ them, and a graphical terminal runs.
     (`src/backend/tty.rs`, "software EGL renderers are skipped"; since
     25.11, no switch). On a display with no GPU driver Mesa has only
     its software one (llvmpipe through `kms_swrast`), so niri as it is
-    comes up with no output there. To decide: that check taken out in
-    the build (one line; the rest of that path works), niri inside
-    sway (its windowed backend has no such check), or after the GPU's
-    3D side (DESK-16), when it runs as it is.
+    comes up with no output there. It is run as it is, after the GPU's
+    3D side (DESK-16): not with that check taken out in the build, and
+    not inside sway.
   - Of the kernel, beyond what sway needs: a dumb buffer given out as
     a `dma-buf` (DESK-31: `PRIME_HANDLE_TO_FD`, `lseek` to the end of
     that descriptor giving the size, `PRIME_FD_TO_HANDLE` giving the
     same handle back). No render node, no sync files.
   - It needs `XDG_RUNTIME_DIR`, the seat, udev and libinput as sway
     does, and writes its own configuration when there is none.
-  - *Needs* DESK-6, DESK-31. *Done when*: in QEMU niri comes up, a
+  - *Needs* DESK-6, DESK-31, DESK-16. *Done when*: in QEMU niri comes up, a
     terminal opens in it, text typed through the injected keyboard
     shows in the screen dump, and a second window scrolls into view
     beside the first.
-- [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
-  - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
-    (GTK3 on X11) show and take keys under the compositor, in a screen
-    dump; what X11 asks that Wayland's programs did not (System V
-    shared memory for `MIT-SHM`, which is there; abstract sockets) is
-    built or is a task.
-- [ ] **DESK-8 D-Bus**, unmodified: the system bus and a session's bus
-  (`dbus-daemon` or `dbus-broker`, whichever Debian's packages bring).
-  DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the
-  other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`.
-  - *Needs* PROG-1. *Done when*: both buses start, `busctl` or
-    `dbus-send` lists and calls a service on each, a service is
-    started by a call to its name (activation), and a peer's user is
-    told right.
 
 *The session and sound*
 
@@ -3230,26 +3218,12 @@ them, and a graphical terminal runs.
   interface on D-Bus that programs ask (`org.freedesktop.login1`):
   Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
   its place. The login step is also where a session's view is made.
-  - *Needs* DESK-8. *Done when*: a person logs in on
+  - The `logind` interface and `loginctl` wait for DESK-8, which is
+    not planned; the rest needs nothing. *Done when*: a person logs in on
     the console and lands in the compositor with `XDG_RUNTIME_DIR` set
     and theirs alone, `loginctl` shows the session, logging out ends
     its programs and removes the directory, and a second person's
     session cannot read the first's.
-- [ ] **DESK-10 A session's services started**: Debian's packages ship systemd
-  user units (PipeWire, the portals) and nothing on MyOS reads them.
-  Decide what starts them (init reading the units' few keys, a list in
-  the session's profile, or D-Bus activation alone) and build it.
-  - *Needs* DESK-9. *Done when*: after a login PipeWire and the
-    portal are running without anyone having started them by hand,
-    one that ends is started again, and all end with the session.
-- [ ] **DESK-11 xdg-desktop-portal** with a backend: the D-Bus interface
-  programs call for a file chooser, settings, screenshots and screen
-  sharing. First with a backend Debian has for wlroots' compositors
-  (`xdg-desktop-portal-wlr`, `-gtk`); the chooser behind it becomes the
-  powerbox (DESK-21) once that is there.
-  - *Needs* DESK-8, DESK-10. *Done when*: a GTK program's "open file"
-    goes through the portal and opens the file chosen, and a program
-    reads the dark or light setting through it.
 - [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
   and control calls PipeWire uses), virtio-snd first, then Intel HDA and
   USB audio for a real machine; PipeWire and WirePlumber unmodified on
@@ -3260,18 +3234,6 @@ them, and a graphical terminal runs.
     `pw-play` through PipeWire both give the tone that was played in
     QEMU's recording, with no gap in ten seconds of it, and a
     recording through virtio-snd's input gives back what QEMU fed it.
-- [ ] **DESK-13 The network set from the desktop**: what a panel and programs ask
-  about the network over D-Bus (NetworkManager's interface, or a
-  smaller service that answers it), over the stack's own netlink. Find
-  out first which it is to be: whether Debian's NetworkManager runs on
-  what route netlink has (NET-17 lists what it lacks), or `iwd` and
-  `systemd-networkd`-free tools (`ifupdown`, `dhcpcd`) with a small
-  answerer for the few calls programs make (is there a network, is it
-  metered).
-  - *Needs* DESK-8. *Done when*: a browser or `nmcli`-like program
-    learns over D-Bus that the network is up or down as the cable is
-    put in and pulled (QEMU's `set_link`), and an address can be set
-    from the desktop.
 
 *The GPU*
 
@@ -3332,7 +3294,11 @@ them, and a graphical terminal runs.
 - [ ] **DESK-18 NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
-  machine with such a card to test on.
+  machine with such a card to test on: mine has an RTX 5070 Ti, and a
+  second GPU (AMD's, built in) that can hold the screen while QEMU is
+  given the NVIDIA card (VFIO), so the driver is tried in the scripted
+  tests, on that machine only and with me at it. It is not written
+  before it can be run.
   - Research first, ending with my yes or no,
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
@@ -3373,6 +3339,47 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-7 Xwayland** for X11 programs, under Debian's compositors.
+  - *Needs* DESK-6. *Done when*: `xterm` and one toolkit program
+    (GTK3 on X11) show and take keys under the compositor, in a screen
+    dump; what X11 asks that Wayland's programs did not (System V
+    shared memory for `MIT-SHM`, which is there; abstract sockets) is
+    built or is a task.
+- [ ] **DESK-8 D-Bus**, unmodified: the system bus and a session's bus
+  (`dbus-daemon` or `dbus-broker`, whichever Debian's packages bring).
+  DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the
+  other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`.
+  - *Needs* PROG-1. *Done when*: both buses start, `busctl` or
+    `dbus-send` lists and calls a service on each, a service is
+    started by a call to its name (activation), and a peer's user is
+    told right.
+- [ ] **DESK-10 A session's services started**: Debian's packages ship systemd
+  user units (PipeWire, the portals) and nothing on MyOS reads them.
+  Decide what starts them (init reading the units' few keys, a list in
+  the session's profile, or D-Bus activation alone) and build it.
+  - *Needs* DESK-9. *Done when*: after a login PipeWire and the
+    portal are running without anyone having started them by hand,
+    one that ends is started again, and all end with the session.
+- [ ] **DESK-11 xdg-desktop-portal** with a backend: the D-Bus interface
+  programs call for a file chooser, settings, screenshots and screen
+  sharing. First with a backend Debian has for wlroots' compositors
+  (`xdg-desktop-portal-wlr`, `-gtk`); the chooser behind it becomes the
+  powerbox (DESK-21) once that is there.
+  - *Needs* DESK-8, DESK-10. *Done when*: a GTK program's "open file"
+    goes through the portal and opens the file chosen, and a program
+    reads the dark or light setting through it.
+- [ ] **DESK-13 The network set from the desktop**: what a panel and programs ask
+  about the network over D-Bus (NetworkManager's interface, or a
+  smaller service that answers it), over the stack's own netlink. Find
+  out first which it is to be: whether Debian's NetworkManager runs on
+  what route netlink has (NET-17 lists what it lacks), or `iwd` and
+  `systemd-networkd`-free tools (`ifupdown`, `dhcpcd`) with a small
+  answerer for the few calls programs make (is there a network, is it
+  metered).
+  - *Needs* DESK-8. *Done when*: a browser or `nmcli`-like program
+    learns over D-Bus that the network is up or down as the cable is
+    put in and pulled (QEMU's `set_link`), and an address can be set
+    from the desktop.
 - [ ] **DESK-24 The USB tablet, and HID devices by their report
   descriptors**: `hid.zig` reads only the boot protocol's fixed reports,
   so the tablet (`usb-tablet`) is no input device yet, and a device with

@@ -1776,12 +1776,17 @@ After a research session held before any graphics work
 5. **KDE Plasma and GNOME are not a goal**; their programs run as
    programs.
 
-The order of the desktops (2026-12-14): one from Debian first, then
-niri. Where programs come from once Debian is gone (packages of
-MyOS's own and where they are kept, or another source) is open and
-decided after both desktops; a compositor of MyOS's own comes after
-that, if it is still wanted.
-6. **X11 programs only**, through Xwayland; no X11 window managers.
+The order of the desktops: sway from Debian first, drawing with the
+CPU, which is also what the tests use; then the GPU (virtio-gpu's 3D
+side, then NVIDIA's as a process) and Wi-Fi; then niri, as it is, on
+the GPU. The drivers still in the kernel are moved out to processes
+once the way of it exists. Where programs come from once Debian is
+gone (packages of MyOS's own and where they are kept, or another
+source) is open and decided after both desktops; a compositor of
+MyOS's own comes after that, if it is still wanted.
+6. **Wayland programs only**: X11 programs through Xwayland, and a
+   session's D-Bus and what is spoken over it, are not planned; neither
+   sway nor niri needs them.
 7. Pseudo-terminals came first (`pty.zig`).
 
 ### Linux's PAT, the framebuffer write-combining, and a console that does not read the screen
@@ -1979,7 +1984,8 @@ and a newer `libc6` from a later snapshot of trixie (2026-12-13);
   permissions not enforced.
 - **0.3**: the install's speed, credentials enforced, a mount table
   for each view and the desktop's groundwork (reached 2026-12-14).
-- **0.4**: profiles, the first desktop, and programs confined in it.
+- **0.4**: a stable desktop: profiles, sway with a terminal in it, a GPU,
+  Wi-Fi, then niri.
 
 ## Testing and CI
 
