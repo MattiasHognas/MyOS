@@ -85,8 +85,8 @@ measured and where it is not a fair comparison is in
 
 The target, none of it built yet:
 
-1. Programs confined by profiles: a view and its grants made from what
-   a program needs.
+1. Every program of a desktop session confined: a view for the
+   session, and the profiles of its programs corrected against it.
 2. Changes in myfs side by side, and reads and writes of large files
    as fast as on ext4.
 3. A Wayland desktop: Debian's compositors first (sway, labwc), then a

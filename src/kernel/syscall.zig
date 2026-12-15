@@ -73,6 +73,8 @@ const vfs = @import("vfs.zig");
 const pagecache = @import("pagecache.zig");
 const kview = @import("view.zig");
 const kviewids = @import("viewids.zig");
+const kprofiles = @import("profiles.zig");
+const kprofile_table = @import("profile_table.zig");
 const kcred = @import("cred.zig");
 const perm = @import("permission.zig");
 const uts = @import("uts.zig");
@@ -1028,6 +1030,35 @@ fn sysViewNames(names_ptr: u64, count: u64) u64 {
         error.OutOfMemory => err(.NOMEM),
     };
     return 0;
+}
+
+/// `myos_profiles(table, len)` (MyOS's own): the table of profiles the
+/// kernel applies at `execve` (`profiles.zig`) replaced whole by the
+/// `len` bytes at `table` (`profile_table.zig`), checked all through
+/// first; on an error nothing changes. A program started from then on
+/// gets what the new table says, a running one keeps what it got. Only
+/// with `CAP_MAC_ADMIN` (user 0's), as Linux asks it to load AppArmor's
+/// policy, and not from a process a profile confines (one whose view
+/// has a write limit): it would widen what the programs it starts get.
+/// With `table` and `len` 0, anyone asks how many programs the table
+/// loaded has: `ENOENT` while none is. `EPERM`, `EINVAL` for a table
+/// that is not one or is larger than 1 MiB, `EFAULT`, `ENOMEM`.
+fn sysProfiles(table_ptr: u64, len: u64) u64 {
+    if (table_ptr == 0 and len == 0) return kprofiles.count() orelse err(.NOENT);
+    if (!kcred.capable(&thread.current().cred, .mac_admin)) return err(.PERM);
+    if (viewNow()) |v| if (v.writes != null) return err(.PERM);
+    if (len > kprofile_table.MAX_BYTES or len < 8) return err(.INVAL);
+    if (!user_range.valid(table_ptr, len)) return err(.FAULT);
+    const bytes = heap.allocator.alloc(u8, @intCast(len)) catch return err(.NOMEM);
+    uaccess.copyFromUser(bytes, table_ptr) catch {
+        heap.allocator.free(bytes);
+        return err(.FAULT);
+    };
+    const n = kprofiles.load(bytes) catch |e| return switch (e) {
+        error.Invalid => err(.INVAL),
+        error.OutOfMemory => err(.NOMEM),
+    };
+    return n;
 }
 
 /// Give the calling process a view whose root is the directory `root`
@@ -2446,7 +2477,7 @@ fn sysFchmod(fd: u64, mode: u64, any: bool) u64 {
     defer putFile(of);
     switch (of.kind) {
         .file => {
-            if (of.generated != null or of.node.ops.set_mode == null or vfs.mountFlagsOf(of.mount).read_only) return err(.ROFS);
+            if (of.generated != null or of.node.ops.set_mode == null or vfs.mountFlagsOf(of.mount).read_only or outsideWriteLimit(of)) return err(.ROFS);
             const bits = modeChange(nodeAttrs(&of.node), mode) catch |e| return vfsError(e);
             vfs.setNodeMode(&of.node, bits) catch |e| return vfsError(e);
             if (of.path.len != 0) kinotify.notify(of.path, kinotify.IN.ATTRIB, 0, false);
@@ -2479,6 +2510,14 @@ fn sysFchmod(fd: u64, mode: u64, any: bool) u64 {
         .path => return if (of.path.len == 0) err(.ROFS) else chmodName(of.path, mode),
         else => return err(.ROFS),
     }
+}
+
+/// Whether a change of the file `of` is open on (its mode, owner, times)
+/// is outside what the caller's view lets it change (`vfs.mayChange`), by
+/// the path it was opened by: as through a read-only mount. A file open
+/// for writing was allowed when it was opened.
+fn outsideWriteLimit(of: *const OpenFile) bool {
+    return !of.writable and of.path.len != 0 and !vfs.mayChange(of.path);
 }
 
 /// `sysFchmod` of a descriptor that is the name `path` and nothing else
@@ -2626,7 +2665,7 @@ fn sysFchown(fd: u64, uid: u64, gid: u64, any: bool) u64 {
     defer putFile(of);
     switch (of.kind) {
         .file => {
-            if (of.generated != null or of.node.ops.set_owner == null or vfs.mountFlagsOf(of.mount).read_only) return err(.ROFS);
+            if (of.generated != null or of.node.ops.set_owner == null or vfs.mountFlagsOf(of.mount).read_only or outsideWriteLimit(of)) return err(.ROFS);
             const now = nodeAttrs(&of.node);
             const change = ownerChange(.{ now.uid, now.gid }, uid, gid) orelse return err(.PERM);
             vfs.setNodeOwner(&of.node, change[0], change[1], true) catch |e| return vfsError(e);
@@ -4322,7 +4361,7 @@ noinline fn openRefused(given: *const Path, what: *const Named, flags: u64) ?u64
 fn openMountRefused(given: *const Path, what: *const Named, flags: u64) ?u64 {
     switch (what.*) {
         .none => if (flags & abi.O.CREAT != 0 and !given.directory_wanted and flags & abi.O.DIRECTORY == 0 and
-            !vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS),
+            (!vfs.isWritableWalked(given.text, &given.walked) or !vfs.mayChangeName(given.text))) return err(.ROFS),
         .file => if (flags & abi.O.TRUNC != 0 and !vfs.isWritableWalked(given.text, &given.walked)) return err(.ROFS),
         .node => if (vfs.mountFlagsWalked(given.text, &given.walked).nodev) return err(.ACCES),
         else => {},
@@ -4386,7 +4425,7 @@ fn fileMay(path: []const u8, walked: *const vfs.Walked, mask: u32) bool {
 /// (Linux's `filename_create` asks `mnt_want_write` before
 /// `may_create`). Null to go on.
 fn makeRefused(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
-    if (vfs.mountFlagsWalked(path, walked).read_only) return err(.ROFS);
+    if (vfs.mountFlagsWalked(path, walked).read_only or !vfs.mayChangeName(path)) return err(.ROFS);
     if (perm.mayMakeIn(path, walked) or !vfs.isWritableWalked(path, walked)) return null;
     return err(.ACCES);
 }
@@ -4816,7 +4855,7 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
     if (access != abi.O.RDONLY) {
         if (!comm_file) return err(.ROFS);
         if (g.pid != 0 and g.pid != p.pid) return err(.ACCES);
-        if (vfs.mountFlagsAt(path).read_only) return err(.ROFS);
+        if (vfs.mountFlagsAtRaw(path).read_only) return err(.ROFS);
         opened.comm_target = .{ .pid = p.pid, .tid = if (g.file == .task_comm) g.tid else p.pid };
         opened.writable = true;
         opened.readable = access == abi.O.RDWR;
@@ -6036,7 +6075,7 @@ fn futimens(fd: u64, atime: ?i64, mtime: ?i64, times_named: bool, any: bool) u64
     defer putFile(of);
     switch (of.kind) {
         .file => {
-            if (of.generated != null or vfs.mountFlagsOf(of.mount).read_only) return err(.ROFS);
+            if (of.generated != null or vfs.mountFlagsOf(of.mount).read_only or outsideWriteLimit(of)) return err(.ROFS);
             if (!perm.mayAnyway(perm.MAY_WRITE, false) or times_named) {
                 if (timesRefused(vfs.attrsOfNode(&of.node), false, times_named)) |e| return e;
             }
@@ -12445,6 +12484,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_socket_net => sysSocketNet(f.rdi, f.rsi, f.rdx),
         Sys.myos_view => sysView(f.rdi, f.rsi),
         Sys.myos_view_move => sysViewMove(f.rdi, f.rsi),
+        Sys.myos_profiles => sysProfiles(f.rdi, f.rsi),
         Sys.chroot => sysChroot(f.rdi),
         Sys.pivot_root => sysPivotRoot(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),

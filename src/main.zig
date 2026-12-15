@@ -134,6 +134,7 @@ pub const kernel = struct {
     pub const user_range = @import("kernel/user_range.zig");
     pub const vfs = @import("kernel/vfs.zig");
     pub const view = @import("kernel/view.zig");
+    pub const profiles = @import("kernel/profiles.zig");
     /// The display through Linux's DRM uAPI (`/dev/dri/card0`).
     pub const drm = @import("kernel/drm/drm.zig");
 

@@ -1643,6 +1643,59 @@ fn capabilities() TestError!void {
     try expectFootprint(memory);
 }
 
+/// Profiles applied by the kernel at `execve`, from ring 3
+/// (`/test/profiles`): a person's default, a program's files and network
+/// whoever starts it, the network taken away, a person's keys neither
+/// read nor sent, a script's own profile or its interpreter's, a running
+/// program keeping the profile it started with, who may load and the
+/// loader leaving out a wrong file; nothing left behind.
+fn profilesProgram() TestError!void {
+    // TIME-WAIT for a moment only, as in `socketsProgram`: its loopback
+    // connections are gone before the next case looks.
+    root.kernel.net.stack.tcp_config.time_wait = 200;
+    root.kernel.net.stack.tcp_config.fin_timeout = 2000;
+    defer root.kernel.net.stack.tcp_config = .{};
+    defer root.kernel.profiles.unload();
+    _ = helpers.runProgram("/test/profiles"); // warm up: the heap may grow
+    root.kernel.profiles.unload();
+    try check(helpers.networkTcpSettled());
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/profiles") orelse return error.Failed;
+    if (code != 0) report("/test/profiles failed check", code);
+    try check(code == 0);
+    root.kernel.profiles.unload();
+    try check(helpers.networkTcpSettled()); // every connection closed and gone
+    try expectFootprint(memory);
+}
+
+/// The ready profiles run what they are for as it runs without them:
+/// the fixtures' self-contained .NET program in "dotnet-app", the Go
+/// program in "go-server" and a C program in "command", each with a
+/// profile file that uses one, loaded by the loader and applied at the
+/// `execve` `/test/profiles exec` makes; the exit statuses their own
+/// cases expect.
+fn readyProfiles() TestError!void {
+    if (!helpers.haveFixtures(&.{ "dotnet-hello-app/hello", "go-hello-static", "musl-hello-static" })) return;
+    if (!helpers.fileExists("/lib64/ld-linux-x86-64.so.2")) {
+        root.print("  skipped: the image has no C library (scripts/fetch-sysroot.sh)\n", .{});
+        return;
+    }
+    defer root.kernel.profiles.unload();
+    const setup = helpers.runProgramArgs("/test/profiles", &.{ "/test/profiles", "ready-setup" }, &.{}) orelse return error.Failed;
+    if (setup != 0) report("/test/profiles ready-setup failed check", setup);
+    try check(setup == 0);
+    defer _ = helpers.runProgramArgs("/test/profiles", &.{ "/test/profiles", "ready-done" }, &.{});
+    const dotnet = helpers.runProgramArgs("/test/profiles", &.{ "/test/profiles", "exec", "/fixtures/dotnet-hello-app/hello", "self", "contained" }, &.{"GREETING=hi dotnet jit"}) orelse return error.Failed;
+    if (dotnet != 2) report("dotnet-app: dotnet self-contained exit status", dotnet);
+    try check(dotnet == 2);
+    const go = helpers.runProgramArgs("/test/profiles", &.{ "/test/profiles", "exec", "/fixtures/go-hello-static", "from", "MyOS" }, &.{"GREETING=hi go"}) orelse return error.Failed;
+    if (go != 3) report("go-server: go hello exit status", go);
+    try check(go == 3);
+    const c = helpers.runProgramArgs("/test/profiles", &.{ "/test/profiles", "exec", "/fixtures/musl-hello-static" }, &.{}) orelse return error.Failed;
+    if (c != 1) report("command: musl hello exit status", c);
+    try check(c == 1);
+}
+
 /// Set-user-ID and set-group-ID programs from ring 3 (`cred.exec`): the
 /// IDs and capabilities they give, where they give nothing (`no_new_privs`,
 /// a `nosuid` mount, a script, a view), and what clears the bits; two
@@ -5995,6 +6048,8 @@ fn runCases() noreturn {
         .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
         .{ .name = "capabilities as Linux's: capget and capset, KEEPCAPS, the bounding and ambient sets, no_new_privs, the secure bits, privileges by capability (ring 3)", .func = capabilities },
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
+        .{ .name = "profiles applied at execve: a person's default, a program's files and network whoever starts it, the network taken away, a person's keys neither read nor sent, a script's profile, a running program keeping its, who loads, the loader leaving out a wrong file (ring 3)", .func = profilesProgram },
+        .{ .name = "the ready profiles run the .NET, Go and C fixtures as without them (ring 3)", .func = readyProfiles },
         .{ .name = "a view narrowed by another thread while execve takes a set-user-ID program's IDs: the program built again without them if the view leaves them out by then, with them if it lists them (ring 3)", .func = setidRacedNarrowing },
         .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
         .{ .name = "O_PATH: a descriptor of a name opens nothing, what works on one and what is EBADF, a link itself, no way around a permission, a right or a view (ring 3)", .func = pathDescriptors },

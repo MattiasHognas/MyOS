@@ -1,0 +1,7 @@
+# A command a person runs: the system's programs, libraries and settings
+# to read and run, the terminal and the kernel's texts, its home and the
+# places for temporary files to change; no network, no devices but the
+# plain ones.
+read /usr /etc /opt /var /run /proc /sys
+read /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /dev/pts /dev/ptmx
+write ~ /tmp /var/tmp /dev/shm

@@ -55,6 +55,7 @@ test {
     std.testing.refAllDecls(@import("tcp_script_test.zig"));
     std.testing.refAllDecls(@import("tcp_wire_test.zig"));
     std.testing.refAllDecls(@import("netgrant_test.zig"));
+    std.testing.refAllDecls(@import("profiles_test.zig"));
     std.testing.refAllDecls(@import("rtnetlink_test.zig"));
     std.testing.refAllDecls(@import("viewids_test.zig"));
     std.testing.refAllDecls(@import("tmpfs_options_test.zig"));

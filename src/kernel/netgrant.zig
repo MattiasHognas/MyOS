@@ -67,6 +67,8 @@ pub const Grant = struct {
     /// looking at the old one in the middle of a call is safe without a
     /// lock (as `view.zig`).
     parent: ?*Grant = null,
+    /// Which application of a profile made it (`view.View.key`; 0: none).
+    key: u64 = 0,
 };
 
 /// Give up a hold on `g`: freed, and the grants it narrowed with it, once
@@ -150,4 +152,37 @@ pub fn allowsConfigure(g: ?*const Grant, net: u32, prefix: u8) bool {
         return true;
     }
     return false;
+}
+
+/// The rules that allow what both `g` (null: everything) and one of
+/// `wanted` allow, into `out` (`MAX_RULES` at most): for each pair, the
+/// actions of both, the narrower of the two networks where one holds the
+/// other, and the ports of both; a pair with nothing in common gives
+/// none. Its length. What does not fit is left out, which only allows
+/// less. A profile's network at `execve` (`profiles.zig`): never more
+/// than the process had.
+pub fn intersect(g: ?*const Grant, wanted: []const Rule, out: []Rule) usize {
+    var n: usize = 0;
+    for (wanted) |w| {
+        const grant = g orelse {
+            if (n == out.len) return n;
+            out[n] = w;
+            n += 1;
+            continue;
+        };
+        for (grant.rules[0..grant.count]) |r| {
+            const actions = r.actions & w.actions;
+            if (actions == 0) continue;
+            const lo = @max(r.port_min, w.port_min);
+            const hi = @min(r.port_max, w.port_max);
+            if (lo > hi) continue;
+            const narrower = if (r.prefix >= w.prefix) r else w;
+            const wider = if (r.prefix >= w.prefix) w else r;
+            if (narrower.net() & mask(wider.prefix) != wider.net()) continue;
+            if (n == out.len) return n;
+            out[n] = .{ .actions = actions, .addr = narrower.addr, .prefix = narrower.prefix, .port_min = lo, .port_max = hi };
+            n += 1;
+        }
+    }
+    return n;
 }

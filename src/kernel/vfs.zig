@@ -579,6 +579,41 @@ pub fn useTables(f: ?*const fn () *mounttable.Table) void {
     table_of = f;
 }
 
+/// Whether the caller may change what is at a path (absolute, plain, the
+/// path it is), set once at boot (`useWriteLimit`); null: anywhere.
+var write_limit: ?*const fn (path: []const u8) bool = null;
+
+/// Ask `f` from now on whether the caller may change what is at a path:
+/// its view's write limit (`view.mayChange`, a profile's). Where it may
+/// not, the path is to it as in a read-only mount: every call that asks
+/// a mount's `MS_RDONLY` (`mountFlagsAt` and the rest) is told so, and
+/// says `EROFS`, as a program in a read-only bind on Linux is told.
+pub fn useWriteLimit(f: ?*const fn (path: []const u8) bool) void {
+    write_limit = f;
+}
+
+/// Whether the caller may change what is at `path` (`useWriteLimit`).
+pub fn mayChange(path: []const u8) bool {
+    const f = write_limit orelse return true;
+    return f(path);
+}
+
+/// Whether the caller may make or remove the name `path`: change the
+/// directory it is in (`mayChange` of it).
+pub fn mayChangeName(path: []const u8) bool {
+    const f = write_limit orelse return true;
+    const cut = std.mem.lastIndexOfScalar(u8, path, '/') orelse return f(path);
+    return f(if (cut == 0) "/" else path[0..cut]);
+}
+
+/// `flags` as the caller is to see them at `path`: read-only where it
+/// may not change what is there (`mayChange`).
+fn limited(flags: MountFlags, path: []const u8) MountFlags {
+    var f = flags;
+    if (!f.read_only and !mayChange(path)) f.read_only = true;
+    return f;
+}
+
 /// The machine's table: a process with no view, the kernel's threads.
 pub fn machineTable() *mounttable.Table {
     return &tables.machine;
@@ -2350,7 +2385,7 @@ pub fn isWritableWalked(path: []const u8, walked: ?*const Walked) bool {
     var w = walked;
     const at = atFor(path, &w) orelse return false;
     defer at.done();
-    return writableAt(&at);
+    return writableAt(&at) and mayChange(path);
 }
 
 /// The flags of the mount the last name of `path` is in (`walked`: its
@@ -2367,7 +2402,10 @@ pub fn nameMountFlagsWalked(path: []const u8, walked: ?*const Walked) MountFlags
         return mountFlagsAt(if (cut == 0) "/" else path[0..cut]);
     }
     defer at.done();
-    return flagsOfSlot(at.slot);
+    var f = flagsOfSlot(at.slot);
+    // (The name is changed in the directory it is in: that is asked.)
+    if (!f.read_only and !mayChangeName(path)) f.read_only = true;
+    return f;
 }
 
 /// The number of the FIFO at `path` (normalized, absolute), or null if
@@ -2658,13 +2696,20 @@ pub fn mountFlagsOf(ref: MountRef) MountFlags {
 /// with nothing held), or of the one `path` is in now if that is gone
 /// or there is no walk's answer.
 pub fn mountFlagsWalked(path: []const u8, walked: ?*const Walked) MountFlags {
-    if (walked) |w| if (flagsIf(.{ .slot = w.slot, .instance = w.instance })) |f| return f;
+    if (walked) |w| if (flagsIf(.{ .slot = w.slot, .instance = w.instance })) |f| return limited(f, path);
     return mountFlagsAt(path);
 }
 
 /// The flags of the mount `path` (absolute, normalized, as walked) is in
-/// now, in the caller's table.
+/// now, in the caller's table; read-only where the caller may not change
+/// what is there (`mayChange`).
 pub fn mountFlagsAt(path: []const u8) MountFlags {
+    return limited(mountFlagsAtRaw(path), path);
+}
+
+/// `mountFlagsAt` as the mount has them, whatever the caller may change:
+/// for what the kernel's own texts allow by their own rules (`/proc`).
+pub fn mountFlagsAtRaw(path: []const u8) MountFlags {
     const at = resolve(path) orelse return .{};
     defer at.done();
     return flagsOfSlot(at.slot);
@@ -4858,7 +4903,7 @@ pub fn isMountPoint(path: []const u8) bool {
 pub fn isWritablePath(path: []const u8) bool {
     const at = resolve(path) orelse return false;
     defer at.done();
-    return writableAt(&at);
+    return writableAt(&at) and mayChange(path);
 }
 
 /// Make an empty file at `path`; `error.Exists` if anything is there.

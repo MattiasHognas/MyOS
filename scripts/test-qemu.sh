@@ -1770,6 +1770,7 @@ run_scenario() {
             log="$out/shell/serial-clean.log"
             expect_line '^MYOS_SHELL_DONE status=0$'
             expect_line '^hello world$'
+            expect_line '^profiles: 0 programs in the table loaded$' # by init at boot
             expect_line '^ +[1-9][0-9]*$' # ls /bin | wc -l
             expect_line '^ +17$' # the motd's bytes, counted in a pipeline
             expect_line '^ +3$' # words
@@ -2372,6 +2373,19 @@ run_scenario() {
                 expect_line '^setpriv-failed=0$'
                 expect_line '^/var/cache/man/index\.db$'
                 expect_line '^certificates [1-9][0-9]+$'
+                # Debian's curl held to a profile of its own (/etc/myos/profiles),
+                # whoever starts it, user 0 too: the host's port, and no file
+                # outside the ready "command" profile's; another port only, and
+                # the host's is refused; apt, user 0's, still installs; with
+                # the profile gone curl is free again.
+                expect_line '^profiles: 1 programs loaded$'
+                expect_line '^profiles-load=0$'
+                expect_line '^held-curl: # The "userland" scenario.s packages '
+                expect_line '^held-read=37$'
+                expect_line '^held-write=23$'
+                expect_line '^held-net=7$'
+                expect_line '^held-apt=0$'
+                expect_line '^free-curl=0$'
                 expect_line '^debian-audit=0$'
                 # Debian's set-user-ID `su`: alice (not user 0) to user 0
                 # and to bob with their passwords, refused with a wrong

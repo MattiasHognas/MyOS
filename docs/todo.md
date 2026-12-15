@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - What a desktop's programs meet: timers at their time, POSIX timers (MEM-13, PROG-51)
-- Profiles, before the desktop, and the rule they settle (VIEW-1, VIEW-6)
+- The rule profiles settle: who may change the machine's network (VIEW-6)
 - A first desktop, without a GPU, as user 0 (DESK-4, DESK-23, DESK-5, DESK-6, DESK-7, DESK-8)
 - **Version 0.4: a desktop with a terminal in it, and programs confined by profiles.**
 - A second desktop: niri, drawn through Mesa on the CPU (DESK-34)
@@ -1787,7 +1787,7 @@ Next free id: MEM-25
 
 ## Views, rights and profiles
 
-Next free id: VIEW-59
+Next free id: VIEW-61
 
 The tasks here are of two layers, kept apart
 ([decisions](decisions.md#two-layers-linuxs-access-control-as-abi-views-around-it)):
@@ -1797,41 +1797,6 @@ more.
 
 *Planned* ([decisions](decisions.md#security-by-design-views-rights-and-the-network-grant))
 
-- [ ] **VIEW-1 Profiles applied from outside**: a short declaration of a view,
-  rights, limits, the network grant (`myos_net`: set by the process itself
-  until then) and the abstract names it may bind (`myos_names`), which the
-  launcher applies at `execve` (pledge's vocabulary), with ready ones for
-  ".NET app", "Go server", "command", "graphical app" and "compositor"
-  ([decisions](decisions.md#profiles-come-before-the-first-desktop)).
-  A graphical program is started through one, and a program with no
-  profile of its own runs with its session's view.
-  - Decided: the kernel applies it by the program's path at `execve`;
-    a text file for each program in `/etc/myos/profiles` and
-    `/usr/share/myos/profiles`, loaded by a program in user space; a
-    default by who runs the program where it has none; the file is a
-    few plain lines by purpose (files to read, files to write, the
-    network, limits: about ten words, as pledge and unveil), with a
-    word added when a real program needs it; a script gets its own
-    profile if it has one, else its interpreter's; a changed file is
-    for programs started after it, and a running one keeps what it
-    started with; only user 0 loads the table, through one loader at
-    boot and on request. To decide here, into
-    [decisions](decisions.md#security): who makes the session's view,
-    and when (DESK-9's login step). The "graphical
-    app" and "compositor" profiles are written from what is known and
-    corrected against the first session that runs (DESK-6): what a
-    compositor, its programs, D-Bus and a portal open and whom they
-    start.
-  - *Done when*: a person's program started from a shell with no
-    profile cannot write under `/usr` or read another person's home,
-    also where Linux's permissions would let it, and user 0's `apt`
-    installs as before; `curl` and the Go server in their profiles
-    reach their network and files and are refused outside them,
-    started by anyone; the same program with a profile that takes the
-    network away cannot connect; a test program that reads a
-    person's keys and sends them out works on Linux as that person and
-    is refused both steps here; the ready profiles run the .NET, Go
-    and command cases as they run today.
 - [ ] **VIEW-2 Rights taken back from a running process**: a right on a
   descriptor that the one who gave it can revoke, so a compositor's
   display and input devices can be taken away at a seat switch (Linux:
@@ -1840,7 +1805,7 @@ more.
   giver can empty, so every copy of the descriptor loses it at once,
   across `dup`, `fork` and a descriptor passed over a socket; what a
   call under way and a mapping already made do then).
-  - *Needs* VIEW-1. *Done when*: a descriptor given with a right and
+  - *Done when*: a descriptor given with a right and
     then revoked fails with a clean error in the process it was given
     to, in its children and where it was passed on, and a mapping made
     through it is gone or refused as decided; `EVIOCREVOKE` and the
@@ -1853,7 +1818,7 @@ more.
   could then change everything); or a right of a profile apart from the
   grant. And whether a confined process sees every interface and address
   in the dumps, or only those its grant reaches.
-  - *Needs* VIEW-1. *Done when*: the rule chosen is written in
+  - *Done when*: the rule chosen is written in
     [decisions](decisions.md) and the network cases test it both ways.
 - [ ] **VIEW-8 Who may change the system**: the person at the desktop
   is not user 0, and installing changes the whole system. The rule is
@@ -1869,6 +1834,25 @@ more.
   - *Needs* PROG-60. *Done when*: a person who is not user 0 cannot
     change the system as they are, can through the way decided, and a
     program they run cannot do so without them.
+- [ ] **VIEW-59 The ready profiles corrected against a session that
+  runs**: "graphical app" and "compositor" are written from what is
+  known, and "command" lets a program read all of `/proc` and `/run`,
+  wider than it needs. With the first session (DESK-6): what a
+  compositor, its programs, D-Bus and a portal open and whom they
+  start, a render node only where the GPU is granted, and a program
+  held by a profile reaching the session's sockets, which a view of
+  its own does not see today (abstract names bound in a wider view).
+  - *Needs* DESK-6. *Done when*: sway and foot run held by their
+    profiles, and each grant in the ready profiles is one a program
+    was seen to need.
+- [ ] **VIEW-60 The table loaded again when people or the system's
+  tree change**: a person's home and the system's top-level
+  directories are in the table as they were when it was loaded, so a
+  user added since has no home in the default, and a new top-level
+  directory is not seen, until `profiles load` runs again.
+  - *Done when*: a user added while the system runs gets their home in
+    the default without a restart (the loader told by whatever adds a
+    user, or the kernel asking).
 - [ ] **VIEW-25 A change of a file's mode or owner decided in the
   filesystem's own step**: `chmod`, `chown` and the clearing of the
   set-ID bits by a write (`syscall.removePrivs`) read the file's mode
@@ -3163,8 +3147,9 @@ them, and a graphical terminal runs.
     properties that `udevd` writes. Find out whether Debian has
     `libudev-zero` at all, whether its `udevd` runs with no systemd
     beside it, and what each asks of the kernel; then decide.
-  - The compositor is started as user 0 with no profile, and is given
-    its devices through one when there are profiles (VIEW-1).
+  - The compositor is started as user 0, held by a profile file for its
+    program that uses the ready "compositor" profile
+    ([decisions](decisions.md#how-a-profile-works)).
   - *Done when*: `seatd` runs, a
     program using libseat and libinput opens the display and the input
     devices through it and through no other way, and a device plugged
@@ -3230,9 +3215,8 @@ them, and a graphical terminal runs.
   environment a compositor and its programs expect, and the `logind`
   interface on D-Bus that programs ask (`org.freedesktop.login1`):
   Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
-  its place. The login step is also where a session's view is made
-  (VIEW-1).
-  - *Needs* DESK-8, VIEW-1. *Done when*: a person logs in on
+  its place. The login step is also where a session's view is made.
+  - *Needs* DESK-8. *Done when*: a person logs in on
     the console and lands in the compositor with `XDG_RUNTIME_DIR` set
     and theirs alone, `loginctl` shows the session, logging out ends
     its programs and removes the directory, and a second person's
@@ -3326,7 +3310,7 @@ them, and a graphical terminal runs.
   emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
   so programs still see Linux's uAPI. The way a process drives a device
   is HW-16's; this is the device node on top of it, for real GPUs.
-  - *Needs* HW-16, VIEW-1, VIEW-2. *Done when*: a driver for one of QEMU's
+  - *Needs* HW-16, VIEW-2. *Done when*: a driver for one of QEMU's
     devices runs as a process under QEMU's VT-d, programs use its
     device node as before, a write of its DMA outside what it was
     given is stopped, and killing it leaves the kernel whole.
@@ -3355,14 +3339,14 @@ them, and a graphical terminal runs.
   host against reference images. It refuses what a program's profile does
   not allow (screen capture, global grabs, virtual input, surfaces over
   everything) and draws a mark no client can on prompts and the chooser.
-  - *Needs* DESK-6 (to compare with), VIEW-1, VIEW-2. *Done when*:
+  - *Needs* DESK-6 (to compare with), VIEW-2. *Done when*:
     the cases DESK-6, DESK-7 and DESK-15 pass on it in place of
     Debian's, one of River's window managers runs on it, and a program
     whose profile does not allow a screen capture is refused one.
 - [ ] **DESK-21 The file chooser as a powerbox**: a trusted chooser that adds the
   chosen file to the program's view, through a right only it holds ("add
   to another process's view").
-  - *Needs* DESK-11, DESK-20, VIEW-1. *Done when*: a program whose
+  - *Needs* DESK-11, DESK-20. *Done when*: a program whose
     view has none of the person's files opens the one they chose
     through the portal and no other.
 - [ ] **DESK-22 A launcher, and a simple editor or file viewer**, as the desktop's

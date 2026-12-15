@@ -1,0 +1,8 @@
+# A Wayland compositor, from what is known before a session has run: what
+# a command has, the display's device and the input devices, and the
+# session's directory to make its socket in; no network. Corrected
+# against the first session that runs.
+use command
+read /dev/dri /dev/input
+write /run/user
+net none

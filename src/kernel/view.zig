@@ -33,6 +33,12 @@
 //! abstract Unix-domain names it reaches (`reaches`), and says which it
 //! may bind (`allowsName`; any, unless narrowed with `narrowNames`).
 //!
+//! A view can also have a write limit (`writes`): the paths below which
+//! its processes may change anything; elsewhere a change is refused as on
+//! a read-only mount (`EROFS`, `mayChange`, through `vfs`'s write-limit
+//! hook). Only a profile sets one (`applied`, `profile_apply.zig`), and
+//! a view made from one with a limit keeps it.
+//!
 //! A view also says which mount table its processes see
 //! (`mounttable.zig`): the one of the view it was made from (an ancestor,
 //! `owner`), or the machine's, until a process in it mounts or unmounts
@@ -149,7 +155,100 @@ pub const View = struct {
     /// namespace of Linux's, which confines nothing. What is asked of a
     /// view's limits is asked of the nearest one above that is not such.
     plain: bool = false,
+    /// What of what it shows a process in it may change: what is under
+    /// one of these paths (the paths they are), or anything (`null`). A
+    /// profile's (`applied`): elsewhere the tree is to it as a read-only
+    /// mount (`mayChange`, `vfs.useWriteLimit`). A view made from this one
+    /// has these too, kept by `parent` or its own (`writes_storage`).
+    writes: ?[]const []const u8 = null,
+    writes_storage: []u8 = &.{},
+    writes_list: [][]const u8 = &.{},
+    /// Which application of a profile made it (`applied`; 0: none): the
+    /// table's generation and the profile, so that the same one applied
+    /// again (a program that runs itself, a person's shell starting a
+    /// command) makes no view more.
+    key: u64 = 0,
 };
+
+/// The paths a view made from `old` may change: `old`'s.
+fn writesOf(old: ?*const View) ?[]const []const u8 {
+    const o = old orelse return null;
+    return o.writes;
+}
+
+/// Whether a process with view `v` may change what is at `path` (plain,
+/// absolute, the path it is): under one of its write paths, or anywhere
+/// in a view that has none.
+pub fn mayChange(v: ?*const View, path: []const u8) bool {
+    const view = v orelse return true;
+    const list = view.writes orelse return true;
+    for (list) |w| {
+        if (within(path, w)) return true;
+    }
+    return false;
+}
+
+/// A copy of `items` in memory of its own: the bytes and the slices.
+fn copyList(items: []const []const u8) error{OutOfMemory}!struct { storage: []u8, list: [][]const u8 } {
+    var bytes: usize = 0;
+    for (items) |p| bytes += p.len;
+    const storage = try heap.allocator.alloc(u8, bytes);
+    errdefer heap.allocator.free(storage);
+    const list = try heap.allocator.alloc([]const u8, items.len);
+    var at: usize = 0;
+    for (items, 0..) |p, i| {
+        @memcpy(storage[at..][0..p.len], p);
+        list[i] = storage[at..][0..p.len];
+        at += p.len;
+    }
+    return .{ .storage = storage, .list = list };
+}
+
+/// The view a profile gives a process at `execve` (`profiles.zig`),
+/// made from `old` (null: everything) by the kernel: it shows `paths`,
+/// lets change only what is under `writes`, and lets bind the abstract
+/// names `names` (null: those of `old`). The caller has made each of
+/// them no wider than `old`'s (an intersection), so it only narrows.
+/// Not marked as a narrowing of the process's own (`markNosuid`): the
+/// machine's profile made it. A view of its own (for `reaches`), keeps
+/// `old`, sees the table `old` sees; `key` says which profile made it.
+pub fn applied(old: ?*View, paths: []const []const u8, writes: []const []const u8, names: ?[]const []const u8, key: u64) error{OutOfMemory}!*View {
+    const p = try copyList(paths);
+    errdefer {
+        heap.allocator.free(p.storage);
+        heap.allocator.free(p.list);
+    }
+    const w = try copyList(writes);
+    errdefer {
+        heap.allocator.free(w.storage);
+        heap.allocator.free(w.list);
+    }
+    const n = try copyList(names orelse &.{});
+    errdefer {
+        heap.allocator.free(n.storage);
+        heap.allocator.free(n.list);
+    }
+    const v = try heap.allocator.create(View);
+    if (old) |o| retain(o);
+    v.* = .{
+        .prefixes = p.list,
+        .parent = old,
+        .storage = p.storage,
+        .list = p.list,
+        .ids = if (old) |o| o.ids else .{},
+        .root = if (old) |o| o.root else "",
+        .names = if (names != null) n.list else if (old) |o| o.names else null,
+        .names_storage = n.storage,
+        .names_list = n.list,
+        .nosuid = noSuid(old),
+        .writes = w.list,
+        .writes_storage = w.storage,
+        .writes_list = w.list,
+        .key = key,
+    };
+    v.owner = .init(ownerOf(old));
+    return v;
+}
 
 /// The most prefixes a view's abstract names are given as, and the
 /// longest of them (`sun_path` after the NUL an abstract name begins with).
@@ -230,7 +329,7 @@ pub fn narrow(old: ?*View, paths: []const []const u8) Error!*View {
         at += p.len;
     }
     if (old) |o| retain(o);
-    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old) };
+    v.* = .{ .prefixes = list, .parent = old, .storage = storage, .list = list, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old), .writes = writesOf(old) };
     v.owner = .init(ownerOf(old));
     return v;
 }
@@ -291,6 +390,7 @@ pub fn narrowNames(old: ?*View, prefixes: []const []const u8) Error!*View {
         .root = if (old) |o| o.root else "",
         .names = list,
         .nosuid = noSuid(old),
+        .writes = writesOf(old),
         .names_storage = storage,
         .names_list = list,
     };
@@ -309,7 +409,7 @@ pub fn narrowIds(old: ?*View, users: []const u32, groups: []const u32, now: view
     const v = try heap.allocator.create(View);
     if (old) |o| retain(o);
     // The paths are `old`'s, kept by it while this view keeps it.
-    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old) };
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = ids, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old), .writes = writesOf(old) };
     v.owner = .init(ownerOf(old));
     return v;
 }
@@ -368,6 +468,7 @@ fn rootedAs(old: ?*View, root: []const u8, strict: bool, member: bool, under_old
         .root = root_storage,
         .root_storage = root_storage,
         .nosuid = noSuid(old),
+        .writes = writesOf(old),
         .under_old = under_old,
         .member = member,
     };
@@ -552,7 +653,7 @@ pub fn limitOf(v: ?*const View) ?*const View {
 pub fn unshared(old: ?*View) error{OutOfMemory}!*View {
     const v = try heap.allocator.create(View);
     if (old) |o| retain(o);
-    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old), .plain = true };
+    v.* = .{ .prefixes = if (old) |o| o.prefixes else &everything, .parent = old, .storage = &.{}, .list = &.{}, .ids = if (old) |o| o.ids else .{}, .names = if (old) |o| o.names else null, .root = if (old) |o| o.root else "", .nosuid = noSuid(old), .writes = writesOf(old), .plain = true };
     v.owner = .init(ownerOf(old));
     // (Not beside a `pivot_root` of the table copied: before it or
     // after, and after it whoever gives the view to a process finds that
@@ -604,6 +705,8 @@ pub fn release(v: *View) void {
         heap.allocator.free(one.names_storage);
         heap.allocator.free(one.names_list);
         heap.allocator.free(one.root_storage);
+        heap.allocator.free(one.writes_storage);
+        heap.allocator.free(one.writes_list);
         heap.allocator.destroy(one);
     }
 }
