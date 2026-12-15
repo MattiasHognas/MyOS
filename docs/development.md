@@ -373,8 +373,10 @@ partitions:
   would make every write synchronous.)
 - Because a flush is an `fdatasync` of the image, the filesystem
   `zig-out/bench` lies on is part of the result: a flush took 0.75 ms
-  from btrfs and 0.2 ms from a tmpfs. Compare two trees only from the
-  same filesystem.
+  from btrfs and 0.2 ms from a tmpfs, and a cold walk of a tree
+  (`native_tree_walk_cold`, the same kernel) 1.46 ms from btrfs and
+  1.30 ms from a tmpfs. Compare two trees only from the same
+  filesystem.
 - Linux's NVMe driver, FAT, EROFS and overlayfs are modules of the
   host's kernel, which `run.sh` puts into its initramfs; ext4 is built
   in.
@@ -832,37 +834,38 @@ How the peak and the frames are measured:
   to a multiple of 16; a frame that grew without a reason is split, not
   given a higher ceiling.
 
-Where the peaks stand (2026-12-14, commit f3d17f7, a Debug test kernel
+Where the peaks stand (2026-12-15, a Debug test kernel
 under KVM on my machine; CI's emulator measures some 500 bytes more):
 
 | Run | Deepest stack use, bytes |
 | --- | --- |
-| The in-kernel suite (`tests_kvm`, 282 cases), `MYOS_STACK_PEAK` | 10 384 |
-| The same, `MYOS_STACK_PEAK_GROWING` | 10 960 |
-| The scenario `userland`, the boot into Debian (`userland_debian`) | 10 872 |
+| The in-kernel suite (`tests_kvm`, 288 cases), `MYOS_STACK_PEAK` | 10 336 |
+| The same, `MYOS_STACK_PEAK_GROWING` | 10 912 |
+| The scenario `userland`, the boot into Debian (`userland_debian`) | 10 824 |
 
-The deepest chain today, with the probe (10 744 bytes), is a page of a
+The deepest chain today, with the probe (10 712 bytes), is a page of a
 file read from myfs under a path's copy from user memory, in
 `faccessat`:
 
 1. The system call copies the path from the program
    (`syscall.accessChecked`, `Path.fromWalkInto`,
-   `uaccess.copyStringFromUser`): 3200 bytes deep.
+   `uaccess.copyStringFromUser`): 3150 bytes deep.
 2. The copy faults on a page of a mapped file, and the fault is
    resolved on the same stack (`idt.userPageFault`,
-   `user_memory.handleFault`, `filemap.fill`): 4700.
+   `user_memory.handleFault`, `filemap.fill`): 4650.
 3. myfs reads the file's block (`myfsfs.objectRead`,
-   `Volume.findExtent`, `Tree.load`): 7700.
+   `Volume.findExtent`, `Tree.load`): 7650.
 4. The tree's node is read through the page cache
    (`blockfs.Cached.devRead`, `pagecache_core` `readPlain`, `getPage`,
    `claimRead`), which takes a page (`pmm.alloc`) and drops a spinlock
-   with the lock order's check on: 10 744.
+   with the lock order's check on: 10 712.
 
 The next ones with the probe: an `open` of `/proc/<pid>/status` (10 568,
 the text formatted under an allocation that grows the heap), a lookup
 in EROFS read cold on a test's own thread (10 440), the page cache's
-syncer writing a file's pages into myfs's tree (10 424), and a view's
-move that binds a directory (10 328).
+syncer writing a file's pages into myfs's tree (10 424), a `utimensat`
+that copies a link of the image up through the overlay into myfs
+(10 376), and a view's move that binds a directory (10 328).
 
 ## Project layout
 

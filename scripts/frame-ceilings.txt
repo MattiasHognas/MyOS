@@ -40,9 +40,21 @@ Debug    512  kernel.vfs.eachMountIn
 # The walk of a path
 Debug    928  kernel.vfs.Walker.next
 Debug    768  kernel.vfs.walk
-Debug    832  kernel.syscall.Path.fromWalkInto
+Debug    784  kernel.syscall.Path.fromWalkInto
 Debug    464  kernel.syscall.accessChecked
 Debug    928  kernel.vfs.holdDir
+
+# utimensat through the overlay into myfs: the walk, and a file of a
+# lower layer (a file, a link) copied up under the change
+Debug    192  kernel.syscall.sysUtimensat
+Debug    288  kernel.syscall.utimensTry
+Debug    240  kernel.syscall.utimensNamed
+Debug    240  kernel.vfs.setTimesOnce
+Debug    128  kernel.fs.overlay.copyFile
+Debug    752  kernel.fs.overlay.copyFileIn
+Debug    112  kernel.fs.overlay.copyLink
+Debug    528  kernel.fs.overlay.copyLinkIn
+Debug    288  kernel.fs.myfsfs.setTimesAt
 
 # A file made, a file read on myfs
 Debug    752  kernel.vfs.createOnce

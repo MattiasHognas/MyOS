@@ -94,6 +94,9 @@ pub fn cycleHz() u64 {
 
 /// Nanoseconds from 1970 to the moment the monotonic clock read 0.
 var wall_offset_ns: u64 = 0;
+/// The same, as taken when the clock was set up, and kept: the time the
+/// system started, which the image's files have (`bootWallNanos`).
+var boot_wall_ns: u64 = 0;
 /// 2026-01-01, for a machine whose RTC says nothing usable.
 const FALLBACK_EPOCH_SECONDS: u64 = 1_767_225_600;
 const NS_PER_SEC: u64 = 1_000_000_000;
@@ -295,6 +298,7 @@ pub fn init() void {
         break :blk FALLBACK_EPOCH_SECONDS;
     };
     wall_offset_ns = secs * NS_PER_SEC -| now_ns;
+    boot_wall_ns = wall_offset_ns;
 }
 
 /// Nanoseconds since boot (more exactly: since the HPET started), on any
@@ -345,6 +349,14 @@ pub fn tscAfter(ns: u64) u64 {
 /// Nanoseconds since 1970: the wall clock.
 pub fn wallNanos() u64 {
     return wall_offset_ns + nanos();
+}
+
+/// When the system started, in nanoseconds since 1970: one value, taken
+/// once, so that what has that time (the image's files, `btime`) is
+/// the same at every look. (`wallNanos() - nanos()` is not: the two
+/// readings are moments apart.)
+pub fn bootWallNanos() u64 {
+    return boot_wall_ns;
 }
 
 /// Whether the monotonic clock is the TSC (for tests and the boot log).

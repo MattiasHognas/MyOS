@@ -725,9 +725,10 @@ const FILLERS = 200;
 /// of a `#!` script, an `openat` that makes a file,
 /// `statx`, `statfs` and `openat`, and a `faccessat` whose path is in a
 /// page of a file mapped private that faults in while it is copied
-/// (`COLD_MAPPED`), through the overlay into a myfs
-/// volume whose tree and data are read from the disk, with nothing of it
-/// in a cache. The suite's check of the kernel stack's peak
+/// (`COLD_MAPPED`), and `utimensat` of a file and a directory of the
+/// volume and of the image's file, directory and link, copied up for it
+/// (`/test/utimes`), through the overlay into a myfs volume whose tree
+/// and data are read from the disk, with nothing of it in a cache. The suite's check of the kernel stack's peak
 /// (`MYOS_STACK_PEAK`) is what fails if they go too deep. For `onThread`:
 /// 0, or the check that failed.
 pub fn coldCase() u32 {
@@ -760,11 +761,14 @@ noinline fn coldChecks() u32 {
         .{ "statfs", COLD_INTERP },
         .{ "open", COLD_INTERP },
         .{ "mapped", COLD_MAPPED },
+        .{ "utimens", COLD_INTERP },
+        .{ "utimens", COLD_DIR },
     };
     for (calls, 0..) |call, i| {
         cold_call = call;
         if (coldMounted(coldCall)) |code| return code + 30 * @as(u32, @intCast(i));
     }
+    if (coldMounted(utimesRun)) |code| return code + 500;
     return 0;
 }
 
@@ -847,6 +851,18 @@ noinline fn putLarge(path: []const u8) bool {
         if ((vfs.write(&node, i * 2 * 4096, "block") catch return false) != 5) return false;
     }
     return true;
+}
+
+/// `/test/utimes` with the overlay at /mnt over the image: `utimensat` of
+/// the image's file, directory and link through it, each copied up into
+/// the volume read cold.
+noinline fn utimesRun() u32 {
+    const code = helpers.runProgramArgs("/test/utimes", &.{ "/test/utimes", "/mnt", "" }, &.{}) orelse return 25;
+    if (code != 0) {
+        say("  cold case: /test/utimes failed check", @intCast(code));
+        return 26;
+    }
+    return 0;
 }
 
 /// `/test/exec` run with `argv`; 0 if it exits with `want`.

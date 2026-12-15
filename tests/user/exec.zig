@@ -144,9 +144,9 @@ fn child(args: []const [*:0]const u8) noreturn {
     // arguments (its exit status, or 80 if it could not be run); `exec
     // statx <path>`, `exec statfs <path>` and `exec open <path>` ask that
     // of `path` (0, or 82 if it failed). `exec unlink <path>` removes the
-    // name, `exec replace <path>` renames `<path>.new` over it. `exec
-    // mapped <path>` maps the file and asks `faccessat` of the path its
-    // last block holds, from the mapping (0, or 82 and on if it failed).
+    // name, `exec replace <path>` renames `<path>.new` over it, `exec
+    // utimens <path>` sets its times to now. `exec mapped <path>` maps
+    // the file and asks `faccessat` of the path its last block holds, from the mapping (0, or 82 and on if it failed).
     if (args.len == 3) {
         const path = args[2];
         const cwd: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
@@ -179,6 +179,9 @@ fn child(args: []const [*:0]const u8) noreturn {
             @memcpy(from[0..p.len], p);
             @memcpy(from[p.len..][0..5], ".new\x00");
             lib.exit(if (lib.syscall(Sys.rename, @intFromPtr(&from), @intFromPtr(path), 0) == 0) 0 else 82);
+        }
+        if (eql(mode, "utimens")) {
+            lib.exit(if (lib.syscall6(Sys.utimensat, cwd, @intFromPtr(path), 0, 0, 0, 0) == 0) 0 else 82);
         }
         if (eql(mode, "open")) {
             const fd = lib.syscall6(Sys.openat, cwd, @intFromPtr(path), abi.O.RDONLY, 0, 0, 0);

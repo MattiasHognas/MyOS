@@ -1693,23 +1693,45 @@ fn makeDir(o: *const Overlay, path: []const u8, c: *const vfs.CopyOf) vfs.Change
 }
 
 /// The symbolic link at `path`, which lower layer `i` has, copied to the
-/// top (`vfs.Fs.symlink_as`), its directory first.
+/// top (`vfs.Fs.symlink_as`), its directory first. (The directory is made
+/// from a frame that holds nothing else, as `copyFile`'s.)
 noinline fn copyLink(o: *const Overlay, i: usize, path: []const u8) vfs.ChangeError!void {
     try topDir(o, parentOf(path));
+    return copyLinkIn(o, i, path);
+}
+
+/// For `copyLink`, once its directory is on the top: the link made. What
+/// it is made of is read in `linkCopy`, so that this frame, under the
+/// top's making of it, holds no more than that.
+noinline fn copyLinkIn(o: *const Overlay, i: usize, path: []const u8) vfs.ChangeError!void {
     const top = topFs(o);
-    const l = o.layers[i];
     const buf = o.gpa.alloc(u8, PATH_MAX) catch return error.NoSpace;
     defer o.gpa.free(buf);
+    var c: vfs.CopyOf = undefined;
+    var at: vfs.Name = undefined;
+    const n = try linkCopy(o, i, path, buf, &c, &at);
+    if (top.symlink_as) |f| return f(top.ctx, &at, buf[0..n], &c);
+    return linkMade(top, &at, buf[0..n], &c);
+}
+
+/// For `copyLinkIn`: the link's target into `buf` (its length returned),
+/// its mode, owner and times into `c`, and its name on the top into `at`.
+noinline fn linkCopy(o: *const Overlay, i: usize, path: []const u8, buf: []u8, c: *vfs.CopyOf, at: *vfs.Name) vfs.ChangeError!usize {
+    const l = o.layers[i];
     const read = l.readlink orelse return error.Io;
     const n = read(l.ctx, path, buf) orelse return error.Io;
     if (n > buf.len) return error.NameTooLong;
-    const c = copyOf(o, i, path, false);
-    var at: vfs.Name = undefined;
-    try topAt(o, path, 0, &at);
-    if (top.symlink_as) |f| return f(top.ctx, &at, buf[0..n], &c);
+    c.* = copyOf(o, i, path, false);
+    try topAt(o, path, 0, at);
+    return n;
+}
+
+/// For `copyLinkIn`, on a top without `symlink_as`: the link made, then
+/// given its owner.
+noinline fn linkMade(top: *const vfs.Fs, at: *const vfs.Name, target: []const u8, c: *const vfs.CopyOf) vfs.ChangeError!void {
     const mk = top.symlink orelse return error.ReadOnly;
-    try mk(top.ctx, &at, buf[0..n], c.uid, c.gid);
-    if (top.set_owner) |f| try f(top.ctx, &at, c.uid, c.gid, false);
+    try mk(top.ctx, at, target, c.uid, c.gid);
+    if (top.set_owner) |f| try f(top.ctx, at, c.uid, c.gid, false);
 }
 
 /// How much of a file is copied at a time: through the heap, not the
@@ -1724,8 +1746,18 @@ const COPY_CHUNK = 64 * 1024;
 /// the same operation. Its directory (and `rename_to`'s, which the caller
 /// made) is made on the top first. The descriptors open on the lower file
 /// follow the copy (`moveFollowers`).
+///
+/// (The directory is made first, from a frame that holds nothing else:
+/// making it goes deep into the top's filesystem, and the copy's nodes
+/// and attributes, in `copyFileIn`, are not on the stack then.)
 noinline fn copyFile(o: *Overlay, i: u8, path: []const u8, keep_data: bool, rename_to: ?*const Spot) vfs.ChangeError!void {
     try topDir(o, parentOf(path));
+    return copyFileIn(o, i, path, keep_data, rename_to);
+}
+
+/// For `copyFile`, once its directory is on the top: the copy made and
+/// named.
+noinline fn copyFileIn(o: *Overlay, i: u8, path: []const u8, keep_data: bool, rename_to: ?*const Spot) vfs.ChangeError!void {
     const top = topFs(o);
     const make_fn = top.create_unnamed orelse return error.ReadOnly;
     const link_fn = top.link_unnamed orelse return error.ReadOnly;

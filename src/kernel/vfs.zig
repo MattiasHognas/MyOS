@@ -2297,7 +2297,15 @@ fn setTimesOnce(path: []const u8, walked: ?*const Walked, atime: ?i64, mtime: ?i
     try c.begin(path, walked);
     defer c.end();
     if (c.at.fs().set_times) |f| return f(c.at.fs().ctx, &c.name, atime, mtime) catch |e| refused(e);
-    const node = (if (c.w) |found| try fileWalked(path, found) else lookup(path)) orelse return error.ReadOnly;
+    return setTimesOfNode(path, c.w, atime, mtime);
+}
+
+/// For `setTimesOnce`, on a filesystem that keeps times by a file's node
+/// alone: the file's. A function of its own: the node is not in the
+/// frame that is under the filesystem's `set_times` (an overlay that
+/// copies a file up, into a filesystem on a disk).
+noinline fn setTimesOfNode(path: []const u8, w: ?*const Walked, atime: ?i64, mtime: ?i64) ChangeError!void {
+    const node = (if (w) |found| try fileWalked(path, found) else lookup(path)) orelse return error.ReadOnly;
     defer release(&node);
     return setTimes(&node, atime, mtime);
 }

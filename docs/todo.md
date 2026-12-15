@@ -2924,7 +2924,7 @@ Next free id: HW-19
 
 ## Testing, CI and observability
 
-Next free id: TEST-31
+Next free id: TEST-32
 
 *Planned*
 
@@ -2942,6 +2942,15 @@ Next free id: TEST-31
 
 *When needed*
 
+- [ ] **TEST-31 The walk's own frames smaller, and setting times
+  measured**: every path a system call walks has `Path.fromWalkInto`
+  (its `Walking` is 424 bytes) and `vfs.walkGiven` (624) on the stack,
+  and making a directory in myfs has `volume.mkdirFlags` (736); each
+  is a share of the deepest paths. No benchmark sets a file's times or
+  copies one up through an overlay, so those paths' speed is not seen.
+  - *Done when*: the deepest path is some hundreds of bytes lower
+    again, and `tools/bench` has a `utimensat` and a copy-up case,
+    each against Linux.
 - [ ] **TEST-18 `/test/filemap` check 199 fails on a loaded host**: the
   eight programs that map one file "took 1798 pages" where fewer than
   794 are allowed (1 of 6 runs, four emulated CPUs on two loaded host
