@@ -11,9 +11,10 @@
 //!   `pci_bar(d, i) + off` gets the registers it would in the kernel;
 //! - `alloc_page` gives the bus address the device is told (translated
 //!   by the IOMMU), and `page_address` the process's address of it;
-//! - `msix_setup`'s handler is called from `wait_while`, the one place a
-//!   driver waits: it reads the descriptor, which says how many
-//!   interrupts came, and calls the handler for them, then asks the
+//! - `msix_setup`'s handlers (entries 0 and 1, each on a vector of its
+//!   own) are called from `wait_while`, the one place a driver waits: it
+//!   reads the descriptor, which says how many interrupts of each entry
+//!   came, and calls the handler of each that had one, then asks the
 //!   driver's check again.
 //!
 //! One device a process, one thread: its locks are nothing, and the one
@@ -57,13 +58,14 @@ fn failed(r: u64) bool {
     return r > @as(u64, @bitCast(@as(i64, -4096)));
 }
 
-/// The device's descriptor, what it is, and its interrupt's handler.
+/// The device's descriptor, what it is, and its interrupts' handlers (by
+/// MSI-X entry; MSI's is the first).
 var fd: u64 = 0;
 var info: uapi.Info = undefined;
-var handler: ?*const fn () callconv(.c) void = null;
+var handlers: [uapi.IRQ_ENTRIES]?*const fn () callconv(.c) void = @splat(null);
 
 const Page = struct { iova: u64, addr: usize };
-var pages: [128]Page = undefined;
+var pages: [uapi.DMA_PAGES]Page = undefined;
 var n_pages: usize = 0;
 
 /// What the log's lines begin with: the driver's name.
@@ -77,7 +79,7 @@ pub fn open(path: [*:0]const u8) ?driver.Device {
     if (failed(r)) return null;
     fd = r;
     n_pages = 0;
-    handler = null;
+    handlers = @splat(null);
     if (failed(syscall6(SYS_IOCTL, fd, uapi.INFO, @intFromPtr(&info), 0, 0, 0))) return null;
     return .{
         .bus = info.bus,
@@ -136,6 +138,8 @@ pub const api: driver.Api = .{
     .netdev_register = &netdevRegister,
     .netdev_deliver = &netdevDeliver,
     .netdev_link_changed = &netdevLinkChanged,
+    .pci_config_read = &pciConfigRead,
+    .netdev_counters = &netdevCounters,
 };
 
 fn pciBar(_: driver.Device, idx: u8) callconv(.c) u64 {
@@ -156,9 +160,9 @@ fn mapRegisters(at: u64, size: usize) callconv(.c) usize {
 }
 
 fn msixSetup(_: driver.Device, entry: u16, h: *const fn () callconv(.c) void) callconv(.c) bool {
-    if (entry != 0) return false; // one interrupt for a device in a process
-    if (failed(syscall6(SYS_IOCTL, fd, uapi.IRQ_ENABLE, uapi.IRQ_MSIX, 0, 0, 0))) return false;
-    handler = h;
+    if (entry >= uapi.IRQ_ENTRIES) return false;
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.IRQ_ENABLE, uapi.IRQ_MSIX | @as(u64, entry) << 8, 0, 0, 0))) return false;
+    handlers[entry] = h;
     return true;
 }
 
@@ -219,13 +223,16 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
         // send handed to it, before it waits.
         netService();
         if (check(arg)) return;
-        var count: u64 = 0;
-        const r = syscall6(SYS_READ, fd, @intFromPtr(&count), 8, 0, 0, 0);
+        // Each entry's interrupts since the last read.
+        var counts: [uapi.IRQ_ENTRIES]u64 = @splat(0);
+        const r = syscall6(SYS_READ, fd, @intFromPtr(&counts), @sizeOf(@TypeOf(counts)), 0, 0, 0);
         if (failed(r)) {
             _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0); // interrupted, or no interrupt on
             continue;
         }
-        if (count != 0) if (handler) |h| h();
+        for (counts, handlers) |n, handler| {
+            if (n != 0) if (handler) |h| h();
+        }
     }
 }
 
@@ -345,6 +352,22 @@ fn netdevLinkChanged(_: ?*anyopaque, up: bool) callconv(.c) void {
     _ = syscall6(SYS_IOCTL, fd, uapi.NET_LINK, @intFromBool(up), 0, 0, 0);
 }
 
+/// The counters in the header the kernel reads (`uapi.NetHeader.counters`).
+fn netdevCounters(_: ?*anyopaque) callconv(.c) ?*driver.NetCounters {
+    if (net == null) return null;
+    return @ptrCast(&netHeader().counters);
+}
+
+comptime {
+    if (@sizeOf(driver.NetCounters) > uapi.NET_COUNTERS * 8) @compileError("the counters fit their place in the header");
+}
+
+fn pciConfigRead(_: driver.Device, offset: u16, size: u8) callconv(.c) u32 {
+    var req: uapi.ConfigRead = .{ .offset = offset, .size = size };
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.CONFIG_READ, @intFromPtr(&req), 0, 0, 0))) return 0xFFFF_FFFF;
+    return req.value;
+}
+
 /// Before the driver waits: the frames received told of, in one call for
 /// them all, and every frame the kernel put in to send handed to the
 /// driver. A frame its device has no room for yet is tried again after
@@ -404,4 +427,48 @@ fn netService() void {
 fn answerSoon() void {
     if (net_poll) |poll| poll();
     tellReceived();
+}
+
+/// What a driver program's entry does with the stack the kernel started
+/// it on (`argc`, `argv`): claim the device whose node is its argument,
+/// probe it, and run the driver's thread for as long as the process
+/// lives. A driver whose device cannot be driven as it is (`unusable`)
+/// ends with `uapi.DRIVER_UNUSABLE`, and is not started again.
+pub fn serve(
+    sp: [*]const usize,
+    comptime program: []const u8,
+    probe: *const fn (*const driver.Api, driver.Device, driver.Boot) void,
+    is_up: *const fn () bool,
+    unusable: *const bool,
+) noreturn {
+    name = program;
+    const argc = sp[0];
+    const argv: [*]const [*:0]const u8 = @ptrCast(sp + 1);
+    if (argc < 2) {
+        api.log(.err, "usage: " ++ program ++ " /dev/bus/pci/<address>");
+        exit(1);
+    }
+    // The last driver's claim may not be given back yet.
+    const d = openWaiting(argv[1], 300) orelse {
+        api.log(.err, "cannot claim the device");
+        exit(1);
+    };
+    probe(&api, d, .{ .cpus = 1 });
+    if (!is_up()) exit(if (unusable.*) uapi.DRIVER_UNUSABLE else 1);
+    run();
+}
+
+/// A driver program's panic: its line in the log, and its end (it is
+/// started again).
+pub fn onPanic(msg: []const u8, _: ?usize) noreturn {
+    var buf: [160]u8 = undefined;
+    var len: usize = 0;
+    for ([_][]const u8{ "panic: ", msg }) |part| {
+        const n = @min(part.len, buf.len - 1 - len);
+        @memcpy(buf[len..][0..n], part[0..n]);
+        len += n;
+    }
+    buf[len] = 0;
+    api.log(.err, buf[0..len :0]);
+    exit(2);
 }

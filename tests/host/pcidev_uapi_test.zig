@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const uapi = @import("pcidev_uapi");
+const driver = @import("driver");
 const expect = std.testing.expect;
 const expectEqual = std.testing.expectEqual;
 
@@ -51,4 +52,11 @@ test "a producer tells only a consumer that had taken everything" {
     try expect(uapi.netMustTell(7, 7));
     try expect(!uapi.netMustTell(7, 5));
     try expect(uapi.netMustTell(0xFFFF_FFFF, 0xFFFF_FFFF));
+}
+
+test "the driver's counters: in the header, on a cache line of their own, room for the interface's" {
+    try expect(@offsetOf(uapi.NetHeader, "counters") % 64 == 0);
+    try expect(@offsetOf(uapi.NetHeader, "counters") >= @offsetOf(uapi.NetHeader, "rx_len") + uapi.NET_SLOTS * 4);
+    try expect(@sizeOf(driver.NetCounters) <= uapi.NET_COUNTERS * 8);
+    try expect(@sizeOf(driver.NetCounters) % 8 == 0);
 }

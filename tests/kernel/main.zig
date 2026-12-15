@@ -5357,10 +5357,13 @@ fn scenarioUserland() noreturn {
 /// An address asked of QEMU's DHCP server, as the kernel asks for one at
 /// boot (`netConfigure` in src/main.zig; the test kernel leaves that to
 /// its cases and to the scenarios that need the network): up to `tries`
-/// times, each waited for `ms` milliseconds. Whether one was given.
+/// times, each waited for `ms` milliseconds, once the card's driver,
+/// a process the kernel starts as it boots, has attached it with its link
+/// up. Whether one was given.
 fn addressFromDhcp(tries: usize, ms: u64) bool {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
+    if (!root.kernel.driver_programs.waitCards(10_000)) return false;
     var tried: usize = 0;
     while (tried < tries) : (tried += 1) {
         if (root.kernel.net.stack.configure(ms)) return true;
@@ -5596,12 +5599,12 @@ fn scenarioBench(only: []const u8) noreturn {
             if (code == 0) break;
         }
     }
-    const card = root.drivers.virtio_net.stats;
     var line: [200]u8 = undefined;
-    if (port.len != 0) serial.puts(std.fmt.bufPrint(&line, "bench,note,virtio-net: {d} frames received, {d} interrupts, {d} rounds, {d} with the budget used, interrupt off {d} times\n", .{ card.frames, card.interrupts, card.rounds, card.budget_spent, card.irq_off }) catch unreachable);
     for (root.kernel.pcinet.all()) |*c| {
         const s = c.stats;
         serial.puts(std.fmt.bufPrint(&line, "bench,note,{s}: {d} frames sent through its driver process, told {d} times; {d} received in {d} kicks; ring full {d}\n", .{ c.name[0..c.name_len], s.sent, s.tx_told, s.received, s.kicks, s.send_full }) catch unreachable);
+        // What the driver says it did (since its last start).
+        if (root.kernel.pcinet.counters(c)) |k| serial.puts(std.fmt.bufPrint(&line, "bench,note,{s}'s driver: {d} frames received, {d} interrupts, {d} rounds, {d} with the budget used, interrupt off {d} times\n", .{ c.name[0..c.name_len], k.frames, k.interrupts, k.rounds, k.budget_spent, k.irq_off }) catch unreachable);
     }
     const loop = root.kernel.net.stack.loop_stats;
     serial.puts(std.fmt.bufPrint(&line, "bench,note,loopback: {d} system calls waited for another CPU's taking-in, {d} us in all, the longest {d} us; {d} datagrams taken in\n", .{ loop.settled, loop.settle_ns / 1000, loop.settle_longest_ns / 1000, root.kernel.net.stack.stats.received }) catch unreachable);

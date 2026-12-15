@@ -12,9 +12,10 @@
 //! - `mmap` at `barOffset(i)`: BAR `i`'s registers, uncached;
 //! - `ioctl(DMA_ALLOC)`: memory for DMA, zeroed, whose bus address the
 //!   device is told and which `mmap` at its `offset` maps;
-//! - `ioctl(IRQ_ENABLE)`: the device's MSI (or MSI-X entry 0) to the
+//! - `ioctl(IRQ_ENABLE)`: the device's MSI (or an MSI-X entry) to the
 //!   kernel, and from then on `read` of 8 bytes gives how many interrupts
-//!   came since the last read (waiting while none has), and `poll` and
+//!   came since the last read (waiting while none has), of 16 those of
+//!   each MSI-X entry apart, and `poll` and
 //!   `epoll` say the descriptor is readable while one has;
 //! - `ioctl(NET_ATTACH)`, `ioctl(NET_KICK)`, `ioctl(NET_LINK)`: for a
 //!   network card, the kernel's network stack on the other side of
@@ -53,6 +54,15 @@ pub const DMA_MAX: u64 = 8 << 20;
 /// The first bus address given out. The rest are above it, in the order
 /// they are asked for.
 pub const DMA_BASE: u64 = 0x10_0000;
+/// The most separate allocations of DMA memory one claim makes: a
+/// virtio-net card's two queues of 128 buffers, two to a page, and the
+/// queues' own pages are 132.
+pub const DMA_PAGES = 256;
+
+/// How a driver program ends when its device cannot be driven as it is
+/// (`EX_CONFIG` of `sysexits.h`): whoever started it does not start it
+/// again.
+pub const DRIVER_UNUSABLE: u8 = 78;
 
 /// What a BAR is.
 pub const BAR_MEM: u32 = 1;
@@ -143,8 +153,14 @@ pub const NET_LINK = ioc(0, 9, 0);
 /// `IRQ_ENABLE`'s argument: 0 for MSI where the device has it (MSI-X
 /// entry 0 where it has only that), `IRQ_MSIX` for MSI-X entry 0 where
 /// it has MSI-X (MSI where it has only that). A driver written for one
-/// of the two asks for it.
+/// of the two asks for it. With `IRQ_MSIX`, the entry `n` (below
+/// `IRQ_ENTRIES`) is asked for by `n << 8`: each entry is enabled on a
+/// vector of its own, and `read` of 16 bytes or more tells each entry's
+/// interrupts apart.
 pub const IRQ_MSIX: u64 = 1;
+/// The MSI-X entries a process may have: a queue's, and a device's
+/// own events' (a virtio device's configuration).
+pub const IRQ_ENTRIES = 2;
 
 // A network card whose driver is the process.
 //
@@ -214,7 +230,14 @@ pub const NetHeader = extern struct {
     /// The length of the frame in each slot, written before the counter.
     tx_len: [NET_SLOTS]u32 align(64),
     rx_len: [NET_SLOTS]u32,
+    /// The driver's counters (`driver.NetCounters`), written by the
+    /// process only: read by the kernel for its tests and benchmarks, and
+    /// never relied on.
+    counters: [NET_COUNTERS]u64 align(64),
 };
+
+/// The words of the driver's counters in the header.
+pub const NET_COUNTERS = 32;
 
 comptime {
     if (@sizeOf(NetHeader) > 4096) @compileError("the header is one page");

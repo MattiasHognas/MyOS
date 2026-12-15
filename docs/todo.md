@@ -2823,7 +2823,7 @@ Next free id: HW-26
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
 
-- [ ] **HW-18 The other drivers moved out, one at a time**: virtio-net,
+- [ ] **HW-18 The other drivers moved out, one at a time**:
   NVMe, xHCI with the keyboards and mice, virtio's input devices, the
   PS/2 keyboard and mouse, and the display. Each is one change with its
   own measurement, the disk's last: NVMe is under every read and write

@@ -217,7 +217,8 @@ truncate -s 8G target.img             # 3.3 GiB at least, sparse
 qemu-system-x86_64 -M q35 -m 1G -enable-kvm -cpu host -serial stdio \
   -cdrom os-install.iso -boot d \
   -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t \
-  -netdev user,id=n -device virtio-net-pci,netdev=n
+  -device intel-iommu -netdev user,id=n \
+  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on
 ```
 
 At the prompt, `myos-install` lists the disks (size and model). It asks
@@ -231,7 +232,8 @@ running system. Then restart without the ISO, under UEFI or with
 ```bash
 qemu-system-x86_64 -M q35 -m 1G -enable-kvm -cpu host -serial stdio \
   -drive file=target.img,if=none,id=t,format=raw -device nvme,serial=t1,drive=t,bootindex=1 \
-  -netdev user,id=n -device virtio-net-pci,netdev=n
+  -device intel-iommu -netdev user,id=n \
+  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on
 ```
 
 From that prompt Debian is brought in: `userland install debian`
@@ -843,6 +845,60 @@ IOMMU on the machine:
   queue polled until empty, its interrupt off meanwhile) and with
   busy polling (`SO_BUSY_POLL`, the card's queue polled from the
   waiting socket); DPDK polls and takes no interrupt at all.
+
+The virtio-net card's driver is a process the same way. Since that
+needs an IOMMU, `tools/bench/run.sh` gives MyOS's machine Intel's
+(`-device intel-iommu,intremap=off`) and the card
+`disable-legacy=on,iommu_platform=on`; Linux's machine has neither.
+Under KVM, `--myos-only`; "ring 0" is the tree before the move,
+without an IOMMU (medians of three runs):
+
+| Benchmark | Ring 0, 4 CPUs | Ring 3, 4 CPUs | ÷ | Ring 0, 1 CPU | Ring 3, 1 CPU | ÷ |
+| --- | --- | --- | --- | --- | --- | --- |
+| `udp_rtt_host` | 58.5 µs | 70.8 µs | 1.21 | 68.3 µs | 69.9 µs | 1.02 |
+| `tcp_rx_host` | 197 µs | 184 µs | 0.93 | 215 µs | 207 µs | 0.96 |
+| `http_go`, 1 / 2 / 4 threads | 6448 / 8702 / 11646 | 6428 / 9930 / 11655 | | | | |
+| `http_aspnet`, 1 / 2 / 4 threads | 8671 / 11569 / 13480 | 9273 / 11128 / 13876 | | | | |
+
+(The 1-CPU columns and the experiments below are single runs; the
+1-CPU ring 3 run was before the change below that leaves the device
+untold.)
+
+- The HTTP benchmarks run on loopback and do not cross the card; they
+  are unchanged within the runs' spread.
+- Throughput is not lost: frames come in batches (in one run, 399,693
+  frames in 40,509 `NET_KICK`s, the ring never full).
+- On one CPU the move costs 1.6 µs a round trip.
+- The link is read only on the configuration's own interrupt (MSI-X
+  entry 1). Read on every interrupt, it cost 5.5 µs a round trip
+  (79.3 µs): a read of the device's configuration is a VM exit.
+- The device is not told of buffers when it says it needs no telling
+  (`VIRTQ_USED_F_NO_NOTIFY`): 73.8 µs and 193 µs before that.
+- Where a round trip's time goes, timed at each step with the TSC
+  (means over some 25,000 round trips at four CPUs, in µs after the
+  stack handed the frame on):
+
+  | Step | Ring 0 | Ring 3 |
+  | --- | --- | --- |
+  | the driver has the frame | 0 | 0.5 |
+  | the device told (its queue's register written) | 3.2 | 3.6 |
+  | the answer's interrupt | 53.6 | 60.1 |
+  | the card's thread runs | 55.3 | 62.0 |
+  | the frame delivered to the stack, its reader woken | 57.0 | 64.7 |
+  | the round trip, as the program saw it | 62.9 | 70.8 |
+
+  Ours is 1.7 µs: the driver's wake, the copies and its system calls.
+  The other 6 µs are the device's, between being told and the
+  interrupt (one run each, so ring 0 here is 62.9 µs, not the median
+  58.5): with translation on, QEMU takes each of the device's accesses
+  to its queues and buffers through its emulated IOMMU. With the IOMMU on the machine but not
+  translating (ring 0, the card with `iommu_platform=on`), the
+  interrupt comes at 53.6 µs and the round trip takes 62.9 µs, as
+  without one. A hardware IOMMU caches translations; this is a cost of
+  the emulated one. Nor is it where the threads run: with the program
+  and the driver both kept to CPU 0, 70.1 µs. Ringing the device's
+  doorbell from the sender's system call would save the 0.5 µs of the
+  driver's wake, and would put the device's queues in the kernel.
 
 ## Room on the kernel stack
 

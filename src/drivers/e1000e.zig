@@ -267,6 +267,10 @@ pub fn probe(api_: *const driver.Api, d: driver.Device, boot: driver.Boot) void 
     if (!init(d)) return;
     if (api.netdev_register("e1000e0", &mac, sendC, linkUp, poll)) |c| {
         card = c;
+        if (api.netdev_counters(c)) |shared| {
+            shared.* = own_counters;
+            stats = shared;
+        }
     } else {
         _ = fail("no card slot");
     }
@@ -337,21 +341,10 @@ var config_pending: std.atomic.Value(bool) = .init(false);
 /// The link state the thread saw last.
 var link_seen: bool = true;
 
-/// What the card did, counted from boot.
-var stats: struct {
-    /// Interrupts taken.
-    interrupts: u64 = 0,
-    /// Frames taken from the receive ring.
-    frames: u64 = 0,
-    /// Rounds of at most `BUDGET` frames.
-    rounds: u64 = 0,
-    /// Rounds that used all of their budget: more was waiting.
-    budget_spent: u64 = 0,
-    /// The most frames one round took.
-    most_in_round: u64 = 0,
-    /// Link changes seen.
-    link_changes: u64 = 0,
-} = .{};
+/// What the card did, counted from its start: here until the card is
+/// registered, then where the kernel can read it (`netdev_counters`).
+var own_counters: driver.NetCounters = .{};
+var stats: *driver.NetCounters = &own_counters;
 
 /// The receive queue's interrupt (Linux's `skb_recv_done` and
 /// `napi_schedule`), and the link's.

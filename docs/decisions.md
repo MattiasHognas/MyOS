@@ -1219,7 +1219,9 @@ The first card is modern virtio-net over PCI (2026-11-27;
 `drivers/virtio_net.zig`), not an e1000, whose every register access
 is a VM exit; it is tested with QEMU's user networking. The second is
 the e1000e of real machines (2026-12-06; Intel's 82574L, which QEMU
-emulates), under the same interface (`net/netdev.zig`).
+emulates), under the same interface (`net/netdev.zig`). Both drivers are
+processes now
+([below](#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)).
 
 ## Names and the VFS
 
@@ -1782,8 +1784,8 @@ which drivers the machine has.
 
 ### Every driver is to be a process
 
-Decided 2026-12-14; a target. The e1000e is the first driver that runs
-as a process
+Decided 2026-12-14; a target. The network cards' drivers, the e1000e's
+and virtio-net's, run as processes
 ([below](#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)),
 on what a driver in a process is given
 ([below](#a-device-is-handed-to-a-process-through-its-node)); every
@@ -1839,10 +1841,13 @@ what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
   pages of the MSI-X table never are. I/O ports are a call each.
   Configuration space is read only: its BARs, MSI and command register
   are the kernel's.
-- **Interrupts as events.** MSI or MSI-X entry 0 on a vector of the
-  kernel's, whose handler counts the interrupt for the claim, ends the
-  requests of the readers waiting on the completion core's queue and
-  tells its pollers. `read` gives the count since the last, as uio's.
+- **Interrupts as events.** MSI, or MSI-X entries 0 and 1, each on a
+  vector of the kernel's, whose handler counts the interrupt for the
+  claim, ends the requests of the readers waiting on the completion
+  core's queue and tells its pollers. `read` gives the count since the
+  last, as uio's, or of 16 bytes each entry's apart: a device whose
+  queue and own events (virtio's configuration) have an entry each is
+  not read for the second on every interrupt of the first.
   The legacy line is not handed out: it is shared and level-triggered.
 - **DMA.** Memory for DMA is the kernel's: a memory object whose pages
   are made at once, mapped in the device's IOMMU domain at bus
@@ -1881,7 +1886,7 @@ what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
 - **The interface.** A driver written against the driver interface
   (`drivers/driver.zig`) runs on these calls unchanged
   (`drivers/driver_proc.zig`): `pci_bar` gives the BAR's offset,
-  `alloc_page` the bus address, and `msix_setup`'s handler is run from
+  `alloc_page` the bus address, and `msix_setup`'s handlers are run from
   `wait_while`, the one place such a driver waits. One thread, one
   device; a network card's driver attaches to the kernel's card for
   the device
@@ -1899,18 +1904,25 @@ system starts from driven by a process.
 Decided 2026-12-06 (`drivers/driver.zig`, `kernel/driver_impl.zig`):
 an `extern struct` of C-ABI functions in a file that imports nothing
 of the kernel. A driver written against it refuses an interface it was
-not written for. So far it holds only what the e1000e uses; the other
-drivers keep their kernel-side probes. For a driver that is a process,
-system calls stand behind it (`drivers/driver_proc.zig`).
+not written for. So far it holds what the e1000e and virtio-net use
+(version 2: a word of the configuration space, where virtio says where
+its registers are, and the counters a card's driver keeps for the
+kernel to read); the other drivers keep their kernel-side probes. For a
+driver that is a process, system calls stand behind it
+(`drivers/driver_proc.zig`).
 
 ### A network card's driver is a process, the stack across shared rings
 
 Decided 2026-12-15 (`kernel/pcinet.zig`, `drivers/pcidev_uapi.zig`,
-`drivers/driver_proc.zig`, `drivers/e1000e_main.zig`), after reading
-how seL4's sDDF and Fuchsia's network devices put the boundary
+`drivers/driver_proc.zig`, `drivers/e1000e_main.zig`,
+`drivers/virtio_net_main.zig`), after reading how seL4's sDDF and
+Fuchsia's network devices put the boundary
 ([research](research.md#the-boundary-between-a-network-driver-and-its-stack)).
-The e1000e is the first driver that runs as a process, the same source
-that ran in ring 0; nothing of it is in the kernel.
+The e1000e was the first driver that runs as a process, the same source
+that ran in ring 0; virtio-net, the card of almost every virtual
+machine, the second, the same driver with what it took from the kernel
+asked of the interface instead (its capabilities in the configuration
+space). Nothing of either is in the kernel.
 
 - **The kernel's card stays the kernel's.** The card is a network
   device of the kernel's from boot on, made when a driver program is
@@ -1948,6 +1960,16 @@ once: an answer is then not held up by the card's interrupt, which a
 device may delay (QEMU's e1000e did, by some 55 µs, and the round trip
 took 85.7 µs before) ([numbers](development.md#a-network-card-whose-driver-is-a-process)).
 
+The virtio-net card's driver, the same way: 64 KiB from the host in
+184 µs against 197 µs in ring 0; a datagram to the host and back
+in 70.8 µs against 58.5 µs. Of that, 1.7 µs is the process's (the
+driver's wake, the copies, its system calls); the rest is QEMU's
+emulated IOMMU, through which every access of the device's to its
+queues goes once translation is on. Its link is read only on its
+configuration's own interrupt, as reading it on each would cost a VM
+exit a frame
+([numbers](development.md#a-network-card-whose-driver-is-a-process)).
+
 Chosen over zero copy (the device writing into slots the kernel reads,
 as sDDF and Fuchsia do, which needs buffers handed back and forth by
 index and the kernel trusting what it reads in place, or a copy there
@@ -1967,7 +1989,10 @@ handed out, a thread of the kernel's starts it from the initrd's bytes
 with the device's node, waits for its end, and starts it again: after
 50 ms, twice as long each time one ends within 10 s of its start, at
 most 10 s. A killed driver's card is down for that moment and comes up
-with the next; TCP sends again what was lost.
+with the next; TCP sends again what was lost. A driver that finds its
+device cannot be driven as it is (a virtio-net whose DMA would pass the
+IOMMU by) ends with status 78 (`sysexits.h`'s `EX_CONFIG`) and is not
+started again: starting it once more would change nothing.
 
 Why the kernel and not `init`: the network stack these drivers serve is
 the kernel's and has its card from boot on; the test kernel and every
@@ -1980,6 +2005,41 @@ the log: none is loaded into the kernel's ring any more.
 Chosen over a supervisor in MyOS's `init` (MINIX's reincarnation server
 is a process), and over the driver loaded into ring 0 as a binary of
 its own, which the e1000e was until then.
+
+### A machine without an IOMMU drives no device from a process
+
+Decided 2026-12-15 (`kernel/driver_programs.zig`,
+`scripts/test-qemu.sh`). A driver program is handed only a device an
+IOMMU covers; there is no mode in which a process is given a device
+whose DMA is not confined. Such a mode would let the process write any
+memory of the machine through its device, which is the kernel's
+power: the process would be the kernel, without being checked as the
+kernel's code is. A network card on such a machine has no driver, and
+the log says why.
+
+For virtual machines this means the machine needs an emulated IOMMU
+(QEMU's `intel-iommu` or `amd-iommu`) and its virtio devices
+`iommu_platform=on` (with `disable-legacy=on`, as a transitional device
+refuses it); a virtio-net that does not offer `VIRTIO_F_ACCESS_PLATFORM`
+reaches memory past the IOMMU, and its driver ends with status 78 and
+is not started again. Every test scenario has the IOMMU. What it costs
+there is QEMU's: under KVM, the in-kernel suite took 114 and 119 s
+with it and 212 and 138 s without (no slower, within the runs'
+spread), and a round trip to the host 6 µs more with translation on
+([numbers](development.md#a-network-card-whose-driver-is-a-process)).
+A hardware IOMMU caches translations, and costs no such time.
+
+Linux's VFIO has a no-IOMMU mode for this case (`enable_unsafe_noiommu_mode`):
+asked for by a module parameter, it taints the kernel, puts the device
+in a group of its own marked unsafe, gives it only to a holder of
+`CAP_SYS_RAWIO`, and offers no DMA mapping: the program must find
+physical addresses itself. It exists for DPDK in VMs without a vIOMMU,
+where the program is trusted as the kernel is. MyOS's drivers are the
+kernel's own programs, but they are processes so that one that fails
+cannot take the machine with it; without an IOMMU that is untrue, and
+a driver in ring 0 is gone. Chosen over such a mode, and over keeping
+an in-kernel virtio-net for machines without an IOMMU (two drivers of
+one card, one of them unconfined in ring 0).
 
 ### USB keyboards and mice are driven directly
 

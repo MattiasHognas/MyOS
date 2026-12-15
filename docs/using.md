@@ -18,7 +18,8 @@ truncate -s 8G disk.img
 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -m 1G -serial stdio \
   -cdrom myos-<version>.iso -boot d \
   -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d \
-  -netdev user,id=n -device virtio-net-pci,netdev=n
+  -device intel-iommu -netdev user,id=n \
+  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on
 ```
 
 Without `/dev/kvm`, use `-cpu max` in place of `-enable-kvm -cpu host`;
@@ -44,7 +45,8 @@ The whole disk is erased; it needs 3.3 GiB at the least.
 ```bash
 qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -m 1G -serial stdio \
   -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d,bootindex=1 \
-  -netdev user,id=n -device virtio-net-pci,netdev=n
+  -device intel-iommu -netdev user,id=n \
+  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on
 ```
 
 MyOS runs from the disk now and keeps what is written. Go on with
@@ -60,9 +62,12 @@ What it drives:
 
 - **Disks**: NVMe only, and only the first controller.
 - **Network**: Intel e1000e and virtio-net cards, by cable, with an
-  address from DHCP. The e1000e only with an IOMMU (Intel's VT-d or AMD's
-  AMD-Vi) on in the firmware: its driver is a process, and a device is handed to one
-  only where an IOMMU holds its DMA.
+  address from DHCP. Only with an IOMMU (Intel's VT-d or AMD's AMD-Vi)
+  on in the firmware: each driver is a process, and a device is handed
+  to one only where an IOMMU holds its DMA. A virtual machine needs one
+  too (QEMU: `-device intel-iommu`), and virtio-net's DMA must go
+  through it (`disable-legacy=on,iommu_platform=on`), or the machine
+  has no network.
 - **Keyboards**: USB and PS/2.
 
 It needs 1 GiB of memory at the least: the system's image is held in

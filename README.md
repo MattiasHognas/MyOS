@@ -46,8 +46,9 @@ The full list, and what each asks of the kernel, is in
 - **One page cache and a completion-based I/O core**: every wait on a
   socket, a pipe or the disk is a request that ends in a callback, with
   `epoll` and `poll` on top.
-- **Drivers**: NVMe, virtio-net, Intel e1000e (loaded as a binary of its
-  own), xHCI with USB keyboards and mice, PS/2, the framebuffer.
+- **Drivers**: NVMe, xHCI with USB keyboards and mice, PS/2, the
+  framebuffer; virtio-net and Intel e1000e as processes, their DMA held
+  by the IOMMU and started again when they fail.
 - **Confinement built in**: a process sees only the part of the
   filesystem and the network its view and grants give it, and each open
   file carries what may be done through it.

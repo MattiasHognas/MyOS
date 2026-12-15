@@ -26,6 +26,7 @@ const std = @import("std");
 const abi = @import("abi");
 const E = abi.E;
 const uapi = @import("../drivers/pcidev_uapi.zig");
+const driver = @import("../drivers/driver.zig");
 const netdev = @import("net/netdev.zig");
 const memfd = @import("memfd.zig");
 const pmm = @import("pmm.zig");
@@ -315,4 +316,30 @@ pub fn lost(c: *Card) void {
 /// Whether the card has a driver attached and its link is up.
 pub fn isUp(c: *Card) bool {
     return c.link.load(.acquire) and attached(c);
+}
+
+/// The counters the card's driver keeps in the memory the two share
+/// (`driver.NetCounters`): what the driver says it did, for the tests and
+/// the benchmarks only; null while no driver is attached. Read without a
+/// lock: a driver that ends takes them with it, so they are copied out.
+pub fn counters(c: *Card) ?driver.NetCounters {
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    if (c.claim == null) return null;
+    const words = &header(c).counters;
+    var out: driver.NetCounters = .{};
+    const n = @sizeOf(driver.NetCounters) / 8;
+    const dst: *[n]u64 = @ptrCast(&out);
+    for (dst, words[0..n]) |*d, *w| d.* = @atomicLoad(u64, w, .monotonic);
+    return out;
+}
+
+/// The card's driver process's raw interrupts not yet read (what a driver
+/// that is stopped has not taken: one for each frame its device put in
+/// while its interrupt was on), for the tests.
+pub fn unreadInterrupts(c: *Card) u64 {
+    const held = c.slot.lock.acquire();
+    defer c.slot.lock.release(held);
+    const claim = c.claim orelse return 0;
+    return pcidev.pendingLocked(claim);
 }

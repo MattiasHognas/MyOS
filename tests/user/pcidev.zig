@@ -169,6 +169,14 @@ pub fn main() noreturn {
     reg(R_FACT).* = 5;
     pfd[0].revents = 0;
     expect(lib.syscall(Sys.poll, @intFromPtr(&pfd), 1, 5000) == 1 and pfd[0].revents & 1 != 0, 12);
+    // Read as each entry's: the one MSI's, none of a second (the device
+    // has MSI, no MSI-X, so no second is given and an entry beyond the
+    // last there can be is refused).
+    var counts = [2]u64{ 0, 9 };
+    expect(lib.syscall(Sys.read, proc.descriptor(), @intFromPtr(&counts), 16) == 16 and counts[0] >= 1 and counts[1] == 0, 37);
+    onIrq();
+    expect(!api.msix_setup(d, 1, &onIrq), 38);
+    expect(isErr(lib.syscall(Sys.ioctl, proc.descriptor(), uapi.IRQ_ENABLE, uapi.IRQ_MSIX | uapi.IRQ_ENTRIES << 8), 22), 39);
     waitFor(api, IRQ_FACT);
     expect(reg(R_FACT).* == 120, 13);
     expect(factorial(api, 10) == 3628800, 14);

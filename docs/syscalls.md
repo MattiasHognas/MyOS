@@ -429,7 +429,9 @@ Every other number returns `ENOSYS`.
   IOMMU domain at a bus address the kernel gives, with a page left
   unmapped after each; `mmap` at the offset it says maps it),
   `IRQ_ENABLE` (MSI, or MSI-X entry 0, with bus mastering; with its
-  argument `IRQ_MSIX`, MSI-X entry 0 where the device has MSI-X;
+  argument `IRQ_MSIX`, MSI-X entry 0 where the device has MSI-X, and
+  `IRQ_MSIX | n << 8` entry `n`, below `IRQ_ENTRIES` (2), each on a
+  vector of its own; `EINVAL` for an entry beyond;
   `ENODEV` for a device with neither), `BUS_MASTER`, `CONFIG_READ` (1, 2 or 4 bytes
   below 256), `FAULTS` (the IOMMU's for this claim: how many, the last's
   address, reason and kind), `PORT` (a read or write of an I/O BAR),
@@ -439,8 +441,8 @@ Every other number returns `ENOSYS`.
   for a device with no such card, `EBUSY` when it has a driver),
   `NET_KICK` (the frames received put in taken in; `EINVAL` for
   counters that cannot be) and `NET_LINK` (1 up, 0 down);
-  `ENOTTY` for any other. `read` of 8 bytes or more: how many interrupts
-  came since the last read, waiting while none has and, for a card's
+  `ENOTTY` for any other. `read` of 8 bytes: how many interrupts came
+  since the last read (of 16 or more, each entry's count apart), waiting while none has and, for a card's
   driver, no frame to send was put in an emptied ring (`EAGAIN` with
   `O_NONBLOCK`; `EINVAL` for less than 8 bytes or before `IRQ_ENABLE`);
   `poll` and `epoll` say readable while one waits; `write` is

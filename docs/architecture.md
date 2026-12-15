@@ -64,8 +64,8 @@ Limine loads the kernel and the initrd, answers the requests declared in
 4. a guarded kernel stack for the boot thread, which then leaves the
    bootloader's stack;
 5. kernel symbols, ACPI, the interrupt controllers, the HPET, the page
-   cache, PCI and the disks (NVMe), the network (the stack, virtio-net,
-   DHCP), the timer and system calls;
+   cache, PCI and the disks (NVMe), the network (the stack, a card for each
+   network card a driver program matches, DHCP), the timer and system calls;
 6. the other CPUs, one at a time, each set up like the boot CPU and
    checked against it (`src/arch/x86_64/smp.zig`); a CPU that has not
    entered the kernel within 10 s (Linux's wait) is left out and halts
@@ -684,7 +684,7 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net, Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as a process: below), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net and Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as processes: below), virtio-input, xHCI with USB keyboards and mice, and NVMe (a queue pair per CPU,
 completions by interrupt that end the requests through their callbacks,
 commands retried and the controller reset as Linux does, a watchdog for
 the commands nobody waits for). Read: `src/drivers/`,
@@ -706,9 +706,10 @@ A driver written against the driver interface runs on it unchanged:
 `src/drivers/driver_proc.zig` is the interface with these calls behind
 it. The test driver is `/test/pcidev`, for QEMU's `edu` device.
 
-The e1000e runs this way: `/usr/lib/myos/drivers/e1000e`
-(`src/drivers/e1000e_main.zig`), a static program in the initrd that
-declares the cards it matches in its `.myos_driver` section. At boot
+The network cards' drivers run this way, virtio-net's and the e1000e's:
+`/usr/lib/myos/drivers/virtio_net` and `/usr/lib/myos/drivers/e1000e`
+(`src/drivers/virtio_net_main.zig`, `src/drivers/e1000e_main.zig`), each
+a static program in the initrd that declares the cards it matches in its `.myos_driver` section. At boot
 the kernel reads that, makes a network device of its own for each card
 it matches among the devices that can be handed out
 (`src/kernel/pcinet.zig`), and starts the program for it with the
@@ -720,7 +721,10 @@ one producer and one consumer. The kernel copies a frame to send into a
 slot and ends the driver's `read` when the ring had been empty; the
 driver tells of the frames it received with one call for a batch, and
 the kernel copies each out of its slot and gives it to the stack on the
-driver's thread. A card whose device no IOMMU covers is not driven.
+driver's thread. A card whose device no IOMMU covers is not driven, nor a
+virtio-net whose DMA would not go through the IOMMU (QEMU's
+`iommu_platform=on`); a virtual machine without an IOMMU has no
+network.
 
 **Device nodes.** A device is reached through a node of the tree, as on
 Linux: a name with a type (character or block) and a device number
@@ -828,9 +832,9 @@ programs could read kernel memory (Meltdown) are refused. Read:
 `src/kernel/random.zig`, `src/arch/x86_64/usercopy.zig`, `nospec.zig`,
 `meltdown.zig`.
 
-**Network.** One card (virtio-net, its frames taken on a thread of its
-own with its interrupt off while there is work, as Linux's NAPI; or the
-e1000e, whose driver is a process across shared rings), ARP,
+**Network.** One card (virtio-net or the e1000e, whose drivers are
+processes across shared rings, the frames taken on the driver's thread
+with the card's interrupt off while there is work, as Linux's NAPI), ARP,
 IPv4 with fragments, ICMP, UDP, DHCP (the lease kept, renewed, and asked
 for again while nobody answers), and a TCP of MyOS's own: SACK with
 RACK and D-SACK, PRR, delayed acknowledgments and Nagle, SYN cookies,
