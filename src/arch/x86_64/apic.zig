@@ -265,11 +265,19 @@ pub fn timerOneShot(ns: u64) void {
         writeDeadline(clock.tscAfter(ns));
         return;
     }
-    const count = @max(1, @min(@as(u64, ticks_per_ms) * ns / 1_000_000, std.math.maxInt(u32)));
+    const count = oneShotCount(ticks_per_ms, ns);
     writeReg(0x3E0, 0x3); // divide the bus clock by 16
     writeReg(0x320, @as(u32, TIMER_VECTOR)); // one-shot, unmasked
     writeReg(0x380, @intCast(count));
     setLvtDeadline(false);
+}
+
+/// The count-mode timer's count for `ns` at `per_ms` counts a
+/// millisecond: at least one, at most what its 32 bits hold. Computed
+/// in 128 bits: a timer a month away (a program's wait with a timeout
+/// of `INT_MAX` milliseconds) overflows 64.
+pub fn oneShotCount(per_ms: u64, ns: u64) u32 {
+    return @intCast(@max(1, @min(@as(u128, per_ms) * ns / 1_000_000, std.math.maxInt(u32))));
 }
 
 /// Whether this CPU's timer interrupt is pending, raised and not yet
