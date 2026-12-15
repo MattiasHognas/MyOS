@@ -488,7 +488,8 @@ test "the archive apt is served in CI: its list holds what its names need beyond
         asked += 1;
     }
     try expect(asked != 0 and listed.count() >= asked);
-    // (106 MiB with the first desktop's packages: CI keeps and restores it.)
+    // (126 MiB with the first desktop's packages and Mesa's CPU renderers
+    // for clients: CI keeps and restores it.)
     try expect(bytes < 160 << 20);
 }
 

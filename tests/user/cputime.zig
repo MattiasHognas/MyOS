@@ -331,8 +331,13 @@ fn otherThread() void {
     }
     expect(threadCpu() - t0 < 100 * MS); // 19: this one waited
     expect(processCpu() - p0 >= 200 * MS); // 20: the process's has the other's 200 ms
-    // An ended thread's clock: there is none.
+    // An ended thread's clock: there is none, once the thread is gone. The
+    // kernel clears its ID and wakes the waiter before it takes the thread
+    // off the process's list (Linux too: `mm_release` before
+    // `release_task`), so the clock may still be read for a moment.
     var ts: abi.TimeSpec = undefined;
+    const gone_wall = mono();
+    while (lib.syscall(Sys.clock_gettime, @bitCast(cpuClockOf(tid, true)), @intFromPtr(&ts), 0) != err(.INVAL) and mono() - gone_wall < 1_000 * MS) _ = sleepMs(1);
     expect(lib.syscall(Sys.clock_gettime, @bitCast(cpuClockOf(tid, true)), @intFromPtr(&ts), 0) == err(.INVAL)); // 21
     _ = lib.munmap(stack, STACK_SIZE);
 }
