@@ -141,8 +141,10 @@
 #          the seed unpacked, then Debian's apt installs libdrm-tests and udev
 #          from the archive the host serves (zig-out/archive/archive.tar
 #          or MYOS_ARCHIVE, as the userland scenario's), `drmdevice`
-#          lists the card with its bus, `udevadm info` shows it as udev
-#          finds it, `modetest` lists the device and
+#          lists the card with its bus, Debian's udevd is started and
+#          every device triggered (its events seen by `udevadm monitor`,
+#          the input devices' properties by `udevadm info`), `udevadm
+#          info` shows the card as udev finds it, `modetest` lists the device and
 #          sets the mode with its pattern, and with page flips; then a
 #          panic is forced while it shows the pattern
 #          (session-modetest.txt). QEMU's `screendump` is taken of each
@@ -1119,7 +1121,11 @@ boot_scenario() {
             sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" tests/shell/session-modetest.txt >"$out/modetest/session.txt"
             screen_qmp_port=$(usb_find_port) || screen_qmp_port=49779
             screen_dir="$out/modetest"
-            scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off")
+            # The input devices udev is to find: a virtio keyboard and
+            # tablet, and a USB keyboard and mouse.
+            scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
+                -device virtio-keyboard-pci -device virtio-tablet-pci
+                -device qemu-xhci -device usb-kbd -device usb-mouse)
             boot modetest "$modetest_cpu" 2 modetest "$out/modetest/session.txt" "$out/modetest/state.img"
             screen_qmp_port=""
             kill "$serve_pid" 2>/dev/null || true
@@ -1619,13 +1625,31 @@ run_scenario() {
             expect_line $'^\\|       \\+-> fullname\tsimple-framebuffer$'
             expect_line '^--- Retrieving device info, for node /dev/dri/card0 ---$'
             expect_line '^drmdevice=0$'
+            # Debian's udevd with no systemd: started, every device's
+            # `add` event asked for through its `uevent` file and handled
+            # by the workers it forks, the queue emptied.
+            expect_line '^udevd=0$'
+            expect_line '^trigger-subsystems=0$'
+            expect_line '^trigger-devices=0$'
+            expect_line '^settle=0$'
+            # The rules' properties, which libinput takes: the virtio and
+            # USB keyboards, the USB mouse.
+            expect_line '^/dev/input/event[0-9]+: ID_INPUT=1 .*ID_INPUT_KEYBOARD=1 '
+            expect_line '^/dev/input/event[0-9]+: ID_INPUT=1 .*ID_INPUT_MOUSE=1 '
             # udev's own look at the card: systemd's walk of its path in
             # /sys, each part opened as a name only (O_PATH) and a link
-            # not followed.
+            # not followed, and what its rules added.
             expect_line '^P: /devices/platform/simple-framebuffer\.0/drm/card0$'
             expect_line '^E: DEVNAME=/dev/dri/card0$'
             expect_line '^E: SUBSYSTEM=drm$'
+            expect_line '^E: ID_PATH=platform-simple-framebuffer\.0$'
             expect_line '^udevadm=0$'
+            # The triggered card: the kernel's event and udev's after it,
+            # seen by `udevadm monitor`; the monitor for drm alone got
+            # nothing else.
+            expect_line '^KERNEL add +/devices/platform/simple-framebuffer\.0/drm/card0 \(drm\)$'
+            expect_line '^UDEV +add +/devices/platform/simple-framebuffer\.0/drm/card0 \(drm\)$'
+            expect_line '^drm-monitor=[1-9][0-9]* others=0$'
             # modetest lists what the device has, then sets the mode.
             expect_line '^Encoders:$'
             expect_line $'^34\t0\tnone\t0x00000001\t0x00000001$'

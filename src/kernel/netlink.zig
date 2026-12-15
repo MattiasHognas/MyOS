@@ -1,11 +1,29 @@
-//! Netlink sockets (`AF_NETLINK`), of route netlink (`NETLINK_ROUTE`)
-//! only: how a program asks the kernel about the machine's interfaces,
-//! addresses and routes (`getifaddrs` in musl and glibc, Go's
-//! `net.Interfaces`, .NET's `NetworkInterface`, `ip`) and how it changes
-//! them. A datagram socket whose peer is the kernel: what a program sends
-//! is a batch of requests, answered at once, before `send` returns (musl
-//! reads the answer with `MSG_DONTWAIT`); the answers wait in the
-//! socket's queue as datagrams until they are read.
+//! Netlink sockets (`AF_NETLINK`) of two families.
+//!
+//! Route netlink (`NETLINK_ROUTE`): how a program asks the kernel about
+//! the machine's interfaces, addresses and routes (`getifaddrs` in musl
+//! and glibc, Go's `net.Interfaces`, .NET's `NetworkInterface`, `ip`) and
+//! how it changes them. A datagram socket whose peer is the kernel: what
+//! a program sends is a batch of requests, answered at once, before
+//! `send` returns (musl reads the answer with `MSG_DONTWAIT`); the
+//! answers wait in the socket's queue as datagrams until they are read.
+//!
+//! Device events (`NETLINK_KOBJECT_UEVENT`): the kernel's word that a
+//! device came, went or changed (`uevent.zig` makes the messages), to the
+//! sockets that listen to group 1; and messages between programs, which
+//! is how udev works: `systemd-udevd` sends what it made of a device to
+//! group 2, where libudev's monitors listen, and hands an event to its
+//! worker by the worker's port. As on Linux anyone may listen, only a
+//! sender with `CAP_NET_ADMIN` may send to a group or a port (`EPERM`),
+//! a message to the kernel's port is refused (`ECONNREFUSED`: the kernel
+//! takes none; after a group got it, as udev expects), and every message
+//! carries who sent it: its port and group in the address, its process
+//! and real user and group in `SCM_CREDENTIALS` for a socket that asks
+//! (`SO_PASSCRED`), process 0 and user 0 for the kernel's. A socket's
+//! classic BPF filter (`SO_ATTACH_FILTER`, `bpf.zig`) chooses what it
+//! gets. A message that names a device (`DEVPATH=`) goes only to sockets
+//! whose opener's view sees that device's directory under `/sys`: a
+//! view learns of no device its `/sys` does not show.
 //!
 //! The messages themselves are `net/rtnetlink.zig`'s (no kernel
 //! dependencies, host-tested); what is here is the socket: its port (the
@@ -38,18 +56,38 @@ const io = @import("io.zig");
 const stack = @import("net/stack.zig");
 const rt = @import("net/rtnetlink.zig");
 const netgrant = @import("netgrant.zig");
+const bpf = @import("bpf.zig");
+const kview = @import("view.zig");
 
 /// The bytes of answers a socket holds before more are lost.
 pub const QUEUE_MAX = 32 * 1024;
 /// The longest batch of requests one `send` takes.
 pub const SEND_MAX = 64 * 1024;
 
-pub const Error = error{ Again, Interrupted, OutOfMemory, NoBuffers, InUse, Invalid };
+pub const Error = error{ Again, Interrupted, OutOfMemory, NoBuffers, InUse, Invalid, Refused, NotPermitted };
+
+/// The families: `socket`'s protocol.
+pub const ROUTE: u32 = 0;
+pub const KOBJECT_UEVENT: u32 = 15;
+
+/// Who sent a message (`struct ucred`): the kernel's is all 0.
+pub const Creds = struct { pid: u32 = 0, uid: u32 = 0, gid: u32 = 0 };
 
 const Datagram = struct {
     next: ?*Datagram = null,
     bytes: []u8,
+    /// Of it the receiver gets this many bytes at the most (its filter's
+    /// answer, `bpf.run`).
+    shown: usize = std.math.maxInt(usize),
+    /// The sender's port (0: the kernel) and the group it was sent to (a
+    /// mask, as `nl_groups`; 0: to this socket's port).
+    from: u32 = 0,
+    group: u32 = 0,
+    creds: Creds = .{},
 };
+
+/// The most instructions a socket's filter has (`bpf.MAX_INSNS`).
+pub const FILTER_MAX = bpf.MAX_INSNS;
 
 /// A route netlink socket: its port and groups, and the answers and
 /// notices waiting for it.
@@ -84,6 +122,17 @@ pub const Netlink = struct {
     /// `NETLINK_EXT_ACK`, `NETLINK_NO_ENOBUFS`: kept and told back.
     ext_ack: bool = false,
     no_enobufs: bool = false,
+    /// Its family (`ROUTE`, `KOBJECT_UEVENT`).
+    protocol: u32 = ROUTE,
+    /// `SO_PASSCRED`: what it receives comes with who sent it.
+    passcred: bool = false,
+    /// `SO_ATTACH_FILTER`: what chooses the messages it gets (the heap's,
+    /// checked); `SO_LOCK_FILTER` keeps it.
+    filter: ?[]bpf.Insn = null,
+    filter_locked: bool = false,
+    /// The view of the process that opened it (a reference; null: none),
+    /// which decides which devices' messages it gets.
+    view: ?*kview.View = null,
     /// The next socket in the list, and whether this one is in it: every
     /// socket with a port or a group it listens to.
     listed: bool = false,
@@ -97,14 +146,16 @@ var bound_list: ?*Netlink = null;
 /// -4096 as Linux's `netlink_autobind` does.
 var rover: u32 = 0xFFFF_F000;
 
-/// A new route netlink socket; `admin` if its process's effective user
-/// was 0 (what may change the network, with the grant: `docs/decisions.md`).
-pub fn create(admin: bool) error{OutOfMemory}!*Netlink {
+/// A new netlink socket of `protocol`; `admin` if its process's
+/// effective user was 0 (what may change the network, with the grant:
+/// `docs/decisions.md`), `view` its process's (a reference is taken).
+pub fn create(admin: bool, protocol: u32, view: ?*kview.View) error{OutOfMemory}!*Netlink {
     const nl = try heap.allocator.create(Netlink);
-    nl.* = .{ .admin = admin };
+    nl.* = .{ .admin = admin, .protocol = protocol, .view = view };
+    if (view) |v| kview.retain(v);
     // From the first socket on, the stack says when its configuration
     // changes (`configChanged`).
-    if (!hooked.swap(true, .acq_rel)) stack.setConfigHook(configChanged);
+    if (protocol == ROUTE and !hooked.swap(true, .acq_rel)) stack.setConfigHook(configChanged);
     return nl;
 }
 
@@ -141,7 +192,7 @@ fn tell(group: u32, bytes: []const u8) void {
         const held = lock.acquire();
         defer lock.release(held);
         var it = bound_list;
-        while (it) |n| : (it = n.next) wanted += @intFromBool(n.groups & group != 0);
+        while (it) |n| : (it = n.next) wanted += @intFromBool(n.protocol == ROUTE and n.groups & group != 0);
     }
     var copies: ?*Datagram = null;
     for (0..wanted) |_| {
@@ -157,7 +208,7 @@ fn tell(group: u32, bytes: []const u8) void {
         defer lock.release(held);
         var it = bound_list;
         while (it) |n| : (it = n.next) {
-            if (n.groups & group == 0) continue;
+            if (n.protocol != ROUTE or n.groups & group == 0) continue;
             const d = copies orelse {
                 n.overrun = true; // (no memory for its copy: it missed one)
                 continue;
@@ -181,6 +232,7 @@ fn tell(group: u32, bytes: []const u8) void {
 
 fn free(source: *readiness.Source) void {
     const nl: *Netlink = @fieldParentPtr("source", source);
+    if (nl.filter) |f| heap.allocator.free(f);
     heap.allocator.destroy(nl);
 }
 
@@ -199,6 +251,8 @@ pub fn destroy(nl: *Netlink) void {
         _ = nl.readers.endAll(0);
     }
     freeList(left);
+    if (nl.view) |v| kview.release(v);
+    nl.view = null;
     nl.source.retire(free);
 }
 
@@ -221,9 +275,10 @@ fn unlist(nl: *Netlink) void {
     }
 }
 
-fn taken(port: u32) bool {
+/// Whether a socket of `protocol` has `port` (each family has its ports).
+fn taken(port: u32, protocol: u32) bool {
     var it = bound_list;
-    while (it) |n| : (it = n.next) if (n.port == port) return true;
+    while (it) |n| : (it = n.next) if (n.port == port and n.protocol == protocol) return true;
     return false;
 }
 
@@ -241,7 +296,7 @@ fn listLocked(nl: *Netlink) void {
 fn autobindLocked(nl: *Netlink, pid: u32) void {
     if (nl.port != 0) return;
     var port = pid;
-    while (port == 0 or taken(port)) {
+    while (port == 0 or taken(port, nl.protocol)) {
         port = rover;
         rover -%= 1;
         if (rover < 0x8000_0000) rover = 0xFFFF_F000; // (negative: never a process's)
@@ -259,7 +314,7 @@ pub fn bind(nl: *Netlink, port: u32, groups: u32, pid: u32) Error!void {
     if (nl.port != 0) {
         if (port != 0 and port != nl.port) return error.Invalid;
     } else if (port != 0) {
-        if (taken(port)) return error.InUse;
+        if (taken(port, nl.protocol)) return error.InUse;
         nl.port = port;
         listLocked(nl);
     } else autobindLocked(nl, pid);
@@ -550,6 +605,11 @@ pub const Received = struct {
     /// The datagram's whole length (more than `n`: it did not fit, and
     /// the rest is lost unless only looked at).
     full: usize,
+    /// Who sent it: its port, the group it went to (a mask), and its
+    /// process and users.
+    from: u32 = 0,
+    group: u32 = 0,
+    creds: Creds = .{},
 };
 
 /// The next answer into `buf`: as much as fits; with `peek` it stays.
@@ -566,7 +626,8 @@ pub fn recv(nl: *Netlink, buf: []u8, nonblock: bool, peek: bool) Error!Received 
             return error.NoBuffers;
         }
         if (nl.head) |d| {
-            const n = @min(buf.len, d.bytes.len);
+            const size = @min(d.bytes.len, d.shown);
+            const n = @min(buf.len, size);
             @memcpy(buf[0..n], d.bytes[0..n]);
             if (!peek) {
                 nl.head = d.next;
@@ -575,7 +636,7 @@ pub fn recv(nl: *Netlink, buf: []u8, nonblock: bool, peek: bool) Error!Received 
                 d.next = null;
                 gone = d;
             }
-            return .{ .n = n, .full = d.bytes.len };
+            return .{ .n = n, .full = size, .from = d.from, .group = d.group, .creds = d.creds };
         }
         if (nonblock) return error.Again;
         if (!io.waitKillable(&nl.readers, &lock)) return error.Interrupted;
@@ -598,4 +659,194 @@ pub fn ready(nl: *Netlink) Ready {
     const held = lock.acquire();
     defer lock.release(held);
     return .{ .in = nl.head != null or nl.overrun, .err = nl.overrun };
+}
+
+// Device events and the messages of programs (`NETLINK_KOBJECT_UEVENT`).
+
+/// Where a message goes: the sockets of `protocol` that listen to
+/// `group` (a mask; 0: none), and the one whose port is `port` (0:
+/// none), but the sender's own (`exclude`).
+const Target = struct {
+    protocol: u32,
+    group: u32,
+    port: u32,
+    exclude: ?*Netlink,
+    /// The device the message names (`DEVPATH=`, as `/sys` has it below
+    /// `/sys`), if any.
+    devpath: ?[]const u8,
+};
+
+/// Whether `n` is one `t` names. With the lock.
+fn aimed(n: *const Netlink, t: *const Target) bool {
+    if (n.protocol != t.protocol or n == t.exclude) return false;
+    if (t.group != 0 and n.groups & t.group != 0) return true;
+    return t.port != 0 and n.port == t.port;
+}
+
+/// Whether the opener of `n` sees the device at `devpath` in its `/sys`
+/// (its view shows `/sys` and that directory below it); every socket
+/// sees a message that names no device. With the lock.
+fn sees(n: *const Netlink, devpath: ?[]const u8) bool {
+    const v = n.view orelse return true;
+    const path = devpath orelse return true;
+    var shown_buf: [192]u8 = undefined;
+    var real_buf: [384]u8 = undefined;
+    const shown = std.fmt.bufPrint(&shown_buf, "/sys{s}", .{path}) catch return false;
+    const real = kview.realOf(v, shown, &real_buf) orelse return false;
+    return kview.sees(v, real);
+}
+
+/// How many bytes of `bytes` `n` gets: its filter's answer (0: none of
+/// them), all without a filter. With the lock.
+fn filtered(n: *const Netlink, bytes: []const u8) usize {
+    const f = n.filter orelse return bytes.len;
+    return @min(bytes.len, bpf.run(f, bytes, .network));
+}
+
+/// The device a message names: the value of its `DEVPATH=` (the kernel's
+/// messages and libudev's both carry it among their NUL-ended strings).
+pub fn devpathOf(bytes: []const u8) ?[]const u8 {
+    const key = "DEVPATH=";
+    var it = std.mem.splitScalar(u8, bytes, 0);
+    while (it.next()) |part| {
+        if (std.mem.startsWith(u8, part, key)) return part[key.len..];
+    }
+    return null;
+}
+
+/// `bytes` to every socket `t` names, a copy each, made before the lock
+/// is taken (as many as were named a moment ago: one named since misses
+/// this message, as it would have a moment earlier). A socket with no
+/// room, or none for want of memory, is told it missed one (`ENOBUFS`).
+/// Whether the socket of `t.port` was found.
+fn deliver(t: Target, bytes: []const u8, from: u32, creds: Creds) bool {
+    var wanted: usize = 0;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        var it = bound_list;
+        while (it) |n| : (it = n.next) wanted += @intFromBool(aimed(n, &t));
+    }
+    var copies: ?*Datagram = null;
+    for (0..wanted) |_| {
+        const d = heap.allocator.create(Datagram) catch break;
+        d.* = .{ .bytes = heap.allocator.dupe(u8, bytes) catch {
+            heap.allocator.destroy(d);
+            break;
+        }, .next = copies };
+        copies = d;
+    }
+    var found = false;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        var it = bound_list;
+        while (it) |n| : (it = n.next) {
+            if (!aimed(n, &t)) continue;
+            if (t.port != 0 and n.port == t.port) found = true;
+            if (!sees(n, t.devpath)) continue;
+            const keep = filtered(n, bytes);
+            if (keep == 0) continue;
+            const d = copies orelse {
+                n.overrun = true;
+                _ = n.readers.endAll(0);
+                n.source.changed();
+                continue;
+            };
+            if (n.queued + d.bytes.len > QUEUE_MAX) {
+                n.overrun = true;
+            } else {
+                copies = d.next;
+                d.* = .{
+                    .bytes = d.bytes,
+                    .shown = keep,
+                    .from = from,
+                    // (Told as the one group it was sent to; to a port, none.)
+                    .group = if (t.group != 0 and n.groups & t.group != 0) t.group else 0,
+                    .creds = creds,
+                };
+                if (n.tail) |last| last.next = d else n.head = d;
+                n.tail = d;
+                n.queued += d.bytes.len;
+            }
+            _ = n.readers.endAll(0);
+            _ = n.in_version.fetchAdd(1, .monotonic);
+            n.source.changed();
+        }
+    }
+    freeList(copies);
+    return found;
+}
+
+/// The kernel's group of device events, and udev's (libudev's monitors).
+pub const GROUP_KERNEL: u32 = 1;
+pub const GROUP_UDEV: u32 = 2;
+
+/// A device event of the kernel's (`uevent.zig` made it) to the sockets
+/// that listen to group 1: from port 0, process 0, user and group 0.
+/// From a thread, with no lock held.
+pub fn kernelEvent(bytes: []const u8) void {
+    _ = deliver(.{
+        .protocol = KOBJECT_UEVENT,
+        .group = GROUP_KERNEL,
+        .port = 0,
+        .exclude = null,
+        .devpath = devpathOf(bytes),
+    }, bytes, 0, .{});
+}
+
+/// A program's message on a socket of device events, to `to_groups`'s
+/// lowest group (Linux sends to that one only) and to the port
+/// `to_port`, from `creds` (the sender's process, real user and group),
+/// which `admin` says may send at all (`CAP_NET_ADMIN`; `NotPermitted`
+/// without). A message to the kernel's port (0) is refused after the
+/// group has it (`Refused`, as Linux's kernel socket of this family takes
+/// nothing), as is one to a port nobody has.
+pub fn sendUevent(nl: *Netlink, bytes: []const u8, to_port: u32, to_groups: u32, creds: Creds, admin: bool, pid: u32) Error!void {
+    if (to_port == 0 and to_groups == 0) return error.Refused;
+    if (!admin) return error.NotPermitted;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        autobindLocked(nl, pid);
+    }
+    const group: u32 = if (to_groups == 0) 0 else @as(u32, 1) << @intCast(@ctz(to_groups));
+    const found = deliver(.{
+        .protocol = KOBJECT_UEVENT,
+        .group = group,
+        .port = to_port,
+        .exclude = nl,
+        .devpath = devpathOf(bytes),
+    }, bytes, nl.port, creds);
+    if (to_port == 0 or !found) return error.Refused;
+}
+
+/// `SO_ATTACH_FILTER`: `prog` (the heap's, checked by the caller) chooses
+/// what `nl` gets from now on, in place of the one it had. `Invalid`
+/// (`EPERM` to the caller) while a filter is locked; then `prog` is the
+/// caller's still.
+pub fn attachFilter(nl: *Netlink, prog: []bpf.Insn) Error!void {
+    var old: ?[]bpf.Insn = null;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        if (nl.filter_locked) return error.NotPermitted;
+        old = nl.filter;
+        nl.filter = prog;
+    }
+    if (old) |f| heap.allocator.free(f);
+}
+
+/// `SO_DETACH_FILTER`: no filter (`Invalid` if it had none: `ENOENT`;
+/// `NotPermitted` while locked).
+pub fn detachFilter(nl: *Netlink) Error!void {
+    var old: ?[]bpf.Insn = null;
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        if (nl.filter_locked) return error.NotPermitted;
+        old = nl.filter orelse return error.Invalid;
+        nl.filter = null;
+    }
+    heap.allocator.free(old.?);
 }

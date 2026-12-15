@@ -3482,7 +3482,7 @@ pub fn networkLinkChange() u32 {
     // NetworkChange opens): told when the link goes down, and when it is
     // up again.
     const knetlink = kernel_root.kernel.netlink;
-    const listener = knetlink.create(false) catch return 28;
+    const listener = knetlink.create(false, knetlink.ROUTE, null) catch return 28;
     defer knetlink.destroy(listener);
     knetlink.bind(listener, 0, 0x1, 1) catch return 29;
     stack.tcpWrite(cn, "link-cycle 1000\n", 5000) catch return 6;

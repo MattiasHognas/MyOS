@@ -1555,6 +1555,19 @@ fn sharedFutexes() TestError!void {
     try expectFootprint(memory);
 }
 
+/// `PR_SET_PDEATHSIG` from ring 3: a child gets the signal it asked for
+/// when its parent ends, not inherited, cleared by a change of identity;
+/// two copies at once; nothing left behind.
+fn parentDeathSignal() TestError!void {
+    _ = helpers.runProgram("/test/pdeathsig"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/pdeathsig") orelse return error.Failed;
+    if (code != 0) report("/test/pdeathsig failed check", code);
+    try check(code == 0);
+    try check(helpers.runPair("/test/pdeathsig"));
+    try expectFootprint(memory);
+}
+
 /// `PR_SET_CHILD_SUBREAPER` from ring 3: what a process leaves when it
 /// ends is adopted by the nearest ancestor that asked, the one passed
 /// over stops counting it; two copies at once; nothing left behind.
@@ -1628,6 +1641,30 @@ fn peerCredentials() TestError!void {
     if (code != 0) report("/test/peercreds failed check", code);
     try check(code == 0);
     try check(helpers.runPair("/test/peercreds"));
+    try expectFootprint(memory);
+}
+
+/// Unix-domain `SOCK_SEQPACKET` sockets from ring 3 (`unix.zig`); nothing
+/// left behind.
+fn seqpacketProgram() TestError!void {
+    _ = helpers.runProgram("/test/seqpacket"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/seqpacket") orelse return error.Failed;
+    if (code != 0) report("/test/seqpacket failed check", code);
+    try check(code == 0);
+    try expectFootprint(memory);
+}
+
+/// Device events from ring 3 (`netlink.zig`, `uevent.zig`): the kernel's
+/// for writes to the card's `uevent` file, programs' to group 2 and to a
+/// port, who may send, filters, views. One copy: the kernel's events go
+/// to every listener. Nothing left behind.
+fn ueventProgram() TestError!void {
+    _ = helpers.runProgram("/test/uevent"); // warm up: the heap may grow
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/uevent") orelse return error.Failed;
+    if (code != 0) report("/test/uevent failed check", code);
+    try check(code == 0);
     try expectFootprint(memory);
 }
 
@@ -6054,6 +6091,8 @@ fn runCases() noreturn {
         .{ .name = "users and groups: dropped as a server does, reported, owners of what they make, chown's rules (ring 3)", .func = identities },
         .{ .name = "credentials as Linux's: every way back to user 0 refused, filesystem IDs, each thread's own, who may signal whom, 65536 groups (ring 3)", .func = credentials },
         .{ .name = "who is at the other end of a Unix-domain socket: SO_PEERCRED and SO_PEERGROUPS both ways, SO_PASSCRED, SCM_CREDENTIALS said and refused, streams cut where the sender changes (ring 3)", .func = peerCredentials },
+        .{ .name = "Unix-domain SOCK_SEQPACKET: messages kept apart, cut with MSG_TRUNC, of no bytes, a listener, SO_PASSCRED (ring 3)", .func = seqpacketProgram },
+        .{ .name = "device events: the kernel's for uevent writes, programs' to group 2 and to a port, credentials, who may send, BPF filters, views (ring 3)", .func = ueventProgram },
         .{ .name = "capabilities as Linux's: capget and capset, KEEPCAPS, the bounding and ambient sets, no_new_privs, the secure bits, privileges by capability (ring 3)", .func = capabilities },
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
         .{ .name = "profiles applied at execve: a person's default, a program's files and network whoever starts it, the network taken away, a person's keys neither read nor sent, a script's profile, a running program keeping its, who loads, the loader leaving out a wrong file (ring 3)", .func = profilesProgram },
@@ -6071,6 +6110,7 @@ fn runCases() noreturn {
         .{ .name = "inotify: a directory's and a file's watches, renames with a cookie, a read that waits (ring 3)", .func = fileWatches },
         .{ .name = "futexes shared between processes, robust mutexes whose owner dies (ring 3)", .func = sharedFutexes },
         .{ .name = "PR_SET_CHILD_SUBREAPER: an orphan adopted by the nearest ancestor that asked, not counted by the one passed over (ring 3)", .func = childSubreaper },
+        .{ .name = "PR_SET_PDEATHSIG: the signal a child asked for when its parent ends, not inherited, cleared by a change of identity (ring 3)", .func = parentDeathSignal },
         .{ .name = "2 MiB pages: given, split, copied, moved (ring 3)", .func = hugePages },
         .{ .name = "execve: arguments, descriptors, signal actions, scripts, threads (ring 3)", .func = execProgram, .fxsave = true },
         .{ .name = "clocks: TSC, kvmclock or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks, .fxsave = true },

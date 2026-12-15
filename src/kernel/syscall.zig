@@ -12,6 +12,8 @@ const ktimerfd = @import("timerfd.zig");
 const kshm = @import("shm.zig");
 const ksocket = @import("socket.zig");
 const kunix = @import("unix.zig");
+const kbpf = @import("bpf.zig");
+const kuevent = @import("uevent.zig");
 const scm_creds = @import("scm_creds.zig");
 const knetlink = @import("netlink.zig");
 const blk_device = @import("block/device.zig");
@@ -2842,6 +2844,30 @@ fn writeComm(pid: u64, tid: u64, ptr: u64, count: u64) u64 {
     return if (proc.setThreadName(p, tid, name)) count else err(.SRCH);
 }
 
+/// A write to a device's `uevent` file in `/sys` (the generated file
+/// `file` of argument `arg`): the event it asks for (`add`, `change`,
+/// `remove`..., with a UUID and arguments) sent as the kernel's
+/// (`uevent.written`), with the device's `uevent` lines as they are now.
+/// `EINVAL` for a text that asks for none; the whole count otherwise, as
+/// Linux's `uevent_store`.
+fn writeUevent(file: u8, arg: u8, ptr: u64, count: u64) u64 {
+    const f = std.enums.fromInt(procfs.File, file) orelse return err(.INVAL);
+    var path_buf: [96]u8 = undefined;
+    const dev = procfs.ueventDevice(f, arg, &path_buf) orelse return err(.INVAL);
+    if (count > kuevent.core.BUFFER_SIZE) return err(.INVAL);
+    const text = heap.allocator.alloc(u8, @intCast(count)) catch return err(.NOMEM);
+    defer heap.allocator.free(text);
+    uaccess.copyFromUser(text, ptr) catch return err(.FAULT);
+    const p = thread.current().process orelse return err(.INVAL);
+    const lines = procfs.generateArg(f, p, arg) catch return err(.NOMEM);
+    defer heap.allocator.free(lines);
+    kuevent.written(text, dev.devpath, dev.subsystem, lines) catch |e| return switch (e) {
+        error.Invalid => err(.INVAL),
+        error.OutOfMemory, error.NoRoom => err(.NOMEM),
+    };
+    return count;
+}
+
 fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
     if (lacks(fd, "write")) return err(.BADF);
     {
@@ -2861,6 +2887,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .file => {
                 if (!of.writable) return err(.BADF);
                 if (of.comm_target) |t| return writeComm(t.pid, t.tid, ptr, count);
+                if (of.uevent_target) |t| return writeUevent(t.file, t.arg, ptr, count);
                 return fileWrite(of, ptr, @min(count, abi.MAX_RW_COUNT), null);
             },
             .eventfd => return eventFdWrite(of, ptr, count),
@@ -3295,8 +3322,8 @@ fn backgroundStopsOn(sig: u32) ?u64 {
 /// bounding set (`PR_CAPBSET_READ`, `PR_CAPBSET_DROP`), the secure bits
 /// (`PR_GET_SECUREBITS`, `PR_SET_SECUREBITS`, `PR_GET_KEEPCAPS`,
 /// `PR_SET_KEEPCAPS`), the ambient set (`PR_CAP_AMBIENT`) and
-/// `PR_SET_NO_NEW_PRIVS` with `PR_GET_NO_NEW_PRIVS`; `PR_GET_PDEATHSIG`
-/// (none); `PR_SET_CHILD_SUBREAPER` and `PR_GET_CHILD_SUBREAPER`. Other
+/// `PR_SET_NO_NEW_PRIVS` with `PR_GET_NO_NEW_PRIVS`; `PR_SET_PDEATHSIG`
+/// and `PR_GET_PDEATHSIG`; `PR_SET_CHILD_SUBREAPER` and `PR_GET_CHILD_SUBREAPER`. Other
 /// options are not offered (`EINVAL`): runtimes try a few (naming their
 /// mappings, for one) and go on.
 fn sysPrctl(option: u64, arg: u64, arg3: u64, arg4: u64, arg5: u64) u64 {
@@ -3341,9 +3368,14 @@ fn sysPrctl(option: u64, arg: u64, arg3: u64, arg4: u64, arg5: u64) u64 {
             return 0;
         },
         PR.GET_TIMERSLACK => return @atomicLoad(u64, &me.timer_slack_ns, .monotonic),
-        // The parent-death signal: none, as `PR_SET_PDEATHSIG` is not
-        // offered yet; `setpriv --dump` asks.
-        PR.GET_PDEATHSIG => return if (toUser(arg, @as(i32, 0))) 0 else err(.FAULT),
+        // The signal the process gets when its parent ends
+        // (`proc.reparentChildren`); udev's workers and pagers ask for one.
+        PR.SET_PDEATHSIG => {
+            if (arg > abi.NSIG) return err(.INVAL);
+            proc.setPdeathSignal(p, @intCast(arg));
+            return 0;
+        },
+        PR.GET_PDEATHSIG => return if (toUser(arg, @as(i32, proc.pdeathSignal(p)))) 0 else err(.FAULT),
         // Whether it adopts what its descendants leave when they end
         // (`proc.reparentChildren`).
         PR.SET_CHILD_SUBREAPER => {
@@ -4860,7 +4892,14 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
     // A thread's name can be written (`pthread_setname_np` does it so):
     // the caller's own threads only.
     const comm_file = g.file == .comm or g.file == .task_comm;
-    if (access != abi.O.RDONLY) {
+    const uevent_file = isUeventFile(g.file, g.arg);
+    if (access != abi.O.RDONLY and uevent_file) {
+        // A device's `uevent` file: a write sends an event.
+        if (vfs.mountFlagsAt(path).read_only) return err(.ROFS);
+        opened.uevent_target = .{ .file = @intCast(@backingInt(g.file)), .arg = g.arg };
+        opened.writable = true;
+        opened.readable = access == abi.O.RDWR;
+    } else if (access != abi.O.RDONLY) {
         if (!comm_file) return err(.ROFS);
         if (g.pid != 0 and g.pid != p.pid) return err(.ACCES);
         if (vfs.mountFlagsAtRaw(path).read_only) return err(.ROFS);
@@ -4881,6 +4920,14 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
     opened.node = open_file.memoryNode(text, if (g.ino != 0) g.ino else pathIno(path, ""));
     opened.node.dev = if (g.dev != 0) g.dev else vfs.devAt(path);
     return null;
+}
+
+/// Whether the generated file `file` of argument `arg` is a device's
+/// `uevent` file. Not inlined: its buffer would be in `openGenerated`'s
+/// frame, on one of the deepest paths.
+noinline fn isUeventFile(file: procfs.File, arg: u8) bool {
+    var path_buf: [96]u8 = undefined;
+    return procfs.ueventDevice(file, arg, &path_buf) != null;
 }
 
 /// `openGenerated`'s permission, for the caller `p`, of the text `g` at
@@ -8309,10 +8356,11 @@ fn sockaddrToUser(name: ksocket.Name, ptr: u64, len_ptr: u64) bool {
 
 // The Unix domain: its addresses are paths and names, not numbers.
 
-fn unixKind(kind: u64) ?kunix.Kind {
+fn unixKind(kind: u64) ?kunix.Type {
     return switch (kind & abi.SOCK.TYPE_MASK) {
         abi.SOCK.STREAM => .stream,
         abi.SOCK.DGRAM => .dgram,
+        abi.SOCK.SEQPACKET => .seqpacket,
         else => null,
     };
 }
@@ -8507,9 +8555,10 @@ fn unixRecvFrom(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64,
     return if (flags & abi.MSG.TRUNC != 0) full else n;
 }
 
-// Netlink (`netlink.zig`): route netlink, whose peer is the kernel.
+// Netlink (`netlink.zig`): route netlink, whose peer is the kernel, and
+// device events, between the kernel and programs and among programs.
 // Its addresses are `struct sockaddr_nl` (a port and groups); every
-// message is a datagram, answered at once.
+// message is a datagram.
 
 /// Whether the calling process may change the network as far as Linux's
 /// rule goes: the calling thread has `CAP_NET_ADMIN`. A kernel thread
@@ -8525,13 +8574,14 @@ fn netlinkWho() knetlink.Who {
     return .{ .admin = netAdmin(), .grant = @atomicLoad(?*knetgrant.Grant, &p.net, .acquire), .pid = @intCast(p.pid) };
 }
 
-/// `socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM, NETLINK_ROUTE)`; the
-/// socket remembers whether its opener could change the network.
+/// `socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM, NETLINK_ROUTE or
+/// NETLINK_KOBJECT_UEVENT)`; the socket remembers whether its opener
+/// could change the network, and the opener's view.
 fn netlinkSocket(kind: u64, protocol: u64) u64 {
     const t = kind & abi.SOCK.TYPE_MASK;
     if (t != abi.SOCK.RAW and t != abi.SOCK.DGRAM) return err(.SOCKTNOSUPPORT);
-    if (protocol != abi.NETLINK.ROUTE) return err(.PROTONOSUPPORT);
-    const n = knetlink.create(netAdmin()) catch return err(.NOMEM);
+    if (protocol != abi.NETLINK.ROUTE and protocol != abi.NETLINK.KOBJECT_UEVENT) return err(.PROTONOSUPPORT);
+    const n = knetlink.create(netAdmin(), @intCast(protocol), viewNow()) catch return err(.NOMEM);
     n.raw = t == abi.SOCK.RAW;
     const sock = ksocket.wrapNetlink(n) catch return err(.NOMEM);
     return installSocket(sock, kind & abi.SOCK.NONBLOCK != 0, kind & abi.SOCK.CLOEXEC != 0);
@@ -8565,6 +8615,8 @@ fn netlinkError(e: knetlink.Error) u64 {
         error.NoBuffers => .NOBUFS,
         error.InUse => .ADDRINUSE,
         error.Invalid => .INVAL,
+        error.Refused => .CONNREFUSED,
+        error.NotPermitted => .PERM,
     });
 }
 
@@ -8616,7 +8668,8 @@ fn netlinkSend(n: *knetlink.Netlink, ptr: u64, count: u64, iov: ?abi.MsgHdr, add
         to_port = names.peer_port;
         to_groups = names.peer_groups;
     }
-    if (to_port != 0 or to_groups != 0) return if (netAdmin()) err(.CONNREFUSED) else err(.PERM);
+    const uevent = n.protocol == knetlink.KOBJECT_UEVENT;
+    if (!uevent and (to_port != 0 or to_groups != 0)) return if (netAdmin()) err(.CONNREFUSED) else err(.PERM);
     var total: u64 = count;
     if (iov) |msg| {
         total = 0;
@@ -8640,6 +8693,12 @@ fn netlinkSend(n: *knetlink.Netlink, ptr: u64, count: u64, iov: ?abi.MsgHdr, add
     } else {
         uaccess.copyFromUser(data[0..@intCast(total)], ptr) catch return err(.FAULT);
     }
+    if (uevent) {
+        const who = netlinkWho();
+        const c = kunix.Creds.now();
+        knetlink.sendUevent(n, data[0..@intCast(total)], to_port, to_groups, .{ .pid = c.pid, .uid = c.uid, .gid = c.gid }, who.admin, who.pid) catch |e| return netlinkError(e);
+        return total;
+    }
     knetlink.send(n, data[0..@intCast(total)], netlinkWho()) catch |e| return netlinkError(e);
     return total;
 }
@@ -8648,8 +8707,9 @@ fn netlinkSend(n: *knetlink.Netlink, ptr: u64, count: u64, iov: ?abi.MsgHdr, add
 /// pieces of `iov`, or at `ptr`); as Linux's `netlink_recvmsg`, the rest
 /// of a datagram that does not fit is lost (`MSG_TRUNC` in `msg_flags`;
 /// with the flag `MSG_TRUNC` the datagram's whole length is the answer).
-/// The sender's address (the kernel's) stored at `addr`.
-fn netlinkRecv(of: *OpenFile, n: *knetlink.Netlink, ptr: u64, count: u64, iov: ?abi.MsgHdr, flags: u64, addr: u64, len_ptr: u64, msg_flags: ?*i32) u64 {
+/// The sender's address (its port and the group it went to) stored at
+/// `addr`; who sent it in `creds`, if asked.
+fn netlinkRecv(of: *OpenFile, n: *knetlink.Netlink, ptr: u64, count: u64, iov: ?abi.MsgHdr, flags: u64, addr: u64, len_ptr: u64, msg_flags: ?*i32, creds: ?*knetlink.Creds) u64 {
     var room: u64 = count;
     if (iov) |msg| {
         room = 0;
@@ -8675,21 +8735,31 @@ fn netlinkRecv(of: *OpenFile, n: *knetlink.Netlink, ptr: u64, count: u64, iov: ?
             at += part;
         }
     } else uaccess.copyToUser(ptr, data[0..got.n]) catch return err(.FAULT);
-    if (!netlinkNameToUser(0, 0, addr, len_ptr)) return err(.FAULT);
+    if (!netlinkNameToUser(got.from, got.group, addr, len_ptr)) return err(.FAULT);
+    if (creds) |c| c.* = got.creds;
     if (msg_flags) |f| {
         if (got.full > got.n) f.* |= abi.MSG.TRUNC;
     }
     return if (flags & abi.MSG.TRUNC != 0) got.full else got.n;
 }
 
-/// `recvmsg` on a netlink socket: the answer into the message's pieces,
-/// the kernel's address, no control messages, the flags.
+/// `recvmsg` on a netlink socket: the message into the message's pieces,
+/// the sender's address, who sent it (`SCM_CREDENTIALS`) with
+/// `SO_PASSCRED`, the flags.
 fn netlinkRecvMsg(of: *OpenFile, n: *knetlink.Netlink, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
     if (msg.iov_len > abi.IOV_MAX) return err(.MSGSIZE);
     var msg_flags: i32 = 0;
-    const got = netlinkRecv(of, n, 0, 0, msg, flags, msg.name, msg_ptr + @offsetOf(abi.MsgHdr, "name_len"), &msg_flags);
+    var creds: knetlink.Creds = .{};
+    const got = netlinkRecv(of, n, 0, 0, msg, flags, msg.name, msg_ptr + @offsetOf(abi.MsgHdr, "name_len"), &msg_flags, &creds);
     if (got > abi.MAX_RW_COUNT) return got; // an error
-    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "control_len"), @as(u64, 0))) return err(.FAULT);
+    var control_len: u64 = 0;
+    if (n.passcred) {
+        const told: abi.Ucred = .{ .pid = @intCast(creds.pid), .uid = creds.uid, .gid = creds.gid };
+        const put = putCmsg(msg.control, msg.control_len, abi.SOL.SOCKET, abi.SCM.CREDENTIALS, std.mem.asBytes(&told)) orelse return err(.FAULT);
+        control_len = put.len;
+        if (put.truncated) msg_flags |= abi.MSG.CTRUNC;
+    }
+    if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "control_len"), control_len)) return err(.FAULT);
     if (!toUser(msg_ptr + @offsetOf(abi.MsgHdr, "flags"), msg_flags)) return err(.FAULT);
     return got;
 }
@@ -8698,7 +8768,21 @@ fn netlinkRecvMsg(of: *OpenFile, n: *knetlink.Netlink, msg_ptr: u64, msg: abi.Ms
 /// (kept by nobody: the queue has one size).
 fn netlinkSetOpt(n: *knetlink.Netlink, level: u64, name: u64, value: u32) u64 {
     if (level == abi.SOL.SOCKET) return switch (name) {
-        abi.SO.SNDBUF, abi.SO.RCVBUF, abi.SO.PASSCRED => 0,
+        abi.SO.SNDBUF, abi.SO.RCVBUF => 0,
+        // Past the limits: for `CAP_NET_ADMIN` only, as on Linux.
+        abi.SO.SNDBUFFORCE, abi.SO.RCVBUFFORCE => if (netAdmin()) 0 else err(.PERM),
+        abi.SO.PASSCRED => blk: {
+            n.passcred = value != 0;
+            break :blk 0;
+        },
+        abi.SO.LOCK_FILTER => blk: {
+            if (value != 0) n.filter_locked = true else if (n.filter_locked) break :blk err(.PERM);
+            break :blk 0;
+        },
+        abi.SO.DETACH_FILTER => blk: {
+            knetlink.detachFilter(n) catch |e| break :blk if (e == error.Invalid) err(.NOENT) else netlinkError(e);
+            break :blk 0;
+        },
         else => err(.NOPROTOOPT),
     };
     if (level != abi.SOL.NETLINK) return err(.NOPROTOOPT);
@@ -8719,7 +8803,9 @@ fn netlinkGetOpt(n: *knetlink.Netlink, level: u64, name: u64) ?u32 {
     if (level == abi.SOL.SOCKET) return switch (name) {
         abi.SO.TYPE => if (n.raw) abi.SOCK.RAW else abi.SOCK.DGRAM,
         abi.SO.DOMAIN => abi.AF.NETLINK,
-        abi.SO.PROTOCOL => abi.NETLINK.ROUTE,
+        abi.SO.PROTOCOL => n.protocol,
+        abi.SO.PASSCRED => @intFromBool(n.passcred),
+        abi.SO.LOCK_FILTER => @intFromBool(n.filter_locked),
         abi.SO.ERROR, abi.SO.ACCEPTCONN => 0,
         abi.SO.SNDBUF, abi.SO.RCVBUF => knetlink.QUEUE_MAX,
         else => null,
@@ -8732,6 +8818,26 @@ fn netlinkGetOpt(n: *knetlink.Netlink, level: u64, name: u64) ?u32 {
         abi.NETLINK.NO_ENOBUFS => @intFromBool(n.no_enobufs),
         else => null,
     };
+}
+
+/// `SO_ATTACH_FILTER` on a netlink socket: the classic BPF program of the
+/// `struct sock_fprog` at `ptr` (`len` its size), checked as Linux checks
+/// it (`bpf.check`: `EINVAL`), chooses what the socket gets from now on.
+/// `EPERM` while a filter is locked (`SO_LOCK_FILTER`).
+fn netlinkAttachFilter(n: *knetlink.Netlink, ptr: u64, len: u64) u64 {
+    if (len < @sizeOf(abi.SockFprog)) return err(.INVAL);
+    const f = fromUser(abi.SockFprog, ptr) orelse return err(.FAULT);
+    if (f.len == 0 or f.len > knetlink.FILTER_MAX) return err(.INVAL);
+    const prog = heap.allocator.alloc(kbpf.Insn, f.len) catch return err(.NOMEM);
+    var kept = false;
+    defer if (!kept) heap.allocator.free(prog);
+    uaccess.copyFromUser(std.mem.sliceAsBytes(prog), f.filter) catch return err(.FAULT);
+    const masks = heap.allocator.alloc(u16, f.len) catch return err(.NOMEM);
+    defer heap.allocator.free(masks);
+    kbpf.check(prog, masks) catch return err(.INVAL);
+    knetlink.attachFilter(n, prog) catch |e| return netlinkError(e);
+    kept = true;
+    return 0;
 }
 
 /// `socketpair(domain, type, protocol, fds)`: two sockets of the Unix
@@ -8995,12 +9101,31 @@ fn sendMsgOn(of: *OpenFile, msg: abi.MsgHdr, flags: u64) u64 {
 
 /// `write` and `send` on a socket. `EPIPE` (and `SIGPIPE`, unless
 /// `MSG_NOSIGNAL`) once nothing more can be sent.
+/// A write to a `SOCK_SEQPACKET` socket: one message, whole (of no bytes
+/// too), or `EMSGSIZE` past what its peer can hold.
+fn seqpacketSend(of: *OpenFile, u: *kunix.Unix, ptr: u64, count: u64, flags: u64) u64 {
+    if (count > kunix.STREAM_BUFFER) return err(.MSGSIZE);
+    const data = heap.allocator.alloc(u8, @intCast(@max(count, 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    const whole = data[0..@intCast(count)];
+    uaccess.copyFromUser(whole, ptr) catch return err(.FAULT);
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    return kunix.send(u, whole, nonblock) catch |e| {
+        if (e == error.Broken and flags & abi.MSG.NOSIGNAL == 0) {
+            const me = thread.current();
+            _ = proc.withThread(me.process.?, me.id, signal.sendThreadLocked, 13);
+        }
+        return err(ksocket.unixError(e));
+    };
+}
+
 fn socketSendNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     if (of.socket.netlink) |n| return netlinkSend(n, ptr, count, null, 0, 0);
     if (ksocket.isDatagram(of.socket)) return datagramSend(of, ptr, count, null);
     // A datagram of the Unix domain goes whole, or not at all.
     if (of.socket.unix) |u| {
         if (u.kind == .dgram and count > kunix.DGRAM_MAX) return err(.MSGSIZE);
+        if (u.seqpacket) return seqpacketSend(of, u, ptr, count, flags);
     }
     const len = @min(count, abi.MAX_RW_COUNT);
     if (!user_range.valid(ptr, len)) return err(.FAULT);
@@ -9030,15 +9155,31 @@ fn socketSendNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     return done;
 }
 
+/// `read` and `recv` on a `SOCK_SEQPACKET` socket: the next message, up
+/// to `len` bytes of it, the rest lost; with `MSG_TRUNC` its whole length
+/// is the answer, as on Linux.
+fn seqpacketRecv(of: *OpenFile, u: *kunix.Unix, ptr: u64, len: u64, flags: u64) u64 {
+    if (!user_range.valid(ptr, len)) return err(.FAULT);
+    const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
+    const peek = flags & abi.MSG.PEEK != 0;
+    const data = heap.allocator.alloc(u8, @intCast(@max(@min(len, kunix.STREAM_BUFFER), 1))) catch return err(.NOMEM);
+    defer heap.allocator.free(data);
+    var full: usize = 0;
+    const n = kunix.recvMessage(u, data[0..@intCast(@min(len, data.len))], nonblock, peek, &full) catch |e| return err(ksocket.unixError(e));
+    uaccess.copyToUser(ptr, data[0..n]) catch return err(.FAULT);
+    return if (flags & abi.MSG.TRUNC != 0) full else n;
+}
+
 /// `read` and `recv` on a socket: what has come, up to `count` bytes.
 /// `MSG_TRUNC`: of a datagram, its whole length is the answer; of a TCP
 /// stream, the bytes are taken and not stored (the buffer is not looked
 /// at), as on Linux. A stream of the Unix domain reads them, as Linux's.
 fn socketRecvNow(of: *OpenFile, ptr: u64, count: u64, flags: u64) u64 {
     const len = @min(count, abi.MAX_RW_COUNT);
-    if (of.socket.netlink) |n| return netlinkRecv(of, n, ptr, len, null, flags, 0, 0, null);
+    if (of.socket.netlink) |n| return netlinkRecv(of, n, ptr, len, null, flags, 0, 0, null, null);
     if (of.socket.unix) |u| {
         if (u.kind == .dgram) return unixRecvFrom(of, u, ptr, count, flags, 0, 0);
+        if (u.seqpacket) return seqpacketRecv(of, u, ptr, len, flags);
     }
     const nonblock = nonblocking(of) or flags & abi.MSG.DONTWAIT != 0;
     const peek = flags & abi.MSG.PEEK != 0;
@@ -9163,7 +9304,7 @@ fn sysRecvFrom(fd: u64, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u6
 
 /// `recvfrom` on the socket `of`.
 fn recvOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr: u64) u64 {
-    if (of.socket.netlink) |n| return netlinkRecv(of, n, ptr, @min(count, abi.MAX_RW_COUNT), null, flags, addr, len_ptr, null);
+    if (of.socket.netlink) |n| return netlinkRecv(of, n, ptr, @min(count, abi.MAX_RW_COUNT), null, flags, addr, len_ptr, null, null);
     if (of.socket.unix) |u| {
         if (u.kind == .dgram) return unixRecvFrom(of, u, ptr, count, flags, addr, len_ptr);
         return socketRecv(of, ptr, count, flags);
@@ -9189,7 +9330,7 @@ fn recvOnNow(of: *OpenFile, ptr: u64, count: u64, flags: u64, addr: u64, len_ptr
 /// domain): a message is one datagram, whole.
 fn sendsDatagrams(of: *OpenFile) bool {
     if (of.socket.netlink != null) return true;
-    if (of.socket.unix) |u| return u.kind == .dgram;
+    if (of.socket.unix) |u| return u.kind == .dgram or u.seqpacket;
     return ksocket.isDatagram(of.socket);
 }
 
@@ -9423,7 +9564,7 @@ fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
             got = (if (u.kind == .dgram)
                 kunix.recvFromWith(u, into, &from, nonblock, peek, &parcel, &full, &creds)
             else
-                kunix.recvWith(u, into, nonblock, peek, &parcel, &creds)) catch |e| return err(ksocket.unixError(e));
+                kunix.recvWith(u, into, nonblock, peek, &parcel, &creds, &full)) catch |e| return err(ksocket.unixError(e));
             // Who sent it (`SO_PASSCRED`), first, as Linux puts it; a
             // message without is told as process 0 of user and group
             // 65534 (Linux's `overflowuid`).
@@ -9453,7 +9594,10 @@ fn recvMsgOnNow(of: *OpenFile, msg_ptr: u64, msg: abi.MsgHdr, flags: u64) u64 {
                 n = if (flags & abi.MSG.TRUNC != 0) full else got;
             } else {
                 if (msg.name != 0 and !toUser(name_len_ptr, @as(u32, 0))) return err(.FAULT);
-                n = got;
+                // (A `SOCK_SEQPACKET` message that did not fit, as a
+                // datagram's.)
+                if (u.seqpacket and full > got) msg_flags |= abi.MSG.TRUNC;
+                n = if (u.seqpacket and flags & abi.MSG.TRUNC != 0) full else got;
             }
         } else if (ksocket.isDatagram(of.socket)) {
             var from: ksocket.Name = .{ .addr = 0, .port = 0 };
@@ -9858,6 +10002,9 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
         },
         else => {},
     };
+    if (of.socket.netlink) |n| {
+        if (level == abi.SOL.SOCKET and name == abi.SO.ATTACH_FILTER) return netlinkAttachFilter(n, value_ptr, len);
+    }
     if (len < 4) return err(.INVAL);
     const value = fromUser(u32, value_ptr) orelse return err(.FAULT);
     if (of.socket.netlink) |n| return netlinkSetOpt(n, level, name, value);
@@ -9981,7 +10128,7 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
         const answer: u32 = switch (name) {
             abi.SO.PASSCRED => @intFromBool(kunix.passCred(u)),
             abi.SO.ERROR => ksocket.takeError(of.socket), // the peer closed with bytes unread: ECONNRESET, once
-            abi.SO.TYPE => if (u.kind == .stream) abi.SOCK.STREAM else abi.SOCK.DGRAM,
+            abi.SO.TYPE => if (u.seqpacket) abi.SOCK.SEQPACKET else if (u.kind == .stream) abi.SOCK.STREAM else abi.SOCK.DGRAM,
             abi.SO.DOMAIN => abi.AF.UNIX,
             abi.SO.PROTOCOL => 0,
             abi.SO.ACCEPTCONN => @intFromBool(kunix.isListening(u)),

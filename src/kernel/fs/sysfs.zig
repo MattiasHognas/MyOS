@@ -19,7 +19,9 @@
 //! opened (`Fs.generated`), from the handles `what` gives
 //! (`procfs_core.fixedHandle`, which are their inode numbers too).
 //! Nothing of them is kept in the cache of names (`Fs.uncached`): the
-//! files of the disks come and go, and input devices are added. Read-only.
+//! files of the disks come and go, and input devices are added.
+//! Read-only, but for a device's `uevent` file, whose write sends the
+//! device's event (`syscall.zig`'s `writeUevent`, `uevent.zig`).
 //!
 //! A directory's handle is made from its path, which no directory leaves,
 //! so it lasts (`Fs.dirs_last`), and a name is found in the directory by
@@ -288,7 +290,8 @@ fn isDir(ctx: *anyopaque, path: []const u8) bool {
 }
 
 /// Directories 0555, files 0444 and links 0777, root's, numbered by
-/// their handles.
+/// their handles; a device's `uevent` file 0644, as Linux's (root writes
+/// it to have the device's event sent again).
 fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     const i = instanceOf(ctx);
     var buf: [160]u8 = undefined;
@@ -318,7 +321,9 @@ fn metaFull(i: *const Instance, full: []const u8, out: *vfs.Meta) bool {
             out.nlink = 2;
         },
         .symlink => out.mode = 0o777,
-        .file => {},
+        .file => if (begins(full[full.len -| "/uevent".len..], "/uevent")) {
+            out.mode = 0o644;
+        },
         else => return false,
     }
     return true;

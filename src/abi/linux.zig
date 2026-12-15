@@ -704,6 +704,7 @@ pub const STDERR = 2;
 
 /// `prctl` options MyOS offers.
 pub const PR = struct {
+    pub const SET_PDEATHSIG = 1;
     pub const GET_PDEATHSIG = 2;
     pub const GET_DUMPABLE = 3;
     pub const SET_DUMPABLE = 4;
@@ -1614,6 +1615,7 @@ pub const SOCK = struct {
     pub const STREAM = 1;
     pub const DGRAM = 2;
     pub const RAW = 3;
+    pub const SEQPACKET = 5;
     pub const TYPE_MASK = 0xF;
     pub const NONBLOCK = 0o4000;
     pub const CLOEXEC = 0o2000000;
@@ -1643,10 +1645,12 @@ pub const SOL = struct {
     pub const NETLINK = 270;
 };
 
-/// Netlink: the one protocol there is (`socket`'s third argument), and
-/// the options of `SOL.NETLINK`.
+/// Netlink: its protocols (`socket`'s third argument), and the options
+/// of `SOL.NETLINK`.
 pub const NETLINK = struct {
     pub const ROUTE = 0;
+    /// Devices coming and going (`uevent`s), and udev's own messages.
+    pub const KOBJECT_UEVENT = 15;
     pub const ADD_MEMBERSHIP = 1;
     pub const DROP_MEMBERSHIP = 2;
     pub const NO_ENOBUFS = 5;
@@ -1683,6 +1687,14 @@ pub const SO = struct {
     pub const SNDTIMEO_NEW = 67;
     pub const PASSCRED = 16;
     pub const PEERCRED = 17;
+    /// A classic BPF program (`struct sock_fprog`) that chooses what the
+    /// socket receives, and taking it off; `SO_LOCK_FILTER` keeps it on.
+    pub const ATTACH_FILTER = 26;
+    pub const DETACH_FILTER = 27;
+    pub const LOCK_FILTER = 44;
+    /// Buffer sizes past the limits, for `CAP_NET_ADMIN`.
+    pub const SNDBUFFORCE = 32;
+    pub const RCVBUFFORCE = 33;
     /// The supplementary groups of who is at the other end: an array of
     /// `gid_t`.
     pub const PEERGROUPS = 59;
@@ -1690,6 +1702,14 @@ pub const SO = struct {
     pub const ACCEPTCONN = 30;
     pub const PROTOCOL = 38;
     pub const DOMAIN = 39;
+};
+
+/// `struct sock_fprog`: a classic BPF program's length and where its
+/// instructions are.
+pub const SockFprog = extern struct {
+    len: u16,
+    pad: [6]u8 = @splat(0),
+    filter: u64,
 };
 
 /// Socket options of `IPPROTO_TCP`.

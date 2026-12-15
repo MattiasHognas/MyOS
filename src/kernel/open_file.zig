@@ -135,6 +135,10 @@ pub const OpenFile = struct {
     /// For a thread's `comm` in `/proc` opened for writing: whose name a
     /// write sets.
     comm_target: ?struct { pid: u64, tid: u64 } = null,
+    /// For a device's `uevent` file in `/sys` opened for writing: which
+    /// (the generated file's kind and argument, `procfs.ueventDevice`); a
+    /// write sends the event it names (`uevent.written`).
+    uevent_target: ?struct { file: u8, arg: u8 } = null,
     /// For a device opened by its node (`syscall.openNode`): what `stat`
     /// said of the node, which `fstat` says too. `rdev` 0: not opened so.
     device: DeviceNode = .{},

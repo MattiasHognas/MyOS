@@ -243,9 +243,10 @@ const GATEWAY = ip(10, 0, 2, 2);
 
 pub fn main() noreturn {
     const pid: u32 = @intCast(lib.syscall(Sys.getpid, 0, 0, 0));
-    // Sockets: of the two types, of no other, for route netlink only.
+    // Sockets: of the two types, of no other, for route netlink and
+    // device events only (`NETLINK_AUDIT`, 9, is none).
     expect(lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.STREAM, 0) == lib.err(.SOCKTNOSUPPORT), 1);
-    expect(lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.RAW, 15) == lib.err(.PROTONOSUPPORT), 2);
+    expect(lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.RAW, 9) == lib.err(.PROTONOSUPPORT), 2);
     const dgram = lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.DGRAM, 0);
     expect(!lib.isError(dgram), 3);
     _ = lib.close(dgram);

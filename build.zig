@@ -272,7 +272,7 @@ pub fn build(b: *std.Build) void {
         "shm",        "evdev",       "perms",        "drm",            "viewmounts",
         "drm_atomic", "protect",     "binds",        "paths",          "threadfs",
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
-        "profiles",   "hrtimer",
+        "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
     }) |name| {
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
         exe.root_module.addImport("lib", user_lib);
@@ -752,6 +752,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "tcp_scripts", "tests/tcp-scripts/scripts.zig" },
         .{ "netgrant", "src/kernel/netgrant.zig" },
         .{ "rtnetlink", "src/kernel/net/rtnetlink.zig" },
+        .{ "bpf", "src/kernel/bpf.zig" },
+        .{ "uevent_core", "src/kernel/uevent_core.zig" },
         .{ "viewids", "src/kernel/viewids.zig" },
         .{ "tmpfs_options", "src/kernel/fs/tmpfs_options.zig" },
         .{ "cred", "src/kernel/cred.zig" },

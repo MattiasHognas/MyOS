@@ -4,9 +4,17 @@
 # installs libdrm's test programs and udev from it, checked by Debian's own
 # signed index, as the userland scenario's apt does. Then, on the
 # display: libdrm's `drmdevice` lists the card (`drmGetDevices2`, by
-# /sys) and gets it again by its node; `udevadm info` shows it as udev
-# finds it (its path in /sys walked with O_PATH; no pager, which it
-# would start with PR_SET_PDEATHSIG); `modetest` lists the device's
+# /sys) and gets it again by its node. Then Debian's own udevd is
+# started as whatever starts a desktop starts it (MyOS's init does not):
+# `udevadm trigger` has the kernel send an `add` event for every device
+# (written to its `uevent` file), the workers udevd forks apply the
+# rules, and `udevadm settle` waits for the queue to empty. Two monitors
+# listen meanwhile, one for everything (the kernel's events and udev's)
+# and one for the drm subsystem only, through its BPF filter. Each event
+# device then has the properties libinput takes (ID_INPUT...), and
+# `udevadm info` shows the card as udev finds it (its path in /sys
+# walked with O_PATH, a pager started with PR_SET_PDEATHSIG; `tee`, as
+# the console is a terminal). `modetest` lists the device's
 # objects and properties, sets the mode
 # with its SMPTE pattern (`-s`, the connector and CRTC by their numbers,
 # the mode by the name the connector's `modes` in /sys gives) and holds
@@ -22,7 +30,16 @@ export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo modetest-update=$s
 apt-get install -y -qq --no-install-recommends libdrm-tests udev >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo modetest-install=$s
 drmdevice; echo drmdevice=$?
-udevadm info --no-pager /dev/dri/card0; echo udevadm=$?
+/usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
+udevadm monitor --kernel --udev >/tmp/mon.log 2>&1 & m1=$!
+udevadm monitor --udev --subsystem-match=drm >/tmp/mon-drm.log 2>&1 & m2=$!
+sleep 1; udevadm trigger --type=subsystems --action=add; echo trigger-subsystems=$?
+udevadm trigger --type=devices --action=add; echo trigger-devices=$?
+timeout 60 udevadm settle; echo settle=$?
+for d in /dev/input/event*; do echo "$d: $(udevadm info -q property $d | grep -E '^ID_INPUT[A-Z_]*=1$' | sort | tr '\n' ' ')"; done
+SYSTEMD_PAGER=tee udevadm info /dev/dri/card0; echo udevadm=$?
+sleep 1; kill $m1 $m2; grep 'drm/card0 (drm)$' /tmp/mon.log | sed -E 's/\[[0-9.]+\] +/ /'
+echo drm-monitor=$(grep -c '^UDEV *\[' /tmp/mon-drm.log) others=$(grep '^UDEV *\[' /tmp/mon-drm.log | grep -vc '(drm)$')
 modetest -M simpledrm; echo modetest-list=$?
 modetest -M simpledrm -s 35@33:$(cat /sys/class/drm/card0-Unknown-1/modes)
 #until setting mode
