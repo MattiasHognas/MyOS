@@ -22,8 +22,8 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-15, DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - The drivers in the kernel moved out to processes: the first one, then the rest (HW-17, HW-18)
+- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-15, DESK-16, VIEW-2, DESK-17, DESK-18, DESK-19)
 - Wi-Fi (HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -34,7 +34,6 @@ needed*.
 - What the measurements showed: the walk and `stat` cheaper, the image answering `stat` from memory, a connection found without the stack's lock, the scheduler's lock under servers (FS-172, FS-173, NET-1, MEM-6)
 - A file is an object, not its path, for what it makes right, not for speed (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
-- A session at login, and sound (DESK-9, DESK-12)
 - The disks people have (HW-8)
 - The desktop ISO (PROG-11)
 - A and B partitions for the system image (FS-3)
@@ -2337,7 +2336,7 @@ Next free id: PROG-62
   EROFS image compressed with LZ4 under the changes, which are kept in
   memory (one more of the overlay's layers), and is copied to the state volume only when
   MyOS is installed (`myos-install`).
-  - *Needs* DESK-9. *Done when*: the ISO
+  - *Done when*: the ISO
     boots in QEMU to the compositor with a terminal in it with no disk
     at all, a program is installed with `apt` in that session, and
     installed to a disk it comes up the same after a restart; its size
@@ -3170,29 +3169,6 @@ them, and a graphical terminal runs.
 
 *The session and sound*
 
-- [ ] **DESK-9 A session set up at login**: a login step, `XDG_RUNTIME_DIR`
-  (`/run/user/<uid>`, made and removed with the session), the
-  environment a compositor and its programs expect, and the `logind`
-  interface on D-Bus that programs ask (`org.freedesktop.login1`):
-  Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
-  its place. The login step is also where a session's view is made.
-  - The `logind` interface and `loginctl` wait for DESK-8, which is
-    not planned; the rest needs nothing. *Done when*: a person logs in on
-    the console and lands in the compositor with `XDG_RUNTIME_DIR` set
-    and theirs alone, `loginctl` shows the session, logging out ends
-    its programs and removes the directory, and a second person's
-    session cannot read the first's.
-- [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
-  and control calls PipeWire uses), virtio-snd first, then Intel HDA and
-  USB audio for a real machine; PipeWire and WirePlumber unmodified on
-  it. Tested by a program that plays and QEMU's recording of it. The
-  interface and virtio-snd are this task; each real card's driver
-  becomes a task of its own when this one is begun.
-  - *Needs* DESK-10. *Done when*: `aplay` straight to the device and
-    `pw-play` through PipeWire both give the tone that was played in
-    QEMU's recording, with no gap in ten seconds of it, and a
-    recording through virtio-snd's input gives back what QEMU fed it.
-
 *The GPU*
 
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
@@ -3293,6 +3269,29 @@ them, and a graphical terminal runs.
     chooser.
 
 *When needed*
+
+- [ ] **DESK-9 A session set up at login**: a login step, `XDG_RUNTIME_DIR`
+  (`/run/user/<uid>`, made and removed with the session), the
+  environment a compositor and its programs expect, and the `logind`
+  interface on D-Bus that programs ask (`org.freedesktop.login1`):
+  Debian's `elogind` unmodified if it runs, with `seatd` beside it or in
+  its place. The login step is also where a session's view is made.
+  - The `logind` interface and `loginctl` wait for DESK-8, which is
+    not planned; the rest needs nothing. *Done when*: a person logs in on
+    the console and lands in the compositor with `XDG_RUNTIME_DIR` set
+    and theirs alone, `loginctl` shows the session, logging out ends
+    its programs and removes the directory, and a second person's
+    session cannot read the first's.
+- [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
+  and control calls PipeWire uses), virtio-snd first, then Intel HDA and
+  USB audio for a real machine; PipeWire and WirePlumber unmodified on
+  it. Tested by a program that plays and QEMU's recording of it. The
+  interface and virtio-snd are this task; each real card's driver
+  becomes a task of its own when this one is begun.
+  - *Needs* DESK-10. *Done when*: `aplay` straight to the device and
+    `pw-play` through PipeWire both give the tone that was played in
+    QEMU's recording, with no gap in ten seconds of it, and a
+    recording through virtio-snd's input gives back what QEMU fed it.
 
 - [ ] **DESK-39 The PS/2 keyboard and mouse found by libinput**: on a
   machine with only PS/2 input, libinput finds no device (their

@@ -1889,8 +1889,8 @@ After a research session held before any graphics work
    then a process confined like any other.
 3. **GPU drivers are processes**, as every driver is to be
    ([Devices and drivers](#every-driver-is-to-be-a-process)), their
-   DMA confined by the IOMMU; virtio-gpu is in the kernel until it is
-   moved.
+   DMA confined by the IOMMU; virtio-gpu, the display's driver too,
+   is moved out with the other drivers, before its 3D side.
    Linux's drivers through a compatibility layer are not for MyOS.
 4. **The first real GPU is NVIDIA's**, from Turing on: a thin driver
    over the GSP firmware, Mesa's NVK on top.
@@ -1898,12 +1898,13 @@ After a research session held before any graphics work
    programs.
 
 The order of the desktops: sway from Debian first, drawing with the
-CPU, which is also what the tests use; then the GPU (virtio-gpu's 3D
-side, then NVIDIA's as a process) and Wi-Fi; then niri, as it is, on
-the GPU. The drivers still in the kernel are moved out to processes
-once the way of it exists. Where programs come from once Debian is
-gone (packages of MyOS's own and where they are kept, or another
-source) is open and decided after both desktops; a compositor of
+CPU, which is also what the tests use; then the drivers still in the
+kernel moved out to processes; then the GPU (virtio-gpu's 3D side,
+then NVIDIA's as a process) and Wi-Fi, the parts that need no one at
+the machine first; then niri, as it is, on the GPU. What is left for
+the test machine itself is NVIDIA's driver and the Wi-Fi card's.
+Where programs come from once Debian is gone (packages of MyOS's
+own and where they are kept, or another source) is open and decided after both desktops; a compositor of
 MyOS's own comes after that, if it is still wanted.
 6. **Wayland programs only**: X11 programs through Xwayland, and a
    session's D-Bus and what is spoken over it, are not planned; neither
