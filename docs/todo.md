@@ -3196,17 +3196,20 @@ them, and a graphical terminal runs.
 
 *The session and sound*
 
-- [ ] **DESK-9 A session set up at login**: a login step on the console
-  that makes a person's session: `XDG_RUNTIME_DIR` as
+- [ ] **DESK-9 A session set up at login**: MyOS's own login on the
+  console (a program in `app/`, reading `/etc/passwd` and
+  `/etc/shadow` as Linux keeps them; no `login`, PAM or `elogind` from
+  Debian) that makes a person's session: `XDG_RUNTIME_DIR` as
   `/run/user/<uid>`, made at their first login (theirs, mode 0700, in
   memory, at most a tenth of the memory as `logind` sets it) and
-  removed after their last logout; the environment a compositor and
-  its programs expect; the session's view, in which the person's
-  programs may write their own runtime directory (a profile can narrow
-  it to a socket or to nothing). The desktop runs as that person, not
-  as root. The `logind` interface on D-Bus (`org.freedesktop.login1`,
-  `loginctl`) waits for DESK-8, which is not planned; `seatd` gives the
-  compositor its devices meanwhile.
+  removed after their last logout, with the session's programs ended;
+  the environment a compositor and its programs expect; the session's
+  view, in which the person's programs may write their own runtime
+  directory (a profile can narrow it to a socket or to nothing). The
+  desktop runs as that person, not as root. Debian's `seatd` still
+  gives the compositor its devices, until MyOS's own compositor; the
+  `logind` interface on D-Bus (`org.freedesktop.login1`) waits for
+  DESK-8, which is not planned.
   - *Needs* nothing. *Done when*: a person logs in on the console and
     lands in the compositor with `XDG_RUNTIME_DIR` set and theirs
     alone, sway and niri draw on the GPU as that person, logging out
