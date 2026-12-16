@@ -15,8 +15,10 @@
 #   libegl1, libegl-mesa0, libgl1-mesa-dri, mesa-libgallium, libllvm20,
 #   mesa-vulkan-drivers and what they need
 #                       Mesa's OpenGL and Vulkan on the CPU (llvmpipe,
-#                       lavapipe), which virglrenderer draws with for the
-#                       virgl scenario on a runner with no GPU
+#                       lavapipe) on a runner with no GPU; libllvm20,
+#                       libglvnd0 and libegl1 are also what the Mesa CI
+#                       builds (scripts/install-mesa.sh), which the virgl
+#                       scenarios' QEMU draws with, runs with
 #   libdw1t64, libelf1t64
 #                       shared libraries of the kcov build CI caches
 #   erofs-utils         mkfs.erofs, fsck.erofs and dump.erofs: the host tests

@@ -39,6 +39,7 @@ scripts/install-limine.sh ~/.local/limine        # checksum-verified 12.11.1
 export LIMINE=~/.local/limine PATH=~/.local/limine:$PATH
 scripts/install-qemu.sh ~/.local/qemu            # optional: builds 11.1.3 with virglrenderer 1.3.0, the versions CI uses (the packaged one is older)
 export PATH=~/.local/qemu/bin:$PATH
+scripts/install-mesa.sh ~/.local/mesa            # optional: CI's Mesa 26.3.2 (llvmpipe, lavapipe; needs llvm-20-dev, glslang-tools, python3-mako); MYOS_MESA=~/.local/mesa runs the GPU scenarios on it
 scripts/install-kcov.sh ~/.local                 # optional, for coverage
 ```
 

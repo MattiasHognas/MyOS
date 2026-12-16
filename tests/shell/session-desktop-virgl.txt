@@ -10,8 +10,9 @@
 # node; a foot window, then glmark2 in a window of its own, which says it
 # renders through virgl; then, where QEMU and the host offer Venus (the
 # lines marked @V@, left out otherwise: scripts/test-qemu.sh), Mesa's
-# Vulkan drivers and vkcube, whose device is Venus. Its runtime directory is under /tmp: a person's
-# default view leaves /run read-only. A picture of the output as grim
+# Vulkan drivers and vkcube, whose device is Venus (the wait for its
+# window ends early if it ends, and its log is shown then). Its runtime
+# directory is under /tmp: a person's default view leaves /run read-only. A picture of the output as grim
 # reads it from sway after each, sent gzipped in base64 between "BEGIN
 # PICTURE name" and "END PICTURE name" lines (QEMU's screendump has no
 # picture of an output the host draws with OpenGL); of glmark2 (once its
@@ -56,7 +57,8 @@ w 1500 'grep -q "glmark2 Score" /tmp/glmark2.log'; echo glmark2=$?
 grep -E 'GL_(VENDOR|RENDERER)|glmark2 Score|FPS:' /tmp/glmark2.log
 @V@apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools >/tmp/install-vk.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install-vk.log; echo venus-install=$s
 @V@as_user vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverID' | sed 's/^[[:space:]]*/vulkaninfo /' | tr -s ' '
-@V@sm exec 'vkcube --wsi wayland >/tmp/vkcube.log 2>&1'; w 3000 '[ "$(focused)" = vkcube ]'; echo vkcube-window=$? focused $(focused)
+@V@echo 'vkcube --wsi wayland >/tmp/vkcube.log 2>&1; echo $? >/tmp/vkcube.exit' >/tmp/vkcube.sh; sm exec 'sh /tmp/vkcube.sh'; w 3000 '[ "$(focused)" = vkcube ] || [ -e /tmp/vkcube.exit ]'; echo vkcube-window=$? focused $(focused)
+@V@[ ! -e /tmp/vkcube.exit ] || { echo vkcube-ended=$(cat /tmp/vkcube.exit); tail -20 /tmp/vkcube.log; }
 @V@sleep 3; frames vkcube
 @V@sm kill; w 300 '! sm -t get_tree | grep -q "\"name\": \"vkcube\""'; echo vkcube-closed=$?
 @V@grep -m3 'Selected GPU\|ERROR\|error' /tmp/vkcube.log

@@ -209,7 +209,8 @@
 #          MYOS_VENUS_REQUIRED=1, else said as skipped. Venus runs on
 #          the host's Vulkan driver for the GPU the host's OpenGL is
 #          on (`gl_options` chooses both; MYOS_RENDER_NODE and
-#          MYOS_VENUS_ICD name others); with none, Venus is not offered
+#          MYOS_VENUS_ICD name others); with none, or lavapipe without
+#          a /dev/udmabuf this user can open, Venus is not offered
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -247,6 +248,10 @@
 # with KASLR they must not be the same in every boot.
 #
 # Logs: zig-out/test/<scenario>/serial.log (raw) and serial-clean.log.
+#
+# MYOS_MESA=<prefix> runs the GPU scenarios' QEMU on the Mesa that
+# scripts/install-mesa.sh built into <prefix> (CI's pinned one: llvmpipe
+# and lavapipe) instead of the host's own (`gl_options`).
 #
 # MYOS_SIMULATE_FAILURE=true makes the run fail after all scenarios ran (used
 # by CI to check that the serial logs of a failing run are uploaded).
@@ -898,11 +903,29 @@ has_render_node() {
 # (VK_ICD_FILENAMES; MYOS_VENUS_ICD names another): a window's buffers
 # go from vkcube's Vulkan to sway's OpenGL through the host, and two
 # GPUs' drivers leave vkcube waiting on a fence for ever. Mesa's
-# software OpenGL (vgem's node, as on CI's runners) goes with lavapipe.
+# software OpenGL (vgem's node, as on CI's runners) goes with lavapipe,
+# which needs /dev/udmabuf for Venus.
+# With MYOS_MESA, QEMU, virglrenderer and its render server load that
+# Mesa's libraries (GBM, EGL through libglvnd, lavapipe) before the
+# host's, and Venus's driver is looked for there first.
 # Sets gl_device (the -device value), gl_machine (more options),
 # gl_display (the -display value), and gl_venus to 1 with Venus, or
 # gl_why to why not.
 gl_options() {
+    local icd_dirs=(/usr/share/vulkan/icd.d /etc/vulkan/icd.d)
+    if [[ -n "${MYOS_MESA:-}" ]]; then
+        local mesa
+        mesa="$(cd "$MYOS_MESA" && pwd)" && [[ -e "$mesa/lib/libgbm.so.1" ]] || {
+            echo "MYOS_MESA: no Mesa from scripts/install-mesa.sh in $MYOS_MESA" >&2
+            exit 1
+        }
+        [[ ":${LD_LIBRARY_PATH:-}:" == *":$mesa/lib:"* ]] ||
+            export LD_LIBRARY_PATH="$mesa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export GBM_BACKENDS_PATH="$mesa/lib/gbm"
+        export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+        icd_dirs=("$mesa/share/vulkan/icd.d" "${icd_dirs[@]}")
+        echo "note: QEMU's OpenGL and Vulkan from Mesa $(cat "$mesa/share/mesa-version" 2>/dev/null) in $mesa"
+    fi
     gl_device="virtio-gpu-gl-pci,id=gpu0"
     gl_machine=()
     gl_venus=0
@@ -942,11 +965,22 @@ gl_options() {
     if [[ -n "$icd" ]]; then
         [[ -f "$icd" ]] || { echo "MYOS_VENUS_ICD: no such file: $icd" >&2; exit 1; }
     else
-        icd=$(compgen -G "/usr/share/vulkan/icd.d/$want*.json" || compgen -G "/etc/vulkan/icd.d/$want*.json" || true)
-        icd="${icd%%$'\n'*}"
+        local d
+        for d in "${icd_dirs[@]}"; do
+            icd=$(compgen -G "$d/$want*.json" || true)
+            icd="${icd%%$'\n'*}"
+            [[ -z "$icd" ]] || break
+        done
     fi
     if [[ -z "$icd" ]]; then
-        gl_why="no host Vulkan driver for the GPU the host's OpenGL runs on ($node, driver ${driver:-unknown}: no $want*.json in /usr/share/vulkan/icd.d or /etc/vulkan/icd.d)"
+        gl_why="no host Vulkan driver for the GPU the host's OpenGL runs on ($node, driver ${driver:-unknown}: no $want*.json in ${icd_dirs[*]})"
+        return 0
+    fi
+    # lavapipe exports its memory as dma-bufs only through /dev/udmabuf,
+    # and the guest's Venus offers no swapchain (VK_KHR_swapchain)
+    # without dma-bufs from the host: vkcube would end at once.
+    if [[ "$(basename "$icd")" == lvp_icd* && ! (-r /dev/udmabuf && -w /dev/udmabuf) ]]; then
+        gl_why="lavapipe ($icd) cannot export dma-bufs: /dev/udmabuf is missing or this user cannot open it ('modprobe udmabuf', and access to it), and without them Venus has no swapchain"
         return 0
     fi
     export VK_ICD_FILENAMES="$icd"
@@ -2579,6 +2613,9 @@ run_scenario() {
                 expect_line '^venus-install=0$'
                 expect_line '^vulkaninfo deviceName = Virtio-GPU Venus '
                 expect_line '^vulkaninfo driverID = DRIVER_ID_MESA_VENUS$'
+                if grep -a -q '^vkcube-ended=' "$log"; then
+                    fail "vkcube ended before its window showed: $(sed -n '/^vkcube-ended=/,/^# /p' "$log" | grep -v '^# ' | grep -v '^$' | tr '\n' ' ')"
+                fi
                 expect_line '^vkcube-window=0 focused vkcube$'
                 expect_line '^picture-vkcube=0$'
                 expect_line '^picture-vkcube-next1=0$'

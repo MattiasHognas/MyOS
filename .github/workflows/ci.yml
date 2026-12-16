@@ -68,17 +68,18 @@ jobs:
         id: cached
         uses: ./.github/actions/tools
         with:
-          tools: zig limine qemu xorriso kcov sysroot fixtures debs seed archive
+          tools: zig limine qemu mesa xorriso kcov sysroot fixtures debs seed archive
           lookup-only: "true"
 
-      # What building QEMU and kcov needs, only when one of them is to be
-      # built: each package fetched is a chance for a mirror to fail the job
-      # (2026-12-01: libslirp-dev, twice), and apt tries a fetch again
-      # before giving up.
-      - name: Install the packages QEMU and kcov are built with
-        if: steps.cached.outputs.qemu-hit != 'true' || steps.cached.outputs.kcov-hit != 'true'
+      # What building QEMU, Mesa and kcov needs, only when one of them is
+      # to be built: each package fetched is a chance for a mirror to fail
+      # the job (2026-12-01: libslirp-dev, twice), and apt tries a fetch
+      # again before giving up.
+      - name: Install the packages QEMU, Mesa and kcov are built with
+        if: steps.cached.outputs.qemu-hit != 'true' || steps.cached.outputs.mesa-hit != 'true' || steps.cached.outputs.kcov-hit != 'true'
         env:
           QEMU_CACHED: ${{ steps.cached.outputs.qemu-hit }}
+          MESA_CACHED: ${{ steps.cached.outputs.mesa-hit }}
           KCOV_CACHED: ${{ steps.cached.outputs.kcov-hit }}
         run: |
           apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
@@ -86,6 +87,10 @@ jobs:
           if [[ "$QEMU_CACHED" != true ]]; then
             packages+=(ninja-build meson pkg-config python3-venv python3-yaml libglib2.0-dev libpixman-1-dev libslirp-dev
               libepoxy-dev libdrm-dev libgbm-dev libvulkan-dev)
+          fi
+          if [[ "$MESA_CACHED" != true ]]; then
+            packages+=(ninja-build pkg-config python3-mako python3-yaml python3-packaging bison flex llvm-20-dev libdrm-dev
+              libglvnd-dev libexpat1-dev zlib1g-dev libzstd-dev glslang-tools)
           fi
           if [[ "$KCOV_CACHED" != true ]]; then
             packages+=(cmake binutils-dev libssl-dev libcurl4-openssl-dev libelf-dev zlib1g-dev libdw-dev libiberty-dev)
@@ -128,6 +133,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/qemu
           key: ${{ steps.cached.outputs.qemu-key }}
+
+      # (Cold, a few minutes: OpenGL and Vulkan on the CPU alone.)
+      - name: Build Mesa
+        if: steps.cached.outputs.mesa-hit != 'true'
+        run: scripts/install-mesa.sh "$RUNNER_TEMP/mesa"
+
+      - name: Save Mesa
+        if: steps.cached.outputs.mesa-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/mesa
+          key: ${{ steps.cached.outputs.mesa-key }}
 
       - name: Build xorriso
         if: steps.cached.outputs.xorriso-hit != 'true'
@@ -463,11 +480,16 @@ jobs:
       # scenarios that run Debian's `apt`, the archive it installs from:
       # ReleaseSafe's userland, desktop and gpu parts. The other modes'
       # "others" boot into the installed Debian too, without `apt`
-      # against the archive: MYOS_USERLAND_APT=0 below.)
+      # against the archive: MYOS_USERLAND_APT=0 below. Where the virgl
+      # scenarios run, Mesa built for them, which sets MYOS_MESA: QEMU
+      # draws on it rather than on Ubuntu's, whose Mesa crashes QEMU with
+      # Venus on lavapipe.)
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs ${{ contains(fromJSON('["userland", "desktop", "gpu"]'), matrix.part) && 'archive' || '' }}
+          tools: >-
+            qemu debs ${{ contains(fromJSON('["userland", "desktop", "gpu"]'), matrix.part) && 'archive' || '' }}
+            ${{ (matrix.part == 'gpu' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe')) && 'mesa' || '' }}
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu
@@ -518,7 +540,8 @@ jobs:
       # virglrenderer on Mesa's llvmpipe, reached through a DRM render
       # node. The runners have no GPU, so the kernel's vgem gives one (in
       # the Azure kernel's linux-modules-extra, which the image may not
-      # have). No render node fails the job here, saying so.
+      # have). No render node fails the job here, saying so. Venus on
+      # lavapipe needs /dev/udmabuf too (see below).
       - name: A render node for the virgl scenario
         if: matrix.part == 'gpu' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe')
         run: |
@@ -535,6 +558,13 @@ jobs:
             exit 1
           fi
           sudo chmod 0666 /dev/dri/renderD*
+          # Venus on lavapipe (desktop_virgl's vkcube) needs /dev/udmabuf:
+          # lavapipe exports dma-bufs only through it, and the guest's
+          # Venus has no swapchain without them. It is root's and group
+          # kvm's; without it scripts/test-qemu.sh says why Venus is off.
+          sudo modprobe udmabuf || true
+          [[ ! -e /dev/udmabuf ]] || sudo chmod 0666 /dev/udmabuf
+          ls -l /dev/udmabuf || true
           ls -l /dev/dri
 
       - name: QEMU integration tests
