@@ -4173,14 +4173,12 @@ pub fn networkDhcpLease() u32 {
     return 0;
 }
 
-/// A port no UDP endpoint has now (one was just given it and let go).
-fn closedUdpPort() ?u16 {
-    const stack = kernel_root.kernel.net.stack;
-    const u = stack.udpOpen() catch return null;
-    defer stack.udpClose(u);
-    stack.udpBindSocket(u, 0, 0) catch return null;
-    return stack.udpNames(u).port;
-}
+/// A port no UDP endpoint has: the discard port, which nothing binds, and
+/// below the range ports are chosen from, so never one given to a socket
+/// of the test. (A port given and let go a moment before could be the one
+/// chosen next for the sender, once in some tens of thousands of runs:
+/// what it sent then came to itself.)
+const CLOSED_UDP_PORT: u16 = 9;
 
 /// Hand the stack a frame as if the card had received it: a UDP datagram
 /// of 8 bytes from the host (10.0.2.2, at `mac`) to `dst`:`port`, in a
@@ -4208,7 +4206,7 @@ pub fn networkUdpRefused() u32 {
     var buf: [16]u8 = undefined;
     for ([_]u32{ ip(127, 0, 0, 1), stack.card.address }) |to| {
         if (to == 0) continue;
-        const closed = closedUdpPort() orelse return 1;
+        const closed = CLOSED_UDP_PORT;
         const u = stack.udpOpen() catch return 2;
         defer stack.udpClose(u);
         stack.udpConnect(u, to, closed) catch return 3;
@@ -4262,7 +4260,7 @@ pub fn networkUdpRefused() u32 {
         stack.receive(dev, frame[0 .. at + len]);
         if (stack.udpSendFrom(u, host, 1, "anyone?")) |_| return 25 else |e| if (e != error.Refused) return 25;
     }
-    const closed = closedUdpPort() orelse return 32;
+    const closed = CLOSED_UDP_PORT;
     const before = stack.stats.unreachable_sent;
     const everyone: [6]u8 = @splat(0xFF);
     injectUdp(dev, mac, everyone, host, ip(255, 255, 255, 255), closed);
