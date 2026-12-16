@@ -188,9 +188,9 @@
 #          score shown (session-desktop.txt). QEMU's `screendump` of the
 #          two windows and of the one left is held by `tools/screen-check
 #          desktop` to sway's bar, the windows and the typed command's
-#          output, and those of vkcube's and glmark2's windows (two
+#          output, and those of vkcube's and glmark2's windows (four
 #          each, a second apart) by `tools/screen-check frame` to
-#          frames a client rendered;
+#          frames a client rendered (`client_frames`);
 #          the first is kept as desktop.png. Skipped as modetest is,
 #          with KVM as modetest (MYOS_USERLAND_TIMEOUT: the boot's limit
 #          in seconds, 1200)
@@ -1174,6 +1174,32 @@ screen_dump() {
     [[ "$resp" == *'"return"'* ]] || echo "screendump $1: $resp" >&2
 }
 
+# A client's frames in the focused window, in pictures $1/$2.ppm and
+# $1/$2-next1.ppm to -next3.ppm taken a second apart after it: the first
+# a frame the client rendered, and one of the others different
+# (`screen-check frame`). A slow renderer may draw nothing new for a
+# second or more (glmark2 setting up a scene on an emulated CPU); a
+# client that stopped draws nothing new in all three.
+client_frames() {
+    local d="$1" client="$2" k found=0 said=""
+    for k in 1 2 3; do
+        [[ -s "$d/$client-next$k.ppm" ]] || continue
+        found=1
+        [[ -s "$d/$client.ppm" ]] || break
+        if zig-out/bin/screen-check frame "$d/$client.ppm" "$d/$client-next$k.ppm" >"$d/$client.txt"; then
+            [[ -z "$said" ]] || echo "note: $client drew nothing new at first: $said"
+            sed 's/^/note: /' "$d/$client.txt"
+            return 0
+        fi
+        said+="$(tr '\n' ' ' <"$d/$client.txt")"
+    done
+    if [[ ! -s "$d/$client.ppm" ]] || ((!found)); then
+        fail "no pictures of $client's window"
+    else
+        fail "no frames of $client on the screen: $said"
+    fi
+}
+
 # Press and release keys through QEMU's input devices, as a session's
 # "#keys DEVICE KEY..." asks, through the QMP socket at $screen_qmp_port:
 # addressed to the display device DEVICE (the input devices bound to
@@ -1230,7 +1256,7 @@ inject_keys() {
 key_seen() {
     local tries=1200 last
     while ((tries-- > 0)); do
-        last=$(tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -ao 'seen [0-9]*' | tail -1)
+        last=$(tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -ao 'seen [0-9][0-9]*' | tail -1)
         if [[ -n "$last" ]] && ((${last#seen } >= $1)); then return 0; fi
         sleep 0.05
     done
@@ -2429,18 +2455,10 @@ run_scenario() {
                 fi
             done
             # The clients' frames in the focused window: a rendered
-            # picture, and a second one a second later other (vkcube's
-            # cube turns, glmark2's scenes move).
-            local client
-            for client in vkcube glmark2; do
-                if [[ ! -f "$out/desktop/$client.ppm" || ! -f "$out/desktop/$client-next.ppm" ]]; then
-                    fail "no pictures of the screen: $client"
-                elif ! zig-out/bin/screen-check frame "$out/desktop/$client.ppm" "$out/desktop/$client-next.ppm" >"$out/desktop/$client.txt"; then
-                    fail "no frames of $client on the screen: $(tr '\n' ' ' <"$out/desktop/$client.txt")"
-                else
-                    sed 's/^/note: /' "$out/desktop/$client.txt"
-                fi
-            done
+            # picture, and one of three a second apart after it other
+            # (vkcube's cube turns, glmark2's scenes move).
+            client_frames "$out/desktop" vkcube
+            client_frames "$out/desktop" glmark2
             if [[ -f "$out/desktop/desktop.png" ]]; then echo "note: sway's screen: $out/desktop/desktop.png"; fi
             ;;
         desktop_virtio)
@@ -2518,7 +2536,9 @@ run_scenario() {
             expect_line '^picture-desktop=0$'
             expect_line '^glmark2-running=0 focused glmark2$'
             expect_line '^picture-glmark2=0$'
-            expect_line '^picture-glmark2-next=0$'
+            expect_line '^picture-glmark2-next1=0$'
+            expect_line '^picture-glmark2-next2=0$'
+            expect_line '^picture-glmark2-next3=0$'
             expect_line '^glmark2=0$'
             expect_line '^ +GL_RENDERER: +virgl '
             expect_line '^ +glmark2 Score: [0-9]+ *$'
@@ -2531,9 +2551,9 @@ run_scenario() {
             # sway's output as grim reads it (QEMU's screendump has no
             # picture of an output the host draws with OpenGL), sent
             # through the serial line: sway's bar and the foot window,
-            # then two frames glmark2 rendered.
+            # then frames glmark2 rendered (`client_frames`).
             local shot d="$out/desktop_virgl"
-            for shot in desktop glmark2 glmark2-next; do
+            for shot in desktop glmark2 glmark2-next{1..3}; do
                 sed -n "/^BEGIN PICTURE $shot\r*$/,/^END PICTURE $shot\r*$/p" "$log" | sed '1d;$d' | tr -d '\r' | base64 -d 2>/dev/null | gunzip >"$d/$shot.ppm" 2>/dev/null || rm -f "$d/$shot.ppm"
             done
             if [[ ! -s "$d/desktop.ppm" ]]; then
@@ -2543,17 +2563,12 @@ run_scenario() {
             else
                 sed 's/^/note: /' "$d/desktop.txt"
             fi
-            if [[ ! -s "$d/glmark2.ppm" || ! -s "$d/glmark2-next.ppm" ]]; then
-                fail "no pictures of glmark2's window"
-            elif ! zig-out/bin/screen-check frame "$d/glmark2.ppm" "$d/glmark2-next.ppm" >"$d/glmark2.txt"; then
-                fail "glmark2's window holds no frame it rendered: $(tr '\n' ' ' <"$d/glmark2.txt")"
-            else
-                sed 's/^/note: /' "$d/glmark2.txt"
-            fi
+            client_frames "$d" glmark2
             # With Venus (QEMU's and the host's Vulkan offer it): Debian's
-            # vkcube draws through it, its device Venus's, and two of its
-            # frames differ. Without it: a failure in CI (or with
-            # MYOS_VENUS_REQUIRED=1), else said as a skip of that part.
+            # vkcube draws through it, its device Venus's, and its frames
+            # differ (`client_frames`). Without it: a failure in CI (or
+            # with MYOS_VENUS_REQUIRED=1), else said as a skip of that
+            # part.
             if [[ "$(cat "$d/venus" 2>/dev/null)" != 1 ]]; then
                 if venus_required; then
                     fail "Venus is required here but not offered: $(cat "$d/venus-why" 2>/dev/null)"
@@ -2566,20 +2581,16 @@ run_scenario() {
                 expect_line '^vulkaninfo driverID = DRIVER_ID_MESA_VENUS$'
                 expect_line '^vkcube-window=0 focused vkcube$'
                 expect_line '^picture-vkcube=0$'
-                expect_line '^picture-vkcube-next=0$'
+                expect_line '^picture-vkcube-next1=0$'
+                expect_line '^picture-vkcube-next2=0$'
+                expect_line '^picture-vkcube-next3=0$'
                 expect_line '^vkcube-closed=0$'
                 expect_line '^Selected GPU [0-9]+: Virtio-GPU Venus '
                 echo "note: vkcube on $(grep -a -m1 -o 'Virtio-GPU Venus ([^)]*)' "$log")"
-                for shot in vkcube vkcube-next; do
+                for shot in vkcube vkcube-next{1..3}; do
                     sed -n "/^BEGIN PICTURE $shot\r*$/,/^END PICTURE $shot\r*$/p" "$log" | sed '1d;$d' | tr -d '\r' | base64 -d 2>/dev/null | gunzip >"$d/$shot.ppm" 2>/dev/null || rm -f "$d/$shot.ppm"
                 done
-                if [[ ! -s "$d/vkcube.ppm" || ! -s "$d/vkcube-next.ppm" ]]; then
-                    fail "no pictures of vkcube's window"
-                elif ! zig-out/bin/screen-check frame "$d/vkcube.ppm" "$d/vkcube-next.ppm" >"$d/vkcube.txt"; then
-                    fail "vkcube's window holds no frame it rendered: $(tr '\n' ' ' <"$d/vkcube.txt")"
-                else
-                    sed 's/^/note: /' "$d/vkcube.txt"
-                fi
+                client_frames "$d" vkcube
             fi
             ;;
         panic)

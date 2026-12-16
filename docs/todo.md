@@ -2963,11 +2963,6 @@ Next free id: TEST-38
   QEMU has exited, says so, and the rest of the session is not typed.
   - *Done when*: a session whose QEMU is killed midway ends within a few
     seconds with a line saying QEMU is gone, and the scenario fails.
-- [ ] **TEST-36 `key_seen` reads only a number**: in the desktop
-  scenarios `key_seen` (`scripts/test-qemu.sh`) matches `seen ` without
-  a number after it and bash says `arithmetic syntax error`; the match
-  takes `seen` and digits only.
-  - *Done when*: the desktop scenarios print no shell error.
 
 - [ ] **TEST-37 A WPA3 join's data once unanswered in CI**: in one CI
   run (49683117185) both release `tests_kvm` jobs failed
