@@ -1635,33 +1635,18 @@ boot_scenario() {
                     grep -c '\.deb$' tools/archive/packages.list >"$out/userland/debian-archive"
                     grep -c '\.deb$' tools/archive/updates.list >"$out/userland/debian-updates"
                     # Debian's wpa_supplicant on the virtual radio pair
-                    # (session-userland-wifi.txt). The archive pinned
-                    # before wpasupplicant was in packages.list (by its
-                    # checksum, below) leaves that part out, saying so,
-                    # and apt installs the rest; any other archive must
-                    # have every package of the list, or the scenario
-                    # fails.
-                    local wpa_deb in_pool listed served_sha
-                    local before_wifi=b52fb40ce1eed53e8fc5351e2242d11f1bd4e320f334c62fbb2967745559bb29
+                    # (session-userland-wifi.txt): the archive must have
+                    # every package of the list, or the scenario fails.
+                    local wpa_deb in_pool listed
                     wpa_deb=$(awk '$1 == "wpasupplicant" {print $5}' tools/archive/packages.list)
                     in_pool=$(find "$served/debian/pool" -name '*.deb' | wc -l)
                     listed=$(grep -c '\.deb$' tools/archive/packages.list)
                     rm -f "$out/userland/archive-short"
-                    if [[ -n "$wpa_deb" && -f "$served/debian/$wpa_deb" ]] && ((in_pool >= listed)); then
-                        wifi_lines=tests/shell/session-userland-wifi.txt
-                        : >"$out/userland/wifi"
-                    else
-                        served_sha=$(sha256sum "${MYOS_ARCHIVE:-zig-out/archive/archive.tar}" | cut -d' ' -f1)
-                        if [[ "$served_sha" == "$before_wifi" ]]; then
-                            echo "SKIP [userland]: Debian's wpa_supplicant on the virtual radios: the pinned archive predates wpasupplicant ($in_pool of the list's $listed packages); rebuilt by the Seed workflow"
-                            names=$(grep -vx wpasupplicant <<<"$names")
-                            echo "$in_pool" >"$out/userland/debian-archive"
-                        else
-                            echo "$in_pool of $listed, wpasupplicant ${wpa_deb:-not listed}" >"$out/userland/archive-short"
-                            wifi_lines=tests/shell/session-userland-wifi.txt
-                            : >"$out/userland/wifi"
-                        fi
+                    if [[ -z "$wpa_deb" || ! -f "$served/debian/$wpa_deb" ]] || ((in_pool < listed)); then
+                        echo "$in_pool of $listed, wpasupplicant ${wpa_deb:-not listed}" >"$out/userland/archive-short"
                     fi
+                    wifi_lines=tests/shell/session-userland-wifi.txt
+                    : >"$out/userland/wifi"
                     if serve_tls "$served"; then
                         tls_lines=tests/shell/session-userland-tls.txt
                         echo "$tls_port" >"$out/userland/tls"
