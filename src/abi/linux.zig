@@ -469,6 +469,10 @@ pub const Sys = struct {
     /// descriptor on it, in every process (`revoke.zig`); needs the
     /// descriptor's `revoke` right.
     pub const myos_revoke = 1032;
+    /// `myos_end_session(session)`: `SIGKILL` to every process of the
+    /// login session `session` (`/proc/<pid>/sessionid`), in one step;
+    /// how many had not ended yet. Needs `CAP_KILL`.
+    pub const myos_end_session = 1033;
     /// `faccessat(dirfd, path, mode)` and `faccessat2(..., flags)`.
     pub const faccessat = 269;
     pub const faccessat2 = 439;

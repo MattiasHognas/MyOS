@@ -1978,6 +1978,26 @@ fn profilesProgram() TestError!void {
     try expectFootprint(memory);
 }
 
+/// A session at login, from ring 3 (`/test/login`): the loginuid and
+/// sessionid rules, then MyOS's `login` on pseudo-terminals with accounts
+/// and a table of profiles of the test's own; nothing left behind.
+fn loginProgram() TestError!void {
+    defer root.kernel.profiles.unload();
+    // Warm up: the heap may grow, and the first mount that can outlive
+    // its table starts the releaser (`blockfs.startReleaser`), made once
+    // and kept; runs after the first add nothing.
+    const first = helpers.runProgram("/test/login") orelse return error.Failed;
+    root.kernel.profiles.unload();
+    if (first != 0) report("/test/login failed check", first);
+    try check(first == 0);
+    const memory = helpers.footprint();
+    const code = helpers.runProgram("/test/login") orelse return error.Failed;
+    if (code != 0) report("/test/login failed check", code);
+    try check(code == 0);
+    root.kernel.profiles.unload();
+    try expectFootprint(memory);
+}
+
 /// The ready profiles run what they are for as it runs without them:
 /// the fixtures' self-contained .NET program in "dotnet-app", the Go
 /// program in "go-server" and a C program in "command", each with a
@@ -6601,6 +6621,7 @@ fn runCases() noreturn {
         .{ .name = "set-user-ID and set-group-ID programs as Linux's: the IDs, capabilities and AT_SECURE they give, nothing under no_new_privs, nosuid, a script or a view, the bits cleared by a write, a truncation and chown (ring 3)", .func = setidPrograms },
         .{ .name = "profiles applied at execve: a person's default, a program's files and network whoever starts it, the network taken away, a person's keys neither read nor sent, a script's profile, a running program keeping its, who loads, the loader leaving out a wrong file (ring 3)", .func = profilesProgram },
         .{ .name = "the ready profiles run the .NET, Go and C fixtures as without them (ring 3)", .func = readyProfiles },
+        .{ .name = "a session at login: loginuid and sessionid as Linux's, a person logged in on a terminal with their runtime directory theirs alone and limited, every process of the session ended at its end however fast it forks, wrong passwords refused slowly, a second person kept out, the directory gone after the last session (ring 3)", .func = loginProgram },
         .{ .name = "a view narrowed by another thread while execve takes a set-user-ID program's IDs: the program built again without them if the view leaves them out by then, with them if it lists them (ring 3)", .func = setidRacedNarrowing },
         .{ .name = "permissions as Linux's: the owner's, group's and others' bits, search on every directory of a walk, making and removing in a directory, the sticky bit, execve, access by the real IDs, capabilities kept or dropped (ring 3)", .func = permissions },
         .{ .name = "O_PATH: a descriptor of a name opens nothing, what works on one and what is EBADF, a link itself, no way around a permission, a right or a view (ring 3)", .func = pathDescriptors },

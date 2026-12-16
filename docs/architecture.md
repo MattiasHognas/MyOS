@@ -840,12 +840,13 @@ comes out as a sync file, and blob resources, whose memory of the
 host's is mapped into a program from the device's host-visible region
 (a place of it for each blob, given once); the render node `/dev/dri/renderD128` makes
 these calls alone
-([decisions](decisions.md#virtio-gpus-3d-side-a-context-of-the-hosts-renderer-for-each-file)). A desktop is Debian's, started from Debian's side as
-user 0: `systemd-udevd` and `udevadm trigger` give the input devices
-and the card their properties, `seatd` (with no virtual terminal,
-`SEATD_VTBOUND=0`) opens them for the compositor, and sway draws with
-the CPU (`WLR_RENDERER=pixman`, `LIBSEAT_BACKEND=seatd`) in a runtime
-directory made for user 0. Its clients draw with the CPU too: OpenGL
+([decisions](decisions.md#virtio-gpus-3d-side-a-context-of-the-hosts-renderer-for-each-file)). A desktop is Debian's, started from Debian's side: as
+user 0, `systemd-udevd` and `udevadm trigger` give the input devices
+and the card their properties and `seatd` (with no virtual terminal,
+`SEATD_VTBOUND=0`) opens them for the compositor; a person logged in
+([sessions](#subsystems)) starts sway, which draws with the CPU
+(`WLR_RENDERER=pixman`, `LIBSEAT_BACKEND=seatd`) in their runtime
+directory. Its clients draw with the CPU too: OpenGL
 and OpenGL ES with Mesa's llvmpipe and Vulkan with its lavapipe, which
 hand sway their frames in shared memory (`wl_shm`) and need no GPU,
 render node or `udmabuf`. Where the virtio-gpu has a 3D side, sway runs as a
@@ -1033,6 +1034,22 @@ what the profile gives. Read: `src/kernel/profiles.zig`,
 `profile_apply.zig`, `profile_table.zig`, `app/bin/profiles.zig`,
 [decisions](decisions.md#how-a-profile-works).
 
+**Sessions.** A person logs in through MyOS's `login`
+(`/usr/lib/myos/login`, `app/bin/login.zig`; `/usr/sbin/login`), run by
+user 0 on a terminal: it checks the password against `/etc/shadow`
+(yescrypt and SHA-512 crypt, `app/pwhash.zig`), marks itself with the
+person's login user and a new session (`/proc/self/loginuid`, which
+every process it starts inherits and a person cannot change), mounts
+their runtime directory `/run/user/<uid>` (a `tmpfs` of a tenth of the
+memory, theirs with mode 0700) at their first session, and starts their
+shell as them, which the kernel gives the person's view (their home and
+runtime directory to change). When the shell ends, the kernel ends every
+process of the session in one step (`myos_end_session`,
+`process.endSession`: a process forking meanwhile makes no child), and
+the directory is unmounted after the person's last session. Read:
+`app/bin/login.zig`, `src/kernel/process.zig` (`setLoginUid`,
+`endSession`), [decisions](decisions.md#a-session-at-login).
+
 **Diagnostics.** Log levels, assertions per subsystem, symbolized
 backtraces, and fault reports. Read: [debugging](debugging.md),
 `src/kernel/debug/`.
@@ -1049,7 +1066,8 @@ finds the layout it has.
 | Path | Holds |
 | --- | --- |
 | `/usr/bin` | Programs: MyOS's own (`sh`, `ls`, `cat`, `ps`, ...: `app/bin/`) and installed ones |
-| `/usr/sbin` | The system's programs, as Debian puts them; in the image only `init`, a link to MyOS's |
+| `/usr/sbin` | The system's programs, as Debian puts them; in the image `init`, `profiles` and `login`, links to MyOS's |
+| `/usr/lib/myos/login` | MyOS's `login`, which gives a person a session on a terminal (`/usr/sbin/login` is a link to it) ([sessions](#subsystems)) |
 | `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
 | `/usr/lib/myos/seed` | MyOS's `seed`, which `init` runs to unpack Debian's first tree at the first boot ([boot](#boot)) |
 | `/usr/lib/myos/userland` | MyOS's `userland`, which brings Debian's tree from Debian's archive at the prompt (`userland install debian`) and takes it away again (`userland remove debian`); `/usr/bin/userland` is a link to it ([boot](#boot)) |
@@ -1066,6 +1084,7 @@ finds the layout it has.
 | `/home`, `/root` | Users' files |
 | `/opt/<app>` | Self-contained applications, such as a `dotnet publish` folder |
 | `/var`, `/run` | State the system keeps (on the state partition, when the system boots from its disk); what is only there while it runs |
+| `/run/user/<uid>` | A person's runtime directory (`XDG_RUNTIME_DIR`) while they are logged in: in memory, theirs alone, made by `login` |
 | `/tmp` | Temporary files, in memory (`fs/tmpfs.zig`) |
 | `/mnt`, `/media` | Other disks |
 | `/proc`, `/sys`, `/sys/fs/cgroup` | Made by the kernel: filesystems of its own, mountable anywhere (`fs/proc.zig`, `fs/sysfs.zig`, `procfs.zig`; [the kernel's own filesystems](#subsystems)) |

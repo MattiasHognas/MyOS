@@ -184,6 +184,39 @@ set passwords, `su` changes user with a password, and `sudo` works for
 users with a line in `/etc/sudoers.d`. Programs built for Linux x86-64
 run unchanged: .NET, Go, Rust and C.
 
+### Logging in as a person
+
+The console's prompt is user 0's. A person logs in on it with MyOS's
+own `login` (Debian's `login`, PAM and `elogind` are not used):
+
+```
+# apt install passwd
+# useradd -m -s /bin/bash -G video ana
+# chpasswd <<<'ana:a password'
+# profiles load
+# login
+myos login: ana
+Password:
+ana@myos:~$
+```
+
+- `profiles load` again after a user is made: a person's programs see
+  their home by the table of profiles, which knows the homes as they
+  were when it was loaded.
+- The password is checked against `/etc/shadow` as `passwd` and
+  `chpasswd` write it (yescrypt, Debian's default, or SHA-512). A wrong
+  one is answered after three seconds; after three tries `login` ends.
+- The session: `XDG_RUNTIME_DIR` is `/run/user/<uid>`, in memory, the
+  person's alone (mode 0700), at most a tenth of the memory. The
+  person's programs may write there, in their home, `/tmp` and
+  `/var/tmp`, and not elsewhere in the system's tree.
+- `exit` logs out: every program of the session ends, those that left
+  for a session of their own too, and the runtime directory goes with
+  the person's last session. The prompt is user 0's again.
+- A compositor runs as the person: `seatd -g video` started by user 0
+  gives it the display and the input devices, and the person starts
+  `sway` from their shell (with `LIBSEAT_BACKEND=seatd`).
+
 To take Debian away again:
 
 ```

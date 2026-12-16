@@ -1,9 +1,10 @@
 # Typed in the "desktop_virtio" scenario's boot (scripts/test-qemu.sh),
 # as the desktop scenario's session, on a machine whose display is a
 # virtio-gpu of two outputs (the console on the VGA beside it): apt
-# installs sway, foot, seatd, udev and wlr-randr from the archive the
-# host serves (@PORT@); udevd, seatd and sway (drawing with the CPU)
-# start as in the desktop scenario. sway finds the card's one output the
+# installs sway, foot, seatd, udev, wlr-randr and passwd from the archive
+# the host serves (@PORT@); udevd and seatd start, a person is made and
+# logs in, and sway (drawing with the CPU) starts as them, as in the
+# desktop scenario. sway finds the card's one output the
 # host shows (Virtual-1) and a foot window opens on it. Then the host
 # turns on the second output (`#vnc-resize 1`, as a VNC viewer of it
 # asks): the card's hotplug event, through udevd, has sway add
@@ -13,20 +14,30 @@
 # the kernel offers the new size as the preferred mode (in /sys and to
 # sway's next look), and sway is told to take it with `swaymsg output`;
 # a picture of that output again. Each wait is a poll with a deadline
-# (`w TRIES COMMAND`: 0.2 s apart).
+# (`w TRIES COMMAND`: 0.2 s apart). At the end the person logs out
+# and their runtime directory is gone.
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-apt-get install -y -qq --no-install-recommends udev sway foot seatd wlr-randr >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
+apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd wlr-randr >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
 /usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
 udevadm trigger --type=subsystems --action=add; udevadm trigger --type=devices --action=add; timeout 120 udevadm settle; echo settle=$?
 echo card $(udevadm info -q property /dev/dri/card0 | grep -E '^(ID_PATH|DEVNAME)=' | sort)
-mkdir -p /run/user/0 && chmod 0700 /run/user/0; echo runtime=$?
+useradd -m -s /bin/bash -G video ana; echo useradd=$?
+echo 'ana:correct horse' | chpasswd; echo chpasswd=$?
+profiles load; echo profiles=$?
 SEATD_VTBOUND=0 seatd -g video >/tmp/seatd.log 2>&1 & seatd_pid=$!; w 300 '[ -S /run/seatd.sock ]'; echo seatd=$?
-export XDG_RUNTIME_DIR=/run/user/0 WLR_RENDERER=pixman LIBSEAT_BACKEND=seatd LANG=C.UTF-8
-sway -d >/tmp/sway.log 2>&1 & sway_pid=$!; export SWAYSOCK=/run/user/0/sway-ipc.0.$sway_pid.sock
+login
+#until login: 
+#type ana
+#until Password: 
+#type correct horse
+w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
+echo session $(id -un) runtime=$XDG_RUNTIME_DIR
+export WLR_RENDERER=pixman LIBSEAT_BACKEND=seatd LANG=C.UTF-8
+sway -d >/tmp/sway.log 2>&1 & sway_pid=$!; export SWAYSOCK=$XDG_RUNTIME_DIR/sway-ipc.$(id -u).$sway_pid.sock
 w 600 'swaymsg -t get_outputs | grep -q current_mode'; echo sway=$?; kill -0 $sway_pid 2>/dev/null || tail -60 /tmp/sway.log; export WAYLAND_DISPLAY=$(grep -m1 -o "Running compositor on wayland display '[^']*'" /tmp/sway.log | tr -d "'" | cut -d' ' -f6)
 outs() { swaymsg -p -t get_outputs | awk '/^Output/ { o = $2 } /Current mode/ { printf "%s=%s ", o, $3 }'; echo; }
 echo outputs-first $(outs)
@@ -58,5 +69,7 @@ sleep 2; echo ready for a picture | tr a-z A-Z
 #screendump resized gpu0 0
 grep '[[]ERROR[]]' /tmp/sway.log | cut -d' ' -f2- | sort -u
 swaymsg exit; wait $sway_pid; echo sway-exit=$?
+exit
+echo after-logout runtime=$([ -e /run/user/1000 ] && echo there || echo gone)
 kill $seatd_pid; wait $seatd_pid; udevadm control --exit; echo ended
 exit 0

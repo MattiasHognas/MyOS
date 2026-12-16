@@ -20,7 +20,8 @@
 //!
 //! A path is absolute and plain (no `.` or `..` part, no empty one, no
 //! slash at its end but `/` itself). In a profile's read and write paths,
-//! `~` is the home of the user the program runs as, alone or before a
+//! `~` is the home of the user the program runs as, and `$XDG_RUNTIME_DIR`
+//! its runtime directory (`/run/user/<uid>`), each alone or before a
 //! slash and more.
 
 const std = @import("std");
@@ -85,11 +86,20 @@ pub fn isPlain(p: []const u8) bool {
     return true;
 }
 
-/// Whether `p` is a path a profile may list: plain, or `~` alone or
-/// followed by a plain path.
+/// The word a profile names the runtime directory of the user the
+/// program runs as by (`/run/user/<uid>`, as a login makes it), alone or
+/// before a slash and more.
+pub const RUNTIME = "$XDG_RUNTIME_DIR";
+/// The longest runtime directory: `/run/user/` and a user ID.
+pub const RUNTIME_MAX = "/run/user/".len + 10;
+
+/// Whether `p` is a path a profile may list: plain, or `~` or `RUNTIME`
+/// alone or followed by a plain path.
 pub fn isProfilePath(p: []const u8) bool {
     if (p.len == 1 and p[0] == '~') return true;
     if (p.len > 1 and p[0] == '~') return isPlain(p[1..]);
+    if (std.mem.eql(u8, p, RUNTIME)) return true;
+    if (std.mem.startsWith(u8, p, RUNTIME)) return p.len > RUNTIME.len + 1 and isPlain(p[RUNTIME.len..]);
     return isPlain(p);
 }
 
@@ -127,9 +137,16 @@ fn has(list: []const []const u8, p: []const u8) bool {
 }
 
 /// `p` of a profile with its `~` made `home` (null: there is no home, and
-/// the path names nothing), into `out`; null if it does not fit or names
-/// nothing.
-pub fn expandHome(p: []const u8, home: ?[]const u8, out: []u8) ?[]const u8 {
+/// the path names nothing) and its `RUNTIME` the runtime directory of
+/// user `uid`, into `out`; null if it does not fit or names nothing.
+pub fn expand(p: []const u8, home: ?[]const u8, uid: u32, out: []u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, p, RUNTIME)) {
+        const rest = p[RUNTIME.len..];
+        const base = std.fmt.bufPrint(out, "/run/user/{d}", .{uid}) catch return null;
+        if (base.len + rest.len > out.len) return null;
+        @memcpy(out[base.len..][0..rest.len], rest);
+        return out[0 .. base.len + rest.len];
+    }
     if (p.len == 0 or p[0] != '~') return p;
     const h = home orelse return null;
     const rest = p[1..];
@@ -418,6 +435,7 @@ pub fn rule(actions: u32, addr: [4]u8, prefix: u8, port_min: u16, port_max: u16)
 }
 
 /// What a person's program with no profile of its own may change besides
-/// its home: the places for temporary files, and the kernel's own trees
-/// (`/dev`, `/proc`), where Linux's permissions decide.
-pub const PERSON_WRITES = [_][]const u8{ "/tmp", "/var/tmp", "/dev", "/proc" };
+/// its home: its own runtime directory (no other person's), the places for
+/// temporary files, and the kernel's own trees (`/dev`, `/proc`), where
+/// Linux's permissions decide.
+pub const PERSON_WRITES = [_][]const u8{ RUNTIME, "/tmp", "/var/tmp", "/dev", "/proc" };

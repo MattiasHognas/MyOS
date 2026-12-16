@@ -1596,7 +1596,7 @@ Next free id: NET-40
 
 ## Memory and scheduling
 
-Next free id: MEM-28
+Next free id: MEM-29
 
 *Planned*
 
@@ -1628,11 +1628,39 @@ Next free id: MEM-28
   counts `RLIMIT_NPROC` for each user, lets user 0 past it and has
   `threads-max` follow the memory. `hackbench 50 process 1000` fails,
   `ulimit -p` changes nothing, and what it leaves blocked makes every
-  later `fork` fail until it is killed.
+  later `fork` fail until it is killed. The descendant count also does
+  not hold a process that forks and exits at once: the child moves to
+  the adopter and the count goes off the old ancestors
+  (`reparentChildren`), so six such loops with `RLIMIT_NPROC` 64 in
+  `/test/login` are not held by it. Linux counts `RLIMIT_NPROC` for
+  each real user (`EAGAIN` at `fork` and `clone`; `CAP_SYS_RESOURCE`
+  and `CAP_SYS_ADMIN` pass it; the count moves with the real user at
+  `setuid`), beside or in place of the descendant charge.
   - *Done when*: the machine's ceiling follows its memory as Linux's
     `threads-max` does (and is no larger), `RLIMIT_NPROC` is a user's
     limit that user 0 passes, `hackbench 50 process 1000` runs on
-    2 GiB, and running out is still a clean `EAGAIN`.
+    2 GiB, running out is still a clean `EAGAIN`, a ring-3 check shows
+    fork-and-exit loops held by a user's `RLIMIT_NPROC`, and
+    `/test/login` with the fork refusal at a session's end taken out
+    fails by its check number (115) instead of running out of memory.
+- [ ] **MEM-28 An ended process's memory given back at its end, not when
+  it is waited for**: six processes that each fork and exit at once,
+  killed with their session in `/test/login` while the fork refusal
+  was taken out, used up the machine's memory within a second or two
+  ("no memory for the page it touched ... the machine has 0 free")
+  with some 6 to 12 of them alive at a time. In the test kernel no
+  `init` adopts orphans (`init_process` is null), so an orphan goes to
+  the ended process's parent (`reparentChildren`), there the test
+  process, which collected them every 50 ms; what piles up meanwhile
+  is ended processes not yet waited for. Not yet measured: how many,
+  and how much each one holds. Linux frees the address space, page
+  tables and files at exit (`exit_mm`, `exit_files`); a zombie keeps
+  only its small record.
+  - *Done when*: an ended process keeps only its record until it is
+    waited for (its address space, page tables and descriptors given
+    back at its end), and a ring-3 check of a fork-and-exit loop whose
+    orphans are collected slowly shows memory not growing with them.
+
 *When needed*
 
 - [ ] **MEM-27 A short sleep on an idle virtual machine, early by what
@@ -3213,26 +3241,13 @@ them, and a graphical terminal runs.
 
 *The session and sound*
 
-- [ ] **DESK-9 A session set up at login**: MyOS's own login on the
-  console (a program in `app/`, reading `/etc/passwd` and
-  `/etc/shadow` as Linux keeps them; no `login`, PAM or `elogind` from
-  Debian) that makes a person's session: `XDG_RUNTIME_DIR` as
-  `/run/user/<uid>`, made at their first login (theirs, mode 0700, in
-  memory, at most a tenth of the memory as `logind` sets it) and
-  removed after their last logout, with the session's programs ended;
-  the environment a compositor and its programs expect; the session's
-  view, in which the person's programs may write their own runtime
-  directory (a profile can narrow it to a socket or to nothing). The
-  desktop runs as that person, not as root. Debian's `seatd` still
-  gives the compositor its devices, until MyOS's own compositor; the
-  `logind` interface on D-Bus (`org.freedesktop.login1`) waits for
-  DESK-8, which is not planned.
-  - *Needs* nothing. *Done when*: a person logs in on the console and
-    lands in the compositor with `XDG_RUNTIME_DIR` set and theirs
-    alone, sway and niri draw on the GPU as that person, logging out
-    ends its programs and removes the directory, a second person's
-    session cannot read the first's, and a program filling the
-    directory stops at its limit.
+- [ ] **DESK-9 A session set up at login**: what is left of it. A person
+  logs in on the console through MyOS's `login` and lands in sway,
+  drawing with the CPU (the `desktop` and `desktop_virtio` scenarios)
+  and on the GPU (`desktop_virgl`); left: niri (DESK-34) started from a
+  login too.
+  - *Needs* DESK-34. *Done when*: niri draws on the GPU as a person
+    logged in through `login`, in the scenario that starts it.
 
 *The GPU*
 

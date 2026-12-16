@@ -91,6 +91,11 @@ mv "$initrd/usr/bin/profiles" "$initrd/usr/lib/myos/profiles"
 ln -s ../lib/myos/profiles "$initrd/usr/sbin/profiles"
 mkdir -p "$initrd/usr/share/myos/profiles" "$initrd/etc/myos/profiles"
 cp -r app/profiles/. "$initrd/usr/share/myos/profiles/"
+# `login`, which gives a person a session on a terminal, beside them,
+# with /usr/sbin/login the name user 0 calls it by (Debian's own login,
+# where it is installed, is /usr/bin/login, and not used).
+mv "$initrd/usr/bin/login" "$initrd/usr/lib/myos/login"
+ln -s ../lib/myos/login "$initrd/usr/sbin/login"
 
 # Limine, as `myos-install` puts it on a disk: its UEFI program, its
 # BIOS stages (limine-bios-hdd.bin: the boot sector and the second stage,

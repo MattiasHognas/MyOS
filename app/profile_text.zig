@@ -19,6 +19,7 @@
 //!   processes N`.
 //!
 //! A path is absolute, or `~` (the home of the user the program runs as)
+//! or `$XDG_RUNTIME_DIR` (its runtime directory, `/run/user/<uid>`)
 //! alone or before `/...`. Anything not granted is not: a profile with no
 //! `net` line has no network, with no `names` line binds no abstract
 //! name. `#` begins a comment; blank lines are nothing. A file with a
@@ -53,7 +54,7 @@ pub const Problem = enum {
     pub fn text(p: Problem) []const u8 {
         return switch (p) {
             .unknown_word => "not a word of a profile (use, read, write, net, names, limit)",
-            .bad_path => "not an absolute path, or ~ and one",
+            .bad_path => "not an absolute path, or ~ or $XDG_RUNTIME_DIR and one",
             .too_many_paths => "more than 64 paths to read and write",
             .too_many_names => "more than 16 names",
             .bad_name => "a name longer than 107 bytes, or none",

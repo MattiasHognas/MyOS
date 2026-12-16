@@ -20,6 +20,8 @@
 //!                          the filesystems, as Linux lists them: the
 //!                          VFS's mounts and the kernel's own (`mountsText`)
 //!   /proc/<pid>/cgroup     "0::/": the one control group, at the root
+//!   /proc/<pid>/loginuid, sessionid
+//!                          who logged in to its session, and which session
 //!
 //!   /proc/stat               the machine's counters and what the CPUs did
 //!                           (`top` reads it; nothing keeps CPU time
@@ -99,6 +101,12 @@ pub const File = enum {
     schedstat,
     /// `/proc/<pid>/timers`: its POSIX timers, as Linux lists them.
     timers,
+    /// `/proc/<pid>/loginuid` and `sessionid`: who logged in to the
+    /// session it is of, and which session (`Process.audit`), as Linux's
+    /// audit says them; `loginuid` is written by a login
+    /// (`process.setLoginUid`).
+    loginuid,
+    sessionid,
     meminfo,
     /// `/proc/uptime`, `/proc/loadavg` and `/proc/version`: how long the
     /// machine has run (`uptime`, `top`, `pstree`, `w`), how busy it is
@@ -197,7 +205,7 @@ pub fn inputFile(group: u2) File {
 /// if `per_process`, or below `/proc`.
 pub fn find(name: []const u8, per_process: bool) ?File {
     const table = if (per_process)
-        &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts }, .{ "timers", .timers } }
+        &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts }, .{ "timers", .timers }, .{ "loginuid", .loginuid }, .{ "sessionid", .sessionid } }
     else
         &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts }, .{ "cmdline", .boot_cmdline }, .{ "interrupts", .interrupts } };
     for (table) |entry| {
@@ -761,6 +769,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .profile => @import("profile.zig").report(heap.allocator),
         .mounts => mountsText(p, false),
         .mountinfo => mountsText(p, true),
+        .loginuid, .sessionid => auditText(file, p),
         else => smallText(file, p),
     };
 }
@@ -790,10 +799,19 @@ noinline fn cpuTicks(p: *proc.Process, tid: ?u64) [4]u64 {
     return out;
 }
 
+/// `loginuid` or `sessionid`: the number alone, as Linux's, no newline;
+/// `(u32)-1` for none.
+noinline fn auditText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
+    const login = proc.loginOf(p);
+    const n = if (file == .loginuid) login.uid else login.session;
+    var buf: [10]u8 = undefined;
+    return heap.allocator.dupe(u8, std.fmt.bufPrint(&buf, "{d}", .{n}) catch unreachable);
+}
+
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile, .mounts, .mountinfo => unreachable, // `generateArg`'s
+        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile, .mounts, .mountinfo, .loginuid, .sessionid => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice

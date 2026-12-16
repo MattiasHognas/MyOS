@@ -443,7 +443,7 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
         .symlink => out.mode = 0o777,
         .file => if (h.kind == .exe) {
             out.mode = 0o777;
-        } else if (h.kind == .pid_file and h.file == @backingInt(procfs.File.comm) or h.kind == .tid_file and h.file == @backingInt(procfs.File.task_comm)) {
+        } else if (h.kind == .pid_file and (h.file == @backingInt(procfs.File.comm) or h.file == @backingInt(procfs.File.loginuid)) or h.kind == .tid_file and h.file == @backingInt(procfs.File.task_comm)) {
             out.mode = 0o644;
         },
         else => return false,

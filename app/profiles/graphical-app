@@ -3,5 +3,5 @@
 # is, and the network to connect to; no display device and no input
 # devices. Corrected against the first session that runs.
 use command
-write /run/user
+write $XDG_RUNTIME_DIR
 net connect any

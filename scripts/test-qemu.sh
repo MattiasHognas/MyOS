@@ -180,13 +180,17 @@
 #   desktop  the first desktop: as modetest, apt installs sway, foot,
 #          seatd, udev, evtest, wayland-utils, wlr-randr and grim; then
 #          udevd, evtest on the keys and the move QEMU injects (QMP),
-#          seatd without a virtual terminal and sway drawing with the
-#          CPU, two foot windows opened through swaymsg, a command typed
-#          into one by QEMU's virtio keyboard, wlr-randr, wayland-info
+#          seatd without a virtual terminal, a person made with useradd
+#          and chpasswd who logs in on the console through MyOS's
+#          `login` (their runtime directory theirs, full at its limit),
+#          and sway as that person drawing with the CPU, two foot
+#          windows opened through swaymsg, a command typed into one by
+#          QEMU's virtio keyboard, wlr-randr, wayland-info
 #          and grim, the focus moved and a window closed; then vkcube
 #          on lavapipe and a short glmark2 (OpenGL ES) on llvmpipe, its
-#          score shown (session-desktop.txt). QEMU's `screendump` of the
-#          two windows and of the one left is held by `tools/screen-check
+#          score shown; the person logs out and their runtime directory
+#          and processes are gone (session-desktop.txt). QEMU's
+#          `screendump` of the two windows and of the one left is held by `tools/screen-check
 #          desktop` to sway's bar, the windows and the typed command's
 #          output, and those of vkcube's and glmark2's windows (four
 #          each, a second apart) by `tools/screen-check frame` to
@@ -197,9 +201,10 @@
 #   desktop_virgl  as desktop, on a virtio-gpu with its 3D side (as
 #          virgl's, which it needs a render node of the host's for):
 #          apt installs sway, foot, seatd, udev, grim, Mesa's OpenGL and
-#          glmark2; sway runs as user 1000 with OpenGL ES through
-#          Mesa's virgl on the render node, which udev's rule gives to
-#          group render and user 1000 without it is refused; a foot
+#          glmark2; a person in groups video and render logs in through
+#          `login` and runs sway with OpenGL ES through Mesa's virgl on
+#          the render node, which udev's rule gives to group render and
+#          user 1000 without it is refused; a foot
 #          window, then glmark2, whose renderer is virgl, then (with
 #          Venus: QEMU's venus= and a Vulkan driver on the host) vkcube,
 #          whose device is Venus (session-desktop-virgl.txt). grim's
@@ -615,7 +620,8 @@ wait_for_prompt() {
 # that display's output), "#vnc-resize HEAD W H" resizes output HEAD of
 # the display through its VNC server (`tools/vnc-resize`), "#keys DEVICE KEY..."
 # and "#keys-seen DEVICE KEY..." have QEMU's input devices press keys
-# (`inject_keys`); "# " lines are
+# (`inject_keys`), "#type TEXT" types TEXT and Enter at once, with no
+# prompt waited for (what `login` asks); "# " lines are
 # comments; \xNN in a line is a control character. A wait that gives up
 # (a prompt or an "#until" text that did not come in time) is written to
 # the file $3 as a line saying what was waited for, for how long, and
@@ -642,6 +648,12 @@ type_session() {
                 ;;
             "#keys "*) inject_keys ${line#\#keys } ;;
             "#keys-seen "*) inject_keys --seen ${line#\#keys-seen } ;;
+            "#type "*)
+                # A line for a program that asks for it with no shell's
+                # prompt (a login's name and password): typed at once.
+                typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
+                printf '%b\r' "${line#\#type }"
+                ;;
             "# "* | "#") ;;
             *)
                 if [[ "$line" =~ ^\\x[0-9a-fA-F]{2}$ ]]; then
@@ -1606,7 +1618,7 @@ boot_scenario() {
         # As the desktop scenario, on a virtio-gpu with its 3D side
         # (virglrenderer on the host, as the virgl scenario's), the
         # console on the VGA beside it: sway renders with OpenGL ES
-        # through Mesa's virgl, as user 1000.
+        # through Mesa's virgl, as a person logged in through `login`.
         desktop_virgl)
             has_render_node || return 0
             iso="$out/os-seed.iso"
@@ -2427,11 +2439,24 @@ run_scenario() {
             expect_line '^evtest event[0-9]+ Input device name: "QEMU Virtio Keyboard": KEY_A=1 KEY_A=0 $'
             expect_line '^evtest event[0-9]+ Input device name: "QEMU QEMU USB Keyboard": KEY_RIGHTCTRL=1 KEY_RIGHTCTRL=0 $'
             expect_line '^evtest event[0-9]+ Input device name: "QEMU QEMU USB Mouse": REL_X=5 $'
-            # The seat without a virtual terminal, and sway on it: an
-            # output with the screen's mode, as sway and wlr-randr (the
-            # output-management protocol) say it, and the globals.
-            expect_line '^runtime=0$'
+            # A person made as Debian makes one, their password's hash
+            # yescrypt with Debian's cost, the profiles loaded again for
+            # their home; the seat without a virtual terminal, user 0's.
+            expect_line '^useradd=0$'
+            expect_line '^chpasswd=0 \$y\$j9T\$$'
+            expect_line '^profiles=0$'
             expect_line '^seatd=0$'
+            # The person logged in on the console: their session, their
+            # runtime directory theirs alone, full at a tenth of the
+            # memory, /run/user not theirs to change.
+            expect_line '^session ana 1000 groups=ana,video runtime=/run/user/1000 700 ana type=tty loginuid=1000 same-session=yes$'
+            expect_line "^head: error writing 'standard output': No space left on device$"
+            expect_line '^fill=1 [0-9]+ KiB$'
+            expect_line "^touch: cannot touch '/run/user/other': Read-only file system$"
+            expect_line '^others=1$'
+            # sway as that person, on the seat: an output with the
+            # screen's mode, as sway and wlr-randr (the output-management
+            # protocol) say it, and the globals.
             expect_line '^sway=0$'
             expect_line '^  Current mode: [0-9]+x[0-9]+ @ 60\.000 Hz$'
             expect_line '^  Enabled: yes$'
@@ -2470,6 +2495,9 @@ run_scenario() {
             expect_line '^ +glmark2 Score: [0-9]+ *$'
             echo "note: glmark2 on llvmpipe: $(grep -a -m1 -o 'glmark2 Score: [0-9]*' "$log"); FPS $(grep -a -o '^\[[a-z]*\].*: FPS: [0-9]*' "$log" | sed 's/\].*FPS:/]/' | tr '\n' ' ')"
             expect_line '^sway-exit=0$'
+            # Logged out: the runtime directory gone and no process of the
+            # person's left, the one that left the session too.
+            expect_line '^after-logout runtime=gone mounted=0 left=0$'
             expect_line '^ended$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the desktop boot"
@@ -2504,8 +2532,12 @@ run_scenario() {
             expect_line '^settle=0$'
             # udev finds the card on its PCI device, as on Linux.
             expect_line '^card DEVNAME=/dev/dri/card0 ID_PATH=pci-0000:00:[0-9a-f]{2}\.0$'
-            expect_line '^runtime=0$'
+            expect_line '^useradd=0$'
+            expect_line '^chpasswd=0$'
+            expect_line '^profiles=0$'
             expect_line '^seatd=0$'
+            # sway as a person logged in on the console.
+            expect_line '^session ana runtime=/run/user/1000$'
             expect_line '^sway=0$'
             # sway on the one output the host shows, at its size; then
             # the second the host turned on, added on the hotplug event.
@@ -2529,6 +2561,7 @@ run_scenario() {
             expect_line '^mode-set=0$'
             expect_line '^outputs-resized Virtual-1=1024x768 Virtual-2=800x600$'
             expect_line '^sway-exit=0$'
+            expect_line '^after-logout runtime=gone$'
             expect_line '^ended$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the desktop_virtio boot"
@@ -2558,10 +2591,14 @@ run_scenario() {
             expect_line '^settle=0$'
             expect_line '^render-after 660 root render$'
             expect_line '^render-without-group=[12]$'
-            expect_line '^runtime=0$'
+            expect_line '^useradd=0$'
+            expect_line '^chpasswd=0$'
+            expect_line '^profiles=0$'
             expect_line '^seatd=0$'
-            # sway as user 1000, rendering through Mesa's virgl, its
-            # buffers from GBM on the render node.
+            # sway as a person logged in on the console, in groups video
+            # and render, rendering through Mesa's virgl, its buffers
+            # from GBM on the render node.
+            expect_line '^session ana 1000 groups=ana,(video,render|render,video) runtime=/run/user/1000$'
             expect_line '^sway=0$'
             expect_line '^sway-renderer GL renderer: virgl '
             expect_line '^Using DRM node /dev/dri/renderD128$'
@@ -2577,6 +2614,7 @@ run_scenario() {
             expect_line '^ +GL_RENDERER: +virgl '
             expect_line '^ +glmark2 Score: [0-9]+ *$'
             expect_line '^sway-exit=0$'
+            expect_line '^after-logout runtime=gone$'
             expect_line '^ended$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the desktop_virgl boot"

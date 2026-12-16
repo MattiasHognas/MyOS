@@ -10,7 +10,8 @@
 //! A program with no profile of its own run as a person (an effective
 //! user ID in `profile_table.isPerson`'s range) gets the default: the
 //! system's tree as the loader listed it and the person's home to see,
-//! the home and the places for temporary files to change; its network,
+//! the home, the person's runtime directory (`/run/user/<uid>`) and the
+//! places for temporary files to change; its network,
 //! names and limits stay as they are. User 0's programs and the
 //! system's users' are not narrowed by default.
 
@@ -66,7 +67,7 @@ pub noinline fn make(t: *const profiles.Table, which: *const Which, uid: u32, ol
         .person => null,
     };
     const of: ?*const table_fmt.Program = if (prog) |*p| p else null;
-    if (!same_view) made.view = try viewOf(t, of, t.homeOf(uid), old_view, key);
+    if (!same_view) made.view = try viewOf(t, of, t.homeOf(uid), uid, old_view, key);
     if (of) |p| {
         const same_net = if (old_net) |g| g.key == key else false;
         if (!same_net) made.net = try grantOf(p, old_net, key);
@@ -84,14 +85,17 @@ const Room = struct {
 /// A list of paths made the paths they are, in a room.
 const Paths = struct {
     room: *Room,
+    /// Whose runtime directory `$XDG_RUNTIME_DIR` is.
+    uid: u32,
     list: [][]const u8,
     n: usize = 0,
 
-    /// `s` of a profile: its `~` made `home` (left out without a home),
-    /// and in a view `v` with a root of its own, from that root.
+    /// `s` of a profile: its `~` made `home` (left out without a home) and
+    /// its `$XDG_RUNTIME_DIR` the user's runtime directory, and in a view
+    /// `v` with a root of its own, from that root.
     fn add(b: *Paths, s: []const u8, home: ?[]const u8, v: ?*const kview.View) void {
         const room = b.room.buf[b.room.at..];
-        var out = table_fmt.expandHome(s, home, room) orelse return;
+        var out = table_fmt.expand(s, home, b.uid, room) orelse return;
         if (kview.isMoving(v)) out = kview.realOf(v, out, room) orelse return;
         if (out.len != 0 and out.ptr == room.ptr) b.room.at += out.len;
         b.put(out);
@@ -116,8 +120,8 @@ const Paths = struct {
 
 /// The view program profile `of` gives (`view.applied`), or with none a
 /// person's default; made from `old`.
-noinline fn viewOf(t: *const profiles.Table, of: ?*const table_fmt.Program, home: ?[]const u8, old: ?*kview.View, key: u64) error{OutOfMemory}!*kview.View {
-    const extra = (if (home) |h| h.len else 0) + kview.rootOf(old).len;
+noinline fn viewOf(t: *const profiles.Table, of: ?*const table_fmt.Program, home: ?[]const u8, uid: u32, old: ?*kview.View, key: u64) error{OutOfMemory}!*kview.View {
+    const extra = (if (home) |h| h.len else 0) + table_fmt.RUNTIME_MAX + kview.rootOf(old).len;
     // How many paths, and how much room they take made what they are.
     var count: usize = 0;
     var bytes: usize = 0;
@@ -138,8 +142,8 @@ noinline fn viewOf(t: *const profiles.Table, of: ?*const table_fmt.Program, home
     const buf = try heap.allocator.alloc(u8, bytes);
     defer heap.allocator.free(buf);
     var room: Room = .{ .buf = buf };
-    var reads: Paths = .{ .room = &room, .list = slots[0..count] };
-    var writes: Paths = .{ .room = &room, .list = slots[count .. 2 * count] };
+    var reads: Paths = .{ .room = &room, .uid = uid, .list = slots[0..count] };
+    var writes: Paths = .{ .room = &room, .uid = uid, .list = slots[count .. 2 * count] };
     if (of) |p| {
         var it = p.reads.iterator();
         while (it.next()) |s| reads.add(s, home, old);
@@ -156,7 +160,13 @@ noinline fn viewOf(t: *const profiles.Table, of: ?*const table_fmt.Program, home
             writes.add(h, null, old);
             writes.alsoIn(before, &reads);
         }
-        for (table_fmt.PERSON_WRITES) |s| writes.add(s, null, old);
+        for (table_fmt.PERSON_WRITES) |s| {
+            const before = writes.n;
+            writes.add(s, null, old);
+            // The runtime directory is to be seen too: it is not of the
+            // system's tree when `/run` is left out of it.
+            if (s.len != 0 and s[0] == '$') writes.alsoIn(before, &reads);
+        }
     }
     var at = 2 * count;
     const paths = slots[at..][0 .. seen.len + count];
