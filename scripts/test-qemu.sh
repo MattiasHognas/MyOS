@@ -2029,7 +2029,7 @@ run_scenario() {
     # MYOS_USERLAND_APT=0 leaves that part out on purpose, saying so, and
     # is no failure: CI runs it in one build's job alone (ReleaseSafe).
     if [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" && "${MYOS_USERLAND_APT:-1}" == 0 ]]; then
-        echo "note: MYOS_USERLAND_APT=0: what the userland scenario's apt installs from the archive of Debian's own packages is left out (CI runs it in the ReleaseSafe build's job)"
+        echo "note: MYOS_USERLAND_APT=0: what the userland scenario's apt installs from the archive of Debian's own packages is left out (CI runs it in the ReleaseSafe build's userland job)"
     elif [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" ]] && ! make_debian_archive "$out/userland/archive"; then
         local pinned
         pinned="$(grep -v '^#' tools/archive/archive.sha256 | awk 'NF{print $1; exit}')"
@@ -2063,7 +2063,7 @@ run_scenario() {
             return
         fi
         if [[ "${MYOS_USERLAND_APT:-1}" == 0 ]]; then
-            skip "MYOS_USERLAND_APT=0: Debian's packages from the archive are left out (CI runs it in the ReleaseSafe build's job)"
+            skip "MYOS_USERLAND_APT=0: Debian's packages from the archive are left out (CI runs it in the ReleaseSafe build's jobs)"
             return
         fi
         mkdir -p "$out/$scenario"

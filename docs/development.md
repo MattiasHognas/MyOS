@@ -1475,12 +1475,12 @@ package
   anywhere.
 - **Fetched** by `scripts/fetch-seed.sh archive` into
   `zig-out/archive/archive.tar`, as the seed is: by CI's `tools` job
-  into a cache of its own (keyed on the checksum), which one QEMU job
-  restores: `others` of ReleaseSafe, the build a release is made with.
-  The Debug and ReleaseFast `others` boot into the installed Debian
-  too, and leave `apt` against the archive out
-  (`MYOS_USERLAND_APT=0`). With an archive pinned, its absence in that
-  job is a failure (`MYOS_SEED_REQUIRED=1`), and what to do is what the
+  into a cache of its own (keyed on the checksum), which the QEMU jobs
+  of ReleaseSafe, the build a release is made with, that run `apt`
+  restore: `userland`, `desktop` and `gpu`. The Debug and ReleaseFast
+  `others` boot into the installed Debian too, and leave `apt` against
+  the archive out (`MYOS_USERLAND_APT=0`). With an archive pinned, its
+  absence in those jobs is a failure (`MYOS_SEED_REQUIRED=1`), and what to do is what the
   seed's absence asks for. `MYOS_ARCHIVE=<tar>` names another, and
   `tools/archive/make.sh zig-out/archive` makes the real one on any
   host.
@@ -1808,7 +1808,8 @@ run as they are, under Debian's own libc6, libstdc++6 and libgcc-s1:
   server that is sent SIGABRT or SIGSEGV from outside does not end, as
   on Linux.
 - **In CI**: the scenario `userland` runs `dotnet-hello-app` in its
-  boot into the installed Debian, in every mode's `others` job: the
+  boot into the installed Debian, in every mode (the Debug and
+  ReleaseFast `others` jobs, ReleaseSafe's `userland`): the
   fixture CI already builds and caches (in the test image at
   `/fixtures`, which Debian's tree does not hide), under Debian's own
   libc6, whose package `dpkg -S` names as the owner of the dynamic

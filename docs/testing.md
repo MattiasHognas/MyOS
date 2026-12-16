@@ -548,7 +548,10 @@ the emulator may run slowly.
    default list (`all_scenarios`). CI boots it in each mode's `others` job,
    which runs all but the long suites. A long suite that is to have a job
    of its own goes into the `qemu` job's matrix in
-   `.github/workflows/ci.yml` and into that job's `--except` list.
+   `.github/workflows/ci.yml` and into that job's `--except` list; a
+   scenario for ReleaseSafe's own parts (`userland`, `desktop`, `gpu`)
+   into the list of them in the step that runs the scenarios, which
+   ReleaseSafe's `others` leaves out.
 3. Document it in the table above.
 
 ## Stack frame check
@@ -1504,15 +1507,17 @@ Tools ──┬── Host tests
         ├── Release ISO
         └── Build (Debug | ReleaseSafe | ReleaseFast)
               ├── QEMU tests | tests_smp | tests_kvm | others   (per mode)
+              │     (ReleaseSafe also: userland | desktop | gpu)
               └── QEMU uefi tests | tests_smp | hpet_off | others
                                   (Debug only: every scenario under OVMF)
 ```
 
-A pull request is 23 jobs, the 16 QEMU jobs at once. The longest path is
-the tools lookup, the Debug build (about 4 minutes with packing and
-upload) and a QEMU job: about 6 minutes for `tests`, 11 to 13 for a
-release build's `others` (about 4½ of them `userland`), against a limit
-of 30.
+A pull request is 26 jobs, the 19 QEMU jobs at once. The longest path is
+the tools lookup, a build (3 to 4 minutes with packing and upload) and
+the longest QEMU job, each against a limit of 30 minutes: about 6
+minutes for `tests`, 8 to 10 for an `others`, and in ReleaseSafe 8 to 11
+for `userland` (its boot into the installed Debian 6 to 8½ of them), 6
+to 7½ for `desktop` and about 9 or more for `gpu`.
 
 | Job | When | What it does |
 | --- | --- | --- |
@@ -1520,7 +1525,7 @@ of 30.
 | **Host tests** | Pull requests | `zig fmt --check`, `zig build test-host`, the model checks and the tests of the scripts (`test-next-version.sh`, `test-check-frames.sh`, `test-check-tools.sh`): what does not depend on the kernel's build mode, once |
 | **Host test coverage** | Pull requests | `zig build coverage`, and uploads the report. Informational: it does not fail the workflow, and it does not stand in for the host tests (it runs an LLVM build of them) |
 | **Build** (each mode) | Pull requests | Builds the kernel, the test kernel and the apps; runs the stack frame and syscall dispatch checks, which read that mode's kernels; packages the test image (`scripts/build.sh --package-test`, with the fixtures as cached: `MYOS_FIXTURES_PREBUILT=1`); builds the docs (Debug only); uploads what the QEMU jobs need as `build-<mode>` |
-| **QEMU** (each mode × `tests`, `tests_smp`, `tests_kvm`, `others`) | Pull requests | Unpacks its mode's build and boots scenarios from it without building anything (`MYOS_TEST_PREBUILT=1 scripts/test-qemu.sh ...`) |
+| **QEMU** (each mode × `tests`, `tests_smp`, `tests_kvm`, `others`; ReleaseSafe also `userland`, `desktop`, `gpu`) | Pull requests | Unpacks its mode's build and boots scenarios from it without building anything (`MYOS_TEST_PREBUILT=1 scripts/test-qemu.sh ...`) |
 | **QEMU uefi** (Debug × `tests`, `tests_smp`, `hpet_off`, `others`) | Pull requests | Every scenario but the KVM one, booted through OVMF as a machine that never booted before ([above](#what-every-boot-has)) |
 | **Release ISO** | Pull requests | `scripts/test-release.sh`: a release built as the release job builds it, and its ISO booted with the release kernel |
 | **Release** | Pushes to `main` | Tags the commit and publishes a GitHub release ([releases](development.md#releases)) |
@@ -1551,14 +1556,20 @@ they are never booted next to each other on one runner (four CPUs).
 
 - `tests_fxsave`, `hpet_off` and `e1000e`, each its own boot; the short
   scenarios, booted at once as locally; `persist`, `image`, `shell`,
-  `install`, `seed`, `userland` and `modetest`; and the KASLR check,
-  which compares the boots of the run it is in.
+  `install`, `seed`, `userland`, `modetest` and the desktops; and the
+  KASLR check, which compares the boots of the run it is in.
 - `MYOS_SEED_REQUIRED=1`: a build that came without the seed's image
   fails `seed` and `userland` instead of skipping them.
-- The ReleaseSafe job alone, the build a release is made with, restores
-  the archive, so `apt` installs Debian's own packages in `userland` and
-  `modetest` runs there; the Debug and ReleaseFast jobs leave that out,
-  saying so (`MYOS_USERLAND_APT=0`).
+- ReleaseSafe alone, the build a release is made with, runs `apt`
+  against the archive of Debian's own packages; the Debug and
+  ReleaseFast jobs leave that out, saying so (`MYOS_USERLAND_APT=0`),
+  and with it `modetest` and the desktops. Under the emulator those
+  scenarios are too long for one job, so ReleaseSafe has three more
+  parts, which its `others` leaves out (the step that runs the
+  scenarios lists them in one place): `userland`; `desktop`, which is
+  `modetest`, `desktop` and `desktop_virtio`; and `gpu`, which is
+  `virgl` and `desktop_virgl`. Those three restore the archive; `gpu`,
+  and the other modes' `others`, load `vgem` for a render node.
 - In Debug `others` leaves `hpet_off` out: the UEFI job runs it on the
   same kernel and the same machine without an HPET.
 - Two parts enable `/dev/kvm` (a udev rule: the hosted runners have KVM,
@@ -1569,7 +1580,7 @@ they are never booted next to each other on one runner (four CPUs).
   where `/dev/kvm` cannot be used: they would pass with `tests_kvm`
   skipped or the `dpkg` boots left out, a gate that never ran.
 - Every other scenario of the Debug `others` runs under the emulator
-  (each names the emulator's CPU itself), and the release `others` do
+  (each names the emulator's CPU itself), and the release builds' do
   throughout, `userland`'s boots with `dpkg` too (`MYOS_USERLAND_CPU=max`
   in those jobs): the emulator is slow and interleaves differently, and
   that is where timing bugs show.
@@ -1579,7 +1590,8 @@ they are never booted next to each other on one runner (four CPUs).
   cases it follows do not run.
 
 A failed job uploads its serial logs as `serial-logs-<mode>-<part>`. A
-failed `others` job also uploads what the host served in each boot of
+failed job that runs `userland` (the Debug and ReleaseFast `others`,
+ReleaseSafe's `userland`) also uploads what the host served in each boot of
 `userland` (`served.log`, and the whole server's `serve.log`) with the
 pcap of the boot into Debian where its checks failed, as
 `userland-net-<mode>`, kept 7 days: logs only, and the pcap with each

@@ -37,12 +37,15 @@ env:
 #   tools ──┬── host-tests
 #           ├── coverage
 #           └── build (Debug, ReleaseSafe, ReleaseFast)
-#                 └── qemu (each mode × tests, tests_smp, tests_kvm, others)
+#                 └── qemu (each mode × tests, tests_smp, tests_kvm, others;
+#                           ReleaseSafe also userland, desktop, gpu)
 #
 # The tools are made once, by the first job, and the others only restore
 # them. Each mode is built once and its test image booted in four jobs at
 # once: the three long suites one to a job (they time things, and a busy
-# runner would show in them) and everything else in the fourth.
+# runner would show in them) and everything else in the fourth; in
+# ReleaseSafe, the scenarios that install from Debian's archive in three
+# more.
 jobs:
   # Every tool cache, looked up and, where it is missing, made and saved;
   # the other jobs only restore them (.github/actions/tools, where the keys
@@ -429,7 +432,8 @@ jobs:
   # The QEMU scenarios of one build mode, booted from its build job's test
   # image without building anything (MYOS_TEST_PREBUILT): the long suites
   # one to a job, and the rest in "others", with the KASLR check (which
-  # compares their boots).
+  # compares their boots); in ReleaseSafe the scenarios with Debian's
+  # `apt` in jobs of their own (`include` below).
   qemu:
     name: QEMU ${{ matrix.part }} (${{ matrix.optimize }})
     needs: build
@@ -443,19 +447,27 @@ jobs:
       matrix:
         optimize: [Debug, ReleaseSafe, ReleaseFast]
         part: [tests, tests_smp, tests_kvm, others]
+        # ReleaseSafe, the build a release is made with, alone runs
+        # Debian's `apt` against the archive, and with it the scenarios
+        # that install from there, all under the emulator: too long for
+        # one job, so they have three of their own, which its "others"
+        # leaves out (the step that runs the scenarios lists them).
+        include:
+          - { optimize: ReleaseSafe, part: userland }
+          - { optimize: ReleaseSafe, part: desktop }
+          - { optimize: ReleaseSafe, part: gpu }
     steps:
       - uses: actions/checkout@v7
 
       # (The scenarios need only QEMU and the host's packages; and the
-      # scenario `userland`, where it boots into the Debian it installed,
-      # the archive `apt` installs from there: in "others" of ReleaseSafe
-      # alone, the build a release is made with. The other "others" boot
-      # into that Debian too, without `apt` against the archive:
-      # MYOS_USERLAND_APT=0 below.)
+      # scenarios that run Debian's `apt`, the archive it installs from:
+      # ReleaseSafe's userland, desktop and gpu parts. The other modes'
+      # "others" boot into the installed Debian too, without `apt`
+      # against the archive: MYOS_USERLAND_APT=0 below.)
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs ${{ (matrix.part == 'others' && matrix.optimize == 'ReleaseSafe') && 'archive' || '' }}
+          tools: qemu debs ${{ contains(fromJSON('["userland", "desktop", "gpu"]'), matrix.part) && 'archive' || '' }}
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu
@@ -479,8 +491,8 @@ jobs:
       # and left them out, and with KVM the install after the removal is
       # all of Debian again, with a boot into it. Every other scenario of
       # that job asks for the emulator's CPU whatever /dev/kvm is, and the
-      # release "others" stay under the emulator throughout (they are
-      # where slow boots and other interleavings showed timing bugs).
+      # release builds' scenarios stay under the emulator throughout (they
+      # are where slow boots and other interleavings showed timing bugs).
       # These two jobs need KVM: a runner without it, or one where this
       # fails, fails the job, rather than passing it with tests_kvm skipped
       # or the dpkg boots left out (scripts/test-qemu.sh would only say so).
@@ -501,13 +513,14 @@ jobs:
             exit 1
           fi
 
-      # The virgl scenario (in "others"): QEMU's virtio-gpu draws through
+      # The scenarios virgl and desktop_virgl (ReleaseSafe's "gpu", the
+      # other modes' "others"): QEMU's virtio-gpu draws through
       # virglrenderer on Mesa's llvmpipe, reached through a DRM render
       # node. The runners have no GPU, so the kernel's vgem gives one (in
       # the Azure kernel's linux-modules-extra, which the image may not
       # have). No render node fails the job here, saying so.
       - name: A render node for the virgl scenario
-        if: matrix.part == 'others'
+        if: matrix.part == 'gpu' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe')
         run: |
           if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
             sudo modprobe vgem || {
@@ -544,13 +557,25 @@ jobs:
           # below hold nothing of Debian's packages.
           MYOS_USERLAND_PCAP_MAXLEN: "54"
         run: |
-          if [[ "$PART" == others ]]; then
+          # The scenarios of ReleaseSafe's own parts, which its "others"
+          # leaves out.
+          declare -A own=(
+            [userland]="userland"
+            [desktop]="modetest desktop desktop_virtio"
+            [gpu]="virgl desktop_virgl"
+          )
+          if [[ -n "${own[$PART]:-}" ]]; then
+            # shellcheck disable=SC2086 # the names, split into words
+            scripts/test-qemu.sh ${own[$PART]}
+          elif [[ "$PART" == others ]]; then
             # (hpet_off in Debug is the UEFI job's: the same kernel on
             # the same machine without an HPET, and the longest of the
             # scenarios here.)
-            hpet_off=()
-            [[ "$OPTIMIZE" == Debug ]] && hpet_off=(hpet_off)
-            scripts/test-qemu.sh --except tests tests_smp tests_kvm "${hpet_off[@]}"
+            except=(tests tests_smp tests_kvm)
+            [[ "$OPTIMIZE" == Debug ]] && except+=(hpet_off)
+            # shellcheck disable=SC2206 # the names, split into words
+            [[ "$OPTIMIZE" == ReleaseSafe ]] && except+=(${own[*]})
+            scripts/test-qemu.sh --except "${except[@]}"
           else
             scripts/test-qemu.sh "$PART"
           fi
@@ -567,7 +592,7 @@ jobs:
         run: scripts/test-qemu.sh tests
 
       - name: Upload serial logs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: serial-logs-${{ matrix.optimize }}-${{ matrix.part }}
@@ -580,7 +605,7 @@ jobs:
       # check of that boot failed; headers alone, as above). Logs only:
       # nothing of the tree, the seed or the archive.
       - name: Upload the userland scenario's network logs
-        if: failure() && matrix.part == 'others'
+        if: failure() && (matrix.part == 'userland' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe'))
         uses: actions/upload-artifact@v7
         with:
           name: userland-net-${{ matrix.optimize }}
