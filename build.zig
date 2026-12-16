@@ -258,6 +258,15 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(userProgram(b, "driver-virtio_net", "src/drivers/virtio_net_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-virtio_input", "src/drivers/virtio_input_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-xhci", "src/drivers/xhci_main.zig", 0x40_0000, user_target, .ReleaseSafe));
+    // NVMe's, as it ships, and for the tests with the test kernel's
+    // faults (`/test/nvmedrv`, which the test kernel starts instead).
+    inline for (.{ .{ "driver-nvme", false }, .{ "test-nvmedrv", true } }) |v| {
+        const exe = userProgram(b, v[0], "src/drivers/nvme_main.zig", 0x40_0000, user_target, .ReleaseSafe);
+        const nvme_options = b.addOptions();
+        nvme_options.addOption(bool, "faults", v[1]);
+        exe.root_module.addOptions("nvme_options", nvme_options);
+        b.installArtifact(exe);
+    }
     // User-mode test programs, packaged into the test initrd as /test/<name>.
     const user_lib = b.createModule(.{
         .root_source_file = b.path("tests/user/lib.zig"),
@@ -291,7 +300,7 @@ pub fn build(b: *std.Build) void {
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
         "revoke",     "nl80211",     "packet",       "wifi_join",      "wifi_ap",
-        "drm_virgl",  "login",
+        "drm_virgl",  "login",       "blockdrv",
     }) |name| {
         @setEvalBranchQuota(4000);
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
@@ -323,7 +332,7 @@ pub fn build(b: *std.Build) void {
         }));
         // A driver that runs as a process: the driver interface, with
         // system calls behind it, and the device's calls.
-        if (comptime std.mem.eql(u8, name, "pcidev")) exe.root_module.addImport("driver_proc", b.createModule(.{
+        if (comptime std.mem.eql(u8, name, "pcidev") or std.mem.eql(u8, name, "blockdrv")) exe.root_module.addImport("driver_proc", b.createModule(.{
             .root_source_file = b.path("src/drivers/driver_proc.zig"),
             .target = user_target,
             .optimize = optimize,
@@ -811,6 +820,9 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "nvme_cmd", "src/drivers/nvme_cmd.zig" },
         .{ "vtd_core", "src/drivers/vtd_core.zig" },
         .{ "amdvi_core", "src/drivers/amdvi_core.zig" },
+        .{ "iova", "src/drivers/iova.zig" },
+        .{ "pcblock_core", "src/kernel/pcblock_core.zig" },
+        .{ "iommu_table", "src/drivers/iommu_table.zig" },
         .{ "mkgpt", "tools/mkgpt/image.zig" },
         .{ "fat32", "src/kernel/fs/fat32.zig" },
         .{ "mkfat", "tools/mkfat/image.zig" },
@@ -1042,6 +1054,7 @@ fn kernelArtifact(
     options.addOption(bool, "poison", kopts.poison or test_extras);
     // Benchmarked kernels sample where the time goes (`profile.zig`).
     options.addOption(bool, "profile", kopts.bench);
+    options.addOption(bool, "bench", kopts.bench);
     // Every function of the test kernel measures its stack (`-Dstack-probe`).
     const probe = is_test and kopts.stack_probe;
     options.addOption(bool, "stack_probe", probe);

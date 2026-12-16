@@ -31,6 +31,9 @@ const input_cases = @import("input_cases.zig");
 const drm_cases = @import("drm_cases.zig");
 const wifi_cases = @import("wifi_cases.zig");
 const link_cases = @import("link_cases.zig");
+const iommu_cases = @import("iommu_cases.zig");
+const pcblock_cases = @import("pcblock_cases.zig");
+const nvme_proc_cases = @import("nvme_proc_cases.zig");
 
 const log = std.log.scoped(.tests);
 
@@ -1050,6 +1053,7 @@ fn poisonBounded() TestError!void {
 /// The kernel holds exactly the memory it held at `before`: free pages,
 /// heap bytes in use, kernel stacks. Says what differs if not.
 fn expectFootprint(before: helpers.Footprint) TestError!void {
+    if (helpers.nvme_target.proc_disk != null) return expectKernelFootprint(before);
     const now = helpers.footprint();
     if (now.eql(before)) return;
     root.print("  memory not as before: pages {d} -> {d}, heap bytes {d} -> {d}, kernel stacks {d} -> {d}\n", .{
@@ -1063,6 +1067,24 @@ fn expectFootprint(before: helpers.Footprint) TestError!void {
         before.processes,     now.processes,
     });
     return error.Failed;
+}
+
+/// As `expectFootprint`, for the cases on a disk whose driver is a
+/// process: the heap and the kernel stacks as before (waited for up to
+/// 2 s, while threads that ended are freed), but not the free pages,
+/// which the driver's own memory moves (its stack reaching a page it had
+/// not, a new process after a kill).
+fn expectKernelFootprint(before: helpers.Footprint) TestError!void {
+    var now = helpers.footprint();
+    var waited: usize = 0;
+    while (now.heap_bytes != before.heap_bytes or now.stacks != before.stacks) : (waited += 1) {
+        if (waited >= 200) {
+            root.print("  kernel memory not as before: heap bytes {d} -> {d}, kernel stacks {d} -> {d}; threads made {d} -> {d}, freed {d} -> {d}; processes {d} -> {d}\n", .{ before.heap_bytes, now.heap_bytes, before.stacks, now.stacks, before.threads_made, now.threads_made, before.threads_freed, now.threads_freed, before.processes, now.processes });
+            return error.Failed;
+        }
+        root.kernel.timer.sleepMs(10);
+        now = helpers.footprint();
+    }
 }
 
 /// A new process finds only zeroes in memory it has not written, even
@@ -2992,6 +3014,37 @@ fn userDriver() TestError!void {
     try check(root.drivers.iommu.domainsInUse() == domains_before);
 }
 
+/// The `userdriver` scenarios' too: the edu device claimed by the
+/// kernel, its DMA through mappings made and taken down one request at
+/// a time (`iommu_cases.zig`), then given back as it was. Skipped where
+/// there is no such device.
+fn iommuZeroCopy() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const domains_before = root.drivers.iommu.domainsInUse();
+    const failed = iommu_cases.zeroCopy() orelse {
+        root.print("  skipped: no edu device behind an IOMMU\n", .{});
+        return;
+    };
+    try expectChecks("IOMMU mappings", failed);
+    try check(root.drivers.iommu.domainsInUse() == domains_before);
+}
+
+/// The `userdriver` scenarios' too: a disk whose driver is a process,
+/// `/test/blockdrv` on the edu device (`pcblock_cases.zig`). Skipped
+/// where there is no such device.
+fn processDisk() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const domains_before = root.drivers.iommu.domainsInUse();
+    const failed = pcblock_cases.run() orelse {
+        root.print("  skipped: no edu device behind an IOMMU\n", .{});
+        return;
+    };
+    try expectChecks("disk of a driver process", failed);
+    try check(root.drivers.iommu.domainsInUse() == domains_before);
+}
+
 /// Devices as nodes of the tree (`/test/devnodes`): `/dev`'s nodes, a
 /// node opening the device of its number wherever it is made and
 /// whatever it is named, `mknod`'s rules, `/dev` mounted again.
@@ -3949,9 +4002,10 @@ const read_only_block: [1024]u8 align(8) = @splat(0x5A);
 /// The marks `tools/mkgpt --mark` left, and the FAT32 boot sector that
 /// took the place of the second partition's first, are still where they were.
 fn marksIntact() TestError!void {
-    const one = helpers.blockDevice("nvme0n1p1") orelse return error.Failed;
-    const two = helpers.blockDevice("nvme0n1p2") orelse return error.Failed;
-    const three = helpers.blockDevice("nvme0n1p3") orelse return error.Failed;
+    const target = helpers.nvme_target;
+    const one = helpers.blockDevice(target.name("p1")) orelse return error.Failed;
+    const two = helpers.blockDevice(target.name("p2")) orelse return error.Failed;
+    const three = helpers.blockDevice(target.name("p3")) orelse return error.Failed;
     var text: [64]u8 = undefined;
     const b = page_buf[0..512];
     for ([_]*const helpers.BlockDevice{ one, two, three }, 1..) |p, number| {
@@ -3962,7 +4016,7 @@ fn marksIntact() TestError!void {
         try check(std.mem.startsWith(u8, b, mark(&text, number, true)));
     }
     // The fourth's first block is its myfs volume's superblock 0.
-    const four = helpers.blockDevice("nvme0n1p4") orelse return error.Failed;
+    const four = helpers.blockDevice(target.name("p4")) orelse return error.Failed;
     four.read(four.blocks - 1, 1, b) catch return error.Failed;
     try check(std.mem.startsWith(u8, b, mark(&text, 4, true)));
 }
@@ -4143,8 +4197,8 @@ fn nvmeParallel() TestError!void {
 /// commands whose second fails gets one error. Through the block layer,
 /// with the completions' statuses changed by the test kernel's faults.
 fn nvmeStatusRetry() TestError!void {
-    const nvme = helpers.nvme_driver;
-    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const nvme = helpers.nvme_target;
+    const d = helpers.blockDevice(nvme.name("")) orelse return error.Failed;
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     const memory = helpers.footprint();
@@ -4155,53 +4209,53 @@ fn nvmeStatusRetry() TestError!void {
         const b = block_buf[0 .. 8 * 512];
         helpers.diskPattern(b, lba, 77);
         d.write(lba, 8, b) catch return error.Failed;
-        var retries = nvme.retries.load(.monotonic);
-        const failures = nvme.failures.load(.monotonic);
+        var retries = nvme.retries();
+        const failures = nvme.failures();
 
         // Twice a status that allows another try: the third succeeds.
-        nvme.injectFault(.fail, lba, 2, media_error);
+        try checkAt(@src(), nvme.injectFault(.fail, lba, 2, media_error));
         @memset(b, 0xEE);
         d.read(lba, 8, b) catch return error.Failed;
         try checkAt(@src(), helpers.isDiskPattern(b, lba, 77));
         try checkAt(@src(), nvme.faultsLeft() == 0);
-        try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 2);
-        try checkAt(@src(), nvme.failures.load(.monotonic) == failures);
+        try checkAt(@src(), nvme.retries() == retries + 2);
+        try checkAt(@src(), nvme.failures() == failures);
         // A write the same.
-        nvme.injectFault(.fail, lba, 1, 0x280); // write fault
+        try checkAt(@src(), nvme.injectFault(.fail, lba, 1, 0x280)); // write fault
         helpers.diskPattern(b, lba, 78);
         d.write(lba, 8, b) catch return error.Failed;
         try checkAt(@src(), nvme.faultsLeft() == 0);
-        try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 3);
+        try checkAt(@src(), nvme.retries() == retries + 3);
         @memset(b, 0xEE);
         d.read(lba, 8, b) catch return error.Failed;
         try checkAt(@src(), helpers.isDiskPattern(b, lba, 78));
 
         // Do Not Retry: one error at once, nothing sent again.
-        retries = nvme.retries.load(.monotonic);
-        nvme.injectFault(.fail, lba, 1, media_error | dnr);
+        retries = nvme.retries();
+        try checkAt(@src(), nvme.injectFault(.fail, lba, 1, media_error | dnr));
         try checkAt(@src(), d.read(lba, 8, b) == error.Io);
         try checkAt(@src(), nvme.faultsLeft() == 0);
-        try checkAt(@src(), nvme.retries.load(.monotonic) == retries);
-        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 1);
+        try checkAt(@src(), nvme.retries() == retries);
+        try checkAt(@src(), nvme.failures() == failures + 1);
         // The next request is not affected.
         d.read(lba, 8, b) catch return error.Failed;
         try checkAt(@src(), helpers.isDiskPattern(b, lba, 78));
 
         // A status that keeps coming: sent again five times, then one error.
-        nvme.injectFault(.fail, lba, 6, media_error);
+        try checkAt(@src(), nvme.injectFault(.fail, lba, 6, media_error));
         try checkAt(@src(), d.read(lba, 8, b) == error.Io);
         try checkAt(@src(), nvme.faultsLeft() == 0);
-        try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 5);
-        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 2);
+        try checkAt(@src(), nvme.retries() == retries + 5);
+        try checkAt(@src(), nvme.failures() == failures + 2);
 
         // A request the adapter cuts in two commands, the second failing:
         // one error for the request.
         const big = helpers.allocBytes(1100 * 512) orelse return error.Failed;
         defer helpers.freeBytes(big);
-        nvme.injectFault(.fail, scratch_first + nvme.max_blocks, 1, media_error | dnr);
+        try checkAt(@src(), nvme.injectFault(.fail, scratch_first + nvme.pieceBlocks(), 1, media_error | dnr));
         try checkAt(@src(), d.read(scratch_first, 1100, big) == error.Io);
         try checkAt(@src(), nvme.faultsLeft() == 0);
-        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 3);
+        try checkAt(@src(), nvme.failures() == failures + 3);
         d.read(scratch_first, 1100, big) catch return error.Failed;
         try checkAt(@src(), !nvme.failed());
     }
@@ -4214,28 +4268,27 @@ fn nvmeStatusRetry() TestError!void {
 /// is sent again and the request succeeds, for a write and for a read,
 /// with what was written read back.
 fn nvmeLostCompletion() TestError!void {
-    const nvme = helpers.nvme_driver;
-    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const nvme = helpers.nvme_target;
+    const d = helpers.blockDevice(nvme.name("")) orelse return error.Failed;
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     const memory = helpers.footprint();
     {
-        const old = nvme.timeout_ms;
-        nvme.timeout_ms = 100;
-        defer nvme.timeout_ms = old;
+        try checkAt(@src(), nvme.setTimeout(100));
+        defer _ = nvme.setTimeout(30_000);
         const lba = scratch_first + 60;
         const b = block_buf[0 .. 8 * 512];
-        const resets = nvme.resets.load(.monotonic);
-        const aborts = nvme.aborts.load(.monotonic);
+        const resets = nvme.resets();
+        const aborts = nvme.aborts();
         // The lost commands' own aborts and resets, exactly; the totals at
         // least as many: a command sent again after a reset may itself
         // take longer than 100 ms on a loaded host (`nvme.lost_aborts`).
-        const lost_resets = nvme.lost_resets.load(.monotonic);
-        const lost_aborts = nvme.lost_aborts.load(.monotonic);
-        const failures = nvme.failures.load(.monotonic);
+        const lost_resets = nvme.lostResets();
+        const lost_aborts = nvme.lostAborts();
+        const failures = nvme.failures();
         for ([_]u64{ 81, 82 }, 1..) |seed, round| {
             helpers.diskPattern(b, lba, seed);
-            nvme.injectFault(.lose, lba, 1, 0);
+            try checkAt(@src(), nvme.injectFault(.lose, lba, 1, 0));
             var began = root.kernel.clock.nanos();
             d.write(lba, 8, b) catch return error.Failed;
             var took = root.kernel.clock.nanos() - began;
@@ -4245,7 +4298,7 @@ fn nvmeLostCompletion() TestError!void {
             }
             try checkAt(@src(), nvme.faultsLeft() == 0);
             @memset(b, 0xEE);
-            nvme.injectFault(.lose, lba, 1, 0);
+            try checkAt(@src(), nvme.injectFault(.lose, lba, 1, 0));
             began = root.kernel.clock.nanos();
             d.read(lba, 8, b) catch return error.Failed;
             took = root.kernel.clock.nanos() - began;
@@ -4254,12 +4307,12 @@ fn nvmeLostCompletion() TestError!void {
                 return error.Failed;
             }
             try checkAt(@src(), helpers.isDiskPattern(b, lba, seed));
-            try checkAt(@src(), nvme.lost_resets.load(.monotonic) == lost_resets + 2 * round);
-            try checkAt(@src(), nvme.lost_aborts.load(.monotonic) == lost_aborts + 2 * round);
-            try checkAt(@src(), nvme.resets.load(.monotonic) >= resets + 2 * round);
-            try checkAt(@src(), nvme.aborts.load(.monotonic) >= aborts + 2 * round);
+            try checkAt(@src(), nvme.lostResets() == lost_resets + 2 * round);
+            try checkAt(@src(), nvme.lostAborts() == lost_aborts + 2 * round);
+            try checkAt(@src(), nvme.resets() >= resets + 2 * round);
+            try checkAt(@src(), nvme.aborts() >= aborts + 2 * round);
         }
-        try checkAt(@src(), nvme.failures.load(.monotonic) == failures);
+        try checkAt(@src(), nvme.failures() == failures);
         try checkAt(@src(), !nvme.failed() and nvme.busMastering());
         try marksIntact();
     }
@@ -4272,17 +4325,16 @@ fn nvmeLostCompletion() TestError!void {
 /// aborted, then the controller reset and the command sent again by the
 /// reset; the reader waiting for the page gets it whole each time.
 fn nvmeStartedRecovery() TestError!void {
-    const nvme = helpers.nvme_driver;
+    const nvme = helpers.nvme_target;
     const cache = root.kernel.pagecache;
-    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const d = helpers.blockDevice(nvme.name("")) orelse return error.Failed;
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     const memory = helpers.footprint();
     {
         const o = cache.openDevice(d) orelse return error.Failed;
-        const old = nvme.timeout_ms;
-        nvme.timeout_ms = 100;
-        defer nvme.timeout_ms = old;
+        try checkAt(@src(), nvme.setTimeout(100));
+        defer _ = nvme.setTimeout(30_000);
         // A page of the scratch blocks, its first block a page's.
         const page: u64 = (scratch_first + 4000 + 7) / 8;
         const lba = page * 8;
@@ -4291,16 +4343,16 @@ fn nvmeStartedRecovery() TestError!void {
             helpers.diskPattern(b, lba, seed);
             d.write(lba, 8, b) catch return error.Failed;
             _ = cache.forget(o, page, 1);
-            const retries = nvme.retries.load(.monotonic);
-            const resets = nvme.resets.load(.monotonic);
-            const aborts = nvme.aborts.load(.monotonic);
-            const lost_aborts = nvme.lost_aborts.load(.monotonic);
-            const lost_resets = nvme.lost_resets.load(.monotonic);
-            const rounds = nvme.watchdog_rounds.load(.monotonic);
+            const retries = nvme.retries();
+            const resets = nvme.resets();
+            const aborts = nvme.aborts();
+            const lost_aborts = nvme.lostAborts();
+            const lost_resets = nvme.lostResets();
+            const rounds = nvme.watchdogRounds();
             const started = cache.stats().started;
             if (seed == 91) {
-                nvme.injectFault(.fail, lba, 1, 0x281); // unrecovered read error, may be retried
-            } else nvme.injectFault(.lose, lba, 1, 0);
+                try checkAt(@src(), nvme.injectFault(.fail, lba, 1, 0x281)); // unrecovered read error, may be retried
+            } else try checkAt(@src(), nvme.injectFault(.lose, lba, 1, 0));
             const began = root.kernel.clock.nanos();
             cache.prefetch(o, page, 1);
             @memset(b, 0xEE);
@@ -4312,16 +4364,16 @@ fn nvmeStartedRecovery() TestError!void {
             // (What the driver did beyond the fault is the host's if a
             // command sent again took longer than 100 ms: then it was
             // aborted first, and every reset follows an abort.)
-            const more_aborts = nvme.aborts.load(.monotonic) - aborts;
-            const more_resets = nvme.resets.load(.monotonic) - resets;
+            const more_aborts = nvme.aborts() - aborts;
+            const more_resets = nvme.resets() - resets;
             if (seed == 91) {
                 // Sent again for its status, whatever else happened; and
                 // nothing lost: the lost command's own counts, which the
                 // host's timing does not move, stay as they were.
-                try checkAt(@src(), nvme.retries.load(.monotonic) >= retries + 1);
-                try checkAt(@src(), nvme.lost_aborts.load(.monotonic) == lost_aborts and nvme.lost_resets.load(.monotonic) == lost_resets);
+                try checkAt(@src(), nvme.retries() >= retries + 1);
+                try checkAt(@src(), nvme.lostAborts() == lost_aborts and nvme.lostResets() == lost_resets);
                 if (more_aborts == 0) {
-                    try checkAt(@src(), nvme.retries.load(.monotonic) == retries + 1);
+                    try checkAt(@src(), nvme.retries() == retries + 1);
                     try checkAt(@src(), more_resets == 0);
                 } else try checkAt(@src(), more_resets <= more_aborts);
             } else {
@@ -4331,10 +4383,10 @@ fn nvmeStartedRecovery() TestError!void {
                     report("the lost read took (ms):", took / std.time.ns_per_ms);
                     return error.Failed;
                 }
-                try checkAt(@src(), nvme.lost_aborts.load(.monotonic) == lost_aborts + 1);
-                try checkAt(@src(), nvme.lost_resets.load(.monotonic) == lost_resets + 1);
+                try checkAt(@src(), nvme.lostAborts() == lost_aborts + 1);
+                try checkAt(@src(), nvme.lostResets() == lost_resets + 1);
                 try checkAt(@src(), more_aborts >= 1 and more_resets >= 1 and more_resets <= more_aborts);
-                try checkAt(@src(), nvme.watchdog_rounds.load(.monotonic) > rounds);
+                try checkAt(@src(), nvme.proc_disk != null or nvme.watchdogRounds() > rounds);
             }
         }
         try checkAt(@src(), !nvme.failed() and nvme.busMastering());
@@ -4369,19 +4421,18 @@ fn nvmePerCpu() TestError!void {
 /// allowed the request fails, with one error; the controller is live and
 /// the next request succeeds.
 fn nvmeNeverCompletes() TestError!void {
-    const nvme = helpers.nvme_driver;
-    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const nvme = helpers.nvme_target;
+    const d = helpers.blockDevice(nvme.name("")) orelse return error.Failed;
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     const memory = helpers.footprint();
     {
-        const old = nvme.timeout_ms;
-        nvme.timeout_ms = 50;
-        defer nvme.timeout_ms = old;
-        const resets = nvme.resets.load(.monotonic);
-        const failures = nvme.failures.load(.monotonic);
-        nvme.hold_doorbell = true;
-        defer nvme.hold_doorbell = false;
+        try checkAt(@src(), nvme.setTimeout(50));
+        defer _ = nvme.setTimeout(30_000);
+        const resets = nvme.resets();
+        const failures = nvme.failures();
+        try checkAt(@src(), nvme.hold(true));
+        defer _ = nvme.hold(false);
         const began = root.kernel.clock.nanos();
         try checkAt(@src(), d.read(scratch_first, 3, block_buf[0 .. 3 * 512]) == error.Io);
         const took = root.kernel.clock.nanos() - began;
@@ -4390,9 +4441,9 @@ fn nvmeNeverCompletes() TestError!void {
             report("the request took (ms):", took / std.time.ns_per_ms);
             return error.Failed;
         }
-        try checkAt(@src(), nvme.resets.load(.monotonic) == resets + 6);
-        try checkAt(@src(), nvme.failures.load(.monotonic) == failures + 1);
-        nvme.hold_doorbell = false;
+        try checkAt(@src(), nvme.resets() == resets + 6);
+        try checkAt(@src(), nvme.failures() == failures + 1);
+        try checkAt(@src(), nvme.hold(false));
         try checkAt(@src(), !nvme.failed() and nvme.busMastering());
         d.read(1, 1, block_buf[0..512]) catch return error.Failed;
         try checkAt(@src(), std.mem.startsWith(u8, block_buf[0..512], "EFI PART"));
@@ -4463,19 +4514,18 @@ fn pageCacheNvmeRuns() TestError!void {
 /// mastering off, and the disk fails every request from then on. The
 /// last case that uses the disk.
 fn nvmeTimeout() TestError!void {
-    const nvme = helpers.nvme_driver;
-    const d = helpers.blockDevice("nvme0n1") orelse return error.Failed;
+    const nvme = helpers.nvme_target;
+    const d = helpers.blockDevice(nvme.name("")) orelse return error.Failed;
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     const memory = helpers.footprint();
     {
-        const old = nvme.timeout_ms;
-        nvme.timeout_ms = 150;
-        defer nvme.timeout_ms = old;
-        nvme.hold_doorbell = true;
-        defer nvme.hold_doorbell = false;
-        nvme.fail_reinit = true;
-        defer nvme.fail_reinit = false;
+        try checkAt(@src(), nvme.setTimeout(150));
+        defer _ = nvme.setTimeout(30_000);
+        try checkAt(@src(), nvme.hold(true));
+        defer _ = nvme.hold(false);
+        try checkAt(@src(), nvme.failReinit(true));
+        defer _ = nvme.failReinit(false);
         try check(!nvme.failed() and nvme.busMastering());
         const began = root.kernel.clock.nanos();
         try check(d.read(scratch_first, 3, block_buf[0 .. 3 * 512]) == error.NoDevice);
@@ -4484,12 +4534,177 @@ fn nvmeTimeout() TestError!void {
             report("the timeout took (ms):", took / std.time.ns_per_ms);
             return error.Failed;
         }
-        try check(nvme.failed() and !nvme.busMastering());
-        nvme.hold_doorbell = false;
+        // (A driver that is a process disables the controller; its bus
+        // mastering is the kernel's, off when the claim ends.)
+        try check(nvme.failed() and (nvme.proc_disk != null or !nvme.busMastering()));
+        try checkAt(@src(), nvme.hold(false));
         try check(d.read(0, 1, block_buf[0..512]) == error.NoDevice);
         try check(d.write(scratch_first, 1, block_buf[0..512]) == error.NoDevice);
         try check(d.flush() == error.NoDevice);
+        // A driver that is a process: killed, the next resets the
+        // controller and serves the disk again (and its claim, the
+        // pages the given-up one held, are gone with it).
+        if (nvme.proc_disk) |pd| {
+            try check(nvme_proc_cases.killDriver(pd));
+            try check(!nvme.failed());
+            d.read(1, 1, block_buf[0..512]) catch return error.Failed;
+            try check(std.mem.startsWith(u8, block_buf[0..512], "EFI PART"));
+            try marksIntact();
+        }
     }
+    try expectFootprint(memory);
+}
+
+// The NVMe disk whose driver is a process (`nvme_proc_cases.zig`): the
+// cases above run on it too (`nvme_target.zig`), and its own.
+
+/// Case `f` on the disk whose driver is a process, once its driver
+/// serves it; skipped on a machine without one.
+fn onProcessDisk(comptime f: fn () TestError!void) fn () TestError!void {
+    return struct {
+        fn run() TestError!void {
+            _ = root.kernel.driver_programs.waitDisks(10_000);
+            const d = nvme_proc_cases.disk() orelse {
+                root.print("  skipped: no NVMe disk whose driver is a process\n", .{});
+                return;
+            };
+            try check(root.kernel.pcblock.waitReady(d, 20_000));
+            helpers.nvme_target.proc_disk = d;
+            defer helpers.nvme_target.proc_disk = null;
+            try check(helpers.nvme_target.clear());
+            try f();
+        }
+    }.run;
+}
+
+/// What `nvmeWrites` checks, through a driver that is a process: runs of
+/// one block to past a request's largest (256 KiB here, so cut in
+/// requests), from buffers at the start of a page, in its middle, in its
+/// last block and at an odd address; Force Unit Access; the ends of the
+/// disk and of each partition, put back; past the end refused; flush;
+/// completions by interrupt. Nothing is left allocated, and the GPT's
+/// marks are still there.
+fn procWrites() TestError!void {
+    const nvme = helpers.nvme_target;
+    const d = helpers.blockDevice(nvme.name("")) orelse return error.Failed;
+    const one = helpers.blockDevice(nvme.name("p1")) orelse return error.Failed;
+    const two = helpers.blockDevice(nvme.name("p2")) orelse return error.Failed;
+    try check(nvme.pieceBlocks() == 1024);
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    // The completions by interrupt (a driver process would look first).
+    try check(nvme.byInterruptOnly(true));
+    defer _ = nvme.byInterruptOnly(false);
+    const memory = helpers.footprint();
+    {
+        const most = 2100;
+        const len = most * 512 + 2 * 4096;
+        const wbuf = helpers.allocBytes(len) orelse return error.Failed;
+        defer helpers.freeBytes(wbuf);
+        const rbuf = helpers.allocBytes(len) orelse return error.Failed;
+        defer helpers.freeBytes(rbuf);
+        const w_page = std.mem.alignForward(usize, @intFromPtr(wbuf.ptr), 4096) - @intFromPtr(wbuf.ptr);
+        const r_page = std.mem.alignForward(usize, @intFromPtr(rbuf.ptr), 4096) - @intFromPtr(rbuf.ptr);
+        const by_interrupt = nvme.byInterrupt();
+        const commands = nvme.commands();
+
+        helpers.diskPattern(page_buf[0..512], scratch_first + most, 99);
+        d.write(scratch_first + most, 1, page_buf[0..512]) catch return error.Failed;
+        const sizes = [_]u32{ 1, 7, 8, 9, 16, 17, 24, 255, 511, 512, 513, 1024, 1025, most };
+        const offsets = [_]usize{ 0, 512, 4096 - 512, 4, 1 };
+        var seed: u64 = 2000;
+        for (sizes) |n| for (offsets) |off| {
+            seed += 1;
+            const w = wbuf[w_page + off ..][0 .. n * 512];
+            helpers.diskPattern(w, scratch_first, seed);
+            d.write(scratch_first, n, w) catch return error.Failed;
+            const r = rbuf[r_page + (off * 3) % 4096 ..][0 .. n * 512];
+            @memset(r, 0xEE);
+            d.read(scratch_first, n, r) catch return error.Failed;
+            if (!helpers.isDiskPattern(r, scratch_first, seed)) {
+                report("blocks written and read back differ; blocks:", n);
+                report("  buffer offset:", off);
+                return error.Failed;
+            }
+        };
+        d.read(scratch_first + most, 1, page_buf[0..512]) catch return error.Failed;
+        try check(helpers.isDiskPattern(page_buf[0..512], scratch_first + most, 99));
+
+        {
+            try check(d.hasFua());
+            const fua0 = nvme.fuaWrites();
+            const flush0 = nvme.flushes();
+            const w = wbuf[w_page..][0 .. 8 * 512];
+            helpers.diskPattern(w, scratch_first, 77);
+            d.writeFua(scratch_first, 8, w) catch return error.Failed;
+            const r = rbuf[r_page..][0 .. 8 * 512];
+            d.read(scratch_first, 8, r) catch return error.Failed;
+            try check(helpers.isDiskPattern(r, scratch_first, 77));
+            try check(nvme.flushes() == flush0);
+            d.flush() catch return error.Failed;
+            const cached = nvme.flushes() != flush0;
+            try check(nvme.fuaWrites() == fua0 + (if (cached) @as(u64, 1) else 0));
+        }
+
+        const saved = rbuf[r_page..][0 .. 17 * 512];
+        const data = wbuf[w_page..][0 .. 17 * 512];
+        try writeAndRestore(d, 0, 1, 1, saved, data);
+        try writeAndRestore(d, d.blocks - 1, 1, 2, saved, data);
+        try writeAndRestore(d, d.blocks - 17, 17, 3, saved, data);
+        try writeAndRestore(one, 0, 1, 4, saved, data);
+        try writeAndRestore(one, one.blocks - 1, 1, 5, saved, data);
+        try writeAndRestore(two, 0, 1, 6, saved, data);
+        try writeAndRestore(two, two.blocks - 17, 17, 7, saved, data);
+        helpers.diskPattern(data[0..512], 5, 8);
+        one.write(5, 1, data[0..512]) catch return error.Failed;
+        d.read(part1_first + 5, 1, saved[0..512]) catch return error.Failed;
+        try check(helpers.isDiskPattern(saved[0..512], 5, 8));
+
+        try check(d.write(d.blocks, 1, data[0..512]) == error.OutOfRange);
+        try check(d.write(d.blocks - 1, 2, data[0..1024]) == error.OutOfRange);
+        try check(one.write(one.blocks - 1, 2, data[0..1024]) == error.OutOfRange);
+        try check(two.write(two.blocks, 1, data[0..512]) == error.OutOfRange);
+        try marksIntact();
+
+        const flushes = nvme.flushes();
+        d.flush() catch return error.Failed;
+        two.flush() catch return error.Failed;
+        try check(nvme.flushes() == flushes + 2);
+
+        // The completions came by interrupt (the driver also looks at
+        // its queues on its way back to waiting, and may take some
+        // there first).
+        const by_irq = nvme.byInterrupt() - by_interrupt;
+        const sent = nvme.commands() - commands;
+        if (by_irq == 0 or sent < 200) {
+            report("completions by interrupt:", by_irq);
+            report("commands:", sent);
+            return error.Failed;
+        }
+    }
+    try expectFootprint(memory);
+}
+
+/// 256 requests of 64 pages at once (`nvme_proc_cases.many`).
+fn procMany() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("NVMe driver process: many large requests", nvme_proc_cases.many(helpers.nvme_target.proc_disk.?));
+}
+
+/// A myfs volume written while its driver is killed again and again
+/// (`nvme_proc_cases.killedUnderWrites`).
+fn procKilledUnderWrites() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    // (The first myfs volume mounted starts the threads that are kept:
+    // the committer, the releaser. Mounted once before, so that they
+    // are there before memory is looked at.)
+    root.kernel.fs.myfsfs.mount("nvme1n1p4", "/mnt", false) catch return error.Failed;
+    root.kernel.fs.myfsfs.unmount("/mnt") catch return error.Failed;
+    const memory = helpers.footprint();
+    try expectChecks("NVMe driver process: killed under writes", nvme_proc_cases.killedUnderWrites(helpers.nvme_target.proc_disk.?));
+    _ = root.kernel.pagecache.dropAll();
     try expectFootprint(memory);
 }
 
@@ -5882,6 +6097,9 @@ fn scenarioBench(only: []const u8) noreturn {
     _ = helpers.setOthersParked(false);
     // A card whose driver is a process: attached, its link up.
     if (!root.kernel.driver_programs.waitCards(10_000)) serial.puts("bench,error,a card's driver did not attach in 10 s\n");
+    // A disk whose driver is a process (BENCH_NVME=process): attached,
+    // its partitions registered.
+    if (!root.kernel.driver_programs.waitDisks(10_000)) serial.puts("bench,error,a disk's driver did not attach in 10 s\n");
     // With a card and a peer on the host (`run.sh` starts one), the
     // address QEMU's network has for us, and the peer's port for the
     // benchmark of receiving.
@@ -5914,17 +6132,37 @@ fn scenarioBench(only: []const u8) noreturn {
             if (code == 0) break;
         }
     }
-    var line: [200]u8 = undefined;
+    var line: [256]u8 = undefined;
     for (root.kernel.pcinet.all()) |*c| {
         const s = c.stats;
         serial.puts(std.fmt.bufPrint(&line, "bench,note,{s}: {d} frames sent through its driver process, told {d} times; {d} received in {d} kicks; ring full {d}\n", .{ c.name[0..c.name_len], s.sent, s.tx_told, s.received, s.kicks, s.send_full }) catch unreachable);
         // What the driver says it did (since its last start).
         if (root.kernel.pcinet.counters(c)) |k| serial.puts(std.fmt.bufPrint(&line, "bench,note,{s}'s driver: {d} frames received, {d} interrupts, {d} rounds, {d} with the budget used, interrupt off {d} times\n", .{ c.name[0..c.name_len], k.frames, k.interrupts, k.rounds, k.budget_spent, k.irq_off }) catch unreachable);
     }
+    blockNotes(&line);
     const loop = root.kernel.net.stack.loop_stats;
     serial.puts(std.fmt.bufPrint(&line, "bench,note,loopback: {d} system calls waited for another CPU's taking-in, {d} us in all, the longest {d} us; {d} datagrams taken in\n", .{ loop.settled, loop.settle_ns / 1000, loop.settle_longest_ns / 1000, root.kernel.net.stack.stats.received }) catch unreachable);
     serial.puts(std.fmt.bufPrint(&line, "MYOS_BENCH_DONE status={d}\n", .{code}) catch unreachable);
     qemu_exit.exit(if (code == 0) 0 else 1);
+}
+
+/// The bench notes of each disk whose driver is a process: where its
+/// requests' time went (a function of its own, for `scenarioBench`'s
+/// frame).
+noinline fn blockNotes(line: *[256]u8) void {
+    for (root.kernel.pcblock.all()) |*d| {
+        const s = d.stats;
+        const per = @max(s.timed, 1);
+        serial.puts(std.fmt.bufPrint(line, "bench,note,{s}: {d} requests through its driver process, {d} ns to the ring, {d} ns there to the kick, {d} kicks, told {d} times; {d} unmappings, {d} ns each\n", .{ d.nameOf(), s.timed, s.queue_ns / per, s.driver_ns / per, s.kicks, s.told, s.unmaps, s.unmap_ns / @max(s.unmaps, 1) }) catch unreachable);
+        serial.puts(std.fmt.bufPrint(line, "bench,note,{s}: {d} requests copied through the pool (up to {d} pages), {d} us copying out; {d} batches told to the IOMMU, {d} ns each; {d} kicks ended by the kernel's thread\n", .{ d.nameOf(), s.pooled, d.pool_max, s.copy_ns / 1000, s.tells, s.tell_ns / @max(s.tells, 1), s.deferred }) catch unreachable);
+        if (root.kernel.pcblock.driverCounters(d)) |k| {
+            serial.puts(std.fmt.bufPrint(line, "bench,note,{s}'s driver: {d} commands, {d} doorbells, {d} completions by interrupt, {d} by a look, {d} at once at most\n", .{ d.nameOf(), k.commands, k.doorbells, k.by_interrupt, k.by_poll, k.peak_in_flight }) catch unreachable);
+            serial.puts(std.fmt.bufPrint(line, "bench,note,{s}'s driver: {d} us looking before a wait ({d} ns a request), {d} waits saved by it\n", .{ d.nameOf(), k.poll_ns / 1000, k.poll_ns / @max(k.commands, 1), k.poll_found }) catch unreachable);
+        }
+        // Its wake-ups: the interrupt to the driver's read of it (of
+        // which ready but not running), and that read to its kick.
+        if (d.claim) |c| serial.puts(std.fmt.bufPrint(line, "bench,note,{s}: {d} wake-ups, {d} ns from the interrupt to the driver's read ({d} ns of it ready, not running), {d} ns from there to the kick\n", .{ d.nameOf(), c.wakes, c.wake_ns / @max(c.wakes, 1), c.ready_ns / @max(c.wakes, 1), s.read_kick_ns / @max(s.read_kicks, 1) }) catch unreachable);
+    }
 }
 
 /// Integration-test scenario "panic": fail a subsystem assertion two calls
@@ -6216,8 +6454,27 @@ noinline fn pickScenario() void {
         !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb") and
         !std.mem.eql(u8, scenario, "input") and
         !std.mem.eql(u8, scenario, "virtio_gpu") and !std.mem.eql(u8, scenario, "virgl") and
-        !std.mem.eql(u8, scenario, "e1000e") and !std.mem.eql(u8, scenario, "userdriver"))
+        !std.mem.eql(u8, scenario, "e1000e") and !std.mem.eql(u8, scenario, "userdriver") and
+        !std.mem.eql(u8, scenario, "nvme_proc"))
         panicFmt("unknown test scenario '{s}'", .{scenario});
+}
+
+/// Whether the host asked that the kernel's NVMe driver leave even the
+/// first controller to the driver that runs as a process
+/// (`opt/myos/nvme_process`, `tools/bench/run.sh`'s BENCH_NVME=process).
+/// Asked by the driver as it probes, at boot.
+pub fn nvmeToProcess() bool {
+    var buf: [8]u8 = undefined;
+    return fw_cfg.readFile("opt/myos/nvme_process", &buf) != null;
+}
+
+/// Whether the host asked that a disk whose driver is a process copy no
+/// request through its pool, every request's pages mapped instead
+/// (`opt/myos/block_zero_copy`, `tools/bench/run.sh`'s
+/// BENCH_BLOCK_ZERO_COPY=1): asked at each attach.
+pub fn blockZeroCopy() bool {
+    var buf: [8]u8 = undefined;
+    return fw_cfg.readFile("opt/myos/block_zero_copy", &buf) != null;
 }
 
 /// Run one test case and return whether it passed. Unless the case must
@@ -6713,6 +6970,20 @@ fn runCases() noreturn {
         .{ .name = "devices as nodes: /dev's, mknod anywhere, renamed, ENXIO, EPERM, /dev mounted again, a disk written only when not in use (ring 3)", .func = deviceNodes },
         .{ .name = "driver processes: a node of a device that cannot be handed out is ENXIO (ring 3)", .func = pcidevNone },
         .{ .name = "driver processes: the edu device driven from ring 3, its interrupt, DMA, IOMMU faults, a killed driver (ring 3)", .func = userDriver },
+        .{ .name = "driver processes: pages mapped for a request and unmapped, out of the edu device's reach at once, held while mapped; the time it takes", .func = iommuZeroCopy },
+        .{ .name = "driver processes: a disk whose driver is a process (ring 3): read and written through its rings and the IOMMU, stray DMA stopped, another geometry and bad tags refused, a killed driver's requests ended once by the next, 256 in flight, a stuck driver killed, no driver: NoDevice", .func = processDisk },
+        .{ .name = "NVMe driver process: writes read back: sizes past a request's largest, page offsets, FUA, the ends of the disk and partitions, flush, completions by interrupt", .func = onProcessDisk(procWrites) },
+        .{ .name = "NVMe driver process: several threads at once, own blocks, own patterns, several commands in flight", .func = onProcessDisk(nvmeParallel) },
+        .{ .name = "NVMe driver process: a status that allows it is sent again; Do Not Retry, or too many tries, is one error", .func = onProcessDisk(nvmeStatusRetry) },
+        .{ .name = "NVMe driver process: a lost completion times out, is aborted, the controller reset and the command sent again", .func = onProcessDisk(nvmeLostCompletion) },
+        .{ .name = "NVMe driver process: the page cache's requests nobody waits for, sent again, a lost one aborted and the controller reset, the reader given its page", .func = onProcessDisk(nvmeStartedRecovery) },
+        .{ .name = "NVMe driver process: the controller reset while eight threads have commands in flight; all sent again, nothing lost", .func = onProcessDisk(nvmeResetUnderLoad) },
+        .{ .name = "NVMe driver process: a command that never starts fails after the retries, with one error; the controller stays", .func = onProcessDisk(nvmeNeverCompletes) },
+        .{ .name = "NVMe driver process: the page cache on the disk, sync ends with a flush", .func = onProcessDisk(pageCacheNvme) },
+        .{ .name = "NVMe driver process: the page cache's neighbours as one request, read-ahead, readers' requests in flight together", .func = onProcessDisk(pageCacheNvmeRuns) },
+        .{ .name = "NVMe driver process: 256 requests of 64 pages at once, given to a driver as it starts, spread over its queues; the longest hold of the ring's lock", .func = onProcessDisk(procMany) },
+        .{ .name = "NVMe driver process: a myfs volume written while the driver is killed ten times, read back whole after a remount", .func = onProcessDisk(procKilledUnderWrites) },
+        .{ .name = "NVMe driver process: a command times out and the reset fails; the controller is given up on, then the driver killed and started again serves the disk", .func = onProcessDisk(nvmeTimeout) },
         .{ .name = "/proc and /sys as filesystems: types, devices, magic, listings, the disks of /sys/block, mounted again, in a chroot, exe from a view (ring 3)", .func = procMounts },
         .{ .name = "a mount table for each view: two views mounting at one place see their own, EBUSY under a held directory, twenty in one view, the machine's unmounted in a view alone, a volume closed when its view ends, read-only, nodev, noexec and nosuid per mount, nothing left once the views end (ring 3)", .func = viewMounts },
         .{ .name = "mounts in a table of the caller's own: unshare -m and mount's calls, bwrap's whole sequence with a tmpfs as its base and both its pivot_roots, unshare -m and chroot, mount -t tmpfs with its options, clone with CLONE_NEWNS, seen by no other process; no mount, no memory and no held directory left once the processes end (ring 3)", .func = bindMounts },

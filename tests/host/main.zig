@@ -70,6 +70,9 @@ test {
     std.testing.refAllDecls(@import("nvme_test.zig"));
     std.testing.refAllDecls(@import("vtd_test.zig"));
     std.testing.refAllDecls(@import("amdvi_test.zig"));
+    std.testing.refAllDecls(@import("iova_test.zig"));
+    std.testing.refAllDecls(@import("pcblock_core_test.zig"));
+    std.testing.refAllDecls(@import("iommu_table_test.zig"));
     std.testing.refAllDecls(@import("fat32_test.zig"));
     std.testing.refAllDecls(@import("fat32_write_test.zig"));
     std.testing.refAllDecls(@import("erofs_test.zig"));

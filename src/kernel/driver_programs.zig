@@ -15,11 +15,18 @@
 //! Input devices (a virtio keyboard, a USB controller's keyboards and
 //! mice) get their event devices from their first driver
 //! (`pcinput.zig`), and keep them while drivers come and go.
+//! An NVMe controller the kernel's own driver left (`pci.unbind`) gets
+//! the kernel's disk before the first start (`pcblock.zig`), named on
+//! from the kernel's own (`nvme1n1`), registered when its driver first
+//! attaches; the test kernel starts its build with the faults the tests
+//! make (`/test/nvmedrv`) instead of the one that ships.
 //!
 //! Starting again: a moment after the end, longer each time one ends
 //! soon after it started (a driver that cannot bring its device up must
 //! not take a CPU starting over and over), back to the shortest once one
-//! has run a while.
+//! has run a while. A disk's driver that attached is started again after
+//! the shortest pause: it brought its device up, and its end was a kill
+//! or a crash.
 //!
 //! Why the kernel and not `init`: the network stack these drivers serve
 //! is the kernel's and has its card from boot on; the test kernel and
@@ -42,13 +49,18 @@ const uapi = @import("../drivers/pcidev_uapi.zig");
 const process = @import("process.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
+const pcblock = @import("pcblock.zig");
+const nvme = @import("../drivers/nvme.zig");
+const build_options = @import("build_options");
 
 const log = std.log.scoped(.drivers);
 
 /// What a driver program drives: a network card, whose card the kernel
-/// makes before the driver's first start (`pcinet.zig`), or input
-/// devices, which its drivers make (`pcinput.zig`).
-const Kind = enum { net, input };
+/// makes before the driver's first start (`pcinet.zig`), input devices,
+/// which its drivers make (`pcinput.zig`), or a disk, which the kernel
+/// makes before the first start and registers at its first attach
+/// (`pcblock.zig`).
+const Kind = enum { net, input, disk };
 
 /// The driver programs there are, by name.
 const programs = [_]struct { name: []const u8, kind: Kind }{
@@ -56,6 +68,7 @@ const programs = [_]struct { name: []const u8, kind: Kind }{
     .{ .name = "virtio_net", .kind = .net },
     .{ .name = "virtio_input", .kind = .input },
     .{ .name = "xhci", .kind = .input },
+    .{ .name = "nvme", .kind = .disk },
 };
 /// Where they are in the initrd (without the leading slash, as the
 /// archive names them).
@@ -72,6 +85,8 @@ pub const Running = struct {
     card: ?*pcinet.Card,
     /// The input devices it drives, for an input driver (`pcinput.zig`).
     inputs: ?*pcinput.Group = null,
+    /// The disk it drives, for a disk's driver (`pcblock.zig`).
+    disk: ?*pcblock.Disk = null,
     /// The process now (0 while none runs), and how many times one has
     /// been started.
     pid: std.atomic.Value(u64) = .init(0),
@@ -125,6 +140,8 @@ pub fn matches(d: *const driver.Descriptor, dev: pci.Device) bool {
 /// handed out are found, before the network stack takes its card.
 pub fn find(tar: []const u8) void {
     var cards: usize = 0;
+    // The disks' names go on from the kernel's own NVMe controller's.
+    var nvme_disks: usize = @intFromBool(nvme.ready);
     for (programs) |program| {
         const name = program.name;
         var path_buf: [64]u8 = undefined;
@@ -134,7 +151,7 @@ pub fn find(tar: []const u8) void {
             log.warn("no driver program /{s}", .{path});
             continue;
         };
-        const image: []const u8 = @as([*]const u8, @ptrFromInt(node.ctx))[0..node.size];
+        const image: []const u8 = testImage(tar, name) orelse @as([*]const u8, @ptrFromInt(node.ctx))[0..node.size];
         const desc = descriptorOf(image) catch |e| {
             log.err("/{s}: {s}: not starting it", .{ path, @errorName(e) });
             continue;
@@ -152,6 +169,13 @@ pub fn find(tar: []const u8) void {
                 };
                 cards += 1;
             }
+            if (program.kind == .disk) {
+                r.disk = makeDisk(s, nvme_disks) orelse {
+                    log.warn("{s}: no disk for it", .{s.nodeName()});
+                    continue;
+                };
+                nvme_disks += 1;
+            }
             // Input devices: their event devices come with the driver.
             if (program.kind == .input) {
                 r.inputs = pcinput.make(s) orelse {
@@ -164,7 +188,7 @@ pub fn find(tar: []const u8) void {
         // A device the program matches that cannot be handed out has no
         // driver: one that runs in the kernel's ring is never made.
         for (pci.devices()) |d| {
-            if (!matches(&desc, d)) continue;
+            if (!matches(&desc, d) or pci.isBound(d)) continue;
             const handed = for (pcidev.all()) |*s| {
                 if (s.dev.bus == d.bus and s.dev.dev == d.dev and s.dev.func == d.func) break true;
             } else false;
@@ -175,6 +199,25 @@ pub fn find(tar: []const u8) void {
             });
         }
     }
+}
+
+/// The disk of NVMe controller `s`, `nvme<number>n1`. (A function of its
+/// own: `find`'s frame stays small.)
+noinline fn makeDisk(s: *pcidev.Slot, number: usize) ?*pcblock.Disk {
+    var disk_name: [16]u8 = undefined;
+    const n = std.fmt.bufPrint(&disk_name, "nvme{d}n1", .{number}) catch return null;
+    return pcblock.make(s, n);
+}
+
+/// The test kernel's build of a driver program, in place of the one
+/// that ships, where there is one: `/test/nvmedrv`, NVMe's with the test
+/// kernel's faults (`drivers/nvme_main.zig`). Not in the benchmark's
+/// kernel, which measures the driver as it ships.
+fn testImage(tar: []const u8, name: []const u8) ?[]const u8 {
+    if (!build_options.is_test or build_options.bench or !std.mem.eql(u8, name, "nvme")) return null;
+    const fs = tarfs.use(tar);
+    const node = fs.lookup(fs.ctx, "test/nvmedrv") orelse return null;
+    return @as([*]const u8, @ptrFromInt(node.ctx))[0..node.size];
 }
 
 /// Start the drivers `find` found, each with a thread of the kernel's
@@ -209,6 +252,7 @@ fn watch() void {
             continue;
         };
         const began = timer.now();
+        const attaches_before = if (r.disk) |d| @atomicLoad(u64, &d.stats.attaches, .acquire) else 0;
         r.pid.store(p.pid, .release);
         const n = r.starts.fetchAdd(1, .acq_rel) + 1;
         if (n == 1) log.info("{s} started for {s} (process {d})", .{ r.name, r.slot.nodeName(), p.pid }) else log.info("{s} started again for {s} (process {d}, start {d})", .{ r.name, r.slot.nodeName(), p.pid, n });
@@ -221,7 +265,11 @@ fn watch() void {
             return;
         }
         const ran_ms = (timer.now() - began) * (1000 / timer.HZ);
-        pause_ms = if (ran_ms >= RAN_LONG_MS) RESTART_MIN_MS else @min(pause_ms * 2, RESTART_MAX_MS);
+        // A disk's driver that attached served its disk: started again
+        // after the shortest pause, as one that ran long (it was killed, or died, not one that
+        // cannot bring its device up).
+        const attached = if (r.disk) |d| d.stats.attaches != attaches_before else false;
+        pause_ms = if (ran_ms >= RAN_LONG_MS or attached) RESTART_MIN_MS else @min(pause_ms * 2, RESTART_MAX_MS);
         log.warn("{s} for {s} ended (status {d}) after {d} ms: starting it again in {d} ms", .{ r.name, r.slot.nodeName(), status, ran_ms, pause_ms });
         timer.sleepMs(pause_ms);
     }
@@ -254,6 +302,22 @@ pub fn waitCards(ms: u64) bool {
     while (true) {
         const up = for (running[0..n_running]) |*r| {
             if (r.card) |c| if (!r.given_up.load(.acquire) and !pcinet.stackHasLink(c)) break false;
+        } else true;
+        if (up) return true;
+        if (timer.now() >= until) return false;
+        timer.sleepTicks(1);
+    }
+}
+
+/// Wait until every disk with a driver has it attached and serving, and
+/// is registered with its partitions, for up to `ms` milliseconds
+/// (a controller's CAP.TO can be several seconds): false if one has not
+/// by then. For the test kernel's cases and benchmarks on such a disk.
+pub fn waitDisks(ms: u64) bool {
+    const until = timer.now() + ms * timer.HZ / 1000;
+    while (true) {
+        const up = for (running[0..n_running]) |*r| {
+            if (r.disk) |d| if (!r.given_up.load(.acquire) and (!pcblock.isReady(d) or d.device.load(.acquire) == null)) break false;
         } else true;
         if (up) return true;
         if (timer.now() >= until) return false;

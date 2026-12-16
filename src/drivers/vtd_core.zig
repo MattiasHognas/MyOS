@@ -72,6 +72,66 @@ pub const CCMD_ICC: u64 = 1 << 63;
 pub const IOTLB_GLOBAL: u64 = (1 << 63) | (1 << 60) | (1 << 49) | (1 << 48);
 pub const IOTLB_IVT: u64 = 1 << 63;
 
+/// The IOTLB invalidate register's value for domain `did`'s translations:
+/// all of them (`block` null), or those of the pages of `block`, whose
+/// address and mask go in the register before it (`ivaOf`).
+pub fn iotlbRegister(did: u16, block: ?Block) u64 {
+    const granularity: u64 = if (block == null) 2 else 3;
+    return IOTLB_IVT | (granularity << 60) | (1 << 49) | (1 << 48) | (@as(u64, did) << 32);
+}
+
+/// The invalidate address register's value for `block`.
+pub fn ivaOf(block: Block) u64 {
+    return (block.base & ~(PAGE - 1)) | block.order;
+}
+
+/// A naturally aligned block of 2^order pages (`iova.zig`'s).
+pub const Block = struct { base: u64, order: u6 };
+
+// Queued invalidation: a ring of 16-byte descriptors in one page (256 of
+// them), its head and tail byte offsets in registers.
+
+pub const REG_IQH: usize = 0x80;
+pub const REG_IQT: usize = 0x88;
+pub const REG_IQA: usize = 0x90;
+pub const GSTS_QIES: u32 = 1 << 26;
+/// The fault status register's invalidation queue error.
+pub const FSTS_IQE: u32 = 1 << 4;
+pub const QUEUE_ENTRIES = 256;
+pub const QUEUE_BYTES: u64 = QUEUE_ENTRIES * 16;
+
+/// The queue address register's value for a queue of one page at
+/// `phys` (queue size 0: 256 descriptors of 128 bits).
+pub fn iqaOf(phys: u64) u64 {
+    return phys & ~(PAGE - 1);
+}
+
+/// A context-cache invalidation of every entry (type 1, global).
+pub fn qiContextGlobal() [2]u64 {
+    return .{ 0x1 | (1 << 4), 0 };
+}
+
+/// An IOTLB invalidation (type 2) of every domain's translations,
+/// draining what `drain` says (`Cap.drain`).
+pub fn qiIotlbGlobal(drain: u64) [2]u64 {
+    return .{ 0x2 | (1 << 4) | drain, 0 };
+}
+
+/// An IOTLB invalidation of domain `did`'s translations: all of them
+/// (`block` null, domain-selective), or those of the pages of `block`
+/// (page-selective, its order the address mask), the cached table
+/// entries above them too (the invalidation hint clear).
+pub fn qiIotlb(did: u16, block: ?Block, drain: u64) [2]u64 {
+    if (block) |b| return .{ 0x2 | (3 << 4) | drain | (@as(u64, did) << 16), (b.base & ~(PAGE - 1)) | b.order };
+    return .{ 0x2 | (2 << 4) | drain | (@as(u64, did) << 16), 0 };
+}
+
+/// An invalidation wait (type 5): when every descriptor before it is
+/// done, `data` is written at `phys` (4-byte aligned; status write).
+pub fn qiWait(phys: u64, data: u32) [2]u64 {
+    return .{ 0x5 | (1 << 5) | (@as(u64, data) << 32), phys & ~@as(u64, 3) };
+}
+
 /// What the capability register says.
 pub const Cap = struct {
     /// Domains the unit tells apart (its domain ids are below this).
@@ -86,6 +146,15 @@ pub const Cap = struct {
     /// Caching mode: entries that are not present may be cached too, so
     /// a change from not present to present is invalidated as any other.
     caching_mode: bool,
+    /// Page-selective IOTLB invalidation, and the largest address mask
+    /// it takes (2^mask pages at once).
+    psi: bool = false,
+    max_mask: u6 = 0,
+    /// 2 MiB leaves in the second-level tables.
+    large_2m: bool = false,
+    /// An IOTLB invalidation can drain the reads and the writes in flight.
+    drain_read: bool = false,
+    drain_write: bool = false,
 
     pub fn of(cap: u64) Cap {
         const nd: u6 = @intCast(cap & 7);
@@ -95,7 +164,18 @@ pub const Cap = struct {
             .fault_offset = @intCast(((cap >> 24) & 0x3FF) * 16),
             .fault_count = @intCast(((cap >> 40) & 0xFF) + 1),
             .caching_mode = cap & (1 << 7) != 0,
+            .psi = cap & (1 << 39) != 0,
+            .max_mask = @truncate(cap >> 48),
+            .large_2m = cap & (1 << 34) != 0,
+            .drain_read = cap & (1 << 55) != 0,
+            .drain_write = cap & (1 << 54) != 0,
         };
+    }
+
+    /// The drain bits of an IOTLB invalidation descriptor (bits 7:6) for
+    /// what the unit can drain.
+    pub fn drain(c: Cap) u64 {
+        return (if (c.drain_read) @as(u64, 1 << 7) else 0) | (if (c.drain_write) @as(u64, 1 << 6) else 0);
     }
 };
 
@@ -110,9 +190,12 @@ pub const Ecap = struct {
     interrupt_remapping: bool,
     /// Where the IOTLB registers are (bytes from the base).
     iotlb_offset: usize,
+    /// Invalidation through a queue in memory (queued invalidation).
+    queued: bool = false,
 
     pub fn of(ecap: u64) Ecap {
         return .{
+            .queued = ecap & (1 << 1) != 0,
             .coherent = ecap & 1 != 0,
             .pass_through = ecap & (1 << 6) != 0,
             .interrupt_remapping = ecap & (1 << 3) != 0,
@@ -178,6 +261,41 @@ pub fn slTable(phys: u64) u64 {
 pub fn slPage(phys: u64, write: bool) u64 {
     return (phys & SL_ADDR) | SL_READ | (if (write) SL_WRITE else 0);
 }
+
+/// A leaf above the table of pages (a 2 MiB page): page size.
+pub const SL_PS: u64 = 1 << 7;
+
+/// The second-level format, for `iommu_table.zig`. An entry is present
+/// when it allows reading or writing; one made not present keeps its
+/// address and its page-size bit.
+pub const SlFormat = struct {
+    pub const flush_entries = true;
+
+    pub fn present(e: u64) bool {
+        return e & (SL_READ | SL_WRITE) != 0;
+    }
+
+    pub fn leaf(e: u64, level: u3) bool {
+        return level == 0 or e & SL_PS != 0;
+    }
+
+    pub fn addr(e: u64) u64 {
+        return e & SL_ADDR;
+    }
+
+    pub fn table(phys: u64, level: u3) u64 {
+        _ = level;
+        return slTable(phys);
+    }
+
+    pub fn page(phys: u64, write: bool, level: u3) u64 {
+        return slPage(phys, write) | (if (level > 0) SL_PS else 0);
+    }
+
+    pub fn hidden(e: u64) u64 {
+        return e & ~(SL_READ | SL_WRITE);
+    }
+};
 
 /// The index at `level` (0 the table of pages) of bus address `iova`.
 pub fn slIndex(iova: u64, level: u3) usize {

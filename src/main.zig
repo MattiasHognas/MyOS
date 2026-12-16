@@ -118,6 +118,7 @@ pub const kernel = struct {
     pub const posix_timer = @import("kernel/posix_timer.zig");
     pub const pcidev = @import("kernel/pcidev.zig");
     pub const pcinet = @import("kernel/pcinet.zig");
+    pub const pcblock = @import("kernel/pcblock.zig");
     pub const pcinput = @import("kernel/pcinput.zig");
     pub const driver_programs = @import("kernel/driver_programs.zig");
     pub const shm = @import("kernel/shm.zig");

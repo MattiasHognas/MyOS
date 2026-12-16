@@ -2203,6 +2203,170 @@ mouse are on few real machines today and on QEMU's; the USB ones,
 xHCI's, are processes
 ([above](#an-input-devices-driver-is-a-process-the-input-layer-across-a-shared-ring)).
 
+### A disk's driver is a process, the block layer across shared rings, the page cache's pages mapped per request
+
+Decided 2026-12-15 (`kernel/pcblock.zig`, `kernel/pcblock_core.zig`,
+`drivers/pcidev_uapi.zig`, `drivers/driver_proc.zig`; the interface's
+version 5: `block_register`, `block_complete`, `block_ready`). The
+kernel's side is tested with a driver that serves requests from
+memory, and is the disk of the NVMe driver that runs as a process
+([below](#the-nvme-driver-as-a-process)).
+
+- **The disk stays the kernel's.** It is a block device of the
+  kernel's, made for the device that can be handed out, registered at
+  its driver's first attach (`BLOCK_ATTACH`: block size, count, largest
+  transfer, model), its partition table read then by a thread of its
+  own through the driver. Every later attach must say the same, or it
+  is refused: the requests the kernel holds were made for that disk.
+- **Two rings in memory the two share,** as a network card's: a
+  submission ring of 64-byte entries (op, first block, count, tag, the
+  request's bus address and length), the kernel the producer, and a
+  completion ring of a tag and a status each, the driver the producer;
+  free-running counters; at most 256 requests the driver's at once,
+  each with a slot of the kernel's and a tag of its slot and the slot's
+  generation, so the submission ring never fills and an end of a
+  request that ended already names nothing. The driver is told only
+  when a request goes into a ring it had emptied (its `read` ends); it
+  tells of its ends once for a batch (`BLOCK_KICK`), and the kernel
+  checks them in that call. It ends them there too when the driver has
+  no other request; when it has, a thread of the kernel's ends them, so
+  that the driver goes on with its device while their pages are
+  unmapped, and the ends that come during one invalidation are ended
+  under the next together. A request is at most 512 KiB (128 pages),
+  the page cache's largest write-back, as the NVMe driver in the
+  kernel's ring sends them.
+- **Large requests: the page cache's own pages, mapped per request.**
+  The pages of a request too large for the pool (below) are mapped in
+  the device's IOMMU domain when it is put in the ring, at bus
+  addresses of their own (one run, so the driver needs only the
+  first), readable to the device for a write and writable too for a
+  read; an IOMMU that may hold entries that were not
+  present (QEMU's AMD-Vi says so, its VT-d with `caching-mode=on`) is
+  told of a whole batch with one invalidation before the driver sees
+  the counter. The pages of every request a `BLOCK_KICK` ended are
+  unmapped with one waited range invalidation (those of several kicks
+  together, above), and only then is any of them ended: a page its
+  owner gets back is out of the device's reach. A buffer that shares
+  its pages with other data (a filesystem's few bytes of metadata) is
+  copied through pages of the disk's own instead, so the device never
+  reaches memory that is not the request's. A large request is mapped
+  so rather than copied: with a range invalidation costing what a
+  page's does, a batch of completions costs one, and a disk moves pages,
+  not 2 KiB frames
+  ([numbers](development.md#mappings-made-one-request-at-a-time)).
+- **Small requests copied through a pool of the disk's own** (decided
+  2026-12-15, after both were measured). A request of at most as many
+  pages as are copied in the time an IOMMU invalidation takes (timed at
+  each attach: up to 32 under QEMU, a few on hardware) has its data
+  copied through 2 MiB of the disk's own pages instead (one 2 MiB run
+  where there is one), mapped once in each driver's domain at the same
+  bus addresses: in as it is queued, out as it ends. Why: no IOMMU
+  invalidation is waited for to end a small request, which is most of
+  a cold read's extra time; the device reaches only the pool for them,
+  never the page cache's pages, so what it can reach is the data of the
+  disk's own requests; and a write's data is fixed when it is queued,
+  so a page changed meanwhile changes nothing on the disk. Compared to
+  Linux: its network drivers' copybreak (a small frame copied, a large
+  one mapped) on the way to a disk; Linux maps every block request, and
+  its bounce buffers (swiotlb) copy all of them where the device may
+  not reach memory. The test kernel can be told to map every request
+  (`tools/bench/run.sh`'s `BENCH_BLOCK_ZERO_COPY=1`), to measure the
+  one against the other, and its tests of the mapped path force it so
+  ([numbers](development.md#a-disk-whose-driver-is-a-process)).
+- **Every value read back checked.** A tag of a slot there is not, of
+  another generation, of a request not the driver's, or ended once
+  already; a status the block layer does not have (an I/O error then);
+  a completion counter more than the ring holds ahead: passed over,
+  counted, and `BLOCK_KICK` is `EINVAL`. The kernel reads nothing
+  else back: the addresses are its own.
+
+**When the driver ends.** Its claim is let go of before the device's
+domain is taken down, and the requests it had taken and not ended go
+back to the head of the queue, in the order they were first queued,
+before any that came after them; the next run gets them again. A read
+or a write sent again does what it did, and the page cache never has
+two writes of the same blocks in flight, so none is reordered; a
+controller's reset does not drop its volatile cache, so a flush sent
+again covers what was written before it. Their pages stay held by the
+dead driver's domain until it is taken down, and only then may they go
+to the next. While no driver is attached a request waits up to 30 s
+(Linux's I/O timeout) and then ends with `NoDevice`. A request a live
+driver has held more than 30 s gets the driver killed, and so started
+again: its own recovery (aborts, a controller reset) is inside it, and
+this is what stops one that is stuck. A thread of the kernel's looks
+every 100 ms. Chosen over ending the requests a driver had with an
+error (a write lost to a driver's crash is a filesystem's damage) and
+over a timer per request.
+
+**Requests put in the ring a few at a time.** The slot's lock, with
+interrupts off, is held for at most 8 requests' mapping and entries at
+once, then let go of and taken again: 256 requests of 64 pages queued
+while no driver ran, given to the next as it attached, held the lock
+2.6 ms at once under TCG and 0.32 to 0.33 ms under KVM; 8 at a time,
+0.10 to 0.12 ms under TCG and 12 µs under KVM. Linux's rule, as
+there: no long sections with interrupts off.
+
+### The NVMe driver as a process
+
+Decided 2026-12-15 (`drivers/nvme_driver.zig`, `drivers/nvme_main.zig`;
+the interface's version 5 with `block_counters`). The NVMe driver runs
+as a process against the disk's rings; for now it drives a controller
+the kernel's own driver leaves (a second one, `pci.unbind`), and the
+kernel's driver keeps the first, the root's ([the plan](todo.md)).
+
+- **One thread, up to four I/O queue pairs of 64 entries,** made at
+  start and after a reset; a request goes to the first queue with room,
+  so a light load rings one doorbell, and 256 requests at once use them
+  all. Completions come on MSI-X entry 0, one vector for every queue;
+  the driver looks at all its queues when it wakes. Doorbells are rung
+  once for a batch (each is an exit under QEMU). A process has no CPU
+  of its own to pin a queue to, so the kernel's queue per CPU is not
+  copied: a queue is chosen by room.
+- **No copy, no list to build where it can be helped.** A request's
+  pages are one run of bus addresses (the kernel maps them so): where
+  the controller takes SGLs (QEMU's does) the command carries one Data
+  Block descriptor for the whole run; where it does not, PRP entries of
+  the run's pages, the list in pages allocated and mapped once for the
+  driver's life, one 1 KiB list a command. A request is at most
+  512 KiB (128 pages), so 2 MiB leaves are never reached.
+- **It looks before it waits.** While the disk has requests out, the
+  driver looks at its queues again and again for up to 100 µs before it
+  waits for its interrupt (`driver_proc`'s `pollBlock`), as Linux's
+  polled I/O does for requests that ask for it; between looks it gives
+  the CPU to any other thread that is ready, and stops looking once one
+  ran (Linux's polling stops at `need_resched`). An interrupt wakes a
+  process later than it does the kernel's handler (a halted CPU, the
+  return from `ppoll`), and under QEMU that is most of a cold read's
+  extra time. With nothing out it does not look at all; while it looks
+  it costs the driver's CPU, 6.6 to 23 µs a request in the storage
+  benchmarks, the more the slower the disk. Linux's hybrid polling
+  (sleep half the device's recent time first, then look) was measured
+  and left out: under KVM the sleep's timer wakes a halted CPU as
+  slowly as the interrupt does
+  ([numbers](development.md#a-disk-whose-driver-is-a-process)).
+- **Its recovery inside it,** as the kernel's driver's: a command not
+  completed in 30 s is aborted, then the controller reset (CC.EN to 0
+  and back, queues made again, the namespace checked to be the same
+  disk) and its commands sent again; a status that allows it is sent
+  again, at most 5 times; a reset that fails gives the controller up,
+  and every request ends with `NoDevice` until the driver is started
+  again. The driver wakes every 10 ms while it has commands out
+  (`driver_proc`'s wait), to watch their time. A process cannot turn
+  bus mastering off; the IOMMU keeps a stopped controller from memory
+  that is not a request's. The kernel's 30 s watchdog stays above it.
+- **The faults the tests make are not in what ships.** The header the
+  kernel and the driver share has eight words of test control
+  (`BlockCounters.test_control`): only the test kernel writes them
+  (`pcblock.setTestControl`, which fails to compile in any other
+  kernel), and only the test build of the driver (`/test/nvmedrv`,
+  `nvme_options.faults`) reads them; the driver that ships
+  (`/usr/lib/myos/drivers/nvme`) has no code that looks at them. The
+  test kernel starts the test build in its place; the benchmark's
+  kernel starts the one that ships.
+- **A disk's driver that attached is started again after the shortest
+  pause** (50 ms), whatever its run's length: it brought its device up,
+  and its end was a kill or a crash.
+
 ### The kernel starts the driver programs and starts them again
 
 Decided 2026-12-15 (`kernel/driver_programs.zig`). A driver program is

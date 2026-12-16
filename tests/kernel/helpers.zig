@@ -8184,6 +8184,9 @@ pub fn clockChecks() u32 {
 
 /// The NVMe driver, for the cases that look at it directly.
 pub const nvme_driver = nvme;
+/// Which NVMe disk the NVMe helpers use, and what they see of its driver.
+pub const nvme_target = @import("nvme_target.zig");
+const disk_target = nvme_target;
 
 /// Fill `buf` (whole 512-byte blocks) with what a write to disk block
 /// `first_lba` on pass `seed` puts there: each block names its own block
@@ -8224,7 +8227,7 @@ var nvme_done: usize = 0;
 fn nvmeWorker() void {
     defer signalDone(&nvme_done, &done_queue);
     const me = nvme_next_worker.fetchAdd(1, .monotonic);
-    const d = blockDevice("nvme0n1") orelse {
+    const d = blockDevice(disk_target.name("")) orelse {
         _ = nvme_errors.fetchAdd(1, .monotonic);
         return;
     };
@@ -8260,8 +8263,11 @@ fn noteNvmeError() void {
 /// the number of the first check that failed, or 0.
 pub fn nvmeParallel(first: u64) u32 {
     const before = footprint();
-    nvme.resetPeakInFlight();
-    const stats_before = nvme.ioStats();
+    disk_target.resetPeak();
+    // The completions by interrupt (a driver process would look first).
+    if (!disk_target.byInterruptOnly(true)) return 6;
+    defer _ = disk_target.byInterruptOnly(false);
+    const by_interrupt_before = disk_target.byInterrupt();
     nvme_first = first;
     nvme_next_worker.store(0, .monotonic);
     nvme_errors.store(0, .monotonic);
@@ -8279,9 +8285,8 @@ pub fn nvmeParallel(first: u64) u32 {
     waitForDone(&nvme_done, NVME_WORKERS, &done_queue);
     if (nvme_errors.load(.monotonic) != 0) return 2;
     if (schedulingCpus() > 1 and @popCount(seen_cpus.load(.monotonic)) < 2) return 3;
-    const stats = nvme.ioStats();
-    if (stats.peak_in_flight < 2) return 4; // commands of several threads were in flight together
-    if (stats.by_interrupt == stats_before.by_interrupt) return 5;
+    if (disk_target.peak() < 2) return 4; // commands of several threads were in flight together
+    if (disk_target.byInterrupt() == by_interrupt_before) return 5;
     return if (untilFootprint(before)) 0 else 6;
 }
 
@@ -8306,7 +8311,7 @@ fn nvmeLoadWorker() void {
         thread.setAffinity(thread.current(), @as(u64, 1) << @intCast(me));
         thread.moveIfNotAllowed();
     }
-    const d = blockDevice("nvme0n1") orelse return noteNvmeError();
+    const d = blockDevice(disk_target.name("")) orelse return noteNvmeError();
     const len = 64 * 512;
     const w = heap.allocator.alloc(u8, len) catch return noteNvmeError();
     defer heap.allocator.free(w);
@@ -8363,24 +8368,25 @@ fn startNvmeWorkers(first: u64, n: usize, pinned: bool) bool {
 /// allocated. Returns 0 or the first failing check.
 pub fn nvmeResetUnderLoad(first: u64) u32 {
     const before = footprint();
-    const resets = nvme.resets.load(.monotonic);
-    const retries = nvme.retries.load(.monotonic);
-    const failures = nvme.failures.load(.monotonic);
+    const resets = disk_target.resets();
+    const retries = disk_target.retries();
+    const failures = disk_target.failures();
     if (!startNvmeWorkers(first, NVME_WORKERS, false)) return 1;
+    var asked = true;
     for (0..3) |_| {
         timer.sleepMs(30);
-        nvme.hold_doorbell = true;
+        asked = disk_target.hold(true) and asked;
         timer.sleepMs(30);
-        nvme.resetNow(true); // the hold ends inside the reset: nothing held after it
+        asked = disk_target.resetNow(true) and asked; // the hold ends inside the reset: nothing held after it
     }
     nvme_stop.store(true, .release);
     waitForDone(&nvme_done, NVME_WORKERS, &done_queue);
     if (nvme_errors.load(.monotonic) != 0) return 2;
-    if (nvme.failed() or !nvme.busMastering()) return 3;
-    if (nvme.resets.load(.monotonic) != resets + 3) return 4;
+    if (!asked or disk_target.failed() or !disk_target.busMastering()) return 3;
+    if (disk_target.resets() != resets + 3) return 4;
     // Commands were in flight (held) at each reset, and were sent again.
-    if (nvme.retries.load(.monotonic) < retries + 3) return 5;
-    if (nvme.failures.load(.monotonic) != failures) return 6;
+    if (disk_target.retries() < retries + 3) return 5;
+    if (disk_target.failures() != failures) return 6;
     for (&nvme_rounds) |*x| if (x.load(.monotonic) < NVME_ROUNDS) return 7;
     return if (untilFootprint(before)) 0 else 8;
 }
@@ -9599,7 +9605,7 @@ pub fn pageCacheParallel() u32 {
 /// first failing check.
 pub fn pageCacheNvme() u32 {
     const before = footprint();
-    const d = blockDevice("nvme0n1p2") orelse return 1;
+    const d = blockDevice(disk_target.name("p2")) orelse return 1;
     const o = pagecache.openDevice(d) orelse return 2;
     const first: u64 = 625;
     const pages = 32;
@@ -9610,10 +9616,10 @@ pub fn pageCacheNvme() u32 {
         defer heap.allocator.free(buf);
         d.read(first * 8, pages * 8, saved) catch return 5;
         diskPattern(buf, first * 8, 8);
-        const flushes = nvme.flushes.load(.monotonic);
+        const flushes = disk_target.flushes();
         _ = pagecache.write(o, first * CACHE_PAGE, buf) catch return 6;
         pagecache.sync(o) catch return 7;
-        if (nvme.flushes.load(.monotonic) == flushes) return 8;
+        if (disk_target.flushes() == flushes) return 8;
         @memset(buf, 0);
         d.read(first * 8, pages * 8, buf) catch return 9;
         if (!isDiskPattern(buf, first * 8, 8)) return 10;
@@ -9637,9 +9643,7 @@ pub fn pageCacheNvme() u32 {
 
 /// The NVMe commands sent so far, on every I/O queue.
 fn nvmeCommands() u64 {
-    var n: u64 = 0;
-    for (0..nvme.ioQueues()) |i| n += nvme.queueStats(i).commands;
-    return n;
+    return disk_target.commands();
 }
 
 const RUN_FIRST: u64 = 625;
@@ -9670,7 +9674,7 @@ fn runReader() void {
 /// 0, or the first failing check.
 pub fn pageCacheNvmeRuns() u32 {
     const before = footprint();
-    const d = blockDevice("nvme0n1p2") orelse return 1;
+    const d = blockDevice(disk_target.name("p2")) orelse return 1;
     const o = pagecache.openDevice(d) orelse return 2;
     const bytes = RUN_PAGES * CACHE_PAGE;
     {
@@ -9704,7 +9708,7 @@ pub fn pageCacheNvmeRuns() u32 {
         for (0..10) |_| {
             _ = pagecache.dropAll();
             @memset(buf, 0);
-            nvme.resetPeakInFlight();
+            disk_target.resetPeak();
             run_object = o;
             run_buf = buf;
             run_next.store(0, .monotonic);
@@ -9717,7 +9721,7 @@ pub fn pageCacheNvmeRuns() u32 {
             waitForDone(&run_done, started, &done_queue);
             if (started != RUN_READERS or run_errors.load(.monotonic) != 0) return 14;
             if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 15;
-            if (nvme.ioStats().peak_in_flight >= 2) {
+            if (disk_target.peak() >= 2) {
                 overlapped = true;
                 break;
             }
@@ -9733,9 +9737,9 @@ pub fn pageCacheNvmeRuns() u32 {
         for (0..RUN_PAGES / 2) |p| {
             _ = pagecache.readPlain(o, (RUN_FIRST + 2 * p) * CACHE_PAGE, buf[2 * p * CACHE_PAGE ..][0..CACHE_PAGE]) catch return 23;
         }
-        nvme.resetPeakInFlight();
+        disk_target.resetPeak();
         const started_before = pagecache.stats().started;
-        const by_waiter_before = nvme.ioStats().by_waiter;
+        const by_waiter_before = disk_target.byWaiter();
         pagecache.prefetch(o, RUN_FIRST, RUN_PAGES);
         @memset(buf, 0);
         for (0..RUN_PAGES) |p| {
@@ -9743,7 +9747,10 @@ pub fn pageCacheNvmeRuns() u32 {
         }
         if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 25;
         if (pagecache.stats().started < started_before + 8) return 26;
-        if (nvme.ioStats().by_waiter != by_waiter_before) return 27;
+        // (A driver that is a process looks at its queues on its way back
+        // to waiting, and may find completions there before their
+        // interrupt: no thread waits for them either way.)
+        if (disk_target.proc_disk == null and disk_target.byWaiter() != by_waiter_before) return 27;
         // Put back.
         _ = pagecache.write(o, RUN_FIRST * CACHE_PAGE, saved) catch return 17;
         pagecache.sync(o) catch return 18;
