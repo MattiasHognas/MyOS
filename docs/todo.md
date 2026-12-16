@@ -2966,7 +2966,7 @@ Next free id: HW-26
 
 ## Testing, CI and observability
 
-Next free id: TEST-38
+Next free id: TEST-39
 
 *Planned*
 
@@ -2981,16 +2981,6 @@ Next free id: TEST-38
   host CPUs did not show it. The hang's report says the disk's queues
   and where the sleeping threads wait since then (docs/testing.md):
   read it the next time it is seen, find the cause and fix it.
-
-- [ ] **TEST-35 A session's typing stops when its QEMU is gone**:
-  `type_session` in `scripts/test-qemu.sh` waits for the prompt, or
-  an `#until` text, up to `MYOS_PROMPT_TIMEOUT` (420 s in some
-  scenarios) for every line still to be typed, also after QEMU has
-  exited (a crash, a hang ended by the timeout): one failed boot can then
-  add many minutes before the scenario fails. A wait ends at once when
-  QEMU has exited, says so, and the rest of the session is not typed.
-  - *Done when*: a session whose QEMU is killed midway ends within a few
-    seconds with a line saying QEMU is gone, and the scenario fails.
 
 - [ ] **TEST-37 A WPA3 join's data once unanswered in CI**: in one CI
   run (49683117185) both release `tests_kvm` jobs failed
@@ -3013,12 +3003,33 @@ Next free id: TEST-38
 
 *When needed*
 
+- [ ] **TEST-38 QEMU's llvmpipe given /dev/udmabuf again**: Mesa 26.3.2's
+  `lp_fence_get_fd()` finishes every context of the screen from the
+  calling thread without a lock; with `/dev/udmabuf` open to QEMU,
+  virglrenderer's fence thread calls it while QEMU's main thread draws,
+  and QEMU crashes in `lp_setup_bin_triangle` (reported to Mesa:
+  https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17304). CI's
+  gpu job keeps `/dev/udmabuf` from QEMU and gives it only to Venus's
+  render server, through a set-group-ID `setpriv`
+  (`MYOS_RENDER_SERVER_VIA`, ci.yml's render-node step). When a Mesa
+  release fixes `lp_fence_get_fd()`, `scripts/install-mesa.sh` moves to
+  it and the workaround goes: `/dev/udmabuf` open to the job's user as
+  before, `MYOS_RENDER_SERVER_VIA` and its wrapper out of
+  `scripts/test-qemu.sh`.
+  - *Done when*: a Mesa release with the fix is pinned, and the
+    `udmabuf` group and the render server's launcher are gone.
 - [ ] **TEST-34 CI's QEMU at 11.2.0**: when QEMU 11.2.0 is released, CI's
   QEMU (`tools.versions`, `scripts/install-qemu.sh`) moves to it; it has
   the fix for AMD-Vi's events written with address 0 (commit 4adfb43),
   so `/test/pcidev` stops taking address 0 under QEMU's `amd-iommu`. The
-  events' read and write flags are still wrong there.
-  - *Done when*: CI runs 11.2.0 and the allowance for address 0 is gone.
+  events' read and write flags are still wrong there (a page fault's
+  access in GN/NX with I always set, RW never set: a write is told as a
+  read), reported to QEMU:
+  https://gitlab.com/qemu-project/qemu/-/work_items/5186; `/test/pcidev`
+  allows for it (`qemu_amd`: a write fault may be told as a read).
+  - *Done when*: CI runs 11.2.0 and the allowance for address 0 is gone;
+    and once a QEMU release CI runs fixes the flags, the allowance for
+    them is gone too (`qemu_amd` with it).
 - [ ] **TEST-31 The walk's own frames smaller, and setting times
   measured**: every path a system call walks has `Path.fromWalkInto`
   (its `Walking` is 424 bytes) and `vfs.walkGiven` (624) on the stack,
@@ -3204,7 +3215,7 @@ Next free id: TEST-38
 
 ## Desktop
 
-Next free id: DESK-44
+Next free id: DESK-45
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3251,6 +3262,18 @@ them, and a graphical terminal runs.
 
 *The GPU*
 
+- [ ] **DESK-44 vkcube under host load does not end after `swaymsg
+  kill`**: in `desktop_virgl` with the host's CPUs busy (QEMU held to
+  four loaded CPUs, CI's Mesa), vkcube on Venus renders its frames, but
+  after `swaymsg kill` its window is still there 60 s later
+  (`vkcube-closed=1`), with Mesa patched and unpatched alike; once it
+  showed no new frame after its first either (`screen-check frame`
+  failed). The render
+  server is idle then and the Venus context gone: vkcube waits on
+  something inside the guest.
+  - *Needs* nothing. *Done when*: where vkcube waits in the guest is
+    found and fixed, and loaded runs of `desktop_virgl` show its window
+    gone after the kill.
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
   takes no fence today. The plane's `IN_FENCE_FD` is there and takes
   only -1 (`EINVAL` for a descriptor, as Linux answers one that is no

@@ -560,10 +560,26 @@ jobs:
           sudo chmod 0666 /dev/dri/renderD*
           # Venus on lavapipe (desktop_virgl's vkcube) needs /dev/udmabuf:
           # lavapipe exports dma-bufs only through it, and the guest's
-          # Venus has no swapchain without them. It is root's and group
-          # kvm's; without it scripts/test-qemu.sh says why Venus is off.
+          # Venus has no swapchain without them. Without it
+          # scripts/test-qemu.sh says why Venus is off.
+          # QEMU itself must not open it: llvmpipe then has native fence
+          # fds, and Mesa 26.3.2's lp_fence_get_fd() races QEMU's drawing
+          # (scripts/test-qemu.sh, gl_options). So it is group udmabuf's
+          # alone, a group the runner's processes do not have, and Venus's
+          # render server is started through a set-group-ID setpriv that
+          # makes that group its own (MYOS_RENDER_SERVER_VIA).
           sudo modprobe udmabuf || true
-          [[ ! -e /dev/udmabuf ]] || sudo chmod 0666 /dev/udmabuf
+          if [[ -e /dev/udmabuf ]]; then
+            sudo groupadd -f udmabuf
+            sudo chown root:udmabuf /dev/udmabuf
+            sudo chmod 0660 /dev/udmabuf
+            sudo install -D -o root -g udmabuf -m 2755 "$(command -v setpriv)" /usr/local/libexec/myos-setpriv-udmabuf
+            echo "MYOS_RENDER_SERVER_VIA=/usr/local/libexec/myos-setpriv-udmabuf --regid=udmabuf --keep-groups" >>"$GITHUB_ENV"
+            if [[ -r /dev/udmabuf || -w /dev/udmabuf ]]; then
+              echo "::error::this job's user can open /dev/udmabuf: QEMU's llvmpipe would race in lp_fence_get_fd"
+              exit 1
+            fi
+          fi
           ls -l /dev/udmabuf || true
           ls -l /dev/dri
 
