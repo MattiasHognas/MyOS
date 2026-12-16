@@ -134,6 +134,7 @@ pub const kernel = struct {
     pub const wireless = @import("kernel/wireless.zig");
     pub const wlan = @import("kernel/wlan.zig");
     pub const hwsim = @import("kernel/net/hwsim.zig");
+    pub const packet_socket = @import("kernel/packet_socket.zig");
     pub const wifi = @import("wifi");
     pub const random_core = @import("kernel/random_core.zig");
     pub const syscall = @import("kernel/syscall.zig");

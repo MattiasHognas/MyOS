@@ -58,6 +58,45 @@ var started = false;
 /// room or memory.
 pub var stats: struct { sent: u64 = 0, heard: u64 = 0, lost: u64 = 0, from: [2]u64 = .{ 0, 0 }, unheard: u64 = 0 } = .{};
 
+/// The last frames the air carried other than beacons, for a failing
+/// test to tell: the frame's number on the air, which radio sent it, its
+/// frame control, its first address's last octet, its length, the
+/// channel, and whether the other radio heard it.
+pub const Carried = struct { n: u64 = 0, from: u1 = 0, fc: [2]u8 = .{ 0, 0 }, a1: u8 = 0, len: u16 = 0, freq: u32 = 0, heard: bool = false };
+pub const RECENT = 48;
+pub var recent: [RECENT]Carried = @splat(.{});
+/// Frames put in `recent` so far.
+var noted: u64 = 0;
+
+fn noteCarried(f: *const Frame, was_heard: bool) void {
+    const n = stats.heard + stats.unheard;
+    if (f.bytes.len >= 1 and f.bytes[0] == 0x80) return; // a beacon
+    recent[noted % RECENT] = .{
+        .n = n,
+        .from = f.from,
+        .fc = if (f.bytes.len >= 2) f.bytes[0..2].* else .{ 0, 0 },
+        .a1 = if (f.bytes.len >= 10) f.bytes[9] else 0,
+        .len = @intCast(@min(f.bytes.len, 0xFFFF)),
+        .freq = f.freq,
+        .heard = was_heard,
+    };
+    noted += 1;
+}
+
+/// The frames of `recent`, oldest first, into `buf` as text.
+pub fn recentText(buf: []u8) []const u8 {
+    const held = lock.acquire();
+    defer lock.release(held);
+    var at: usize = 0;
+    var n = noted -| RECENT;
+    while (n < noted) : (n += 1) {
+        const c = recent[n % RECENT];
+        const line = std.fmt.bufPrint(buf[at..], "    #{d} from {d} fc {x:0>2}{x:0>2}{s} to ..:{x:0>2} len {d} {d} MHz {s}\n", .{ c.n, c.from, c.fc[0], c.fc[1], if (c.fc[1] & 0x40 != 0) " protected" else "", c.a1, c.len, c.freq, if (c.heard) "heard" else "not heard" }) catch break;
+        at += line.len;
+    }
+    return buf[0..at];
+}
+
 /// Radio `idx` (0 or 1) hears through `rx`, with `ctx`. The air's
 /// thread is started with the first. False without memory for it.
 pub fn attach(idx: u1, rx: Rx, ctx: *anyopaque) bool {
@@ -160,8 +199,10 @@ fn air() void {
             to = radios[1 - @as(u2, f.from)];
             if (to.rx != null and to.freq == f.freq) {
                 hearing.store(1 - @as(u8, f.from), .release);
+                noteCarried(f, true);
                 stats.heard += 1;
             } else {
+                noteCarried(f, false);
                 to.rx = null;
                 stats.unheard += 1;
             }

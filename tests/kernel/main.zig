@@ -652,6 +652,7 @@ fn keepersGone() bool {
 /// One run of `/test/wifi_join` with `mode`: whether it passed.
 fn joinOnce(comptime mode: []const u8) bool {
     const air = root.kernel.hwsim.stats;
+    const packets = root.kernel.packet_socket.stats;
     const wiphy = root.kernel.wlan.plugVirtual() orelse return false;
     if (!root.kernel.hwsim.plugMonitor(.{ 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 }, 2412)) {
         _ = root.kernel.wlan.unplug();
@@ -668,10 +669,37 @@ fn joinOnce(comptime mode: []const u8) bool {
         break :blk c.rx_unprot_mgmt == 1 and c.sa_query_answered == 1 and c.rx_dropped == 3 and c.rx_protected_mgmt >= 3;
     } else true;
     if (code == 0 and !pmf_ok) report("/test/wifi_join " ++ mode ++ ": the station layer's counters of protected management frames", 0);
+    if (code != 0) joinFailureReport(air, packets);
     root.kernel.hwsim.unplugMonitor();
     const gone = root.kernel.wlan.unplug();
     if (code != 0) report("/test/wifi_join " ++ mode ++ " failed check", code orelse 999);
     return code == 0 and pmf_ok and gone;
+}
+
+/// A join that failed: what the station layer counted (its drops and
+/// the line of the last), the air in this run and its last frames, the
+/// packet sockets' deliveries, and the kernel's DHCP keepers.
+fn joinFailureReport(air: @TypeOf(root.kernel.hwsim.stats), packets: @TypeOf(root.kernel.packet_socket.stats)) void {
+    const k = root.kernel;
+    var buf: [400]u8 = undefined;
+    if (k.wlan.counters()) |c| {
+        serial.puts(std.fmt.bufPrint(&buf, "  wifi_join station: rx {d} tx {d}, data frames {d} ({d} passed over), dropped {d} (last at station.zig:{d}), protected management frames {d}, unprotected told {d}, SA Queries answered {d}\n", .{
+            c.rx_packets, c.tx_packets, c.rx_data, c.rx_data_ignored, c.rx_dropped, c.last_drop_line, c.rx_protected_mgmt, c.rx_unprot_mgmt, c.sa_query_answered,
+        }) catch "");
+    }
+    const a = k.hwsim.stats;
+    serial.puts(std.fmt.bufPrint(&buf, "  wifi_join air: carried {d} (by the station {d}, by the AP {d}), heard {d}, not heard {d}, lost {d}; the last frames:\n", .{
+        a.sent - air.sent, a.from[0] - air.from[0], a.from[1] - air.from[1], a.heard - air.heard, a.unheard - air.unheard, a.lost - air.lost,
+    }) catch "");
+    const text = struct {
+        var lines: [root.kernel.hwsim.RECENT * 90]u8 = undefined;
+    };
+    serial.puts(k.hwsim.recentText(&text.lines));
+    const p = k.packet_socket.stats;
+    serial.puts(std.fmt.bufPrint(&buf, "  wifi_join packet sockets: frames {d}, wanted by none {d}, copies queued {d}, queue full {d}, no copy {d}; the last on interface {d}, type {x:0>4}\n", .{
+        p.frames - packets.frames, p.unwanted - packets.unwanted, p.queued - packets.queued, p.full - packets.full, p.missed - packets.missed, p.last_index, p.last_ethertype,
+    }) catch "");
+    serial.puts(std.fmt.bufPrint(&buf, "  wifi_join DHCP: keepers running {d}, on links beside the card {}\n", .{ k.net.stack.keepersRunning(), k.net.stack.dhcp_on_links }) catch "");
 }
 
 /// The network not found by a scan: what the station's scans did, the

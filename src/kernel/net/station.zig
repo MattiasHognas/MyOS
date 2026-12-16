@@ -154,6 +154,13 @@ pub const Counters = struct {
     rx_unprot_mgmt: u32 = 0,
     /// SA Query requests from the AP answered.
     sa_query_answered: u32 = 0,
+    /// Data frames to this station taken in hand, those passed over
+    /// before decryption (not associated, not from the BSS, its own
+    /// broadcasts back), and the source line of the last drop (for a
+    /// failing test to tell).
+    rx_data: u32 = 0,
+    rx_data_ignored: u32 = 0,
+    last_drop_line: u32 = 0,
 };
 
 pub const Station = struct {
@@ -539,13 +546,13 @@ pub const Station = struct {
                     // believed only under BIP.
                     if (s.mfp) {
                         if (!bip.hasMme(f)) return s.unprotected(f, disassoc, out);
-                        g = f[0 .. s.checkBip(f) orelse return s.dropped()];
+                        g = f[0 .. s.checkBip(f) orelse return s.dropped(@src())];
                     }
                 } else if (h.fc.has(frame.FC_PROTECTED)) {
-                    const k = &(s.ptk orelse return s.dropped());
-                    const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped();
-                    const d = cipher.decrypt(kind, k.data[0..k.len], f, &plain) catch return s.dropped();
-                    if (!k.replay.accept(16, d.pn)) return s.dropped();
+                    const k = &(s.ptk orelse return s.dropped(@src()));
+                    const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped(@src());
+                    const d = cipher.decrypt(kind, k.data[0..k.len], f, &plain) catch return s.dropped(@src());
+                    if (!k.replay.accept(16, d.pn)) return s.dropped(@src());
                     g = d.frame;
                     s.counters.rx_protected_mgmt +%= 1;
                 } else if (s.mfp and s.ptk != null) {
@@ -563,8 +570,11 @@ pub const Station = struct {
         }
     }
 
-    fn dropped(s: *Station) void {
+    /// A frame dropped, and where (`at`: the line, for a failing test to
+    /// tell).
+    fn dropped(s: *Station, comptime at: std.builtin.SourceLocation) void {
         s.counters.rx_dropped +%= 1;
+        s.counters.last_drop_line = at.line;
     }
 
     /// An unprotected deauthentication or disassociation where it must
@@ -572,7 +582,7 @@ pub const Station = struct {
     /// `cfg80211_rx_unprot_mlme_mgmt`), so that the supplicant can ask
     /// the AP by SA Query whether the association still holds.
     fn unprotected(s: *Station, f: []const u8, disassoc: bool, out: *Out) void {
-        s.dropped();
+        s.dropped(@src());
         s.counters.rx_unprot_mgmt +%= 1;
         out.event(.{ .unprot_leave = .{ .frame = out.keep(f), .disassoc = disassoc } });
     }
@@ -604,16 +614,16 @@ pub const Station = struct {
         if (h.addr1[0] & 1 != 0 or f.len <= h.len) return;
         var g = f;
         if (h.fc.has(frame.FC_PROTECTED)) {
-            if (!s.fromBss(h) or !s.mfp) return s.dropped();
-            const k = &(s.ptk orelse return s.dropped());
-            const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped();
-            const d = cipher.decrypt(kind, k.data[0..k.len], f, &out.mgmt_buf) catch return s.dropped();
-            if (!k.replay.accept(16, d.pn)) return s.dropped();
-            if (d.frame.len <= h.len or !frame.isRobustAction(d.frame[h.len])) return s.dropped();
+            if (!s.fromBss(h) or !s.mfp) return s.dropped(@src());
+            const k = &(s.ptk orelse return s.dropped(@src()));
+            const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped(@src());
+            const d = cipher.decrypt(kind, k.data[0..k.len], f, &out.mgmt_buf) catch return s.dropped(@src());
+            if (!k.replay.accept(16, d.pn)) return s.dropped(@src());
+            if (d.frame.len <= h.len or !frame.isRobustAction(d.frame[h.len])) return s.dropped(@src());
             g = d.frame;
             s.counters.rx_protected_mgmt +%= 1;
         } else if (frame.isRobustAction(f[h.len]) and s.mfp and s.ptk != null) {
-            return s.dropped();
+            return s.dropped(@src());
         } else {
             g = out.keep(f);
         }
@@ -633,32 +643,37 @@ pub const Station = struct {
     }
 
     fn receiveData(s: *Station, h: *const frame.Header, f: []const u8, out: *Out) void {
-        if (s.state != .associated) return;
-        if (!h.fc.has(frame.FC_FROM_DS) or h.fc.has(frame.FC_TO_DS)) return;
-        if (!std.mem.eql(u8, &h.addr2, &s.bssid)) return;
-        // (Our own broadcasts, sent back by the AP.)
-        if (std.mem.eql(u8, &h.addr3, &s.own)) return;
+        s.counters.rx_data +%= 1;
+        const passed_over = s.state != .associated or
+            !h.fc.has(frame.FC_FROM_DS) or h.fc.has(frame.FC_TO_DS) or
+            !std.mem.eql(u8, &h.addr2, &s.bssid) or
+            // (Our own broadcasts, sent back by the AP.)
+            std.mem.eql(u8, &h.addr3, &s.own);
+        if (passed_over) {
+            s.counters.rx_data_ignored +%= 1;
+            return;
+        }
         var g = f;
         var protected = false;
         if (h.fc.has(frame.FC_PROTECTED)) {
-            if (f.len < h.len + cipher.HDR_LEN) return s.dropped();
-            const ph = cipher.parseHeader(f[h.len..][0..cipher.HDR_LEN]) catch return s.dropped();
+            if (f.len < h.len + cipher.HDR_LEN) return s.dropped(@src());
+            const ph = cipher.parseHeader(f[h.len..][0..cipher.HDR_LEN]) catch return s.dropped(@src());
             const group = h.addr1[0] & 1 != 0;
             const k: *Key = if (group)
-                &(s.gtk[ph.key_id] orelse return s.dropped())
+                &(s.gtk[ph.key_id] orelse return s.dropped(@src()))
             else
-                &(s.ptk orelse return s.dropped());
-            const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped();
-            const d = cipher.decrypt(kind, k.data[0..k.len], f, &out.mgmt_buf) catch return s.dropped();
-            if (!k.replay.accept(cipher.Replay.slot(h), d.pn)) return s.dropped();
+                &(s.ptk orelse return s.dropped(@src()));
+            const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped(@src());
+            const d = cipher.decrypt(kind, k.data[0..k.len], f, &out.mgmt_buf) catch return s.dropped(@src());
+            if (!k.replay.accept(cipher.Replay.slot(h), d.pn)) return s.dropped(@src());
             g = d.frame;
             protected = true;
         }
-        const e = frame.dataToEthernet(g) catch return s.dropped();
+        const e = frame.dataToEthernet(g) catch return s.dropped(@src());
         const control = e.ethertype == s.control_port_ethertype;
         // With a pairwise key, only the control port's frames may come
         // in the clear (the AP may send its EAPOL so).
-        if (!protected and s.ptk != null and !control) return s.dropped();
+        if (!protected and s.ptk != null and !control) return s.dropped(@src());
         if (control and s.control_port_over_nl80211) {
             const n = @min(e.payload.len, out.eth_buf.len);
             @memcpy(out.eth_buf[0..n], e.payload[0..n]);
@@ -666,8 +681,8 @@ pub const Station = struct {
             s.countRx(e.payload.len);
             return;
         }
-        if (!control and !s.portOpen()) return s.dropped();
-        if (e.payload.len > MAX_ETH - 14) return s.dropped();
+        if (!control and !s.portOpen()) return s.dropped(@src());
+        if (e.payload.len > MAX_ETH - 14) return s.dropped(@src());
         @memcpy(out.eth_buf[0..6], &e.da);
         @memcpy(out.eth_buf[6..12], &e.sa);
         std.mem.writeInt(u16, out.eth_buf[12..14], e.ethertype, .big);

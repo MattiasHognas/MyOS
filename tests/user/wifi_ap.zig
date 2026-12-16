@@ -111,6 +111,23 @@ pub const Counters = struct {
     /// BIP, forged ones, unprotected ones.
     bip_sent: u32 = 0,
     forged_sent: u32 = 0,
+    /// For a failing test to tell: the stage the station is at (`Stage`
+    /// as a number) and whether the pairwise key is there; data frames
+    /// heard from the station, those passed over before anything was
+    /// looked at (not to this BSS, from another station, or before
+    /// association); EAPOL frames taken and those the authenticator
+    /// turned down (and the last error's name, its first octets); times
+    /// the station was forgotten, and where (a letter: c commit, m bad
+    /// MIC, d deauthentication, a open authentication, b the test's "b").
+    stage: u32 = 0,
+    keyed: bool = false,
+    data_rx: u32 = 0,
+    data_ignored: u32 = 0,
+    eapol_rx: u32 = 0,
+    eapol_errors: u32 = 0,
+    eapol_error: [12]u8 = @splat(0),
+    forgets: u32 = 0,
+    forgot_last: u8 = '-',
 };
 
 const Stage = enum { none, committed, authenticated, associated, keyed };
@@ -222,6 +239,9 @@ pub fn run(sock: u64, stop: u64, ready: u64, mode: Mode, ssid: []const u8, passp
             var why: [1]u8 = .{0};
             if (lib.syscall(Sys.read, stop, @intFromPtr(&why), 1) == 1 and control(why[0])) continue;
             leave_by = nowUs() + LEAVE_WAIT_US;
+            // (Where the station was when the test said stop.)
+            ap.counters.stage = @backingInt(ap.stage);
+            ap.counters.keyed = ap.ptk != null;
         }
         if (p[0].revents & abi.POLL.IN == 0) continue;
         const got = lib.syscall6(Sys.recvfrom, sock, @intFromPtr(&buf), buf.len, abi.MSG.DONTWAIT, 0, 0);
@@ -339,7 +359,7 @@ fn control(word: u8) bool {
             ap.ipn += 1;
             send(wifi.bip.protect(.cmac128, ap.igtk.bytes(), ap.igtk.id, ap.ipn, all, &ap.buf) catch return true);
             ap.counters.bip_sent += 1;
-            forget();
+            forget('b');
             return true;
         },
         else => return false,
@@ -390,7 +410,7 @@ fn mgmt(h: *const frame.Header, f: []const u8) void {
                 ap.counters.protected_deauths_rx += 1;
             } else if (ap.mode == .wpa3 and ap.ptk != null) return dropped();
             ap.counters.deauths_rx += 1;
-            forget();
+            forget('d');
         },
         else => {},
     }
@@ -400,7 +420,9 @@ fn dropped() void {
     ap.counters.rx_dropped += 1;
 }
 
-fn forget() void {
+fn forget(why: u8) void {
+    ap.counters.forgets += 1;
+    ap.counters.forgot_last = why;
     ap.stage = .none;
     ap.ptk = null;
     ap.replay = .{};
@@ -411,7 +433,7 @@ fn authFrame(sta: Addr, a: frame.Auth) void {
     switch (ap.mode) {
         .wpa2 => {
             if (a.algorithm != frame.AuthAlg.open or a.transaction != 1) return;
-            forget();
+            forget('a');
             ap.sta = sta;
             ap.pmk = ap.psk;
             ap.stage = .authenticated;
@@ -443,7 +465,7 @@ fn saeCommit(sta: Addr, status: u16, fields: []const u8) void {
         ap.own_commit.encode(&again);
         return authReply(sta, 1, ap.sae_status, &again);
     }
-    forget();
+    forget('c');
     ap.sta = sta;
     if (fields.len < 2) return;
     const group = std.mem.readInt(u16, fields[0..2], .little);
@@ -606,9 +628,14 @@ fn sendData(da: Addr, sa: Addr, ethertype: u16, payload: []const u8, protect: bo
 }
 
 fn data(h: *const frame.Header, f: []const u8) void {
-    if (!h.fc.has(frame.FC_TO_DS) or h.fc.has(frame.FC_FROM_DS)) return;
-    if (!std.mem.eql(u8, &h.addr1, &BSSID) or !std.mem.eql(u8, &h.addr2, &ap.sta)) return;
-    if (ap.stage != .associated and ap.stage != .keyed) return;
+    ap.counters.data_rx += 1;
+    const passed_over = !h.fc.has(frame.FC_TO_DS) or h.fc.has(frame.FC_FROM_DS) or
+        !std.mem.eql(u8, &h.addr1, &BSSID) or !std.mem.eql(u8, &h.addr2, &ap.sta) or
+        (ap.stage != .associated and ap.stage != .keyed);
+    if (passed_over) {
+        ap.counters.data_ignored += 1;
+        return;
+    }
     var g = f;
     if (h.fc.has(frame.FC_PROTECTED)) {
         const tk = ap.ptk orelse return dropped();
@@ -635,12 +662,17 @@ fn keyFrame(payload: []const u8) void {
     var copy: [eapol.max_frame]u8 = undefined;
     if (payload.len > copy.len) return;
     @memcpy(copy[0..payload.len], payload);
+    ap.counters.eapol_rx += 1;
     const step = ap.auth.receive(copy[0..payload.len]) catch |e| {
+        ap.counters.eapol_errors += 1;
+        const name = @errorName(e);
+        const n = @min(name.len, ap.counters.eapol_error.len);
+        @memcpy(ap.counters.eapol_error[0..n], name[0..n]);
         if (e == error.BadMic) {
             ap.counters.bad_mic += 1;
             const r = frame.buildLeave(&ap.buf, frame.Mgmt.deauth, BSSID, ap.sta, BSSID, ap.nextSeq(), frame.Reason.fourway_handshake_timeout) catch return;
             send(r);
-            forget();
+            forget('m');
         }
         return;
     };

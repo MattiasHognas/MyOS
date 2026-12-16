@@ -810,7 +810,10 @@ fn run(mode: Mode) void {
     expect(lib.syscall6(Sys.sendto, pk, @intFromPtr(&out), 42, 0, 0, 0) == 42, 103);
     var in: [1600]u8 = undefined;
     {
-        const n = recvFrame(pk, &in, 0x0806) orelse return expect(false, 104);
+        const n = recvFrame(pk, &in, 0x0806) orelse {
+            noAnswerReport(pk, ifindex, bssid, udp, &ev_buf);
+            return expect(false, 104);
+        };
         expect(n >= 42 and std.mem.readInt(u16, in[20..22], .big) == 2 and std.mem.eql(u8, in[22..28], &bssid) and std.mem.eql(u8, in[28..32], &AP_IP), 105);
     }
     // An echo request.
@@ -1550,12 +1553,70 @@ fn dhcpAnswer(pk: u64, in: *[1600]u8, kind: u8) ?Dhcp {
 
 /// The next frame of `ethertype` the packet socket takes: its length.
 fn recvFrame(fd: u64, buf: []u8, ethertype: u16) ?usize {
+    recv_skipped = 0;
+    recv_errno = 0;
+    const began = monotonicMs();
+    defer recv_ms = monotonicMs() - began;
     for (0..16) |_| {
         const n = lib.syscall6(Sys.recvfrom, fd, @intFromPtr(buf.ptr), buf.len, 0, 0, 0);
-        if (lib.isError(n)) return null;
+        if (lib.isError(n)) {
+            recv_errno = 0 -% n;
+            return null;
+        }
         if (n >= 14 and std.mem.readInt(u16, buf[12..14], .big) == ethertype) return n;
+        if (recv_skipped < recv_skipped_types.len) recv_skipped_types[recv_skipped] = if (n >= 14) std.mem.readInt(u16, buf[12..14], .big) else 0;
+        recv_skipped += 1;
     }
     return null;
+}
+
+/// What the last `recvFrame` did (for `noAnswerReport`): frames of other
+/// types passed over and their types, the error it ended with, how long
+/// it took.
+var recv_skipped: usize = 0;
+var recv_skipped_types: [16]u16 = undefined;
+var recv_errno: u64 = 0;
+var recv_ms: u64 = 0;
+
+fn monotonicMs() u64 {
+    var ts: abi.TimeSpec = undefined;
+    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&ts), 0);
+    return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+/// No answer to the ARP request over wlan0: what the station layer, the
+/// packet socket and the AP say, printed for the log.
+fn noAnswerReport(pk: u64, ifindex: u32, bssid: [6]u8, udp: u64, ev_buf: *[4096]u8) void {
+    lib.print("wifi_join: no answer: recvfrom ended with errno {d} after {d} ms, {d} other frames passed over", .{ recv_errno, recv_ms, recv_skipped });
+    for (recv_skipped_types[0..@min(recv_skipped, recv_skipped_types.len)]) |t| lib.print(" {x:0>4}", .{t});
+    lib.print("\n", .{});
+    var r = named("wlan0");
+    const flags: u16 = if (ifreq(udp, SIOCGIFFLAGS, &r) == 0) std.mem.readInt(u16, r[16..18], .little) else 0xFFFF;
+    var pending: i32 = -1;
+    _ = lib.syscall(Sys.ioctl, pk, 0x541B, @intFromPtr(&pending)); // FIONREAD
+    lib.print("wifi_join: wlan0 flags {x}, the packet socket's next frame {d} bytes\n", .{ flags, pending });
+    // The station as GET_STATION tells it.
+    var a: Attrs = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    a.put(ATTR_MAC, &bssid);
+    const seq = ask(family, 0, CMD_GET_STATION, a.bytes());
+    if (event(&.{CMD_NEW_STATION}, ev_buf)) |e| {
+        if (find(e.attrs, ATTR_STA_INFO)) |info| {
+            const rx = if (find(info, STA_INFO_RX_PACKETS)) |v| u32Of(v) else 0;
+            const tx = if (find(info, STA_INFO_TX_PACKETS)) |v| u32Of(v) else 0;
+            const set = if (find(info, STA_INFO_STA_FLAGS)) |fl| std.mem.readInt(u32, fl[4..8], .little) else 0;
+            lib.print("wifi_join: GET_STATION: rx {d} tx {d} flags {x}\n", .{ rx, tx, set });
+        }
+    } else lib.print("wifi_join: GET_STATION: no station\n", .{});
+    _ = ackOf(seq);
+    // The AP's view, as it was when told to stop.
+    _ = lib.syscall(Sys.write, ap_stop, @intFromPtr("x"), 1);
+    var c: ap.Counters = .{};
+    _ = lib.syscall(Sys.read, ap_result, @intFromPtr(&c), @sizeOf(ap.Counters));
+    lib.print("wifi_join: the AP: stage {d}, pairwise key {}, auths {d} assocs {d} handshakes {d}; data frames {d} ({d} passed over), EAPOL {d} ({d} turned down, last {s}), dropped {d}; arps {d} echoes {d}; forgotten {d} times (last {c}); SAE commits again {d}; sends refused {d} (errno {d})\n", .{
+        c.stage, c.keyed,  c.auths,   c.assocs,      c.handshakes,    c.data_rx,     c.data_ignored, c.eapol_rx, c.eapol_errors, std.mem.sliceTo(&c.eapol_error, 0), c.rx_dropped,
+        c.arps,  c.echoes, c.forgets, c.forgot_last, c.commits_again, c.send_errors, c.send_errno,
+    });
 }
 
 fn htons(v: u16) u16 {

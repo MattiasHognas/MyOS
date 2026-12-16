@@ -31,6 +31,12 @@ const links = @import("net/links.zig");
 pub const QUEUE_MAX = 32 * 1024;
 pub const ETH_HEADER = 14;
 
+/// What `deliver` did, for a failing test to tell: frames in, by the
+/// link they came on last; copies queued; copies not queued because a
+/// socket's queue was full; sockets that wanted a frame and got no copy;
+/// frames no socket wanted.
+pub var stats: struct { unwanted: u64 = 0, frames: u64 = 0, queued: u64 = 0, full: u64 = 0, missed: u64 = 0, last_index: u32 = 0, last_ethertype: u16 = 0 } = .{};
+
 pub const Error = error{ Again, Interrupted, OutOfMemory, NoDevice, NotSupported, Invalid, NoAddress, TooLong, Down, NotReady };
 
 const Frame = struct {
@@ -146,6 +152,7 @@ pub fn deliver(index: u32, frame: []const u8, outgoing: bool) void {
         defer lock.release(held);
         var it = list;
         while (it) |p| : (it = p.next) wanted += @intFromBool(wants(p, index, ethertype));
+        if (wanted == 0) stats.unwanted += 1;
     }
     if (wanted == 0) return;
     var copies: ?*Frame = null;
@@ -161,10 +168,20 @@ pub fn deliver(index: u32, frame: []const u8, outgoing: bool) void {
         const held = lock.acquire();
         defer lock.release(held);
         var it = list;
+        stats.frames += 1;
+        stats.last_index = index;
+        stats.last_ethertype = ethertype;
         while (it) |p| : (it = p.next) {
             if (!wants(p, index, ethertype)) continue;
-            const f = copies orelse break;
-            if (p.queued + f.bytes.len > QUEUE_MAX) continue;
+            const f = copies orelse {
+                stats.missed += 1;
+                continue;
+            };
+            if (p.queued + f.bytes.len > QUEUE_MAX) {
+                stats.full += 1;
+                continue;
+            }
+            stats.queued += 1;
             copies = f.next;
             f.next = null;
             if (p.tail) |t| t.next = f else p.head = f;
