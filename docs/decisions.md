@@ -579,7 +579,10 @@ The words:
 
 A path is absolute and plain (no `.`, `..` or `//`), or `~` and one
 below it: the home of the user who runs the program, from
-`/etc/passwd` when the table was loaded. A profile without a `net`
+`/etc/passwd` when the table was loaded, or `$XDG_RUNTIME_DIR` and one
+below it: the runtime directory of that user, `/run/user/<uid>`
+([a session at login](#a-session-at-login)). A program of a person's
+session may write there and in no other person's. A profile without a `net`
 line has no network, without `names` no abstract names. `use` goes
 four deep at most; a file's own limits win over those it uses.
 
@@ -619,8 +622,8 @@ table that is not one whole (`EINVAL`), and the one it had stays.
 handled, the kernel looks up the program's path in the table; for a
 script with no profile of its own it looks up its interpreter's. With
 none, a program whose effective user ID is a person's (1000 to 59999)
-gets the default: the system tree and its home to see, its home,
-`/tmp`, `/var/tmp`, `/dev` and `/proc` to change, its network as it
+gets the default: the system tree and its home to see, its home, its
+runtime directory, `/tmp`, `/var/tmp`, `/dev` and `/proc` to change, its network as it
 was. User 0's programs and the system's users' get no default; a
 profile of their own holds them as anyone's. What a profile gives is
 made from what the process had and is never wider:
@@ -641,6 +644,67 @@ program run from a held process is held as much, and a profile cannot
 widen anything `no_new_privs` or a view set before. If what the
 profile gives cannot be made (no memory), `execve` fails and the
 program does not run; it never runs unconfined.
+
+### A session at login
+
+Decided 2026-12-15. A person logs in through MyOS's own `login`
+(`app/bin/login.zig`), not Debian's `login`, PAM or `elogind`: what
+a session needs is small, MyOS's own desktop will need it too, and
+it stays when Debian is taken away.
+
+**The password.** `login` reads `/etc/passwd` and `/etc/shadow` in
+Linux's formats and checks two of crypt(5)'s hashes, in Zig
+(`app/pwhash.zig`): yescrypt (`$y$`, what Debian 13's `passwd` and
+`chpasswd` write) and SHA-512 crypt (`$6$`, the one before it).
+yescrypt is taken as its reference code computes it, without a ROM,
+up to 256 MiB of memory; others (MD5, bcrypt, DES) are refused, as is
+an empty or locked field. The result is compared in constant time. A
+wrong password, or a name there is none of (which pays for a hash too),
+is answered after three seconds, and after three tries `login` ends,
+as Debian's does. Its tests take their hashes from Debian's own
+`chpasswd` and `openssl passwd`.
+
+**The session.** As Linux's audit has it: `/proc/<pid>/loginuid` and
+`sessionid`, inherited at `fork`. `login` writes the person's user ID
+to its own `loginuid` before it starts the shell, and the kernel gives
+it a new session ID with it. A person cannot change either: while
+`loginuid` is set, writing it needs `CAP_AUDIT_CONTROL`, so a program
+of the session cannot leave it by `setsid`, a new process group or a
+double fork. That stands in for logind's cgroup, which holds the
+session's processes the same way: chosen because the marker is
+Linux's own and is all ending a session needs; a cgroup for each
+session would bring the hierarchy's controllers, which nothing here
+asks for.
+
+**The end.** When the person's shell ends, `login` ends the session
+with `myos_end_session` ([syscalls](syscalls.md)): the kernel sends
+`SIGKILL` to every process of the session in one step, under the
+process tree's lock, and from then a process of it forking makes
+nothing, so a fork loop cannot keep it alive (a loop of `kill` over
+`/proc` can lose to processes that fork a new ID before the old one
+is killed). `login` calls it until no process of the session is left;
+it does not give up, and says on standard error every ten seconds that
+it is still waiting. Only then is the runtime directory looked at, so
+it is never taken from under a program of the person's, and the
+person's next login does not share it with one: `login` holds the
+terminal until the end is done.
+
+**The runtime directory.** `/run/user/<uid>`, as logind makes it: a
+`tmpfs` of its own (in memory, `nosuid`, `nodev`), the person's with
+mode 0700, at most a tenth of the memory (logind's
+`RuntimeDirectorySize`; past it `ENOSPC`), mounted at the person's
+first session and unmounted after the last one ends (no process with
+their `loginuid` left). `login` sets `XDG_RUNTIME_DIR`,
+`XDG_SESSION_ID`, `XDG_SESSION_TYPE=tty` and `XDG_SESSION_CLASS=user`,
+then `HOME`, `SHELL`, `USER`, `LOGNAME`, `PATH` and `TERM` over
+`/etc/environment`'s, the groups of `/etc/group`, and starts the
+shell as a login shell in the home. The person's programs get the
+default profile's view (above): their home and runtime directory to
+change, no other person's; a profile can narrow it to the runtime
+directory's socket or nothing.
+
+Left out, compared to Linux: logind's D-Bus interface (who is logged
+in, `loginctl`), lingering, and a seat of its own (`seatd` holds it).
 
 ### No kernel page-table isolation
 
@@ -2536,7 +2600,8 @@ read them.
 ### A desktop session is started from Debian's side
 
 Decided 2026-12-15. MyOS's `init` starts no desktop; Debian's side
-starts one, as user 0, from a shell:
+starts one from a shell: the seat as user 0, the compositor as a person
+logged in ([a session at login](#a-session-at-login)):
 
 1. `systemd-udevd --daemon`, `udevadm trigger` for the subsystems and
    the devices, `udevadm settle`: the input devices and the card get
@@ -2545,18 +2610,18 @@ starts one, as user 0, from a shell:
    terminals, so the seat is not bound to one, and one session at a
    time is active on it. Chosen over building Linux's VT `ioctl`s,
    which a seat of MyOS's own will not need.
-3. sway, with `XDG_RUNTIME_DIR` a directory made for user 0 (0700),
-   `LIBSEAT_BACKEND=seatd` and `WLR_RENDERER=pixman`: it draws with
-   the CPU into dumb buffers where the GPU has no 3D side. Its
-   configuration is Debian's `/etc/sway/config`.
+3. sway, as the person, in a group `seatd` gives the seat to (`video`,
+   as Debian's `useradd -G video` puts them in), with the
+   `XDG_RUNTIME_DIR` the login made, `LIBSEAT_BACKEND=seatd` and
+   `WLR_RENDERER=pixman`: it draws with the CPU into dumb buffers where
+   the GPU has no 3D side. Its configuration is Debian's
+   `/etc/sway/config`.
 
-Where the virtio-gpu has a 3D side, sway runs as a person (user 1000,
-in groups `video` and `render`) with `WLR_RENDERER=gles2`: Mesa's virgl
-draws through the render node, which udev's rule has given to group
-`render`, and GBM there makes the buffers the card shows (a 3D
-resource's picture is the host's, so the card only flushes it). Its
-`XDG_RUNTIME_DIR` is under `/tmp`: a person's default view leaves
-`/run` read-only, so `/run/user/<uid>` cannot be made theirs yet.
+Where the virtio-gpu has a 3D side, the person is in group `render`
+too and sway runs with `WLR_RENDERER=gles2`: Mesa's virgl draws through
+the render node, which udev's rule has given to group `render`, and GBM
+there makes the buffers the card shows (a 3D resource's picture is the
+host's, so the card only flushes it).
 
 `/dev/shm` is where the compositor's keymap and its clients' buffers
 are shared. The input nodes and `/dev/dri/card0` are root's, 0600, as

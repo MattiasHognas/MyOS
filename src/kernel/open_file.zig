@@ -153,6 +153,9 @@ pub const OpenFile = struct {
     /// For a thread's `comm` in `/proc` opened for writing: whose name a
     /// write sets.
     comm_target: ?struct { pid: u64, tid: u64 } = null,
+    /// For a process's `loginuid` in `/proc` opened for writing: whose. A
+    /// write sets it, the process's own only (`process.setLoginUid`).
+    loginuid_target: ?u64 = null,
     /// For a device's `uevent` file in `/sys` opened for writing: which
     /// (the generated file's kind and argument, `procfs.ueventDevice`); a
     /// write sends the event it names (`uevent.written`).

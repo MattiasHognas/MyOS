@@ -180,13 +180,17 @@
 #   desktop  the first desktop: as modetest, apt installs sway, foot,
 #          seatd, udev, evtest, wayland-utils, wlr-randr and grim; then
 #          udevd, evtest on the keys and the move QEMU injects (QMP),
-#          seatd without a virtual terminal and sway drawing with the
-#          CPU, two foot windows opened through swaymsg, a command typed
-#          into one by QEMU's virtio keyboard, wlr-randr, wayland-info
+#          seatd without a virtual terminal, a person made with useradd
+#          and chpasswd who logs in on the console through MyOS's
+#          `login` (their runtime directory theirs, full at its limit),
+#          and sway as that person drawing with the CPU, two foot
+#          windows opened through swaymsg, a command typed into one by
+#          QEMU's virtio keyboard, wlr-randr, wayland-info
 #          and grim, the focus moved and a window closed; then vkcube
 #          on lavapipe and a short glmark2 (OpenGL ES) on llvmpipe, its
-#          score shown (session-desktop.txt). QEMU's `screendump` of the
-#          two windows and of the one left is held by `tools/screen-check
+#          score shown; the person logs out and their runtime directory
+#          and processes are gone (session-desktop.txt). QEMU's
+#          `screendump` of the two windows and of the one left is held by `tools/screen-check
 #          desktop` to sway's bar, the windows and the typed command's
 #          output, and those of vkcube's and glmark2's windows (four
 #          each, a second apart) by `tools/screen-check frame` to
@@ -197,9 +201,10 @@
 #   desktop_virgl  as desktop, on a virtio-gpu with its 3D side (as
 #          virgl's, which it needs a render node of the host's for):
 #          apt installs sway, foot, seatd, udev, grim, Mesa's OpenGL and
-#          glmark2; sway runs as user 1000 with OpenGL ES through
-#          Mesa's virgl on the render node, which udev's rule gives to
-#          group render and user 1000 without it is refused; a foot
+#          glmark2; a person in groups video and render logs in through
+#          `login` and runs sway with OpenGL ES through Mesa's virgl on
+#          the render node, which udev's rule gives to group render and
+#          user 1000 without it is refused; a foot
 #          window, then glmark2, whose renderer is virgl, then (with
 #          Venus: QEMU's venus= and a Vulkan driver on the host) vkcube,
 #          whose device is Venus (session-desktop-virgl.txt). grim's
@@ -210,7 +215,10 @@
 #          the host's Vulkan driver for the GPU the host's OpenGL is
 #          on (`gl_options` chooses both; MYOS_RENDER_NODE and
 #          MYOS_VENUS_ICD name others); with none, or lavapipe without
-#          a /dev/udmabuf this user can open, Venus is not offered
+#          a /dev/udmabuf this user can open, Venus is not offered.
+#          MYOS_RENDER_SERVER_VIA=<command> starts Venus's render server
+#          through that command, which gives it the /dev/udmabuf QEMU
+#          itself is kept from (CI: llvmpipe's fence race, `gl_options`)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -557,8 +565,12 @@ boot() {
         # serial logs are not kept): a wait that runs to its limit makes
         # a run that passes minutes slower.
         local started=$SECONDS
-        rm -f "$dir/gave-up.txt"
-        type_session "$session" "$raw" "$dir/gave-up.txt" | run_qemu
+        rm -f "$dir/gave-up.txt" "$dir/qemu-exited"
+        type_session "$session" "$raw" "$dir/gave-up.txt" "$dir/qemu-exited" |
+            {
+                run_qemu
+                qemu_exited_with $? "$dir/qemu-exited"
+            }
         local codes=("${PIPESTATUS[@]}")
         status=${codes[1]}
         echo "  ${booting:-$scenario}, boot $scenario: $((SECONDS - started)) s"
@@ -587,14 +599,35 @@ boot() {
         sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
 }
 
+# The end of the QEMU a session is typed into: its exit status $1 written
+# into the file $2, which `type_session` watches, then returned.
+qemu_exited_with() {
+    echo "$1" >"$2"
+    return "$1"
+}
+
+# Whether the QEMU the session is typed into has exited (the file
+# `qemu_exited_with` writes, named in type_session's $qemu_exited).
+qemu_gone() {
+    [[ -n "${qemu_exited:-}" && -e "$qemu_exited" ]]
+}
+
+# Say that the session stops, its line $1 and those after it not typed,
+# since QEMU has exited, with its exit status.
+session_stopped() {
+    echo "QEMU exited (status $(cat "$qemu_exited" 2>/dev/null)): the session stops before: $1" >&2
+}
+
 # Wait until the shell asks for a line: the serial log $1 ends with its
 # prompt ("$ ", nothing after it), and has grown since the last thing
 # typed (at size $2), so it is not the prompt that line was typed at.
 # Given up after MYOS_PROMPT_TIMEOUT seconds (60): the line is typed
-# anyway, and the scenario's checks say what went wrong.
+# anyway, and the scenario's checks say what went wrong. Ends at once
+# (2) when QEMU has exited (`qemu_gone`).
 wait_for_prompt() {
     local raw="$1" typed_at="$2" tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
     while ((tries-- > 0)); do
+        qemu_gone && return 2
         if (($(stat -c %s "$raw" 2>/dev/null || echo 0) > typed_at)) &&
             [[ "$(tail -c 2 "$raw")" == '$ ' || "$(tail -c 2 "$raw")" == '# ' ]]; then
             return 0
@@ -608,30 +641,51 @@ wait_for_prompt() {
 # each line when the shell's prompt is there, then Enter (CR, as a
 # terminal sends it). A line that is only a control character (\xNN) is
 # sent at once and alone: it is for a program that runs, and no prompt
-# comes before it. "#wait N" pauses N seconds (for a program to be
+# comes before it. "#wait N" pauses N (whole) seconds (for a program to be
 # running, or to end), "#until TEXT" until the program that runs has said
 # TEXT, "#screendump NAME" has QEMU write what the screen shows into
 # NAME.ppm beside the boot's log (`screen_dump`) (with "DEVICE HEAD" after it,
 # that display's output), "#vnc-resize HEAD W H" resizes output HEAD of
 # the display through its VNC server (`tools/vnc-resize`), "#keys DEVICE KEY..."
 # and "#keys-seen DEVICE KEY..." have QEMU's input devices press keys
-# (`inject_keys`); "# " lines are
+# (`inject_keys`), "#type TEXT" types TEXT and Enter at once, with no
+# prompt waited for (what `login` asks); "# " lines are
 # comments; \xNN in a line is a control character. A wait that gives up
 # (a prompt or an "#until" text that did not come in time) is written to
 # the file $3 as a line saying what was waited for, for how long, and
-# what was typed then (`boot` prints them).
+# what was typed then (`boot` prints them). Once the file $4 is there
+# (`qemu_exited_with`: QEMU has exited, crashed or ended by its timeout)
+# every wait ends at once, and the rest of the session is not typed: a
+# line on the output says so, with QEMU's exit status.
 type_session() {
-    local line raw="$2" gave_up="${3:-/dev/null}" typed_at=0 since
+    local line raw="$2" gave_up="${3:-/dev/null}" qemu_exited="${4:-}" typed_at=0 since
     while IFS= read -r line; do
         case "$line" in
-            "#wait "*) sleep "${line#\#wait }" ;;
+            "# "* | "#") continue ;;
+        esac
+        if qemu_gone; then
+            session_stopped "$line"
+            return 0
+        fi
+        case "$line" in
+            "#wait "*)
+                # In steps of a tenth of a second, so that QEMU's exit
+                # ends it.
+                local steps
+                steps=$((${line#\#wait } * 10))
+                while ((steps-- > 0)) && ! qemu_gone; do sleep 0.1; done
+                ;;
             "#until "*)
                 # Until the program that runs has said that (a fixed
                 # text, in what came since the last line was typed), or
                 # the time a prompt is waited for is over.
                 local tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
                 since=$SECONDS
-                while ((tries-- > 0)) && ! tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -aqF -- "${line#\#until }"; do sleep 0.05; done
+                while ((tries-- > 0)) && ! qemu_gone && ! tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -aqF -- "${line#\#until }"; do sleep 0.05; done
+                if qemu_gone; then
+                    session_stopped "$line"
+                    return 0
+                fi
                 if ((tries < 0)); then echo "gave up after $((SECONDS - since)) s waiting for \"${line#\#until }\"" >>"$gave_up"; fi
                 ;;
             "#screendump "*) screen_dump ${line#\#screendump } ;;
@@ -642,15 +696,27 @@ type_session() {
                 ;;
             "#keys "*) inject_keys ${line#\#keys } ;;
             "#keys-seen "*) inject_keys --seen ${line#\#keys-seen } ;;
-            "# "* | "#") ;;
+            "#type "*)
+                # A line for a program that asks for it with no shell's
+                # prompt (a login's name and password): typed at once.
+                typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
+                printf '%b\r' "${line#\#type }"
+                ;;
             *)
                 if [[ "$line" =~ ^\\x[0-9a-fA-F]{2}$ ]]; then
                     typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
                     printf '%b' "$line"
                 else
                     since=$SECONDS
-                    wait_for_prompt "$raw" "$typed_at" ||
-                        echo "gave up after $((SECONDS - since)) s waiting for the prompt, then typed: $line" >>"$gave_up"
+                    wait_for_prompt "$raw" "$typed_at"
+                    case $? in
+                        0) ;;
+                        2)
+                            session_stopped "$line"
+                            return 0
+                            ;;
+                        *) echo "gave up after $((SECONDS - since)) s waiting for the prompt, then typed: $line" >>"$gave_up" ;;
+                    esac
                     typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
                     printf '%b\r' "$line"
                 fi
@@ -724,20 +790,24 @@ install_boot() {
         boot_index=""
     fi
     set +e
-    type_session "$session" "$raw" |
-        timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
-            -machine q35 -cpu max -smp 2 -m 1G \
-            "${media[@]}" "${fw[@]}" \
-            -display none -monitor none -serial stdio -no-reboot \
-            -device intel-iommu,intremap=off \
-            -drive file="$install_disk",if=none,id=target,format=raw \
-            -device "nvme,serial=myos-target,drive=target$boot_index" \
-            -drive file="$install_other",if=none,id=other,format=raw \
-            -device nvme,serial=myos-other,drive=other \
-            -netdev "user,id=net0,ipv6=off" -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on \
-            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-            -fw_cfg name=opt/myos/scenario,string=system \
-            "${extra[@]}" >"$raw" 2>&1
+    rm -f "$dir/qemu-exited"
+    type_session "$session" "$raw" /dev/null "$dir/qemu-exited" |
+        {
+            timeout --foreground "${timeout_s}s" qemu-system-x86_64 \
+                -machine q35 -cpu max -smp 2 -m 1G \
+                "${media[@]}" "${fw[@]}" \
+                -display none -monitor none -serial stdio -no-reboot \
+                -device intel-iommu,intremap=off \
+                -drive file="$install_disk",if=none,id=target,format=raw \
+                -device "nvme,serial=myos-target,drive=target$boot_index" \
+                -drive file="$install_other",if=none,id=other,format=raw \
+                -device nvme,serial=myos-other,drive=other \
+                -netdev "user,id=net0,ipv6=off" -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on \
+                -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+                -fw_cfg name=opt/myos/scenario,string=system \
+                "${extra[@]}" >"$raw" 2>&1
+            qemu_exited_with $? "$dir/qemu-exited"
+        }
     local codes=("${PIPESTATUS[@]}")
     status=${codes[1]}
     set -e
@@ -979,9 +1049,44 @@ gl_options() {
     # lavapipe exports its memory as dma-bufs only through /dev/udmabuf,
     # and the guest's Venus offers no swapchain (VK_KHR_swapchain)
     # without dma-bufs from the host: vkcube would end at once.
-    if [[ "$(basename "$icd")" == lvp_icd* && ! (-r /dev/udmabuf && -w /dev/udmabuf) ]]; then
+    # MYOS_RENDER_SERVER_VIA is a command (its words) that starts Venus's
+    # render server with an access to /dev/udmabuf that QEMU itself is
+    # not given (CI's gpu job: a set-group-ID setpriv). llvmpipe offers
+    # native fence fds only where it can open /dev/udmabuf, and then its
+    # lp_fence_get_fd() (Mesa 26.3.2) finishes every context of the
+    # screen from the calling thread without a lock: virglrenderer's
+    # fence thread calls it while QEMU's main thread draws, and QEMU
+    # crashes in llvmpipe (reported to Mesa). QEMU's OpenGL without
+    # /dev/udmabuf has no native fences and waits on its fences another
+    # way; lavapipe in the render server, a process of its own that
+    # virglrenderer starts from RENDER_SERVER_EXEC_PATH, still has it.
+    if [[ "$(basename "$icd")" == lvp_icd* && -n "${MYOS_RENDER_SERVER_VIA:-}" ]]; then
+        if [[ ! -e /dev/udmabuf ]]; then
+            gl_why="lavapipe ($icd) cannot export dma-bufs: there is no /dev/udmabuf ('modprobe udmabuf'), and without them Venus has no swapchain"
+            return 0
+        fi
+        # (The server virglrenderer would start: RENDER_SERVER_EXEC_PATH
+        # where it is set, else the one installed beside QEMU; kept, as
+        # the variable then names the command below.)
+        local server="${gl_render_server:-${RENDER_SERVER_EXEC_PATH:-$(dirname "$(readlink -f "$(command -v qemu-system-x86_64)")")/../libexec/virgl_render_server}}"
+        [[ -x "$server" ]] || { echo "no virglrenderer render server at $server" >&2; exit 1; }
+        gl_render_server="$(readlink -f "$server")"
+        mkdir -p "$out/gl"
+        # A set-ID program's environment loses LD_LIBRARY_PATH (glibc's
+        # secure mode), which MYOS_MESA's libraries are found through: it
+        # is given again after the command.
+        printf '#!/bin/bash\nexec %s env LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" %q "$@"\n' \
+            "$MYOS_RENDER_SERVER_VIA" "$gl_render_server" >"$out/gl/render-server"
+        chmod +x "$out/gl/render-server"
+        export RENDER_SERVER_EXEC_PATH="$out/gl/render-server"
+        if [[ -r /dev/udmabuf && -w /dev/udmabuf ]]; then
+            echo "note: QEMU can open /dev/udmabuf too: llvmpipe's fence race is not kept out"
+        fi
+    elif [[ "$(basename "$icd")" == lvp_icd* && ! (-r /dev/udmabuf && -w /dev/udmabuf) ]]; then
         gl_why="lavapipe ($icd) cannot export dma-bufs: /dev/udmabuf is missing or this user cannot open it ('modprobe udmabuf', and access to it), and without them Venus has no swapchain"
         return 0
+    elif [[ "$(basename "$icd")" == lvp_icd* && "$want" == lvp_icd ]]; then
+        echo "note: QEMU's OpenGL on llvmpipe with /dev/udmabuf open to it can crash in Mesa's lp_fence_get_fd (MYOS_RENDER_SERVER_VIA keeps it out)"
     fi
     export VK_ICD_FILENAMES="$icd"
     gl_device+=",venus=on"
@@ -1261,6 +1366,9 @@ inject_keys() {
     shift
     local press='{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}'
     for key in "$@"; do
+        # Not to a QEMU that has exited (`qemu_gone`): each batch would be
+        # tried for two seconds.
+        qemu_gone && return 0
         if [[ "$key" == rel:* ]]; then
             IFS=: read -r _ axis value <<<"$key"
             qmp_event "$screen_qmp_port" "[{\"type\":\"rel\",\"data\":{\"axis\":\"$axis\",\"value\":$value}}]" "$device"
@@ -1290,6 +1398,7 @@ inject_keys() {
 key_seen() {
     local tries=1200 last
     while ((tries-- > 0)); do
+        qemu_gone && return 1
         last=$(tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -ao 'seen [0-9][0-9]*' | tail -1)
         if [[ -n "$last" ]] && ((${last#seen } >= $1)); then return 0; fi
         sleep 0.05
@@ -1300,11 +1409,12 @@ key_seen() {
 # Send one batch of QMP input events, trying until QEMU takes it.
 qmp_event() {
     local port="$1" events="$2" device="${3:-}" tries=0
-    while ((tries < 8)); do
+    while ((tries < 8)) && ! qemu_gone; do
         qmp_once "$port" "$events" "$device" && return 0
         tries=$((tries + 1))
         sleep 0.25
     done
+    qemu_gone && return 1
     echo "qmp: the batch was not taken: $events" >&2
     return 1
 }
@@ -1606,7 +1716,7 @@ boot_scenario() {
         # As the desktop scenario, on a virtio-gpu with its 3D side
         # (virglrenderer on the host, as the virgl scenario's), the
         # console on the VGA beside it: sway renders with OpenGL ES
-        # through Mesa's virgl, as user 1000.
+        # through Mesa's virgl, as a person logged in through `login`.
         desktop_virgl)
             has_render_node || return 0
             iso="$out/os-seed.iso"
@@ -2427,11 +2537,24 @@ run_scenario() {
             expect_line '^evtest event[0-9]+ Input device name: "QEMU Virtio Keyboard": KEY_A=1 KEY_A=0 $'
             expect_line '^evtest event[0-9]+ Input device name: "QEMU QEMU USB Keyboard": KEY_RIGHTCTRL=1 KEY_RIGHTCTRL=0 $'
             expect_line '^evtest event[0-9]+ Input device name: "QEMU QEMU USB Mouse": REL_X=5 $'
-            # The seat without a virtual terminal, and sway on it: an
-            # output with the screen's mode, as sway and wlr-randr (the
-            # output-management protocol) say it, and the globals.
-            expect_line '^runtime=0$'
+            # A person made as Debian makes one, their password's hash
+            # yescrypt with Debian's cost, the profiles loaded again for
+            # their home; the seat without a virtual terminal, user 0's.
+            expect_line '^useradd=0$'
+            expect_line '^chpasswd=0 \$y\$j9T\$$'
+            expect_line '^profiles=0$'
             expect_line '^seatd=0$'
+            # The person logged in on the console: their session, their
+            # runtime directory theirs alone, full at a tenth of the
+            # memory, /run/user not theirs to change.
+            expect_line '^session ana 1000 groups=ana,video runtime=/run/user/1000 700 ana type=tty loginuid=1000 same-session=yes$'
+            expect_line "^head: error writing 'standard output': No space left on device$"
+            expect_line '^fill=1 [0-9]+ KiB$'
+            expect_line "^touch: cannot touch '/run/user/other': Read-only file system$"
+            expect_line '^others=1$'
+            # sway as that person, on the seat: an output with the
+            # screen's mode, as sway and wlr-randr (the output-management
+            # protocol) say it, and the globals.
             expect_line '^sway=0$'
             expect_line '^  Current mode: [0-9]+x[0-9]+ @ 60\.000 Hz$'
             expect_line '^  Enabled: yes$'
@@ -2470,6 +2593,9 @@ run_scenario() {
             expect_line '^ +glmark2 Score: [0-9]+ *$'
             echo "note: glmark2 on llvmpipe: $(grep -a -m1 -o 'glmark2 Score: [0-9]*' "$log"); FPS $(grep -a -o '^\[[a-z]*\].*: FPS: [0-9]*' "$log" | sed 's/\].*FPS:/]/' | tr '\n' ' ')"
             expect_line '^sway-exit=0$'
+            # Logged out: the runtime directory gone and no process of the
+            # person's left, the one that left the session too.
+            expect_line '^after-logout runtime=gone mounted=0 left=0$'
             expect_line '^ended$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the desktop boot"
@@ -2504,8 +2630,12 @@ run_scenario() {
             expect_line '^settle=0$'
             # udev finds the card on its PCI device, as on Linux.
             expect_line '^card DEVNAME=/dev/dri/card0 ID_PATH=pci-0000:00:[0-9a-f]{2}\.0$'
-            expect_line '^runtime=0$'
+            expect_line '^useradd=0$'
+            expect_line '^chpasswd=0$'
+            expect_line '^profiles=0$'
             expect_line '^seatd=0$'
+            # sway as a person logged in on the console.
+            expect_line '^session ana runtime=/run/user/1000$'
             expect_line '^sway=0$'
             # sway on the one output the host shows, at its size; then
             # the second the host turned on, added on the hotplug event.
@@ -2529,6 +2659,7 @@ run_scenario() {
             expect_line '^mode-set=0$'
             expect_line '^outputs-resized Virtual-1=1024x768 Virtual-2=800x600$'
             expect_line '^sway-exit=0$'
+            expect_line '^after-logout runtime=gone$'
             expect_line '^ended$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the desktop_virtio boot"
@@ -2558,10 +2689,14 @@ run_scenario() {
             expect_line '^settle=0$'
             expect_line '^render-after 660 root render$'
             expect_line '^render-without-group=[12]$'
-            expect_line '^runtime=0$'
+            expect_line '^useradd=0$'
+            expect_line '^chpasswd=0$'
+            expect_line '^profiles=0$'
             expect_line '^seatd=0$'
-            # sway as user 1000, rendering through Mesa's virgl, its
-            # buffers from GBM on the render node.
+            # sway as a person logged in on the console, in groups video
+            # and render, rendering through Mesa's virgl, its buffers
+            # from GBM on the render node.
+            expect_line '^session ana 1000 groups=ana,(video,render|render,video) runtime=/run/user/1000$'
             expect_line '^sway=0$'
             expect_line '^sway-renderer GL renderer: virgl '
             expect_line '^Using DRM node /dev/dri/renderD128$'
@@ -2577,6 +2712,7 @@ run_scenario() {
             expect_line '^ +GL_RENDERER: +virgl '
             expect_line '^ +glmark2 Score: [0-9]+ *$'
             expect_line '^sway-exit=0$'
+            expect_line '^after-logout runtime=gone$'
             expect_line '^ended$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the desktop_virgl boot"

@@ -414,6 +414,13 @@ pub const Process = struct {
     /// changed its effective or filesystem user or group, until the next
     /// `execve`. While 0, `/proc/<pid>` is user 0's.
     dumpable: std.atomic.Value(u8) = .init(1),
+    /// Who logged in to the session it is of, and which session: Linux's
+    /// audit `loginuid` and `sessionid` (`/proc/<pid>/loginuid`, `sessionid`),
+    /// the user ID in the high half and the session in the low, both
+    /// `AUDIT_UNSET` until a login sets them (`setLoginUid`). A child has its
+    /// parent's; a person's program cannot change it, so a session's
+    /// programs are found by it, also those that left its process group.
+    audit: std.atomic.Value(u64) = .init(AUDIT_UNSET),
     /// Its regions of memory, `brk` heap and the lock for them and its
     /// page tables (`user_memory.zig`).
     mem: user_memory.UserMemory = .{},
@@ -2505,11 +2512,19 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
 
     var stale: StaleFs = .{};
     var view_changed = false;
+    var parent_ending = false;
     const charged = blk: {
         const held = tree_lock.acquire();
         defer tree_lock.release(held);
         // From here it is one of the processes a `pivot_root` of its
         // table finds: with what its parent sees the filesystem by now.
+        // Not for a process that is to end (`SIGKILL`, `endSession`): a
+        // child made after the signal would be left behind. Under the tree
+        // lock, which the signal is sent under too.
+        if (ending(parent)) {
+            parent_ending = true;
+            break :blk false;
+        }
         if (!forkFsStands(parent, me, child, args.view, &stale)) {
             view_changed = true;
             break :blk false;
@@ -2546,7 +2561,7 @@ pub fn forkProcess(frame: *const arch_syscall.Frame, args: CloneArgs, exit_signa
         filemap.forgetProcess(child);
         heap.allocator.destroy(start_frame);
         thread.discard(t);
-        return if (view_changed) error.ViewChanged else error.TooManyProcesses;
+        return if (view_changed) error.ViewChanged else if (parent_ending) error.Interrupted else error.TooManyProcesses;
     }
 
     if (child.vfork_pending) waitForVfork(child);
@@ -2578,6 +2593,7 @@ noinline fn initChild(child: *Process, parent: *Process, root: u64, name: []cons
         .limits = parent.limits,
         .other_limits = parent.other_limits,
         .umask = .init(umaskOf(parent).load(.monotonic)),
+        .audit = .init(parent.audit.load(.acquire)),
         .cred = thread.current().cred, // the forking thread's, as on Linux
         .view = blk: {
             if (view) |v| kview.retain(v);
@@ -3330,6 +3346,57 @@ pub fn viewCheck(v: ?*const kview.View) ?vfs.Allowed {
             return kview.sees(@ptrCast(@alignCast(ctx)), path);
         }
     }.f };
+}
+
+/// Neither a login user nor a session (`Process.audit`): Linux's
+/// `AUDIT_UID_UNSET` and `AUDIT_SID_UNSET`, both `(u32)-1`.
+pub const AUDIT_UNSET: u64 = std.math.maxInt(u64);
+pub const ID_UNSET: u32 = std.math.maxInt(u32);
+
+/// The sessions given so far: the next login's is one more, never
+/// `ID_UNSET` (Linux's `session_id`).
+var last_session = std.atomic.Value(u32).init(0);
+
+/// `p`'s login user and session (`Process.audit`).
+pub fn loginOf(p: *const Process) struct { uid: u32, session: u32 } {
+    const v = p.audit.load(.acquire);
+    return .{ .uid = @truncate(v >> 32), .session = @truncate(v) };
+}
+
+/// A write of `uid` to `/proc/self/loginuid` by `p`, whose calling thread
+/// has `c`: as Linux's `audit_set_loginuid`. While `p` has none any
+/// process may set one; after that only with `CAP_AUDIT_CONTROL`, so a
+/// person's program cannot leave the session it was started in. A user
+/// ID starts a new session; `ID_UNSET` takes both away.
+pub fn setLoginUid(p: *Process, c: *const Cred, uid: u32) error{PermissionDenied}!void {
+    if (loginOf(p).uid != ID_UNSET and !cred_mod.capable(c, .audit_control)) return error.PermissionDenied;
+    if (uid == ID_UNSET) {
+        p.audit.store(AUDIT_UNSET, .release);
+        return;
+    }
+    var s = last_session.fetchAdd(1, .monotonic) +% 1;
+    if (s == ID_UNSET) s = last_session.fetchAdd(1, .monotonic) +% 1;
+    p.audit.store(@as(u64, uid) << 32 | s, .release);
+}
+
+/// `SIGKILL` to every process of session `session` (`Process.audit`) but
+/// `except`, all in one step under the tree lock: a process of it that
+/// forks meanwhile makes no child (`forkProcess` refuses one to a
+/// process that is to end, under the same lock), so none is left behind
+/// however fast its processes fork. How many of them had not ended yet
+/// (those ending count until they have): 0 once the session is gone.
+pub fn endSession(session: u32, except: *Process) usize {
+    const held = tree_lock.acquire();
+    defer tree_lock.release(held);
+    var n: usize = 0;
+    var q = all_processes;
+    while (q) |p| : (q = p.all_next) {
+        if (p == except or p.exit_code != null) continue;
+        if (loginOf(p).session != session) continue;
+        n += 1;
+        requestKillLocked(p, signal.SIG.KILL);
+    }
+    return n;
 }
 
 /// `p`'s users and groups as others see them: its main thread's

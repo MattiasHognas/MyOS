@@ -1596,7 +1596,7 @@ Next free id: NET-40
 
 ## Memory and scheduling
 
-Next free id: MEM-28
+Next free id: MEM-29
 
 *Planned*
 
@@ -1628,11 +1628,39 @@ Next free id: MEM-28
   counts `RLIMIT_NPROC` for each user, lets user 0 past it and has
   `threads-max` follow the memory. `hackbench 50 process 1000` fails,
   `ulimit -p` changes nothing, and what it leaves blocked makes every
-  later `fork` fail until it is killed.
+  later `fork` fail until it is killed. The descendant count also does
+  not hold a process that forks and exits at once: the child moves to
+  the adopter and the count goes off the old ancestors
+  (`reparentChildren`), so six such loops with `RLIMIT_NPROC` 64 in
+  `/test/login` are not held by it. Linux counts `RLIMIT_NPROC` for
+  each real user (`EAGAIN` at `fork` and `clone`; `CAP_SYS_RESOURCE`
+  and `CAP_SYS_ADMIN` pass it; the count moves with the real user at
+  `setuid`), beside or in place of the descendant charge.
   - *Done when*: the machine's ceiling follows its memory as Linux's
     `threads-max` does (and is no larger), `RLIMIT_NPROC` is a user's
     limit that user 0 passes, `hackbench 50 process 1000` runs on
-    2 GiB, and running out is still a clean `EAGAIN`.
+    2 GiB, running out is still a clean `EAGAIN`, a ring-3 check shows
+    fork-and-exit loops held by a user's `RLIMIT_NPROC`, and
+    `/test/login` with the fork refusal at a session's end taken out
+    fails by its check number (115) instead of running out of memory.
+- [ ] **MEM-28 An ended process's memory given back at its end, not when
+  it is waited for**: six processes that each fork and exit at once,
+  killed with their session in `/test/login` while the fork refusal
+  was taken out, used up the machine's memory within a second or two
+  ("no memory for the page it touched ... the machine has 0 free")
+  with some 6 to 12 of them alive at a time. In the test kernel no
+  `init` adopts orphans (`init_process` is null), so an orphan goes to
+  the ended process's parent (`reparentChildren`), there the test
+  process, which collected them every 50 ms; what piles up meanwhile
+  is ended processes not yet waited for. Not yet measured: how many,
+  and how much each one holds. Linux frees the address space, page
+  tables and files at exit (`exit_mm`, `exit_files`); a zombie keeps
+  only its small record.
+  - *Done when*: an ended process keeps only its record until it is
+    waited for (its address space, page tables and descriptors given
+    back at its end), and a ring-3 check of a fork-and-exit loop whose
+    orphans are collected slowly shows memory not growing with them.
+
 *When needed*
 
 - [ ] **MEM-27 A short sleep on an idle virtual machine, early by what
@@ -2938,7 +2966,7 @@ Next free id: HW-26
 
 ## Testing, CI and observability
 
-Next free id: TEST-38
+Next free id: TEST-39
 
 *Planned*
 
@@ -2953,16 +2981,6 @@ Next free id: TEST-38
   host CPUs did not show it. The hang's report says the disk's queues
   and where the sleeping threads wait since then (docs/testing.md):
   read it the next time it is seen, find the cause and fix it.
-
-- [ ] **TEST-35 A session's typing stops when its QEMU is gone**:
-  `type_session` in `scripts/test-qemu.sh` waits for the prompt, or
-  an `#until` text, up to `MYOS_PROMPT_TIMEOUT` (420 s in some
-  scenarios) for every line still to be typed, also after QEMU has
-  exited (a crash, a hang ended by the timeout): one failed boot can then
-  add many minutes before the scenario fails. A wait ends at once when
-  QEMU has exited, says so, and the rest of the session is not typed.
-  - *Done when*: a session whose QEMU is killed midway ends within a few
-    seconds with a line saying QEMU is gone, and the scenario fails.
 
 - [ ] **TEST-37 A WPA3 join's data once unanswered in CI**: in one CI
   run (49683117185) both release `tests_kvm` jobs failed
@@ -2985,12 +3003,33 @@ Next free id: TEST-38
 
 *When needed*
 
+- [ ] **TEST-38 QEMU's llvmpipe given /dev/udmabuf again**: Mesa 26.3.2's
+  `lp_fence_get_fd()` finishes every context of the screen from the
+  calling thread without a lock; with `/dev/udmabuf` open to QEMU,
+  virglrenderer's fence thread calls it while QEMU's main thread draws,
+  and QEMU crashes in `lp_setup_bin_triangle` (reported to Mesa:
+  https://gitlab.freedesktop.org/mesa/mesa/-/work_items/17304). CI's
+  gpu job keeps `/dev/udmabuf` from QEMU and gives it only to Venus's
+  render server, through a set-group-ID `setpriv`
+  (`MYOS_RENDER_SERVER_VIA`, ci.yml's render-node step). When a Mesa
+  release fixes `lp_fence_get_fd()`, `scripts/install-mesa.sh` moves to
+  it and the workaround goes: `/dev/udmabuf` open to the job's user as
+  before, `MYOS_RENDER_SERVER_VIA` and its wrapper out of
+  `scripts/test-qemu.sh`.
+  - *Done when*: a Mesa release with the fix is pinned, and the
+    `udmabuf` group and the render server's launcher are gone.
 - [ ] **TEST-34 CI's QEMU at 11.2.0**: when QEMU 11.2.0 is released, CI's
   QEMU (`tools.versions`, `scripts/install-qemu.sh`) moves to it; it has
   the fix for AMD-Vi's events written with address 0 (commit 4adfb43),
   so `/test/pcidev` stops taking address 0 under QEMU's `amd-iommu`. The
-  events' read and write flags are still wrong there.
-  - *Done when*: CI runs 11.2.0 and the allowance for address 0 is gone.
+  events' read and write flags are still wrong there (a page fault's
+  access in GN/NX with I always set, RW never set: a write is told as a
+  read), reported to QEMU:
+  https://gitlab.com/qemu-project/qemu/-/work_items/5186; `/test/pcidev`
+  allows for it (`qemu_amd`: a write fault may be told as a read).
+  - *Done when*: CI runs 11.2.0 and the allowance for address 0 is gone;
+    and once a QEMU release CI runs fixes the flags, the allowance for
+    them is gone too (`qemu_amd` with it).
 - [ ] **TEST-31 The walk's own frames smaller, and setting times
   measured**: every path a system call walks has `Path.fromWalkInto`
   (its `Walking` is 424 bytes) and `vfs.walkGiven` (624) on the stack,
@@ -3176,7 +3215,7 @@ Next free id: TEST-38
 
 ## Desktop
 
-Next free id: DESK-44
+Next free id: DESK-45
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3213,29 +3252,28 @@ them, and a graphical terminal runs.
 
 *The session and sound*
 
-- [ ] **DESK-9 A session set up at login**: MyOS's own login on the
-  console (a program in `app/`, reading `/etc/passwd` and
-  `/etc/shadow` as Linux keeps them; no `login`, PAM or `elogind` from
-  Debian) that makes a person's session: `XDG_RUNTIME_DIR` as
-  `/run/user/<uid>`, made at their first login (theirs, mode 0700, in
-  memory, at most a tenth of the memory as `logind` sets it) and
-  removed after their last logout, with the session's programs ended;
-  the environment a compositor and its programs expect; the session's
-  view, in which the person's programs may write their own runtime
-  directory (a profile can narrow it to a socket or to nothing). The
-  desktop runs as that person, not as root. Debian's `seatd` still
-  gives the compositor its devices, until MyOS's own compositor; the
-  `logind` interface on D-Bus (`org.freedesktop.login1`) waits for
-  DESK-8, which is not planned.
-  - *Needs* nothing. *Done when*: a person logs in on the console and
-    lands in the compositor with `XDG_RUNTIME_DIR` set and theirs
-    alone, sway and niri draw on the GPU as that person, logging out
-    ends its programs and removes the directory, a second person's
-    session cannot read the first's, and a program filling the
-    directory stops at its limit.
+- [ ] **DESK-9 A session set up at login**: what is left of it. A person
+  logs in on the console through MyOS's `login` and lands in sway,
+  drawing with the CPU (the `desktop` and `desktop_virtio` scenarios)
+  and on the GPU (`desktop_virgl`); left: niri (DESK-34) started from a
+  login too.
+  - *Needs* DESK-34. *Done when*: niri draws on the GPU as a person
+    logged in through `login`, in the scenario that starts it.
 
 *The GPU*
 
+- [ ] **DESK-44 vkcube under host load does not end after `swaymsg
+  kill`**: in `desktop_virgl` with the host's CPUs busy (QEMU held to
+  four loaded CPUs, CI's Mesa), vkcube on Venus renders its frames, but
+  after `swaymsg kill` its window is still there 60 s later
+  (`vkcube-closed=1`), with Mesa patched and unpatched alike; once it
+  showed no new frame after its first either (`screen-check frame`
+  failed). The render
+  server is idle then and the Venus context gone: vkcube waits on
+  something inside the guest.
+  - *Needs* nothing. *Done when*: where vkcube waits in the guest is
+    found and fixed, and loaded runs of `desktop_virgl` show its window
+    gone after the kill.
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
   takes no fence today. The plane's `IN_FENCE_FD` is there and takes
   only -1 (`EINVAL` for a descriptor, as Linux answers one that is no

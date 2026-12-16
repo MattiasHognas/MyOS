@@ -17,6 +17,8 @@
 # wpasupplicant (Debian's wpa_supplicant, unmodified, joining the virtual
 # radio's networks; wlan0's address then comes from the kernel's DHCP)
 # since 2026-12-15.
+# passwd (useradd and chpasswd: the person the `desktop` scenarios log in
+# as, made as Debian makes one) since 2026-12-15.
 curl
 ca-certificates
 man-db
@@ -48,3 +50,4 @@ libvulkan1
 glmark2-es2-wayland
 vulkan-tools
 wpasupplicant
+passwd

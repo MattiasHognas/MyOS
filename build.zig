@@ -125,6 +125,13 @@ pub fn build(b: *std.Build) void {
         .target = linux_target,
         .optimize = app_optimize,
     });
+    // The password hashes and account files `login` reads; tested on the
+    // host.
+    const pwhash = b.createModule(.{
+        .root_source_file = b.path("app/pwhash.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
     // The tar unpacker of `seed` (app/bin/seed.zig), tested on the host.
     const untar = b.createModule(.{
         .root_source_file = b.path("app/untar.zig"),
@@ -163,7 +170,7 @@ pub fn build(b: *std.Build) void {
         "sh",       "init",  "echo", "cat",   "ls",     "pwd",      "mkdir", "rmdir",
         "rm",       "clear", "true", "false", "sleep",  "env",      "kill",  "ps",
         "wc",       "head",  "nc",   "ping",  "reboot", "poweroff", "seed",  "userland",
-        "profiles",
+        "profiles", "login",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -179,6 +186,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("net_text", net_text);
         exe.root_module.addImport("dns_text", dns_text);
         exe.root_module.addImport("env_file", env_file);
+        exe.root_module.addImport("pwhash", pwhash);
         exe.root_module.addImport("untar", untar);
         exe.root_module.addImport("deb", deb);
         exe.root_module.addImport("http_get", http_get);
@@ -283,7 +291,7 @@ pub fn build(b: *std.Build) void {
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
         "revoke",     "nl80211",     "packet",       "wifi_join",      "wifi_ap",
-        "drm_virgl",
+        "drm_virgl",  "login",
     }) |name| {
         @setEvalBranchQuota(4000);
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
@@ -764,6 +772,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "net_text", "app/net_text.zig" },
         .{ "dns_text", "app/dns_text.zig" },
         .{ "env_file", "app/env_file.zig" },
+        .{ "pwhash", "app/pwhash.zig" },
         .{ "profile_text", "app/profile_text.zig" },
         .{ "profile_table", "src/kernel/profile_table.zig" },
         .{ "untar", "app/untar.zig" },

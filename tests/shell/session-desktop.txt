@@ -11,11 +11,20 @@
 # device triggered, and evtest, unmodified, shows the keys and the move
 # the host injects into the virtio keyboard, the USB keyboard (Right Ctrl:
 # what it types reaches the console's terminal too) and the USB
-# mouse. Then the seat and the compositor, as user 0 and nothing else:
-# seatd without a virtual terminal (SEATD_VTBOUND=0: MyOS has none), sway
-# with its own /etc/sway/config drawing with the CPU
-# (WLR_RENDERER=pixman), its session through seatd (LIBSEAT_BACKEND),
-# in a runtime directory made for user 0. Each wait is a poll with a
+# mouse. Then a person, made as Debian makes one (useradd, in the group
+# video; chpasswd, which writes a yescrypt hash) and the profiles loaded
+# again for their home; the seat as the system's service, user 0's:
+# seatd without a virtual terminal (SEATD_VTBOUND=0: MyOS has none),
+# its socket the group video's. The person logs in on the console
+# through MyOS's `login` (`#type`: the name and the password, typed when
+# it asks), and the rest is theirs until they log out: their session
+# (who they are, their runtime directory, theirs with mode 0700, its
+# session), the runtime directory filled until it is full (ENOSPC at a
+# tenth of the memory), /run/user itself not theirs to change, a process
+# that leaves the session (setsid); then sway with its own
+# /etc/sway/config drawing with the CPU (WLR_RENDERER=pixman), its
+# session through seatd (LIBSEAT_BACKEND), in the person's runtime
+# directory. Each wait is a poll with a
 # deadline (`w TRIES COMMAND`: 0.2 s apart), as slow as the emulator may
 # be. Then: the output and its mode (swaymsg, wlr-randr), the globals
 # (wayland-info), two foot windows opened by `swaymsg exec`, a command
@@ -42,12 +51,16 @@
 # meanwhile), what it says it drew with and its score. Of each client a
 # picture and three more a second apart: a slow renderer may draw
 # nothing new for a second, one that stopped draws nothing new in three.
-# Then sway asked to exit, and seatd and udevd ended.
+# Then sway asked to exit, the person logs out, and user 0 finds their
+# runtime directory gone and no process of theirs left (the one that
+# left the session too); the reader of the virtio keyboard user 0
+# started before the login is ended and says what it had; then seatd
+# and udevd ended.
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-ti=$(date +%s); apt-get install -y -qq --no-install-recommends udev sway foot seatd wayland-utils wlr-randr grim evtest libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 mesa-vulkan-drivers libvulkan1 glmark2-es2-wayland vulkan-tools >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s; echo desktop-install-took $(( $(date +%s) - ti )) s
+ti=$(date +%s); apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd wayland-utils wlr-randr grim evtest libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 mesa-vulkan-drivers libvulkan1 glmark2-es2-wayland vulkan-tools >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s; echo desktop-install-took $(( $(date +%s) - ti )) s
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
 echo shm=$(stat -c %a /dev/shm)
 /usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
@@ -60,10 +73,23 @@ pids=; for e in $vk $uk $um; do evtest /dev/input/$e >/tmp/evtest-$e.log 2>&1 & 
 #keys - rel:x:5
 w 150 'grep -q "KEY_A), value 0" /tmp/evtest-$vk.log && grep -q "KEY_RIGHTCTRL), value 0" /tmp/evtest-$uk.log && grep -q "REL_X), value 5" /tmp/evtest-$um.log'; kill $pids
 for e in $vk $uk $um; do echo "evtest $e $(grep -m1 '^Input device name' /tmp/evtest-$e.log): $(grep -E '^Event:.*[(]EV_(KEY|REL)[)]' /tmp/evtest-$e.log | awk '{ k = $9; gsub(/[(),]/, "", k); printf "%s=%s ", k, $11 }')"; done
-mkdir -p /run/user/0 && chmod 0700 /run/user/0; echo runtime=$?
+useradd -m -s /bin/bash -G video ana; echo useradd=$?
+echo 'ana:correct horse' | chpasswd; echo chpasswd=$? $(grep '^ana:' /etc/shadow | cut -d: -f2 | cut -c1-7)
+profiles load; echo profiles=$?
 SEATD_VTBOUND=0 seatd -g video >/tmp/seatd.log 2>&1 & seatd_pid=$!; w 300 '[ -S /run/seatd.sock ]'; echo seatd=$?
-export XDG_RUNTIME_DIR=/run/user/0 WLR_RENDERER=pixman LIBSEAT_BACKEND=seatd LANG=C.UTF-8
-sway -d >/tmp/sway.log 2>&1 & sway_pid=$!; export SWAYSOCK=/run/user/0/sway-ipc.0.$sway_pid.sock
+evtest /dev/input/$vk >/tmp/typing.log 2>&1 & typing=$!
+login
+#until login: 
+#type ana
+#until Password: 
+#type correct horse
+w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
+echo session $(id -un) $(id -u) groups=$(id -Gn | tr ' ' ,) runtime=$XDG_RUNTIME_DIR $(stat -c '%a %U' "$XDG_RUNTIME_DIR") type=$XDG_SESSION_TYPE loginuid=$(cat /proc/self/loginuid) same-session=$([ "$(cat /proc/self/sessionid)" = "$XDG_SESSION_ID" ] && echo yes)
+head -c 2G /dev/zero >"$XDG_RUNTIME_DIR/fill"; echo fill=$? $(df -k --output=size "$XDG_RUNTIME_DIR" | tail -1) KiB; rm "$XDG_RUNTIME_DIR/fill"
+touch /run/user/other; echo others=$?
+setsid sleep 1000 & echo left-behind=$!
+export WLR_RENDERER=pixman LIBSEAT_BACKEND=seatd LANG=C.UTF-8
+sway -d >/tmp/sway.log 2>&1 & sway_pid=$!; export SWAYSOCK=$XDG_RUNTIME_DIR/sway-ipc.$(id -u).$sway_pid.sock
 w 600 'swaymsg -t get_outputs | grep -q current_mode'; echo sway=$?; export WAYLAND_DISPLAY=$(grep -m1 -o "Running compositor on wayland display '[^']*'" /tmp/sway.log | tr -d "'" | cut -d' ' -f6)
 swaymsg -p -t get_outputs | grep -E '^Output|Current mode'
 grep '[[]ERROR[]]' /tmp/sway.log | cut -d' ' -f2- | sort -u
@@ -73,13 +99,12 @@ focused() { swaymsg -t get_tree | grep -A60 '"focused": true' | grep -m1 '"name"
 swaymsg exec 'foot --title one'; w 600 'swaymsg -t get_tree | grep -q "\"name\": \"one\""'; echo foot-one=$?
 echo 'stty -icanon' >/tmp/two.sh; echo 'tee /tmp/keys | sh +m -i' >>/tmp/two.sh
 swaymsg exec 'foot --title two sh /tmp/two.sh'; w 600 '[ "$(focused)" = two ] && [ -e /tmp/keys ]'; echo foot-two=$? focused $(focused)
-evtest /dev/input/$vk >/tmp/typing.log 2>&1 & typing=$!; sleep 1; echo foot is ready for keys | tr a-z A-Z
+sleep 1; echo foot is ready for keys | tr a-z A-Z
 #until FOOT IS READY FOR KEYS
 n=0; t=0; while [ $n -lt 36 ] && [ $t -lt 3000 ]; do m=$(stat -c %s /tmp/keys); [ "$m" = "$n" ] || { n=$m; echo seen $n; }; sleep 0.1; t=$((t + 1)); done; echo foot-has $n
 #keys-seen video0 e c h o spc t y p e d spc i n spc f o o t spc shift+backslash spc t e e spc slash t m p slash t y p e d ret
 w 600 '[ -s /tmp/typed ]'; echo typed=$? $(cat /tmp/typed)
 [ "$(cat /tmp/keys)" = 'echo typed in foot | tee /tmp/typed' ]; echo keys-in-foot=$? $(stat -c %s /tmp/keys)
-kill $typing; wait $typing; echo evtest-typing presses $(grep -c 'EV_KEY.*value 1$' /tmp/typing.log) releases $(grep -c 'EV_KEY.*value 0$' /tmp/typing.log) dropped $(grep -c SYN_DROPPED /tmp/typing.log)
 sleep 2; echo ready for a picture | tr a-z A-Z
 #until READY FOR A PICTURE
 #screendump desktop
@@ -120,5 +145,8 @@ sleep 1; echo ready for a picture | tr a-z A-Z
 #screendump glmark2-next3
 wait $gm; echo glmark2=$?; cat /tmp/glmark2.log
 swaymsg exit; wait $sway_pid; echo sway-exit=$?
+exit
+echo after-logout runtime=$([ -e /run/user/1000 ] && echo there || echo gone) mounted=$(grep -c ' /run/user/1000 ' /proc/mounts) left=$(for p in /proc/[0-9]*; do [ "$(cat $p/loginuid 2>/dev/null)" = 1000 ] && echo $p; done | wc -l)
+kill $typing; wait $typing; echo evtest-typing presses $(grep -c 'EV_KEY.*value 1$' /tmp/typing.log) releases $(grep -c 'EV_KEY.*value 0$' /tmp/typing.log) dropped $(grep -c SYN_DROPPED /tmp/typing.log)
 kill $seatd_pid; wait $seatd_pid; udevadm control --exit; echo ended
 exit 0

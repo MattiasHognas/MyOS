@@ -170,11 +170,26 @@ test "what a profile gives is what it lists and the process had, both" {
 
 test "~ is the home of who runs the program" {
     var buf: [64]u8 = undefined;
-    try expectEqualStrings("/home/alice", table.expandHome("~", "/home/alice", &buf).?);
-    try expectEqualStrings("/home/alice/.config", table.expandHome("~/.config", "/home/alice", &buf).?);
-    try expectEqualStrings("/.config", table.expandHome("~/.config", "/", &buf).?);
-    try expect(table.expandHome("~", null, &buf) == null);
-    try expectEqualStrings("/usr", table.expandHome("/usr", null, &buf).?);
+    try expectEqualStrings("/home/alice", table.expand("~", "/home/alice", 1000, &buf).?);
+    try expectEqualStrings("/home/alice/.config", table.expand("~/.config", "/home/alice", 1000, &buf).?);
+    try expectEqualStrings("/.config", table.expand("~/.config", "/", 1000, &buf).?);
+    try expect(table.expand("~", null, 1000, &buf) == null);
+    try expectEqualStrings("/usr", table.expand("/usr", null, 1000, &buf).?);
+}
+
+test "$XDG_RUNTIME_DIR is the runtime directory of who runs the program" {
+    var buf: [64]u8 = undefined;
+    try expectEqualStrings("/run/user/1000", table.expand("$XDG_RUNTIME_DIR", null, 1000, &buf).?);
+    try expectEqualStrings("/run/user/1001/wayland-1", table.expand("$XDG_RUNTIME_DIR/wayland-1", "/home/bo", 1001, &buf).?);
+    try expectEqualStrings("/run/user/4294967295", table.expand("$XDG_RUNTIME_DIR", null, 0xFFFF_FFFF, &buf).?);
+    try expectEqual(table.RUNTIME_MAX, "/run/user/4294967295".len);
+    try expect(table.isProfilePath("$XDG_RUNTIME_DIR"));
+    try expect(table.isProfilePath("$XDG_RUNTIME_DIR/wayland-1"));
+    try expect(!table.isProfilePath("$XDG_RUNTIME_DIRX"));
+    try expect(!table.isProfilePath("$XDG_RUNTIME_DIR/"));
+    try expect(!table.isProfilePath("$XDG_RUNTIME_DIR/../x"));
+    var small: [12]u8 = undefined;
+    try expect(table.expand("$XDG_RUNTIME_DIR/wayland-1", null, 1000, &small) == null);
 }
 
 test "a person is a user ID from 1000 to 59999" {
@@ -227,7 +242,7 @@ test "the ready profiles read as the loader reads them, each what it is for" {
     try expectEqual(@as(u32, 3), actions & 3);
     // A graphical program: its runtime directory; a compositor: the
     // display and input devices and no network.
-    try expect(has((try ready("graphical-app")).writeList(), "/run/user"));
+    try expect(has((try ready("graphical-app")).writeList(), "$XDG_RUNTIME_DIR"));
     const compositor = try ready("compositor");
     try expect(has(compositor.readList(), "/dev/dri") and has(compositor.readList(), "/dev/input"));
     try expectEqual(@as(usize, 0), compositor.nrules);

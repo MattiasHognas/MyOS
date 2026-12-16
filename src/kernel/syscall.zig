@@ -1574,6 +1574,19 @@ fn sysRevoke(fd: u64) u64 {
     return if (krevoke.revoke(of, sourceOf(of))) 0 else err(.NODEV);
 }
 
+/// `myos_end_session(session)` (MyOS's own): `SIGKILL` to every process
+/// of the login session `session` but the caller, as Linux's
+/// `cgroup.kill` ends a control group: in one step, so a process that
+/// forks meanwhile leaves no child behind (`proc.endSession`). How many
+/// had not ended yet (0: none is left; a login calls it until then).
+/// Needs `CAP_KILL` (`EPERM`); `EINVAL` for no session (`(u32)-1`).
+fn sysEndSession(session: u64) u64 {
+    const p = thread.current().process orelse return err(.PERM);
+    if (!kcred.capable(&thread.current().cred, .kill)) return err(.PERM);
+    if (session >= proc.ID_UNSET) return err(.INVAL);
+    return proc.endSession(@intCast(session), p);
+}
+
 /// What a path may name: what the process's view shows, and with
 /// `beneath` (a directory it has open, which is a capability, as in
 /// Capsicum) what is under that directory too. With no view, everything.
@@ -2897,6 +2910,27 @@ fn writeComm(pid: u64, tid: u64, ptr: u64, count: u64) u64 {
     return if (proc.setThreadName(p, tid, name)) count else err(.SRCH);
 }
 
+/// A write to `/proc/<pid>/loginuid` opened at offset `offset`: the
+/// user ID in decimal (a newline after it allowed), as Linux's
+/// `proc_loginuid_write`. `EPERM` for another process's, or where the
+/// caller may not change it (`process.setLoginUid`); `EINVAL` for a text
+/// that is no number or a write past the start; `E2BIG` for a page or
+/// more.
+noinline fn writeLoginUid(pid: u64, offset: u64, ptr: u64, count: u64) u64 {
+    const p = thread.current().process orelse return err(.PERM);
+    if (p.pid != pid) return err(.PERM);
+    if (count >= 4096) return err(.@"2BIG");
+    if (offset != 0) return err(.INVAL);
+    var buf: [16]u8 = undefined;
+    if (count > buf.len) return err(.INVAL);
+    const n: usize = @intCast(count);
+    uaccess.copyFromUser(buf[0..n], ptr) catch return err(.FAULT);
+    const text = std.mem.trimEnd(u8, buf[0..n], "\n");
+    const uid = std.fmt.parseInt(u32, text, 10) catch return err(.INVAL);
+    proc.setLoginUid(p, &thread.current().cred, uid) catch return err(.PERM);
+    return count;
+}
+
 /// A write to a device's `uevent` file in `/sys` (the generated file
 /// `file` of argument `arg`): the event it asks for (`add`, `change`,
 /// `remove`..., with a UUID and arguments) sent as the kernel's
@@ -2940,6 +2974,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .file => {
                 if (!of.writable) return err(.BADF);
                 if (of.comm_target) |t| return writeComm(t.pid, t.tid, ptr, count);
+                if (of.loginuid_target) |pid| return writeLoginUid(pid, of.offset, ptr, count);
                 if (of.uevent_target) |t| return writeUevent(t.file, t.arg, ptr, count);
                 return fileWrite(of, ptr, @min(count, abi.MAX_RW_COUNT), null);
             },
@@ -5135,12 +5170,20 @@ noinline fn openGenerated(p: *proc.Process, what: *const Named, path: []const u8
         opened.writable = true;
         opened.readable = access == abi.O.RDWR;
     } else if (access != abi.O.RDONLY) {
-        if (!comm_file) return err(.ROFS);
-        if (g.pid != 0 and g.pid != p.pid) return err(.ACCES);
-        if (vfs.mountFlagsAtRaw(path).read_only) return err(.ROFS);
-        opened.comm_target = .{ .pid = p.pid, .tid = if (g.file == .task_comm) g.tid else p.pid };
-        opened.writable = true;
-        opened.readable = access == abi.O.RDWR;
+        if (g.file == .loginuid) {
+            // Its own process's alone takes a write (`writeLoginUid`).
+            if (vfs.mountFlagsAtRaw(path).read_only) return err(.ROFS);
+            opened.loginuid_target = if (g.pid == 0) p.pid else g.pid;
+            opened.writable = true;
+            opened.readable = access == abi.O.RDWR;
+        } else {
+            if (!comm_file) return err(.ROFS);
+            if (g.pid != 0 and g.pid != p.pid) return err(.ACCES);
+            if (vfs.mountFlagsAtRaw(path).read_only) return err(.ROFS);
+            opened.comm_target = .{ .pid = p.pid, .tid = if (g.file == .task_comm) g.tid else p.pid };
+            opened.writable = true;
+            opened.readable = access == abi.O.RDWR;
+        }
     }
     const text = if (g.file == .task_comm or g.file == .task_stat or g.file == .task_status) blk: {
         const target = if (g.pid == 0 or g.pid == p.pid) p else proc.findRetained(g.pid) orelse return err(.NOENT);
@@ -13222,6 +13265,7 @@ fn dispatchOne(f: *arch.Frame) void {
         Sys.myos_view_move => sysViewMove(f.rdi, f.rsi),
         Sys.myos_profiles => sysProfiles(f.rdi, f.rsi),
         Sys.myos_revoke => sysRevoke(f.rdi),
+        Sys.myos_end_session => sysEndSession(f.rdi),
         Sys.chroot => sysChroot(f.rdi),
         Sys.pivot_root => sysPivotRoot(f.rdi, f.rsi),
         Sys.clone3 => sysClone3(f),

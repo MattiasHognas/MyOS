@@ -4,5 +4,5 @@
 # against the first session that runs.
 use command
 read /dev/dri /dev/input
-write /run/user
+write $XDG_RUNTIME_DIR
 net none
