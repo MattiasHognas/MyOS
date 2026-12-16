@@ -26,7 +26,7 @@ needed*.
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-34)
-- A person logs in, and the desktop runs as them (DESK-9)
+- A person logs in, and the desktop runs as them (DESK-9, DESK-45)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - What the desktops left: who may change the machine's network (VIEW-6)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3243,7 +3243,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-45
+Next free id: DESK-46
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3287,6 +3287,15 @@ them, and a graphical terminal runs.
   login too.
   - *Needs* DESK-34. *Done when*: niri draws on the GPU as a person
     logged in through `login`, in the scenario that starts it.
+- [ ] **DESK-45 A login on the console at boot**: today `init` gives
+  the console a root shell. It is to start MyOS's `login` there
+  instead, as Linux distributions start a getty, and start it again
+  when the session ends. The scenarios that type at the console log
+  in first, as a test account the image's tests make, or as root
+  where the test needs root.
+  - *Needs* nothing. *Done when*: a boot shows the login prompt; a
+    wrong password is refused and a right one gives a shell; logging
+    out brings the prompt back; every scenario passes through it.
 
 *The GPU*
 

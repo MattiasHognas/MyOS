@@ -27,8 +27,8 @@ echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd grim libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 glmark2-es2-wayland >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
-@V@apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools >/tmp/install-vk.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install-vk.log; echo venus-install=$s
+apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd grim libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 glmark2-es2-wayland@VPKGS@ >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
+@V@echo venus-install=$s
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
 echo render-before $(stat -c '%a %U %G' /dev/dri/renderD128)
 /usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
