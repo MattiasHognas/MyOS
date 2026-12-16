@@ -500,3 +500,41 @@ test "command IDs: a completion kept with its result, a lost one reopened" {
     try expectEqual(1, r.consumed);
     try expectEqual(0x0003_0001, s.result[b]);
 }
+
+test "Identify Controller: SGLs taken or not (SGLS bits 0-1)" {
+    var id = controllerData();
+    try expect(!(try nc.parseController(&id)).sgl);
+    std.mem.writeInt(u32, id[536..540], 0x0010_0001, .little); // QEMU's: no alignment needed
+    try expect((try nc.parseController(&id)).sgl);
+    std.mem.writeInt(u32, id[536..540], 0x2, .little); // dword-aligned data only
+    try expect((try nc.parseController(&id)).sgl);
+    std.mem.writeInt(u32, id[536..540], 0x0010_0000, .little); // other bits, no SGL
+    try expect(!(try nc.parseController(&id)).sgl);
+}
+
+test "a run of bus addresses: one SGL descriptor, or PRP entries of its pages" {
+    const s = nc.sglData(0x0800_3000, 64 * 4096);
+    try expectEqual(0x0800_3000, s.prp1);
+    try expectEqual(64 * 4096, s.prp2); // length in bytes 8-11, type 0 in byte 15
+    try expectEqual(1 << 14, nc.PSDT_SGL);
+
+    var list: [63]u64 = undefined;
+    var p = try nc.runPrps(0x0800_0000, 512, &list, 0x5000);
+    try expectEqual(0x0800_0000, p.prp1);
+    try expectEqual(0, p.prp2);
+    p = try nc.runPrps(0x0800_0000, 8192, &list, 0x5000);
+    try expectEqual(0x0800_1000, p.prp2);
+    try expectEqual(0, p.list_entries);
+    // An offset into the first page: its last bytes, and the next page.
+    p = try nc.runPrps(0x0800_0E00, 1024, &list, 0x5000);
+    try expectEqual(0x0800_1000, p.prp2);
+    // 64 pages: the 63 after the first in the list, in order.
+    p = try nc.runPrps(0x0800_0000, 64 * 4096, &list, 0x5000);
+    try expectEqual(0x5000, p.prp2);
+    try expectEqual(63, p.list_entries);
+    for (list, 1..) |e, i| try expectEqual(0x0800_0000 + i * 4096, e);
+    // More pages than the list holds; nothing; a misaligned start.
+    try expectError(error.TooLong, nc.runPrps(0x0800_0000, 65 * 4096, &list, 0x5000));
+    try expectError(error.Empty, nc.runPrps(0x0800_0000, 0, &list, 0x5000));
+    try expectError(error.Misaligned, nc.runPrps(0x0800_0002, 512, &list, 0x5000));
+}

@@ -23,6 +23,9 @@
 //! - `ioctl(INPUT_ATTACH)`, `ioctl(INPUT_KICK)`, `ioctl(INPUT_READY)`: for
 //!   the input devices a driver drives, the kernel's input layer on the
 //!   other side of memory the two share (below, "An input device");
+//! - `ioctl(BLOCK_ATTACH)`, `ioctl(BLOCK_KICK)`, `ioctl(BLOCK_READY)`: for a
+//!   disk, the kernel's block device on the other side of memory the two
+//!   share (below, "A disk");
 //! - `ioctl(BUS_MASTER)`: the device may answer to memory and do DMA;
 //! - `ioctl(CONFIG_READ)`: a word of its configuration space;
 //! - `ioctl(FAULTS)`: the IOMMU's faults for it since it was claimed;
@@ -365,4 +368,178 @@ pub const INPUT_READY = ioc(0, 12, 0);
 pub fn inputFilled(head: u32, tail: u32) ?u32 {
     const n = head -% tail;
     return if (n > INPUT_SLOTS) null else n;
+}
+
+// A disk whose driver is the process.
+//
+// The disk is the kernel's: a block device (`kernel/pcblock.zig`) made
+// for the device's slot by whoever starts the driver, registered at the
+// driver's first attach, `BLOCK_ATTACH`, whose argument says what the
+// disk is (`BlockAttach`: its block size and count, its largest
+// transfer, its model). A later attach, by the driver started again,
+// must say the same, or it is refused (`EINVAL`). The attach makes
+// memory the two share, `mmap` at `BLOCK_OFFSET` (`BLOCK_SIZE` bytes):
+//
+// - a header (`BlockHeader`, the first page): four counters, the
+//   completion ring and the driver's counters;
+// - the submission ring, `BLOCK_SLOTS` entries of 64 bytes
+//   (`BlockSqe`), in the four pages after it.
+//
+// Each ring has one producer and one consumer, its two counters
+// free-running as the network card's: the kernel puts requests in the
+// submission ring (op, first block, block count, tag, and the bus
+// address of the request's pages), the driver takes them; the driver
+// puts each request's end in the completion ring (its tag and status),
+// the kernel takes them. No data is in the rings: a request's pages
+// are mapped in the device's domain at its bus address (`iova`, its
+// `bytes` one run of bus addresses from there), readable by the device
+// for a write and writable too for a read, for as long as the request
+// is the driver's; they are unmapped before the request ends. At most
+// `BLOCK_SLOTS` requests are the driver's at once (each has a tag of
+// its own), so the submission ring never fills.
+//
+// The events: the kernel tells the driver of requests by ending its
+// `read` when it put a request into a ring the driver had emptied; the
+// driver tells the kernel of ends with `BLOCK_KICK`, once for as many
+// as it put in, and the kernel ends them all then, on the driver's
+// thread. `BLOCK_READY` says the driver has attached and serves
+// requests. A tag that is no request the driver has, a status that
+// cannot be, a counter that cannot be: the entry is passed over and
+// counted, and `BLOCK_KICK` is `EINVAL`.
+
+/// The `mmap` offset of the shared memory.
+pub const BLOCK_OFFSET: u64 = 11 << REGION_SHIFT;
+/// Requests the driver may have at once, and the entries of each ring.
+pub const BLOCK_SLOTS: u32 = 256;
+/// The shared memory's size: the header's page and the submission ring.
+pub const BLOCK_SIZE: u64 = 4096 + @as(u64, BLOCK_SLOTS) * @sizeOf(BlockSqe);
+
+/// What a request asks.
+pub const BLOCK_READ: u8 = 1;
+pub const BLOCK_WRITE: u8 = 2;
+/// A write on the medium when it ends (Force Unit Access).
+pub const BLOCK_WRITE_FUA: u8 = 3;
+/// Everything written before it on the medium when it ends: no pages.
+pub const BLOCK_FLUSH: u8 = 4;
+
+/// How a request ended (`BlockCqe.status`): the block layer's errors.
+pub const BLOCK_OK: u16 = 0;
+pub const BLOCK_OUT_OF_RANGE: u16 = 1;
+pub const BLOCK_IO: u16 = 3;
+pub const BLOCK_READ_ONLY: u16 = 4;
+pub const BLOCK_NO_DEVICE: u16 = 5;
+
+/// A request in the submission ring.
+pub const BlockSqe = extern struct {
+    /// Whose end names it (`BlockCqe.tag`).
+    tag: u32,
+    op: u8,
+    _pad: [3]u8 = @splat(0),
+    /// Blocks, from `lba`.
+    count: u32,
+    /// The bytes of its pages the device moves: `count` blocks.
+    bytes: u32,
+    lba: u64,
+    /// The bus address of its first byte; the rest follow it.
+    iova: u64,
+    _reserved: [4]u64 = @splat(0),
+};
+
+/// A request's end in the completion ring.
+pub const BlockCqe = extern struct {
+    tag: u32,
+    status: u16,
+    _pad: u16 = 0,
+};
+
+comptime {
+    if (@sizeOf(BlockSqe) != 64) @compileError("a submission entry is 64 bytes");
+    if (@sizeOf(BlockCqe) != 8) @compileError("a completion entry is one word");
+}
+
+/// The first page of the shared memory. Each counter has a cache line of
+/// its own.
+pub const BlockHeader = extern struct {
+    /// Requests the kernel has put in (the kernel's).
+    sq_head: u32 align(64),
+    /// Requests the driver has taken (the driver's).
+    sq_tail: u32 align(64),
+    /// Ends the driver has put in (the driver's).
+    cq_head: u32 align(64),
+    /// Ends the kernel has taken in (the kernel's).
+    cq_tail: u32 align(64),
+    cq: [BLOCK_SLOTS]BlockCqe align(64),
+    /// The driver's own counters, written by it only: for the tests, never
+    /// relied on.
+    counters: [BLOCK_COUNTERS]u64 align(64),
+};
+
+pub const BLOCK_COUNTERS = 32;
+
+comptime {
+    if (@sizeOf(BlockHeader) > 4096) @compileError("the block header is one page");
+}
+
+/// Where submission entry `i` is in the shared memory.
+pub fn blockSqe(i: u32) u64 {
+    return 4096 + @as(u64, i % BLOCK_SLOTS) * @sizeOf(BlockSqe);
+}
+
+/// `BLOCK_ATTACH`: what the disk is, in; the shared memory's size and
+/// `mmap` offset, out.
+pub const BlockAttach = extern struct {
+    /// Bytes in a block: a power of two from 512 to 4096.
+    block_size: u32,
+    /// The most blocks one request may have (the device's largest
+    /// transfer, a page at least); the kernel asks for no more, and
+    /// perhaps fewer.
+    max_blocks: u32,
+    /// The disk's blocks.
+    blocks: u64,
+    /// What the disk says it is: printable ASCII, NUL or space after it.
+    model: [40]u8 = @splat(0),
+    size: u64 = 0,
+    offset: u64 = 0,
+};
+
+pub const BLOCK_ATTACH = ioc(R | W, 13, @sizeOf(BlockAttach));
+pub const BLOCK_KICK = ioc(0, 14, 0);
+pub const BLOCK_READY = ioc(0, 15, 0);
+
+/// How many entries a ring's consumer may take, its producer's counter
+/// being `head` and its own `tail`: null when the two cannot be.
+pub fn blockFilled(head: u32, tail: u32) ?u32 {
+    const n = head -% tail;
+    return if (n > BLOCK_SLOTS) null else n;
+}
+
+/// A request's tag: its slot among those the driver may have, and the
+/// slot's generation, which a slot used again changes, so an end of a
+/// request that has ended already is told apart from a new one's.
+pub fn blockTag(slot: u16, generation: u16) u32 {
+    return @as(u32, generation) << 16 | slot;
+}
+
+pub fn blockTagSlot(tag: u32) u16 {
+    return @truncate(tag);
+}
+
+pub fn blockTagGeneration(tag: u32) u16 {
+    return @truncate(tag >> 16);
+}
+
+/// Whether the geometry an attach says is one the kernel takes.
+pub fn blockGeometryValid(a: *const BlockAttach) bool {
+    const bs = a.block_size;
+    return bs >= 512 and bs <= 4096 and bs & (bs - 1) == 0 and a.blocks != 0 and
+        @as(u64, a.max_blocks) * bs >= 4096 and a.blocks <= (@as(u64, 1) << 52) / bs;
+}
+
+/// Whether two attaches say the same disk, its largest transfer too: a
+/// driver started again finds the disk the kernel has, and the requests
+/// made for the last fit it.
+pub fn blockSameDisk(a: *const BlockAttach, b: *const BlockAttach) bool {
+    if (a.block_size != b.block_size or a.blocks != b.blocks or a.max_blocks != b.max_blocks) return false;
+    for (a.model, b.model) |x, y| if (x != y) return false;
+    return true;
 }

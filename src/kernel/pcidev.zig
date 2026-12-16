@@ -34,7 +34,11 @@
 //! shares with the kernel's network stack, mapped through the same
 //! descriptor, whose `read` also ends when there are frames to send. For
 //! a device with input devices (`pcinput.zig`), likewise with the input
-//! layer: a page of events from the driver to the kernel for each.
+//! layer: a page of events from the driver to the kernel for each. For a
+//! disk the kernel made a block device for (`pcblock.zig`), likewise with
+//! the block layer: rings of requests and their ends, whose `read` ends
+//! when there are requests; its requests' pages are mapped in the
+//! device's domain while they are the driver's.
 //!
 //! **Taken back.** The device is stopped (MSI and MSI-X off, memory, I/O
 //! and bus mastering off), its domain taken down (its DMA stopped and
@@ -75,7 +79,10 @@ const uaccess = @import("uaccess.zig");
 const user_memory = @import("user_memory.zig");
 const pcinet = @import("pcinet.zig");
 const pcinput = @import("pcinput.zig");
+const pcblock = @import("pcblock.zig");
 const clock = @import("clock.zig");
+const thread = @import("thread.zig");
+const stats = @import("stats.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 
 const log = std.log.scoped(.pcidev);
@@ -112,9 +119,16 @@ pub const Slot = struct {
     /// Its input devices, when it has those whose driver is a process
     /// (`pcinput.zig`).
     inputs: ?*pcinput.Group = null,
+    /// Its disk, when it is one whose driver is a process (`pcblock.zig`).
+    disk: ?*pcblock.Disk = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
+    }
+
+    /// Its node's minor number, which `open` takes.
+    pub fn minor(s: *const Slot) u32 {
+        return uapi.minorOf(s.dev.bus, s.dev.dev, s.dev.func);
     }
 };
 
@@ -163,10 +177,12 @@ pub const Claim = struct {
     version: u64 = 0,
     faults: uapi.Faults = .{},
     /// For a card's driver (`pcinet.zig`): the memory it shares with the
-    /// kernel, and the times it was told of frames to send since its last
-    /// `read` (under the slot's lock).
+    /// kernel. For a disk's (`pcblock.zig`), likewise.
     net_mem: ?*memfd.Object = null,
-    net_events: u64 = 0,
+    block_mem: ?*memfd.Object = null,
+    /// The times the driver was told of frames to send or requests since
+    /// its last `read` (under the slot's lock).
+    events: u64 = 0,
     /// For an input device's driver (`pcinput.zig`), under the slot's
     /// lock: the page each of its attaches shares with the kernel, by
     /// the attach's number; and when the first interrupt not yet taken
@@ -175,6 +191,18 @@ pub const Claim = struct {
     n_inputs: u32 = 0,
     irq_mono: u64 = 0,
     irq_real: u64 = 0,
+    /// Where the driver's wake-ups go (a disk's bench note,
+    /// `pcblock.zig`), under the slot's lock: when the first interrupt
+    /// not yet read came (`clock.nanos`, 0: none) and when the driver
+    /// last read one; the reads that took one in, the time from it to
+    /// the read, and the part of that the reading thread was ready but
+    /// not running (its `wait_cycles`, as it was at the last read).
+    irq_at: u64 = 0,
+    read_at: u64 = 0,
+    wakes: u64 = 0,
+    wake_ns: u64 = 0,
+    ready_ns: u64 = 0,
+    ready_seen: u64 = 0,
 };
 
 /// What a mapping of the registers holds: the claim, through its node.
@@ -327,11 +355,16 @@ fn stop(c: *Claim) void {
     // memory that is freed below.
     pcinet.detach(c);
     pcinput.detach(c);
+    // A disk's requests the driver had go back to its queue; their pages
+    // stay held by the domain until it is taken down below.
+    pcblock.detach(c);
     msi.disableAll(d);
     pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
     iommu.detach(&c.domain, d);
+    pcblock.released(c);
     for (c.dma[0..c.n_dma]) |m| memfd.release(m.mem);
     if (c.net_mem) |m| memfd.release(m);
+    if (c.block_mem) |m| memfd.release(m);
     for (c.input_mem[0..c.n_inputs]) |m| if (m) |one| memfd.release(one);
 }
 
@@ -399,6 +432,19 @@ pub fn pathOf(ctx: u64) []const u8 {
 pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+    if (offset >= uapi.BLOCK_OFFSET) {
+        // A disk's rings.
+        if (offset != uapi.BLOCK_OFFSET or length > uapi.BLOCK_SIZE) return err(.INVAL);
+        const mem = blk: {
+            const held = c.slot.lock.acquire();
+            defer c.slot.lock.release(held);
+            const m = c.block_mem orelse return err(.INVAL);
+            memfd.retain(m);
+            break :blk m;
+        };
+        defer memfd.release(mem);
+        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+    }
     if (offset >= uapi.NET_OFFSET) {
         const input = offset >= uapi.INPUT_OFFSET;
         // An input device's page: the attach the offset names.
@@ -495,6 +541,9 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.INPUT_ATTACH => pcinput.attach(c, arg),
         uapi.INPUT_KICK => pcinput.kick(c),
         uapi.INPUT_READY => pcinput.setReady(c),
+        uapi.BLOCK_ATTACH => pcblock.attach(c, arg),
+        uapi.BLOCK_KICK => pcblock.kick(c),
+        uapi.BLOCK_READY => pcblock.setReady(c),
         else => err(.NOTTY),
     };
 }
@@ -552,9 +601,7 @@ fn dmaAlloc(c: *Claim, arg: u64) u64 {
         c.dma_bytes += len;
         break :blk at;
     };
-    for (pages, 0..) |phys, i| {
-        iommu.map(&c.domain, iova + i * 4096, phys, true) catch return err(.NOMEM);
-    }
+    iommu.mapPages(&c.domain, iova, pages, true) catch return err(.NOMEM);
     req.iova = iova;
     req.offset = uapi.DMA_OFFSET + iova;
     return if (toUser(arg, req)) 0 else err(.FAULT);
@@ -607,6 +654,7 @@ fn onIrq(frame: *idt.Frame) void {
     defer s.lock.release(held);
     const c = s.claim orelse return;
     c.irqs[vector_entry[frame.vector]] += 1;
+    if (c.irq_at == 0) c.irq_at = clock.nanos();
     // When an input device's events came (`pcinput.zig`).
     if (s.inputs != null and c.irq_mono == 0) {
         c.irq_mono = clock.nanos();
@@ -631,10 +679,11 @@ pub fn takeIrqTime(c: *Claim) ?struct { mono: u64, real: u64 } {
     return .{ .mono = c.irq_mono, .real = c.irq_real };
 }
 
-/// A card's driver is told of frames to send (`pcinet.zig`, under the
-/// slot's lock): its `read` ends, and its pollers are told.
-pub fn netEventLocked(c: *Claim) void {
-    c.net_events += 1;
+/// A driver is told of frames to send (`pcinet.zig`) or of requests
+/// (`pcblock.zig`), under the slot's lock: its `read` ends, and its
+/// pollers are told.
+pub fn eventLocked(c: *Claim) void {
+    c.events += 1;
     changedLocked(c);
 }
 
@@ -666,13 +715,23 @@ pub fn read(c: *Claim, ptr: u64, count: u64, nonblock: bool) u64 {
         const held = s.lock.acquire();
         defer s.lock.release(held);
         if (!c.irq_on) return err(.INVAL);
-        while (pendingLocked(c) == 0 and c.net_events == 0) {
+        while (pendingLocked(c) == 0 and c.events == 0) {
             if (nonblock) return err(.AGAIN);
             if (!io.waitKillable(&c.readers, &s.lock)) return err(.INTR);
         }
         counts = c.irqs;
         c.irqs = @splat(0);
-        c.net_events = 0;
+        c.events = 0;
+        const now = clock.nanos();
+        const waited = thread.current().wait_cycles;
+        if (c.irq_at != 0) {
+            c.wakes += 1;
+            c.wake_ns += now -| c.irq_at;
+            c.ready_ns += stats.toNs(waited -% c.ready_seen);
+            c.irq_at = 0;
+        }
+        c.ready_seen = waited;
+        c.read_at = now;
     }
     if (count < 16) {
         var n: u64 = 0;
@@ -695,7 +754,7 @@ pub fn pendingLocked(c: *const Claim) u64 {
 pub fn readable(c: *Claim) bool {
     const held = c.slot.lock.acquire();
     defer c.slot.lock.release(held);
-    return pendingLocked(c) != 0 or c.net_events != 0;
+    return pendingLocked(c) != 0 or c.events != 0;
 }
 
 pub fn sourceOf(c: *Claim) *readiness.Source {

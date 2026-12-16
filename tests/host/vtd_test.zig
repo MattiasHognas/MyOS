@@ -154,3 +154,68 @@ test "a fault record" {
     try expect(f.write);
     try expect(!v.faultOf(0, (1 << 63) | (1 << 62)).?.write);
 }
+
+test "what the capability registers say of invalidation and large pages" {
+    // QEMU 11.1's: PSI, MAMV 18, 2 MiB pages (SLLPS bit 0), drains both
+    // ways; its extended capability's queued invalidation.
+    const cap: u64 = 2 | (0b0110 << 8) | (1 << 39) | (@as(u64, 18) << 48) | (1 << 34) | (1 << 55) | (1 << 54);
+    const c = v.Cap.of(cap);
+    try expect(c.psi and c.large_2m and c.drain_read and c.drain_write);
+    try expectEqual(@as(u6, 18), c.max_mask);
+    try expectEqual(@as(u64, 0xC0), c.drain());
+    const bare = v.Cap.of(2 | (0b0110 << 8));
+    try expect(!bare.psi and !bare.large_2m and bare.max_mask == 0 and bare.drain() == 0);
+    try expect(v.Ecap.of(1 << 1).queued);
+    try expect(!v.Ecap.of(1 << 6).queued);
+}
+
+test "queued invalidation descriptors, as the specification has them" {
+    // Context cache, global: type 1, granularity 01 (bits 5:4).
+    try expectEqual([2]u64{ 0x11, 0 }, v.qiContextGlobal());
+    // IOTLB, global: type 2, granularity 01, the drains (DR bit 7, DW
+    // bit 6) as given.
+    try expectEqual([2]u64{ 0x12 | 0xC0, 0 }, v.qiIotlbGlobal(0xC0));
+    // Domain-selective: granularity 10, the domain in bits 31:16.
+    try expectEqual([2]u64{ 0x22 | (7 << 16), 0 }, v.qiIotlb(7, null, 0));
+    // Page-selective: granularity 11; the address and its mask (bits
+    // 5:0) in the second word, the hint (bit 6) clear.
+    const psi = v.qiIotlb(7, .{ .base = 0x800_0000, .order = 4 }, 0xC0);
+    try expectEqual(@as(u64, 0x32 | 0xC0 | (7 << 16)), psi[0]);
+    try expectEqual(@as(u64, 0x800_0000 | 4), psi[1]);
+    // Nothing in the bits QEMU (11.1, hw/i386/intel_iommu_internal.h)
+    // holds reserved: the first word's 0xffffffff0000f100, the second's
+    // 0xf80.
+    try expectEqual(@as(u64, 0), psi[0] & 0xffffffff0000f100);
+    try expectEqual(@as(u64, 0), psi[1] & 0xf80);
+    // Invalidation wait: type 5, status write (bit 5), the data in bits
+    // 63:32, the address 4-byte aligned in the second word.
+    const w = v.qiWait(0x1234_5678, 9);
+    try expectEqual(@as(u64, 0x25 | (9 << 32)), w[0]);
+    try expectEqual(@as(u64, 0x1234_5678), w[1]);
+    try expectEqual(@as(u64, 0x1234_5004), v.qiWait(0x1234_5007, 0)[1]);
+    // The queue: one page, 256 descriptors (QS 0, 128-bit).
+    try expectEqual(@as(u64, 0x5000), v.iqaOf(0x5000));
+    try expectEqual(@as(u64, 4096), v.QUEUE_BYTES);
+}
+
+test "register-based IOTLB invalidation, page- and domain-selective" {
+    const b: v.Block = .{ .base = 0x20_0000, .order = 9 };
+    try expectEqual(@as(u64, 0x20_0000 | 9), v.ivaOf(b));
+    // IVT, granularity 11 (bits 61:60), DR and DW, the domain in 47:32.
+    try expectEqual(@as(u64, (1 << 63) | (3 << 60) | (1 << 49) | (1 << 48) | (5 << 32)), v.iotlbRegister(5, b));
+    try expectEqual(@as(u64, (1 << 63) | (2 << 60) | (1 << 49) | (1 << 48) | (5 << 32)), v.iotlbRegister(5, null));
+}
+
+test "the second-level format: present, leaves, hidden" {
+    const F = v.SlFormat;
+    const page = F.page(0x6000, false, 0);
+    try expect(F.present(page) and F.addr(page) == 0x6000);
+    try expectEqual(v.slPage(0x6000, false), page);
+    // A 2 MiB leaf: page size (bit 7).
+    const big = F.page(0x20_0000, true, 1);
+    try expectEqual(@as(u64, 0x20_0000 | 3 | (1 << 7)), big);
+    try expect(F.leaf(big, 1) and !F.leaf(F.table(0x5000, 1), 1));
+    // Hidden: neither read nor write, the address and size kept.
+    const h = F.hidden(big);
+    try expect(!F.present(h) and F.addr(h) == 0x20_0000 and F.leaf(h, 1));
+}

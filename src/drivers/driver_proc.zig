@@ -15,7 +15,9 @@
 //!   own) are called from `wait_while`, the one place a driver waits: it
 //!   reads the descriptor, which says how many interrupts of each entry
 //!   came, and calls the handler of each that had one, then asks the
-//!   driver's check again.
+//!   driver's check again; while a disk has requests its driver
+//!   has not ended, the wait also ends every 10 ms (`BLOCK_TICK_MS`), so
+//!   that the driver can watch their time.
 //!
 //! One device a process, one thread: its locks are nothing, and the one
 //! thread it may start (`thread_spawn`) is the process's own, run by
@@ -30,6 +32,11 @@
 //! page the two share: the events of all of them are put in and told of
 //! together each time the driver comes to wait, and once the probe is
 //! done the kernel is told every device found is there (`INPUT_READY`).
+//! A disk it registers is the kernel's disk for the device, behind the
+//! rings the two share (`pcidev_uapi.zig`, "A disk whose driver is the
+//! process"): each time the driver comes to wait, the ends it put in are
+//! told of in one call, and every request the kernel put in is handed
+//! to the driver's `submit`, for as long as it takes them.
 //! Freestanding: it makes its own system calls and imports nothing but
 //! the two files beside it.
 
@@ -46,6 +53,30 @@ const SYS_NANOSLEEP = 35;
 const SYS_SCHED_YIELD = 24;
 const SYS_EXIT_GROUP = 231;
 const SYS_CLOCK_GETTIME = 228;
+const SYS_PPOLL = 271;
+
+const PollFd = extern struct { fd: i32, events: i16, revents: i16 = 0 };
+const POLLIN: i16 = 1;
+
+/// How often the wait ends while a disk has requests in flight.
+pub const BLOCK_TICK_MS = 10;
+/// How long the driver looks again and again before it waits, while a
+/// disk has requests in flight (`pollBlock`): about a cold read's time
+/// under QEMU, so that its end is taken as it comes, without the
+/// interrupt's wake-up.
+pub const BLOCK_POLL_NS = 100 * 1000;
+/// A `sched_yield` that took longer than this gave the CPU to another
+/// thread that was ready: the look ends there, and the driver waits for
+/// its interrupt (Linux's polling stops at `need_resched` so).
+const YIELD_RAN_NS = 5 * 1000;
+
+/// Whether the driver looks before it waits (`pollBlock`): its program
+/// may say not, for the tests of its interrupt.
+pub var block_look: *const fn () bool = &alwaysLook;
+
+fn alwaysLook() bool {
+    return true;
+}
 
 fn syscall6(n: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) u64 {
     return asm volatile ("syscall"
@@ -149,6 +180,10 @@ pub const api: driver.Api = .{
     .input_register = &inputRegister,
     .input_report = &inputReport,
     .clock_ns = &clockNs,
+    .block_register = &blockRegister,
+    .block_complete = &blockComplete,
+    .block_ready = &blockReady,
+    .block_counters = &blockCounters,
 };
 
 fn pciBar(_: driver.Device, idx: u8) callconv(.c) u64 {
@@ -232,7 +267,19 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
         // send handed to it, before it waits.
         netService();
         tellInput();
+        blockService();
         if (check(arg)) return;
+        // While the disk has requests the driver has not ended, the wait
+        // ends at least every `BLOCK_TICK_MS`, so that the driver's check
+        // can watch their time (a command its device never ends); and
+        // before it, the driver looks for a while (`pollBlock`).
+        if (block != null and block_stats.requests != block_stats.ends) {
+            if (block_look() and pollBlock(check, arg)) return;
+            var pfd = [1]PollFd{.{ .fd = @intCast(fd), .events = POLLIN }};
+            const ts = [2]u64{ 0, BLOCK_TICK_MS * 1_000_000 };
+            const n = syscall6(SYS_PPOLL, @intFromPtr(&pfd), 1, @intFromPtr(&ts), 0, 8, 0);
+            if (n == 0) continue; // the tick: the check again
+        }
         // Each entry's interrupts since the last read.
         var counts: [uapi.IRQ_ENTRIES]u64 = @splat(0);
         const r = syscall6(SYS_READ, fd, @intFromPtr(&counts), @sizeOf(@TypeOf(counts)), 0, 0, 0);
@@ -246,9 +293,36 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
     }
 }
 
+/// Looks again and again, for up to `BLOCK_POLL_NS`, at what the kernel
+/// put in and what the device ended (the driver's check, which takes its
+/// completions): true as soon as the check says something ended, false
+/// when the time is up, or as soon as another thread wanted the CPU: it
+/// is given to any that is ready between looks (`sched_yield`), and the
+/// look ends when one ran, so a busy machine loses nothing to it. NAPI's
+/// way: while requests come and go, their ends are taken without an
+/// interrupt's wake-up each.
+fn pollBlock(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque) bool {
+    const start = clockNs();
+    const c = blockCounters(null).?;
+    defer c.poll_ns += clockNs() -| start;
+    while (block_stats.requests != block_stats.ends) {
+        blockService();
+        if (check(arg)) {
+            c.poll_found += 1;
+            return true;
+        }
+        const before = clockNs();
+        if (before -| start > BLOCK_POLL_NS) return false;
+        _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+        if (clockNs() -| before > YIELD_RAN_NS) return false;
+    }
+    return false;
+}
+
 fn threadYield() callconv(.c) void {
     netService();
     tellInput();
+    blockService();
     _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 }
 
@@ -552,4 +626,116 @@ pub fn onPanic(msg: []const u8, _: ?usize) noreturn {
     buf[len] = 0;
     api.log(.err, buf[0..len :0]);
     exit(2);
+}
+
+// A disk: the kernel's block device, the driver behind its rings.
+
+/// The shared memory (null: no disk registered), and the driver's
+/// function each request is handed to.
+var block: ?[*]u8 = null;
+var block_submit: ?*const fn (req: *const driver.BlockRequest) callconv(.c) bool = null;
+/// Ends put in and not yet told of (`BLOCK_KICK`).
+var block_untold: u32 = 0;
+
+/// What the disk did, counted from its start.
+pub var block_stats: struct {
+    /// Requests handed to the driver, ends put in, `BLOCK_KICK`s, and
+    /// those the kernel refused (an end it found wrong).
+    requests: u64 = 0,
+    ends: u64 = 0,
+    kicks: u64 = 0,
+    refused_kicks: u64 = 0,
+} = .{};
+
+/// The disk's shared header, for a test that writes what a driver must not.
+pub fn blockHeader() *uapi.BlockHeader {
+    return @ptrCast(@alignCast(block.?));
+}
+
+fn blockRegister(desc: *const driver.BlockDescription, submit: *const fn (req: *const driver.BlockRequest) callconv(.c) bool) callconv(.c) ?*anyopaque {
+    if (block != null) return null; // one disk
+    var req: uapi.BlockAttach = .{ .block_size = desc.block_size, .max_blocks = desc.max_blocks, .blocks = desc.blocks, .model = desc.model };
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.BLOCK_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
+    const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared
+    if (failed(at)) return null;
+    block = @ptrFromInt(at);
+    block_submit = submit;
+    return @ptrCast(&block);
+}
+
+/// A request's end put in the ring: told of the next time the driver
+/// waits. The ring holds as many ends as the driver can have requests,
+/// so it is never full while the kernel takes them in.
+fn blockComplete(_: ?*anyopaque, tag: u32, status: u16) callconv(.c) void {
+    if (block == null) return;
+    const h = blockHeader();
+    const head = @atomicLoad(u32, &h.cq_head, .monotonic);
+    if ((uapi.blockFilled(head, @atomicLoad(u32, &h.cq_tail, .acquire)) orelse uapi.BLOCK_SLOTS) >= uapi.BLOCK_SLOTS) _ = tellEnded();
+    const slot: *u64 = @ptrCast(&h.cq[head % uapi.BLOCK_SLOTS]);
+    @atomicStore(u64, slot, @as(u64, status) << 32 | tag, .monotonic);
+    @atomicStore(u32, &h.cq_head, head +% 1, .release);
+    block_untold += 1;
+    block_stats.ends += 1;
+}
+
+/// The ends put in told of, in one call: the kernel's answer (0, or
+/// `EINVAL` when it found one wrong).
+pub fn tellEnded() u64 {
+    if (block_untold == 0) return 0;
+    block_untold = 0;
+    block_stats.kicks += 1;
+    const r = syscall6(SYS_IOCTL, fd, uapi.BLOCK_KICK, 0, 0, 0, 0);
+    if (failed(r)) block_stats.refused_kicks += 1;
+    return r;
+}
+
+fn blockReady(_: ?*anyopaque) callconv(.c) void {
+    if (block == null) return;
+    _ = syscall6(SYS_IOCTL, fd, uapi.BLOCK_READY, 0, 0, 0, 0);
+}
+
+/// The counters in the header the kernel reads (`uapi.BlockHeader.counters`).
+fn blockCounters(_: ?*anyopaque) callconv(.c) ?*driver.BlockCounters {
+    if (block == null) return null;
+    return @ptrCast(&blockHeader().counters);
+}
+
+comptime {
+    if (@sizeOf(driver.BlockCounters) > uapi.BLOCK_COUNTERS * 8) @compileError("the disk's counters fit their place in the header");
+}
+
+/// Before the driver waits: its ends told of, and every request the
+/// kernel put in handed to it while it takes them.
+fn blockService() void {
+    const base = block orelse return;
+    _ = tellEnded();
+    const h = blockHeader();
+    var tail = @atomicLoad(u32, &h.sq_tail, .monotonic);
+    while (true) {
+        const head = @atomicLoad(u32, &h.sq_head, .acquire);
+        if (head == tail) {
+            // Empty as far as it was seen: the counter written, then read
+            // again (the kernel tells only when it finds the ring emptied).
+            @atomicStore(u32, &h.sq_tail, tail, .seq_cst);
+            asm volatile ("mfence" ::: .{ .memory = true });
+            if (@atomicLoad(u32, &h.sq_head, .seq_cst) == tail) return;
+            continue;
+        }
+        if (uapi.blockFilled(head, tail) == null) {
+            // A counter that cannot be: start from what the kernel wrote.
+            tail = head;
+            continue;
+        }
+        const e: *const uapi.BlockSqe = @ptrCast(@alignCast(base + uapi.blockSqe(tail)));
+        const req: driver.BlockRequest = .{ .tag = e.tag, .op = @fromBackingInt(@intCast(e.op)), .count = e.count, .bytes = e.bytes, .lba = e.lba, .iova = e.iova };
+        if (!block_submit.?(&req)) {
+            // No room in the driver now: what it took given back, the
+            // rest handed to it the next time it waits.
+            @atomicStore(u32, &h.sq_tail, tail, .release);
+            return;
+        }
+        block_stats.requests += 1;
+        tail +%= 1;
+        @atomicStore(u32, &h.sq_tail, tail, .release);
+    }
 }

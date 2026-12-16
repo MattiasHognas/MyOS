@@ -195,7 +195,7 @@ fn sendFrame(c: *Card, frame: []const u8) netdev.SendError!void {
     asm volatile ("mfence" ::: .{ .memory = true });
     if (uapi.netMustTell(head, @atomicLoad(u32, &h.tx_tail, .seq_cst))) {
         count(&c.stats.tx_told);
-        pcidev.netEventLocked(claim);
+        pcidev.eventLocked(claim);
     }
 }
 

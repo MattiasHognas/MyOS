@@ -5,8 +5,14 @@
 //! from its fault recording registers in its interrupt.
 //!
 //! The tables are the legacy mode's (a root table, a context table per
-//! bus, page tables of four levels or three), invalidated through the
-//! registers, never a queue. The encodings are in `vtd_core.zig`.
+//! bus, page tables of four levels or three, `iommu_table.zig`, with 2
+//! MiB leaves where the unit has them). Caches are invalidated through
+//! the invalidation queue where the unit has one (every unit since the
+//! first with interrupt remapping): the descriptors of one change and
+//! an invalidation wait after them, the queue's tail written once, the
+//! wait's status word in memory spun on; else through the registers,
+//! each invalidation waited for there. The encodings are in
+//! `vtd_core.zig`.
 
 const std = @import("std");
 
@@ -14,6 +20,9 @@ const iommu = @import("iommu.zig");
 const Domain = iommu.Domain;
 const Error = iommu.Error;
 const vtd = @import("vtd_core.zig");
+const iova_ = @import("iova.zig");
+const io_table = @import("iommu_table.zig");
+const Pt = io_table.Table(vtd.SlFormat, iommu.KernelMem);
 const pci = @import("pci.zig");
 const acpi = @import("../firmware/acpi.zig");
 const vmm = @import("../arch/x86_64/vmm.zig");
@@ -38,6 +47,15 @@ const Hw = struct {
     /// The domain ids given out: 1 is the devices passed through, a
     /// device handed to a process takes the lowest free above it.
     dids: [4]u64 = .{ 0b11, 0, 0, 0 },
+    /// The invalidation queue (physical; 0: invalidated through the
+    /// registers), where the next descriptor goes, and the page whose
+    /// first word an invalidation wait writes, with the number it wrote
+    /// last. Every use of the queue ends with a wait, under the lock, so
+    /// the queue is empty whenever the lock is free.
+    queue: u64 = 0,
+    queue_tail: u64 = 0,
+    status: u64 = 0,
+    seq: u32 = 0,
 };
 
 var units: [MAX_UNITS]vtd.Unit = undefined;
@@ -74,9 +92,14 @@ pub fn init() bool {
         units[i] = u;
         hw[i] = .{ .regs = regs, .cap = cap, .ecap = ecap, .levels = levels };
         n_units += 1;
-        log.info("VT-d at 0x{x}: {d}-bit bus addresses, {d} domains{s}{s}", .{
-            u.base,                                          @as(u32, 12) + 9 * @as(u32, levels),                           cap.domains,
-            if (ecap.pass_through) ", pass-through" else "", if (ecap.interrupt_remapping) ", interrupt remapping" else "",
+        log.info("VT-d at 0x{x}: {d}-bit bus addresses, {d} domains{s}{s}{s}{s}", .{
+            u.base,
+            @as(u32, 12) + 9 * @as(u32, levels),
+            cap.domains,
+            if (ecap.pass_through) ", pass-through" else "",
+            if (ecap.interrupt_remapping) ", interrupt remapping" else "",
+            if (ecap.queued) ", queued invalidation" else "",
+            if (cap.large_2m) ", 2 MiB pages" else "",
         });
     }
     return n_units != 0;
@@ -121,33 +144,82 @@ pub fn attach(d: pci.Device) Error!Domain {
     return .{ .unit = @intCast(i), .did = did, .table = table, .levels = h.levels };
 }
 
-/// A page mapped in the domain (`iommu.map`).
-pub fn map(dom: *const Domain, iova: u64, phys: u64, write: bool) Error!void {
-    if (iova >= vtd.slLimit(dom.levels) or iova % vtd.PAGE != 0) return error.Range;
+/// Pages mapped in the domain (`iommu.mapPages`); `done` says how many
+/// were mapped (those mapped before an error are unmapped again, and
+/// let go of).
+pub fn mapPages(dom: *const Domain, at: u64, pages: []const u64, write: bool, tell: bool, done: *usize) Error!void {
+    done.* = 0;
+    const end = at + pages.len * vtd.PAGE;
+    if (at % vtd.PAGE != 0 or end > vtd.slLimit(dom.levels) or end < at) return error.Range;
+    if (pages.len == 0) return;
     const held = lock.acquire();
     defer lock.release(held);
-    var table = dom.table;
-    var level: u3 = dom.levels - 1;
-    while (level > 0) : (level -= 1) {
-        const t = entries(table);
-        const e = &t[vtd.slIndex(iova, level)];
-        if (e.* & (vtd.SL_READ | vtd.SL_WRITE) == 0) {
-            const next = pmm.allocZeroed() orelse return error.OutOfMemory;
-            e.* = vtd.slTable(next);
-            flush(e);
-        }
-        table = e.* & vtd.SL_ADDR;
+    const h = &hw[dom.unit];
+    var dropped: io_table.Dropped = .{};
+    const result = Pt.map(dom.table, dom.levels, at, pages, write, h.cap.large_2m, done, &dropped);
+    // A table of pages a 2 MiB leaf took the place of is freed once the
+    // unit was told to forget the range; in caching mode every mapping
+    // is told, as the unit may hold the entries as they were, not
+    // present.
+    if (dropped.n != 0 or (tell and h.cap.caching_mode and done.* != 0)) {
+        invalidateRange(h, dom.did, iova_.cover(at, end));
+        for (dropped.tables[0..dropped.n]) |t| pmm.free(t);
     }
-    const leaf = &entries(table)[vtd.slIndex(iova, 0)];
-    if (leaf.* != 0) return error.Busy;
-    leaf.* = vtd.slPage(phys, write);
-    flush(leaf);
-    // (A unit in caching mode may hold the entry as it was, not present.)
-    if (hw[dom.unit].cap.caching_mode) invalidateAll(&hw[dom.unit]);
+    result catch |e| {
+        if (done.* != 0) unmapLocked(h, dom, &.{.{ .iova = at, .pages = done.* }});
+        return e;
+    };
+}
+
+/// The level of the leaf mapping `at` (`iommu.leafLevel`).
+pub fn leafLevel(dom: *const Domain, at: u64) ?u3 {
+    if (at >= vtd.slLimit(dom.levels)) return null;
+    const held = lock.acquire();
+    defer lock.release(held);
+    return Pt.leafLevel(dom.table, dom.levels, at);
+}
+
+/// Whether the unit of `dom` may hold entries that were not present
+/// (`iommu.cachesNotPresent`).
+pub fn cachesNotPresent(dom: *const Domain) bool {
+    return hw[dom.unit].cap.caching_mode;
+}
+
+/// The unit told to forget what it holds of `block` of the domain, waited
+/// for (`iommu.tellMapped`).
+pub fn tellMapped(dom: *const Domain, block: iova_.Block) void {
+    if (block.base >= vtd.slLimit(dom.levels)) return;
+    const held = lock.acquire();
+    defer lock.release(held);
+    invalidateRange(&hw[dom.unit], dom.did, block);
+}
+
+/// Pages unmapped (`iommu.unmapPages`).
+pub fn unmapPages(dom: *const Domain, ranges: []const iova_.Range) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    unmapLocked(&hw[dom.unit], dom, ranges);
+}
+
+fn unmapLocked(h: *Hw, dom: *const Domain, ranges: []const iova_.Range) void {
+    const limit = vtd.slLimit(dom.levels);
+    var any = false;
+    for (ranges) |r| {
+        if (r.iova % vtd.PAGE != 0 or r.end() > limit or r.pages == 0) continue;
+        Pt.hide(dom.table, dom.levels, r.iova, r.end());
+        any = true;
+    }
+    if (!any) return;
+    invalidateRange(h, dom.did, iova_.coverAll(ranges));
+    for (ranges) |r| {
+        if (r.iova % vtd.PAGE != 0 or r.end() > limit or r.pages == 0) continue;
+        Pt.clear(dom.table, dom.levels, r.iova, r.end());
+    }
 }
 
 /// The device's domain taken down (`iommu.detach`): its context entry
-/// cleared, so that every DMA it makes is stopped and recorded.
+/// cleared, so that every DMA it makes is stopped and recorded; then its
+/// tables freed and every page still mapped let go of.
 pub fn detach(dom: *const Domain, d: pci.Device) void {
     const held = lock.acquire();
     defer lock.release(held);
@@ -159,17 +231,8 @@ pub fn detach(dom: *const Domain, d: pci.Device) void {
         flush(&slot[0]);
     }
     invalidateAll(h);
-    freeTable(dom.table, dom.levels - 1);
+    Pt.free(dom.table, dom.levels - 1);
     giveDid(h, dom.did);
-}
-
-fn freeTable(table: u64, level: u3) void {
-    if (level > 0) {
-        for (entries(table)) |e| {
-            if (e & (vtd.SL_READ | vtd.SL_WRITE) != 0) freeTable(e & vtd.SL_ADDR, level - 1);
-        }
-    }
-    pmm.free(table);
 }
 
 fn entries(table: u64) *[512]u64 {
@@ -246,6 +309,7 @@ fn enable(i: usize) Error!void {
     }
     write64(h.regs, vtd.REG_RTADDR, h.root);
     command(h, vtd.GCMD_SRTP, 1 << 30);
+    if (h.ecap.queued) startQueue(h);
     invalidateAll(h);
     command(h, vtd.GCMD_TE, vtd.GCMD_TE);
     log.info("translation on: devices handed to processes in domains of their own, the others passed through", .{});
@@ -265,13 +329,84 @@ fn command(h: *Hw, bit: u32, status: u32) void {
     }
 }
 
+/// The invalidation queue turned on (left as it is, through the
+/// registers, if its pages cannot be had): from then on every
+/// invalidation goes through it, the registers' are not used.
+fn startQueue(h: *Hw) void {
+    const queue = pmm.allocZeroed() orelse return;
+    const status = pmm.allocZeroed() orelse {
+        pmm.free(queue);
+        return;
+    };
+    // One the firmware left on is turned off first: its tail is reset.
+    if (read32(h.regs, vtd.REG_GSTS) & vtd.GSTS_QIES != 0) {
+        write32(h.regs, vtd.REG_GCMD, vtd.gcmdWith(read32(h.regs, vtd.REG_GSTS), 0) & ~vtd.GCMD_QIE);
+        var spins: usize = 0;
+        while (read32(h.regs, vtd.REG_GSTS) & vtd.GSTS_QIES != 0 and spins < 10_000_000) : (spins += 1) std.atomic.spinLoopHint();
+    }
+    write64(h.regs, vtd.REG_IQT, 0);
+    write64(h.regs, vtd.REG_IQA, vtd.iqaOf(queue));
+    command(h, vtd.GCMD_QIE, vtd.GSTS_QIES);
+    if (read32(h.regs, vtd.REG_GSTS) & vtd.GSTS_QIES == 0) {
+        pmm.free(queue);
+        pmm.free(status);
+        return;
+    }
+    h.queue = queue;
+    h.queue_tail = 0;
+    h.status = status;
+}
+
+/// Descriptors put in the queue, an invalidation wait after them, the
+/// tail written once, and the wait's word spun on: when this returns
+/// the unit has done them all. Under the lock.
+fn submit(h: *Hw, descs: []const [2]u64) void {
+    std.debug.assert(descs.len + 1 < vtd.QUEUE_ENTRIES);
+    const ring = entries(h.queue);
+    h.seq +%= 1;
+    const word: *volatile u32 = @ptrCast(@alignCast(pmm.physToVirt(h.status)));
+    for (descs) |d| put(h, ring, d);
+    put(h, ring, vtd.qiWait(h.status, h.seq));
+    write64(h.regs, vtd.REG_IQT, h.queue_tail);
+    var spins: usize = 0;
+    while (word.* != h.seq) : (spins += 1) {
+        if (spins > 10_000_000 or read32(h.regs, vtd.REG_FSTS) & vtd.FSTS_IQE != 0) {
+            log.err("an invalidation did not end (queue head 0x{x}, fault status 0x{x})", .{ read64(h.regs, vtd.REG_IQH), read32(h.regs, vtd.REG_FSTS) });
+            return;
+        }
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn put(h: *Hw, ring: *[512]u64, d: [2]u64) void {
+    const at: usize = @intCast(h.queue_tail / 8);
+    ring[at] = d[0];
+    ring[at + 1] = d[1];
+    h.queue_tail = (h.queue_tail + 16) % vtd.QUEUE_BYTES;
+}
+
 /// Every cached context entry and translation of the unit thrown away,
 /// waited for.
 fn invalidateAll(h: *Hw) void {
+    if (h.queue != 0) return submit(h, &.{ vtd.qiContextGlobal(), vtd.qiIotlbGlobal(h.cap.drain()) });
     write64(h.regs, vtd.REG_CCMD, vtd.CCMD_GLOBAL);
     waitClear(h.regs, vtd.REG_CCMD, vtd.CCMD_ICC);
     const iotlb = h.ecap.iotlb_offset + 8;
     write64(h.regs, iotlb, vtd.IOTLB_GLOBAL);
+    waitClear(h.regs, iotlb, vtd.IOTLB_IVT);
+}
+
+/// Domain `did`'s translations of the pages of `block` thrown away (the
+/// cached table entries above them too), waited for: page-selective with
+/// the block's order as the address mask, or all of the domain's where
+/// the unit has no such invalidation or the block is larger than its
+/// mask goes.
+fn invalidateRange(h: *Hw, did: u16, block: iova_.Block) void {
+    const b: ?vtd.Block = if (h.cap.psi and block.order <= h.cap.max_mask) .{ .base = block.base, .order = block.order } else null;
+    if (h.queue != 0) return submit(h, &.{vtd.qiIotlb(did, b, h.cap.drain())});
+    const iotlb = h.ecap.iotlb_offset + 8;
+    if (b) |one| write64(h.regs, h.ecap.iotlb_offset, vtd.ivaOf(one));
+    write64(h.regs, iotlb, vtd.iotlbRegister(did, b));
     waitClear(h.regs, iotlb, vtd.IOTLB_IVT);
 }
 

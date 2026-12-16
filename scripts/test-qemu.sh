@@ -35,6 +35,12 @@
 #          3: its interrupt, its DMA, DMA outside its memory stopped by
 #          the IOMMU, the driver killed and the device taken back
 #   userdriver_amd  the same behind AMD's IOMMU (as `e1000e_amd`)
+#   nvme_proc  a second NVMe controller, with a copy of the test disk,
+#          driven by a process (/test/nvmedrv, behind VT-d) while the
+#          kernel's driver keeps the first: its reads, writes and
+#          flushes, faults the test kernel asks of it, 256 large requests
+#          at once, a myfs volume written while the driver is killed
+#          (checked by fsck-myfs after), a controller given up on
 #   virtio_gpu  a virtio-gpu of two outputs beside the VGA the console
 #          is on: /test/drm_virtio sets modes and flips on its card,
 #          then the host turns the second output on and resizes the
@@ -1829,7 +1835,7 @@ boot_scenario() {
             iommu_device=(-device intel-iommu,intremap=on)
             scenario_args+=(-device edu
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
-            boot userdriver
+            boot userdriver "${MYOS_USERDRIVER_CPU:-max}"
             ;;
         # The same behind AMD's IOMMU (as in `e1000e_amd`). The kernel is
         # told it is QEMU's (`opt/myos/qemu-amd-iommu`), whose faults
@@ -1839,7 +1845,22 @@ boot_scenario() {
             scenario_args+=(-device edu
                 -fw_cfg "name=opt/myos/qemu-amd-iommu,string=1"
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
-            boot userdriver_amd max 1 userdriver
+            boot userdriver_amd "${MYOS_USERDRIVER_CPU:-max}" 1 userdriver
+            ;;
+        # A second NVMe controller, with a copy of the test disk, whose
+        # driver is a process (/test/nvmedrv, behind VT-d), while the
+        # kernel's own driver keeps the first: the cases of that disk
+        # alone.
+        nvme_proc)
+            mkdir -p "$out/nvme_proc"
+            rm -f "$out/nvme_proc/second.img"
+            cp --sparse=always "$test_disk" "$out/nvme_proc/second.img"
+            machine_opts="kernel-irqchip=split"
+            iommu_device=(-device intel-iommu,intremap=on)
+            scenario_args+=(-drive "file=$out/nvme_proc/second.img,if=none,id=second,format=raw"
+                -device nvme,serial=myos-proc,drive=second
+                -fw_cfg "name=opt/myos/cases,string=NVMe driver process")
+            boot nvme_proc "${MYOS_NVME_PROC_CPU:-max}" "${MYOS_NVME_PROC_CPUS:-2}"
             ;;
         # A virtio-gpu of two outputs beside the VGA the console is on,
         # each output with a VNC server of its own on a socket (only
@@ -2362,10 +2383,30 @@ run_scenario() {
             fi
             expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] taken back$'
             expect_line '^MYOS_TEST_PASS$'
-            expect_line '^MYOS_TEST_SUMMARY passed=2 failed=0$'
+            expect_line '^MYOS_TEST_SUMMARY passed=4 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             if grep -q '  skipped: no edu device' "$log"; then fail "the edu device was not offered"; fi
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            ;;
+        nvme_proc)
+            # The second controller left by the kernel's driver and
+            # offered, its driver started and serving it as nvme1n1; its
+            # cases; the myfs volume on it, written while the driver was
+            # killed, checked by fsck-myfs.
+            expect_status 1
+            expect_iommu
+            expect_line 'a second NVMe controller .*: left to a driver process, this one has one$'
+            expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(1b36:0010\) can be handed to a process$'
+            expect_line '^MYOS_NVME_PUMP_MAX_NS [0-9]+$'
+            expect_line '^  [0-9]+ files written while the driver was killed 10 times$'
+            expect_line '^MYOS_TEST_PASS$'
+            expect_line '^MYOS_TEST_SUMMARY passed=12 failed=0$'
+            if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
+            if grep -q '  skipped: no NVMe disk whose driver is a process' "$log"; then fail "the second NVMe controller had no driver process"; fi
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            if ! fsck_myfs "$out/nvme_proc/second.img" "$out/nvme_proc/fsck-second.txt"; then
+                fail "fsck-myfs finds the second disk's volume wrong: $(head -5 "$out/nvme_proc/fsck-second.txt" | tr '\n' ' ')"
+            fi
             ;;
         virtio_gpu)
             # The virtio-gpu case alone: the card, its two outputs, the
@@ -2958,7 +2999,7 @@ run_scenario() {
             expect_line '^MyOS runs from memory: nothing written here is kept when the machine stops\. `myos-install` installs MyOS onto a disk\.$'
             expect_line '^userland: MyOS runs from memory here \(no state volume is laid over the root\), so Debian.s tree could not be kept: nothing was done\.'
             expect_line '^userland status 1$'
-            expect_line 'a second NVMe controller .*: not used, the driver has one$'
+            expect_line 'a second NVMe controller .*: left to a driver process, this one has one$'
             expect_line '^  nvme0n1  4 GiB  QEMU NVMe Ctrl$'
             expect_line 'myos-install: nvme9n1: no such disk$' # after the question
             expect_line 'Stopped: nothing was written\.$'
@@ -4057,7 +4098,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e e1000e_amd usb input userdriver userdriver_amd virtio_gpu virgl panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio desktop_virgl install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e e1000e_amd usb input userdriver userdriver_amd nvme_proc virtio_gpu virgl panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio desktop_virgl install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

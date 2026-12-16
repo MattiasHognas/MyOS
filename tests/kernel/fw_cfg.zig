@@ -38,10 +38,18 @@ pub fn present() bool {
     return std.mem.eql(u8, &sig, "QEMU");
 }
 
+/// One reader of the device at a time: its selector and data port are one
+/// stream, and threads read it at once (a disk's attach, `blockZeroCopy`, and
+/// the scenario's pick). Spun on: a read is short, and comes from
+/// anywhere a thread runs.
+var busy: std.atomic.Value(bool) = .init(false);
+
 /// Read the fw_cfg file `name` (e.g. "opt/myos/scenario") into `buf`.
 /// Returns the bytes read (at most `buf.len`), or null if there is no fw_cfg
 /// device or no such file.
 pub fn readFile(name: []const u8, buf: []u8) ?[]u8 {
+    while (busy.swap(true, .acquire)) std.atomic.spinLoopHint();
+    defer busy.store(false, .release);
     if (!present()) return null;
     select(KEY_FILE_DIR);
     const count = readBe(u32);

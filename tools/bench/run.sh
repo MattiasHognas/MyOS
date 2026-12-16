@@ -10,6 +10,15 @@
 # BENCH_NIC=e1000e gives MyOS the e1000e instead of virtio-net, for the
 # benchmarks through the card (`tcp_rx_host`, `udp_rtt_host`).
 #
+# BENCH_NVME=process has MyOS's test kernel leave the disk to the NVMe
+# driver that runs as a process (`drivers/nvme_driver.zig`, behind the
+# IOMMU), not its own, so that the same disk is measured through either
+# (its notes, `bench,note,nvme0n1`, say where a request's time went).
+# With BENCH_BLOCK_ZERO_COPY=1 too, the disk maps every request's pages
+# for the device, its small ones too, instead of copying those through a
+# pool of its own (`kernel/pcblock.zig`, `poolWanted`), to measure the one
+# against the other.
+#
 # --only runs the benchmarks whose name contains NAME (to profile one
 # alone: MyOS's kernel then samples where its time goes, in
 # zig-out/bench/myos-profile.txt); --myos-only leaves Linux out.
@@ -346,11 +355,14 @@ run_myos() { # $1: the output file
                 -fw_cfg "name=opt/myos/tcp_echo_port,string=$echo_port")
         fi
     fi
+    local disk_driver=()
+    [[ "${BENCH_NVME:-}" == process ]] && disk_driver=(-fw_cfg name=opt/myos/nvme_process,string=1)
+    [[ "${BENCH_BLOCK_ZERO_COPY:-}" == 1 ]] && disk_driver+=(-fw_cfg name=opt/myos/block_zero_copy,string=1)
     start_qemu "$1" "${myos_iommu[@]}" \
         -cdrom zig-out/test/os.iso -boot d \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -fw_cfg name=opt/myos/scenario,string="bench${only:+:$only}" \
-        "${net[@]}"
+        "${net[@]}" "${disk_driver[@]}"
     if [[ -n "$peer_pid" ]]; then
         kill "$peer_pid" 2>/dev/null || true
         wait "$peer_pid" 2>/dev/null || true

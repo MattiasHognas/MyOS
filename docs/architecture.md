@@ -750,6 +750,80 @@ without a driver and says to enable the IOMMU in the firmware. The PS/2
 keyboard and mouse stay in the kernel
 ([why](decisions.md#the-ps2-keyboard-and-mouse-stay-in-the-kernel)).
 
+The IOMMU also maps pages for one request at a time, for a device
+whose driver is a process to reach the kernel's own pages without a
+copy (what a disk's driver in a process is to be given: the page
+cache's pages of each read or write). `iommu.mapPages` maps any pages
+at bus addresses the caller chose, the device's access read-only or
+read-write, as 2 MiB leaves where the pages are one aligned run;
+`iommu.unmapPages` takes down a batch of such mappings with one range
+invalidation of the IOTLB (VT-d's page-selective one with its address
+mask, AMD-Vi's INVALIDATE_IOMMU_PAGES with its size bit) and waits for
+it, so that once it returns the device can no longer reach the pages.
+A `Window` gives out the bus addresses, naturally aligned blocks from
+a bitmap (`src/drivers/iova.zig`); the page tables of both IOMMUs are
+one walker over their two entry formats (`src/drivers/iommu_table.zig`).
+A page is held (`pmm.share`) from its mapping until the invalidation
+that unmaps it has ended, so one its owner lets go of meanwhile is
+freed only then; a domain taken down lets go of every page still
+mapped in it. VT-d's invalidations go through its invalidation queue
+(the descriptors and an invalidation wait, the queue's tail written
+once), AMD-Vi's through its command buffer the same way (the commands
+and a COMPLETION_WAIT, its tail written once): under QEMU each costs
+one exit, whatever its size. A unit that says it may hold entries that
+were not present (VT-d's caching mode, which QEMU's `intel-iommu` says
+only with `caching-mode=on`; AMD-Vi's NpCache, which QEMU's says) is
+told of new mappings too: `iommu.mapPagesUntold` leaves that to the
+caller, which tells it of a whole batch with one invalidation
+(`iommu.tellMapped`).
+
+A disk whose driver is a process is the kernel's block device
+(`src/kernel/pcblock.zig`), made for its device by whoever starts the
+driver and registered at the driver's first attach, with what the
+driver says the disk is (block size and count, largest transfer,
+model); a later attach that says another disk is refused. Its requests
+go to the driver through two rings in memory the two share: a
+submission ring of 64-byte entries (op, first block, count, tag, the
+bus address of its pages), the kernel the producer, and a completion
+ring of tags and statuses, the driver the producer; up to 256 requests
+are the driver's at once, each in a slot of the kernel's whose tag
+carries the slot's generation (`src/kernel/pcblock_core.zig`). A small
+request (as many pages as are copied in the time an IOMMU invalidation
+takes, timed at each attach) is copied through a pool of 2 MiB of the
+disk's own, mapped once in each driver's domain, so the IOMMU is not
+told of it at all. A larger one is not copied: its pages, the page
+cache's own, are mapped in the device's domain as it is put in the
+ring, one run of bus addresses from the window's (writable by the
+device only for a read), the batch
+told to the IOMMU once; a buffer that shares its pages with other data
+goes through pages of the disk's own instead. A request is at most 512
+KiB (128 pages), the page cache's largest write-back. The driver's
+`read` ends when a request goes into a ring it had emptied; it tells of
+its ends with one call for a batch, in which the kernel checks each
+tag; then every one of the batch's pages is unmapped with one waited
+invalidation, and only then are they ended: on the driver's thread when
+it has no other request, else by a thread of the kernel's, so that the
+driver goes on with its device meanwhile, and the ends that come while
+an invalidation is under way are ended together under the next. When
+the driver ends, the requests it had go back to the head of the queue
+in order for its next run, once its device's domain is taken down;
+with no driver a request waits up to 30 s and ends with `NoDevice`,
+and a driver that holds one longer than 30 s is killed and started
+again
+([why](decisions.md#a-disks-driver-is-a-process-the-block-layer-across-shared-rings-the-page-caches-pages-mapped-per-request)).
+It is tested with `/test/blockdrv`, a driver without a disk that keeps
+its blocks in a file and moves them through QEMU's `edu` device, and
+is the disk of the NVMe driver that runs as a process
+(`src/drivers/nvme_driver.zig`, `/usr/lib/myos/drivers/nvme`): one
+thread, up to four queue pairs of 64 entries, chosen by room, a
+request's run of bus addresses in one SGL descriptor where the
+controller takes them (PRP lists in pages mapped once where not),
+doorbells rung once a batch, completions on one MSI-X vector (looked for up to 100 µs before
+it waits for it, while it has requests out),
+and its own aborts, resets and retries. For now it drives the NVMe controllers
+the kernel's own driver leaves: the first is the kernel's, the root's
+([why](decisions.md#the-nvme-driver-as-a-process)).
+
 **Device nodes.** A device is reached through a node of the tree, as on
 Linux: a name with a type (character or block) and a device number
 (Linux's major and minor, `src/kernel/devices.zig`). A filesystem keeps a

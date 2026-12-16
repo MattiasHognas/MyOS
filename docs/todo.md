@@ -2861,6 +2861,35 @@ Next free id: HW-26
   kernel's own messages, the timers and the interrupt controllers,
   PCI's enumeration, the PS/2 controller with the kernel console's
   keyboard).
+  - *NVMe, the last step* (the IOMMU's side, the kernel's side of a
+    disk whose driver is a process, `kernel/pcblock.zig`, and the driver
+    as a process, `drivers/nvme_driver.zig`, which drives the
+    controllers the kernel's driver leaves, are there; the `nvme_proc`
+    scenario runs the NVMe cases on it, kills it under myfs writes and
+    checks the volume with `fsck-myfs`):
+    - *The switch*: the in-kernel `nvme*.zig` removed (the host tests
+      of `nvme_cmd.zig` kept); the first controller's disk named
+      `nvme0n1` and made when its driver program is found; the boot and
+      the test kernel wait for the disk's driver to say it has attached
+      (up to 10 s: a controller's CAP.TO can be several seconds) or go
+      on without the disk with a log line; a machine without an IOMMU
+      has no disk (the initrd alone) until HW-25; the cases on
+      `nvme0n1` through `nvme_target.zig` all on the process. The
+      storage benchmarks under KVM with QEMU's `intel-iommu`, medians
+      of 3, against today's ring-0 NVMe passed through, from the same
+      filesystem (`BENCH_NVME=process`): within 10% everywhere, QEMU's
+      cost of translating the disk's DMA at all counted in it; a gap
+      beyond explained with the disk's notes (`bench,note,nvme0n1`).
+      Today 148 of 152 are within it
+      ([numbers](development.md#a-disk-whose-driver-is-a-process));
+      over it are FAT32's sequential writes with 1 and 2 threads (11
+      and 12%), its cached random writes with 1 thread (20%; 13% faster
+      than the kernel's driver where the look did not stop for other
+      threads) and
+      the cold overlay listing of `/lib` (12%). Before the switch:
+      these brought within it, measured with QEMU's disk image on
+      tmpfs too; why a 512 KiB request's unmapping takes 120 to 130 µs
+      while the pool is mapped (11 µs without it).
   - *Done when*: no device driver but those named is in
     ring 0; the suite and every scenario pass; and the storage and
     network benchmarks are within what was decided, in numbers, when
@@ -2908,12 +2937,11 @@ Next free id: HW-26
   - *Done when*: freed DMA memory is no longer reachable by the device,
     and one device cannot reach another's memory by DMA.
 - [ ] **HW-12 Several NVMe controllers, and namespaces past the first**:
-  the driver takes the first controller it finds and its namespace 1.
-  A second controller is left unused, with a warning (it would have
-  started the same driver state again). A machine with two NVMe
-  disks sees one, and `myos-install` can only use that one. Each
-  controller its own state, its disks `nvme1n1` and on, and each
-  active namespace a disk of its own (`nvme0n2`).
+  the kernel's driver takes the first controller it finds and its
+  namespace 1; the others go to the driver that runs as a process
+  (`nvme1n1` and on), only behind an IOMMU, each with its namespace 1
+  alone. Each active namespace a disk of its own (`nvme0n2`), and
+  `myos-install` tried on a second controller's disk.
   - *Done when*: a QEMU case with two controllers, one of them with
     two namespaces, shows three disks, each read and written alone,
     and `myos-install` installs onto the second controller's disk

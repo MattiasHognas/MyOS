@@ -299,3 +299,47 @@ test "the rings' base registers" {
     try expectEqual(@as(u64, 0x3000 | (8 << 56)), a.ringBase(0x3000));
     try expectEqual(@as(u64, 4096), a.RING_BYTES);
 }
+
+/// Linux's `build_inv_address` (drivers/iommu/amd/iommu.c), for the
+/// pages from `address` of `size` bytes: what INVALIDATE_IOMMU_PAGES'
+/// second word says of them (the size bit in bit 0).
+fn linuxInvAddress(address: u64, size: u64) u64 {
+    const end = address + size - 1;
+    if ((address >> 12) == (end >> 12)) return address & ~@as(u64, 0xFFF);
+    const msb_diff: u6 = @intCast(63 - @clz(end ^ address));
+    if (msb_diff > 51) return a.ALL_PAGES | 1;
+    return ((address | ((@as(u64, 1) << msb_diff) - 1)) & ~@as(u64, 0xFFF)) | 1;
+}
+
+test "INVALIDATE_IOMMU_PAGES of a range: its size in the address" {
+    // Two pages: the size bit, bit 12 clear (8 KiB).
+    const two = a.invalidateRange(5, 0x10_0000, 1);
+    try expectEqual(@as(u64, (5 << 32) | (3 << 60)), two[0]);
+    try expectEqual(@as(u64, 0x10_0000 | 3), two[1]);
+    // Sixteen: bits 14:12 set, 15 clear (64 KiB).
+    try expectEqual(@as(u64, 0x800_7000 | 3), a.invalidateRange(5, 0x800_0000, 4)[1]);
+    // 512: bits 20:12 set (2 MiB).
+    try expectEqual(@as(u64, 0x2F_F000 | 3), a.invalidateRange(5, 0x20_0000, 9)[1]);
+    // One page: no size bit; past 2^40 pages: all of them.
+    try expectEqual(a.invalidatePages(5, 0x10_0000), a.invalidateRange(5, 0x10_0000, 0));
+    try expectEqual(a.invalidatePages(5, null), a.invalidateRange(5, 0, 40));
+    // As Linux builds it, for every aligned block (plus the PDE bit).
+    var order: u6 = 0;
+    while (order < 27) : (order += 1) {
+        const size = @as(u64, 4096) << order;
+        const base = size * 3;
+        try expectEqual(linuxInvAddress(base, size) | 2, a.invalidateRange(9, base, order)[1]);
+    }
+}
+
+test "the v1 format: present, leaves, hidden" {
+    const F = a.V1Format;
+    const page = F.page(0x6000, true, 0);
+    try expectEqual(a.pte(0x6000, true), page);
+    // A 2 MiB leaf is a page entry (next level 0) one table up.
+    const big = F.page(0x20_0000, false, 1);
+    try expect(F.leaf(big, 1) and !F.leaf(F.table(0x5000, 1), 1));
+    const h = F.hidden(big);
+    try expect(!F.present(h) and F.addr(h) == 0x20_0000 and F.leaf(h, 1));
+    try expect(F.present(F.table(0x5000, 2)) and F.addr(F.table(0x5000, 2)) == 0x5000);
+}

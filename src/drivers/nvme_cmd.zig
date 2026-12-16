@@ -3,9 +3,11 @@
 //! building a command's PRP entries for a buffer, the queues' index
 //! arithmetic, the bookkeeping of command IDs, what a completion's
 //! status means and whether the command is sent again, and which queue
-//! and interrupt each CPU gets. `nvme.zig` puts them to work on a controller; here they
-//! are tested on the host (`tests/host/nvme_test.zig`) with a fake
-//! completion queue and fake page tables.
+//! and interrupt each CPU gets. `nvme.zig` (the kernel's driver) and
+//! `nvme_driver.zig` (the one that runs as a process) put them to work
+//! on a controller; here they are tested on the host
+//! (`tests/host/nvme_test.zig`) with a fake completion queue and fake
+//! page tables.
 //!
 //! Everything the controller writes is untrusted: a completion names a
 //! command ID that must be one in flight, the Identify data is checked
@@ -268,6 +270,10 @@ pub const Controller = struct {
     /// The model number (MN), ASCII padded with spaces, as the
     /// controller gives it (`modelText` trims it).
     model: [40]u8,
+    /// It takes Scatter Gather Lists for the NVM command set's data
+    /// (SGLS, bytes 536-539, bits 0-1 not 0): a run of bus addresses is
+    /// then one descriptor (`sglData`) instead of a list of its pages.
+    sgl: bool = false,
 };
 
 /// The model number `mn` without the spaces it is padded with, every byte
@@ -324,6 +330,7 @@ pub fn parseController(id: *const [4096]u8) IdentifyError!Controller {
         .volatile_cache = id[525] & 1 != 0,
         .namespaces = nn,
         .model = id[24..64].*,
+        .sgl = std.mem.readInt(u32, id[536..540], .little) & 3 != 0,
     };
 }
 
@@ -419,6 +426,35 @@ pub fn buildPrps(virt: u64, len: u64, pages: anytype, list: []u64, list_phys: u6
         list[i] = p & ~(PAGE - 1);
     }
     return .{ .prp1 = first, .prp2 = list_phys, .list_entries = n - 1 };
+}
+
+/// PSDT (CDW0 bits 14-15) 01b: the command's data is described by an SGL
+/// whose first descriptor is in the command (DPTR), not by PRP entries.
+pub const PSDT_SGL: u32 = 1 << 14;
+
+/// A command's data pointer (PRP1, PRP2 places) as one SGL Data Block
+/// descriptor (section 4.3.2: the address in bytes 0-7, the length in
+/// 8-11, the identifier in byte 15, type 0 and subtype 0): `len` bytes
+/// from the bus address `addr`, one run.
+pub fn sglData(addr: u64, len: u32) Prps {
+    return .{ .prp1 = addr, .prp2 = len, .list_entries = 0 };
+}
+
+/// The PRP entries for `len` bytes from the bus address `addr`, which is
+/// one run of bus addresses (the device's view of a request mapped by
+/// the IOMMU): PRP1 the first byte, PRP2 the second page or the address
+/// `list_addr` of a list of the pages after the first, written into
+/// `list`. `error.TooLong` if the list has no room for them.
+pub fn runPrps(addr: u64, len: u64, list: []u64, list_addr: u64) PrpError!Prps {
+    if (len == 0) return error.Empty;
+    if (addr % 4 != 0) return error.Misaligned;
+    const n = pagesSpanned(addr, len);
+    const second = std.mem.alignBackward(u64, addr, PAGE) + PAGE;
+    if (n == 1) return .{ .prp1 = addr, .prp2 = 0, .list_entries = 0 };
+    if (n == 2) return .{ .prp1 = addr, .prp2 = second, .list_entries = 0 };
+    if (n - 1 > list.len) return error.TooLong;
+    for (0..n - 1) |i| list[i] = second + i * PAGE;
+    return .{ .prp1 = addr, .prp2 = list_addr, .list_entries = n - 1 };
 }
 
 // queues

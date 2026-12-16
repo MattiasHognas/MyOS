@@ -175,6 +175,54 @@ pub fn invalidatePages(did: u16, page: ?u64) [2]u64 {
     return .{ (@as(u64, did) << 32) | (CMD_INVALIDATE_IOMMU_PAGES << 60), second };
 }
 
+/// INVALIDATE_IOMMU_PAGES of the 2^order pages from `base` (aligned to
+/// their size) of domain `did`, the cached table entries above them
+/// too. Above one page the size bit is set and the address says the
+/// size: every bit below the block's size set, the first clear bit
+/// from bit 12 up is that of its size (as Linux's `build_inv_address`).
+/// A block of 2^40 pages or more is every page.
+pub fn invalidateRange(did: u16, base: u64, order: u6) [2]u64 {
+    if (order == 0) return invalidatePages(did, base);
+    if (order >= 40) return invalidatePages(did, null);
+    const pde_bit: u64 = 1 << 1;
+    const size_bit: u64 = 1 << 0;
+    const low: u64 = (@as(u64, 1) << @intCast(12 + @as(u32, order) - 1)) - 1;
+    const second = ((base | low) & ~(PAGE - 1)) | size_bit | pde_bit;
+    return .{ (@as(u64, did) << 32) | (CMD_INVALIDATE_IOMMU_PAGES << 60), second };
+}
+
+/// The v1 format, for `iommu_table.zig`: a leaf is an entry whose next
+/// level is 0, a 2 MiB page one table above the pages; one made not
+/// present keeps everything but its present bit.
+pub const V1Format = struct {
+    pub const flush_entries = false;
+
+    pub fn present(e: u64) bool {
+        return e & PTE_PR != 0;
+    }
+
+    pub fn leaf(e: u64, level: u3) bool {
+        return level == 0 or (e >> 9) & 7 == 0;
+    }
+
+    pub fn addr(e: u64) u64 {
+        return e & ADDR;
+    }
+
+    pub fn table(phys: u64, level: u3) u64 {
+        return pde(phys, level);
+    }
+
+    pub fn page(phys: u64, write: bool, level: u3) u64 {
+        _ = level;
+        return pte(phys, write);
+    }
+
+    pub fn hidden(e: u64) u64 {
+        return e & ~PTE_PR;
+    }
+};
+
 // The event log.
 
 pub const EV_ILLEGAL_DEV_TABLE_ENTRY: u4 = 1;

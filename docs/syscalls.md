@@ -461,10 +461,19 @@ Every other number returns `ENOSYS`.
   device with no input devices, `ENOSPC` past 8), `INPUT_KICK` (the
   events put in each of the claim's rings taken in; `EINVAL` for
   counters that cannot be) and `INPUT_READY` (the driver attached all
-  it found: the boot waits for it);
+  it found: the boot waits for it); and for a device the kernel made a
+  disk for (`pcblock.zig`): `BLOCK_ATTACH` (what the disk is,
+  `BlockAttach`: a block size from 512 to 4096, a count, a largest
+  transfer of a page at least, a model; `EINVAL` for one that cannot
+  be, or one that is not the disk the first attach said; the shared
+  memory made, `mmap` at `BLOCK_OFFSET`; `ENODEV` for a device with no
+  disk, `EBUSY` when it has a driver), `BLOCK_KICK` (the ends put in
+  taken in and their requests ended; `EINVAL` when one has a tag of no
+  request the driver has, or a status that cannot be, or the counter
+  cannot be) and `BLOCK_READY` (the driver serves requests);
   `ENOTTY` for any other. `read` of 8 bytes: how many interrupts came
   since the last read (of 16 or more, each entry's count apart), waiting while none has and, for a card's
-  driver, no frame to send was put in an emptied ring (`EAGAIN` with
+  driver, no frame to send was put in an emptied ring (for a disk's, no request) (`EAGAIN` with
   `O_NONBLOCK`; `EINVAL` for less than 8 bytes or before `IRQ_ENABLE`);
   `poll` and `epoll` say readable while one waits; `write` is
   `EINVAL`. When the descriptor and every mapping of the registers are

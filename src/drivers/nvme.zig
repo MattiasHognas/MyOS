@@ -962,12 +962,23 @@ pub fn init(dev: pci.Device, cpus: usize) !void {
 /// What the PCI core calls when an NVMe controller turns up: initialize
 /// it with a queue pair for each CPU the bootloader found (they are
 /// started later), and the disk as a block device, with its partitions.
-/// The driver's state is one controller's: a second one found is left
-/// alone, said in the log (several controllers are a task in
-/// `docs/todo.md`), and the first goes on as it was.
+/// The driver's state is one controller's: a second one found is let go
+/// of (`pci.unbind`), for a driver that runs as a process to take behind
+/// an IOMMU (`drivers/nvme_driver.zig`), and the first goes on as it was.
 pub fn probe(api: *const driver.Api, d: pci.Device, boot: pci.Boot) void {
     _ = api;
-    if (probed) return log.warn("a second NVMe controller ({x:0>2}:{x:0>2}.{d}): not used, the driver has one", .{ d.bus, d.dev, d.func });
+    if (probed) {
+        // Left to a driver that runs as a process, where there is one.
+        pci.unbind(d);
+        return log.info("a second NVMe controller ({x:0>2}:{x:0>2}.{d}): left to a driver process, this one has one", .{ d.bus, d.dev, d.func });
+    }
+    // The test kernel, asked by the host (`tools/bench/run.sh`'s
+    // BENCH_NVME=process): the first left to the process too, so that the
+    // same disk can be measured through either driver.
+    if (build_options.is_test and @import("kernel_tests").nvmeToProcess()) {
+        pci.unbind(d);
+        return log.info("NVMe controller ({x:0>2}:{x:0>2}.{d}): left to a driver process, as the host asked", .{ d.bus, d.dev, d.func });
+    }
     probed = true;
     if (init(d, boot.cpus)) |_| {
         ready = true;

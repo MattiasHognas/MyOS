@@ -168,12 +168,17 @@ fn tailNs(op: Op) f64 {
 }
 
 /// Only the benchmarks whose name contains this, if it is set: the first
-/// argument (`run.sh --only`), to profile one alone.
+/// argument (`run.sh --only`), to profile one alone; several names
+/// apart with `|`, those whose name contains any of them.
 var only: ?[]const u8 = null;
 
 fn selected(name: []const u8) bool {
     const want = only orelse return true;
-    return std.mem.indexOf(u8, name, want) != null;
+    var it = std.mem.splitScalar(u8, want, '|');
+    while (it.next()) |one| {
+        if (one.len != 0 and std.mem.indexOf(u8, name, one) != null) return true;
+    }
+    return false;
 }
 
 fn bench(name: []const u8, op: Op) void {

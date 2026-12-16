@@ -53,6 +53,10 @@ pub const api: driver.Api = .{
     .input_register = &inputRegister,
     .input_report = &inputReport,
     .clock_ns = &clockNs,
+    .block_register = &blockRegister,
+    .block_complete = &blockComplete,
+    .block_ready = &blockReady,
+    .block_counters = &blockCounters,
 };
 
 fn pciBar(d: pci.Device, idx: u8) callconv(.c) u64 {
@@ -260,4 +264,20 @@ fn inputReport(dev: ?*anyopaque, typ: u16, code: u16, value: i32) callconv(.c) v
 
 fn clockNs() callconv(.c) u64 {
     return clock.nanos();
+}
+
+// A disk's driver in the kernel's ring has the block layer's own calls
+// (`block/device.zig`): the rings of a disk are for a driver in a
+// process (`pcblock.zig`).
+
+fn blockRegister(_: *const driver.BlockDescription, _: *const fn (req: *const driver.BlockRequest) callconv(.c) bool) callconv(.c) ?*anyopaque {
+    return null;
+}
+
+fn blockComplete(_: ?*anyopaque, _: u32, _: u16) callconv(.c) void {}
+
+fn blockReady(_: ?*anyopaque) callconv(.c) void {}
+
+fn blockCounters(_: ?*anyopaque) callconv(.c) ?*driver.BlockCounters {
+    return null;
 }

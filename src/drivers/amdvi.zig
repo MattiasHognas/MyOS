@@ -7,12 +7,15 @@
 //!   highest bus the PCI scan or the table names, each passing its
 //!   device through untranslated (paging mode 0) in domain 0, but those
 //!   handed to processes: theirs point to their domain's I/O page table
-//!   (three levels of AMD's v1 format), and once taken back to an empty
-//!   table in domain 1, so that their DMA is stopped and logged;
+//!   (three levels of AMD's v1 format, `iommu_table.zig`, with 2 MiB
+//!   leaves where the pages are one aligned run), and once taken back
+//!   to an empty table in domain 1, so that their DMA is stopped and logged;
 //! - a command buffer, through which every change of an entry or a
 //!   table is invalidated (INVALIDATE_DEVTAB_ENTRY,
-//!   INVALIDATE_IOMMU_PAGES) and waited for (COMPLETION_WAIT, which
-//!   stores a number the driver spins on);
+//!   INVALIDATE_IOMMU_PAGES, of a range of pages with its size bit) and
+//!   waited for (COMPLETION_WAIT, which stores a number the driver spins
+//!   on): the commands of one change and the wait after them are told to
+//!   the IOMMU with one write of the tail;
 //! - an event log, read in the interrupt the IOMMU raises through its
 //!   own PCI function's MSI: each stopped request is told
 //!   (`iommu.report`), as VT-d's faults are.
@@ -28,6 +31,9 @@ const iommu = @import("iommu.zig");
 const Domain = iommu.Domain;
 const Error = iommu.Error;
 const amd = @import("amdvi_core.zig");
+const iova_ = @import("iova.zig");
+const io_table = @import("iommu_table.zig");
+const Pt = io_table.Table(amd.V1Format, iommu.KernelMem);
 const pci = @import("pci.zig");
 const msi = @import("msi.zig");
 const acpi = @import("../firmware/acpi.zig");
@@ -54,9 +60,11 @@ const Hw = struct {
     /// The device table (physical) and its pages, once translation is on.
     devtab: u64 = 0,
     devtab_pages: usize = 0,
-    /// The command buffer and where the next command goes.
+    /// The command buffer, where the next command goes, and how many
+    /// were put there since the IOMMU was last told (`wait`).
     cmd: u64 = 0,
     cmd_tail: u64 = 0,
+    cmd_pending: usize = 0,
     /// The event log and where the next event is read.
     events: u64 = 0,
     event_head: u64 = 0,
@@ -156,30 +164,83 @@ pub fn attach(d: pci.Device) Error!Domain {
     return .{ .unit = @intCast(i), .did = did, .table = table, .levels = amd.LEVELS };
 }
 
-/// A page mapped in the domain (`iommu.map`).
-pub fn map(dom: *const Domain, iova: u64, phys: u64, write: bool) Error!void {
-    if (iova >= amd.limit(dom.levels) or iova % amd.PAGE != 0) return error.Range;
+/// Pages mapped in the domain (`iommu.mapPages`); `done` says how many
+/// were mapped (those mapped before an error are unmapped again, and
+/// let go of).
+pub fn mapPages(dom: *const Domain, at: u64, pages: []const u64, write: bool, tell: bool, done: *usize) Error!void {
+    done.* = 0;
+    const end = at + pages.len * amd.PAGE;
+    if (at % amd.PAGE != 0 or end > amd.limit(dom.levels) or end < at) return error.Range;
+    if (pages.len == 0) return;
     const held = lock.acquire();
     defer lock.release(held);
-    var table = dom.table;
-    var level: u3 = dom.levels - 1;
-    while (level > 0) : (level -= 1) {
-        const e = &entries(table)[amd.index(iova, level)];
-        if (e.* & amd.PTE_PR == 0) {
-            const next = pmm.allocZeroed() orelse return error.OutOfMemory;
-            @atomicStore(u64, e, amd.pde(next, level), .release);
-        }
-        table = e.* & amd.ADDR;
-    }
-    const leaf = &entries(table)[amd.index(iova, 0)];
-    if (leaf.* != 0) return error.Busy;
-    @atomicStore(u64, leaf, amd.pte(phys, write), .release);
-    // (An IOMMU that caches entries not present may hold it as it was.)
     const h = &hw[dom.unit];
-    if (h.np_cache) {
-        command(h, amd.invalidatePages(dom.did, iova));
-        wait(h);
+    var dropped: io_table.Dropped = .{};
+    const result = Pt.map(dom.table, dom.levels, at, pages, write, true, done, &dropped);
+    // A table of pages a 2 MiB leaf took the place of is freed once the
+    // IOMMU was told to forget the range; one that caches entries not
+    // present is told of every mapping.
+    if (dropped.n != 0 or (tell and h.np_cache and done.* != 0)) {
+        invalidateRange(h, dom.did, iova_.cover(at, end));
+        for (dropped.tables[0..dropped.n]) |t| pmm.free(t);
     }
+    result catch |e| {
+        if (done.* != 0) unmapLocked(h, dom, &.{.{ .iova = at, .pages = done.* }});
+        return e;
+    };
+}
+
+/// The level of the leaf mapping `at` (`iommu.leafLevel`).
+pub fn leafLevel(dom: *const Domain, at: u64) ?u3 {
+    if (at >= amd.limit(dom.levels)) return null;
+    const held = lock.acquire();
+    defer lock.release(held);
+    return Pt.leafLevel(dom.table, dom.levels, at);
+}
+
+/// Whether the unit of `dom` may hold entries that were not present
+/// (`iommu.cachesNotPresent`).
+pub fn cachesNotPresent(dom: *const Domain) bool {
+    return hw[dom.unit].np_cache;
+}
+
+/// The unit told to forget what it holds of `block` of the domain, waited
+/// for (`iommu.tellMapped`).
+pub fn tellMapped(dom: *const Domain, block: iova_.Block) void {
+    if (block.base >= amd.limit(dom.levels)) return;
+    const held = lock.acquire();
+    defer lock.release(held);
+    invalidateRange(&hw[dom.unit], dom.did, block);
+}
+
+/// Pages unmapped (`iommu.unmapPages`).
+pub fn unmapPages(dom: *const Domain, ranges: []const iova_.Range) void {
+    const held = lock.acquire();
+    defer lock.release(held);
+    unmapLocked(&hw[dom.unit], dom, ranges);
+}
+
+fn unmapLocked(h: *Hw, dom: *const Domain, ranges: []const iova_.Range) void {
+    const lim = amd.limit(dom.levels);
+    var any = false;
+    for (ranges) |r| {
+        if (r.iova % amd.PAGE != 0 or r.end() > lim or r.pages == 0) continue;
+        Pt.hide(dom.table, dom.levels, r.iova, r.end());
+        any = true;
+    }
+    if (!any) return;
+    invalidateRange(h, dom.did, iova_.coverAll(ranges));
+    for (ranges) |r| {
+        if (r.iova % amd.PAGE != 0 or r.end() > lim or r.pages == 0) continue;
+        Pt.clear(dom.table, dom.levels, r.iova, r.end());
+    }
+}
+
+/// Domain `did`'s translations of the pages of `block` thrown away (the
+/// cached table entries above them too), with one command, waited for.
+fn invalidateRange(h: *Hw, did: u16, block: iova_.Block) void {
+    command(h, amd.invalidateRange(did, block.base, block.order));
+    wait(h);
 }
 
 /// The device's domain taken down (`iommu.detach`): its entry pointed
@@ -196,7 +257,7 @@ pub fn detach(dom: *const Domain, d: pci.Device) void {
     command(h, amd.invalidateDevtabEntry(id));
     command(h, amd.invalidatePages(dom.did, null));
     wait(h);
-    freeTable(dom.table, dom.levels - 1);
+    Pt.free(dom.table, dom.levels - 1);
     giveDid(h, dom.did);
 }
 
@@ -209,15 +270,6 @@ fn setEntry(h: *Hw, id: u16, e: [4]u64, table_first: bool) void {
     slot[2] = e[2];
     @atomicStore(u64, &slot[1], e[1], .release);
     if (!table_first) @atomicStore(u64, &slot[0], e[0], .release);
-}
-
-fn freeTable(table: u64, level: u3) void {
-    if (level > 0) {
-        for (entries(table)[0..512]) |e| {
-            if (e & amd.PTE_PR != 0) freeTable(e & amd.ADDR, level - 1);
-        }
-    }
-    pmm.free(table);
 }
 
 fn entries(table: u64) [*]u64 {
@@ -332,31 +384,31 @@ fn enable(i: usize) Error!void {
     log.info("translation on: devices handed to processes in domains of their own, the others passed through", .{});
 }
 
-/// A command put in the buffer and the IOMMU told; waited for room if
-/// the buffer is full.
+/// A command put in the buffer; the IOMMU is told of it by the `wait`
+/// that ends every use of the buffer (under the lock, so the buffer is
+/// empty whenever the lock is free: its head is never read). One more
+/// than the buffer holds with that wait is waited for first.
 fn command(h: *Hw, c: [2]u64) void {
-    const next = (h.cmd_tail + 16) % amd.RING_BYTES;
-    var spins: usize = 0;
-    while (read64(h.regs, amd.REG_CMD_HEAD) & 0x7FFF0 == next) : (spins += 1) {
-        if (spins > 10_000_000) {
-            log.err("the command buffer did not move", .{});
-            return;
-        }
-        std.atomic.spinLoopHint();
-    }
+    if (h.cmd_pending + 2 >= amd.RING_ENTRIES) wait(h);
+    put(h, c);
+}
+
+fn put(h: *Hw, c: [2]u64) void {
     const slot = entries(h.cmd)[h.cmd_tail / 8 ..][0..2];
     slot[0] = c[0];
     slot[1] = c[1];
-    h.cmd_tail = next;
-    write64(h.regs, amd.REG_CMD_TAIL, next);
+    h.cmd_tail = (h.cmd_tail + 16) % amd.RING_BYTES;
+    h.cmd_pending += 1;
 }
 
-/// Every command before this done: a COMPLETION_WAIT stores the next
-/// number, which is waited for.
+/// Every command before this done: a COMPLETION_WAIT after them, the
+/// tail written once for all, and the number it stores waited for.
 fn wait(h: *Hw) void {
     h.wait_seq += 1;
     const word: *volatile u64 = @ptrCast(@alignCast(pmm.physToVirt(h.wait_page)));
-    command(h, amd.completionWait(h.wait_page, h.wait_seq));
+    put(h, amd.completionWait(h.wait_page, h.wait_seq));
+    h.cmd_pending = 0;
+    write64(h.regs, amd.REG_CMD_TAIL, h.cmd_tail);
     var spins: usize = 0;
     while (word.* != h.wait_seq) : (spins += 1) {
         if (spins > 10_000_000) {

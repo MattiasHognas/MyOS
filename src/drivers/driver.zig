@@ -16,8 +16,9 @@
 /// device's configuration space (`pci_config_read`), and a network
 /// card's counters (`netdev_counters`). 3: input devices
 /// (`input_register`, `input_report`). 4: the clock (`clock_ns`), for a
-/// driver that waits on its device within a deadline.
-pub const VERSION: u32 = 4;
+/// driver that waits on its device within a deadline. 5: disks
+/// (`block_register`, `block_complete`, `block_ready`, `block_counters`).
+pub const VERSION: u32 = 5;
 
 /// A PCI device the PCI core found: its bus address and its IDs.
 pub const Device = extern struct {
@@ -159,6 +160,78 @@ pub const Api = extern struct {
     /// The monotonic clock, in nanoseconds since some moment of the boot:
     /// for deadlines.
     clock_ns: *const fn () callconv(.c) u64,
+
+    /// A disk: what it is (`desc`), and the driver's function that is
+    /// handed each request (`BlockRequest`) and says whether it took it
+    /// (false: no room now; it is handed again later). The disk's handle,
+    /// or null when none could be made (or the disk the kernel has is
+    /// another). Only a driver that runs as a process has disks.
+    block_register: *const fn (
+        desc: *const BlockDescription,
+        submit: *const fn (req: *const BlockRequest) callconv(.c) bool,
+    ) callconv(.c) ?*anyopaque,
+    /// A request of the disk whose handle came from `block_register`
+    /// ended, by its tag: with 0, or a block-layer error's code (1 out
+    /// of range, 3 an I/O error, 4 read-only, 5 no device).
+    block_complete: *const fn (disk: ?*anyopaque, tag: u32, status: u16) callconv(.c) void,
+    /// The disk serves requests: the kernel may wait for this.
+    block_ready: *const fn (disk: ?*anyopaque) callconv(.c) void,
+    /// Where the disk whose handle came from `block_register` keeps its
+    /// driver's counters (`BlockCounters`), which the kernel reads for its
+    /// tests and benchmarks and never relies on: null when it has no such
+    /// place.
+    block_counters: *const fn (disk: ?*anyopaque) callconv(.c) ?*BlockCounters,
+};
+
+/// What a disk's driver did, counted from its start, kept where the
+/// kernel can read it (`block_counters`). Each driver counts what its
+/// device has; a driver whose device has no such thing leaves it 0.
+pub const BlockCounters = extern struct {
+    /// Commands sent to the device (each send again counted), and the
+    /// most in flight at once.
+    commands: u64 = 0,
+    peak_in_flight: u64 = 0,
+    /// Completions taken by the interrupt's handler, and found by the
+    /// driver looking without one.
+    by_interrupt: u64 = 0,
+    by_poll: u64 = 0,
+    /// Doorbells rung: one for each batch of commands on a queue.
+    doorbells: u64 = 0,
+    /// Flushes sent, and writes with Force Unit Access.
+    flushes: u64 = 0,
+    fua_writes: u64 = 0,
+    /// Commands sent again for their status or after a reset, aborts
+    /// sent, controller resets, requests failed (each once).
+    retries: u64 = 0,
+    aborts: u64 = 0,
+    resets: u64 = 0,
+    failures: u64 = 0,
+    /// 1 once the device has been given up on.
+    given_up: u64 = 0,
+    /// Its queues of commands, and how each command's data is described
+    /// to it (1: one descriptor for the whole run of bus addresses).
+    queues: u64 = 0,
+    one_descriptor: u64 = 0,
+    /// Commands sent on each of its first four queues.
+    queue_commands: [4]u64 = @splat(0),
+    /// What the test kernel's faults did (`test_control`): those not done
+    /// yet, the Abort commands sent for a command whose completion was
+    /// lost, and the resets that ended it.
+    faults_left: u64 = 0,
+    lost_aborts: u64 = 0,
+    lost_resets: u64 = 0,
+    /// The test kernel's requests (`test_control[0]`) the driver has
+    /// taken in.
+    control_seen: u64 = 0,
+    /// The driver's looks before it waits (`driver_proc.zig`'s
+    /// `pollBlock`): the time spent in them, and the waits they made
+    /// unnecessary.
+    poll_ns: u64 = 0,
+    poll_found: u64 = 0,
+    /// Written by the test kernel only, and read only by a driver built
+    /// for the tests (a driver that ships never looks): the faults it is
+    /// to make (see `nvme_driver.zig`, "The test kernel's faults").
+    test_control: [8]u64 = @splat(0),
 };
 
 /// What an input device is, as its driver tells it (`input_register`):
@@ -311,3 +384,40 @@ pub fn descriptor(m: Match) Descriptor {
     }
     return d;
 }
+
+/// What a disk is, as its driver tells it (`block_register`).
+pub const BlockDescription = extern struct {
+    /// Bytes in a block: a power of two from 512 to 4096.
+    block_size: u32,
+    /// The most blocks one request may have (a page at least).
+    max_blocks: u32,
+    /// Its blocks.
+    blocks: u64,
+    /// What it says it is: printable ASCII, NUL after it.
+    model: [40]u8 = @splat(0),
+};
+
+/// What a request of a disk asks (`BlockRequest.op`).
+pub const BlockOp = enum(u8) {
+    read = 1,
+    write = 2,
+    /// A write on the medium when it ends.
+    write_fua = 3,
+    /// Everything written before on the medium when it ends; no data.
+    flush = 4,
+    _,
+};
+
+/// A request handed to a disk's driver: `count` blocks from `lba`, its
+/// data at the bus addresses `iova` to `iova + bytes` (one run; for a
+/// read the device writes there, for a write it reads), ended with
+/// `block_complete` and its `tag`.
+pub const BlockRequest = extern struct {
+    tag: u32,
+    op: BlockOp,
+    _pad: [3]u8 = @splat(0),
+    count: u32,
+    bytes: u32,
+    lba: u64,
+    iova: u64,
+};
