@@ -1223,6 +1223,52 @@ emulates), under the same interface (`net/netdev.zig`). Both drivers are
 processes now
 ([below](#a-network-cards-driver-is-a-process-the-stack-across-shared-rings)).
 
+### The kernel asks for every interface's address with DHCP
+
+Decided 2026-12-15 (`src/kernel/net/stack.zig`). The kernel's own DHCP
+client, which has kept the card's address since the first card (the
+lease renewed at T1, from anyone at T2, asked for again while nobody
+answers, verified when the link comes back), keeps the address of
+every interface that has a link, a Wi-Fi station's `wlan0` too. No
+DHCP client of Debian's is needed for it (busybox's `udhcpc` was the
+stand-in before: a program of a distribution that is to go).
+
+- **The lease is the interface's**: each interface's slot has its own
+  exchange, lease, name server and wait queue (`Dhcp`). A server's
+  answer is taken for the interface it came on and the exchange going
+  on there (its number); anything else to port 68 is the sockets', so a
+  program may still run a client of its own.
+- **A thread for each interface**, started when its link first comes up
+  (for `wlan0`: when the supplicant's join is done and its port opened)
+  and ended when the interface goes, its slot then freed. An exchange
+  waits seconds for its server; one thread for all would let a server
+  that does not answer on one network hold up a renewal on another. At
+  most four such threads (one for each of `links.zig`'s interfaces), and
+  only for interfaces that say they want DHCP (`links.Link.dhcp`: a
+  station's; not a monitor's or the test kernel's `test0`). The card's
+  stays the boot's (`main.zig`).
+- **With the link down nothing is asked**: the keeper waits for the
+  link and asks as soon as it is up. A link lost keeps the lease, which
+  is renewed at once when the link comes back, as on the card; an
+  interface a program brings down gives its lease back first
+  (DHCPRELEASE, sent before the station leaves), as `dhclient -r`.
+- **Routes**: a lease gives the card's default route metric 0 and the
+  others' 600 (NetworkManager's for Wi-Fi), so the card wins where both
+  have one; route netlink tells such a route as DHCP's
+  (`RTPROT_DHCP`) and the address's lifetime as what is left of the
+  lease.
+- **Name servers**: `/etc/resolv.conf`, where the tree has none of its
+  own, names each lease's server, the card's first, at most three.
+- **No DHCP on an interface: an address set by hand.** A program that
+  sets an address (`RTM_NEWADDR`, as `ip address` does) takes the
+  interface from the keeper, which forgets the lease and asks nothing
+  while the address is there; when a program takes it away, the keeper
+  asks for one again. The card has always worked this way. No other
+  switch is made until a program needs one.
+
+The raw IPv4 sockets and packet sockets a client of a distribution
+needs stay: they are Linux's ABI, and need `CAP_NET_RAW` as there.
+
 ## Names and the VFS
 
 ### The VFS keeps names, not inodes

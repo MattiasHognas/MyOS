@@ -14,6 +14,9 @@
 # libegl-mesa0, libegl1, libgles2, mesa-vulkan-drivers, libvulkan1),
 # glmark2's OpenGL ES build for Wayland and vulkan-tools (vkcube), which
 # the `desktop` scenario runs under sway, since 2026-12-15.
+# wpasupplicant (Debian's wpa_supplicant, unmodified, joining the virtual
+# radio's networks; wlan0's address then comes from the kernel's DHCP)
+# since 2026-12-15.
 curl
 ca-certificates
 man-db
@@ -44,3 +47,4 @@ mesa-vulkan-drivers
 libvulkan1
 glmark2-es2-wayland
 vulkan-tools
+wpasupplicant

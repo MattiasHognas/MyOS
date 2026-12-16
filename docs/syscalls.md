@@ -117,8 +117,8 @@ Linux calls, with Linux's numbers:
 | 38 | `setitimer(which, new_value, old_value)` | Sets the real-time alarm: a `SIGALRM` at `new_value.it_value`, and one every `new_value.it_interval` after it; no time left cancels it, whatever the interval, and no interval makes it one shot. The alarm it replaces at `old_value`, if given, before anything is set. `ITIMER_VIRTUAL` and `ITIMER_PROF` the same way, counting the process's CPU time (user time, `SIGVTALRM`; user and system time, `SIGPROF`) and looked at in each timer tick, as on Linux; a child made by `fork` does not have them, `execve` keeps them. `EINVAL` for another `which`. |
 | 39 | `getpid()` | The ID of the process's first thread. |
 | 40 | `sendfile(out_fd, in_fd, offset, count)` | Copies from a file (from its offset, which moves, or from `*offset`, which moves instead) to a file, socket, pipe or the console, in the kernel. `EINVAL` if `in_fd` is not a file. |
-| 41 | `socket(domain, type, protocol)` | IPv4 TCP (`SOCK_STREAM`), UDP (`SOCK_DGRAM`) and ICMP echo (`SOCK_DGRAM`, `IPPROTO_ICMP`); the Unix domain (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`: a connection whose writes are messages, each read whole by one read, what does not fit lost with `MSG_TRUNC` in `recvmsg`'s flags, `EMSGSIZE` past 64 KiB); netlink (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`): route netlink (`NETLINK_ROUTE`), device events (`NETLINK_KOBJECT_UEVENT`) and generic netlink (`NETLINK_GENERIC`, with Wi-Fi's `nl80211`), below; packet sockets (`AF_PACKET`, `SOCK_RAW` or `SOCK_DGRAM`, below). `SOCK_NONBLOCK`, `SOCK_CLOEXEC`. `EAFNOSUPPORT` for other families (IPv6), `EPROTONOSUPPORT` for other protocols, `ESOCKTNOSUPPORT` for another type of netlink or packet socket. A raw IPv4 socket (`SOCK_RAW`) and a packet socket are `EPERM` without `CAP_NET_RAW`, as on Linux; a packet socket is `EACCES` within a network grant that does not let the process connect and bind at every address and port (its frames would reach any);
- with it there are no raw IPv4 sockets (`EPROTONOSUPPORT`). The ICMP echo socket is anyone's, as Linux's with `ping_group_range` open (as Debian has it). |
+| 41 | `socket(domain, type, protocol)` | IPv4 TCP (`SOCK_STREAM`), UDP (`SOCK_DGRAM`), ICMP echo (`SOCK_DGRAM`, `IPPROTO_ICMP`) and raw of protocol 255 or ICMP (`SOCK_RAW`, `IPPROTO_RAW` or `IPPROTO_ICMP`: what it sends is the payload of a datagram of its protocol under the kernel's header, or with `IP_HDRINCL`, on from the start for 255, a whole datagram, its header the program's but for the total length and checksum and the source and identification it left 0, as Linux's `raw_send_hdrinc`; one frame at most, `EMSGSIZE` beyond, `EINVAL` for a header longer than the datagram; an ICMP one is given a copy of every ICMP datagram that comes, its header first, one of 255 nothing; `getsockname` says the protocol as the port); the Unix domain (`SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`: a connection whose writes are messages, each read whole by one read, what does not fit lost with `MSG_TRUNC` in `recvmsg`'s flags, `EMSGSIZE` past 64 KiB); netlink (`AF_NETLINK`, `SOCK_RAW` or `SOCK_DGRAM`): route netlink (`NETLINK_ROUTE`), device events (`NETLINK_KOBJECT_UEVENT`) and generic netlink (`NETLINK_GENERIC`, with Wi-Fi's `nl80211`), below; packet sockets (`AF_PACKET`, `SOCK_RAW` or `SOCK_DGRAM`, below). `SOCK_NONBLOCK`, `SOCK_CLOEXEC`. `EAFNOSUPPORT` for other families (IPv6), `EPROTONOSUPPORT` for other protocols, `ESOCKTNOSUPPORT` for another type of netlink or packet socket. A raw IPv4 socket (`SOCK_RAW`) and a packet socket are `EPERM` without `CAP_NET_RAW`, as on Linux; a packet socket is `EACCES` within a network grant that does not let the process connect and bind at every address and port (its frames would reach any);
+ a raw IPv4 socket is `EACCES` within such a grant too; with it, a raw IPv4 socket of another protocol is `EPROTONOSUPPORT`. The ICMP echo socket is anyone's, as Linux's with `ping_group_range` open (as Debian has it). |
 | 56 | `clone(flags, stack, ptid, ctid, tls)` | With `CLONE_THREAD` a new thread (it must come with `CLONE_VM` and `CLONE_SIGHAND`): `CLONE_SETTLS`, `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` are honoured. With `CLONE_FS` it shares its creator's root, working directory and creation mask (and mount table), as every thread a C library makes; without, it starts with a copy of them that is its own, and with `CLONE_NEWNS` beside that (`EPERM` without `CAP_SYS_ADMIN`, `EINVAL` with `CLONE_FS`) with a mount table of its own. It shares the descriptor table whether `CLONE_FILES` is given or not (Linux gives a copy without). Without `CLONE_THREAD`, a new process as `fork` makes, the low byte of `flags` the signal its parent gets when it ends; `CLONE_VFORK` holds the caller until the child calls `execve` or ends. `CLONE_VM` without `CLONE_THREAD` gets a copy of the memory, not the same memory (Linux shares it; `vfork` and `posix_spawn` work either way, but what the child writes before `execve` stays its own); `CLONE_FS` likewise gives a copy of the working directory, root and mask, not the same ones. `EINVAL` for sharing the descriptor table or the signal actions between processes. `CLONE_PIDFD` (a process only): a pidfd for the child (`pidfd_open`), its number written at `ptid` before the child runs (`EFAULT` and no child if it cannot be), which the child's own table does not have; `EINVAL` with `CLONE_PARENT_SETTID` (the same argument), with `CLONE_THREAD` (as Linux 6.1) and with `CLONE_DETACHED`. `CLONE_NEWNS` (a process only): the child has a mount table of its own, as after `unshare`; `EPERM` without `CAP_SYS_ADMIN`, `EINVAL` with `CLONE_FS`. |
 | 57 | `fork()` | A new process: a copy of the caller's memory (its pages shared copy-on-write, each copied when either side first writes it; a 2 MiB page is copied as small pages), the same open files (descriptors and their close-on-exec flags copied), working directory, signal actions, mask and alternate stack, and limits; one thread with the caller's registers, returning 0. The parent gets the child's ID, and `SIGCHLD` when it ends. `EAGAIN` past the descendant limit, `ENOMEM`. |
 | 58 | `vfork()` | `fork` that holds the caller until the child calls `execve` or ends. |
@@ -575,9 +575,12 @@ Every other number returns `ENOSYS`.
   `getifaddrs`, `if_nameindex`, Go's `net.Interfaces`, .NET's
   `NetworkInterface` and `ip` ask: dumps of the links (`RTM_GETLINK`:
   `lo`, number 1, and the card, `eth0`, number 2), the IPv4 addresses
-  (`RTM_GETADDR`: 127.0.0.1/8 and the card's; none for IPv6) and the
-  routes (`RTM_GETROUTE`: the subnet's, the default one, the local
-  ones), one link by number or name and the route to one address. Its
+  (`RTM_GETADDR`: 127.0.0.1/8, the card's and those of the interfaces
+  beside it; none for IPv6) and the routes (`RTM_GETROUTE`: the
+  default ones, the card's first and the others' with their metric in
+  `RTA_PRIORITY`; the subnets'; the local ones), one link by number or
+  name and the route to one address (the longest prefix that holds it,
+  else the default route of the lowest metric). Its
   messages are Linux's to the byte; a dump comes in datagrams of at most
   3776 bytes, `NLMSG_DONE` at its end; answers are made when the request
   is sent and wait in the socket's queue (32 KiB); those that do not fit
@@ -585,12 +588,16 @@ Every other number returns `ENOSYS`.
   size is read whole (Linux goes on with a dump at each receive). One
   request's rest waits at a time: while it does, another request's
   answers that do not fit are lost and the next receive says `ENOBUFS`. `RTM_NEWADDR`,
-  `RTM_DELADDR`, `RTM_NEWROUTE` and `RTM_DELROUTE` set and take away the
-  card's one address and the default route, with Linux's errors
-  (`EEXIST`, `EADDRNOTAVAIL`, `ESRCH`, `ENETUNREACH`, `ENOENT` without
-  `NLM_F_CREATE`); what the stack cannot hold is `EOPNOTSUPP` (another
-  route, IPv6, the loopback interface's address, changing a link) or
-  `EBUSY` (a second address on the card without `NLM_F_REPLACE`). Only
+  `RTM_DELADDR`, `RTM_NEWROUTE` and `RTM_DELROUTE` set and take away an
+  interface's one address (the card's, or one beside it: `ENODEV` for
+  none) and its default route (through a gateway on its subnet, with a
+  metric, `RTA_PRIORITY`, on an interface beside the card; chosen by
+  `RTA_OIF` or by the subnet that holds the gateway), with Linux's
+  errors (`EEXIST`, `EADDRNOTAVAIL`, `ESRCH`, `ENETUNREACH`, `ENOENT`
+  without `NLM_F_CREATE`); what the stack cannot hold is `EOPNOTSUPP`
+  (another route, IPv6, the loopback interface's address, changing a
+  link) or `EBUSY` (a second address on an interface without
+  `NLM_F_REPLACE`). Only
   with `CAP_NET_ADMIN`, on a socket a process with it opened
   (`EPERM`, as Linux), and within what the process's
   network grant allows (`myos_net`'s `CONFIGURE` rules; `EACCES`).
@@ -608,12 +615,17 @@ Every other number returns `ENOSYS`.
   and `NETLINK_NO_ENOBUFS` are taken; `listen`, `accept` and `shutdown`
   are `EOPNOTSUPP`. `SO_PASSCRED` gives each message's sender in
   `SCM_CREDENTIALS` (the kernel's: process 0, user 0).
-  The interfaces beside the stack's (`net/links.zig`: a Wi-Fi
-  station's) come after the card, with no address: `ARPHRD_ETHER`,
+  The interfaces beside the card (`net/links.zig`: a Wi-Fi
+  station's) come after it, with no address until one is set or the
+  kernel's DHCP gives one once their link is up (then its default route
+  says `RTPROT_DHCP`, metric 600, and the address's `IFA_CACHEINFO`
+  what is left of the lease; one set by hand takes the interface from
+  DHCP until it is taken away): `ARPHRD_ETHER`,
   `IFF_UP` once brought up, `IFF_RUNNING` and `IFF_LOWER_UP` while
   their link is there; a change of either is an `RTM_NEWLINK` to
   `RTMGRP_LINK`. `RTM_NEWLINK` and `RTM_SETLINK` with only `IFF_UP` in
-  `ifi_change` (`ip link set ... up`) bring one up or down (the
+  `ifi_change` (`ip link set ... up`) bring one up or down (down, a
+  lease the kernel holds for it given back first; the
   loopback interface and the card only as they are); any other change
   of a link is `EOPNOTSUPP`.
 - **Packet sockets** (`socket(AF_PACKET, SOCK_RAW or SOCK_DGRAM,
@@ -707,7 +719,16 @@ Every other number returns `ENOSYS`.
   SSIDs, elements and flags checked as Linux checks them) with
   `TRIGGER_SCAN`, `NEW_SCAN_RESULTS` and `SCAN_ABORTED` told on `scan`,
   `ABORT_SCAN`, and `GET_SCAN`'s dump of what was heard in the last 30
-  s; `GET_REG` (the world domain, "00", as Linux builds it in); and
+  s; `GET_REG` (the regulatory domain: its country, "00" for the
+  world's as Linux builds it in, "98" for an intersection; its DFS
+  region; its rules); `REQ_SET_REG` (`CAP_NET_ADMIN`; two letters or
+  "00" in `REG_ALPHA2`, else `EINVAL`, more than two `ERANGE`; a hint
+  type other than the user's `EOPNOTSUPP`): a country of the database
+  compiled in holds from then on, one it does not hold changes nothing,
+  as on Linux; each change of the domain, and an access point's Country
+  element narrowing it while connected, told as `REG_CHANGE` on
+  `regulatory`; the channels `GET_WIPHY` tells held to it (disabled,
+  `NO_IR`, radar, the power); and
   `REGISTER_FRAME` with Linux's errors, frames then sent to the socket
   that registered (`NL80211_CMD_FRAME`), the registrations gone with
   it. The joining commands go to the radio's station layer, after the
@@ -719,7 +740,9 @@ Every other number returns `ENOSYS`.
   not, the ciphers and AKMs offered checked against the radio's, the
   control port and its EtherType, `CONTROL_PORT_OVER_NL80211`, and
   `SOCKET_OWNER`: the connection is the socket's, `EPERM` for another
-  one's `ASSOCIATE` or `DISCONNECT`, and ended when it closes),
+  one's `ASSOCIATE` or `DISCONNECT`, and ended when it closes; ended
+  too when the interface is brought down, with a deauthentication
+  sent, reason 3, as `cfg80211_leave` does),
   `DEAUTHENTICATE`, `DISASSOCIATE` and `DISCONNECT` (`ENOTCONN` when
   not connected), `NEW_KEY` (pairwise, group or integrity group, in
   `NL80211_ATTR_KEY` or the old attributes, checked as
@@ -735,7 +758,13 @@ Every other number returns `ENOSYS`.
   with the request's elements), no answer after the tries
   (`TIMED_OUT`), `CONNECT` with the status and both sides' elements,
   `DEAUTHENTICATE` or `DISASSOCIATE` and `DISCONNECT` (with
-  `DISCONNECTED_BY_AP` when the AP sent it); the control port's frames
+  `DISCONNECTED_BY_AP` when the AP sent it), and, with management
+  frames protected, one that is not believed (unprotected, or to all
+  without a good BIP MIC: dropped) as `UNPROT_DEAUTHENTICATE` or
+  `UNPROT_DISASSOCIATE`; the AP's action frames other than its SA Query
+  request, which the station layer answers itself, to the socket that
+  registered for them (`FRAME`), and those `FRAME` sends protected when
+  they are robust; the control port's frames
   go to the socket that owns the connection (`CONTROL_PORT_FRAME`).
   `GET_SURVEY`, the PMKSA commands, `SET_REKEY_OFFLOAD` and
   `GET_WOWLAN` are there as `wpa_supplicant` sends them and are

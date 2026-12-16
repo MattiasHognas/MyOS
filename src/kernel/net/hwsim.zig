@@ -53,8 +53,10 @@ var waiting: io.Queue = .{};
 var hearing: std.atomic.Value(u8) = .init(0xFF);
 var started = false;
 
-/// Frames sent, heard, and lost for want of room or memory.
-pub var stats: struct { sent: u64 = 0, heard: u64 = 0, lost: u64 = 0 } = .{};
+/// Frames sent (in all, and by each radio), heard, not heard (the other
+/// radio not listening, or on another channel), and lost for want of
+/// room or memory.
+pub var stats: struct { sent: u64 = 0, heard: u64 = 0, lost: u64 = 0, from: [2]u64 = .{ 0, 0 }, unheard: u64 = 0 } = .{};
 
 /// Radio `idx` (0 or 1) hears through `rx`, with `ctx`. The air's
 /// thread is started with the first. False without memory for it.
@@ -101,6 +103,13 @@ pub fn channel(idx: u1) u32 {
     return @atomicLoad(u32, &radios[idx].freq, .acquire);
 }
 
+/// What radio `idx` hears with now (its listener's context), if anything.
+pub fn listener(idx: u1) ?*anyopaque {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return if (radios[idx].rx != null) radios[idx].ctx else null;
+}
+
 /// Send `frame` from radio `idx` on its channel. False if it was lost
 /// (no room, no memory).
 pub fn send(idx: u1, frame: []const u8) bool {
@@ -122,6 +131,7 @@ pub fn send(idx: u1, frame: []const u8) bool {
     tail = f;
     queued += 1;
     stats.sent += 1;
+    stats.from[idx] += 1;
     _ = waiting.endAll(0);
     return true;
 }
@@ -151,7 +161,10 @@ fn air() void {
             if (to.rx != null and to.freq == f.freq) {
                 hearing.store(1 - @as(u8, f.from), .release);
                 stats.heard += 1;
-            } else to.rx = null;
+            } else {
+                to.rx = null;
+                stats.unheard += 1;
+            }
         }
         if (to.rx) |rx| rx(to.ctx, f.bytes, f.freq, SIGNAL_DBM);
         hearing.store(0xFF, .release);

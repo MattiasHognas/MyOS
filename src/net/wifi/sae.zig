@@ -228,6 +228,13 @@ pub const Keys = struct {
 /// PMK", (scalar + peer-scalar) mod r); the PMKID is that sum's first
 /// 16 octets. A peer that sends back our own commit is refused.
 pub fn deriveKeys(own: *const Commit, peer: *const PeerCommit) Error!Keys {
+    return deriveKeysSalted(own, peer, &.{});
+}
+
+/// `deriveKeys` with the salt of keyseed's HMAC: under hash-to-element
+/// the Rejected Groups element's list where a commit carried one
+/// (12.4.5.4), zeros otherwise (`salt` empty).
+pub fn deriveKeysSalted(own: *const Commit, peer: *const PeerCommit, salt: []const u8) Error!Keys {
     if (std.mem.eql(u8, &own.scalar, &peer.scalar) and
         std.mem.eql(u8, &encodeElement(own.element), &peer.element_bytes)) return error.Reflection;
     const a = own.pwe.mul(peer.scalar, .big) catch return error.Identity;
@@ -235,7 +242,7 @@ pub fn deriveKeys(own: *const Commit, peer: *const PeerCommit) Error!Keys {
     const k = k_point.affineCoordinates().x.toBytes(.big);
     const zero: [32]u8 = @splat(0);
     var keyseed: [32]u8 = undefined;
-    HmacSha256.create(&keyseed, &k, &zero);
+    HmacSha256.create(&keyseed, &k, if (salt.len == 0) &zero else salt);
     const sum = scalar.add(own.scalar, peer.scalar, .big) catch unreachable;
     var keys: [64]u8 = undefined;
     kdf.kdfSha256(&keyseed, "SAE KCK and PMK", &sum, &keys);
@@ -274,4 +281,63 @@ pub fn checkConfirm(keys: *const Keys, own: *const Commit, peer: *const PeerComm
     const sc = std.mem.readInt(u16, msg[0..2], .little);
     const want = confirm(&keys.kck, sc, peer.scalar, peer.element_bytes, own.scalar, encodeElement(own.element));
     if (!crypto.timing_safe.eql([32]u8, want, msg[2..34].*)) return error.BadConfirm;
+}
+
+// What a commit carries besides its fields: the anti-clogging token an AP
+// under load asks for, and under hash-to-element the groups the AP turned
+// down before (12.4.4.2.3, 12.4.6).
+
+/// Extension elements' ids: the Rejected Groups element and the
+/// Anti-Clogging Token Container element.
+pub const EXT_REJECTED_GROUPS: u8 = 92;
+pub const EXT_ANTI_CLOGGING_TOKEN: u8 = 93;
+pub const ELEMENT_EXTENSION: u8 = 255;
+
+/// The elements after a hash-to-element commit's element: the Rejected
+/// Groups element's list (the groups, two octets each, as they lie: the
+/// salt of `deriveKeysSalted`) and the token container's token.
+pub const Extras = struct {
+    rejected: []const u8 = &.{},
+    token: ?[]const u8 = null,
+};
+
+pub fn parseExtras(rest: []const u8) Error!Extras {
+    var x: Extras = .{};
+    var at: usize = 0;
+    while (at < rest.len) {
+        if (rest.len - at < 2) return error.Truncated;
+        const len = rest[at + 1];
+        if (rest.len - at - 2 < len) return error.Truncated;
+        const data = rest[at + 2 ..][0..len];
+        at += 2 + len;
+        if (rest[at - 2 - len] != ELEMENT_EXTENSION or len < 1) continue;
+        switch (data[0]) {
+            EXT_REJECTED_GROUPS => {
+                if ((len - 1) % 2 != 0) return error.Truncated;
+                x.rejected = data[1..];
+            },
+            EXT_ANTI_CLOGGING_TOKEN => x.token = data[1..],
+            else => {},
+        }
+    }
+    return x;
+}
+
+/// Whether the Rejected Groups list names `group`.
+pub fn rejects(list: []const u8, group: u16) bool {
+    var i: usize = 0;
+    while (i + 2 <= list.len) : (i += 2) {
+        if (std.mem.readInt(u16, list[i..][0..2], .little) == group) return true;
+    }
+    return false;
+}
+
+/// An extension element `ext` with `data` into `out`: its length.
+pub fn putExtension(out: []u8, ext: u8, data: []const u8) Error!usize {
+    if (data.len + 1 > 255 or out.len < 3 + data.len) return error.Truncated;
+    out[0] = ELEMENT_EXTENSION;
+    out[1] = @intCast(1 + data.len);
+    out[2] = ext;
+    @memcpy(out[3..][0..data.len], data);
+    return 3 + data.len;
 }

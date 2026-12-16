@@ -9,10 +9,25 @@
 //! the keys installed (pairwise, group, and the integrity group key with
 //! WPA3) and the AP authorized; then an ARP request and an ICMP echo
 //! request to the AP over a packet socket on `wlan0`, encrypted, the
-//! answers and a broadcast frame under the group key taken; the station
+//! answers and a broadcast frame under the group key taken; then IP over
+//! `wlan0` beside `eth0` (`ipOverWlan`): its address by DHCP from the AP,
+//! set through route netlink, a default route with a metric, the lease
+//! renewed over a UDP socket and a TCP connection, both through the
+//! stack on `wlan0`, while `eth0` keeps an address of its own; the station
 //! as `GET_STATION` tells it; and leaving. With `wrong`, the passphrase
 //! is another: the AP turns the handshake down and the station is told
 //! it was deauthenticated. Last, what the AP saw is checked.
+//!
+//! WPA3 goes further, against an AP that offers SAE's group 19 alone and
+//! asks for an anti-clogging token: a commit in group 20 turned down;
+//! then hash-to-element, naming group 20 as rejected, the token asked for
+//! and sent back, the keys salted with the rejected groups. Once joined,
+//! the frames management frame protection must leave (a broadcast
+//! deauthentication under another integrity key, one replayed, and an
+//! unprotected one to this station alone, told as `UNPROT_DEAUTHENTICATE`
+//! and answered with an SA Query, protected, that the AP answers); the
+//! AP's own SA Query request answered by the station layer; and the end
+//! a broadcast deauthentication under BIP from the AP.
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -70,6 +85,10 @@ const CMD_DEAUTHENTICATE = 39;
 const CMD_CONNECT = 46;
 const CMD_DISCONNECT = 48;
 const CMD_CONTROL_PORT_FRAME = 129;
+const CMD_REGISTER_FRAME = 58;
+const CMD_FRAME = 59;
+const CMD_UNPROT_DEAUTHENTICATE = 70;
+const ATTR_FRAME_MATCH = 91;
 
 const ATTR_IFINDEX = 3;
 const ATTR_MAC = 6;
@@ -131,12 +150,18 @@ const IFF_RUNNING = 0x40;
 /// The access point's process (0 in the AP itself, and once it is
 /// collected).
 var ap_child: u64 = 0;
+/// The pipes to stop the AP (or give it a word, `ap.control`) and take
+/// its counters (the parent's ends).
+var ap_stop: u64 = 0;
+var ap_result: u64 = 0;
 
 /// A failing check ends the test, and its AP first: killed and
 /// collected, so that nothing of this run is left on the air for the
 /// next.
 fn expect(ok: bool, check: u64) void {
     if (ok) return;
+    // (The exit status keeps only the low 8 bits of a check past 255.)
+    if (check > 255) lib.print("wifi_join: failed check {d}\n", .{check});
     if (ap_child != 0) {
         _ = lib.syscall(Sys.kill, ap_child, 9, 0); // SIGKILL
         _ = lib.syscall6(Sys.wait4, ap_child, 0, 0, 0, 0, 0);
@@ -144,7 +169,9 @@ fn expect(ok: bool, check: u64) void {
     _ = lib.syscall(Sys.exit_group, check, 0, 0);
 }
 
-const Mode = enum { wpa2, wpa3, wrong };
+/// `kernel`: WPA2, with wlan0's address from the kernel's DHCP
+/// (`kernelIp`) instead of this program's.
+const Mode = enum { wpa2, wpa3, wrong, kernel };
 
 // Netlink.
 
@@ -357,7 +384,7 @@ pub fn main() noreturn {
     const args = lib.argv();
     expect(args.len == 2, 1);
     const arg = std.mem.span(args[1]);
-    const mode: Mode = if (std.mem.eql(u8, arg, "wpa3")) .wpa3 else if (std.mem.eql(u8, arg, "wrong")) .wrong else .wpa2;
+    const mode: Mode = std.meta.stringToEnum(Mode, arg) orelse .wpa2;
 
     // The access point, in a child of its own (gone with this process).
     var stop: [2]i32 = undefined;
@@ -370,9 +397,11 @@ pub fn main() noreturn {
     expect(!lib.isError(child), 142);
     if (child == 0) {
         _ = lib.syscall(Sys.prctl, 1, 9, 0); // PR_SET_PDEATHSIG, SIGKILL
-        accessPoint(if (mode == .wpa3) .wpa3 else .wpa2, @intCast(stop[0]), @intCast(ready[1]), @intCast(result[1]));
+        accessPoint(if (mode == .wpa3) .wpa3 else .wpa2, .{ .clogging = mode == .wpa3, .lease_s = if (mode == .kernel) KERNEL_LEASE_S else ap.LEASE_S }, @intCast(stop[0]), @intCast(ready[1]), @intCast(result[1]));
     }
     ap_child = child;
+    ap_stop = @intCast(stop[1]);
+    ap_result = @intCast(result[0]);
     // The access point set up before the scan (in a Debug build its key
     // takes a while; a scan before it would find nothing).
     _ = lib.syscall(Sys.close, @intCast(ready[1]), 0, 0);
@@ -382,7 +411,9 @@ pub fn main() noreturn {
     run(mode);
 
     // What the AP saw.
-    _ = lib.syscall(Sys.write, @intCast(stop[1]), @intFromPtr("x"), 1);
+    // ("d": a deauthentication is to come from the station that left;
+    // with WPA3 the AP ended it; brought down, the station sends one.)
+    _ = lib.syscall(Sys.write, @intCast(stop[1]), @intFromPtr(if (mode == .wpa2 or mode == .kernel) "d" else "x"), 1);
     var c: ap.Counters = undefined;
     expect(lib.syscall(Sys.read, @intCast(result[0]), @intFromPtr(&c), @sizeOf(ap.Counters)) == @sizeOf(ap.Counters), 143);
     var status: i32 = 0;
@@ -392,13 +423,34 @@ pub fn main() noreturn {
     expect(c.auths == 1 and c.assocs == 1, 145);
     switch (mode) {
         .wpa2, .wpa3 => {
-            expect(c.handshakes == 1 and c.arps == 1 and c.echoes == 1, 146);
-            expect(c.deauths_rx == 1, 147);
+            // (The second ARP request: the stack's, for the AP on wlan0.)
+            expect(c.handshakes == 1 and c.arps >= 2 and c.echoes == 1, 146);
+            expect(c.dhcp_offers == 1 and c.dhcp_acks == 2 and c.dhcp_unicast == 1, 160);
+            expect(c.tcp_opened == 1 and c.tcp_echoed == "over wlan0, beside eth0".len and c.tcp_closed == 1, 161);
             expect(c.rx_dropped == 0, 137);
-            // Protected with WPA3, not with WPA2.
-            expect(c.protected_deauths_rx == @intFromBool(mode == .wpa3), 148);
+            if (mode == .wpa2) {
+                expect(c.deauths_rx == 1 and c.protected_deauths_rx == 0, 147);
+            } else {
+                // The AP ended it, under BIP.
+                expect(c.deauths_rx == 0 and c.bip_sent == 1, 148);
+                expect(c.sae_groups_refused == 1 and c.sae_tokens_asked == 1 and c.sae_tokens_back == 1, 162);
+                expect(c.sae_h2e == 1 and c.sae_rejected_groups == 1 and c.sae_rejected_offered == 0, 163);
+                expect(c.forged_sent == 3 and c.sa_query_requests == 1 and c.sa_query_answers == 1, 164);
+            }
         },
         .wrong => expect(c.bad_mic == 1 and c.handshakes == 0 and c.echoes == 0, 149),
+        .kernel => {
+            // The echo: the ICMP socket's.
+            expect(c.handshakes == 1 and c.echoes == 1, 146);
+            // Asked for twice from scratch (at the start, and after the
+            // address by hand was taken away), renewed in between (a
+            // lease of 4 s kept for longer than it lasts, never asked for
+            // from scratch meanwhile), given back once as wlan0 went down.
+            expect(c.dhcp_offers == 2 and c.dhcp_acks >= 4 and c.dhcp_unicast >= 2 and c.dhcp_releases == 1, 165);
+            expect(c.tcp_opened == 1 and c.tcp_echoed == "from the kernel's address".len and c.tcp_closed == 1, 166);
+            // (Brought down, the station leaves with a deauthentication.)
+            expect(c.deauths_rx == 1 and c.rx_dropped == 0, 167);
+        },
     }
     _ = lib.syscall(Sys.exit_group, 0, 0, 0);
     unreachable;
@@ -406,7 +458,7 @@ pub fn main() noreturn {
 
 /// The child: the AP on `hwsim0` until `stop` is readable, its counters
 /// then written to `result`.
-fn accessPoint(mode: ap.Mode, stop: u64, ready: u64, result: u64) noreturn {
+fn accessPoint(mode: ap.Mode, opts: ap.Options, stop: u64, ready: u64, result: u64) noreturn {
     const pk = lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.RAW | abi.SOCK.CLOEXEC, htons(abi.ETH_P_ALL));
     if (lib.isError(pk)) lib.exit(150);
     const udp = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM | abi.SOCK.CLOEXEC, 0);
@@ -414,9 +466,65 @@ fn accessPoint(mode: ap.Mode, stop: u64, ready: u64, result: u64) noreturn {
     if (ifreq(udp, SIOCGIFINDEX, &r) != 0) lib.exit(151);
     const ll: abi.SockaddrLl = .{ .protocol = htons(abi.ETH_P_ALL), .ifindex = std.mem.readInt(i32, r[16..20], .little) };
     if (lib.syscall(Sys.bind, pk, @intFromPtr(&ll), @sizeOf(abi.SockaddrLl)) != 0) lib.exit(152);
-    const c = ap.run(pk, stop, ready, mode, SSID, PASSPHRASE, FREQ) orelse lib.exit(153);
+    var c = ap.run(pk, stop, ready, mode, SSID, PASSPHRASE, FREQ, opts) orelse lib.exit(153);
+    c.ifindex = @intCast(ll.ifindex);
     _ = lib.syscall(Sys.write, result, @intFromPtr(&c), @sizeOf(ap.Counters));
     lib.exit(0);
+}
+
+/// One scan for the network on its channel (`FREQ`, a probe for `SSID`),
+/// then its results: whether the network was among them, its BSSID and
+/// elements then in `bssid` and `bss_ies`; how many BSSs it listed in `listed`.
+fn scanFor(ifindex: u32, ev_buf: *[4096]u8, bssid: *[6]u8, bss_ies: *[512]u8, bss_ies_len: *usize, listed: *usize) bool {
+    listed.* = 0;
+    var a: Attrs = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    const ss = a.open(ATTR_SCAN_SSIDS);
+    a.put(1, SSID);
+    a.close(ss);
+    const sf = a.open(ATTR_SCAN_FREQUENCIES);
+    a.u32_(0, FREQ);
+    a.close(sf);
+    expect(ackOf(ask(family, 0, CMD_TRIGGER_SCAN, a.bytes())) == 0, 20);
+    _ = event(&.{CMD_NEW_SCAN_RESULTS}, ev_buf) orelse {
+        expect(false, 21);
+        return false;
+    };
+    a = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    const seq = ask(family, F_DUMP, CMD_GET_SCAN, a.bytes());
+    var found = false;
+    while (true) {
+        const b = recvAll() orelse {
+            expect(false, 22);
+            return false;
+        };
+        var w: Walk = .{ .b = b };
+        while (w.next()) |m| {
+            if (m.seq != seq) {
+                if (m.kind == family) keep(m.whole);
+                continue;
+            }
+            if (m.kind == NLMSG_DONE) return found;
+            const bss = find(m.attrs, ATTR_BSS) orelse continue;
+            listed.* += 1;
+            const ies = find(bss, BSS_INFORMATION_ELEMENTS) orelse continue;
+            const ssid = ie.find(ies, ie.Id.ssid) orelse continue;
+            if (!std.mem.eql(u8, ssid.data, SSID)) continue;
+            const freq = find(bss, BSS_FREQUENCY) orelse {
+                expect(false, 23);
+                return false;
+            };
+            expect(u32Of(freq) == FREQ, 24);
+            bssid.* = (find(bss, BSS_BSSID) orelse {
+                expect(false, 25);
+                return false;
+            })[0..6].*;
+            @memcpy(bss_ies[0..ies.len], ies);
+            bss_ies_len.* = ies.len;
+            found = true;
+        }
+    }
 }
 
 fn run(mode: Mode) void {
@@ -464,52 +572,23 @@ fn run(mode: Mode) void {
     // while it is not among them, as `wpa_supplicant` scans again: a
     // scan listens a few milliseconds after its probe, and the AP, a
     // process, may not have run in them on a busy machine.
-    var ev_buf: [4096]u8 = undefined;
     var bssid: [6]u8 = undefined;
     var bss_ies: [512]u8 = undefined;
     var bss_ies_len: usize = 0;
-    var found = false;
-    for (0..SCANS) |_| {
-        a = .{};
-        a.u32_(ATTR_IFINDEX, ifindex);
-        const ss = a.open(ATTR_SCAN_SSIDS);
-        a.put(1, SSID);
-        a.close(ss);
-        const sf = a.open(ATTR_SCAN_FREQUENCIES);
-        a.u32_(0, FREQ);
-        a.close(sf);
-        expect(ackOf(ask(family, 0, CMD_TRIGGER_SCAN, a.bytes())) == 0, 20);
-        _ = event(&.{CMD_NEW_SCAN_RESULTS}, &ev_buf) orelse return expect(false, 21);
-        a = .{};
-        a.u32_(ATTR_IFINDEX, ifindex);
-        const seq = ask(family, F_DUMP, CMD_GET_SCAN, a.bytes());
-        var done = false;
-        while (!done) {
-            const b = recvAll() orelse return expect(false, 22);
-            var w: Walk = .{ .b = b };
-            while (w.next()) |m| {
-                if (m.seq != seq) {
-                    if (m.kind == family) keep(m.whole);
-                    continue;
-                }
-                if (m.kind == NLMSG_DONE) {
-                    done = true;
-                    break;
-                }
-                const bss = find(m.attrs, ATTR_BSS) orelse continue;
-                const ies = find(bss, BSS_INFORMATION_ELEMENTS) orelse continue;
-                const ssid = ie.find(ies, ie.Id.ssid) orelse continue;
-                if (!std.mem.eql(u8, ssid.data, SSID)) continue;
-                expect(u32Of(find(bss, BSS_FREQUENCY) orelse return expect(false, 23)) == FREQ, 24);
-                bssid = (find(bss, BSS_BSSID) orelse return expect(false, 25))[0..6].*;
-                @memcpy(bss_ies[0..ies.len], ies);
-                bss_ies_len = ies.len;
-                found = true;
-            }
+    var ev_buf: [4096]u8 = undefined;
+    var scans: usize = 0;
+    var listed: usize = 0;
+    while (true) : (scans += 1) {
+        if (scanFor(ifindex, &ev_buf, &bssid, &bss_ies, &bss_ies_len, &listed)) break;
+        if (scans == SCANS - 1) {
+            // Not found: what the AP and the station saw, then the check fails.
+            _ = lib.syscall(Sys.write, ap_stop, @intFromPtr("x"), 1);
+            var c: ap.Counters = .{};
+            _ = lib.syscall(Sys.read, ap_result, @intFromPtr(&c), @sizeOf(ap.Counters));
+            lib.print("wifi_join: no network in {d} scans: the AP had {d} probes, {d} answers, {d} beacons, {d} frames turned down (errno {d}) on interface {d}; the last scan listed {d} BSSs\n", .{ SCANS, c.probes, c.probe_responses, c.beacons, c.send_errors, c.send_errno, c.ifindex, listed });
+            expect(false, 26);
         }
-        if (found) break;
     }
-    expect(found, 26);
     const ap_rsn_elem = blk: {
         const e = ie.find(bss_ies[0..bss_ies_len], ie.Id.rsn) orelse return expect(false, 27);
         const at = @intFromPtr(e.data.ptr) - @intFromPtr(&bss_ies) - 2;
@@ -708,6 +787,7 @@ fn run(mode: Mode) void {
     // Authorized: the carrier is there.
     r = named("wlan0");
     expect(ifreq(udp, SIOCGIFFLAGS, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) & (IFF_UP | IFF_RUNNING) == IFF_UP | IFF_RUNNING, 96);
+    if (mode == .kernel) return kernelIp(ifindex, udp, &ev_buf);
 
     // Data over wlan0: ARP for the AP, then a ping, through a packet
     // socket; the answers, and the AP's broadcast under the group key.
@@ -753,6 +833,8 @@ fn run(mode: Mode) void {
         expect(std.mem.eql(u8, in[0..6], &@as([6]u8, @splat(0xFF))) and std.mem.eql(u8, in[14..n], "myos-group"), 111);
     }
 
+    ipOverWlan(pk, ifindex, own_addr, udp);
+
     // The station as GET_STATION tells it.
     a = .{};
     a.u32_(ATTR_IFINDEX, ifindex);
@@ -770,7 +852,9 @@ fn run(mode: Mode) void {
         expect(ackOf(seq) == 0, 129);
     }
 
-    // Leaving: the deauthentication sent (protected with WPA3), told.
+    if (wpa3) return protectedFrames(ifindex, bssid, own_addr, udp);
+
+    // Leaving: the deauthentication sent, told.
     a = .{};
     a.u32_(ATTR_IFINDEX, ifindex);
     a.u16_(ATTR_REASON_CODE, 3);
@@ -785,8 +869,52 @@ fn run(mode: Mode) void {
     expect(ackOf(ask(family, 0, CMD_DISCONNECT, a.bytes())) == 107, 134);
 }
 
-/// SAE with the AP over `AUTHENTICATE`: the commit and confirm made here,
-/// the AP's checked; the PMK.
+/// One SAE authentication frame (`transaction`, `status`, `fields`)
+/// through `AUTHENTICATE`, and the AP's answer: its status, and its
+/// fields copied to `into`. `again`: the AP's commit already taken, which
+/// may come once more before the answer to a confirm (the AP answered
+/// the commit the station layer sent again while it was still working
+/// out its own): the same one, nothing new, passed over.
+fn saeFrame(ifindex: u32, bssid: [6]u8, transaction: u16, status: u16, fields: []const u8, again: []const u8, into: []u8) struct { status: u16, fields: []const u8 } {
+    var data: [512]u8 = undefined;
+    std.mem.writeInt(u16, data[0..2], transaction, .little);
+    std.mem.writeInt(u16, data[2..4], status, .little);
+    @memcpy(data[4..][0..fields.len], fields);
+    var a: Attrs = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    a.put(ATTR_MAC, &bssid);
+    a.put(ATTR_SSID, SSID);
+    a.u32_(ATTR_WIPHY_FREQ, FREQ);
+    a.u32_(ATTR_AUTH_TYPE, AUTHTYPE_SAE);
+    a.put(ATTR_AUTH_DATA, data[0 .. 4 + fields.len]);
+    expect(ackOf(ask(family, 0, CMD_AUTHENTICATE, a.bytes())) == 0, 33);
+    var ev_buf: [2048]u8 = undefined;
+    while (true) {
+        const e = event(&.{CMD_AUTHENTICATE}, &ev_buf) orelse {
+            expect(false, 34);
+            unreachable;
+        };
+        const f = find(e.attrs, ATTR_FRAME) orelse {
+            expect(false, 63); // timed out
+            unreachable;
+        };
+        const au = wframe.parseAuth(f[24..]) catch {
+            expect(false, 64);
+            unreachable;
+        };
+        if (again.len != 0 and au.transaction == 1 and au.transaction != transaction and au.rest.len >= again.len and std.mem.eql(u8, au.rest[0..again.len], again)) continue;
+        expect(au.algorithm == wframe.AuthAlg.sae and au.transaction == transaction, 35);
+        @memcpy(into[0..au.rest.len], au.rest);
+        return .{ .status = au.status, .fields = into[0..au.rest.len] };
+    }
+}
+
+/// SAE with the AP over `AUTHENTICATE`, made here: first a commit in
+/// group 20, which the AP does not offer (turned down, the group named);
+/// then hash-to-element in group 19, with group 20 named as rejected,
+/// which the AP answers with an anti-clogging token; the commit again
+/// with the token, and the AP's commit; the confirms, the keys salted
+/// with the rejected groups. The PMK.
 fn saeJoin(ifindex: u32, bssid: [6]u8, passphrase: []const u8) [32]u8 {
     var own: [6]u8 = undefined;
     {
@@ -796,7 +924,15 @@ fn saeJoin(ifindex: u32, bssid: [6]u8, passphrase: []const u8) [32]u8 {
         own = r[18..24].*;
         _ = lib.syscall(Sys.close, udp, 0, 0);
     }
-    const pwe = sae.pweHuntingPecking(own, bssid, passphrase) catch {
+    var answer: [512]u8 = undefined;
+    // Group 20: turned down, with the group named back.
+    {
+        var g20: [2 + 48 + 96]u8 = @splat(0);
+        g20[0] = 20;
+        const r = saeFrame(ifindex, bssid, 1, 0, &g20, &.{}, &answer);
+        expect(r.status == wframe.Status.finite_cyclic_group_not_supported and r.fields.len >= 2 and r.fields[0] == 20, 48);
+    }
+    const pwe = sae.pweFromToken(sae.passwordToken(SSID, passphrase, null), own, bssid) catch {
         expect(false, 32);
         unreachable;
     };
@@ -811,78 +947,605 @@ fn saeJoin(ifindex: u32, bssid: [6]u8, passphrase: []const u8) [32]u8 {
         commit = sae.Commit.init(pwe, r1, r2) catch continue;
         break;
     }
-    var data: [4 + sae.COMMIT_LEN]u8 = undefined;
-    std.mem.writeInt(u16, data[0..2], 1, .little);
-    std.mem.writeInt(u16, data[2..4], 0, .little);
-    commit.encode(data[4..][0..sae.COMMIT_LEN]);
-    var a: Attrs = .{};
-    a.u32_(ATTR_IFINDEX, ifindex);
-    a.put(ATTR_MAC, &bssid);
-    a.put(ATTR_SSID, SSID);
-    a.u32_(ATTR_WIPHY_FREQ, FREQ);
-    a.u32_(ATTR_AUTH_TYPE, AUTHTYPE_SAE);
-    a.put(ATTR_AUTH_DATA, &data);
-    expect(ackOf(ask(family, 0, CMD_AUTHENTICATE, a.bytes())) == 0, 33);
-    var ev_buf: [2048]u8 = undefined;
+    const rejected = [_]u8{ 20, 0 };
+    var fields: [sae.COMMIT_LEN + 8 + 40]u8 = undefined;
+    commit.encode(fields[0..sae.COMMIT_LEN]);
+    var n: usize = sae.COMMIT_LEN;
+    n += sae.putExtension(fields[n..], sae.EXT_REJECTED_GROUPS, &rejected) catch unreachable;
+    // The token asked for, in its container.
+    var token: [32]u8 = undefined;
+    {
+        const r = saeFrame(ifindex, bssid, 1, wframe.Status.sae_hash_to_element, fields[0..n], &.{}, &answer);
+        expect(r.status == wframe.Status.anti_clogging_token_required and r.fields.len >= 2 and r.fields[0] == 19, 49);
+        const x = sae.parseExtras(r.fields[2..]) catch {
+            expect(false, 49);
+            unreachable;
+        };
+        const t = x.token orelse {
+            expect(false, 49);
+            unreachable;
+        };
+        expect(t.len == token.len, 49);
+        @memcpy(&token, t);
+    }
+    n += sae.putExtension(fields[n..], sae.EXT_ANTI_CLOGGING_TOKEN, &token) catch unreachable;
     var peer_bytes: [sae.COMMIT_LEN]u8 = undefined;
     {
-        const e = event(&.{CMD_AUTHENTICATE}, &ev_buf) orelse {
-            expect(false, 34);
-            unreachable;
-        };
-        const f = find(e.attrs, ATTR_FRAME) orelse {
-            expect(false, 49); // timed out
-            unreachable;
-        };
-        const au = wframe.parseAuth(f[24..]) catch {
-            expect(false, 63);
-            unreachable;
-        };
-        expect(au.algorithm == wframe.AuthAlg.sae and au.transaction == 1 and au.status == 0 and au.rest.len >= sae.COMMIT_LEN, 35);
-        @memcpy(&peer_bytes, au.rest[0..sae.COMMIT_LEN]);
+        const r = saeFrame(ifindex, bssid, 1, wframe.Status.sae_hash_to_element, fields[0..n], &.{}, &answer);
+        expect(r.status == wframe.Status.sae_hash_to_element and r.fields.len >= sae.COMMIT_LEN, 36);
+        @memcpy(&peer_bytes, r.fields[0..sae.COMMIT_LEN]);
     }
     const peer = sae.parseCommit(&peer_bytes) catch {
         expect(false, 36);
         unreachable;
     };
-    const keys = sae.deriveKeys(&commit, &peer) catch {
+    const keys = sae.deriveKeysSalted(&commit, &peer, &rejected) catch {
         expect(false, 37);
         unreachable;
     };
-    var cdata: [4 + 34]u8 = undefined;
-    std.mem.writeInt(u16, cdata[0..2], 2, .little);
-    std.mem.writeInt(u16, cdata[2..4], 0, .little);
-    sae.encodeConfirm(&keys, &commit, &peer, 1, cdata[4..][0..34]);
-    a = .{};
-    a.u32_(ATTR_IFINDEX, ifindex);
-    a.put(ATTR_MAC, &bssid);
-    a.put(ATTR_SSID, SSID);
-    a.u32_(ATTR_WIPHY_FREQ, FREQ);
-    a.u32_(ATTR_AUTH_TYPE, AUTHTYPE_SAE);
-    a.put(ATTR_AUTH_DATA, &cdata);
-    expect(ackOf(ask(family, 0, CMD_AUTHENTICATE, a.bytes())) == 0, 38);
-    while (true) {
-        const e = event(&.{CMD_AUTHENTICATE}, &ev_buf) orelse {
-            expect(false, 39);
-            unreachable;
-        };
-        const f = find(e.attrs, ATTR_FRAME) orelse {
-            expect(false, 48); // timed out
-            unreachable;
-        };
-        const au = wframe.parseAuth(f[24..]) catch {
-            expect(false, 64);
-            unreachable;
-        };
-        // The AP's commit again (it answered the commit the station
-        // layer sent again while the AP was still working out its own),
-        // told before the confirm went: the same one, nothing new.
-        if (au.transaction == 1 and au.status == 0 and au.rest.len >= sae.COMMIT_LEN and std.mem.eql(u8, au.rest[0..sae.COMMIT_LEN], &peer_bytes)) continue;
-        expect(au.transaction == 2 and au.status == 0, 46);
-        sae.checkConfirm(&keys, &commit, &peer, au.rest) catch expect(false, 47);
-        break;
+    var cdata: [34]u8 = undefined;
+    sae.encodeConfirm(&keys, &commit, &peer, 1, &cdata);
+    {
+        const r = saeFrame(ifindex, bssid, 2, 0, &cdata, &peer_bytes, &answer);
+        expect(r.status == 0, 46);
+        sae.checkConfirm(&keys, &commit, &peer, r.fields) catch expect(false, 47);
     }
     return keys.pmk;
+}
+
+/// Joined with WPA3: the frames management frame protection is for. The
+/// AP sends ("f") a broadcast deauthentication under another integrity
+/// key, one with an IPN already seen, an unprotected one to this station
+/// (told as `UNPROT_DEAUTHENTICATE`: not believed), and an SA Query
+/// request, which the station layer answers. This station then asks the
+/// AP by SA Query (`FRAME`, protected by the station layer) and takes
+/// its answer (`FRAME`, registered for); still connected. Last the AP
+/// ends it ("b") with a broadcast deauthentication under BIP, which is
+/// taken.
+fn protectedFrames(ifindex: u32, bssid: [6]u8, own: [6]u8, udp: u64) void {
+    var a: Attrs = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    a.put(ATTR_FRAME_MATCH, &.{ 8, 1 }); // SA Query's answers
+    expect(ackOf(ask(family, 0, CMD_REGISTER_FRAME, a.bytes())) == 0, 170);
+    expect(lib.syscall(Sys.write, ap_stop, @intFromPtr("f"), 1) == 1, 171);
+    var ev_buf: [4096]u8 = undefined;
+    {
+        const e = event(&.{ CMD_UNPROT_DEAUTHENTICATE, CMD_DISCONNECT }, &ev_buf) orelse return expect(false, 172);
+        expect(e.cmd == CMD_UNPROT_DEAUTHENTICATE, 173);
+        const f = find(e.attrs, ATTR_FRAME) orelse return expect(false, 174);
+        expect(f.len >= 26 and f[0] == 0xC0 and std.mem.eql(u8, f[4..10], &own), 175);
+    }
+    // The SA Query, as wpa_supplicant asks it.
+    var q: [32]u8 = undefined;
+    const req = wframe.buildSaQuery(&q, wframe.SaQuery.request, own, bssid, bssid, 0, .{ 0x4d, 0x59 }) catch unreachable;
+    a = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    a.u32_(ATTR_WIPHY_FREQ, FREQ);
+    a.put(ATTR_FRAME, req);
+    expect(ackOf(ask(family, 0, CMD_FRAME, a.bytes())) == 0, 176);
+    {
+        // (The answer to `FRAME` itself, its cookie, passed over.)
+        var no_frame: u64 = 0;
+        const f = for (0..4) |_| {
+            const e = event(&.{ CMD_FRAME, CMD_DISCONNECT }, &ev_buf) orelse return expect(false, 177);
+            expect(e.cmd == CMD_FRAME, 178);
+            if (find(e.attrs, ATTR_FRAME)) |f| break f;
+            no_frame += 1;
+            expect(find(e.attrs, 88) != null, 190); // NL80211_ATTR_COOKIE
+        } else return expect(false, 191 + no_frame);
+        // Decrypted, from the AP, the answer with the same id.
+        expect(f.len >= 28 and f[1] & 0x40 == 0 and std.mem.eql(u8, f[10..16], &bssid), 180);
+        const ans = wframe.parseSaQuery(f[24..]) orelse return expect(false, 181);
+        expect(ans.action == wframe.SaQuery.response and ans.id[0] == 0x4d and ans.id[1] == 0x59, 182);
+    }
+    // Still connected, the carrier there.
+    var r = named("wlan0");
+    expect(ifreq(udp, SIOCGIFFLAGS, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) & IFF_RUNNING != 0, 183);
+    // The AP's broadcast deauthentication under BIP: the end.
+    expect(lib.syscall(Sys.write, ap_stop, @intFromPtr("b"), 1) == 1, 184);
+    {
+        const e = event(&.{CMD_DISCONNECT}, &ev_buf) orelse return expect(false, 185);
+        expect(find(e.attrs, ATTR_DISCONNECTED_BY_AP) != null, 186);
+        expect(std.mem.readInt(u16, (find(e.attrs, ATTR_REASON_CODE) orelse return expect(false, 187))[0..2], .little) == 3, 188);
+    }
+    r = named("wlan0");
+    expect(ifreq(udp, SIOCGIFFLAGS, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) & IFF_RUNNING == 0, 189);
+}
+
+// IP over wlan0 beside eth0.
+
+const RTM_NEWADDR = 20;
+const RTM_DELADDR = 21;
+const RTM_NEWROUTE = 24;
+const RTM_DELROUTE = 25;
+const RTM_GETROUTE = 26;
+const F_CREATE = 0x400;
+const F_EXCL = 0x200;
+const IFA_LOCAL = 2;
+const IFA_ADDRESS = 1;
+const RTA_DST = 1;
+const RTA_OIF = 4;
+const RTA_GATEWAY = 5;
+const RTA_PRIORITY = 6;
+const RTA_PREFSRC = 7;
+const SIOCGIFADDR = 0x8915;
+const DHCP_XID: u32 = 0x4d794f53;
+const ROUTER = AP_IP;
+const ANY_IP = [4]u8{ 0, 0, 0, 0 };
+
+/// wlan0 gets its address by DHCP from the AP's side, as `dhclient` does
+/// (a packet socket for DISCOVER and REQUEST, the address then set through
+/// route netlink, as `ip address add`); a default route through the AP
+/// with a metric after eth0's comes and goes; the lease is renewed over a
+/// UDP socket, through the stack on wlan0; a TCP connection to the AP's
+/// echo port runs over wlan0; all while eth0 has an address of its own,
+/// and its routes stay as they were. Last, the address is taken away.
+fn ipOverWlan(pk: u64, ifindex: u32, own_addr: [6]u8, udp: u64) void {
+    // eth0's address, of its own.
+    var r = named("eth0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == 0, 200);
+    const eth0_ip = r[20..24].*;
+    expect(!std.mem.eql(u8, eth0_ip[0..3], OWN_IP[0..3]), 201);
+    // No address on wlan0 yet.
+    r = named("wlan0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == @as(u64, @bitCast(@as(i64, -99))), 202);
+
+    // DISCOVER and OFFER, REQUEST and ACK over the packet socket.
+    var out: [400]u8 = undefined;
+    var in: [1600]u8 = undefined;
+    const discover = dhcpFrame(&out, own_addr, 1, ANY_IP, null);
+    expect(lib.syscall6(Sys.sendto, pk, @intFromPtr(&out), discover, 0, 0, 0) == discover, 203);
+    const offer = dhcpAnswer(pk, &in, 2) orelse return expect(false, 204);
+    expect(std.mem.eql(u8, &offer.yiaddr, &OWN_IP) and std.mem.eql(u8, &offer.server, &AP_IP), 205);
+    const request = dhcpFrame(&out, own_addr, 3, ANY_IP, offer.yiaddr);
+    expect(lib.syscall6(Sys.sendto, pk, @intFromPtr(&out), request, 0, 0, 0) == request, 206);
+    const ack = dhcpAnswer(pk, &in, 5) orelse return expect(false, 207);
+    expect(std.mem.eql(u8, &ack.yiaddr, &OWN_IP) and ack.prefix == 24 and std.mem.eql(u8, &ack.router, &ROUTER), 208);
+
+    // The address on wlan0, through route netlink; once only.
+    const rt = lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.RAW | abi.SOCK.CLOEXEC, abi.NETLINK.ROUTE);
+    expect(!lib.isError(rt), 209);
+    const tv: abi.TimeVal = .{ .sec = 5, .usec = 0 };
+    expect(lib.syscall6(Sys.setsockopt, rt, abi.SOL.SOCKET, abi.SO.RCVTIMEO, @intFromPtr(&tv), @sizeOf(abi.TimeVal), 0) == 0, 210);
+    var ra: Attrs = .{};
+    ra.put(IFA_LOCAL, &ack.yiaddr);
+    ra.put(IFA_ADDRESS, &ack.yiaddr);
+    expect(rtChange(rt, RTM_NEWADDR, F_CREATE | F_EXCL, &addrMsg(ack.prefix, ifindex), ra.bytes()) == 0, 211);
+    expect(rtChange(rt, RTM_NEWADDR, F_CREATE | F_EXCL, &addrMsg(ack.prefix, ifindex), ra.bytes()) == 17, 212); // EEXIST
+    r = named("wlan0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == 0 and std.mem.eql(u8, r[20..24], &OWN_IP), 213);
+    r = named("eth0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == 0 and std.mem.eql(u8, r[20..24], &eth0_ip), 214);
+
+    // A default route through the AP, after eth0's (metric 600, as
+    // NetworkManager gives Wi-Fi): the AP's subnet goes over wlan0, the
+    // rest as it went.
+    ra = .{};
+    ra.put(RTA_GATEWAY, &ack.router);
+    ra.u32_(RTA_OIF, ifindex);
+    ra.u32_(RTA_PRIORITY, 600);
+    expect(rtChange(rt, RTM_NEWROUTE, F_CREATE | F_EXCL, &routeMsg(0), ra.bytes()) == 0, 215);
+    {
+        const got = routeTo(rt, AP_IP) orelse return expect(false, 216);
+        expect(got.oif == ifindex and std.mem.eql(u8, &got.prefsrc, &OWN_IP), 217);
+        const far = routeTo(rt, .{ 192, 0, 2, 1 }) orelse return expect(false, 218);
+        expect(far.oif == 2 and std.mem.eql(u8, &far.prefsrc, &eth0_ip), 219);
+    }
+    ra = .{};
+    ra.put(RTA_GATEWAY, &ack.router);
+    ra.u32_(RTA_OIF, ifindex);
+    expect(rtChange(rt, RTM_DELROUTE, 0, &routeMsg(0), ra.bytes()) == 0, 220);
+    expect(rtChange(rt, RTM_DELROUTE, 0, &routeMsg(0), ra.bytes()) == 3, 221); // ESRCH
+
+    // The lease renewed over a UDP socket: unicast to the server, from
+    // the address, through the stack on wlan0.
+    const du = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM | abi.SOCK.CLOEXEC, 0);
+    expect(!lib.isError(du), 222);
+    expect(lib.syscall6(Sys.setsockopt, du, abi.SOL.SOCKET, abi.SO.RCVTIMEO, @intFromPtr(&tv), @sizeOf(abi.TimeVal), 0) == 0, 223);
+    var here: abi.SockaddrIn = .{ .port = .{ 0, 68 } };
+    expect(lib.syscall(Sys.bind, du, @intFromPtr(&here), @sizeOf(abi.SockaddrIn)) == 0, 224);
+    {
+        const n = dhcpFrame(&out, own_addr, 3, OWN_IP, null);
+        const server: abi.SockaddrIn = .{ .port = .{ 0, 67 }, .addr = AP_IP };
+        const m = out[14 + 28 .. n];
+        expect(lib.syscall6(Sys.sendto, du, @intFromPtr(m.ptr), m.len, 0, @intFromPtr(&server), @sizeOf(abi.SockaddrIn)) == m.len, 225);
+        var from: abi.SockaddrIn = .{};
+        var from_len: u32 = @sizeOf(abi.SockaddrIn);
+        const got = lib.syscall6(Sys.recvfrom, du, @intFromPtr(&in), in.len, 0, @intFromPtr(&from), @intFromPtr(&from_len));
+        expect(!lib.isError(got) and std.mem.eql(u8, &from.addr, &AP_IP), 226);
+        const renewed = dhcpParse(in[0..got]) orelse return expect(false, 227);
+        expect(renewed.kind == 5 and std.mem.eql(u8, &renewed.yiaddr, &OWN_IP), 228);
+    }
+    _ = lib.syscall(Sys.close, du, 0, 0);
+
+    // TCP over wlan0: to the AP's echo port, from wlan0's address.
+    const ts = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.STREAM | abi.SOCK.CLOEXEC, 0);
+    expect(!lib.isError(ts), 230);
+    expect(lib.syscall6(Sys.setsockopt, ts, abi.SOL.SOCKET, abi.SO.RCVTIMEO, @intFromPtr(&tv), @sizeOf(abi.TimeVal), 0) == 0, 231);
+    const peer: abi.SockaddrIn = .{ .port = .{ 0, 7 }, .addr = AP_IP };
+    expect(lib.syscall(Sys.connect, ts, @intFromPtr(&peer), @sizeOf(abi.SockaddrIn)) == 0, 232);
+    {
+        var me: abi.SockaddrIn = .{};
+        var me_len: u32 = @sizeOf(abi.SockaddrIn);
+        expect(lib.syscall(Sys.getsockname, ts, @intFromPtr(&me), @intFromPtr(&me_len)) == 0 and std.mem.eql(u8, &me.addr, &OWN_IP), 233);
+    }
+    const said = "over wlan0, beside eth0";
+    expect(lib.syscall(Sys.write, ts, @intFromPtr(said), said.len) == said.len, 234);
+    var heard: [64]u8 = undefined;
+    var got: usize = 0;
+    while (got < said.len) {
+        const n = lib.syscall(Sys.read, ts, @intFromPtr(&heard) + got, heard.len - got);
+        if (lib.isError(n) or n == 0) return expect(false, 235);
+        got += n;
+    }
+    expect(std.mem.eql(u8, heard[0..got], said), 236);
+    // The AP closes after the one message: the end of the stream; then
+    // this end, waiting until its FIN is acknowledged (`SO_LINGER`), so
+    // the connection is gone before the address is.
+    expect(lib.syscall(Sys.read, ts, @intFromPtr(&heard), heard.len) == 0, 237);
+    const linger: abi.Linger = .{ .onoff = 1, .linger = 5 };
+    expect(lib.syscall6(Sys.setsockopt, ts, abi.SOL.SOCKET, abi.SO.LINGER, @intFromPtr(&linger), @sizeOf(abi.Linger), 0) == 0, 238);
+    expect(lib.syscall(Sys.close, ts, 0, 0) == 0, 229);
+
+    // The address taken away: wlan0 has none, eth0 keeps its own.
+    ra = .{};
+    ra.put(IFA_LOCAL, &OWN_IP);
+    expect(rtChange(rt, RTM_DELADDR, 0, &addrMsg(24, ifindex), ra.bytes()) == 0, 239);
+    r = named("wlan0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == @as(u64, @bitCast(@as(i64, -99))), 240);
+    // (The AP's subnet is no longer one of ours: eth0's default route.)
+    expect((routeTo(rt, AP_IP) orelse return expect(false, 241)).oif == 2, 241);
+    r = named("eth0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == 0 and std.mem.eql(u8, r[20..24], &eth0_ip), 242);
+    _ = lib.syscall(Sys.close, rt, 0, 0);
+}
+
+/// The seconds of the leases the AP gives in `kernel` mode: short, so
+/// that the kernel renews within the test.
+const KERNEL_LEASE_S: u32 = 4;
+const BY_HAND_IP = [4]u8{ 192, 168, 50, 3 };
+const F_REPLACE = 0x100;
+const RTPROT_DHCP = 16;
+
+/// Sleep `ms` milliseconds.
+fn sleepMs(ms: u64) void {
+    const ts: abi.TimeSpec = .{ .sec = @intCast(ms / 1000), .nsec = @intCast((ms % 1000) * std.time.ns_per_ms) };
+    _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
+}
+
+/// wlan0's IPv4 address as `SIOCGIFADDR` tells it; null: none.
+fn wlanAddress(udp: u64) ?[4]u8 {
+    var r = named("wlan0");
+    if (ifreq(udp, SIOCGIFADDR, &r) != 0) return null;
+    return r[20..24].*;
+}
+
+/// Wait up to `ms` for wlan0's address to be `want` (null: none).
+fn waitAddress(udp: u64, want: ?[4]u8, ms: u64) bool {
+    var waited: u64 = 0;
+    while (true) : (waited += 50) {
+        const now = wlanAddress(udp);
+        if (if (want) |w| (if (now) |n| std.mem.eql(u8, &n, &w) else false) else now == null) return true;
+        if (waited >= ms) return false;
+        sleepMs(50);
+    }
+}
+
+/// wlan0's address from the kernel (`stack.zig`'s keeper of it, started
+/// as its port opened): from the AP's DHCP server, with its default route
+/// (protocol DHCP, metric 600: eth0's wins), its subnet's route; a ping
+/// to the AP through an ICMP socket and a TCP echo over wlan0; the lease
+/// (4 s) renewed for longer than it lasts; an address set by hand left
+/// alone, and when it is taken away one asked for again; and as wlan0 is
+/// brought down the lease given back before the station leaves (the AP
+/// counts the release, then the station's deauthentication). eth0 keeps its address throughout.
+fn kernelIp(ifindex: u32, udp: u64, ev_buf: *[4096]u8) void {
+    var r = named("eth0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == 0, 250);
+    const eth0_ip = r[20..24].*;
+    expect(waitAddress(udp, OWN_IP, 15_000), 251);
+
+    const rt = lib.syscall(Sys.socket, abi.AF.NETLINK, abi.SOCK.RAW | abi.SOCK.CLOEXEC, abi.NETLINK.ROUTE);
+    expect(!lib.isError(rt), 252);
+    const tv: abi.TimeVal = .{ .sec = 5, .usec = 0 };
+    expect(lib.syscall6(Sys.setsockopt, rt, abi.SOL.SOCKET, abi.SO.RCVTIMEO, @intFromPtr(&tv), @sizeOf(abi.TimeVal), 0) == 0, 252);
+    {
+        const got = routeTo(rt, AP_IP) orelse return expect(false, 253);
+        expect(got.oif == ifindex and std.mem.eql(u8, &got.prefsrc, &OWN_IP), 254);
+        const far = routeTo(rt, .{ 192, 0, 2, 1 }) orelse return expect(false, 255);
+        expect(far.oif == 2 and std.mem.eql(u8, &far.prefsrc, &eth0_ip), 256);
+        const d = defaultRoute(rt, ifindex) orelse return expect(false, 257);
+        expect(d.metric == 600 and d.protocol == RTPROT_DHCP and std.mem.eql(u8, &d.gateway, &AP_IP), 258);
+    }
+
+    // A ping to the AP: an echo request through an ICMP socket, the
+    // kernel's own over wlan0.
+    {
+        const icmp = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM | abi.SOCK.CLOEXEC, abi.IPPROTO.ICMP);
+        expect(!lib.isError(icmp), 260);
+        expect(lib.syscall6(Sys.setsockopt, icmp, abi.SOL.SOCKET, abi.SO.RCVTIMEO, @intFromPtr(&tv), @sizeOf(abi.TimeVal), 0) == 0, 261);
+        const req = [_]u8{ 8, 0, 0, 0, 0, 0, 0, 1 } ++ "myos-icmp".*;
+        const to: abi.SockaddrIn = .{ .addr = AP_IP };
+        expect(lib.syscall6(Sys.sendto, icmp, @intFromPtr(&req), req.len, 0, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == req.len, 262);
+        var back: [64]u8 = undefined;
+        var from: abi.SockaddrIn = .{};
+        var from_len: u32 = @sizeOf(abi.SockaddrIn);
+        const n = lib.syscall6(Sys.recvfrom, icmp, @intFromPtr(&back), back.len, 0, @intFromPtr(&from), @intFromPtr(&from_len));
+        expect(!lib.isError(n) and n == req.len and back[0] == 0 and std.mem.eql(u8, back[8..n], req[8..]) and std.mem.eql(u8, &from.addr, &AP_IP), 263);
+        _ = lib.syscall(Sys.close, icmp, 0, 0);
+    }
+
+    // TCP to the AP's echo port, from wlan0's address.
+    {
+        const ts = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.STREAM | abi.SOCK.CLOEXEC, 0);
+        expect(!lib.isError(ts), 264);
+        expect(lib.syscall6(Sys.setsockopt, ts, abi.SOL.SOCKET, abi.SO.RCVTIMEO, @intFromPtr(&tv), @sizeOf(abi.TimeVal), 0) == 0, 264);
+        const peer: abi.SockaddrIn = .{ .port = .{ 0, 7 }, .addr = AP_IP };
+        expect(lib.syscall(Sys.connect, ts, @intFromPtr(&peer), @sizeOf(abi.SockaddrIn)) == 0, 265);
+        var me: abi.SockaddrIn = .{};
+        var me_len: u32 = @sizeOf(abi.SockaddrIn);
+        expect(lib.syscall(Sys.getsockname, ts, @intFromPtr(&me), @intFromPtr(&me_len)) == 0 and std.mem.eql(u8, &me.addr, &OWN_IP), 266);
+        const said = "from the kernel's address";
+        expect(lib.syscall(Sys.write, ts, @intFromPtr(said), said.len) == said.len, 267);
+        var heard: [64]u8 = undefined;
+        var got: usize = 0;
+        while (got < said.len) {
+            const n = lib.syscall(Sys.read, ts, @intFromPtr(&heard) + got, heard.len - got);
+            if (lib.isError(n) or n == 0) return expect(false, 268);
+            got += n;
+        }
+        expect(std.mem.eql(u8, heard[0..got], said), 268);
+        expect(lib.syscall(Sys.read, ts, @intFromPtr(&heard), heard.len) == 0, 269);
+        const linger: abi.Linger = .{ .onoff = 1, .linger = 5 };
+        expect(lib.syscall6(Sys.setsockopt, ts, abi.SOL.SOCKET, abi.SO.LINGER, @intFromPtr(&linger), @sizeOf(abi.Linger), 0) == 0, 269);
+        expect(lib.syscall(Sys.close, ts, 0, 0) == 0, 269);
+    }
+
+    // The lease kept past its 4 s: renewed at its half, the address there
+    // all along (the AP's counts say it was never asked for anew).
+    {
+        var waited: u64 = 0;
+        while (waited < 6000) : (waited += 100) {
+            const now = wlanAddress(udp) orelse return expect(false, 270);
+            expect(std.mem.eql(u8, &now, &OWN_IP), 270);
+            sleepMs(100);
+        }
+    }
+
+    // An address by hand, in place of the lease's (`ip address replace`):
+    // left alone past what the lease would have lasted.
+    var ra: Attrs = .{};
+    ra.put(IFA_LOCAL, &BY_HAND_IP);
+    ra.put(IFA_ADDRESS, &BY_HAND_IP);
+    expect(rtChange(rt, RTM_NEWADDR, F_CREATE | F_REPLACE, &addrMsg(24, ifindex), ra.bytes()) == 0, 271);
+    expect(waitAddress(udp, BY_HAND_IP, 1000), 272);
+    sleepMs(5000);
+    expect(waitAddress(udp, BY_HAND_IP, 0), 273);
+    // (Its default route stays, as `ip address replace` leaves it, but
+    // is no longer DHCP's.)
+    expect((defaultRoute(rt, ifindex) orelse return expect(false, 274)).protocol != RTPROT_DHCP, 274);
+    // Taken away: the kernel asks for one again.
+    expect(rtChange(rt, RTM_DELADDR, 0, &addrMsg(24, ifindex), ra.bytes()) == 0, 275);
+    expect(waitAddress(udp, OWN_IP, 15_000), 276);
+
+    // wlan0 brought down: the lease given back, then the station leaves.
+    r = named("wlan0");
+    std.mem.writeInt(u16, r[16..18], 0, .little);
+    expect(ifreq(udp, SIOCSIFFLAGS, &r) == 0, 277);
+    {
+        const e = event(&.{CMD_DISCONNECT}, ev_buf) orelse return expect(false, 278);
+        expect(find(e.attrs, ATTR_DISCONNECTED_BY_AP) == null, 278);
+    }
+    expect(waitAddress(udp, null, 2000), 279);
+    expect(defaultRoute(rt, ifindex) == null, 280);
+    r = named("eth0");
+    expect(ifreq(udp, SIOCGIFADDR, &r) == 0 and std.mem.eql(u8, r[20..24], &eth0_ip), 281);
+    _ = lib.syscall(Sys.close, rt, 0, 0);
+}
+
+/// The default route through the interface `oif` in the main table, as
+/// `ip route` lists it (a dump): its gateway, metric and protocol; null
+/// if there is none.
+const DefaultRoute = struct { gateway: [4]u8, metric: u32, protocol: u8 };
+
+fn defaultRoute(fd: u64, oif: u32) ?DefaultRoute {
+    const seq = rtSend(fd, RTM_GETROUTE, F_DUMP, &routeMsg(0), &.{});
+    var found: ?DefaultRoute = null;
+    var b: [8192]u8 = undefined;
+    while (true) {
+        const n = lib.syscall6(Sys.recvfrom, fd, @intFromPtr(&b), b.len, 0, 0, 0);
+        if (lib.isError(n)) return null;
+        var at: usize = 0;
+        while (at + 16 <= n) {
+            const len = std.mem.readInt(u32, b[at..][0..4], .little);
+            if (len < 16 or at + len > n) break;
+            const kind = std.mem.readInt(u16, b[at + 4 ..][0..2], .little);
+            if (std.mem.readInt(u32, b[at + 8 ..][0..4], .little) == seq) {
+                if (kind == NLMSG_DONE or kind == NLMSG_ERROR) return found;
+                if (kind == RTM_NEWROUTE and len >= 28 and b[at + 17] == 0 and b[at + 20] == 254) {
+                    const attrs = b[at + 28 .. at + len];
+                    const o = find(attrs, RTA_OIF);
+                    if (o != null and u32Of(o.?) == oif) {
+                        const g = find(attrs, RTA_GATEWAY);
+                        const m = find(attrs, RTA_PRIORITY);
+                        found = .{ .gateway = if (g) |x| x[0..4].* else @splat(0), .metric = if (m) |x| u32Of(x) else 0, .protocol = b[at + 21] };
+                    }
+                }
+            }
+            at += (len + 3) & ~@as(usize, 3);
+        }
+    }
+}
+
+fn addrMsg(prefix: u8, ifindex: u32) [8]u8 {
+    var b: [8]u8 = .{ abi.AF.INET, prefix, 0, 0, 0, 0, 0, 0 };
+    std.mem.writeInt(u32, b[4..8], ifindex, .little);
+    return b;
+}
+
+/// An `rtmsg` for a route of `dst_len` in the main table, as `ip route`
+/// sends it (boot protocol, universe scope, unicast).
+fn routeMsg(dst_len: u8) [12]u8 {
+    return .{ abi.AF.INET, dst_len, 0, 0, 254, 3, 0, 1, 0, 0, 0, 0 };
+}
+
+var rt_seq: u32 = 1000;
+
+/// Send a route netlink request of `kind` with `body` and `attrs`, with
+/// an acknowledgement asked for: its error (0: none; -1: no answer).
+fn rtChange(fd: u64, kind: u16, flags: u16, body: []const u8, attrs: []const u8) i32 {
+    const seq = rtSend(fd, kind, flags | F_ACK, body, attrs);
+    var b: [4096]u8 = undefined;
+    for (0..8) |_| {
+        const n = lib.syscall6(Sys.recvfrom, fd, @intFromPtr(&b), b.len, 0, 0, 0);
+        if (lib.isError(n)) return -1;
+        var at: usize = 0;
+        while (at + 20 <= n) {
+            const len = std.mem.readInt(u32, b[at..][0..4], .little);
+            if (len < 16 or at + len > n) break;
+            if (std.mem.readInt(u16, b[at + 4 ..][0..2], .little) == NLMSG_ERROR and std.mem.readInt(u32, b[at + 8 ..][0..4], .little) == seq)
+                return -std.mem.readInt(i32, b[at + 16 ..][0..4], .little);
+            at += (len + 3) & ~@as(usize, 3);
+        }
+    }
+    return -1;
+}
+
+fn rtSend(fd: u64, kind: u16, flags: u16, body: []const u8, attrs: []const u8) u32 {
+    rt_seq += 1;
+    var m: [512]u8 = @splat(0);
+    const len = 16 + body.len + attrs.len;
+    std.mem.writeInt(u32, m[0..4], @intCast(len), .little);
+    std.mem.writeInt(u16, m[4..6], kind, .little);
+    std.mem.writeInt(u16, m[6..8], flags | F_REQUEST, .little);
+    std.mem.writeInt(u32, m[8..12], rt_seq, .little);
+    @memcpy(m[16..][0..body.len], body);
+    @memcpy(m[16 + body.len ..][0..attrs.len], attrs);
+    _ = lib.syscall6(Sys.sendto, fd, @intFromPtr(&m), len, 0, 0, 0);
+    return rt_seq;
+}
+
+/// `ip route get`: the interface and source address of the route to
+/// `dst`; null when there is none.
+fn routeTo(fd: u64, dst: [4]u8) ?struct { oif: u32, prefsrc: [4]u8 } {
+    var a: Attrs = .{};
+    a.put(RTA_DST, &dst);
+    var body = routeMsg(32);
+    body[4] = 0;
+    body[5] = 0;
+    body[7] = 0;
+    const seq = rtSend(fd, RTM_GETROUTE, 0, &body, a.bytes());
+    var b: [4096]u8 = undefined;
+    for (0..8) |_| {
+        const n = lib.syscall6(Sys.recvfrom, fd, @intFromPtr(&b), b.len, 0, 0, 0);
+        if (lib.isError(n)) return null;
+        var at: usize = 0;
+        while (at + 16 <= n) {
+            const len = std.mem.readInt(u32, b[at..][0..4], .little);
+            if (len < 16 or at + len > n) break;
+            const kind = std.mem.readInt(u16, b[at + 4 ..][0..2], .little);
+            if (std.mem.readInt(u32, b[at + 8 ..][0..4], .little) == seq) {
+                if (kind == NLMSG_ERROR) return null;
+                if (kind == RTM_NEWROUTE and len >= 28) {
+                    const oif = find(b[at + 28 .. at + len], RTA_OIF) orelse return null;
+                    const src = find(b[at + 28 .. at + len], RTA_PREFSRC) orelse return null;
+                    return .{ .oif = u32Of(oif), .prefsrc = src[0..4].* };
+                }
+            }
+            at += (len + 3) & ~@as(usize, 3);
+        }
+    }
+    return null;
+}
+
+/// A DHCP message of `kind` from `chaddr`, as `dhclient` sends it on a
+/// packet socket: in an Ethernet frame to everyone, from 0.0.0.0 (or
+/// `ciaddr` when renewing), with the address `requested` asked for and
+/// the server named (`ROUTER`) when given. Its length.
+fn dhcpFrame(out: *[400]u8, chaddr: [6]u8, kind: u8, ciaddr: [4]u8, requested: ?[4]u8) usize {
+    @memset(out, 0);
+    @memset(out[0..6], 0xFF);
+    @memcpy(out[6..12], &chaddr);
+    std.mem.writeInt(u16, out[12..14], 0x0800, .big);
+    const m = out[14 + 28 ..];
+    m[0] = 1;
+    m[1] = 1;
+    m[2] = 6;
+    std.mem.writeInt(u32, m[4..8], DHCP_XID, .big);
+    if (std.mem.eql(u8, &ciaddr, &ANY_IP)) std.mem.writeInt(u16, m[10..12], 0x8000, .big); // broadcast
+    @memcpy(m[12..16], &ciaddr);
+    @memcpy(m[28..34], &chaddr);
+    @memcpy(m[236..240], &[_]u8{ 99, 130, 83, 99 });
+    var o: usize = 240;
+    m[o..][0..3].* = .{ 53, 1, kind };
+    o += 3;
+    if (requested) |a| {
+        m[o..][0..6].* = [_]u8{ 50, 4 } ++ a;
+        o += 6;
+        m[o..][0..6].* = [_]u8{ 54, 4 } ++ ROUTER;
+        o += 6;
+    }
+    m[o..][0..5].* = .{ 55, 3, 1, 3, 51 };
+    o += 5;
+    m[o] = 255;
+    const dhcp_len = 300;
+    const udp_len = 8 + dhcp_len;
+    const ip = out[14..][0..20];
+    ip.* = .{ 0x45, 0, 0, 0, 0, 0, 0, 0, 64, 17, 0, 0 } ++ ciaddr ++ [_]u8{ 255, 255, 255, 255 };
+    std.mem.writeInt(u16, ip[2..4], 20 + udp_len, .big);
+    std.mem.writeInt(u16, ip[10..12], checksum(ip), .big);
+    const u = out[34..][0..8];
+    std.mem.writeInt(u16, u[0..2], 68, .big);
+    std.mem.writeInt(u16, u[2..4], 67, .big);
+    std.mem.writeInt(u16, u[4..6], udp_len, .big);
+    return 14 + 20 + udp_len;
+}
+
+const Dhcp = struct { kind: u8 = 0, yiaddr: [4]u8 = ANY_IP, server: [4]u8 = ANY_IP, router: [4]u8 = ANY_IP, prefix: u8 = 0 };
+
+/// A DHCP answer (BOOTREPLY) to this station's exchange.
+fn dhcpParse(m: []const u8) ?Dhcp {
+    if (m.len < 240 or m[0] != 2 or std.mem.readInt(u32, m[4..8], .big) != DHCP_XID) return null;
+    var d: Dhcp = .{ .yiaddr = m[16..20].* };
+    var i: usize = 240;
+    while (i + 2 <= m.len and m[i] != 255) {
+        if (m[i] == 0) {
+            i += 1;
+            continue;
+        }
+        const n = m[i + 1];
+        if (i + 2 + n > m.len) return null;
+        const v = m[i + 2 ..][0..n];
+        switch (m[i]) {
+            53 => if (n == 1) {
+                d.kind = v[0];
+            },
+            54 => if (n == 4) {
+                d.server = v[0..4].*;
+            },
+            3 => if (n >= 4) {
+                d.router = v[0..4].*;
+            },
+            1 => if (n == 4) {
+                d.prefix = @intCast(@popCount(std.mem.readInt(u32, v[0..4], .big)));
+            },
+            else => {},
+        }
+        i += 2 + n;
+    }
+    return d;
+}
+
+/// The next DHCP answer of `kind` the packet socket takes.
+fn dhcpAnswer(pk: u64, in: *[1600]u8, kind: u8) ?Dhcp {
+    for (0..16) |_| {
+        const n = recvFrame(pk, in, 0x0800) orelse return null;
+        if (n < 14 + 28 + 240 or in[14 + 9] != 17) continue;
+        if (std.mem.readInt(u16, in[14 + 22 ..][0..2], .big) != 68) continue;
+        const d = dhcpParse(in[14 + 28 .. n]) orelse continue;
+        if (d.kind == kind) return d;
+    }
+    return null;
 }
 
 /// The next frame of `ethertype` the packet socket takes: its length.

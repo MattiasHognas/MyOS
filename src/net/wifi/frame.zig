@@ -223,6 +223,10 @@ pub const Reason = struct {
     pub const prev_auth_not_valid: u16 = 2;
     pub const deauth_leaving: u16 = 3;
     pub const inactivity: u16 = 4;
+    /// A frame of class 3 from a station not associated: what an AP that
+    /// lost a station's state says, and what has a station with
+    /// protected management frames ask by SA Query.
+    pub const class3_from_nonassoc: u16 = 7;
     pub const microchip_mic_failure: u16 = 14;
     pub const fourway_handshake_timeout: u16 = 15;
     pub const group_key_update_timeout: u16 = 16;
@@ -459,4 +463,58 @@ pub fn buildDataFromAp(buf: []u8, da: Addr, bssid: Addr, sa: Addr, seq: u12, eth
     try w.u16be(ethertype);
     try w.put(payload);
     return w.written();
+}
+
+// Action frames.
+
+/// Action categories this layer names (clause 9.4.1.11).
+pub const Category = struct {
+    pub const public: u8 = 4;
+    pub const ht: u8 = 7;
+    pub const sa_query: u8 = 8;
+    pub const unprotected_wnm: u8 = 11;
+    pub const self_protected: u8 = 15;
+    pub const unprotected_dmg: u8 = 20;
+    pub const vht: u8 = 21;
+    pub const unprotected_s1g: u8 = 22;
+    pub const vendor_specific: u8 = 127;
+};
+
+/// Whether an action frame of `category` is a robust management frame,
+/// protected once management frames are (clause 9.4.1.11, Table 9-51;
+/// as Linux's `_ieee80211_is_robust_mgmt_frame`): all but the categories
+/// that are sent before or without keys.
+pub fn isRobustAction(category: u8) bool {
+    return switch (category & 0x7f) {
+        Category.public, Category.ht, Category.unprotected_wnm, Category.self_protected, Category.unprotected_dmg, Category.vht, Category.unprotected_s1g, Category.vendor_specific => false,
+        else => true,
+    };
+}
+
+/// SA Query's actions (clause 9.6.9) and its transaction identifier's
+/// length.
+pub const SaQuery = struct {
+    pub const request: u8 = 0;
+    pub const response: u8 = 1;
+    pub const ID_LEN = 2;
+};
+
+/// An SA Query request or response from `sa` to `da` in the BSS `bssid`
+/// with the transaction identifier `id`.
+pub fn buildSaQuery(buf: []u8, action: u8, sa: Addr, da: Addr, bssid: Addr, seq: u12, id: [SaQuery.ID_LEN]u8) Error![]u8 {
+    var w: Writer = .{ .buf = buf };
+    try putHeader(&w, FrameControl.make(.management, Mgmt.action, 0), da, sa, bssid, seq);
+    try w.byte(Category.sa_query);
+    try w.byte(action);
+    try w.put(&id);
+    return w.written();
+}
+
+pub const SaQueryFrame = struct { action: u8, id: [SaQuery.ID_LEN]u8 };
+
+/// An action frame's body, if it is an SA Query.
+pub fn parseSaQuery(body: []const u8) ?SaQueryFrame {
+    if (body.len < 2 + SaQuery.ID_LEN or body[0] != Category.sa_query) return null;
+    if (body[1] != SaQuery.request and body[1] != SaQuery.response) return null;
+    return .{ .action = body[1], .id = body[2..4].* };
 }

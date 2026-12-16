@@ -7,7 +7,11 @@
 //! CCMP and GCMP in software with a replay check for each key, the port
 //! closed to all but the control port's frames (EAPOL) until the
 //! supplicant authorizes the AP, and management frames protected once
-//! protected management frames are on.
+//! protected management frames are on: the pairwise key over
+//! deauthentications, disassociations and robust action frames, BIP over
+//! group-addressed ones, an unprotected deauthentication or
+//! disassociation told as such (for the supplicant's SA Query) rather than
+//! believed, and the AP's SA Query requests answered.
 //!
 //! No kernel dependencies: a step (a frame received, a request, a frame
 //! to send, a deadline) changes the station and says in an `Out` what is
@@ -18,14 +22,14 @@
 //! The supplicant is a program (`wpa_supplicant`, or a test speaking
 //! `nl80211` itself): the station layer does no 4-way handshake and no
 //! SAE of its own, as mac80211 does none. Not here yet: QoS (WMM) data,
-//! power save, roaming, aggregation, fragments, the integrity of group
-//! management frames (BIP); see `docs/todo.md`.
+//! power save, roaming, aggregation, fragments; see `docs/todo.md`.
 
 const std = @import("std");
 const wifi = @import("wifi");
 const frame = wifi.frame;
 const ie = wifi.ie;
 const cipher = wifi.cipher;
+const bip = wifi.bip;
 
 pub const Addr = [6]u8;
 
@@ -81,6 +85,14 @@ pub const Event = union(enum) {
     /// A deauthentication or disassociation sent or received
     /// (`NL80211_CMD_DEAUTHENTICATE`, `DISASSOCIATE`).
     leave: struct { frame: []const u8, disassoc: bool },
+    /// An unprotected deauthentication or disassociation where
+    /// management frames are protected: not believed, told for the
+    /// supplicant to ask the AP by SA Query (`NL80211_CMD_UNPROT_DEAUTHENTICATE`,
+    /// `UNPROT_DISASSOCIATE`).
+    unprot_leave: struct { frame: []const u8, disassoc: bool },
+    /// An action frame for the programs that registered for it
+    /// (`NL80211_CMD_FRAME`), decrypted if it came protected.
+    rx_mgmt: []const u8,
     /// The connection is over (`NL80211_CMD_DISCONNECT`).
     disconnect: struct { reason: u16, by_ap: bool },
     /// A frame of the control port to the supplicant
@@ -134,9 +146,14 @@ pub const Counters = struct {
     /// Frames dropped: not decrypted, replays, unprotected where
     /// protection is on, the port closed.
     rx_dropped: u32 = 0,
-    /// Protected management frames taken (deauthentications and
-    /// disassociations decrypted).
+    /// Protected management frames taken (deauthentications,
+    /// disassociations and action frames decrypted, or group-addressed
+    /// ones whose BIP MIC held).
     rx_protected_mgmt: u32 = 0,
+    /// Unprotected deauthentications and disassociations told as such.
+    rx_unprot_mgmt: u32 = 0,
+    /// SA Query requests from the AP answered.
+    sa_query_answered: u32 = 0,
 };
 
 pub const Station = struct {
@@ -325,10 +342,12 @@ pub const Station = struct {
         if (data.len > 32 or seq.len > 6) return error.Invalid;
         if (pairwise and idx != 0) return error.Invalid;
         if (!pairwise and (idx == 0 or idx >= s.gtk.len)) return error.Invalid;
-        // Integrity group keys (4, 5) are kept; frames protected with
-        // them are not checked yet.
         if (pairwise or idx <= 3) {
             const kind = cipher.Kind.fromSuite(suite) orelse return error.NotSupported;
+            if (data.len != kind.keyLen()) return error.Invalid;
+        } else {
+            // The integrity group keys (4, 5): BIP's.
+            const kind = bip.Kind.fromSuite(suite) orelse return error.NotSupported;
             if (data.len != kind.keyLen()) return error.Invalid;
         }
         const slot: *?Key = if (pairwise) &s.ptk else &s.gtk[idx];
@@ -344,7 +363,18 @@ pub const Station = struct {
                 l.* = start - 1;
             };
         }
+        // An integrity group key's IPN is the last the AP used (the
+        // IGTK KDE's): only a larger one is taken, as mac80211 takes it.
+        if (!pairwise and idx > 3 and seq.len > 0) {
+            var b: [6]u8 = @splat(0);
+            @memcpy(b[0..seq.len], seq);
+            k.replay.last[IPN_SLOT] = std.mem.readInt(u48, &b, .little);
+        }
     }
+
+    /// Where an integrity group key keeps its IPN (the slot of frames
+    /// without a TID).
+    const IPN_SLOT = 16;
 
     pub fn delKey(s: *Station, idx: u8, pairwise: bool) Error!void {
         if (pairwise) {
@@ -410,6 +440,22 @@ pub const Station = struct {
         if (!s.sendPayload(dest, s.own, ethertype, payload, unencrypted, out)) return error.Invalid;
     }
 
+    /// `FRAME`: a management frame a program sends as it is; a robust
+    /// action frame to the AP is protected with the pairwise key once
+    /// management frames are (as mac80211's `ieee80211_tx` does).
+    pub fn sendMgmt(s: *Station, f: []const u8, out: *Out) Error!void {
+        const h = frame.parseHeader(f) catch return error.Invalid;
+        if (h.fc.frameType() != .management or f.len > MAX_FRAME - cipher.HDR_LEN - 16) return error.Invalid;
+        if (h.fc.has(frame.FC_PROTECTED)) return error.Invalid;
+        const robust = h.fc.subtype() == frame.Mgmt.action and f.len > h.len and frame.isRobustAction(f[h.len]);
+        if (robust and s.mfp and s.ptk != null and s.state == .associated and std.mem.eql(u8, &h.addr1, &s.bssid)) {
+            out.tx = s.protect(f, &out.tx_buf) catch return error.Invalid;
+            return;
+        }
+        @memcpy(out.tx_buf[0..f.len], f);
+        out.tx = out.tx_buf[0..f.len];
+    }
+
     fn sendPayload(s: *Station, da: Addr, sa: Addr, ethertype: u16, payload: []const u8, unencrypted: bool, out: *Out) bool {
         if (s.state != .associated) return false;
         const control = ethertype == s.control_port_ethertype;
@@ -435,7 +481,7 @@ pub const Station = struct {
         const h = frame.parseHeader(f) catch return;
         if (!std.mem.eql(u8, &h.addr1, &s.own) and h.addr1[0] & 1 == 0) return;
         switch (h.fc.frameType()) {
-            .management => s.receiveMgmt(&h, f, out),
+            .management => if (h.fc.subtype() == frame.Mgmt.action) s.receiveAction(&h, f, out) else s.receiveMgmt(&h, f, out),
             .data => s.receiveData(&h, f, out),
             else => return,
         }
@@ -487,7 +533,15 @@ pub const Station = struct {
             frame.Mgmt.deauth, frame.Mgmt.disassoc => {
                 var plain: [64]u8 = undefined;
                 var g = f;
-                if (h.fc.has(frame.FC_PROTECTED)) {
+                const disassoc = h.fc.subtype() == frame.Mgmt.disassoc;
+                if (h.addr1[0] & 1 != 0) {
+                    // Group-addressed: with protected management frames,
+                    // believed only under BIP.
+                    if (s.mfp) {
+                        if (!bip.hasMme(f)) return s.unprotected(f, disassoc, out);
+                        g = f[0 .. s.checkBip(f) orelse return s.dropped()];
+                    }
+                } else if (h.fc.has(frame.FC_PROTECTED)) {
                     const k = &(s.ptk orelse return s.dropped());
                     const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped();
                     const d = cipher.decrypt(kind, k.data[0..k.len], f, &plain) catch return s.dropped();
@@ -497,11 +551,10 @@ pub const Station = struct {
                 } else if (s.mfp and s.ptk != null) {
                     // Unprotected, where it must be protected: not
                     // believed (anyone could have sent it).
-                    return s.dropped();
+                    return s.unprotected(f, disassoc, out);
                 }
                 const reason = frame.parseReason(g[h.len..]) catch return;
                 const was_connected = s.state == .associated;
-                const disassoc = h.fc.subtype() == frame.Mgmt.disassoc;
                 out.event(.{ .leave = .{ .frame = out.keep(g), .disassoc = disassoc } });
                 if (was_connected) out.event(.{ .disconnect = .{ .reason = reason, .by_ap = true } });
                 s.drop();
@@ -512,6 +565,71 @@ pub const Station = struct {
 
     fn dropped(s: *Station) void {
         s.counters.rx_dropped +%= 1;
+    }
+
+    /// An unprotected deauthentication or disassociation where it must
+    /// be protected: dropped, and told as such (as mac80211's
+    /// `cfg80211_rx_unprot_mlme_mgmt`), so that the supplicant can ask
+    /// the AP by SA Query whether the association still holds.
+    fn unprotected(s: *Station, f: []const u8, disassoc: bool, out: *Out) void {
+        s.dropped();
+        s.counters.rx_unprot_mgmt +%= 1;
+        out.event(.{ .unprot_leave = .{ .frame = out.keep(f), .disassoc = disassoc } });
+    }
+
+    /// A group-addressed management frame's MME checked under the
+    /// integrity group key it names, and its IPN against the key's last:
+    /// the length of the frame without the MME, or null.
+    fn checkBip(s: *Station, f: []const u8) ?usize {
+        for ([_]u8{ 4, 5 }) |idx| {
+            const k = &(s.gtk[idx] orelse continue);
+            const kind = bip.Kind.fromSuite(k.suite) orelse continue;
+            const m = bip.findMme(kind, f) catch continue;
+            if (m.key_id != idx) continue;
+            _ = bip.verify(kind, k.data[0..k.len], f) catch return null;
+            if (!k.replay.accept(IPN_SLOT, m.ipn)) return null;
+            s.counters.rx_protected_mgmt +%= 1;
+            return m.plain_len;
+        }
+        return null;
+    }
+
+    /// An action frame to this station: decrypted if protected (only
+    /// from the AP, with the pairwise key); a robust one that came
+    /// unprotected where management frames are protected is dropped. The
+    /// AP's SA Query request is answered here, as mac80211 answers it;
+    /// the rest go to the programs registered for them. Group-addressed
+    /// action frames are not taken.
+    fn receiveAction(s: *Station, h: *const frame.Header, f: []const u8, out: *Out) void {
+        if (h.addr1[0] & 1 != 0 or f.len <= h.len) return;
+        var g = f;
+        if (h.fc.has(frame.FC_PROTECTED)) {
+            if (!s.fromBss(h) or !s.mfp) return s.dropped();
+            const k = &(s.ptk orelse return s.dropped());
+            const kind = cipher.Kind.fromSuite(k.suite) orelse return s.dropped();
+            const d = cipher.decrypt(kind, k.data[0..k.len], f, &out.mgmt_buf) catch return s.dropped();
+            if (!k.replay.accept(16, d.pn)) return s.dropped();
+            if (d.frame.len <= h.len or !frame.isRobustAction(d.frame[h.len])) return s.dropped();
+            g = d.frame;
+            s.counters.rx_protected_mgmt +%= 1;
+        } else if (frame.isRobustAction(f[h.len]) and s.mfp and s.ptk != null) {
+            return s.dropped();
+        } else {
+            g = out.keep(f);
+        }
+        if (frame.parseSaQuery(g[h.len..])) |q| if (q.action == frame.SaQuery.request) {
+            if (s.state != .associated or !s.fromBss(h)) return;
+            const r = frame.buildSaQuery(&out.eth_buf, frame.SaQuery.response, s.own, s.bssid, s.bssid, s.nextSeq(), q.id) catch return;
+            if (s.mfp and s.ptk != null) {
+                out.tx = s.protect(r, &out.tx_buf) catch return;
+            } else {
+                @memcpy(out.tx_buf[0..r.len], r);
+                out.tx = out.tx_buf[0..r.len];
+            }
+            s.counters.sa_query_answered +%= 1;
+            return;
+        };
+        out.event(.{ .rx_mgmt = g });
     }
 
     fn receiveData(s: *Station, h: *const frame.Header, f: []const u8, out: *Out) void {

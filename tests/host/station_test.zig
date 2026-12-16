@@ -228,10 +228,14 @@ test "protected management frames: our deauthentication protected; the AP's unpr
     try joined(&s, true);
     try s.addKey(0, ie.Cipher.ccmp128, &TK, &.{}, true);
     try s.authorize(AP, true);
-    // An unprotected deauthentication: dropped, still connected.
+    // An unprotected deauthentication: dropped, still connected, told as
+    // unprotected (for the supplicant's SA Query).
     s.receive(try frame.buildLeave(&buf, frame.Mgmt.deauth, AP, OWN, AP, 9, 7), -30, 7, &out);
-    try expectEqual(@as(usize, 0), out.n_events);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{.unprot_leave}, kinds());
+    try expect(!out.eventList()[0].unprot_leave.disassoc);
     try expectEqual(station.State.associated, s.state);
+    try expectEqual(@as(u32, 1), s.counters.rx_unprot_mgmt);
+    out.reset();
     // A protected one: taken, told as from the AP.
     const plain = try frame.buildLeave(&buf, frame.Mgmt.deauth, AP, OWN, AP, 10, 7);
     s.receive(try cipher.encrypt(.ccmp128, &TK, 3, 0, plain, &enc), -30, 8, &out);
@@ -293,4 +297,109 @@ test "scan results: beacons and probe responses heard; a probe request built" {
     try expectEqualSlices(u8, &frame.broadcast, &ph.addr1);
     try expectEqualSlices(u8, "myos", ie.find(p[ph.len..], ie.Id.ssid).?.data);
     try expectEqualSlices(u8, &.{7}, ie.find(p[ph.len..], 221).?.data);
+}
+
+const IGTK: [16]u8 = @splat(0x3c);
+
+test "BIP: a broadcast deauthentication under the integrity group key taken; forged, replayed or unprotected ones not" {
+    var s: station.Station = undefined;
+    try joined(&s, true);
+    try s.addKey(0, ie.Cipher.ccmp128, &TK, &.{}, true);
+    // The IGTK, its IPN the last the AP used (5); a wrong length refused.
+    try expectError(error.Invalid, s.addKey(4, ie.Cipher.bip_cmac128, IGTK[0..8], &.{}, false));
+    try expectError(error.NotSupported, s.addKey(4, ie.Cipher.ccmp128, &IGTK, &.{}, false));
+    try s.addKey(4, ie.Cipher.bip_cmac128, &IGTK, &.{ 5, 0, 0, 0, 0, 0 }, false);
+    try s.authorize(AP, true);
+    const plain = try frame.buildLeave(&buf, frame.Mgmt.deauth, AP, frame.broadcast, AP, 11, 3);
+    // Without an MME: told as unprotected, still connected.
+    s.receive(plain, -30, 9, &out);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{.unprot_leave}, kinds());
+    try expectEqual(station.State.associated, s.state);
+    out.reset();
+    // Under another key (forged): dropped, nothing told.
+    var other = IGTK;
+    other[0] ^= 1;
+    s.receive(try wifi.bip.protect(.cmac128, &other, 4, 6, plain, &enc), -30, 9, &out);
+    try expectEqual(@as(usize, 0), out.n_events);
+    // The IPN the AP had already used: a replay.
+    s.receive(try wifi.bip.protect(.cmac128, &IGTK, 4, 5, plain, &enc), -30, 9, &out);
+    try expectEqual(@as(usize, 0), out.n_events);
+    // Naming the other key id: dropped.
+    s.receive(try wifi.bip.protect(.cmac128, &IGTK, 5, 6, plain, &enc), -30, 9, &out);
+    try expectEqual(@as(usize, 0), out.n_events);
+    try expectEqual(station.State.associated, s.state);
+    try expectEqual(@as(u32, 4), s.counters.rx_dropped);
+    // The AP's own: taken, the connection over.
+    s.receive(try wifi.bip.protect(.cmac128, &IGTK, 4, 6, plain, &enc), -30, 9, &out);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{ .leave, .disconnect }, kinds());
+    try expect(out.eventList()[1].disconnect.by_ap and out.eventList()[1].disconnect.reason == 3);
+    try expectEqual(station.State.idle, s.state);
+    try expectEqual(@as(u32, 1), s.counters.rx_protected_mgmt);
+    out.reset();
+    // Without protected management frames a broadcast one is believed.
+    try joined(&s, false);
+    s.receive(try frame.buildLeave(&buf, frame.Mgmt.deauth, AP, frame.broadcast, AP, 11, 3), -30, 9, &out);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{ .leave, .disconnect }, kinds());
+    out.reset();
+    // GMAC-256 where the AP chose it.
+    try joined(&s, true);
+    try s.addKey(0, ie.Cipher.ccmp128, &TK, &.{}, true);
+    const k32 = IGTK ++ IGTK;
+    try s.addKey(5, ie.Cipher.bip_gmac256, &k32, &.{}, false);
+    s.receive(try wifi.bip.protect(.gmac256, &k32, 5, 1, try frame.buildLeave(&buf, frame.Mgmt.deauth, AP, frame.broadcast, AP, 12, 3), &enc), -30, 9, &out);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{ .leave, .disconnect }, kinds());
+    out.reset();
+}
+
+test "SA Query: the AP's request answered under the pairwise key; robust action frames protected both ways" {
+    var s: station.Station = undefined;
+    try joined(&s, true);
+    try s.addKey(0, ie.Cipher.ccmp128, &TK, &.{}, true);
+    // The AP's request, protected: answered, protected, nothing told.
+    const req = try frame.buildSaQuery(&buf, frame.SaQuery.request, AP, OWN, AP, 12, .{ 0xab, 0xcd });
+    s.receive(try cipher.encrypt(.ccmp128, &TK, 4, 0, req, &enc), -30, 10, &out);
+    try expectEqual(@as(usize, 0), out.n_events);
+    {
+        const d = try cipher.decrypt(.ccmp128, &TK, out.tx.?, &enc);
+        const h = try frame.parseHeader(d.frame);
+        try expectEqualSlices(u8, &AP, &h.addr1);
+        const q = frame.parseSaQuery(d.frame[h.len..]).?;
+        try expectEqual(frame.SaQuery.response, q.action);
+        try expectEqualSlices(u8, &.{ 0xab, 0xcd }, &q.id);
+    }
+    try expectEqual(@as(u32, 1), s.counters.sa_query_answered);
+    out.reset();
+    // The same request in the clear: dropped, not answered.
+    s.receive(req, -30, 10, &out);
+    try expect(out.tx == null and out.n_events == 0);
+    // A response the supplicant waits for, protected: told, decrypted.
+    const resp = try frame.buildSaQuery(&buf, frame.SaQuery.response, AP, OWN, AP, 13, .{ 1, 2 });
+    s.receive(try cipher.encrypt(.ccmp128, &TK, 5, 0, resp, &enc), -30, 11, &out);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{.rx_mgmt}, kinds());
+    try expectEqualSlices(u8, resp, out.eventList()[0].rx_mgmt);
+    out.reset();
+    // A public action frame in the clear is not robust: told.
+    var public = [_]u8{ 0xd0, 0 } ++ @as([22]u8, @splat(0)) ++ [_]u8{ frame.Category.public, 9 };
+    @memcpy(public[4..10], &OWN);
+    @memcpy(public[10..16], &AP);
+    @memcpy(public[16..22], &AP);
+    s.receive(&public, -30, 11, &out);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{.rx_mgmt}, kinds());
+    out.reset();
+    // The supplicant's request (`FRAME`): protected; a public action
+    // frame sent as it is.
+    try s.sendMgmt(try frame.buildSaQuery(&buf, frame.SaQuery.request, OWN, AP, AP, 1, .{ 3, 4 }), &out);
+    {
+        const h = try frame.parseHeader(out.tx.?);
+        try expect(h.fc.has(frame.FC_PROTECTED));
+        const d = try cipher.decrypt(.ccmp128, &TK, out.tx.?, &enc);
+        try expectEqual(frame.SaQuery.request, frame.parseSaQuery(d.frame[h.len..]).?.action);
+    }
+    out.reset();
+    @memcpy(public[4..10], &AP);
+    @memcpy(public[10..16], &OWN);
+    try s.sendMgmt(&public, &out);
+    try expectEqualSlices(u8, &public, out.tx.?);
+    out.reset();
+    try expectError(error.Invalid, s.sendMgmt(&.{ 0x08, 0 }, &out));
 }

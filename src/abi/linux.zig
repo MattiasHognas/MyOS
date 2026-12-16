@@ -1666,6 +1666,8 @@ pub const IPPROTO = struct {
     pub const ICMP = 1;
     pub const TCP = 6;
     pub const UDP = 17;
+    /// A raw socket's: what it sends carries its own IP header.
+    pub const RAW = 255;
 };
 
 /// Options of the IP level (`IPPROTO.IP`).
@@ -1676,6 +1678,9 @@ pub const IP = struct {
     /// Each datagram received says where it came to: a control message
     /// of this type (`struct in_pktinfo`); one sent picks its source.
     pub const PKTINFO = 8;
+    /// The program writes the IP header of what a raw socket sends (on
+    /// from the start for protocol 255).
+    pub const HDRINCL = 3;
 };
 
 /// Option levels and options (`setsockopt`, `getsockopt`).

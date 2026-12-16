@@ -969,6 +969,30 @@ With one CPU the program reads only once the driver's thread waits
 again, so everything the driver does for a key comes before it; in
 ring 0 the interrupt handler wrote the same two registers (and the
 pointer's upper half besides) before the program ran.
+### IP over a second device
+
+The stack keeps addresses, routes and an ARP table for each interface
+(`eth0` and `wlan0` alike), and every datagram it sends is routed:
+longest prefix, then the default route of the lowest metric. Under
+KVM, `--myos-only`, four CPUs, the virtio-net card; "before" is the
+tree with one interface (6cf6152). The card's benchmarks are single
+runs; the HTTP ones medians of three runs of each tree, taken in turn:
+
+| Benchmark | Before | After |
+| --- | --- | --- |
+| `udp_rtt_host` | 70.9 µs | 71.0 µs |
+| `tcp_rx_host` | 186 µs | 181 µs |
+| `http_go`, 1 / 2 / 4 threads | 6850 / 10034 / 11899 | 6598 / 8497 / 11362 |
+| `http_aspnet`, 1 / 2 / 4 threads | 8696 / 12346 / 15250 | 9179 / 11577 / 15167 |
+
+- Through the card nothing changed: the route is looked up in a few
+  interfaces' entries, and loopback before any of them.
+- The HTTP benchmarks run on loopback; their runs spread as widely as
+  the two trees differ. `http_go` with two threads falls in two groups
+  in both trees (about 8,400 and about 10,100 requests a second):
+  before, one run of three gave 9,142; after, two of three gave about
+  8,450. A first run of the tree before gave 7,638 / 9,142 / 13,812
+  and 11,047 / 12,377 / 15,844, well above every later run of either.
 
 ## Room on the kernel stack
 
@@ -1012,9 +1036,9 @@ under KVM on my machine; CI's emulator measures some 500 bytes more):
 
 | Run | Deepest stack use, bytes |
 | --- | --- |
-| The in-kernel suite (`tests_kvm`, 288 cases), `MYOS_STACK_PEAK` | 10 336 |
-| The same, `MYOS_STACK_PEAK_GROWING` | 10 912 |
-| The scenario `userland`, the boot into Debian (`userland_debian`) | 10 824 |
+| The in-kernel suite (`tests_kvm`, 303 cases), `MYOS_STACK_PEAK` | 10 696 |
+| The same, `MYOS_STACK_PEAK_GROWING` | 11 272 |
+| The scenario `userland`, the boot into Debian (`userland_debian`) | 11 152 |
 
 The deepest chain today, with the probe (10 712 bytes), is a page of a
 file read from myfs under a path's copy from user memory, in
@@ -1064,7 +1088,7 @@ that copies a link of the image up through the overlay into myfs
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
 | `tests/support/` | QEMU exit device helper for the test kernel |
 | `tests/models/` | Models of the blocking protocols, checked in every order of their steps (see [testing](testing.md#model-checks)) |
-| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](persistence.md#the-tools-mkfs-myfs-and-fsck-myfs) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/archive/` makes the archive CI's `apt` installs from (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches, and the archive's; `tools/seed-debs/` makes the seed's packages into `.deb` files again, for the "userland" scenario to serve; `tools/screen-check/` holds QEMU's picture of the screen to libdrm's `modetest` patterns, for the "modetest" scenario |
+| `tools/` | Tools that are not part of the OS. `tools/modelcheck/` is the model checker; `tools/syscall-survey/` measures which system calls a Linux program needs (`docs/linux-programs.md`); `tools/bench/` compares speed with Linux; `tools/mkgpt/` writes a GPT; `tools/mkfat/` and `tools/mkerofs/` make FAT32 and EROFS volumes; `tools/mkfs-myfs/` and `tools/fsck-myfs/` make and check [myfs](persistence.md#the-tools-mkfs-myfs-and-fsck-myfs) volumes; `tools/crash-replay/` replays a recorded run at every crash point; `tools/net-peer/` is the host's end of the network tests (and, with `--serve`, the "userland" scenario's copy of an archive); `tools/seed/` makes the seed (CI only) and pins it; `tools/archive/` makes the archive CI's `apt` installs from (CI only) and pins it; `tools/userland-list/` makes the list of packages `userland install debian` fetches, and the archive's; `tools/seed-debs/` makes the seed's packages into `.deb` files again, for the "userland" scenario to serve; `tools/screen-check/` holds QEMU's picture of the screen to libdrm's `modetest` patterns, for the "modetest" scenario; `tools/regdb/` holds wireless-regdb's `db.txt` (a pinned release, its SHA-256 checked, ISC licence) and makes it into the table of countries the kernel builds in, at build time |
 | `scripts/` | Build, run, test, release, CI install scripts and the GDB setup |
 | `VERSION` | `<major>.<minor>` of the next release (see [releases](#releases)) |
 | `linker.ld`, `limine.conf` | Kernel link layout (a position-independent executable linked at 0xffffffff80000000) and boot menu, which turns on KASLR |
@@ -1393,7 +1417,10 @@ package
   and `libvulkan1`, with `glmark2-es2-wayland` and `vulkan-tools`
   (`vkcube`): of these only `mesa-vulkan-drivers`, `glmark2-es2-wayland`,
   `glmark2-data`, `libwayland-egl1` and `vulkan-tools` were not already
-  there, 5 packages and 20.4 MiB.
+  there, 5 packages and 20.4 MiB. And `wpasupplicant` (wlan0's address
+  is the kernel's DHCP's): 7 packages, 1.9 MiB (`libnl-3-200`,
+  `libnl-genl-3-200`, `libnl-route-3-200`, `libpcsclite1`,
+  `libreadline8t64` and `readline-common` with it).
   `tools/archive/packages.list` is what those need beyond the
   seed's packages, themselves included: made, never edited, by
   `tools/userland-list --needed-by`, which follows `Depends` and
@@ -1458,8 +1485,8 @@ package
   `tools/archive/make.sh zig-out/archive` makes the real one on any
   host.
 - **Its size** (as `tools/archive/make.sh` makes it from the list of
-  2026-12-15): `archive.tar` is 148.3 MiB (155,453,440 bytes), 194
-  packages (192 of `packages.list` and the 2 of `updates.list`) and two
+  2026-12-15): `archive.tar` is 150.1 MiB (157,440,000 bytes), 201
+  packages (199 of `packages.list` and the 2 of `updates.list`) and two
   indexes.
 
 ### Debian from the prompt

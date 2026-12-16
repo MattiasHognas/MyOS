@@ -1615,9 +1615,10 @@ boot_scenario() {
                 # session-userland-mark.txt at #mark), or with the
                 # archive in a boot after it, which shows that what apt
                 # installed is there after a restart.
-                local apt_lines=/dev/null tls_lines=/dev/null root_lines=/dev/null debian_timeout="$timeout_s" debian_prompt="$MYOS_PROMPT_TIMEOUT"
-                local debian_mark=tests/shell/session-userland-mark.txt
-                rm -f "$out/userland/debian-archive" "$out/userland/debian-updates" "$out/userland/tls" "$out/userland/root-more"
+                local apt_lines=/dev/null tls_lines=/dev/null root_lines=/dev/null wifi_lines=/dev/null debian_timeout="$timeout_s" debian_prompt="$MYOS_PROMPT_TIMEOUT"
+                local debian_mark=tests/shell/session-userland-mark.txt names
+                names=$(grep -v '^#' tools/archive/names.txt)
+                rm -f "$out/userland/debian-archive" "$out/userland/debian-updates" "$out/userland/tls" "$out/userland/root-more" "$out/userland/wifi"
                 if [[ -d "$served/debian" ]]; then
                     apt_lines=tests/shell/session-userland-apt.txt
                     # Debian's own `dpkg --root` into a tree on the volume
@@ -1633,6 +1634,34 @@ boot_scenario() {
                     debian_mark=/dev/null
                     grep -c '\.deb$' tools/archive/packages.list >"$out/userland/debian-archive"
                     grep -c '\.deb$' tools/archive/updates.list >"$out/userland/debian-updates"
+                    # Debian's wpa_supplicant on the virtual radio pair
+                    # (session-userland-wifi.txt). The archive pinned
+                    # before wpasupplicant was in packages.list (by its
+                    # checksum, below) leaves that part out, saying so,
+                    # and apt installs the rest; any other archive must
+                    # have every package of the list, or the scenario
+                    # fails.
+                    local wpa_deb in_pool listed served_sha
+                    local before_wifi=b52fb40ce1eed53e8fc5351e2242d11f1bd4e320f334c62fbb2967745559bb29
+                    wpa_deb=$(awk '$1 == "wpasupplicant" {print $5}' tools/archive/packages.list)
+                    in_pool=$(find "$served/debian/pool" -name '*.deb' | wc -l)
+                    listed=$(grep -c '\.deb$' tools/archive/packages.list)
+                    rm -f "$out/userland/archive-short"
+                    if [[ -n "$wpa_deb" && -f "$served/debian/$wpa_deb" ]] && ((in_pool >= listed)); then
+                        wifi_lines=tests/shell/session-userland-wifi.txt
+                        : >"$out/userland/wifi"
+                    else
+                        served_sha=$(sha256sum "${MYOS_ARCHIVE:-zig-out/archive/archive.tar}" | cut -d' ' -f1)
+                        if [[ "$served_sha" == "$before_wifi" ]]; then
+                            echo "SKIP [userland]: Debian's wpa_supplicant on the virtual radios: the pinned archive predates wpasupplicant ($in_pool of the list's $listed packages); rebuilt by the Seed workflow"
+                            names=$(grep -vx wpasupplicant <<<"$names")
+                            echo "$in_pool" >"$out/userland/debian-archive"
+                        else
+                            echo "$in_pool of $listed, wpasupplicant ${wpa_deb:-not listed}" >"$out/userland/archive-short"
+                            wifi_lines=tests/shell/session-userland-wifi.txt
+                            : >"$out/userland/wifi"
+                        fi
+                    fi
                     if serve_tls "$served"; then
                         tls_lines=tests/shell/session-userland-tls.txt
                         echo "$tls_port" >"$out/userland/tls"
@@ -1642,10 +1671,11 @@ boot_scenario() {
                 fi
                 sed -e '/^#debian-archive$/{' -e "r $apt_lines" -e 'd' -e '}' tests/shell/session-userland-debian.txt |
                     sed -e '/^#tls$/{' -e "r $tls_lines" -e 'd' -e '}' |
+                    sed -e '/^#wifi$/{' -e "r $wifi_lines" -e 'd' -e '}' |
                     sed -e '/^#root-more$/{' -e "r $root_lines" -e 'd' -e '}' |
                     sed -e '/^#mark$/{' -e "r $debian_mark" -e 'd' -e '}' |
                     sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@TLSPORT@/$tls_port/g" \
-                        -e "s/@NAMES@/$(grep -v '^#' tools/archive/names.txt | tr '\n' ' ' | sed 's/ *$//')/" >"$out/userland/session-debian.txt"
+                        -e "s/@NAMES@/$(tr '\n' ' ' <<<"$names" | sed 's/ *$//')/" >"$out/userland/session-debian.txt"
                 # The network of this boot as QEMU's card saw it (a pcap of
                 # every frame, `filter-dump`), for what went wrong with a
                 # fetch: kept only when a check of this boot fails.
@@ -1658,6 +1688,9 @@ boot_scenario() {
                 [[ -n "${MYOS_USERLAND_PCAP_MAXLEN:-}" ]] && pcap_maxlen=",maxlen=$MYOS_USERLAND_PCAP_MAXLEN"
                 mkdir -p "$out/userland_debian"
                 scenario_args+=(-object "filter-dump,id=userland-net,netdev=net0,file=$out/userland_debian/net.pcap$pcap_maxlen")
+                # With its lines, the virtual radio pair for Debian's
+                # wpa_supplicant (session-userland-wifi.txt).
+                if [[ -f "$out/userland/wifi" ]]; then scenario_args+=(-fw_cfg "name=opt/myos/wifi,string=1"); fi
                 MYOS_PROMPT_TIMEOUT="$debian_prompt" timeout_s="$debian_timeout" boot_served userland_debian "$dpkg_cpu" 2 userland_installed "$out/userland/session-debian.txt" "$out/userland/state.img"
                 scenario_args=("${args_before[@]}")
                 if [[ -n "$tls_pid" ]]; then
@@ -3012,6 +3045,48 @@ run_scenario() {
                 expect_line '^debian-audit=0$'
                 expect_line '^debian-install-took [0-9]+ s$'
                 expect_line '^debian-volume [0-9]+ [0-9]+$'
+                # Debian's wpa_supplicant on the virtual radio pair
+                # (session-userland-wifi.txt): WPA2-PSK and WPA3-SAE
+                # joined, wlan0's address then from the AP's server by the
+                # kernel's DHCP (as wpa_cli tells it), a TCP echo across
+                # from bash; with WPA3 the AP's anti-clogging token, and
+                # its forged and unprotected deauthentications not
+                # believed (an SA Query, the connection kept); a wrong
+                # passphrase failing at the 4-way handshake, nothing
+                # asked of DHCP; each time the AP's counts.
+                # (Left out, saying so, with the archive pinned before it
+                # had wpasupplicant; any other archive short of a package fails.)
+                if [[ -f "$out/userland/archive-short" ]]; then fail "the archive served lacks packages of tools/archive/packages.list ($(<"$out/userland/archive-short")), and is not the one pinned before wpasupplicant"; fi
+                if [[ -f "$out/userland/wifi" ]]; then
+                    expect_line '^MYOS_WIFI_RADIOS wlan0 hwsim0$'
+                    expect_line '^wpa_supplicant v2\.'
+                    local wifi_net
+                    # (Each AP set up before wpa_supplicant starts: below 120
+                    # quarter seconds.)
+                    for wifi_net in wpa2 wpa3 wrong; do expect_line "^ap-$wifi_net-ready=([0-9]|[1-9][0-9]|1[01][0-9])\$"; done
+                    for wifi_net in wpa2 wpa3; do
+                        expect_line "^wpa-$wifi_net-started=0\$"
+                        expect_line "^wlan0-$wifi_net ip_address=192\\.168\\.50\\.2\$"
+                        expect_line "^over-$wifi_net\$"
+                        expect_line "^tcp-$wifi_net=0\$"
+                        expect_line "^ap-$wifi_net-ended=0\$"
+                        if grep -q "^wpa-$wifi_net-log" "$log"; then fail "wpa_supplicant did not join the $wifi_net network (its log follows wpa-$wifi_net-log in $log)"; fi
+                    done
+                    expect_line '^wpa-wpa2-state key_mgmt=WPA2-PSK pairwise_cipher=CCMP wpa_state=COMPLETED$'
+                    # (A fresh lease, or one held over from the network before
+                    # renewed: an AP of the same address answers either.)
+                    expect_line '^wifi-ap auths=1 assocs=1 handshakes=1 bad_mic=0 arps=[0-9]+ echoes=0 dhcp_offers=[01] dhcp_acks=[1-9][0-9]* dhcp_releases=[01]$'
+                    expect_line '^wifi-ap tcp_opened=1 tcp_echoed=[1-9][0-9]* tcp_closed=1 deauths_rx=1 protected_deauths_rx=0 rx_dropped=0$'
+                    expect_line '^wpa-wpa3-state key_mgmt=SAE pairwise_cipher=CCMP pmf=2 wpa_state=COMPLETED$'
+                    expect_line '^wpa-wpa3-after-state key_mgmt=SAE pairwise_cipher=CCMP pmf=2 wpa_state=COMPLETED$'
+                    expect_line '^sa-query-sent=1 unprot=[1-9]'
+                    expect_line '^wifi-ap tcp_opened=1 tcp_echoed=[1-9][0-9]* tcp_closed=1 deauths_rx=1 protected_deauths_rx=1 rx_dropped=0$'
+                    expect_line '^wifi-ap sae_groups_refused=0 sae_tokens_asked=1 sae_tokens_back=1 sae_h2e=0 sa_query_requests=1 sa_query_answers=1 forged_sent=3 bip_sent=0$'
+                    expect_line '^wpa-wrong-state wpa_state=(SCANNING|DISCONNECTED|ASSOCIATING|AUTHENTICATING|ASSOCIATED|4WAY_HANDSHAKE)$'
+                    expect_line '^wrong-4way-failed=[1-9]'
+                    expect_line '^ap-wrong-ended=0$'
+                    expect_line '^wifi-ap auths=[1-9][0-9]* assocs=[1-9][0-9]* handshakes=0 bad_mic=[1-9][0-9]* arps=0 echoes=0 dhcp_offers=0 dhcp_acks=0 dhcp_releases=0$'
+                fi
                 # The first desktop's packages: each program runs, sway's
                 # libraries are all found and Mesa's driver and LLVM are
                 # not among them, and what the packages' scripts make

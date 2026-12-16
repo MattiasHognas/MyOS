@@ -9,7 +9,7 @@ const links = kernel_root.kernel.net.links;
 const heap = kernel_root.kernel.heap;
 
 /// Its interface number while it is there (`links.newIndex`).
-var index: u32 = 0;
+pub var index: u32 = 0;
 pub const MAC: [6]u8 = .{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x40 };
 
 var ctx_byte: u8 = 0;

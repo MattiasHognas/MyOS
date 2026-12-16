@@ -303,7 +303,7 @@ fn netConfigure() void {
                 .nothing, .no_answer, .renewed => {},
                 .refused, .expired => |why| log_net.info("the lease was {s}: {s}", .{
                     @tagName(why),
-                    if (stack.address != 0) stack.describe(&line) else "no address",
+                    if (stack.card.address != 0) stack.describe(&line) else "no address",
                 }),
             },
             .no_card => break,
@@ -671,6 +671,10 @@ noinline fn initRest() void {
     // there (below).
     kernel.driver_programs.find(initrd_image);
     kernel.net.stack.start(); // card or no card: the loopback address
+    // The interfaces beside the card that have DHCP (a Wi-Fi station's)
+    // get their address from the kernel once their link is up. Not in
+    // the test kernel: its cases and scenarios ask for it.
+    if (comptime !build_options.is_test) kernel.net.stack.dhcp_on_links = true;
     if (kernel.net.netdev.first()) |dev0| {
         kernel.net.stack.init(dev0);
         // The address is asked for once threads run. Not in the test

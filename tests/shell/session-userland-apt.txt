@@ -108,6 +108,7 @@ rm -r /etc/myos/profiles/usr /srv/held && profiles load; curl -fsS -o /dev/null 
 #tls
 dpkg --audit; echo debian-audit=$?
 echo debian-volume $(df -k / | awk 'NR == 2 {print $3, $4}')
+#wifi
 foot --version; sway --version; seatd -v; evtest --version
 grim -h | head -1; wayland-info --help | head -1; wtype 2>&1 | head -1; wlr-randr 2>&1 | tail -1
 LD_TRACE_LOADED_OBJECTS=1 sway >/tmp/sway-ldd.txt; grep -o -E 'lib(wlroots-0\.18|EGL|gbm)\.so[.0-9]*' /tmp/sway-ldd.txt | sort -u >/tmp/sway-some.txt

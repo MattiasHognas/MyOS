@@ -331,6 +331,30 @@ pub fn writeIpv4(buf: []u8, src: Ip, dst: Ip, proto: u8, id: u16, payload_len: u
     put16(buf, 10, checksum(buf[0..IP_HEADER], 0));
 }
 
+/// The length of the IPv4 header at the start of `datagram`, as its
+/// first byte says; null if that is shorter than a header or longer than
+/// the datagram.
+pub fn rawHeaderLen(datagram: []const u8) ?usize {
+    if (datagram.len < IP_HEADER) return null;
+    const len = @as(usize, datagram[0] & 0x0f) * 4;
+    return if (len < IP_HEADER or len > datagram.len) null else len;
+}
+
+/// What the kernel sets in the header of a datagram a raw socket's
+/// program wrote whole (`IPPROTO_RAW`, `IP_HDRINCL`), as Linux's
+/// `raw_send_hdrinc`: the total length and the checksum always, the
+/// source address (`src`) and the identification (`id`) where the
+/// program left them 0. The rest stays as written. `b` holds a header
+/// `rawHeaderLen` took.
+pub fn fillRawHeader(b: []u8, src: Ip, id: u16) void {
+    const len = rawHeaderLen(b).?;
+    put16(b, 2, @intCast(b.len));
+    if (get16(b, 4) == 0) put16(b, 4, id);
+    if (get32(b, 12) == 0) put32(b, 12, src);
+    put16(b, 10, 0);
+    put16(b, 10, checksum(b[0..len], 0));
+}
+
 // ICMP (RFC 792): echo
 
 pub const ICMP_ECHO_REPLY: u8 = 0;

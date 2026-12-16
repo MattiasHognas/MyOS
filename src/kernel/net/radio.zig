@@ -17,7 +17,8 @@ const std = @import("std");
 pub const Addr = [6]u8;
 
 /// A channel (`struct ieee80211_channel`): its centre frequency in MHz,
-/// the most power allowed in dBm, and what the regulatory rules forbid.
+/// the most power it sends in dBm, and what it cannot do; what the
+/// regulatory domain forbids is added where it is read (`regdom.channel`).
 pub const Channel = struct {
     freq: u32,
     max_power: u8 = 20,
@@ -286,7 +287,7 @@ pub const rates_2ghz = [_]Rate{
 pub const channels_5ghz = blk: {
     const numbers = [_]u32{ 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165 };
     var list: [numbers.len]Channel = undefined;
-    for (&list, numbers) |*c, n| c.* = .{ .freq = 5000 + 5 * n, .flags = if (n >= 52 and n <= 144) Channel.RADAR | Channel.NO_IR else 0 };
+    for (&list, numbers) |*c, n| c.* = .{ .freq = 5000 + 5 * n };
     break :blk list;
 };
 pub const rates_5ghz = [_]Rate{

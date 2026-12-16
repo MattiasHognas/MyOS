@@ -533,7 +533,7 @@ fn netlinkProgram() TestError!void {
     const memory = helpers.footprint();
     const code = helpers.runProgram("/test/netlink") orelse return error.Failed;
     if (code != 0) report("/test/netlink failed check", code);
-    const kept = stack.address == root.kernel.net.packet.ip(10, 0, 2, 15) and stack.gateway == root.kernel.net.packet.ip(10, 0, 2, 2);
+    const kept = stack.card.address == root.kernel.net.packet.ip(10, 0, 2, 15) and stack.card.gateway == root.kernel.net.packet.ip(10, 0, 2, 2);
     helpers.useQemuAddress();
     try check(code == 0);
     try check(kept);
@@ -565,17 +565,24 @@ fn nl80211Program() TestError!void {
 /// Joining Wi-Fi networks from ring 3 (`/test/wifi_join`): the station
 /// layer on the virtual radio pair's first radio (`wlan0`), the test's
 /// access point on the second through `hwsim0`, in a process of its own.
-/// WPA2 (PSK), WPA3 (SAE, management frames protected), and WPA2 with
+/// WPA2 (PSK), WPA3 (SAE through a group turned down, hash-to-element
+/// and an anti-clogging token; management frames protected: BIP, forged
+/// and unprotected deauthentications, SA Query both ways), and WPA2 with
 /// another passphrase, which the AP turns down. No frame lost on the
 /// air; the memory is given back.
 fn wifiJoinProgram() TestError!void {
     try check(interfaceNumbersOwn());
+    // `eth0` with an address of its own while `wlan0` carries IP beside it.
+    const set = helpers.cardAddressed();
+    defer if (set) root.kernel.net.stack.setAddress(0, 0, 0);
     // (A warm-up first: the heap may grow, the air's threads start.)
     inline for (.{ "wpa2", "wpa3", "wrong" }) |m| _ = joinOnce(m);
     const memory = helpers.footprint();
     const lost = root.kernel.hwsim.stats.lost;
     inline for (.{ "wpa2", "wpa3", "wrong" }) |m| try check(joinOnce(m));
     try check(root.kernel.hwsim.stats.lost == lost);
+    // The connections over wlan0 gone, none left waiting (TIME_WAIT).
+    try check(helpers.networkTcpSettled());
     try expectFootprint(memory);
 }
 
@@ -602,28 +609,96 @@ fn interfaceNumbersOwn() bool {
     return true;
 }
 
+/// The kernel's DHCP on an interface beside the card (`/test/wifi_join
+/// kernel`): once the station's port opens, wlan0's keeper (a thread of
+/// the stack's) gets its address from the AP's DHCP server, with a
+/// default route of metric 600 behind eth0's; renews its short lease;
+/// leaves an address set by hand alone and asks again when it is taken
+/// away; gives the lease back as wlan0 is brought down; and ends with the
+/// interface. eth0's own lease, from QEMU's server, is not touched. No
+/// keeper is left, and the memory is given back.
+fn wifiKernelDhcp() TestError!void {
+    const stack = root.kernel.net.stack;
+    _ = root.kernel.driver_programs.waitCards(10_000);
+    try check(stack.configure(3000));
+    defer stack.clearAddress();
+    const card = stack.card_dhcp.lease orelse return error.Failed;
+    const card_address = stack.card.address;
+    stack.dhcp_on_links = true;
+    defer stack.dhcp_on_links = false;
+    // (A warm-up first: the heap may grow, the air's threads start.)
+    _ = joinOnce("kernel");
+    try check(keepersGone());
+    const memory = helpers.footprint();
+    try check(joinOnce("kernel"));
+    try check(keepersGone());
+    const now = stack.card_dhcp.lease orelse return error.Failed;
+    try check(stack.card.address == card_address and now.start_ms == card.start_ms and now.server == card.server);
+    try check(helpers.networkTcpSettled());
+    try expectFootprint(memory);
+}
+
+/// Whether the keepers of the interfaces beside the card have all ended
+/// (within two seconds of their interfaces going).
+fn keepersGone() bool {
+    var waited: usize = 0;
+    while (root.kernel.net.stack.keepersRunning() != 0) : (waited += 1) {
+        if (waited == 200) return false;
+        root.kernel.timer.sleepMs(10);
+    }
+    return true;
+}
+
 /// One run of `/test/wifi_join` with `mode`: whether it passed.
 fn joinOnce(comptime mode: []const u8) bool {
-    _ = root.kernel.wlan.plugVirtual() orelse return false;
+    const air = root.kernel.hwsim.stats;
+    const wiphy = root.kernel.wlan.plugVirtual() orelse return false;
     if (!root.kernel.hwsim.plugMonitor(.{ 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 }, 2412)) {
         _ = root.kernel.wlan.unplug();
         return false;
     }
     const code = helpers.runProgramArgs("/test/wifi_join", &.{ "wifi_join", mode }, &.{});
+    if (code == 26) joinScanReport(wiphy, air);
+    // With WPA3, what the station layer did with the AP's frames: the
+    // forged and the replayed broadcast deauthentications and the
+    // unprotected one dropped, that one told; the AP's SA Query answered;
+    // the deauthentication under BIP and the SA Query's answer taken.
+    const pmf_ok = if (comptime std.mem.eql(u8, mode, "wpa3")) blk: {
+        const c = root.kernel.wlan.counters() orelse break :blk false;
+        break :blk c.rx_unprot_mgmt == 1 and c.sa_query_answered == 1 and c.rx_dropped == 3 and c.rx_protected_mgmt >= 3;
+    } else true;
+    if (code == 0 and !pmf_ok) report("/test/wifi_join " ++ mode ++ ": the station layer's counters of protected management frames", 0);
     root.kernel.hwsim.unplugMonitor();
     const gone = root.kernel.wlan.unplug();
     if (code != 0) report("/test/wifi_join " ++ mode ++ " failed check", code orelse 999);
-    return code == 0 and gone;
+    return code == 0 and pmf_ok and gone;
+}
+
+/// The network not found by a scan: what the station's scans did, the
+/// channel as the regulatory domain left it, and the air.
+fn joinScanReport(wiphy: u32, before: @TypeOf(root.kernel.hwsim.stats)) void {
+    const hwsim = root.kernel.hwsim;
+    const a = hwsim.stats;
+    var buf: [480]u8 = undefined;
+    const s = root.kernel.wlan.scanStats() orelse return;
+    const ch = root.kernel.wireless.channel(wiphy, 2412);
+    serial.puts(std.fmt.bufPrint(&buf, "  wifi_join scans: {d} scans, {d} channels ({d} active, {d} passive, {d} passed over), {d} probes sent, {d} results, {d} refused, {d} heard late, {d} frames heard in all; 2412 MHz flags {x} power {d} (last {x}); radios on {d} and {d} MHz, the station's {s}listening; in this run the air carried {d} (by the station {d}, by the AP {d}), heard {d}, not heard {d}, lost {d}\n", .{
+        s.scans,                              s.channels,                     s.active,     s.passive,        s.skipped,        s.probes,                                         s.results,            s.refused,                  s.late,                     s.heard,
+        if (ch) |c| c.flags else 0xFFFF_FFFF, if (ch) |c| c.max_power else 0, s.last_flags, hwsim.channel(0), hwsim.channel(1), if (root.kernel.wlan.listening()) "" else "not ", a.sent - before.sent, a.from[0] - before.from[0], a.from[1] - before.from[1], a.heard - before.heard,
+        a.unheard - before.unheard,           a.lost - before.lost,
+    }) catch "  wifi_join scans: (no room)\n");
 }
 
 /// Packet sockets and an interface beside the stack's from ring 3
 /// (`/test/packet`), on `test0`, which answers every frame sent through
 /// it: the interface through `ioctl` and route netlink, brought up;
-/// frames sent and taken by raw and datagram sockets. The interface
-/// comes before and goes after; the memory is given back.
+/// frames sent and taken by raw and datagram sockets. And IPv4's raw sockets of
+/// protocol 255 and of ICMP over the loopback. The interface comes before and goes after; the memory is given back.
 fn packetProgram() TestError!void {
     // (A warm-up first: the heap may grow.)
     try check(link_cases.plugIn());
+    // (A second with its number: refused.)
+    try check(!root.kernel.net.links.add(.{ .index = link_cases.index, .mac = @splat(0), .ctx = undefined, .send = undefined, .set_up = undefined }));
     _ = helpers.runProgram("/test/packet");
     _ = link_cases.unplug();
     const memory = helpers.footprint();
@@ -768,10 +843,10 @@ fn nameLookup() TestError!void {
     // The file's text: the name server the network was told of, or none.
     {
         const procfs = root.kernel.procfs;
-        const named = procfs.resolvConf(0x0A00_0203) catch return error.Failed;
+        const named = procfs.resolvConf(&.{0x0A00_0203}) catch return error.Failed;
         defer root.kernel.heap.allocator.free(named);
         try check(std.mem.endsWith(u8, named, "\nnameserver 10.0.2.3\n"));
-        const none = procfs.resolvConf(0) catch return error.Failed;
+        const none = procfs.resolvConf(&.{}) catch return error.Failed;
         defer root.kernel.heap.allocator.free(none);
         try check(std.mem.indexOf(u8, none, "nameserver") == null and none[0] == '#');
     }
@@ -5622,6 +5697,12 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
             if (std.mem.indexOf(u8, what, "errors") != null) helpers.traceFailingSyscalls(true);
         }
     }
+    // The virtual radio pair when the host asks for it (`opt/myos/wifi`),
+    // as Linux's `modprobe mac80211_hwsim` gives it: `wlan0` for Debian's
+    // wpa_supplicant, and `hwsim0` for the test's access point
+    // (`/test/wifi_ap`) on the other radio.
+    var wifi_buf: [8]u8 = undefined;
+    if (fw_cfg.readFile("opt/myos/wifi", &wifi_buf) != null) plugRadioPair();
     // (Started from a function of its own: this frame, with all the
     // scenario keeps, is not under the lookup of init's program, which
     // is read cold through the overlay.)
@@ -5644,6 +5725,20 @@ fn scenarioSeed(boot: SeedBoot) noreturn {
     // The deepest any kernel stack got, held to the suites' limit.
     const too_deep = reportStackPeaks();
     qemu_exit.exit(if (code == 0 and too_deep == 0) 0 else 1);
+}
+
+/// The station on the virtual pair's first radio (`wlan0`) and the second
+/// radio as `hwsim0`, with the address and channel of the test's access
+/// point; said on the serial line. wlan0 gets its address from the
+/// kernel once a supplicant has joined, as on a machine booted for real
+/// (`stack.dhcp_on_links`).
+noinline fn plugRadioPair() void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    root.kernel.net.stack.dhcp_on_links = true;
+    const wiphy = root.kernel.wlan.plugVirtual();
+    const monitor = wiphy != null and root.kernel.hwsim.plugMonitor(.{ 0x02, 0x00, 0x00, 0x00, 0x01, 0x00 }, 2412);
+    serial.puts(if (monitor) "MYOS_WIFI_RADIOS wlan0 hwsim0\n" else "MYOS_WIFI_RADIOS none\n");
 }
 
 /// Integration-test scenario "system": the system as a kernel that is not
@@ -6600,8 +6695,9 @@ fn runCases() noreturn {
         .{ .name = "the network as a grant: only what was allowed, for a process and its children; never widened (ring 3)", .func = networkGrant },
         .{ .name = "route netlink: links, addresses and routes dumped; errors; the address and default route taken away and set, sockets following; who may not (ring 3)", .func = netlinkProgram },
         .{ .name = "nl80211: the family by name, the wiphy dump split, interfaces, a scan and its results, errors with extended ack (ring 3)", .func = nl80211Program },
-        .{ .name = "packet sockets: an interface beside the stack's through ioctl and route netlink, raw and datagram frames sent and answered (ring 3)", .func = packetProgram },
-        .{ .name = "Wi-Fi: WPA2 and WPA3 (SAE) networks joined on the virtual radio pair, keys, data, leaving; another passphrase turned down (ring 3)", .func = wifiJoinProgram },
+        .{ .name = "packet sockets: an interface beside the stack's through ioctl and route netlink, raw and datagram frames sent and answered; IPv4's raw sockets of protocol 255 and of ICMP (ring 3)", .func = packetProgram },
+        .{ .name = "Wi-Fi: WPA2 and WPA3 (SAE) networks joined on the virtual radio pair, keys, data, protected management frames, leaving; another passphrase turned down (ring 3)", .func = wifiJoinProgram },
+        .{ .name = "Wi-Fi: wlan0's address from the kernel's DHCP (the AP's server), renewed, left alone when set by hand, given back as wlan0 goes down; eth0's lease untouched (ring 3)", .func = wifiKernelDhcp },
 
         .{ .name = "the machine's interfaces seen by musl's and glibc's getifaddrs and if_nameindex", .func = interfacesSeen },
         .{ .name = "Unix-domain sockets: pairs, paths and abstract names, datagrams, credentials, epoll (ring 3)", .func = unixSockets },

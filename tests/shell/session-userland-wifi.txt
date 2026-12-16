@@ -1,0 +1,41 @@
+# Typed in the "userland" scenario's boot into Debian where there is an
+# archive (scripts/test-qemu.sh puts these lines at #wifi of
+# session-userland-apt.txt, after apt installed wpasupplicant): Debian's
+# own wpa_supplicant, unmodified, on the virtual radio's wlan0 (the test
+# kernel plugs the pair in when the host asks, `opt/myos/wifi`), against
+# the test's access point on the other radio (`/test/wifi_ap` on hwsim0,
+# a program of MyOS's own, started here). Three networks: WPA2-Personal;
+# WPA3-Personal (SAE, management frames protected and required), where
+# the AP asks for an anti-clogging token first and, once joined, sends a
+# forged and a replayed broadcast deauthentication and an unprotected one
+# to the station, which wpa_supplicant must not believe and asks the AP
+# about by SA Query, staying connected; and WPA2 with a wrong passphrase,
+# which the AP turns down at the 4-way handshake. On the first two, once
+# wpa_supplicant has joined, wlan0 gets its address from the kernel's
+# DHCP, from the AP's server (wpa_cli's status says it, as wpa_supplicant
+# asks the interface), and bash's /dev/tcp reaches a TCP echo on the AP
+# through it. wpa_supplicant is ended with SIGTERM, which has it
+# deauthenticate, and the AP's counters are shown; on a failure, the end
+# of wpa_supplicant's debug log.
+mkdir -p /run/wpa_supplicant /tmp/wifi && cd /tmp/wifi
+printf 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n ssid="myos-ci"\n key_mgmt=WPA-PSK\n psk="correct horse battery"\n}\n' >wpa2.conf
+printf 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n ssid="myos-ci"\n key_mgmt=SAE\n ieee80211w=2\n sae_password="correct horse battery"\n}\n' >wpa3.conf
+printf 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n ssid="myos-ci"\n key_mgmt=WPA-PSK\n psk="not the passphrase"\n}\n' >wrong.conf
+wpa_supplicant -v | head -1
+apstart() { rm -f ap.in && mkfifo ap.in && { /test/wifi_ap $1 $2 <ap.in >ap-$3.out 2>&1 & } && apid=$! && exec 7>ap.in; n=0; until grep -q "^wifi-ap ready" ap-$3.out; do n=$((n + 1)); [ $n -ge 120 ] && break; sleep 0.25; done; echo ap-$3-ready=$n; }
+apstop() { echo $1 >&7; exec 7>&-; wait $apid; echo ap-$2-ended=$?; cat ap-$2.out; }
+wpastart() { wpa_supplicant -B -i wlan0 -D nl80211 -c $1.conf -dd -t -f wpa-$1.log -P wpa.pid; echo wpa-$1-started=$?; }
+wpastate() { n=0; until wpa_cli -i wlan0 status 2>/dev/null | grep -q "^wpa_state=$2"; do n=$((n + 1)); [ $n -ge $3 ] && break; sleep 0.5; done; echo wpa-$1-state $(wpa_cli -i wlan0 status 2>&1 | grep -E '^(wpa_state|key_mgmt|pairwise_cipher|pmf)=' | sort | tr '\n' ' '); }
+wpastop() { kill $(cat wpa.pid); n=0; while kill -0 $(cat wpa.pid) 2>/dev/null && [ $n -lt 40 ]; do n=$((n + 1)); sleep 0.25; done; echo wpa-$1-stopped=$n; }
+wpalog() { grep -q "wpa_state=$2" wpa-$1.state || { echo wpa-$1-log; tail -40 wpa-$1.log; }; }
+ipcheck() { n=0; until wpa_cli -i wlan0 status 2>/dev/null | grep -q '^ip_address=192\.168\.50\.2$'; do n=$((n + 1)); [ $n -ge 80 ] && break; sleep 0.25; done; echo wlan0-$1 $(wpa_cli -i wlan0 status 2>&1 | grep '^ip_address='); bash -c 'exec 3<>/dev/tcp/192.168.50.1/7 && echo over-$0 >&3 && timeout 5 head -n 1 <&3' $1; echo tcp-$1=$?; }
+apstart wpa2 '' wpa2; wpastart wpa2; wpastate wpa2 COMPLETED 60 | tee wpa-wpa2.state
+ipcheck wpa2
+wpastop wpa2; apstop d wpa2; wpalog wpa2 COMPLETED
+apstart wpa3 clogging wpa3; wpastart wpa3; wpastate wpa3 COMPLETED 120 | tee wpa-wpa3.state
+ipcheck wpa3
+printf f >&7; sleep 3; wpastate wpa3-after COMPLETED 1; echo sa-query-sent=$(grep -c 'SA Query Request' wpa-wpa3.log) unprot=$(grep -c 'Unprotected' wpa-wpa3.log)
+wpastop wpa3; apstop d wpa3; wpalog wpa3 COMPLETED
+apstart wpa2 '' wrong; wpastart wrong; sleep 8; wpastate wrong COMPLETED 1 | tee wpa-wrong.state; echo wrong-4way-failed=$(grep -c '4-Way Handshake failed' wpa-wrong.log)
+wpastop wrong; apstop x wrong
+cd /

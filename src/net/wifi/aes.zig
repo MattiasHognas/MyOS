@@ -431,3 +431,80 @@ pub fn gcmDecrypt(key: []const u8, m: []u8, c: []const u8, tag: [16]u8, ad: []co
     if (diff != 0) return error.AuthenticationFailed;
     gcmXor(&k, &nonce, m, c);
 }
+
+// The MACs of BIP: CMAC and GMAC over a message given in parts (the
+// additional data and a frame's body, which are not next to each other
+// in memory), a block at a time.
+
+/// Doubling in GF(2^128) as CMAC's subkeys need it (RFC 4493 2.3).
+fn dbl(b: [16]u8) [16]u8 {
+    const v = std.mem.readInt(u128, &b, .big);
+    var out: [16]u8 = undefined;
+    std.mem.writeInt(u128, &out, (v << 1) ^ (0x87 & (0 -% (v >> 127))), .big);
+    return out;
+}
+
+/// AES-CMAC (RFC 4493, NIST SP 800-38B) with a 16- or 32-octet key of
+/// the message that is `parts` one after the other.
+pub fn cmac(key: []const u8, parts: []const []const u8) [16]u8 {
+    var k: Key = undefined;
+    k.expand(key);
+    defer k.wipe();
+    var subkey: [16]u8 = @splat(0);
+    k.encryptInPlace(&subkey);
+    subkey = dbl(subkey);
+    var x: [16]u8 = @splat(0);
+    // The last block is held back until it is known to be the last.
+    var block: [16]u8 = undefined;
+    var n: usize = 0;
+    for (parts) |p| for (p) |byte| {
+        if (n == 16) {
+            for (0..16) |i| x[i] ^= block[i];
+            k.encryptInPlace(&x);
+            n = 0;
+        }
+        block[n] = byte;
+        n += 1;
+    };
+    if (n < 16) {
+        // Padded, with the second subkey.
+        block[n] = 0x80;
+        @memset(block[n + 1 ..], 0);
+        subkey = dbl(subkey);
+    }
+    for (0..16) |i| x[i] ^= block[i] ^ subkey[i];
+    k.encryptInPlace(&x);
+    std.crypto.secureZero(u8, &subkey);
+    return x;
+}
+
+/// AES-GMAC (NIST SP 800-38D: GCM with no plaintext) with a 12-octet
+/// nonce, of the additional data that is `parts` one after the other.
+pub fn gmac(key: []const u8, nonce: [12]u8, parts: []const []const u8) [16]u8 {
+    var k: Key = undefined;
+    k.expand(key);
+    defer k.wipe();
+    var b: [16]u8 = @splat(0);
+    k.encryptInPlace(&b);
+    var g: Ghash = .{ .h = std.mem.readInt(u128, &b, .big) };
+    var n: usize = 0;
+    var total: u64 = 0;
+    for (parts) |p| for (p) |byte| {
+        b[n] = byte;
+        n += 1;
+        total += 1;
+        if (n == 16) {
+            g.blocks(&b);
+            n = 0;
+        }
+    };
+    if (n != 0) g.blocks(b[0..n]);
+    std.mem.writeInt(u64, b[0..8], total * 8, .big);
+    std.mem.writeInt(u64, b[8..16], 0, .big);
+    g.blocks(&b);
+    b[0..12].* = nonce;
+    std.mem.writeInt(u32, b[12..16], 1, .big);
+    k.encryptInPlace(&b);
+    std.mem.writeInt(u128, &b, g.y ^ std.mem.readInt(u128, &b, .big), .big);
+    return b;
+}
