@@ -2938,7 +2938,7 @@ Next free id: HW-26
 
 ## Testing, CI and observability
 
-Next free id: TEST-37
+Next free id: TEST-38
 
 *Planned*
 
@@ -2968,6 +2968,25 @@ Next free id: TEST-37
   a number after it and bash says `arithmetic syntax error`; the match
   takes `seen` and digits only.
   - *Done when*: the desktop scenarios print no shell error.
+
+- [ ] **TEST-37 A WPA3 join's data once unanswered in CI**: in one CI
+  run (49683117185) both release `tests_kvm` jobs failed
+  `/test/wifi_join wpa3` at check 104: after the WPA3 join, the ARP
+  request for the AP through a packet socket on `wlan0` got no reply in
+  5 s. The same jobs passed in 7 runs since, on that code and after, and
+  in over 400 local runs (KVM, two host CPUs shared with busy loops).
+  Read and ruled out: the 4-way handshake's last message going after
+  the ARP, a DHCP keeper on `wlan0`, the stack taking the reply from the
+  packet socket, SAE and association retries, netlink ports, a lost
+  wakeup in a timed receive. On a failure of check 104 the test now
+  prints the AP's stage, keys and data counts, the station's counters
+  with the line of its last drop, the air's last 48 frames with their
+  protected bit, the packet socket's delivery counts and the socket's
+  queued bytes: read them the next time it is seen, find the cause and
+  fix it. Beside it, unlike mac80211, `cipher.Replay.slot` counts
+  non-QoS data on the management frames' slot (16, not 0).
+  - *Done when*: the cause is found and fixed, with a check that fails
+    without the fix.
 
 *When needed*
 
