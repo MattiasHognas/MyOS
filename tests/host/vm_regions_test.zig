@@ -451,3 +451,46 @@ test "running out of memory for the list changes nothing a program can see" {
     try expectEqual(20 * P, r.items()[0].end);
     try expect(r.find(13 * P).?.prot.write and r.find(30 * P) == null);
 }
+
+var holds_taken: usize = 0;
+var holds_given: usize = 0;
+
+fn countHold(_: vm.Backing, take: bool) void {
+    if (take) holds_taken += 1 else holds_given += 1;
+}
+
+test "removeKeeping keeps a device region's hold for after the flush, and only that" {
+    vm.hold = &countHold;
+    defer vm.hold = null;
+    holds_taken = 0;
+    holds_given = 0;
+    var r: Regions = .{};
+    defer r.deinit(gpa);
+    const counted: vm.Backing = .{ .counted = true };
+    try r.addBacked(gpa, 10 * P, 4 * P, Prot.rw, .device, counted);
+    try r.addBacked(gpa, 14 * P, 2 * P, Prot.rw, .shared, counted);
+    try r.addBacked(gpa, 16 * P, P, Prot.rw, .device, counted);
+    try expectEqual(@as(usize, 3), holds_taken);
+    try expectEqual(@as(usize, 2), r.devicesIn(10 * P, 7 * P));
+    try expectEqual(@as(usize, 1), r.devicesIn(12 * P, 3 * P));
+
+    // Cut where the range starts: the device region is two, each holding.
+    var kept: vm.Kept = .{};
+    try r.removeKeeping(gpa, 12 * P, 3 * P, &kept);
+    try expectRegions(&r, &.{ .{ 10, 12 }, .{ 15, 16 }, .{ 16, 17 } });
+    try expectEqual(@as(usize, 1), kept.n); // the device's part, kept
+    try expectEqual(@as(usize, 5), holds_taken); // both cut in two
+    try expectEqual(@as(usize, 1), holds_given); // the shared part's, at once
+    kept.release();
+    try expectEqual(@as(usize, 2), holds_given);
+    try expectEqual(@as(usize, 0), kept.n);
+
+    // `isolate` cuts and nothing else; `remove` after it cannot fail and
+    // gives every hold up at once.
+    try r.isolate(gpa, 11 * P, 6 * P);
+    try expectRegions(&r, &.{ .{ 10, 11 }, .{ 11, 12 }, .{ 15, 16 }, .{ 16, 17 } });
+    try expectEqual(@as(usize, 6), holds_taken);
+    try r.remove(gpa, 11 * P, 6 * P);
+    try expectRegions(&r, &.{.{ 10, 11 }});
+    try expectEqual(@as(usize, 5), holds_given);
+}

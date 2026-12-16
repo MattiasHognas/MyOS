@@ -11,7 +11,10 @@
 //! pages both ways, `DMA_BUF_IOCTL_SYNC`; the same handle again for a
 //! file that has one, a new one for another; what the screen shows;
 //! the buffer coming back from a `dma-buf` that outlived every handle on
-//! it; and what is refused (a flag unknown, a
+//! it; the `dma-buf` passed over a Unix socket to another process, which
+//! takes it in through a file of its own and sees and writes the same
+//! pixels; the memory gone with the last handle, descriptor and mapping
+//! on it; and what is refused (a flag unknown, a
 //! handle or descriptor of nothing, a descriptor of a `memfd` or a
 //! pipe, a mapping for writing of a `dma-buf` given read-only).
 //!
@@ -38,7 +41,7 @@ fn expect(ok: bool, check: u64) void {
 
 /// The test kernel's call (`drm_cases.zig`), and what it is asked.
 const SYS_SCREEN = abi.Sys.PRIVATE_BASE + 0x120;
-const Ask = enum(u64) { pixel = 0, showing = 1, counts = 2, panic_over = 3, size = 4, row_hash = 5 };
+const Ask = enum(u64) { pixel = 0, showing = 1, counts = 2, panic_over = 3, size = 4, row_hash = 5, dmabufs = 11 };
 
 fn screen(what: Ask, a: u64, b: u64) u64 {
     return lib.syscall6(SYS_SCREEN, @backingInt(what), a, b, 0, 0, 0);
@@ -101,6 +104,64 @@ fn mapDumb(fd: u64, handle: u32, size: u64) ?[*]u32 {
     return if (lib.isError(addr)) null else @ptrFromInt(addr);
 }
 
+/// What goes with a `dma-buf` over the socket: the buffer's shape, and a
+/// pixel the other process writes.
+const Shape = extern struct { width: u32, height: u32, stride: u32, size: u32 };
+
+/// A control buffer for one descriptor (`SCM_RIGHTS`).
+const OneFd = extern struct {
+    head: abi.CmsgHdr = .{ .len = @sizeOf(abi.CmsgHdr) + 4, .level = abi.SOL.SOCKET, .type = abi.SCM.RIGHTS },
+    fd: i32 = -1,
+    pad: [4]u8 = @splat(0),
+};
+
+fn sendFd(sock: u64, fd: i32, shape: *const Shape) bool {
+    var control: OneFd = .{ .fd = fd };
+    const one = [_]abi.IoVec{.{ .base = @intFromPtr(shape), .len = @sizeOf(Shape) }};
+    const msg: abi.MsgHdr = .{ .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&control), .control_len = @sizeOf(abi.CmsgHdr) + 4 };
+    return lib.syscall(Sys.sendmsg, sock, @intFromPtr(&msg), 0) == @sizeOf(Shape);
+}
+
+fn recvFd(sock: u64, shape: *Shape) ?i32 {
+    var control: OneFd = .{};
+    const one = [_]abi.IoVec{.{ .base = @intFromPtr(shape), .len = @sizeOf(Shape) }};
+    var msg: abi.MsgHdr = .{ .iov = @intFromPtr(&one), .iov_len = 1, .control = @intFromPtr(&control), .control_len = @sizeOf(OneFd) };
+    if (lib.syscall(Sys.recvmsg, sock, @intFromPtr(&msg), 0) != @sizeOf(Shape) or control.fd < 0) return null;
+    return control.fd;
+}
+
+/// The pixel the other process writes, and where.
+const FROM_CHILD: u32 = 0x00654321;
+const CHILD_AT = 6;
+
+/// The other process: a `dma-buf` that came over the socket, taken in by
+/// a file of its own of the card and seen through that file's mapping
+/// and through the descriptor's; a pixel written for the first process
+/// to see. Its checks are numbered from 100.
+fn other(sock: u64) noreturn {
+    var shape: Shape = undefined;
+    const dmabuf = recvFd(sock, &shape) orelse lib.exit(100);
+    const card = openCard();
+    expect(!lib.isError(card), 101);
+    expect(lib.syscall(Sys.lseek, @intCast(dmabuf), 0, SEEK_END) == shape.size, 102);
+    const in = toHandle(card, dmabuf);
+    expect(in.rc == 0 and in.handle != 0, 103);
+    const pixels = mapDumb(card, in.handle, shape.size) orelse lib.exit(104);
+    const w = shape.width;
+    const h = shape.height;
+    const s = shape.stride;
+    expect(pixels[0] == pattern(0, 0) and pixels[7 * s + 9] == pattern(9, 7) and pixels[(h - 1) * s + w - 1] == pattern(w - 1, h - 1), 105);
+    expect(pixels[5] == 0x123456, 106);
+    const addr = mmap(shape.size, PROT_RW, MAP_SHARED, @intCast(dmabuf), 0);
+    expect(!lib.isError(addr), 107);
+    const view: [*]u32 = @ptrFromInt(addr);
+    expect(view[(h - 1) * s + w - 1] == pattern(w - 1, h - 1), 108);
+    pixels[CHILD_AT] = FROM_CHILD;
+    expect(view[CHILD_AT] == FROM_CHILD, 109);
+    expect(lib.syscall(Sys.write, sock, @intFromPtr("d"), 1) == 1, 110);
+    lib.exit(0);
+}
+
 const Counts = struct { files: u64, gems: u64, fbs: u64 };
 
 fn counts() Counts {
@@ -109,7 +170,21 @@ fn counts() Counts {
 }
 
 pub fn main() noreturn {
+    // The other process, made before anything is open: what it has of
+    // the buffer comes over the socket alone.
+    var sv: [2]i32 = .{ -1, -1 };
+    expect(lib.syscall6(Sys.socketpair, abi.AF.UNIX, abi.SOCK.STREAM | abi.SOCK.CLOEXEC, 0, @intFromPtr(&sv), 0, 0) == 0, 60);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 61);
+    if (child == 0) {
+        _ = lib.close(@intCast(sv[0]));
+        other(@intCast(sv[1]));
+    }
+    _ = lib.close(@intCast(sv[1]));
+    const sock: u64 = @intCast(sv[0]);
+
     const checking_screen = !lib.isError(screen(.size, 0, 0));
+    const base_dmabufs = if (checking_screen) screen(.dmabufs, 0, 0) else 0;
     // The master (the first file opened: the backend's, which seatd's
     // `SET_MASTER` makes it on Linux), and the allocator's file.
     const master = openCard();
@@ -214,7 +289,8 @@ pub fn main() noreturn {
     const ro = toFd(alloc, cd.handle, 0);
     expect(ro.rc == 0 and lib.syscall(Sys.fcntl, @intCast(ro.fd), F_GETFD, 0) == 0, 39);
     expect(lib.syscall(Sys.fcntl, @intCast(ro.fd), F_GETFL, 0) & 3 == abi.O.RDONLY, 40);
-    expect(!lib.isError(mmap(4096, PROT_READ, MAP_SHARED, @intCast(ro.fd), 0)), 41);
+    const ro_map = mmap(4096, PROT_READ, MAP_SHARED, @intCast(ro.fd), 0);
+    expect(!lib.isError(ro_map), 41);
     expect(mmap(4096, PROT_RW, MAP_SHARED, @intCast(ro.fd), 0) == lib.err(.ACCES), 42);
 
     // Every handle on the buffer closed: the `dma-buf` keeps its memory,
@@ -232,8 +308,36 @@ pub fn main() noreturn {
     back_pixels[5] = 0x123456;
     expect(view[5] == 0x123456, 51);
 
-    // Everything else goes with the process: the descriptors, the
-    // mappings, the handle (`/test/drm_prime`'s case checks that nothing
-    // is left).
+    // To another process over a Unix socket: it takes the buffer in
+    // through a file of its own and sees the same pixels, and what it
+    // writes is seen here, through the handle and the descriptor.
+    const shape: Shape = .{ .width = w, .height = h, .stride = stride, .size = @intCast(cd.size) };
+    expect(sendFd(sock, out.fd, &shape), 62);
+    var done: [1]u8 = undefined;
+    const got = lib.read(sock, &done);
+    var status: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0);
+    const code: u64 = if (status & 0x7f == 0) @intCast((status >> 8) & 0xff) else 99;
+    if (code != 0) lib.exit(code);
+    expect(got == 1, 63);
+    expect(back_pixels[CHILD_AT] == FROM_CHILD and view[CHILD_AT] == FROM_CHILD, 64);
+
+    // Every handle closed, the memory is held by the descriptors and
+    // mappings alone; with the last of those it is gone.
+    expect(ioctl(master, R.GEM_CLOSE, &uapi.GemClose{ .handle = back.handle }) == 0, 65);
+    if (checking_screen) expect(counts().gems == base.gems, 66);
+    if (checking_screen) expect(counts().files == base.files + 1, 75);
+    if (checking_screen) expect(screen(.dmabufs, 0, 0) == base_dmabufs + 1, 67);
+    expect(lib.syscall(Sys.munmap, @intFromPtr(back_pixels), cd.size, 0) == 0, 68);
+    expect(lib.syscall(Sys.munmap, @intFromPtr(pixels), cd.size, 0) == 0, 69);
+    expect(lib.syscall(Sys.munmap, ro_map, 4096, 0) == 0, 70);
+    expect(lib.close(@intCast(ro.fd)) == 0 and lib.close(dmabuf) == 0, 71);
+    if (checking_screen) expect(screen(.dmabufs, 0, 0) == base_dmabufs + 1, 72);
+    // The last: the descriptor's mapping.
+    expect(lib.syscall(Sys.munmap, addr, cd.size, 0) == 0, 73);
+    if (checking_screen) expect(screen(.dmabufs, 0, 0) == base_dmabufs, 74);
+
+    // What is left goes with the process (`/test/drm_prime`'s case
+    // checks that nothing is).
     lib.exit(0);
 }

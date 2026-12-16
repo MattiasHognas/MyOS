@@ -90,6 +90,14 @@
 //! kernel is built; the files' texts `sysText`; `fs/sysfs.zig` asks
 //! them.
 //!
+//! ## The render node
+//!
+//! A virtio-gpu with a 3D side has a render node beside the card
+//! (`/dev/dri/renderD128`, minor 128): a file of it is one of the
+//! device's as a file of the card is, but makes only the calls Linux
+//! marks `DRM_RENDER_ALLOW` (`kms.renderAllowed`; the rest `EACCES`),
+//! needs no authentication and is never master.
+//!
 //! ## Who holds what
 //!
 //! A buffer (`Gem`) is held by each handle on it and each framebuffer
@@ -127,11 +135,15 @@ const user_memory = @import("../user_memory.zig");
 const limine = @import("../../boot/limine.zig");
 const pmm = @import("../pmm.zig");
 const uevent = @import("../uevent.zig");
+const sync_file = @import("../sync_file.zig");
+const vfs = @import("../vfs.zig");
 
 const log = std.log.scoped(.drm);
 
 /// Linux's major for DRM's nodes; the primary node of card `n` is minor `n`.
 pub const MAJOR = 226;
+/// The minor of card 0's render node (`/dev/dri/renderD128`).
+pub const RENDER_MINOR = 128;
 
 /// Where the offsets `MAP_DUMB` gives begin: past 4 GiB, as Linux's
 /// (`DRM_FILE_PAGE_OFFSET_START`).
@@ -153,6 +165,22 @@ pub const Gem = struct {
     res_width: u32 = 0,
     res_height: u32 = 0,
     pinned: []u64 = &.{},
+    /// A 3D resource (`VIRTGPU_RESOURCE_CREATE`): its picture is the
+    /// host's, drawn there by a context, and nothing is sent from its
+    /// memory when it is shown.
+    host_picture: bool = false,
+    /// A blob resource (`VIRTGPU_RESOURCE_CREATE_BLOB`): where its memory
+    /// is (`VIRTGPU_BLOB_MEM_*`, 0 for none) and what it is for. One of
+    /// the host's alone has no memory of the guest's (`mem` stands only
+    /// for the buffer, as a `dma-buf` names it); mappable, its memory of
+    /// the host's is shown in the device's host-visible region (`host`),
+    /// and that is what `mmap` maps.
+    blob_mem: u32 = 0,
+    blob_flags: u32 = 0,
+    host: ?*HostMap = null,
+    /// The fence of the last command stream that named it, held: what
+    /// `VIRTGPU_WAIT` waits for (Linux's reservation of the buffer).
+    fence: ?*sync_file.Fence = null,
 };
 
 const Handle = struct { id: u32, gem: *Gem };
@@ -172,6 +200,8 @@ const Fb = struct {
 /// What an open file of the device has of its own.
 pub const File = struct {
     opener: kms.Opener,
+    /// Opened by the render node: the render calls alone, never master.
+    render: bool = false,
     caps: kms.ClientCaps = .{},
     /// Its handles, by number. Under `lock`.
     handles: std.ArrayListUnmanaged(Handle) = .empty,
@@ -183,6 +213,16 @@ pub const File = struct {
     ev_lock: SpinLock = .{ .rank = .condition },
     events: kms.Events = .{},
     readers: io.Queue = .{},
+    /// Its context of the host's renderer on a virtio-gpu with a 3D side (0:
+    /// none yet; made at the first call that needs it, as Linux's
+    /// `virtio_gpu_create_context`), the capability set it is of (0:
+    /// virgl's) and its rings, as `CONTEXT_INIT` chose them. Under `lock`.
+    ctx_id: u32 = 0,
+    ctx_capset: u32 = 0,
+    ctx_rings: u32 = 0,
+    /// The first of the fence timelines of its rings (one for each), as
+    /// `CONTEXT_INIT` made them (0: none).
+    fence_ctx: u64 = 0,
     /// Moves on with each event: an edge for `epoll`.
     version: u64 = 0,
     source: readiness.Source = .{},
@@ -283,6 +323,158 @@ pub const VirtioOps = struct {
 };
 
 var virtio_ops: ?*const VirtioOps = null;
+
+/// A capability set of a virtio-gpu's 3D side: its number, its newest
+/// version, how large its data is.
+pub const Capset = struct { id: u32, max_version: u32, max_size: u32 };
+
+/// A 3D resource as `VIRTGPU_RESOURCE_CREATE` asks for it (Gallium's
+/// terms, which the host's renderer takes as they are).
+pub const Resource3d = struct {
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+};
+
+/// A box of a resource moved between its memory and the host's.
+pub const Transfer3d = struct {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+    h: u32,
+    d: u32,
+    level: u32,
+    offset: u64,
+    stride: u32,
+    layer_stride: u32,
+};
+
+/// What DRM asks of a virtio-gpu's 3D side, under `lock`. Every file has
+/// a context of its own on the host, and each resource the file has a
+/// handle on is attached to that context, and no other: the host's
+/// renderer finds a resource a command names only among those attached
+/// to the context that sent it, so a program cannot name another's.
+pub const Virgl = struct {
+    /// Whether a context of a chosen capability set can be made.
+    context_init: *const bool,
+    capsets: *const fn () []const Capset,
+    /// The data of a capability set at a version into `out`.
+    getCapset: *const fn (id: u32, version: u32, out: []u8) bool,
+    ctxCreate: *const fn (ctx: u32, capset: u32, name: []const u8) bool,
+    ctxDestroy: *const fn (ctx: u32) void,
+    ctxAttach: *const fn (ctx: u32, id: u32, attach: bool) void,
+    /// A 3D resource with the pages at `pages` its memory; its number,
+    /// or 0 if the host refused it.
+    create3d: *const fn (p: Resource3d, pages: []const u64) u32,
+    transfer3d: *const fn (ctx: u32, to_host: bool, id: u32, t: Transfer3d) bool,
+    /// A command stream of `size` bytes in the pages at `pages` (the
+    /// driver's from then on, if it was sent), on ring `ring` of the
+    /// context (null: the device's one timeline), with `fence` signalled
+    /// once the host has done it. Not waited for.
+    submit: *const fn (ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.Fence) bool,
+    maxSubmitPages: *const fn () usize,
+    /// Whether the device makes blob resources, and has a host-visible
+    /// region to show the host's memory of one in.
+    resource_blob: *const bool,
+    host_visible: *const bool,
+    /// A blob resource as `b` says, in context `ctx`, the pages at
+    /// `pages` its memory (none for a blob of the host's alone); its
+    /// number, or 0 if the host refused it.
+    createBlob: *const fn (ctx: u32, b: BlobParams, pages: []const u64) u32,
+    /// Blob `id`'s memory of the host's, `size` bytes, shown in a place
+    /// of the host-visible region given to it alone; null if there is no
+    /// place or the host refused.
+    mapBlob: *const fn (id: u32, size: u64) ?*HostMap,
+    /// A blob resource gone (one not mapped): unreferenced, no backing
+    /// detached (the host lets go of it with the resource).
+    destroyBlob: *const fn (id: u32) void,
+    /// Nothing holds `m` any more: its place unmapped, the resource
+    /// unreferenced and the place given back, later, by the driver's
+    /// thread. Called from any context, with any lock held.
+    dropMapped: *const fn (m: *HostMap) void,
+};
+
+/// A blob resource as `VIRTGPU_RESOURCE_CREATE_BLOB` asks for it.
+pub const BlobParams = struct { mem: u32, flags: u32, id: u64, size: u64 };
+
+/// A blob's memory of the host's, shown to the guest in a place of the
+/// device's host-visible region that is its alone (as Linux's
+/// `virtio_gpu_object_vram`): the buffer holds it, and so does every
+/// mapping of it, and the place is unmapped and given back only when the
+/// last of them goes. The resource goes with it: until then a program
+/// may still reach the host's memory through a mapping.
+pub const HostMap = struct {
+    refs: std.atomic.Value(u32) = .init(1),
+    resource: u32,
+    /// Where it is in the region, and in the guest's physical memory.
+    offset: u64,
+    phys: u64,
+    size: u64,
+    /// The page-table bits of its memory type, as the host's `map_info`
+    /// asks (cached, uncached or write-combining).
+    cache: u64,
+    /// For the driver's list of those to unmap.
+    next: ?*HostMap = null,
+
+    fn retain(m: *HostMap) void {
+        _ = m.refs.fetchAdd(1, .monotonic);
+    }
+
+    fn put(m: *HostMap) void {
+        if (m.refs.fetchSub(1, .acq_rel) == 1) virgl.?.dropMapped(m);
+    }
+};
+
+/// What a mapping of a blob's host memory maps: the `HostMap`, held by
+/// each region of it. One for each node, for `/proc/<pid>/maps`.
+const host_map_ops = hostMapOps("/dev/dri/card0");
+const host_map_render_ops = hostMapOps("/dev/dri/renderD128");
+
+fn hostMapOps(comptime path: []const u8) vfs.Ops {
+    const S = struct {
+        fn name(_: u64) []const u8 {
+            return path;
+        }
+    };
+    return .{ .read = noRead, .map_page = noPage, .hold_map = holdHostMap, .device_page = hostPage, .device_path = S.name };
+}
+
+fn noRead(_: *const vfs.Node, _: u64, _: []u8) usize {
+    return 0;
+}
+
+fn noPage(_: *const vfs.Node, _: u64) vfs.MapError!u64 {
+    return error.PastEnd; // (a device's region is faulted by `device_page`)
+}
+
+fn holdHostMap(n: *const vfs.Node, take: bool, _: bool) void {
+    const m: *HostMap = @ptrFromInt(n.ctx);
+    if (take) m.retain() else m.put();
+}
+
+fn hostPage(ctx: u64, offset: u64) ?vfs.DevicePage {
+    const m: *HostMap = @ptrFromInt(ctx);
+    if (offset >= m.size) return null;
+    return .{ .phys = m.phys + (offset & ~@as(u64, 4095)), .cache = m.cache };
+}
+
+var virgl: ?*const Virgl = null;
+
+/// The virtio-gpu has a 3D side, as `v` drives it. At boot, after
+/// `useVirtioGpu`.
+pub fn useVirgl(v: *const Virgl) void {
+    lock.lock();
+    defer lock.unlock();
+    virgl = v;
+}
 /// What each output of a virtio-gpu shows: the resource (0: none) and
 /// the rectangle of it, and the buffer it is.
 const Scanned = struct { id: u32 = 0, r: Rect = .{}, gem: ?*Gem = null };
@@ -308,13 +500,15 @@ pub fn init(f: *const limine.Framebuffer) void {
 /// The device a virtio-gpu, the firmware's framebuffer left to the
 /// console (as Linux's virtio-gpu takes the place of `simpledrm`): with
 /// `n` outputs as `ops` drives them, the PCI device at `bus`:`slot`.
-/// `function` with `ids`, the virtio device numbered `virtio`. At boot,
+/// `function` with `ids`, the virtio device numbered `virtio`, with a
+/// render node in `/sys` if `render` (its 3D side, which `useVirgl` then
+/// gives). At boot,
 /// before any program runs; `outputsChanged` then says what the
 /// outputs are.
-pub fn useVirtioGpu(ops: *const VirtioOps, n: u8, bus: u8, slot: u8, function: u8, ids: kms.PciIds, virtio: u32) bool {
+pub fn useVirtioGpu(ops: *const VirtioOps, n: u8, bus: u8, slot: u8, function: u8, ids: kms.PciIds, virtio: u32, render: bool) bool {
     lock.lock();
     defer lock.unlock();
-    pci_card.build(bus, slot, function, ids, virtio, n) catch return false;
+    pci_card.build(bus, slot, function, ids, virtio, n, render) catch return false;
     virtio_ops = ops;
     heads = n;
     backend = .virtio;
@@ -420,6 +614,8 @@ pub fn sysText(which: u8) error{OutOfMemory}![]u8 {
         .version => a.dupe(u8, "drm 1.1.0 20060810\n"),
         .card_dev => std.fmt.allocPrint(a, "{d}:0\n", .{MAJOR}),
         .card_uevent => std.fmt.allocPrint(a, "MAJOR={d}\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n", .{MAJOR}),
+        .render_dev => std.fmt.allocPrint(a, "{d}:{d}\n", .{ MAJOR, RENDER_MINOR }),
+        .render_uevent => std.fmt.allocPrint(a, "MAJOR={d}\nMINOR={d}\nDEVNAME=dri/renderD128\nDEVTYPE=drm_minor\n", .{ MAJOR, RENDER_MINOR }),
         .status => a.dupe(u8, if (present and connected(h)) "connected\n" else "disconnected\n"),
         .enabled => a.dupe(u8, if (enabled(h)) "enabled\n" else "disabled\n"),
         .dpms => std.fmt.allocPrint(a, "{s}\n", .{dpmsName(h)}),
@@ -502,6 +698,7 @@ pub fn ueventDevice(which: u8) ?struct { devpath: []const u8, subsystem: []const
     };
     return switch (f.kind) {
         .card_uevent => .{ .devpath = pci_card.devpath_card, .subsystem = "drm" },
+        .render_uevent => if (pci_card.render) .{ .devpath = pci_card.devpath_render, .subsystem = "drm" } else null,
         .connector_uevent => if (f.head < heads) .{ .devpath = pci_card.devpath_conn[f.head], .subsystem = "drm" } else null,
         .pci_uevent => .{ .devpath = pci_card.devpath_pci, .subsystem = "pci" },
         .virtio_uevent => .{ .devpath = pci_card.devpath_virtio, .subsystem = "virtio" },
@@ -511,18 +708,28 @@ pub fn ueventDevice(which: u8) ?struct { devpath: []const u8, subsystem: []const
 
 pub const OpenError = error{ NoDevice, OutOfMemory };
 
-/// A new open file of the node of minor `minor`: master if none is.
+/// Whether the card has a render node: a virtio-gpu with a 3D side, the
+/// one thing a render node is for here (a device that draws nothing but
+/// what a program sends it has nothing to render with).
+pub fn hasRenderNode() bool {
+    return present and backend == .virtio and @atomicLoad(?*const Virgl, &virgl, .acquire) != null;
+}
+
+/// A new open file of the node of minor `minor`: the primary node's
+/// master if none is; the render node's never.
 pub fn open(minor: u32) OpenError!*File {
-    if (!present or minor != 0) return error.NoDevice;
+    const render = minor == RENDER_MINOR;
+    if (!present or (minor != 0 and !render) or (render and !hasRenderNode())) return error.NoDevice;
     const t = thread.current();
     const f = try heap.allocator.create(File);
-    f.* = .{ .opener = .{ .id = @intFromPtr(f), .pid = if (t.process) |p| p.pid else 0 } };
+    f.* = .{ .render = render, .opener = .{ .id = @intFromPtr(f), .pid = if (t.process) |p| p.pid else 0 } };
     lock.lock();
     defer lock.unlock();
     files.append(heap.allocator, f) catch {
         heap.allocator.destroy(f);
         return error.OutOfMemory;
     };
+    if (render) return f;
     master.opened(&f.opener, kcred.capable(&t.cred, .sys_admin));
     // Of the master there is: named if it is.
     for (files.items) |o| {
@@ -551,6 +758,11 @@ pub fn close(f: *File) void {
         // It stays where it is in the list if the state holds it yet.
         if (b.refs > 1) i += 1;
         putBlob(b);
+    }
+    // Its context first: the host lets go of what was attached to it.
+    if (f.ctx_id != 0) {
+        virgl.?.ctxDestroy(f.ctx_id);
+        f.ctx_id = 0;
     }
     for (f.handles.items) |h| putGem(h.gem);
     f.handles.deinit(heap.allocator);
@@ -748,6 +960,14 @@ fn showVirtio(head: u8, what: kms.Commit.Draw) void {
     };
     const now: Scanned = .{ .id = g.resource, .r = r, .gem = g };
     const changed = !std.meta.eql(scanned[head], now);
+    // A 3D resource's picture is the host's already: only flushed.
+    if (g.host_picture) {
+        if (changed) {
+            ops.scanout(head, g.resource, r);
+            scanned[head] = now;
+        }
+        return ops.flush(g.resource, r);
+    }
     if (changed or what == .all) {
         ops.transfer(g.resource, r, stride);
     } else switch (what) {
@@ -810,7 +1030,11 @@ fn dropResource(g: *Gem) void {
         ops.scanout(@intCast(h), 0, .{});
         s.* = .{};
     }
-    ops.destroy(g.resource);
+    if (g.host) |m| {
+        // The resource goes with the last mapping of its memory.
+        g.host = null;
+        m.put();
+    } else if (g.blob_mem != 0) virgl.?.destroyBlob(g.resource) else ops.destroy(g.resource);
     memfd.unpinPages(g.pinned);
     heap.allocator.free(g.pinned);
     g.resource = 0;
@@ -829,6 +1053,7 @@ fn fbOnResource(cmd: *const uapi.FbCmd2, g: *Gem) bool {
         const rows: u64 = g.size / pitch;
         if (rows == 0 or rows > std.math.maxInt(u32)) return false;
         if (!makeResource(g, pitch / 4, @intCast(rows))) return false;
+        attachToHolders(g);
     }
     const stride = g.res_width * 4;
     if (pitch != stride) return false;
@@ -851,8 +1076,10 @@ fn addHandle(f: *File, g: *Gem) error{OutOfMemory}!u32 {
     // The lowest number free, as Linux's handles are given.
     var id: u32 = 1;
     while (gemOf(f, id) != null) id += 1;
+    const first = handlesOn(f, g) == 0;
     try f.handles.append(heap.allocator, .{ .id = id, .gem = g });
     g.refs += 1;
+    if (first) attach(f, g, true);
     return id;
 }
 
@@ -861,16 +1088,65 @@ fn deleteHandle(f: *File, handle: u32) ?E {
     for (f.handles.items, 0..) |h, i| {
         if (h.id != handle) continue;
         _ = f.handles.orderedRemove(i);
+        if (handlesOn(f, h.gem) == 0) attach(f, h.gem, false);
         putGem(h.gem);
         return null;
     }
     return .INVAL;
 }
 
+/// How many handles `f` has on `g`.
+fn handlesOn(f: *const File, g: *const Gem) usize {
+    var n: usize = 0;
+    for (f.handles.items) |h| n += @intFromBool(h.gem == g);
+    return n;
+}
+
+/// `g`'s resource one `f`'s context may name, or no longer: a file's
+/// context has the resources the file has handles on, as Linux's
+/// `virtio_gpu_gem_object_open` and `_close` attach and detach them.
+fn attach(f: *const File, g: *const Gem, on: bool) void {
+    const v = virgl orelse return;
+    if (f.ctx_id == 0 or g.resource == 0) return;
+    v.ctxAttach(f.ctx_id, g.resource, on);
+}
+
+/// `g` was made a resource after files had handles on it: attached to
+/// each of their contexts.
+fn attachToHolders(g: *const Gem) void {
+    for (files.items) |f| {
+        if (handlesOn(f, g) != 0) attach(f, g, true);
+    }
+}
+
+/// `f`'s context of the host's renderer, made if it has none yet, with
+/// every resource it has a handle on attached. `ENOMEM` if the host
+/// would not make it.
+fn ensureContext(f: *File) ?E {
+    if (f.ctx_id != 0) return null;
+    const v = virgl orelse return .NODEV;
+    var id: u32 = 1;
+    while (for (files.items) |o| {
+        if (o.ctx_id == id) break true;
+    } else false) id += 1;
+    const t = thread.current();
+    if (!v.ctxCreate(id, f.ctx_capset, t.comm[0..t.comm_len])) return .NOMEM;
+    f.ctx_id = id;
+    for (f.handles.items, 0..) |h, i| {
+        // Once for each buffer, at its first handle.
+        const seen = for (f.handles.items[0..i]) |e| {
+            if (e.gem == h.gem) break true;
+        } else false;
+        if (!seen) attach(f, h.gem, true);
+    }
+    return null;
+}
+
 fn putGem(g: *Gem) void {
     g.refs -= 1;
     if (g.refs != 0) return;
     if (std.mem.indexOfScalar(*Gem, gems.items, g)) |at| _ = gems.orderedRemove(at);
+    if (g.fence) |fence| sync_file.release(fence);
     dropResource(g);
     memfd.release(g.mem);
     heap.allocator.destroy(g);
@@ -1029,6 +1305,9 @@ pub const Descriptors = struct {
     /// too if `writable`, closed by `execve` if `cloexec`. Its number, or
     /// the error (the hold given back then).
     install: *const fn (mem: *memfd.Object, writable: bool, cloexec: bool) Installed,
+    /// The sync files' calls on the caller's descriptors: the fences of
+    /// one, and a new descriptor of one.
+    sync: sync_file.Descriptors,
 
     pub const Dmabuf = union(enum) { mem: *memfd.Object, err: E };
     pub const Installed = union(enum) { fd: i32, err: E };
@@ -1055,25 +1334,32 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
     @memset(k, 0);
     uaccess.copyFromUser(k[0..sz.in], arg) catch return err(.FAULT);
     var result: u64 = 0;
-    // PRIME: the descriptor a buffer comes in by is looked up before the
-    // lock, and the one it leaves by made after it.
+    // What crosses the lock: the descriptor a buffer or a fence comes in
+    // by is looked up before it (and a fence that comes in waited for),
+    // the one it leaves by made after it, and a wait for a buffer's
+    // fence done after it.
     var prime: Prime = .{};
-    defer if (prime.in) |m| memfd.release(m);
-    defer if (prime.out) |m| memfd.release(m);
+    defer prime.release();
     var looked_up: ?E = null;
-    if (nr == uapi.nrOf(uapi.IOCTL.PRIME_FD_TO_HANDLE)) switch (fds.dmabuf(as(uapi.PrimeHandle, k.ptr).fd)) {
+    if (f.render and !kms.renderAllowed(nr)) {
+        // `drm_ioctl_permit`: a render node's file makes the render
+        // calls alone (`DRM_RENDER_ALLOW`).
+        looked_up = .ACCES;
+    } else if (nr == uapi.nrOf(uapi.IOCTL.PRIME_FD_TO_HANDLE)) switch (fds.dmabuf(as(uapi.PrimeHandle, k.ptr).fd)) {
         .mem => |m| prime.in = m,
         .err => |e| looked_up = e,
-    };
-    {
+    } else if (nr == uapi.nrOf(uapi.VIRTGPU.EXECBUFFER) and backend == .virtio) {
+        looked_up = fenceIn(f, as(uapi.VirtgpuExecbuffer, k.ptr), fds);
+    }
+    if (looked_up == null) {
         lock.lock();
         defer lock.unlock();
-        if (kms.permit(what, master.isMaster(&f.opener), f.opener.authenticated)) |e| {
-            result = err(e);
-        } else if (looked_up) |e| {
+        // A render node's file needs no authentication (`DRM_AUTH` is
+        // for primary nodes).
+        if (kms.permit(what, master.isMaster(&f.opener), f.opener.authenticated or f.render)) |e| {
             result = err(e);
         } else if (call(f, nr, k.ptr, &prime)) |e| result = err(e);
-    }
+    } else result = err(looked_up.?);
     if (result == 0) if (prime.out) |m| {
         const v = as(uapi.PrimeHandle, k.ptr);
         prime.out = null;
@@ -1082,16 +1368,100 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
             .err => |x| result = err(x),
         }
     };
+    if (result == 0) if (prime.fence_out) |fence| {
+        prime.fence_out = null;
+        const x = as(uapi.VirtgpuExecbuffer, k.ptr);
+        const one = [_]*sync_file.Fence{fence};
+        const made = sync_file.fromFences(&one);
+        sync_file.release(fence);
+        if (made) |s| switch (fds.sync.install(s)) {
+            .fd => |fd| x.fence_fd = fd,
+            .err => |e| result = err(e),
+        } else |_| result = err(.NOMEM);
+    };
+    if (result == 0) if (prime.wait) |fence| {
+        result = waitBuffer(fence, prime.nowait);
+    };
     uaccess.copyToUser(arg, k[0..sz.out]) catch return err(.FAULT);
     return result;
 }
 
-/// The memory a PRIME call takes in (`PRIME_FD_TO_HANDLE`) and gives out
-/// (`PRIME_HANDLE_TO_FD`), each held.
+/// What a call takes in and gives out across the lock, each held: the
+/// memory of a PRIME call (`PRIME_FD_TO_HANDLE` in, `PRIME_HANDLE_TO_FD`
+/// out), the fence `EXECBUFFER` gives out (`FENCE_FD_OUT`), and the fence
+/// of a buffer `VIRTGPU_WAIT` waits for (without waiting: `nowait`).
 const Prime = struct {
     in: ?*memfd.Object = null,
     out: ?*memfd.Object = null,
+    fence_out: ?*sync_file.Fence = null,
+    wait: ?*sync_file.Fence = null,
+    nowait: bool = false,
+
+    fn release(p: *Prime) void {
+        if (p.in) |m| memfd.release(m);
+        if (p.out) |m| memfd.release(m);
+        if (p.fence_out) |x| sync_file.release(x);
+        if (p.wait) |x| sync_file.release(x);
+    }
 };
+
+/// How long `VIRTGPU_WAIT` waits for a buffer (Linux's 15 seconds).
+const WAIT_NS: u64 = 15 * std.time.ns_per_s;
+
+/// `VIRTGPU_WAIT`'s wait for the fence of a buffer: `EBUSY` while it is
+/// not signalled, for `nowait` at once and else after 15 seconds;
+/// `EINTR` for a signal.
+fn waitBuffer(fence: *sync_file.Fence, nowait: bool) u64 {
+    if (sync_file.isSignalled(fence)) return 0;
+    if (nowait) return err(.BUSY);
+    const one = [_]*sync_file.Fence{fence};
+    return switch (sync_file.wait(&one, clock.nanos() + WAIT_NS)) {
+        .changed => 0,
+        .timed_out => err(.BUSY),
+        .interrupted => err(.INTR),
+    };
+}
+
+/// `EXECBUFFER`'s `FENCE_FD_IN`, before the lock: the sync file's fences
+/// waited for, but those on the timeline the stream goes on, which the
+/// host keeps in order itself (Linux's `virtio_gpu_dma_fence_wait`).
+/// `EINVAL` for a descriptor that is no sync file, `EINTR` for a signal.
+fn fenceIn(f: *File, x: *const uapi.VirtgpuExecbuffer, fds: Descriptors) ?E {
+    if (x.flags & uapi.EXECBUF.FENCE_FD_IN == 0) return null;
+    const list = switch (fds.sync.fences(x.fence_fd)) {
+        .list => |l| l,
+        .err => return .INVAL,
+    };
+    defer sync_file.releaseAll(list);
+    const timeline = timelineOf(f, x);
+    var foreign: std.ArrayListUnmanaged(*sync_file.Fence) = .empty;
+    defer foreign.deinit(heap.allocator);
+    for (list) |fence| {
+        if (fence.context != timeline) foreign.append(heap.allocator, fence) catch return .NOMEM;
+    }
+    return switch (sync_file.wait(foreign.items, null)) {
+        .changed => null,
+        .timed_out, .interrupted => .INTR,
+    };
+}
+
+/// The timeline a stream of `f`'s goes on: its context's ring, or the
+/// device's one timeline.
+fn timelineOf(f: *const File, x: *const uapi.VirtgpuExecbuffer) u64 {
+    const base = @atomicLoad(u64, &f.fence_ctx, .acquire);
+    if (x.flags & uapi.EXECBUF.RING_IDX != 0 and base != 0) return base + x.ring_idx;
+    return deviceTimeline();
+}
+
+/// The device's one timeline, made the first time it is asked for.
+var device_timeline: std.atomic.Value(u64) = .init(0);
+
+fn deviceTimeline() u64 {
+    const t = device_timeline.load(.acquire);
+    if (t != 0) return t;
+    const made = sync_file.newContexts(1);
+    return device_timeline.cmpxchgStrong(0, made, .acq_rel, .acquire) orelse made;
+}
 
 fn as(comptime T: type, k: [*]u8) *T {
     return @ptrCast(@alignCast(k));
@@ -1255,7 +1625,7 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
             break :blk null;
         },
         n(R.MODE_SETPLANE) => setPlane(as(uapi.SetPlane, k)),
-        else => .INVAL,
+        else => if (nr >= uapi.COMMAND_BASE and backend == .virtio) virtgpu(f, nr, k, prime) else .INVAL,
     };
 }
 
@@ -1268,7 +1638,7 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
 fn primeExport(f: *File, v: *uapi.PrimeHandle, prime: *Prime) ?E {
     if (v.flags & ~(uapi.PRIME_FLAG.CLOEXEC | uapi.PRIME_FLAG.RDWR) != 0) return .INVAL;
     const g = gemOf(f, v.handle) orelse return .NOENT;
-    @atomicStore(bool, &g.mem.dmabuf, true, .release);
+    memfd.markDmabuf(g.mem);
     memfd.retain(g.mem);
     prime.out = g.mem;
     return null;
@@ -1308,6 +1678,392 @@ fn primeImport(f: *File, v: *uapi.PrimeHandle, mem: *memfd.Object) ?E {
     };
     return null;
 }
+
+// virtio-gpu's own calls (`virtgpu_ioctl.c`): its 3D side, where the
+// device has one, as Mesa's virgl and Venus drive it. Without a 3D side
+// only `GETPARAM` answers (no 3D); the rest is `ENOSYS`, as Linux's
+// `EXECBUFFER` and `GET_CAPS` are there.
+
+/// The call numbered `nr` of virtio-gpu's own. Under `lock`.
+fn virtgpu(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
+    const V = uapi.VIRTGPU;
+    const n = uapi.nrOf;
+    if (nr == n(V.GETPARAM)) return getParam(as(uapi.VirtgpuGetparam, k));
+    const v = virgl orelse return .NOSYS;
+    return switch (nr) {
+        n(V.GET_CAPS) => getCaps(v, as(uapi.VirtgpuGetCaps, k)),
+        n(V.CONTEXT_INIT) => contextInit(f, v, as(uapi.VirtgpuContextInit, k)),
+        n(V.RESOURCE_CREATE) => resourceCreate(f, v, as(uapi.VirtgpuResourceCreate, k)),
+        n(V.RESOURCE_INFO) => blk: {
+            const r = as(uapi.VirtgpuResourceInfo, k);
+            const g = gemOf(f, r.bo_handle) orelse break :blk .NOENT;
+            r.res_handle = g.resource;
+            r.size = @truncate(g.size);
+            r.blob_mem = g.blob_mem;
+            break :blk null;
+        },
+        n(V.MAP) => blk: {
+            const m = as(uapi.VirtgpuMap, k);
+            const g = gemOf(f, m.handle) orelse break :blk .NOENT;
+            m.offset = g.offset;
+            break :blk null;
+        },
+        n(V.TRANSFER_TO_HOST) => transfer(f, v, as(uapi.VirtgpuTransfer, k), true),
+        n(V.TRANSFER_FROM_HOST) => transfer(f, v, as(uapi.VirtgpuTransfer, k), false),
+        n(V.EXECBUFFER) => execbuffer(f, v, as(uapi.VirtgpuExecbuffer, k), prime),
+        n(V.WAIT) => blk: {
+            // The fence of the last stream that named it, waited for
+            // after the lock.
+            const w = as(uapi.VirtgpuWait, k);
+            const g = gemOf(f, w.handle) orelse break :blk .NOENT;
+            if (g.fence) |fence| {
+                sync_file.retain(fence);
+                prime.wait = fence;
+                prime.nowait = w.flags & uapi.VIRTGPU_WAIT_NOWAIT != 0;
+            }
+            break :blk null;
+        },
+        n(V.RESOURCE_CREATE_BLOB) => resourceCreateBlob(f, v, as(uapi.VirtgpuResourceCreateBlob, k)),
+        else => .INVAL,
+    };
+}
+
+/// `GETPARAM`: what the device has, as an `int` where `value` says.
+fn getParam(p: *uapi.VirtgpuGetparam) ?E {
+    const P = uapi.VIRTGPU_PARAM;
+    const v = virgl;
+    const value: i32 = switch (p.param) {
+        P.@"3D_FEATURES" => @intFromBool(v != null),
+        P.CAPSET_QUERY_FIX => 1,
+        P.RESOURCE_BLOB => @intFromBool(v != null and v.?.resource_blob.*),
+        P.HOST_VISIBLE => @intFromBool(v != null and v.?.host_visible.*),
+        P.CROSS_DEVICE => 0,
+        P.CONTEXT_INIT => @intFromBool(v != null and v.?.context_init.*),
+        P.SUPPORTED_CAPSET_IDS => blk: {
+            var mask: u32 = 0;
+            if (v) |x| for (x.capsets()) |c| {
+                if (c.id < 32) mask |= @as(u32, 1) << @intCast(c.id);
+            };
+            break :blk @bitCast(mask);
+        },
+        else => return .INVAL,
+    };
+    uaccess.copyToUser(p.value, std.mem.asBytes(&value)) catch return .FAULT;
+    return null;
+}
+
+fn capsetOf(v: *const Virgl, id: u32) ?Capset {
+    for (v.capsets()) |c| {
+        if (c.id == id) return c;
+    }
+    return null;
+}
+
+/// `GET_CAPS`: the data of a capability set, as much as `size` asks
+/// and the set has. `EINVAL` for a size of nothing, a set the device has
+/// not or a version past its newest.
+fn getCaps(v: *const Virgl, c: *uapi.VirtgpuGetCaps) ?E {
+    if (c.size == 0) return .INVAL;
+    const set = capsetOf(v, c.cap_set_id) orelse return .INVAL;
+    if (c.cap_set_ver > set.max_version) return .INVAL;
+    const buf = heap.allocator.alloc(u8, set.max_size) catch return .NOMEM;
+    defer heap.allocator.free(buf);
+    if (!v.getCapset(set.id, c.cap_set_ver, buf)) return .IO;
+    const size = @min(c.size, set.max_size);
+    uaccess.copyToUser(c.addr, buf[0..size]) catch return .FAULT;
+    return null;
+}
+
+/// `CONTEXT_INIT`: the file's context made, of the capability set and
+/// with the rings its parameters say. `EINVAL` without the device's
+/// `CONTEXT_INIT`, for no parameters, one unknown or given twice, a set
+/// the device has not, more than 64 rings or a ring polled that is not
+/// there; `EEXIST` if the file has a context already.
+fn contextInit(f: *File, v: *const Virgl, c: *uapi.VirtgpuContextInit) ?E {
+    const P = uapi.VIRTGPU_CONTEXT_PARAM;
+    if (!v.context_init.* or c.num_params == 0) return .INVAL;
+    if (f.ctx_id != 0) return .EXIST;
+    var capset: ?u32 = null;
+    var rings: u64 = 0;
+    var poll: u64 = 0;
+    for (0..c.num_params) |i| {
+        var p: uapi.VirtgpuContextSetParam = .{};
+        uaccess.copyFromUser(std.mem.asBytes(&p), c.ctx_set_params + i * @sizeOf(uapi.VirtgpuContextSetParam)) catch return .FAULT;
+        switch (p.param) {
+            P.CAPSET_ID => {
+                if (capset != null) return .INVAL;
+                if (p.value > std.math.maxInt(u32) or capsetOf(v, @intCast(p.value)) == null) return .INVAL;
+                capset = @intCast(p.value);
+            },
+            P.NUM_RINGS => {
+                if (p.value > 64) return .INVAL;
+                rings = p.value;
+            },
+            P.POLL_RINGS_MASK => poll = p.value,
+            P.DEBUG_NAME => {},
+            else => return .INVAL,
+        }
+    }
+    const valid: u64 = if (rings >= 64) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rings)) - 1;
+    if (poll & ~valid != 0) return .INVAL;
+    f.ctx_capset = capset orelse 0;
+    f.ctx_rings = @intCast(rings);
+    if (rings != 0) @atomicStore(u64, &f.fence_ctx, sync_file.newContexts(rings), .release);
+    return ensureContext(f);
+}
+
+/// `RESOURCE_CREATE` on the 3D side: a buffer of `size` bytes (a page
+/// for 0), its pages all made and held, as a 3D resource of the host's
+/// in the file's context, with a handle of the file's. `EINVAL` for one
+/// the host refuses.
+fn resourceCreate(f: *File, v: *const Virgl, rc: *uapi.VirtgpuResourceCreate) ?E {
+    if (ensureContext(f)) |e| return e;
+    const size: u64 = std.mem.alignForward(u64, if (rc.size == 0) 4096 else rc.size, 4096);
+    const mem = memfd.createAnonymous(size) catch return .NOMEM;
+    const g = heap.allocator.create(Gem) catch {
+        memfd.release(mem);
+        return .NOMEM;
+    };
+    g.* = .{ .mem = mem, .size = size, .offset = next_offset, .refs = 1, .host_picture = true };
+    const pages = heap.allocator.alloc(u64, @intCast(size / 4096)) catch {
+        putGem(g);
+        return .NOMEM;
+    };
+    memfd.pinPages(mem, pages) catch {
+        heap.allocator.free(pages);
+        putGem(g);
+        return .NOMEM;
+    };
+    const id = v.create3d(.{
+        .target = rc.target,
+        .format = rc.format,
+        .bind = rc.bind,
+        .width = rc.width,
+        .height = rc.height,
+        .depth = rc.depth,
+        .array_size = rc.array_size,
+        .last_level = rc.last_level,
+        .nr_samples = rc.nr_samples,
+        .flags = rc.flags,
+    }, pages);
+    if (id == 0) {
+        memfd.unpinPages(pages);
+        heap.allocator.free(pages);
+        putGem(g);
+        return .INVAL;
+    }
+    g.resource = id;
+    g.res_width = rc.width;
+    g.res_height = rc.height;
+    g.pinned = pages;
+    gems.append(heap.allocator, g) catch {
+        putGem(g);
+        return .NOMEM;
+    };
+    next_offset += size;
+    const handle = addHandle(f, g) catch {
+        putGem(g);
+        return .NOMEM;
+    };
+    // The buffer is held by its handle alone from here on.
+    g.refs -= 1;
+    rc.bo_handle = handle;
+    rc.res_handle = id;
+    return null;
+}
+
+/// `RESOURCE_CREATE_BLOB` (Linux's `virtio_gpu_resource_create_blob_ioctl`
+/// and `verify_blob`): a blob resource, with a handle of the file's.
+/// One of the guest's memory (`BLOB_MEM_GUEST`, `HOST3D_GUEST`) has its
+/// pages all made and held, given to the host as its backing; one of the
+/// host's (`HOST3D`, `HOST3D_GUEST`) is the object the file's context
+/// made under `blob_id`, by the commands in `cmd` sent first (as a
+/// stream of their own, in order before it). One of the host's alone
+/// that is `MAPPABLE` is shown in a place of the host-visible region of
+/// its own from the start (Linux's `virtio_gpu_vram_map`). `EINVAL`
+/// without the device's blobs, for a kind or flag unknown, cross-device
+/// use (no UUIDs here), a size of nothing, a `blob_id` or commands for
+/// a blob of the guest's alone, commands not whole words, and a
+/// mappable blob of the host's without a host-visible region or one
+/// the host refuses; `ENOSPC` when the region has no place left.
+fn resourceCreateBlob(f: *File, v: *const Virgl, rc: *uapi.VirtgpuResourceCreateBlob) ?E {
+    const M = uapi.VIRTGPU_BLOB_MEM;
+    const F = uapi.VIRTGPU_BLOB_FLAG;
+    if (!v.resource_blob.*) return .INVAL;
+    if (rc.blob_flags & ~(F.USE_MAPPABLE | F.USE_SHAREABLE | F.USE_CROSS_DEVICE) != 0) return .INVAL;
+    if (rc.blob_flags & F.USE_CROSS_DEVICE != 0) return .INVAL;
+    const guest = rc.blob_mem == M.GUEST or rc.blob_mem == M.HOST3D_GUEST;
+    const host3d = rc.blob_mem == M.HOST3D or rc.blob_mem == M.HOST3D_GUEST;
+    if (!guest and !host3d) return .INVAL;
+    if (host3d) {
+        if (rc.cmd_size % 4 != 0) return .INVAL;
+    } else if (rc.blob_id != 0 or rc.cmd_size != 0) return .INVAL;
+    if (rc.size == 0 or rc.size > MAX_BLOB) return .INVAL;
+    const size = std.mem.alignForward(u64, rc.size, 4096);
+    const mapped = rc.blob_mem == M.HOST3D and rc.blob_flags & F.USE_MAPPABLE != 0;
+    if (mapped and (!v.host_visible.* or size > MAX_MAPPED)) return .INVAL;
+    if (ensureContext(f)) |e| return e;
+    if (rc.cmd_size != 0) {
+        // The commands that make the host's object, sent as `EXECBUFFER`
+        // sends a stream (copied first), on the device's timeline.
+        switch (sendStream(f, v, rc.cmd, rc.cmd_size, null)) {
+            .fence => |fence| sync_file.release(fence),
+            .err => |e| return e,
+        }
+    }
+    const mem = memfd.createAnonymous(size) catch return .NOMEM;
+    const g = heap.allocator.create(Gem) catch {
+        memfd.release(mem);
+        return .NOMEM;
+    };
+    g.* = .{ .mem = mem, .size = size, .offset = next_offset, .refs = 1, .host_picture = host3d, .blob_mem = rc.blob_mem, .blob_flags = rc.blob_flags };
+    var pages: []u64 = &.{};
+    if (guest) {
+        pages = heap.allocator.alloc(u64, @intCast(size / 4096)) catch {
+            putGem(g);
+            return .NOMEM;
+        };
+        memfd.pinPages(mem, pages) catch {
+            heap.allocator.free(pages);
+            putGem(g);
+            return .NOMEM;
+        };
+    }
+    const id = v.createBlob(if (host3d) f.ctx_id else 0, .{ .mem = rc.blob_mem, .flags = rc.blob_flags, .id = rc.blob_id, .size = size }, pages);
+    if (id == 0) {
+        if (pages.len != 0) {
+            memfd.unpinPages(pages);
+            heap.allocator.free(pages);
+        }
+        putGem(g);
+        return .INVAL;
+    }
+    g.resource = id;
+    g.pinned = pages;
+    if (mapped) {
+        g.host = v.mapBlob(id, size) orelse {
+            putGem(g);
+            return .NOSPC;
+        };
+    }
+    gems.append(heap.allocator, g) catch {
+        putGem(g);
+        return .NOMEM;
+    };
+    next_offset += size;
+    const handle = addHandle(f, g) catch {
+        putGem(g);
+        return .NOMEM;
+    };
+    // The buffer is held by its handle alone from here on.
+    g.refs -= 1;
+    rc.bo_handle = handle;
+    rc.res_handle = id;
+    return null;
+}
+
+/// The largest blob made (Linux's are bounded by memory alone; this
+/// keeps the sizes within what a `u64` rounds and pages count), and the
+/// largest shown in the host-visible region.
+const MAX_BLOB: u64 = 1 << 40;
+const MAX_MAPPED: u64 = 1 << 34;
+
+/// `TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST`: a box of the handle's
+/// resource between its memory and the host's, in the file's context.
+/// `ENOENT` for a handle the file has not.
+fn transfer(f: *File, v: *const Virgl, t: *uapi.VirtgpuTransfer, to_host: bool) ?E {
+    const g = gemOf(f, t.bo_handle) orelse return .NOENT;
+    if (g.resource == 0) return .INVAL;
+    if (ensureContext(f)) |e| return e;
+    const ok = v.transfer3d(f.ctx_id, to_host, g.resource, .{
+        .x = t.box.x,
+        .y = t.box.y,
+        .z = t.box.z,
+        .w = t.box.w,
+        .h = t.box.h,
+        .d = t.box.d,
+        .level = t.level,
+        .offset = t.offset,
+        .stride = t.stride,
+        .layer_stride = t.layer_stride,
+    });
+    return if (ok) null else .INVAL;
+}
+
+/// `EXECBUFFER`: the caller's command stream to its context, sent with a
+/// fence of its own, as Linux sends each, and not waited for: the host
+/// runs a context's commands in order, so what comes after it (a
+/// transfer back, another stream) sees what it did. Each buffer it
+/// names must be one of the file's handles (`ENOENT`), and holds its
+/// fence from then on, for `WAIT`. With `FENCE_FD_OUT` the fence goes
+/// out as a sync file (`fence_fd`, made after the lock). `EINVAL` for a
+/// flag unknown, a ring that is not there, a stream larger than the
+/// device's queue takes at once, and for sync objects, which are not
+/// there (Mesa's virgl and Venus do without them).
+fn execbuffer(f: *File, v: *const Virgl, x: *uapi.VirtgpuExecbuffer, prime: *Prime) ?E {
+    const B = uapi.EXECBUF;
+    if (x.flags & ~B.FLAGS != 0) return .INVAL;
+    if (x.num_in_syncobjs != 0 or x.num_out_syncobjs != 0) return .INVAL;
+    if (x.flags & B.RING_IDX != 0 and x.ring_idx >= f.ctx_rings) return .INVAL;
+    const named = heap.allocator.alloc(*Gem, x.num_bo_handles) catch return .NOMEM;
+    defer heap.allocator.free(named);
+    for (named, 0..) |*g, i| {
+        var h: u32 = 0;
+        uaccess.copyFromUser(std.mem.asBytes(&h), x.bo_handles + i * 4) catch return .FAULT;
+        g.* = gemOf(f, h) orelse return .NOENT;
+    }
+    if (ensureContext(f)) |e| return e;
+    const ring: ?u8 = if (x.flags & B.RING_IDX != 0) @intCast(x.ring_idx) else null;
+    const fence = switch (sendStream(f, v, x.command, x.size, ring)) {
+        .fence => |fence| fence,
+        .err => |e| return e,
+    };
+    defer sync_file.release(fence);
+    for (named) |g| {
+        sync_file.retain(fence);
+        if (g.fence) |old| sync_file.release(old);
+        g.fence = fence;
+    }
+    if (x.flags & B.FENCE_FD_OUT != 0) {
+        sync_file.retain(fence);
+        prime.fence_out = fence;
+    }
+    return null;
+}
+
+/// The command stream of `size` bytes at `ptr` copied into pages of the
+/// kernel's (so the program cannot change it while the host reads it)
+/// and sent to `f`'s context, on its ring `ring` (null: the device's
+/// timeline), with a fence of its own: the fence, held for the caller.
+/// `EINVAL` for a stream larger than the device's queue takes at once.
+fn sendStream(f: *File, v: *const Virgl, ptr: u64, size: u32, ring: ?u8) union(enum) { fence: *sync_file.Fence, err: E } {
+    const count = std.math.divCeil(usize, size, 4096) catch unreachable;
+    if (count > v.maxSubmitPages()) return .{ .err = .INVAL };
+    const pages = heap.allocator.alloc(u64, count) catch return .{ .err = .NOMEM };
+    defer heap.allocator.free(pages);
+    var made: usize = 0;
+    var sent = false;
+    defer if (!sent) for (pages[0..made]) |p| pmm.free(p);
+    while (made < count) : (made += 1) pages[made] = pmm.alloc() orelse return .{ .err = .NOMEM };
+    for (pages, 0..) |p, i| {
+        const len = @min(4096, size - i * 4096);
+        uaccess.copyFromUser(pmm.physToVirt(p)[0..len], ptr + i * 4096) catch return .{ .err = .FAULT };
+    }
+    const base = @atomicLoad(u64, &f.fence_ctx, .acquire);
+    const timeline = if (ring != null and base != 0) base + ring.? else deviceTimeline();
+    fence_seqno += 1;
+    const fence = sync_file.create(timeline, fence_seqno, "virtio_gpu", "controlq") catch return .{ .err = .NOMEM };
+    if (!v.submit(f.ctx_id, ring, pages, size, fence)) {
+        sync_file.release(fence);
+        return .{ .err = .IO };
+    }
+    sent = true;
+    return .{ .fence = fence };
+}
+
+/// The last fence's number: one count for every timeline, so each
+/// timeline's go up.
+var fence_seqno: u64 = 0;
 
 fn copyField(text: []const u8, len: *u64, ptr: u64) ?E {
     const n = kms.fieldCopy(text.len, len.*);
@@ -1927,7 +2683,7 @@ pub fn versionOf(f: *File) u64 {
 /// buffer.
 pub fn mmap(p: *@import("../process.zig").Process, f: *File, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0) return err(.INVAL);
-    const mem, const at = blk: {
+    const mem, const host, const at = blk: {
         lock.lock();
         defer lock.unlock();
         const g = for (gems.items) |g| {
@@ -1938,9 +2694,27 @@ pub fn mmap(p: *@import("../process.zig").Process, f: *File, hint: u64, length: 
             if (h.gem == g) break true;
         } else false;
         if (!mine) return err(.ACCES);
+        if (g.host) |m| {
+            m.retain();
+            break :blk .{ null, m, offset - g.offset };
+        }
+        // A blob of the host's alone that is not shown in the
+        // host-visible region has no memory here to map (Linux's
+        // `virtio_gpu_vram_mmap`).
+        if (g.blob_mem == uapi.VIRTGPU_BLOB_MEM.HOST3D) return err(.INVAL);
         memfd.retain(g.mem);
-        break :blk .{ g.mem, offset - g.offset };
+        break :blk .{ g.mem, null, offset - g.offset };
     };
-    defer memfd.release(mem);
-    return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = at, .writable = writable });
+    if (host) |m| {
+        // The host's memory in the device's region, as a device's: its
+        // pages never the process's, of the memory type the host asked
+        // for, the mapping holding the place (and the resource) until it
+        // goes.
+        defer m.put();
+        if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+        const node: vfs.Node = .{ .size = 0, .ctx = @intFromPtr(m), .ops = if (f.render) &host_map_render_ops else &host_map_ops };
+        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = node, .offset = at, .writable = writable });
+    }
+    defer memfd.release(mem.?);
+    return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem.?), .offset = at, .writable = writable });
 }

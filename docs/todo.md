@@ -23,9 +23,9 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - The drivers in the kernel moved out to processes, one at a time (HW-18)
-- The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
-- A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
+- A second desktop: niri, unmodified, on the GPU (DESK-34)
 - A person logs in, and the desktop runs as them (DESK-9)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - What the desktops left: who may change the machine's network (VIEW-6)
@@ -3202,16 +3202,16 @@ them, and a graphical terminal runs.
     (`src/backend/tty.rs`, "software EGL renderers are skipped"; since
     25.11, no switch). On a display with no GPU driver Mesa has only
     its software one (llvmpipe through `kms_swrast`), so niri as it is
-    comes up with no output there. It is run as it is, after the GPU's
-    3D side (DESK-16): not with that check taken out in the build, and
+    comes up with no output there. It is run as it is, on the GPU's
+    3D side (virgl): not with that check taken out in the build, and
     not inside sway.
   - Of the kernel, beyond what sway needs: a dumb buffer given out as
-    a `dma-buf` (DESK-31: `PRIME_HANDLE_TO_FD`, `lseek` to the end of
+    a `dma-buf` (PRIME: `PRIME_HANDLE_TO_FD`, `lseek` to the end of
     that descriptor giving the size, `PRIME_FD_TO_HANDLE` giving the
     same handle back). No render node, no sync files.
   - It needs `XDG_RUNTIME_DIR`, the seat, udev and libinput as sway
     does, and writes its own configuration when there is none.
-  - *Needs* DESK-31, DESK-16. *Done when*: in QEMU niri comes up, a
+  - *Needs* nothing. *Done when*: in QEMU niri comes up, a
     terminal opens in it, text typed through the injected keyboard
     shows in the screen dump, and a second window scrolls into view
     beside the first.
@@ -3245,8 +3245,8 @@ them, and a graphical terminal runs.
   takes no fence today. The plane's `IN_FENCE_FD` is there and takes
   only -1 (`EINVAL` for a descriptor, as Linux answers one that is no
   sync file), and the CRTC's `OUT_FENCE_PTR` is not attached, so a
-  compositor that looks for it does without. To do: `sync_file`
-  descriptors (`poll`, `SYNC_IOC_MERGE`, `SYNC_IOC_FILE_INFO`), a
+  compositor that looks for it does without. Sync files are there
+  (`sync_file.zig`, from virtio-gpu's `EXECBUFFER`). To do: a
   commit that waits for the plane's fence before it shows the
   framebuffer, `OUT_FENCE_PTR` giving one that is signalled when the
   commit is on the screen, and with them a `NONBLOCK` commit that
@@ -3256,26 +3256,6 @@ them, and a graphical terminal runs.
     that is signalled later and sees the framebuffer shown only then,
     reads a commit's out-fence, and gets `EBUSY` for a commit made
     while one waits.
-- [ ] **DESK-31 `dma-buf` export, PRIME**: a dumb buffer given out as a
-  `dma-buf` descriptor (`PRIME_HANDLE_TO_FD`, `PRIME_FD_TO_HANDLE`,
-  `DRM_CAP_PRIME`, `lseek` to its end giving its size, which Mesa asks,
-  `mmap` of the descriptor, `DMA_BUF_IOCTL_SYNC`), the
-  same buffer behind every handle and descriptor of it, and GEM's
-  `FLINK`/`OPEN` left out as Linux's newer drivers leave them. Today
-  PRIME is `ENOSYS`, as a Linux driver without it.
-  - *Needs* nothing. *Done when*: a buffer exported by one file is
-    imported by another and by another process (passed over a Unix
-    socket) and both see the same pixels, and closing every handle and
-    descriptor frees it.
-- [ ] **DESK-16 virtio-gpu, the 3D side**: Linux's `virtgpu` uAPI (about a dozen
-  ioctls), GEM handles, `dma-buf`, sync objects and `sync_file`s
-  (explicit sync first; the implicit side only as far as Mesa needs it),
-  so Mesa's virgl, Venus (and Zink on it) and DRM native contexts run
-  unmodified. Find out whether CI can test it without a GPU
-  (virglrenderer on the host's lavapipe).
-  - *Needs* DESK-31. *Done when*: `glmark2` and `vkcube` say
-    they render through virgl and Venus, not the CPU, and the
-    compositor itself renders with the GPU.
 - [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
   and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
   emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
@@ -3306,7 +3286,7 @@ them, and a graphical terminal runs.
     NVK.
 - [ ] **DESK-19 GPU memory charged to the process** that made it, and a GPU hang
   reset for the context that caused it.
-  - *Needs* DESK-16. *Done when*: a program that takes GPU memory
+  - *Needs* nothing. *Done when*: a program that takes GPU memory
     past its limit is refused and no other is, and one that hangs the
     GPU loses its context while the others go on drawing.
 

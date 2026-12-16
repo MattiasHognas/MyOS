@@ -2860,6 +2860,25 @@ fn addressSpaceRaces() TestError!void {
     try expectFootprint(memory);
 }
 
+/// A device's memory, which only its mapping's hold keeps a process's
+/// (a GPU blob's place, a claimed device's BAR), is given up only once
+/// no CPU can reach it through the mapping any more: `/test/vmrace
+/// device` reads a fake device's mapping on three threads while the
+/// main thread unmaps it in each way, and the memory becomes another
+/// program's as the last hold goes; every hold went after the page
+/// tables had let go of the mapping.
+fn deviceHoldAfterFlush() TestError!void {
+    try check(helpers.setFakeDeviceCall(true));
+    defer _ = helpers.setFakeDeviceCall(false);
+    const code = helpers.runProgramArgs("/test/vmrace", &.{ "/test/vmrace", "device" }, &.{}) orelse return error.Failed;
+    if (code != 0) report("/test/vmrace device failed check", code);
+    const early = helpers.fake_early.load(.acquire);
+    if (early != 0) report("device holds given up before the flush", early);
+    try check(code == 0);
+    try check(early == 0);
+    try check(helpers.fake_releases.load(.acquire) >= 28); // 4 rounds of each: 1, 1 and 5 mappings
+}
+
 /// Descriptors that are more than files: the standard streams, `dup`,
 /// pipes with their waiting and their ends; and a process that ends with
 /// a thread asleep in a pipe takes the thread and the pipe with it.
@@ -6176,7 +6195,7 @@ noinline fn pickScenario() void {
     if (!std.mem.eql(u8, scenario, "tests") and !expect_fxsave and !smp_run and
         !std.mem.eql(u8, scenario, "hpet_off") and !std.mem.eql(u8, scenario, "usb") and
         !std.mem.eql(u8, scenario, "input") and
-        !std.mem.eql(u8, scenario, "virtio_gpu") and
+        !std.mem.eql(u8, scenario, "virtio_gpu") and !std.mem.eql(u8, scenario, "virgl") and
         !std.mem.eql(u8, scenario, "e1000e") and !std.mem.eql(u8, scenario, "userdriver"))
         panicFmt("unknown test scenario '{s}'", .{scenario});
 }
@@ -6396,6 +6415,14 @@ fn drmVirtioGpu() TestError!void {
     const irq = helpers.enableInterrupts();
     defer helpers.restoreInterrupts(irq);
     try expectChecks("virtio-gpu", drm_cases.virtioGpu());
+}
+
+/// virtio-gpu's 3D side from ring 3 (`drm_cases.virgl`): the `virgl` scenario
+/// only.
+fn drmVirgl() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    try expectChecks("virgl", drm_cases.virgl());
 }
 
 /// Run every test case, log the results and exit QEMU with 0 if all passed, 1 otherwise.
@@ -6644,6 +6671,7 @@ fn runCases() noreturn {
         .{ .name = "a static musl program built for Linux runs (arguments, environment, printf)", .func = muslHello, .fxsave = true },
         .{ .name = "threads and futexes (clone, own FS base, join, wake counts, timeouts, requeue, how a threaded process ends)", .func = threadsAndFutexes, .fxsave = true },
         .{ .name = "one address space changed from several threads at once (faults racing munmap, mmap, mprotect, fork; ring 3)", .func = addressSpaceRaces },
+        .{ .name = "a device mapping's hold given up only after every CPU flushed it (munmap, MAP_FIXED over it, many at once; ring 3)", .func = deviceHoldAfterFlush },
         .{ .name = "a multi-threaded musl program built for Linux runs (pthreads: mutex, condvar, barrier, TLS, join)", .func = muslThreads },
         .{ .name = "a static Rust program built for Linux runs (std: arguments, environment, allocation, println)", .func = rustHello, .fxsave = true },
         .{ .name = "a Go program built for Linux runs (runtime threads, goroutines, channel, GC)", .func = goHello, .fxsave = true },
@@ -6783,6 +6811,7 @@ fn runCases() noreturn {
         .{ .name = "DRM: atomic commits as a compositor makes them, tested and refused ones changing nothing, blobs, the legacy calls on the same state (ring 3)", .func = drmAtomic },
         .{ .name = "DRM: PRIME, a dumb buffer out as a dma-buf and back in another file, shown (ring 3)", .func = drmPrime },
         .{ .name = "virtio-gpu: two outputs, their modes from EDID, commits shown on each, and outputs the host turns on and resizes (ring 3)", .func = drmVirtioGpu },
+        .{ .name = "virgl: a context of the host's renderer for each file, 3D resources drawn by command streams, one file's resources out of another's reach (ring 3)", .func = drmVirgl },
     };
 
     // A test runs with every CPU taking threads, so its threads and the

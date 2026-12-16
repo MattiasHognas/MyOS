@@ -81,7 +81,8 @@ jobs:
           apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
           packages=()
           if [[ "$QEMU_CACHED" != true ]]; then
-            packages+=(ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev)
+            packages+=(ninja-build meson pkg-config python3-venv python3-yaml libglib2.0-dev libpixman-1-dev libslirp-dev
+              libepoxy-dev libdrm-dev libgbm-dev libvulkan-dev)
           fi
           if [[ "$KCOV_CACHED" != true ]]; then
             packages+=(cmake binutils-dev libssl-dev libcurl4-openssl-dev libelf-dev zlib1g-dev libdw-dev libiberty-dev)
@@ -500,6 +501,29 @@ jobs:
             exit 1
           fi
 
+      # The virgl scenario (in "others"): QEMU's virtio-gpu draws through
+      # virglrenderer on Mesa's llvmpipe, reached through a DRM render
+      # node. The runners have no GPU, so the kernel's vgem gives one (in
+      # the Azure kernel's linux-modules-extra, which the image may not
+      # have). No render node fails the job here, saying so.
+      - name: A render node for the virgl scenario
+        if: matrix.part == 'others'
+        run: |
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            sudo modprobe vgem || {
+              sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update &&
+                sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y "linux-modules-extra-$(uname -r)" &&
+                sudo modprobe vgem
+            } || true
+            sudo udevadm settle --timeout=30 || true
+          fi
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            echo "::error::no DRM render node on this runner (vgem could not be loaded): the virgl scenario cannot run"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/dri/renderD*
+          ls -l /dev/dri
+
       - name: QEMU integration tests
         env:
           MYOS_TEST_PREBUILT: "1"
@@ -670,6 +694,29 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ovmf
           fi
+
+      # The virgl scenario (in "others"): QEMU's virtio-gpu draws through
+      # virglrenderer on Mesa's llvmpipe, reached through a DRM render
+      # node. The runners have no GPU, so the kernel's vgem gives one (in
+      # the Azure kernel's linux-modules-extra, which the image may not
+      # have). No render node fails the job here, saying so.
+      - name: A render node for the virgl scenario
+        if: matrix.part == 'others'
+        run: |
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            sudo modprobe vgem || {
+              sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update &&
+                sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y "linux-modules-extra-$(uname -r)" &&
+                sudo modprobe vgem
+            } || true
+            sudo udevadm settle --timeout=30 || true
+          fi
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            echo "::error::no DRM render node on this runner (vgem could not be loaded): the virgl scenario cannot run"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/dri/renderD*
+          ls -l /dev/dri
 
       - name: QEMU integration tests under UEFI
         env:

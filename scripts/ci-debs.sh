@@ -9,6 +9,14 @@
 #                       MyOS writes (QEMU tests and host tests)
 #   libslirp0, libpixman-1-0, libglib2.0-0t64
 #                       shared libraries of the QEMU build CI caches
+#   libepoxy0, libgbm1, libdrm2, libvulkan1, libopengl0 and what they need
+#                       shared libraries of the QEMU build CI caches, beside
+#                       the virglrenderer built into it
+#   libegl1, libegl-mesa0, libgl1-mesa-dri, mesa-libgallium, libllvm20,
+#   mesa-vulkan-drivers and what they need
+#                       Mesa's OpenGL and Vulkan on the CPU (llvmpipe,
+#                       lavapipe), which virglrenderer draws with for the
+#                       virgl scenario on a runner with no GPU
 #   libdw1t64, libelf1t64
 #                       shared libraries of the kcov build CI caches
 #   erofs-utils         mkfs.erofs, fsck.erofs and dump.erofs: the host tests
@@ -23,7 +31,11 @@
 # them again.
 set -euo pipefail
 
-packages=(dosfstools mtools libslirp0 libpixman-1-0 libglib2.0-0t64 libdw1t64 libelf1t64 erofs-utils)
+packages=(dosfstools mtools libslirp0 libpixman-1-0 libglib2.0-0t64 libdw1t64 libelf1t64 erofs-utils
+    libepoxy0 libgbm1 libdrm2 libdrm-common libdrm-amdgpu1 libdrm-intel1 libpciaccess0 libvulkan1 libopengl0 libglvnd0
+    libegl1 libegl-mesa0 libgl1-mesa-dri mesa-libgallium libllvm20 mesa-vulkan-drivers libwayland-client0
+    libx11-6 libx11-data libx11-xcb1 libxau6 libxdmcp6 libxcb1 libxcb-dri3-0 libxcb-present0 libxcb-randr0 libxcb-sync1
+    libxcb-xfixes0 libxcb-shm0 libxshmfence1 libsensors5 libsensors-config libedit2 libbsd0 libxml2 libicu74 libexpat1)
 apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
 
 from_mirror() {

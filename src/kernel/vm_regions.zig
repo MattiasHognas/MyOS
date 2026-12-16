@@ -102,6 +102,37 @@ fn holdOf(r: Region, take: bool) void {
     if (hold) |f| f(r.backing, take);
 }
 
+/// Whether a region's hold must outlast the flush of its translations
+/// from every CPU: a device's memory (`Kind.device`) is mapped by
+/// entries that own nothing, so the hold is all that keeps the memory
+/// its; given up while a CPU still has a translation of it, the memory
+/// could be given to another program (another blob's place in a GPU's
+/// region, a device claimed anew) and reached through that translation.
+/// Other regions' pages are owned by the entries themselves and freed
+/// after the flush (`vmm.Unmapped`).
+fn holdsPastFlush(r: Region) bool {
+    return r.backing.counted and r.kind == .device;
+}
+
+/// The holds of device regions taken out by `removeKeeping`, given up by
+/// the caller once every CPU has flushed the range (`release`).
+pub const Kept = struct {
+    held: [MAX]Backing = undefined,
+    n: usize = 0,
+
+    /// Device regions one unmap may keep; an unmap of more is flushed
+    /// before its regions go (`remove`).
+    pub const MAX = 4;
+
+    /// Give up the holds: the range is flushed from every CPU.
+    pub fn release(k: *Kept) void {
+        for (k.held[0..k.n]) |b| {
+            if (hold) |f| f(b, false);
+        }
+        k.n = 0;
+    }
+};
+
 /// A range of a process's addresses: its permissions and what its pages
 /// are (anonymous, a file, the stack), whether given yet or not.
 pub const Region = struct {
@@ -347,15 +378,60 @@ pub const Regions = struct {
     /// of it that are in no region are skipped. A region it only partly
     /// covers is shortened or cut in two. On error nothing has changed
     /// that a program could see (a region may have been cut in two).
+    /// What the regions hold is given up at once: for a range no CPU can
+    /// reach any more (flushed, or never mapped), since a device's memory
+    /// may be given to another program as its hold goes
+    /// (`holdsPastFlush`); `isolate` first makes sure this cannot fail
+    /// once the range is flushed.
     pub fn remove(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64) Error!void {
+        return self.removeInto(gpa, start, len, null);
+    }
+
+    /// `remove` for a range that is flushed only later: the holds of its
+    /// device regions go into `kept`, to be given up after the flush
+    /// (`Kept.release`); the others' at once. At most `Kept.MAX` device
+    /// regions (`devicesIn`).
+    pub fn removeKeeping(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64, kept: *Kept) Error!void {
+        return self.removeInto(gpa, start, len, kept);
+    }
+
+    fn removeInto(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64, kept: ?*Kept) Error!void {
         const end = try checkRange(start, len);
-        try self.splitAt(gpa, start);
-        try self.splitAt(gpa, end);
+        try self.isolate(gpa, start, len);
         const first = self.lowerBound(start);
         var last = first;
         while (last < self.list.items.len and self.list.items[last].start < end) last += 1;
-        for (self.list.items[first..last]) |r| holdOf(r, false);
+        for (self.list.items[first..last]) |r| {
+            if (kept) |k| if (holdsPastFlush(r)) {
+                std.debug.assert(k.n < Kept.MAX);
+                k.held[k.n] = r.backing;
+                k.n += 1;
+                continue;
+            };
+            holdOf(r, false);
+        }
         self.list.replaceRangeAssumeCapacity(first, last - first, &.{});
+    }
+
+    /// Make the regions start and end at the bounds of `[start, start +
+    /// len)`, cutting those they cross in two: after it, a `remove` of
+    /// the range cannot fail. Nothing a program could see changes.
+    pub fn isolate(self: *Regions, gpa: std.mem.Allocator, start: u64, len: u64) Error!void {
+        const end = try checkRange(start, len);
+        try self.splitAt(gpa, start);
+        try self.splitAt(gpa, end);
+    }
+
+    /// How many device regions (`holdsPastFlush`) overlap `[start, start
+    /// + len)`: those `removeKeeping` would keep.
+    pub fn devicesIn(self: *const Regions, start: u64, len: u64) usize {
+        const end = start +| len;
+        var n: usize = 0;
+        var i = self.lowerBound(start);
+        while (i < self.list.items.len and self.list.items[i].start < end) : (i += 1) {
+            if (holdsPastFlush(self.list.items[i])) n += 1;
+        }
+        return n;
     }
 
     /// Give `[start, start + len)` the permissions `prot`. All of it must

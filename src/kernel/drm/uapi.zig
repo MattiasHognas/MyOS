@@ -652,3 +652,206 @@ pub const FORMAT = struct {
 
 pub const FORMAT_MOD_LINEAR: u64 = 0;
 pub const FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+// virtio-gpu's own ioctls (`include/uapi/drm/virtgpu_drm.h`), numbered
+// from `DRM_COMMAND_BASE`: what Mesa's virgl and Venus drive the 3D side
+// with.
+
+pub const COMMAND_BASE: u8 = 0x40;
+/// Where the drivers' own numbers end (`DRM_COMMAND_END`): mode setting's
+/// begin there.
+pub const COMMAND_END: u8 = 0xA0;
+
+pub const VirtgpuMap = extern struct {
+    offset: u64 = 0,
+    handle: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const VirtgpuExecbuffer = extern struct {
+    flags: u32 = 0,
+    size: u32 = 0,
+    command: u64 = 0,
+    bo_handles: u64 = 0,
+    num_bo_handles: u32 = 0,
+    fence_fd: i32 = -1,
+    ring_idx: u32 = 0,
+    syncobj_stride: u32 = 0,
+    num_in_syncobjs: u32 = 0,
+    num_out_syncobjs: u32 = 0,
+    in_syncobjs: u64 = 0,
+    out_syncobjs: u64 = 0,
+};
+
+/// `EXECBUFFER`'s flags.
+pub const EXECBUF = struct {
+    pub const FENCE_FD_IN: u32 = 0x01;
+    pub const FENCE_FD_OUT: u32 = 0x02;
+    pub const RING_IDX: u32 = 0x04;
+    pub const FLAGS: u32 = FENCE_FD_IN | FENCE_FD_OUT | RING_IDX;
+};
+
+pub const VirtgpuGetparam = extern struct {
+    param: u64 = 0,
+    /// Where the value (an `int`) is written.
+    value: u64 = 0,
+};
+
+/// `GETPARAM`'s parameters.
+pub const VIRTGPU_PARAM = struct {
+    pub const @"3D_FEATURES": u64 = 1;
+    pub const CAPSET_QUERY_FIX: u64 = 2;
+    pub const RESOURCE_BLOB: u64 = 3;
+    pub const HOST_VISIBLE: u64 = 4;
+    pub const CROSS_DEVICE: u64 = 5;
+    pub const CONTEXT_INIT: u64 = 6;
+    pub const SUPPORTED_CAPSET_IDS: u64 = 7;
+};
+
+pub const VirtgpuResourceCreate = extern struct {
+    target: u32 = 0,
+    format: u32 = 0,
+    bind: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    depth: u32 = 0,
+    array_size: u32 = 0,
+    last_level: u32 = 0,
+    nr_samples: u32 = 0,
+    flags: u32 = 0,
+    bo_handle: u32 = 0,
+    res_handle: u32 = 0,
+    size: u32 = 0,
+    stride: u32 = 0,
+};
+
+pub const VirtgpuResourceInfo = extern struct {
+    bo_handle: u32 = 0,
+    res_handle: u32 = 0,
+    size: u32 = 0,
+    blob_mem: u32 = 0,
+};
+
+pub const Virtgpu3dBox = extern struct { x: u32 = 0, y: u32 = 0, z: u32 = 0, w: u32 = 0, h: u32 = 0, d: u32 = 0 };
+
+/// `TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST`.
+pub const VirtgpuTransfer = extern struct {
+    bo_handle: u32 = 0,
+    box: Virtgpu3dBox = .{},
+    level: u32 = 0,
+    offset: u32 = 0,
+    stride: u32 = 0,
+    layer_stride: u32 = 0,
+};
+
+pub const VirtgpuWait = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+};
+
+pub const VIRTGPU_WAIT_NOWAIT: u32 = 1;
+
+pub const VirtgpuGetCaps = extern struct {
+    cap_set_id: u32 = 0,
+    cap_set_ver: u32 = 0,
+    addr: u64 = 0,
+    size: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const VirtgpuResourceCreateBlob = extern struct {
+    blob_mem: u32 = 0,
+    blob_flags: u32 = 0,
+    bo_handle: u32 = 0,
+    res_handle: u32 = 0,
+    size: u64 = 0,
+    pad: u32 = 0,
+    cmd_size: u32 = 0,
+    cmd: u64 = 0,
+    blob_id: u64 = 0,
+};
+
+/// `RESOURCE_CREATE_BLOB`'s kinds of memory.
+pub const VIRTGPU_BLOB_MEM = struct {
+    pub const GUEST: u32 = 1;
+    pub const HOST3D: u32 = 2;
+    pub const HOST3D_GUEST: u32 = 3;
+};
+
+/// `RESOURCE_CREATE_BLOB`'s flags.
+pub const VIRTGPU_BLOB_FLAG = struct {
+    pub const USE_MAPPABLE: u32 = 1;
+    pub const USE_SHAREABLE: u32 = 2;
+    pub const USE_CROSS_DEVICE: u32 = 4;
+};
+
+pub const VirtgpuContextInit = extern struct {
+    num_params: u32 = 0,
+    pad: u32 = 0,
+    ctx_set_params: u64 = 0,
+};
+
+pub const VirtgpuContextSetParam = extern struct {
+    param: u64 = 0,
+    value: u64 = 0,
+};
+
+/// `CONTEXT_INIT`'s parameters.
+pub const VIRTGPU_CONTEXT_PARAM = struct {
+    pub const CAPSET_ID: u64 = 1;
+    pub const NUM_RINGS: u64 = 2;
+    pub const POLL_RINGS_MASK: u64 = 3;
+    pub const DEBUG_NAME: u64 = 4;
+};
+
+pub const VIRTGPU = struct {
+    pub const MAP = iowr(COMMAND_BASE + 0x01, VirtgpuMap);
+    pub const EXECBUFFER = iowr(COMMAND_BASE + 0x02, VirtgpuExecbuffer);
+    pub const GETPARAM = iowr(COMMAND_BASE + 0x03, VirtgpuGetparam);
+    pub const RESOURCE_CREATE = iowr(COMMAND_BASE + 0x04, VirtgpuResourceCreate);
+    pub const RESOURCE_INFO = iowr(COMMAND_BASE + 0x05, VirtgpuResourceInfo);
+    pub const TRANSFER_FROM_HOST = iowr(COMMAND_BASE + 0x06, VirtgpuTransfer);
+    pub const TRANSFER_TO_HOST = iowr(COMMAND_BASE + 0x07, VirtgpuTransfer);
+    pub const WAIT = iowr(COMMAND_BASE + 0x08, VirtgpuWait);
+    pub const GET_CAPS = iowr(COMMAND_BASE + 0x09, VirtgpuGetCaps);
+    pub const RESOURCE_CREATE_BLOB = iowr(COMMAND_BASE + 0x0a, VirtgpuResourceCreateBlob);
+    pub const CONTEXT_INIT = iowr(COMMAND_BASE + 0x0b, VirtgpuContextInit);
+};
+
+// Sync files (`include/uapi/linux/sync_file.h`): a fence as a descriptor,
+// which `EXECBUFFER` gives out and takes in.
+
+/// The sync files' ioctls' type byte (`SYNC_IOC_MAGIC`).
+pub const SYNC_BASE: u8 = '>';
+
+pub const SyncMergeData = extern struct {
+    name: [32]u8 = @splat(0),
+    fd2: i32 = -1,
+    fence: i32 = -1,
+    flags: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const SyncFenceInfo = extern struct {
+    obj_name: [32]u8 = @splat(0),
+    driver_name: [32]u8 = @splat(0),
+    status: i32 = 0,
+    flags: u32 = 0,
+    timestamp_ns: u64 = 0,
+};
+
+pub const SyncFileInfo = extern struct {
+    name: [32]u8 = @splat(0),
+    status: i32 = 0,
+    flags: u32 = 0,
+    num_fences: u32 = 0,
+    pad: u32 = 0,
+    sync_fence_info: u64 = 0,
+};
+
+pub const SYNC_IOC = struct {
+    pub const MERGE: u32 = READ_WRITE << 30 | @as(u32, @sizeOf(SyncMergeData)) << 16 | @as(u32, SYNC_BASE) << 8 | 3;
+    pub const FILE_INFO: u32 = READ_WRITE << 30 | @as(u32, @sizeOf(SyncFileInfo)) << 16 | @as(u32, SYNC_BASE) << 8 | 4;
+};
+
+const READ_WRITE: u32 = READ | WRITE;

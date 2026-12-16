@@ -25,6 +25,17 @@
 //!
 //! What is read is always zero, a fault, or a mark of the thread whose
 //! place it is: never a freed page's poison or another use's contents.
+//!
+//! With the argument `device` it runs only this part, which needs the
+//! test kernel's fake device (a private call):
+//!
+//!   device       the others read a device's mapping while the main
+//!                thread unmaps it, maps memory over it, or unmaps more
+//!                device mappings at once than an unmap keeps the holds
+//!                of until its flush; the memory becomes another
+//!                program's as the last hold goes, and no thread ever
+//!                reads that.
+//!
 //! Exits with 0, or with the number of the first failing check.
 
 const std = @import("std");
@@ -549,9 +560,104 @@ fn togetherPart() void {
     expect(lib.munmap(together, TOGETHER_PAGES * PAGE) == 0, 88);
 }
 
+// Device: a device's memory given to another program as its mapping goes.
+
+/// What the test kernel's fake device holds (`tests/kernel/helpers.zig`,
+/// `setFakeDeviceCall`): its own contents while mapped, and what another
+/// program's look like once its last mapping is gone.
+const SYS_FAKE_DEVICE = Sys.PRIVATE_BASE + 0x130;
+const FAKE_OWN: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+const FAKE_OTHER: u64 = 0x0BAD_0BAD_0BAD_0BAD;
+const DEVICE_ROUNDS = 12;
+/// More device mappings than one unmap keeps the holds of until its
+/// flush (`vm_regions.Kept.MAX`): unmapped the other way, under the lock.
+const DEVICE_MANY = 5;
+
+var device_area: u64 = 0;
+var device_pages: std.atomic.Value(u64) = .init(0);
+/// Bumped as each round starts; a worker that has read every page of the
+/// round's mapping sets its bit in `device_seen`.
+var device_round: std.atomic.Value(u64) = .init(0);
+var device_seen: std.atomic.Value(u64) = .init(0);
+
+fn deviceWorker(index: usize) callconv(.c) u32 {
+    var seen_round: u64 = 0;
+    while (stop.load(.acquire) == 0) {
+        const round = device_round.load(.acquire);
+        const pages = device_pages.load(.acquire);
+        var all_own = pages != 0;
+        for (0..pages) |page| {
+            const value = vr_read(device_area + page * PAGE);
+            // Never the memory's next owner's: once the hold is given up,
+            // no translation of the old mapping is left on any CPU.
+            if (value == FAKE_OTHER) fail(90);
+            if (value != FAKE_OWN) all_own = false;
+            if (value != FAKE_OWN and value != FAULTED and value != 0) fail(91);
+        }
+        if (all_own and round != seen_round and round == device_round.load(.acquire)) {
+            seen_round = round;
+            _ = device_seen.fetchOr(@as(u64, 1) << @intCast(index), .acq_rel);
+        }
+    }
+    return 0;
+}
+
+fn mapDevice(pages: u64) void {
+    for (0..pages) |page| {
+        const at = device_area + page * PAGE;
+        expect(lib.syscall(SYS_FAKE_DEVICE, at, 0, 0) == at, 92);
+        expect(@as(*volatile u64, @ptrFromInt(at)).* == FAKE_OWN, 93);
+    }
+    device_seen.store(0, .release);
+    device_pages.store(pages, .release);
+    _ = device_round.fetchAdd(1, .acq_rel);
+    // Every worker reads it (has it in its TLB) before it goes.
+    const deadline = nowNs() + 2 * std.time.ns_per_s;
+    while (device_seen.load(.acquire) != (1 << WORKERS) - 1 and nowNs() < deadline) lib.yield();
+}
+
+/// Workers keep reading a device's mapping while the main thread unmaps
+/// it (`munmap`, its holds kept until the flush), maps memory over it
+/// (`MAP_FIXED`, flushed under the lock), and unmaps more device
+/// mappings at once than are kept (flushed under the lock): none of
+/// them ever reads what the memory holds after the last hold is gone.
+fn devicePart() void {
+    const reservation = lib.mmap(0, (DEVICE_MANY + 2) * PAGE, abi.PROT.NONE, 0);
+    expect(!lib.isError(reservation), 94);
+    device_area = reservation + PAGE;
+    expect(lib.munmap(device_area, DEVICE_MANY * PAGE) == 0, 95);
+    startAll(deviceWorker);
+    for (0..DEVICE_ROUNDS) |round| {
+        switch (round % 3) {
+            0 => {
+                mapDevice(1);
+                expect(lib.munmap(device_area, PAGE) == 0, 96);
+            },
+            1 => {
+                mapDevice(1);
+                expect(mapAt(device_area, PAGE) == device_area, 97);
+                expect(lib.munmap(device_area, PAGE) == 0, 98);
+            },
+            else => {
+                mapDevice(DEVICE_MANY);
+                expect(lib.munmap(device_area, DEVICE_MANY * PAGE) == 0, 99);
+            },
+        }
+        device_pages.store(0, .release);
+    }
+    stopAll();
+    expect(lib.munmap(reservation, (DEVICE_MANY + 2) * PAGE) == 0, 100);
+}
+
 pub fn main() noreturn {
     const act = abi.SigAction{ .handler = @intFromPtr(&onSegv), .flags = SA_SIGINFO | SA_RESTORER, .restorer = @intFromPtr(&vr_restorer), .mask = 0 };
     expect(lib.syscall6(Sys.rt_sigaction, SIGSEGV, @intFromPtr(&act), 0, abi.SIGSET_SIZE, 0, 0) == 0, 1);
+    const args = lib.argv();
+    if (args.len > 1 and std.mem.eql(u8, std.mem.span(args[1]), "device")) {
+        devicePart();
+        _ = lib.syscall(Sys.exit_group, 0, 0, 0);
+        unreachable;
+    }
     sameRange();
     churnPart();
     neighbours();

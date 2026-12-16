@@ -1,0 +1,585 @@
+//! `/test/drm_virgl`: virtio-gpu's 3D side through Linux's `virtgpu` uAPI,
+//! on a machine whose virtio-gpu has one (QEMU's `virtio-gpu-gl-pci`, its
+//! commands run by virglrenderer on the host), as Mesa's virgl drives it:
+//! what the device has (`GETPARAM`, `GET_CAPS`), a context of the file's
+//! own (`CONTEXT_INIT`), a 3D resource (`RESOURCE_CREATE`) whose memory is
+//! mapped (`MAP`) and moved to and from the host's picture
+//! (`TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST`), and a command stream
+//! (`EXECBUFFER`) that has the host's renderer clear it.
+//!
+//! All of it through the render node (`/dev/dri/renderD128`), which
+//! answers the render calls alone (mode setting, master and
+//! authentication are `EACCES`), is never master, and is in `/sys` as
+//! libdrm looks for it; and with fences: each stream's fence out as a
+//! sync file (`FENCE_FD_OUT`), readable once the host is done, merged
+//! and asked about as Linux's, and given back in (`FENCE_FD_IN`).
+//!
+//! And that one program cannot reach another's resources: another
+//! process, told the number of this one's resource, has none of its
+//! handles (`ENOENT` for each call that names one), and a command stream
+//! of its own that names that resource leaves it as it was, while the
+//! same commands on a resource of its own do what they say.
+//!
+//! Exits with 0, or with the number of the first failing check (from
+//! 100 for the other process's).
+
+const std = @import("std");
+
+const lib = @import("lib");
+pub const panic = lib.panic;
+comptime {
+    _ = lib; // its `_start` calls `main`
+}
+const abi = lib.abi;
+const Sys = lib.Sys;
+const uapi = @import("drm_uapi");
+const V = uapi.VIRTGPU;
+
+fn expect(ok: bool, check: u64) void {
+    if (!ok) _ = lib.syscall(Sys.exit_group, check, 0, 0);
+}
+
+fn ioctl(fd: u64, request: u32, arg: anytype) u64 {
+    return lib.syscall(Sys.ioctl, fd, request, @intFromPtr(arg));
+}
+
+fn openCard() u64 {
+    return lib.syscall(Sys.open, @intFromPtr("/dev/dri/card0"), abi.O.RDWR | abi.O.CLOEXEC, 0);
+}
+
+fn openRender() u64 {
+    return lib.syscall(Sys.open, @intFromPtr("/dev/dri/renderD128"), abi.O.RDWR | abi.O.CLOEXEC, 0);
+}
+
+fn getParam(fd: u64, param: u64) ?i32 {
+    var value: i32 = -1;
+    var p: uapi.VirtgpuGetparam = .{ .param = param, .value = @intFromPtr(&value) };
+    if (ioctl(fd, V.GETPARAM, &p) != 0) return null;
+    return value;
+}
+
+// Gallium's and virgl's numbers (Mesa's `p_defines.h`, `virgl_hw.h`,
+// `virgl_protocol.h`), which the host's renderer takes as they are.
+const PIPE_TEXTURE_2D = 2;
+const VIRGL_FORMAT_B8G8R8X8_UNORM = 2;
+const VIRGL_BIND_RENDER_TARGET = 1 << 1;
+const CCMD_CREATE_OBJECT = 1;
+const CCMD_SET_FRAMEBUFFER_STATE = 5;
+const CCMD_CLEAR = 7;
+const OBJECT_SURFACE = 8;
+const PIPE_CLEAR_COLOR0 = 1 << 2;
+
+fn cmd0(command: u32, object: u32, len: u32) u32 {
+    return command | object << 8 | len << 16;
+}
+
+const W = 64;
+const H = 64;
+const STRIDE = W * 4;
+const SIZE = STRIDE * H;
+
+const RED: u32 = 0x00FF0000;
+const GREEN: u32 = 0x0000FF00;
+const ONE: u32 = 0x3f800000; // 1.0
+
+/// A command stream that clears resource `res` to `color` (red or green)
+/// through a surface numbered `surface`: the surface made, the
+/// framebuffer made of it, and the clear (its color, then a depth of
+/// two words and a stencil).
+fn clearStream(res: u32, surface: u32, color: u32) [19]u32 {
+    const r: u32 = if (color == RED) ONE else 0;
+    const g: u32 = if (color == GREEN) ONE else 0;
+    return .{
+        cmd0(CCMD_CREATE_OBJECT, OBJECT_SURFACE, 5), surface, res, VIRGL_FORMAT_B8G8R8X8_UNORM, 0,                      0,
+        cmd0(CCMD_SET_FRAMEBUFFER_STATE, 0, 3),      1,       0,   surface,                     cmd0(CCMD_CLEAR, 0, 8), PIPE_CLEAR_COLOR0,
+        r,                                           g,       0,   ONE,                         0,                      0,
+        0,
+    };
+}
+
+fn submit(fd: u64, words: []const u32, handles: []const u32) u64 {
+    var x: uapi.VirtgpuExecbuffer = .{
+        .size = @intCast(words.len * 4),
+        .command = @intFromPtr(words.ptr),
+        .bo_handles = @intFromPtr(handles.ptr),
+        .num_bo_handles = @intCast(handles.len),
+    };
+    return ioctl(fd, V.EXECBUFFER, &x);
+}
+
+/// Clear resource `res` (handle `handle` of `fd`'s) to `color`.
+fn clear(fd: u64, handle: u32, res: u32, surface: u32, color: u32) u64 {
+    const s = clearStream(res, surface, color);
+    return submit(fd, &s, &.{handle});
+}
+
+const Resource = struct { handle: u32, res: u32, pixels: [*]u32 };
+
+fn create(fd: u64, check: u64) Resource {
+    var rc: uapi.VirtgpuResourceCreate = .{
+        .target = PIPE_TEXTURE_2D,
+        .format = VIRGL_FORMAT_B8G8R8X8_UNORM,
+        .bind = VIRGL_BIND_RENDER_TARGET,
+        .width = W,
+        .height = H,
+        .depth = 1,
+        .array_size = 1,
+        .size = SIZE,
+        .stride = STRIDE,
+    };
+    expect(ioctl(fd, V.RESOURCE_CREATE, &rc) == 0 and rc.bo_handle != 0 and rc.res_handle != 0, check);
+    var m: uapi.VirtgpuMap = .{ .handle = rc.bo_handle };
+    expect(ioctl(fd, V.MAP, &m) == 0, check + 1);
+    const addr = lib.syscall6(Sys.mmap, 0, SIZE, 3, 1, fd, m.offset);
+    expect(!lib.isError(addr), check + 2);
+    return .{ .handle = rc.bo_handle, .res = rc.res_handle, .pixels = @ptrFromInt(addr) };
+}
+
+fn move(fd: u64, handle: u32, to_host: bool) u64 {
+    var t: uapi.VirtgpuTransfer = .{ .bo_handle = handle, .box = .{ .w = W, .h = H, .d = 1 }, .stride = STRIDE };
+    return ioctl(fd, if (to_host) V.TRANSFER_TO_HOST else V.TRANSFER_FROM_HOST, &t);
+}
+
+/// Whether every pixel of `p` is `color` (the unused byte aside).
+fn all(p: [*]const u32, color: u32) bool {
+    for (0..W * H) |i| {
+        if (p[i] & 0x00FFFFFF != color) return false;
+    }
+    return true;
+}
+
+fn pattern(i: usize) u32 {
+    return @truncate((i *% 2654435761) & 0x00FFFFFF);
+}
+
+pub fn main() noreturn {
+    var pipe_fds: [2]i32 = .{ -1, -1 };
+    expect(lib.syscall(Sys.pipe2, @intFromPtr(&pipe_fds), 0, 0) == 0, 1);
+
+    // The render node, before the card: never master.
+    const fd = openRender();
+    expect(!lib.isError(fd), 4);
+    renderNode(fd);
+    const card = openCard();
+    expect(!lib.isError(card), 70);
+    expect(lib.syscall(Sys.ioctl, card, uapi.IOCTL.SET_MASTER, 0) == 0, 71); // master already
+
+    // The other process, its card opened after this one's.
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 3);
+    if (child == 0) {
+        // (The pipe's other end is the first one's alone: if it ends
+        // early, this one reads an end of file, not a wait for ever.)
+        _ = lib.close(@intCast(pipe_fds[1]));
+        other(@intCast(pipe_fds[0]));
+    }
+    _ = lib.close(@intCast(pipe_fds[0]));
+
+    // What the device has.
+    expect(getParam(fd, uapi.VIRTGPU_PARAM.@"3D_FEATURES") == 1, 5);
+    expect(getParam(fd, uapi.VIRTGPU_PARAM.CAPSET_QUERY_FIX) == 1, 6);
+    const has_blob = getParam(fd, uapi.VIRTGPU_PARAM.RESOURCE_BLOB) orelse 9;
+    const visible = getParam(fd, uapi.VIRTGPU_PARAM.HOST_VISIBLE) orelse 9;
+    expect(has_blob <= 1 and visible <= has_blob and getParam(fd, uapi.VIRTGPU_PARAM.CROSS_DEVICE) == 0, 7);
+    const ids = getParam(fd, uapi.VIRTGPU_PARAM.SUPPORTED_CAPSET_IDS) orelse 0;
+    expect(ids & (1 << 1 | 1 << 2) != 0, 8); // virgl's, or its second
+    expect(getParam(fd, 999) == null, 9);
+    const set: u32 = if (ids & (1 << 2) != 0) 2 else 1;
+    var caps: [64]u32 = @splat(0);
+    var gc: uapi.VirtgpuGetCaps = .{ .cap_set_id = set, .cap_set_ver = set, .addr = @intFromPtr(&caps), .size = @sizeOf(@TypeOf(caps)) };
+    expect(ioctl(fd, V.GET_CAPS, &gc) == 0, 10);
+    // virgl's capabilities begin with their version.
+    expect(caps[0] >= 1, 11);
+    gc.size = 0;
+    expect(ioctl(fd, V.GET_CAPS, &gc) == lib.err(.INVAL), 12);
+    gc.size = 4;
+    gc.cap_set_id = 99;
+    expect(ioctl(fd, V.GET_CAPS, &gc) == lib.err(.INVAL), 13);
+    gc.cap_set_id = set;
+    gc.cap_set_ver = 1000;
+    expect(ioctl(fd, V.GET_CAPS, &gc) == lib.err(.INVAL), 14);
+
+    // A context of a chosen capability set, where the device makes them.
+    if (getParam(fd, uapi.VIRTGPU_PARAM.CONTEXT_INIT) == 1) {
+        const P = uapi.VIRTGPU_CONTEXT_PARAM;
+        var params = [_]uapi.VirtgpuContextSetParam{ .{ .param = P.CAPSET_ID, .value = set }, .{ .param = P.NUM_RINGS, .value = 1 } };
+        var ci: uapi.VirtgpuContextInit = .{ .num_params = 0, .ctx_set_params = @intFromPtr(&params) };
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == lib.err(.INVAL), 15);
+        params[1].value = 65;
+        ci.num_params = 2;
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == lib.err(.INVAL), 16);
+        params[1] = .{ .param = 77, .value = 0 };
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == lib.err(.INVAL), 17);
+        params[1] = .{ .param = P.CAPSET_ID, .value = set };
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == lib.err(.INVAL), 18); // twice
+        params[0].value = 99;
+        ci.num_params = 1;
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == lib.err(.INVAL), 19);
+        params[0].value = set;
+        params[1] = .{ .param = P.POLL_RINGS_MASK, .value = 2 };
+        ci.num_params = 2;
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == lib.err(.INVAL), 20); // no second ring
+        params[1] = .{ .param = P.NUM_RINGS, .value = 1 };
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == 0, 21);
+        expect(ioctl(fd, V.CONTEXT_INIT, &ci) == lib.err(.EXIST), 22);
+    }
+
+    // A resource, its memory there and back.
+    const a = create(fd, 23);
+    var info: uapi.VirtgpuResourceInfo = .{ .bo_handle = a.handle };
+    expect(ioctl(fd, V.RESOURCE_INFO, &info) == 0 and info.res_handle == a.res and info.size == SIZE, 26);
+    for (0..W * H) |i| a.pixels[i] = pattern(i);
+    expect(move(fd, a.handle, true) == 0, 27);
+    @memset(a.pixels[0 .. W * H], 0);
+    expect(move(fd, a.handle, false) == 0, 28);
+    for (0..W * H) |i| expect(a.pixels[i] & 0x00FFFFFF == pattern(i), 29);
+
+    // Cleared red by the host's renderer.
+    expect(clear(fd, a.handle, a.res, 1, RED) == 0, 30);
+    var wait: uapi.VirtgpuWait = .{ .handle = a.handle };
+    expect(ioctl(fd, V.WAIT, &wait) == 0, 31);
+    expect(move(fd, a.handle, false) == 0, 32);
+    expect(all(a.pixels, RED), 33);
+
+    fences(fd, a);
+
+    // What is refused.
+    var none: uapi.VirtgpuWait = .{ .handle = 999 };
+    expect(ioctl(fd, V.WAIT, &none) == lib.err(.NOENT), 34);
+    const one = [_]u32{cmd0(0, 0, 0)};
+    expect(submit(fd, &one, &.{999}) == lib.err(.NOENT), 35);
+    var x: uapi.VirtgpuExecbuffer = .{ .flags = 0x80, .size = 4, .command = @intFromPtr(&one) };
+    expect(ioctl(fd, V.EXECBUFFER, &x) == lib.err(.INVAL), 36);
+    x.flags = uapi.EXECBUF.RING_IDX;
+    x.ring_idx = 5;
+    expect(ioctl(fd, V.EXECBUFFER, &x) == lib.err(.INVAL), 37);
+    var host_blob: HostBlob = .{};
+    if (has_blob == 0) {
+        var blob: uapi.VirtgpuResourceCreateBlob = .{ .blob_mem = uapi.VIRTGPU_BLOB_MEM.GUEST, .size = 4096 };
+        expect(ioctl(fd, V.RESOURCE_CREATE_BLOB, &blob) == lib.err(.INVAL), 38);
+    } else host_blob = blobs(fd, visible == 1);
+
+    // The other process, told this resource's number and where this
+    // one's blob of the host's is mapped from, cannot reach either.
+    const told = [2]u64{ a.res, host_blob.offset };
+    expect(lib.syscall(Sys.write, @intCast(pipe_fds[1]), @intFromPtr(&told), 16) == 16, 39);
+    var status: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0);
+    const code: u64 = if (status & 0x7f == 0) @intCast((status >> 8) & 0xff) else 199;
+    if (code != 0) lib.exit(code);
+    @memset(a.pixels[0 .. W * H], 0);
+    expect(move(fd, a.handle, false) == 0, 40);
+    expect(all(a.pixels, RED), 41);
+    blobAfter(fd, host_blob);
+
+    // Its handle closed, the resource goes (the test kernel counts them).
+    expect(ioctl(fd, uapi.IOCTL.GEM_CLOSE, &uapi.GemClose{ .handle = a.handle }) == 0, 42);
+    expect(move(fd, a.handle, false) == lib.err(.NOENT), 43);
+    lib.exit(0);
+}
+
+/// The other process: a file of its own, with a resource of its own that
+/// its commands clear green; told the first one's resource's number, it
+/// has no handle that reaches it, and the same commands naming it leave
+/// it red.
+fn other(from: u64) noreturn {
+    const fd = openCard();
+    expect(!lib.isError(fd), 100);
+    const b = create(fd, 101);
+    expect(clear(fd, b.handle, b.res, 1, GREEN) == 0, 104);
+    expect(move(fd, b.handle, false) == 0, 105);
+    expect(all(b.pixels, GREEN), 106);
+
+    var told: [2]u64 = .{ 0, 0 };
+    expect(lib.read(from, std.mem.asBytes(&told)) == 16 and told[0] != 0 and told[0] != b.res, 107);
+    const res: u32 = @intCast(told[0]);
+    // The first one's blob, mapped there: not to be mapped here, by its
+    // offset (the buffer is the first file's alone).
+    if (told[1] != 0) expect(lib.syscall6(Sys.mmap, 0, BLOB_SIZE, 3, 1, fd, told[1]) == lib.err(.ACCES), 112);
+    // Handles are the file's: the first one's numbers name nothing here
+    // but its own.
+    var info: uapi.VirtgpuResourceInfo = .{ .bo_handle = 2 };
+    expect(ioctl(fd, V.RESOURCE_INFO, &info) == lib.err(.NOENT), 108);
+    var m: uapi.VirtgpuMap = .{ .handle = 2 };
+    expect(ioctl(fd, V.MAP, &m) == lib.err(.NOENT), 109);
+    var t: uapi.VirtgpuTransfer = .{ .bo_handle = 2, .box = .{ .w = W, .h = H, .d = 1 }, .stride = STRIDE };
+    expect(ioctl(fd, V.TRANSFER_FROM_HOST, &t) == lib.err(.NOENT), 110);
+    // Its commands naming the first one's resource: the host's renderer
+    // finds no such resource in this context.
+    _ = clear(fd, b.handle, res, 2, GREEN);
+    lib.exit(0);
+}
+
+var text_buf: [256]u8 = undefined;
+
+fn fileText(path: [*:0]const u8) []const u8 {
+    const f = lib.open(path);
+    if (lib.isError(f)) return "";
+    defer _ = lib.close(f);
+    const n = lib.read(f, &text_buf);
+    return if (lib.isError(n)) "" else text_buf[0..n];
+}
+
+fn linkText(path: [*:0]const u8) []const u8 {
+    const n = lib.syscall(Sys.readlink, @intFromPtr(path), @intFromPtr(&text_buf), text_buf.len);
+    return if (lib.isError(n)) "" else text_buf[0..n];
+}
+
+/// The render node: its node and its place in `/sys`, the calls it
+/// refuses (`EACCES`, as Linux's for a call without `DRM_RENDER_ALLOW`)
+/// and those it makes.
+fn renderNode(fd: u64) void {
+    var st: abi.Stat = .{};
+    expect(lib.syscall(Sys.stat, @intFromPtr("/dev/dri/renderD128"), @intFromPtr(&st), 0) == 0, 44);
+    expect(st.mode & abi.S.IFMT == abi.S.IFCHR and st.mode & 0o777 == 0o600 and st.rdev == 226 << 8 | 128, 45);
+    expect(std.mem.eql(u8, fileText("/sys/class/drm/renderD128/dev"), "226:128\n"), 46);
+    expect(std.mem.startsWith(u8, linkText("/sys/dev/char/226:128"), "../../devices/pci0000:00/"), 47);
+    expect(std.mem.eql(u8, linkText("/sys/dev/char/226:128/device/subsystem"), "../../../../bus/virtio"), 48);
+    expect(std.mem.indexOf(u8, fileText("/sys/class/drm/renderD128/uevent"), "DEVNAME=dri/renderD128\n") != null, 49);
+    // Root's alone until a rule gives it to others: a process of another
+    // user is refused it.
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 76);
+    if (child == 0) {
+        if (lib.syscall(Sys.setresuid, 1000, 1000, 1000) != 0) lib.exit(1);
+        lib.exit(if (openRender() == lib.err(.ACCES)) 0 else 2);
+    }
+    var status: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 0, 0, 0, 0);
+    expect(status == 0, 77);
+
+    const R = uapi.IOCTL;
+    var name: [16]u8 = undefined;
+    var v: uapi.Version = .{ .name_len = name.len, .name = @intFromPtr(&name) };
+    expect(ioctl(fd, R.VERSION, &v) == 0 and std.mem.eql(u8, name[0..v.name_len], "virtio_gpu"), 50);
+    var cap: uapi.GetCap = .{ .capability = uapi.CAP.PRIME };
+    expect(ioctl(fd, R.GET_CAP, &cap) == 0, 51);
+    var res: uapi.CardRes = .{};
+    expect(ioctl(fd, R.MODE_GETRESOURCES, &res) == lib.err(.ACCES), 52);
+    var dumb: uapi.CreateDumb = .{ .width = 64, .height = 64, .bpp = 32 };
+    expect(ioctl(fd, R.MODE_CREATE_DUMB, &dumb) == lib.err(.ACCES), 53);
+    expect(lib.syscall(Sys.ioctl, fd, R.SET_MASTER, 0) == lib.err(.ACCES), 54);
+    var auth: uapi.Auth = .{};
+    expect(ioctl(fd, R.GET_MAGIC, &auth) == lib.err(.ACCES), 55);
+    var cc: uapi.SetClientCap = .{ .capability = uapi.CLIENT_CAP.ATOMIC, .value = 1 };
+    expect(ioctl(fd, R.SET_CLIENT_CAP, &cc) == lib.err(.ACCES), 56);
+}
+
+fn pollIn(fd: i32, timeout_ms: i32) bool {
+    var pfd = [_]abi.PollFd{.{ .fd = fd, .events = abi.POLL.IN, .revents = 0 }};
+    const n = lib.syscall(Sys.poll, @intFromPtr(&pfd), 1, @bitCast(@as(i64, timeout_ms)));
+    return n == 1 and pfd[0].revents & abi.POLL.IN != 0;
+}
+
+/// Clear resource `r` to red again, the stream's fence out as a sync
+/// file, `in` given in (-1: none).
+fn fencedClear(fd: u64, r: Resource, surface: u32, in: i32) uapi.VirtgpuExecbuffer {
+    const s = clearStream(r.res, surface, RED);
+    const handles = [_]u32{r.handle};
+    var x: uapi.VirtgpuExecbuffer = .{
+        .flags = uapi.EXECBUF.FENCE_FD_OUT | if (in >= 0) uapi.EXECBUF.FENCE_FD_IN else 0,
+        .size = @sizeOf(@TypeOf(s)),
+        .command = @intFromPtr(&s),
+        .bo_handles = @intFromPtr(&handles),
+        .num_bo_handles = 1,
+        .fence_fd = in,
+    };
+    if (ioctl(fd, V.EXECBUFFER, &x) != 0) x.fence_fd = -100;
+    return x;
+}
+
+/// Fences: out as sync files, readable once the host is done, asked
+/// about, merged, and given back in.
+fn fences(fd: u64, r: Resource) void {
+    const one = fencedClear(fd, r, 10, -1);
+    expect(one.fence_fd >= 0, 57);
+    expect(pollIn(one.fence_fd, 5000), 58);
+    const sf: u64 = @intCast(one.fence_fd);
+    // Closed by `execve`, as Linux makes it; no `read`.
+    expect(lib.syscall(Sys.fcntl, sf, 1, 0) == 1, 59); // F_GETFD: FD_CLOEXEC
+    var byte: [8]u8 = undefined;
+    expect(lib.syscall(Sys.read, sf, @intFromPtr(&byte), byte.len) == lib.err(.INVAL), 60);
+    // What it is: one fence, signalled, of virtio-gpu's.
+    var info: uapi.SyncFileInfo = .{};
+    expect(ioctl(sf, uapi.SYNC_IOC.FILE_INFO, &info) == 0 and info.num_fences == 1 and info.status == 1, 61);
+    var fi: uapi.SyncFenceInfo = .{};
+    info = .{ .num_fences = 1, .sync_fence_info = @intFromPtr(&fi) };
+    expect(ioctl(sf, uapi.SYNC_IOC.FILE_INFO, &info) == 0 and fi.status == 1 and fi.timestamp_ns != 0, 62);
+    expect(std.mem.eql(u8, std.mem.sliceTo(&fi.driver_name, 0), "virtio_gpu"), 63);
+    info = .{ .flags = 1 };
+    expect(ioctl(sf, uapi.SYNC_IOC.FILE_INFO, &info) == lib.err(.INVAL), 64);
+    // Given back in, and a second out.
+    const two = fencedClear(fd, r, 11, one.fence_fd);
+    expect(two.fence_fd >= 0 and two.fence_fd != one.fence_fd, 65);
+    expect(pollIn(two.fence_fd, 5000), 66);
+    // Merged: a new sync file, named as asked, readable.
+    var m: uapi.SyncMergeData = .{ .fd2 = two.fence_fd };
+    @memcpy(m.name[0..4], "both");
+    expect(ioctl(sf, uapi.SYNC_IOC.MERGE, &m) == 0 and m.fence >= 0, 67);
+    info = .{};
+    expect(ioctl(@intCast(m.fence), uapi.SYNC_IOC.FILE_INFO, &info) == 0 and info.status == 1 and std.mem.eql(u8, std.mem.sliceTo(&info.name, 0), "both"), 68);
+    expect(pollIn(m.fence, 0), 69);
+    const merged = m.fence;
+    // What is refused: a merge with a descriptor that is no sync file
+    // (`ENOENT`), a fence in that is none (`EINVAL`), sync objects.
+    m = .{ .fd2 = @intCast(fd) };
+    expect(ioctl(sf, uapi.SYNC_IOC.MERGE, &m) == lib.err(.NOENT), 72);
+    expect(fencedClear(fd, r, 12, @intCast(fd)).fence_fd == -100, 73);
+    const s = clearStream(r.res, 13, RED);
+    var x: uapi.VirtgpuExecbuffer = .{ .size = @sizeOf(@TypeOf(s)), .command = @intFromPtr(&s), .num_in_syncobjs = 1 };
+    expect(ioctl(fd, V.EXECBUFFER, &x) == lib.err(.INVAL), 74);
+    // The buffer's fence is the last stream's, signalled: no wait.
+    var w: uapi.VirtgpuWait = .{ .handle = r.handle, .flags = uapi.VIRTGPU_WAIT_NOWAIT };
+    expect(ioctl(fd, V.WAIT, &w) == 0, 75);
+    _ = lib.close(sf);
+    _ = lib.close(@intCast(two.fence_fd));
+    _ = lib.close(@intCast(merged));
+}
+
+// Blob resources (`RESOURCE_CREATE_BLOB`), where the device makes them.
+
+const CCMD_PIPE_RESOURCE_CREATE = 48;
+const PIPE_BUFFER = 0;
+const VIRGL_FORMAT_R8_UNORM = 64;
+const VIRGL_BIND_VERTEX_BUFFER = 1 << 4;
+const VIRGL_RESOURCE_FLAG_MAP_PERSISTENT = 1 << 1;
+const VIRGL_RESOURCE_FLAG_MAP_COHERENT = 1 << 2;
+const BLOB_SIZE = 4096;
+
+/// The commands that have the host's renderer make a buffer of
+/// `BLOB_SIZE` bytes under `blob_id`, mappable (persistent and coherent)
+/// if `mappable`, as Mesa's virgl makes a blob of the host's.
+fn pipeBuffer(blob_id: u32, mappable: bool) [12]u32 {
+    return .{
+        cmd0(CCMD_PIPE_RESOURCE_CREATE, 0, 11), PIPE_BUFFER, VIRGL_FORMAT_R8_UNORM,                                                                      VIRGL_BIND_VERTEX_BUFFER,
+        BLOB_SIZE,                              1,           1,                                                                                          1,
+        0,                                      0,           if (mappable) VIRGL_RESOURCE_FLAG_MAP_PERSISTENT | VIRGL_RESOURCE_FLAG_MAP_COHERENT else 0, blob_id,
+    };
+}
+
+/// A mapped blob of the host's: its handle, where `MAP` put it, and its
+/// mapping.
+const HostBlob = struct { handle: u32 = 0, offset: u64 = 0, bytes: ?[*]volatile u32 = null };
+
+fn createBlob(fd: u64, b: *uapi.VirtgpuResourceCreateBlob) u64 {
+    return ioctl(fd, V.RESOURCE_CREATE_BLOB, b);
+}
+
+/// Blobs: what is refused, one of the guest's memory mapped from its
+/// pages, and, with a host-visible region, one of the host's memory
+/// mapped from it. The latter is left open for the other process to try.
+fn blobs(fd: u64, visible: bool) HostBlob {
+    const M = uapi.VIRTGPU_BLOB_MEM;
+    const F = uapi.VIRTGPU_BLOB_FLAG;
+    var b: uapi.VirtgpuResourceCreateBlob = .{ .blob_mem = 9, .size = BLOB_SIZE };
+    expect(createBlob(fd, &b) == lib.err(.INVAL), 80);
+    b = .{ .blob_mem = M.GUEST, .blob_flags = 8, .size = BLOB_SIZE };
+    expect(createBlob(fd, &b) == lib.err(.INVAL), 81);
+    b = .{ .blob_mem = M.GUEST, .blob_flags = F.USE_CROSS_DEVICE, .size = BLOB_SIZE };
+    expect(createBlob(fd, &b) == lib.err(.INVAL), 82);
+    b = .{ .blob_mem = M.GUEST, .size = 0 };
+    expect(createBlob(fd, &b) == lib.err(.INVAL), 83);
+    b = .{ .blob_mem = M.GUEST, .size = BLOB_SIZE, .blob_id = 5 };
+    expect(createBlob(fd, &b) == lib.err(.INVAL), 84);
+    const words = pipeBuffer(1, true);
+    b = .{ .blob_mem = M.HOST3D, .size = BLOB_SIZE, .blob_id = 1, .cmd = @intFromPtr(&words), .cmd_size = 3 };
+    expect(createBlob(fd, &b) == lib.err(.INVAL), 85);
+
+    // Of the guest's memory, mappable: its pages, as a dumb buffer's.
+    b = .{ .blob_mem = M.GUEST, .blob_flags = F.USE_MAPPABLE, .size = 2 * BLOB_SIZE };
+    expect(createBlob(fd, &b) == 0 and b.bo_handle != 0 and b.res_handle != 0, 86);
+    var info: uapi.VirtgpuResourceInfo = .{ .bo_handle = b.bo_handle };
+    expect(ioctl(fd, V.RESOURCE_INFO, &info) == 0 and info.blob_mem == M.GUEST and info.size == 2 * BLOB_SIZE and info.res_handle == b.res_handle, 87);
+    var m: uapi.VirtgpuMap = .{ .handle = b.bo_handle };
+    expect(ioctl(fd, V.MAP, &m) == 0, 88);
+    const addr = lib.syscall6(Sys.mmap, 0, 2 * BLOB_SIZE, 3, 1, fd, m.offset);
+    expect(!lib.isError(addr), 89);
+    const words_g: [*]volatile u32 = @ptrFromInt(addr);
+    for (0..2 * BLOB_SIZE / 4) |i| words_g[i] = pattern(i);
+    for (0..2 * BLOB_SIZE / 4) |i| expect(words_g[i] == pattern(i), 90);
+    expect(ioctl(fd, uapi.IOCTL.GEM_CLOSE, &uapi.GemClose{ .handle = b.bo_handle }) == 0, 91);
+    expect(lib.syscall(Sys.munmap, addr, 2 * BLOB_SIZE, 0) == 0, 92);
+    if (!visible) {
+        // Of the host's alone and mappable: nowhere to show it.
+        b = .{ .blob_mem = M.HOST3D, .blob_flags = F.USE_MAPPABLE, .size = BLOB_SIZE, .blob_id = 1 };
+        expect(createBlob(fd, &b) == lib.err(.INVAL), 93);
+        return .{};
+    }
+
+    // Of the host's memory, made by the context's commands, shown in the
+    // host-visible region and mapped from there.
+    b = .{ .blob_mem = M.HOST3D, .blob_flags = F.USE_MAPPABLE, .size = BLOB_SIZE, .blob_id = 1, .cmd = @intFromPtr(&words), .cmd_size = @sizeOf(@TypeOf(words)) };
+    expect(createBlob(fd, &b) == 0 and b.bo_handle != 0, 94);
+    info = .{ .bo_handle = b.bo_handle };
+    expect(ioctl(fd, V.RESOURCE_INFO, &info) == 0 and info.blob_mem == M.HOST3D and info.size == BLOB_SIZE, 95);
+    m = .{ .handle = b.bo_handle };
+    expect(ioctl(fd, V.MAP, &m) == 0, 96);
+    expect(lib.isError(lib.syscall6(Sys.mmap, 0, BLOB_SIZE, 7, 1, fd, m.offset)), 97); // not executable
+    const host = lib.syscall6(Sys.mmap, 0, BLOB_SIZE, 3, 1, fd, m.offset);
+    expect(!lib.isError(host), 98);
+    const hw: [*]volatile u32 = @ptrFromInt(host);
+    // What is written is there to be read: the host's memory, not the
+    // region's bare addresses (which read all ones and drop writes).
+    for (0..BLOB_SIZE / 4) |i| hw[i] = pattern(i);
+    for (0..BLOB_SIZE / 4) |i| expect(hw[i] == pattern(i), 99);
+    expect(mappedShared(mapsText(), host, "/dev/dri/renderD128"), 130);
+
+    // Of the host's alone, not mappable: nothing to map.
+    const plain = pipeBuffer(2, false);
+    var p: uapi.VirtgpuResourceCreateBlob = .{ .blob_mem = M.HOST3D, .size = BLOB_SIZE, .blob_id = 2, .cmd = @intFromPtr(&plain), .cmd_size = @sizeOf(@TypeOf(plain)) };
+    expect(createBlob(fd, &p) == 0, 131);
+    var pm: uapi.VirtgpuMap = .{ .handle = p.bo_handle };
+    expect(ioctl(fd, V.MAP, &pm) == 0, 132);
+    expect(lib.syscall6(Sys.mmap, 0, BLOB_SIZE, 3, 1, fd, pm.offset) == lib.err(.INVAL), 133);
+    expect(ioctl(fd, uapi.IOCTL.GEM_CLOSE, &uapi.GemClose{ .handle = p.bo_handle }) == 0, 134);
+    return .{ .handle = b.bo_handle, .offset = m.offset, .bytes = hw };
+}
+
+var maps_buf: [16384]u8 = undefined;
+
+fn mapsText() []const u8 {
+    const f = lib.open("/proc/self/maps");
+    if (lib.isError(f)) return "";
+    defer _ = lib.close(f);
+    var n: usize = 0;
+    while (n < maps_buf.len) {
+        const got = lib.read(f, maps_buf[n..]);
+        if (lib.isError(got) or got == 0) break;
+        n += got;
+    }
+    return maps_buf[0..n];
+}
+
+/// The blob of the host's once the other process has tried it: its
+/// handle closed while it is still mapped, the mapping still the host's
+/// memory: its place is given to no other blob until it goes, so a second
+/// blob mapped meanwhile and written all over leaves it as it was. Then
+/// both unmapped, which lets their places go (the test kernel counts
+/// them).
+fn blobAfter(fd: u64, h: HostBlob) void {
+    const hw = h.bytes orelse return;
+    expect(ioctl(fd, uapi.IOCTL.GEM_CLOSE, &uapi.GemClose{ .handle = h.handle }) == 0, 135);
+    const words = pipeBuffer(3, true);
+    var b: uapi.VirtgpuResourceCreateBlob = .{ .blob_mem = uapi.VIRTGPU_BLOB_MEM.HOST3D, .blob_flags = uapi.VIRTGPU_BLOB_FLAG.USE_MAPPABLE, .size = BLOB_SIZE, .blob_id = 3, .cmd = @intFromPtr(&words), .cmd_size = @sizeOf(@TypeOf(words)) };
+    expect(createBlob(fd, &b) == 0, 136);
+    var m: uapi.VirtgpuMap = .{ .handle = b.bo_handle };
+    expect(ioctl(fd, V.MAP, &m) == 0, 137);
+    const second = lib.syscall6(Sys.mmap, 0, BLOB_SIZE, 3, 1, fd, m.offset);
+    expect(!lib.isError(second), 138);
+    const sw: [*]volatile u32 = @ptrFromInt(second);
+    for (0..BLOB_SIZE / 4) |i| sw[i] = ~pattern(i);
+    for (0..BLOB_SIZE / 4) |i| expect(hw[i] == pattern(i) and sw[i] == ~pattern(i), 139);
+    expect(lib.syscall(Sys.munmap, @intFromPtr(hw), BLOB_SIZE, 0) == 0, 140);
+    expect(lib.syscall(Sys.munmap, second, BLOB_SIZE, 0) == 0, 141);
+}
+
+/// Whether `maps` lists a shared mapping at `addr` of the file `path`.
+fn mappedShared(maps: []const u8, addr: u64, path: []const u8) bool {
+    var lines = std.mem.splitScalar(u8, maps, '\n');
+    var want: [16]u8 = undefined;
+    const start = std.fmt.bufPrint(&want, "{x:0>8}-", .{addr}) catch return false;
+    while (lines.next()) |l| {
+        if (std.mem.startsWith(u8, l, start)) return std.mem.indexOf(u8, l, " rw-s ") != null and std.mem.endsWith(u8, l, path);
+    }
+    return false;
+}

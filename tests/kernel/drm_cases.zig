@@ -54,6 +54,8 @@ fn screenHook(f: *arch_syscall.Frame) void {
         8 => drm.outputPixel(@truncate(f.rsi), @truncate(f.rdx), @truncate(f.rdx >> 32)),
         9 => drm.outputSize(@truncate(f.rsi)),
         10 => @atomicLoad(u64, &drm.hotplugs, .acquire),
+        // 11 how many buffers' memories that were `dma-buf`s are left.
+        11 => kernel_root.kernel.memfd.dmabufsLive(),
         7 => {
             kernel_root.firmware.power.hold_before_exit = true;
             kernel_root.kernel.debug.panic.panicFmt("forced while DRM shows a picture: {d} DRM files open", .{drm.counts().files});
@@ -178,5 +180,35 @@ pub fn virtioGpu() u32 {
     // is left.
     if (kernel_root.drivers.virtio_gpu.resources != 0) return 5;
     if (kernel_root.drivers.virtio_gpu.resources_made < 6) return 6;
+    return 0;
+}
+
+/// virtio-gpu's 3D side (`/test/drm_virgl`), on a machine whose
+/// virtio-gpu has one (the `virgl` scenario): the program's checks, the
+/// device having refused no command, and no resource, buffer or file
+/// left once it has gone.
+pub fn virgl() u32 {
+    const gpu = kernel_root.drivers.virtio_gpu;
+    if (!gpu.isPresent() or !gpu.has3d()) {
+        kernel_root.print("  skipped: no virtio-gpu with a 3D side\n", .{});
+        return 0;
+    }
+    const code = helpers.runProgram("/test/drm_virgl") orelse return 1;
+    if (code != 0) return @intCast(100 + code);
+    const c = drm.counts();
+    if (c.files != 0 or c.gems != 0 or c.fbs != 0) return 2;
+    // A mapped blob is unmapped by the driver's thread once nothing holds
+    // it: a moment after the program has gone.
+    var tries: usize = 0;
+    while (@atomicLoad(u64, &gpu.mapped, .acquire) != 0 and tries < 200) : (tries += 1) kernel_root.kernel.timer.sleepMs(10);
+    if (gpu.mapped != 0) return 8;
+    if (gpu.hasHostVisible() and gpu.unmapped == 0) return 9;
+    if (gpu.errors != 0) return 3;
+    if (gpu.resources != 0) return 4;
+    if (gpu.contexts != 0) return 5;
+    // Every stream went with a fence, and every fence is gone with the
+    // files and buffers that held it.
+    if (gpu.submitted == 0) return 6;
+    if (kernel_root.kernel.sync_file.live.load(.acquire) != 0) return 7;
     return 0;
 }

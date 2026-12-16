@@ -37,7 +37,7 @@ scripts/install-zig.sh ~/.local/zig              # checksum-verified 0.17.1
 export PATH=~/.local/zig:$PATH
 scripts/install-limine.sh ~/.local/limine        # checksum-verified 12.11.1
 export LIMINE=~/.local/limine PATH=~/.local/limine:$PATH
-scripts/install-qemu.sh ~/.local/qemu            # optional: builds 11.1.3, the version CI uses (the packaged one is older)
+scripts/install-qemu.sh ~/.local/qemu            # optional: builds 11.1.3 with virglrenderer 1.3.0, the versions CI uses (the packaged one is older)
 export PATH=~/.local/qemu/bin:$PATH
 scripts/install-kcov.sh ~/.local                 # optional, for coverage
 ```
