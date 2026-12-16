@@ -396,13 +396,30 @@ pub const Need = enum { anyone, authenticated, master };
 /// does not answer (`EINVAL`, as an unknown number on Linux).
 pub fn need(nr: u8) ?Need {
     const R = uapi.IOCTL;
+    const V = uapi.VIRTGPU;
     const n = uapi.nrOf;
     return switch (nr) {
         n(R.VERSION), n(R.GET_UNIQUE), n(R.GET_MAGIC), n(R.GET_CAP), n(R.SET_CLIENT_CAP), n(R.SET_MASTER), n(R.DROP_MASTER), n(R.GEM_CLOSE), n(R.WAIT_VBLANK) => .anyone,
         n(R.MODE_GETRESOURCES), n(R.MODE_GETCRTC), n(R.MODE_GETGAMMA), n(R.MODE_GETENCODER), n(R.MODE_GETCONNECTOR), n(R.MODE_GETPROPERTY), n(R.MODE_GETPROPBLOB), n(R.MODE_GETFB), n(R.MODE_ADDFB), n(R.MODE_ADDFB2), n(R.MODE_RMFB), n(R.MODE_CREATE_DUMB), n(R.MODE_MAP_DUMB), n(R.MODE_DESTROY_DUMB), n(R.MODE_GETPLANERESOURCES), n(R.MODE_GETPLANE), n(R.MODE_OBJ_GETPROPERTIES), n(R.MODE_CREATEPROPBLOB), n(R.MODE_DESTROYPROPBLOB), n(R.MODE_GETFB2) => .anyone,
         n(R.PRIME_HANDLE_TO_FD), n(R.PRIME_FD_TO_HANDLE) => .authenticated,
         n(R.SET_VERSION), n(R.AUTH_MAGIC), n(R.MODE_SETCRTC), n(R.MODE_CURSOR), n(R.MODE_SETGAMMA), n(R.MODE_SETPROPERTY), n(R.MODE_PAGE_FLIP), n(R.MODE_DIRTYFB), n(R.MODE_SETPLANE), n(R.MODE_OBJ_SETPROPERTY), n(R.MODE_CURSOR2), n(R.MODE_ATOMIC) => .master,
+        // virtio-gpu's own, for any file, as Linux's (`DRM_RENDER_ALLOW`, no
+        // `DRM_AUTH`); `drm.zig` answers them only on a virtio-gpu.
+        n(V.MAP), n(V.EXECBUFFER), n(V.GETPARAM), n(V.RESOURCE_CREATE), n(V.RESOURCE_INFO), n(V.TRANSFER_FROM_HOST), n(V.TRANSFER_TO_HOST), n(V.WAIT), n(V.GET_CAPS), n(V.RESOURCE_CREATE_BLOB), n(V.CONTEXT_INIT) => .anyone,
         else => null,
+    };
+}
+
+/// Whether a render node's file may make the ioctl numbered `nr`
+/// (Linux's `DRM_RENDER_ALLOW`): the version, the capabilities, closing
+/// a handle, PRIME, and virtio-gpu's own calls; nothing of mode setting,
+/// master or authentication.
+pub fn renderAllowed(nr: u8) bool {
+    const R = uapi.IOCTL;
+    const n = uapi.nrOf;
+    return switch (nr) {
+        n(R.VERSION), n(R.GET_CAP), n(R.GEM_CLOSE), n(R.PRIME_HANDLE_TO_FD), n(R.PRIME_FD_TO_HANDLE) => true,
+        else => nr >= uapi.COMMAND_BASE and nr < uapi.COMMAND_END and need(nr) != null,
     };
 }
 
@@ -435,6 +452,10 @@ pub fn sizes(request: u32, own: u32) Sizes {
 pub fn ownRequest(nr: u8) ?u32 {
     inline for (comptime std.meta.declarations(uapi.IOCTL)) |name| {
         const r = @field(uapi.IOCTL, name);
+        if (uapi.nrOf(r) == nr) return r;
+    }
+    inline for (comptime std.meta.declarations(uapi.VIRTGPU)) |name| {
+        const r = @field(uapi.VIRTGPU, name);
         if (uapi.nrOf(r) == nr) return r;
     }
     return null;
@@ -1502,6 +1523,10 @@ pub const SysFile = enum(u8) {
     virtio_uevent = 18,
     virtio_vendor = 19,
     virtio_device = 20,
+    /// The render node's (`drm_minor`'s, as the card's): its device
+    /// number and its `uevent`.
+    render_dev = 21,
+    render_uevent = 22,
     /// A file of the connector of an output past the first
     /// (`connectorFile`).
     _,
@@ -1747,11 +1772,11 @@ pub const PciCard = struct {
     slot: []const u8 = "",
     arena: [12 * 1024]u8 = undefined,
     used: usize = 0,
-    nodes: [96]Node = undefined,
+    nodes: [112]Node = undefined,
     n_nodes: usize = 0,
-    listings: [24]Listing = undefined,
+    listings: [40]Listing = undefined,
     n_listings: usize = 0,
-    entries: [160]SysEntry = undefined,
+    entries: [208]SysEntry = undefined,
     n_entries: usize = 0,
     /// Each connector's directory, with a slash after it.
     conn_dirs: [MAX_HEADS][]const u8 = undefined,
@@ -1762,6 +1787,10 @@ pub const PciCard = struct {
     devpath_pci: []const u8 = "",
     devpath_virtio: []const u8 = "",
     devpath_card: []const u8 = "",
+    /// The render node's, empty for none.
+    devpath_render: []const u8 = "",
+    /// Whether the card has a render node (`renderD128`).
+    render: bool = false,
     devpath_conn: [MAX_HEADS][]const u8 = undefined,
     /// Paths below which everything is the card's.
     owned: [3][]const u8 = undefined,
@@ -1803,9 +1832,10 @@ pub const PciCard = struct {
     }
 
     /// Lay the card out: the PCI device at `bus`:`slot`.`function` with
-    /// `ids`, the virtio device numbered `virtio`, `heads` outputs.
-    pub fn build(c: *PciCard, bus: u8, slot: u8, function: u8, ids: PciIds, virtio: u32, heads: u8) Error!void {
-        c.* = .{ .heads = heads, .ids = ids };
+    /// `ids`, the virtio device numbered `virtio`, `heads` outputs, and
+    /// with `render` a render node beside the card.
+    pub fn build(c: *PciCard, bus: u8, slot: u8, function: u8, ids: PciIds, virtio: u32, heads: u8, render: bool) Error!void {
+        c.* = .{ .heads = heads, .ids = ids, .render = render };
         c.slot = try c.print("0000:{x:0>2}:{x:0>2}.{x}", .{ bus, slot, function });
         const vname = try c.print("virtio{d}", .{virtio});
         const dev = try c.str(&.{ "/sys/devices/pci0000:00/", c.slot });
@@ -1825,6 +1855,7 @@ pub const PciCard = struct {
         try c.addPciDevice(dev, vname);
         try c.addVirtioDevice(vdev);
         try c.addCard(card, vname, to_card, heads);
+        if (render) try c.addRender(vdev, vname);
     }
 
     /// The buses, and the device and its driver on each.
@@ -1895,7 +1926,9 @@ pub const PciCard = struct {
             .{ .name = "uevent", .kind = .file },
             .{ .name = "vendor", .kind = .file },
         });
-        try c.list(try c.str(&.{ vdev, "/drm" }), &.{.{ .name = "card0", .kind = .directory }});
+        if (c.render) {
+            try c.list(try c.str(&.{ vdev, "/drm" }), &.{ .{ .name = "card0", .kind = .directory }, .{ .name = "renderD128", .kind = .directory } });
+        } else try c.list(try c.str(&.{ vdev, "/drm" }), &.{.{ .name = "card0", .kind = .directory }});
     }
 
     /// The card, and its connectors.
@@ -1907,9 +1940,11 @@ pub const PciCard = struct {
         try c.add(try c.str(&.{ card, "/subsystem" }), .{ .link = "../../../../../../class/drm" });
         try c.add("/sys/class/drm/card0", .{ .link = try c.str(&.{ "../../", to_card }) });
         try c.add("/sys/dev/char/226:0", .{ .link = try c.str(&.{ "../../", to_card }) });
-        try c.list("/sys/dev/char", &.{.{ .name = "226:0", .kind = .link }});
+        if (c.render) {
+            try c.list("/sys/dev/char", &.{ .{ .name = "226:0", .kind = .link }, .{ .name = "226:128", .kind = .link } });
+        } else try c.list("/sys/dev/char", &.{.{ .name = "226:0", .kind = .link }});
         var card_entries: [MAX_HEADS + 4]SysEntry = undefined;
-        var class: [MAX_HEADS + 2]SysEntry = undefined;
+        var class: [MAX_HEADS + 3]SysEntry = undefined;
         class[0] = .{ .name = "version", .kind = .file };
         class[1] = .{ .name = "card0", .kind = .link };
         for (0..heads) |h| {
@@ -1922,7 +1957,32 @@ pub const PciCard = struct {
         card_entries[heads + 2] = .{ .name = "subsystem", .kind = .link };
         card_entries[heads + 3] = .{ .name = "uevent", .kind = .file };
         try c.list(card, card_entries[0 .. heads + 4]);
-        try c.list("/sys/class/drm", class[0 .. heads + 2]);
+        var n_class: usize = heads + 2;
+        if (c.render) {
+            class[n_class] = .{ .name = "renderD128", .kind = .link };
+            n_class += 1;
+        }
+        try c.list("/sys/class/drm", class[0..n_class]);
+    }
+
+    /// The render node, beside the card in the virtio device's `drm`.
+    noinline fn addRender(c: *PciCard, vdev: []const u8, vname: []const u8) Error!void {
+        const dir = try c.str(&.{ vdev, "/drm/renderD128" });
+        const to_dir = try c.str(&.{ "../../devices/pci0000:00/", c.slot, "/", vname, "/drm/renderD128" });
+        c.devpath_render = dir["/sys".len..];
+        try c.add(dir, .directory);
+        try c.add(try c.str(&.{ dir, "/dev" }), .{ .file = .render_dev });
+        try c.add(try c.str(&.{ dir, "/uevent" }), .{ .file = .render_uevent });
+        try c.add(try c.str(&.{ dir, "/device" }), .{ .link = try c.str(&.{ "../../../", vname }) });
+        try c.add(try c.str(&.{ dir, "/subsystem" }), .{ .link = "../../../../../../class/drm" });
+        try c.add("/sys/class/drm/renderD128", .{ .link = to_dir });
+        try c.add("/sys/dev/char/226:128", .{ .link = to_dir });
+        try c.list(dir, &.{
+            .{ .name = "dev", .kind = .file },
+            .{ .name = "device", .kind = .link },
+            .{ .name = "subsystem", .kind = .link },
+            .{ .name = "uevent", .kind = .file },
+        });
     }
 
     /// Output `h`'s connector: its directory's name.

@@ -1642,7 +1642,7 @@ fn pciListing(c: *const kms.PciCard, dir: []const u8, out: []u8) []const u8 {
 test "a virtio-gpu card in /sys, as Linux lays it out on PCI" {
     const S = std.testing;
     const c = &test_card;
-    try c.build(0, 4, 0, .{ .vendor = 0x1af4, .device = 0x1050, .subsystem_vendor = 0x1af4, .subsystem_device = 0x1100, .class = 0x038000, .revision = 1 }, 0, 2);
+    try c.build(0, 4, 0, .{ .vendor = 0x1af4, .device = 0x1050, .subsystem_vendor = 0x1af4, .subsystem_device = 0x1100, .class = 0x038000, .revision = 1 }, 0, 2, false);
     const P = "/sys/devices/pci0000:00/0000:00:04.0";
     const C = P ++ "/virtio0/drm/card0";
     try S.expectEqualStrings("0000:00:04.0", c.slot);
@@ -1695,4 +1695,80 @@ test "a virtio-gpu card in /sys, as Linux lays it out on PCI" {
         }
         try testing.expect(seen != 0);
     }
+}
+
+test "virtio-gpu's own ioctl numbers and structures are Linux's" {
+    const V = uapi.VIRTGPU;
+    // As `virtgpu_drm.h` defines them (`DRM_IOCTL_VIRTGPU_*`), printed
+    // as the others above.
+    const cases = .{
+        .{ V.MAP, 0xc0106441 },
+        .{ V.EXECBUFFER, 0xc0406442 },
+        .{ V.GETPARAM, 0xc0106443 },
+        .{ V.RESOURCE_CREATE, 0xc0386444 },
+        .{ V.RESOURCE_INFO, 0xc0106445 },
+        .{ V.TRANSFER_FROM_HOST, 0xc02c6446 },
+        .{ V.TRANSFER_TO_HOST, 0xc02c6447 },
+        .{ V.WAIT, 0xc0086448 },
+        .{ V.GET_CAPS, 0xc0186449 },
+        .{ V.RESOURCE_CREATE_BLOB, 0xc030644a },
+        .{ V.CONTEXT_INIT, 0xc010644b },
+    };
+    inline for (cases) |c| try std.testing.expectEqual(@as(u32, c[1]), c[0]);
+    try std.testing.expectEqual(@as(usize, 48), @offsetOf(uapi.VirtgpuExecbuffer, "in_syncobjs"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(uapi.VirtgpuResourceCreate, "bo_handle"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(uapi.VirtgpuTransfer, "offset"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(uapi.VirtgpuResourceCreateBlob, "pad"));
+    // Every one of them is the device's own, and needs no master.
+    inline for (cases) |c| try std.testing.expect(kms.need(uapi.nrOf(c[0])) == .anyone);
+}
+
+test "a virtio-gpu card with its render node in /sys" {
+    const S = std.testing;
+    const c = &test_card;
+    try c.build(0, 2, 0, .{ .vendor = 0x1af4, .device = 0x1050, .subsystem_vendor = 0x1af4, .subsystem_device = 0x1100, .class = 0x038000, .revision = 1 }, 1, 1, true);
+    const V = "/sys/devices/pci0000:00/0000:00:02.0/virtio1";
+    const R = V ++ "/drm/renderD128";
+    try S.expectEqualStrings(R["/sys".len..], c.devpath_render);
+    const find = struct {
+        fn f(card: *const kms.PciCard, p: []const u8) !?kms.SysNode {
+            return kms.sysFindIn(p, true, card);
+        }
+    }.f;
+    // What libdrm follows from a render node to its PCI device
+    // (`drmGetDevice2`), and from the card to its render node
+    // (`drmGetRenderDeviceNameFromFd`: the device's `drm` listed).
+    try S.expectEqualStrings("../../devices/pci0000:00/0000:00:02.0/virtio1/drm/renderD128", (try find(c, "/sys/dev/char/226:128")).?.link);
+    try S.expectEqualStrings("../../devices/pci0000:00/0000:00:02.0/virtio1/drm/renderD128", (try find(c, "/sys/class/drm/renderD128")).?.link);
+    try S.expectEqualStrings("../../../virtio1", (try find(c, R ++ "/device")).?.link);
+    try S.expectEqualStrings("../../../../../../class/drm", (try find(c, R ++ "/subsystem")).?.link);
+    try expectEqual(kms.SysFile.render_dev, (try find(c, R ++ "/dev")).?.file);
+    try expectEqual(kms.SysFile.render_uevent, (try find(c, R ++ "/uevent")).?.file);
+    var buf: [512]u8 = undefined;
+    try S.expectEqualStrings("card0/ renderD128/ ", pciListing(c, V ++ "/drm", &buf));
+    try S.expectEqualStrings("226:0@ 226:128@ ", pciListing(c, "/sys/dev/char", &buf));
+    try S.expectEqualStrings("version card0@ card0-Virtual-1@ renderD128@ ", pciListing(c, "/sys/class/drm", &buf));
+    try S.expectEqualStrings("dev device@ subsystem@ uevent ", pciListing(c, R, &buf));
+    // Without one, none.
+    try c.build(0, 2, 0, .{ .vendor = 0x1af4, .device = 0x1050, .subsystem_vendor = 0x1af4, .subsystem_device = 0x1100, .class = 0x038000, .revision = 1 }, 1, 1, false);
+    try expectEqual(@as(?kms.SysNode, null), try find(c, "/sys/dev/char/226:128"));
+    try S.expectEqualStrings("card0/ ", pciListing(c, V ++ "/drm", &buf));
+}
+
+test "what a render node's file may call (DRM_RENDER_ALLOW)" {
+    const R = uapi.IOCTL;
+    const n = uapi.nrOf;
+    for ([_]u32{ R.VERSION, R.GET_CAP, R.GEM_CLOSE, R.PRIME_HANDLE_TO_FD, R.PRIME_FD_TO_HANDLE, uapi.VIRTGPU.EXECBUFFER, uapi.VIRTGPU.GETPARAM, uapi.VIRTGPU.CONTEXT_INIT, uapi.VIRTGPU.RESOURCE_CREATE_BLOB }) |r| try testing.expect(kms.renderAllowed(n(r)));
+    for ([_]u32{ R.GET_UNIQUE, R.GET_MAGIC, R.AUTH_MAGIC, R.SET_MASTER, R.DROP_MASTER, R.SET_CLIENT_CAP, R.SET_VERSION, R.WAIT_VBLANK, R.MODE_GETRESOURCES, R.MODE_CREATE_DUMB, R.MODE_MAP_DUMB, R.MODE_ADDFB2, R.MODE_ATOMIC, R.MODE_GETCONNECTOR }) |r| try testing.expect(!kms.renderAllowed(n(r)));
+}
+
+test "sync files' ioctl numbers and structures are Linux's" {
+    // `sync_file.h`'s `SYNC_IOC_MERGE` and `SYNC_IOC_FILE_INFO`.
+    try expectEqual(@as(u32, 0xc0303e03), uapi.SYNC_IOC.MERGE);
+    try expectEqual(@as(u32, 0xc0383e04), uapi.SYNC_IOC.FILE_INFO);
+    try expectEqual(@as(usize, 48), @sizeOf(uapi.SyncMergeData));
+    try expectEqual(@as(usize, 56), @sizeOf(uapi.SyncFileInfo));
+    try expectEqual(@as(usize, 80), @sizeOf(uapi.SyncFenceInfo));
+    try expectEqual(@as(usize, 48), @offsetOf(uapi.SyncFileInfo, "sync_fence_info"));
+    try expectEqual(@as(usize, 72), @offsetOf(uapi.SyncFenceInfo, "timestamp_ns"));
 }

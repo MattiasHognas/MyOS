@@ -65,6 +65,7 @@ const iommu = @import("../drivers/iommu.zig");
 const idt = @import("../arch/x86_64/idt.zig");
 const apic = @import("../arch/x86_64/apic.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
+const vmm = @import("../arch/x86_64/vmm.zig");
 const heap = @import("heap.zig");
 const memfd = @import("memfd.zig");
 const vfs = @import("vfs.zig");
@@ -181,6 +182,8 @@ pub const region_ops = vfs.Ops{
     .read = noRead,
     .map_page = noPage,
     .hold_map = holdMap,
+    .device_page = devicePage,
+    .device_path = pathOf,
 };
 
 fn noRead(_: *const vfs.Node, _: u64, _: []u8) usize {
@@ -377,6 +380,12 @@ pub fn pageOf(ctx: u64, offset: u64) ?u64 {
     const at = offset & ((@as(u64, 1) << uapi.REGION_SHIFT) - 1);
     if (b.io or at >= std.mem.alignForward(u64, b.size, 4096)) return null;
     return b.phys + at;
+}
+
+/// `pageOf` as a mapping's fault asks for it: registers, uncached.
+fn devicePage(ctx: u64, offset: u64) ?vfs.DevicePage {
+    const phys = pageOf(ctx, offset) orelse return null;
+    return .{ .phys = phys, .cache = vmm.PCD | vmm.PWT };
 }
 
 /// The node's path, for `/proc/<pid>/maps`.

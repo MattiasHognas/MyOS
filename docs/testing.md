@@ -56,6 +56,7 @@ The suites:
 | `userdriver_amd` | As `userdriver`, behind AMD's IOMMU (as `e1000e_amd`); the fw_cfg entry `opt/myos/qemu-amd-iommu` says the IOMMU is QEMU's, so `/test/pcidev` is given `qemu-amd` | As `userdriver`, with the AMD-Vi unit found; the two DMAs outside its memory logged as page faults, a write's and a read's by their reasons (QEMU's `amd-iommu` 11.1 writes every event's address as 0 and a page fault's access outside the RW flag) |
 | `input` | The input cases, on two CPUs (the driver processes start side by side), with a virtio keyboard and tablet bound to the display beside the PS/2 devices (their drivers processes, behind the IOMMU): `/test/evdev`; then the virtio keyboard's driver killed with a key down and started again, the key let go of; then `/test/evdev injected`, which reads what the host injects through QMP from each of the four event devices, and the latency of 40 key events to each keyboard (`MYOS_INPUT_CPU=host` for KVM, `MYOS_INPUT_CPUS=1` for one CPU) | Exit code 0, the four devices registered, the virtio drivers started and one started again, `MYOS_INPUT_INJECT`, the tablet's move read, `MYOS_INPUT_SEEN`, both latency lines, `MYOS_TEST_SUMMARY passed=2 failed=0` |
 | `virtio_gpu` | The virtio-gpu case, on a virtio-gpu of two outputs (`max_outputs=2`) beside the VGA the console is on, each output with a VNC server of its own on a socket: `/test/drm_virtio` sets modes and flips on both outputs; when it says `MYOS_VIRTIO_GPU_RESIZE` the host turns on the second output and resizes the first through `tools/vnc-resize` (RFB's `SetDesktopSize`, as a viewer's window resized asks); when it says `MYOS_VIRTIO_GPU_SHOWN`, QMP's `screendump` of each output, and the second resized once more | Exit code 0, the device's two outputs with EDID, the markers, `MYOS_TEST_SUMMARY passed=1 failed=0`; each output's picture held pixel for pixel by `tools/screen-check drm` to the picture the program drew last, at the size the host asked for |
+| `virgl` | The virgl case, on a virtio-gpu with its 3D side (`virtio-gpu-gl-pci` on QEMU's D-Bus display with OpenGL, peer to peer: virglrenderer on the host's OpenGL, the host's GPU or Mesa's llvmpipe; with blob resources and a host-visible region of 256 MiB, and the guest's memory shared, where QEMU has them, and Venus where the host also has a Vulkan driver): `/test/drm_virgl` | Exit code 0, the device with `3D yes`, the case not skipped, `MYOS_TEST_SUMMARY passed=1 failed=0` |
 
 Boots that are meant to end badly:
 
@@ -94,8 +95,9 @@ leaves out):
 | `seed` | Three boots of the image with Debian's first tree beside it and an empty state volume: the seed is unpacked into `/var/lib/myos/userlands/debian` and laid over the tree, and `session-seed.txt` is typed in Debian's `dash`; then a boot without the command line's words (MyOS's own prompt, the tree at its place); then one into the linked tree | Exit code 1 in all three; the unpacking said and the seed's memory given back; `dpkg`, `dash` and `bash` at work, a setuid program's mode, the mounts; the stack peak under its limit; `fsck-myfs` clean |
 | `userland` | `userland install debian` and `userland remove debian` at MyOS's prompt and under Debian, against an archive the host serves: with three tiny packages, then with the seed's 69 packages made into `.deb` files again, then (with the pinned archive) Debian's own `apt` installing and running real programs, the first desktop's packages among them | Exit code 1 in every boot; each refusal, fetch, cut-off, removal and restart as listed [below](#the-debian-scenarios); the stack peak under its limit; `fsck-myfs` clean |
 | `modetest` | libdrm's own programs on the display: the seed unpacked, `apt` installs `libdrm-tests` and `udev` from the served archive, and `session-modetest.txt` runs `drmdevice`, Debian's `udevd` with every device triggered and `udevadm monitor` listening, `udevadm info` on the input devices and the card, `modetest` listing the device, setting a mode and flipping pages, then a panic forced over the picture | Exit code 3 (the panic); the programs' output; QEMU's pictures of the screen held pixel for pixel to libdrm's patterns by `tools/screen-check`, and the panic's text read off the last one |
-| `desktop` | The first desktop: the seed unpacked, `apt` installs sway, foot, seatd, udev, the tools to look with, Mesa's CPU renderers, vkcube and glmark2 from the served archive, and `session-desktop.txt` starts `udevd`, `evtest` on three devices while QEMU presses keys and moves the mouse, `seatd` and sway; two foot windows opened through `swaymsg exec`, a command typed into one by QEMU's keyboard, `wlr-randr`, `wayland-info` and `grim`, the focus moved and a window closed; then `vkcube` (lavapipe) and a short `glmark2-es2-wayland` (llvmpipe) | Exit code 1 (`exit` in the session); the programs' output; QEMU's pictures of the screen held by `tools/screen-check desktop` to sway's bar, its windows side by side, and the typed command drawn again as foot's output, and by `tools/screen-check frame` to frames rendered in vkcube's and glmark2's windows (a second picture of each other); glmark2's score as a note; the first picture kept as `desktop.png` |
+| `desktop` | The first desktop: the seed unpacked, `apt` installs sway, foot, seatd, udev, the tools to look with, Mesa's CPU renderers, vkcube and glmark2 from the served archive, and `session-desktop.txt` starts `udevd`, `evtest` on three devices while QEMU presses keys and moves the mouse, `seatd` and sway; two foot windows opened through `swaymsg exec`, a command typed into one by QEMU's keyboard, `wlr-randr`, `wayland-info` and `grim`, the focus moved and a window closed; then `vkcube` (lavapipe) and a short `glmark2-es2-wayland` (llvmpipe) | Exit code 1 (`exit` in the session); the programs' output; QEMU's pictures of the screen held by `tools/screen-check desktop` to sway's bar, its windows side by side, and the typed command drawn again as foot's output, and by `tools/screen-check frame` to frames rendered in vkcube's and glmark2's windows (one of three pictures a second after the first other); glmark2's score as a note; the first picture kept as `desktop.png` |
 | `desktop_virtio` | The desktop on a virtio-gpu of two outputs (the console on the VGA beside it): as `desktop`, `apt` installs sway, foot, seatd, udev and wlr-randr, and `session-desktop-virtio.txt` starts `udevd`, `seatd` and sway on the one output the host shows, with a foot window; the host turns on the second (`#vnc-resize 1 800 600`), and a foot window opens on it; then the host resizes the first (`#vnc-resize 0 1024 768`) and sway is told to take the new size (`swaymsg output Virtual-1 mode`) | Exit code 1; udev's `ID_PATH` of the card on PCI; sway's outputs and their modes at each step (sway keeps the first output's mode after the host resizes it, as wlroots does on Linux, until told); the kernel's preferred mode the new size; QEMU's picture of each output, and of the first again at its new size, held by `tools/screen-check desktop` to sway's bar and a window |
+| `desktop_virgl` | The desktop on a virtio-gpu with its 3D side (virglrenderer on the host, as `virgl`; the console on the VGA beside it): as `desktop`, `apt` installs sway, foot, seatd, udev, grim, Mesa's OpenGL and glmark2, and `session-desktop-virgl.txt` starts `udevd` (the render node 0600 root's before, 0660 group `render` after its rule) and `seatd`, then sway as user 1000 in groups `video` and `render` with `WLR_RENDERER=gles2`, a foot window, and a short `glmark2-es2-wayland`, then, where QEMU and the host offer Venus (`gl_options`), Mesa's Vulkan drivers and vulkan-tools installed and Debian's `vkcube` in a window of its own; user 1000 without group `render` is refused the render node; the runtime directory under `/tmp`, as a person's default view leaves `/run` read-only | Exit code 1; the render node's mode before and after udev and the refusal; sway's renderer (`virgl`, GBM on `/dev/dri/renderD128`) and that it runs as user 1000; glmark2's `GL_RENDERER` virgl and its score; pictures of sway's output as `grim` reads it, sent over the serial line (QEMU's `screendump` has none of an output the host draws with OpenGL), held by `tools/screen-check desktop` to sway's bar and a window, and by `tools/screen-check frame` to frames rendered in glmark2's window; with Venus, `vulkaninfo` and vkcube naming `Virtio-GPU Venus` (driver `DRIVER_ID_MESA_VENUS`) and frames of vkcube's window held by `screen-check frame` (as glmark2's, one of three pictures a second apart after the first other); without Venus a failure in CI or with `MYOS_VENUS_REQUIRED=1`, else `SKIP: no host Vulkan, Venus not tested`. The script names QEMU's render node (the first a Mesa driver has, or `MYOS_RENDER_NODE`) and gives Venus only the host's Vulkan driver for that GPU (lavapipe for vgem's node, where OpenGL is llvmpipe, and only where this user can open `/dev/udmabuf`: lavapipe exports dma-bufs through it alone, and without them the guest's Venus has no swapchain; `MYOS_VENUS_ICD` names another), as a window's buffers go from vkcube to sway through the host and two GPUs' drivers leave vkcube waiting on a fence; with no such driver, Venus is not offered and the scenario says why; a vkcube that ends before its window shows ends the wait for it, and its log is shown; `MYOS_MESA` names a Mesa built by `scripts/install-mesa.sh` for QEMU to draw with instead of the host's, as in CI |
 | `apt` | Run only when named: Debian's `dpkg` and `apt` on the seed's tree against Debian's own archive on the network (`session-apt-seed.txt`, `session-apt.txt`, `session-apt-reboot.txt`) | Exit code 1 in all three boots; every step's exit status 0, the installed programs run, and all of it there after a restart |
 | `debian` | Run only when named: Debian installed from MyOS's prompt as a person does it, from `snapshot.debian.org`, then booted (`session-debian-install.txt`, `session-debian.txt`) | Exit code 1 in both boots; 69 packages fetched and set up, the userland laid over the tree, `apt-get install` of a package that runs |
 
@@ -291,17 +293,21 @@ where the host has ImageMagick.
 Then clients that draw with Mesa's CPU renderers: `vkcube --wsi
 wayland` on lavapipe (Vulkan's Wayland surface; the device it selects is
 named after llvmpipe, and `vulkaninfo --summary` says it is the CPU's,
-Mesa's llvmpipe driver), focused beside the terminal, with two of the
-host's pictures a second apart; then `glmark2-es2-wayland` with three
-scenes (build, texture and phong shading, of 3, 5 and 3 seconds) on
-llvmpipe, two pictures a second apart once the first scene has ended,
-its `GL_RENDERER` and its score, which the scenario prints as a note.
-`tools/screen-check frame` holds each pair to frames a client
-rendered: below the focused window's title bar and within its borders,
-64 colours or more in the first, and the second other in one pixel in a
-hundred or more there. Colours alone tell no frame from text (glmark2's
-grey horse has some 250, a terminal's few lines some 150); a terminal
-does not move between two pictures, a scene does.
+Mesa's llvmpipe driver), focused beside the terminal; then
+`glmark2-es2-wayland` with three scenes (build, texture and phong
+shading, of 3, 5 and 3 seconds) on llvmpipe, its `GL_RENDERER` and its
+score, which the scenario prints as a note. Of each client the host
+takes a picture and three more a second apart, glmark2's once its
+second scene is set up (it prints the scene's name then; on an emulated
+CPU the setup takes seconds, with nothing drawn meanwhile).
+`tools/screen-check frame` holds them to frames a client rendered:
+below the focused window's title bar and within its borders, 64
+colours or more in the first, and one of the three after it other in
+one pixel in a hundred or more there. A slow renderer may draw nothing
+new for a second; a client that stopped draws nothing new in three.
+Colours alone tell no frame from text (glmark2's grey horse has some
+250, a terminal's few lines some 150); a terminal does not move between
+two pictures, a scene does.
 
 **`apt`** has the test kernel's `apt` scenario: as `seed`, with the
 network configured by DHCP before `init`. Its session runs `dpkg
@@ -471,7 +477,10 @@ Some tests exist for several CPUs in particular:
   kernel stacks, a spinlock, a mutex, a wait queue with timeouts;
 - a kernel page read on every CPU, then unmapped and replaced: no CPU may
   see the old page;
-- one address space changed by four threads at once (`/test/vmrace`);
+- one address space changed by four threads at once (`/test/vmrace`), and
+  a device mapping read on three CPUs while it is unmapped: its memory,
+  given to another program as the last hold goes, is never reached
+  (`/test/vmrace device`);
 - eight processes doing file I/O on `/tmp`, myfs and FAT32 at once, and
   over TCP (`/test/iostress`);
 - the scheduler's rules between CPUs (a woken thread preempting a busy
@@ -539,7 +548,10 @@ the emulator may run slowly.
    default list (`all_scenarios`). CI boots it in each mode's `others` job,
    which runs all but the long suites. A long suite that is to have a job
    of its own goes into the `qemu` job's matrix in
-   `.github/workflows/ci.yml` and into that job's `--except` list.
+   `.github/workflows/ci.yml` and into that job's `--except` list; a
+   scenario for ReleaseSafe's own parts (`userland`, `desktop`, `gpu`)
+   into the list of them in the step that runs the scenarios, which
+   ReleaseSafe's `others` leaves out.
 3. Document it in the table above.
 
 ## Stack frame check
@@ -908,7 +920,7 @@ Memory:
 | `memfd` | `memfd_create`, shared mappings that see each other's writes (one writable, one executable, as the .NET JIT has them), sealing |
 | `shm` | System V shared memory: `shmget`, `shmat`, `shmctl` and their errors, two processes sharing a segment |
 | `devshm` | `/dev/shm` as `shm_open` uses it: a `tmpfs` of mode 1777, a name made, sized and mapped shared by two processes, removed; the sticky bit; the same in a view with its own mount table; `/proc/cmdline`, `pid_max` and `tainted` |
-| `vmrace` | One address space changed by four threads at once: the address-space lock and the flushes made after it is let go |
+| `vmrace` | One address space changed by four threads at once: the address-space lock and the flushes made after it is let go; with `device`, a device mapping's memory (the test kernel's fake device) never reached after its last hold goes |
 | `filemap`, `mapreclaim` | Mappings of files on the test disk's myfs volume; a mapped file larger than the page cache may be |
 
 Files, names and filesystems:
@@ -982,9 +994,10 @@ The terminal, the network and devices:
 | `dns` | A name server on the loopback address, beside which the kernel's test runs programs that call `getaddrinfo` |
 | `dotnetdiag` | The .NET runtime's diagnostics port, spoken to as `dotnet-counters` does |
 | `evdev` | Input devices through `/dev/input/event<n>`, as libevdev and libinput use them; with `injected`, what the `input` scenario's host injects and the keys' latency; with `usb-latency`, the `usb` scenario's USB keyboard's |
-| `drm`, `drm_atomic`, `drm_prime` | The display through Linux's DRM uAPI as `modetest` and a compositor use it, with the pixels checked on the screen; atomic commits, every property and error; PRIME as wlroots uses it, a dumb buffer out as a `dma-buf` from one file and in as a handle in the master's, shown, and every error |
+| `drm`, `drm_atomic`, `drm_prime` | The display through Linux's DRM uAPI as `modetest` and a compositor use it, with the pixels checked on the screen; atomic commits, every property and error; PRIME as wlroots uses it, a dumb buffer out as a `dma-buf` from one file and in as a handle in the master's, shown, and every error; the `dma-buf` passed over a Unix socket to another process that takes it in through its own file and sees and writes the same pixels, and its memory gone with the last handle, descriptor and mapping |
 | `pcidev` | A driver that runs as a process, written against the driver interface, for QEMU's `edu` device (the `userdriver` scenario): the device claimed once, its registers, its interrupt read and polled, DMA both ways by the bus addresses the kernel gave, a write past its memory and a read of an address never given stopped by the IOMMU and told as faults, the device given back, claimed by a child that is killed with a DMA running, and working when claimed again; then revoked: its calls `ENODEV`, its registers reaching nothing, claimed again once they are unmapped; with `qemu-amd` (given only under QEMU's AMD-Vi), a fault told at address 0 and a write told as a read are taken, which QEMU's `amd-iommu` does. With `none`, in every suite: a node of a device that cannot be handed out is `ENXIO` |
 | `drm_virtio` | The display through virtio-gpu, run by the `virtio_gpu` scenario (skipped elsewhere): two of each object, the first output's modes from QEMU's EDID and the EDID as its property and in `/sys`, a mode set and a page flip shown on it, the hotplug event (`HOTPLUG=1`) and the outputs' new modes when the host turns on the second and resizes the first, one commit setting both, what a commit refuses across outputs, and dumb buffers of 32 bits alone and framebuffers with their buffer's rows inside it (each buffer is a resource of the device's) |
+| `drm_virgl` | virtio-gpu's 3D side, run by the `virgl` scenario (skipped elsewhere), through the render node: the node root's 0600 and refused to another user, in `/sys` as libdrm follows it, the render calls alone (mode setting, master and authentication `EACCES`) and never master; `GETPARAM`, `GET_CAPS` and `CONTEXT_INIT` and what they refuse, a 3D resource mapped and moved to the host and back, cleared red by a command stream the host's renderer runs; another process, told the resource's number, has no handle on it (`ENOENT`) and its stream naming it leaves it red while the same stream fences: a stream's out as a sync file, readable once the host is done, `FILE_INFO`, given back in, merged, and what is refused, and `WAIT` on a buffer whose stream is done; clears its own resource green; blobs (where the device has them): what `RESOURCE_CREATE_BLOB` refuses, one of the guest's memory mapped and written, and, with a host-visible region, one of the host's made by a virgl stream, mapped from the region (listed in `/proc/self/maps` as the render node's, shared), written and read back, not mapped executable, one not mappable refused `mmap`, another process refused the first's by its offset (`EACCES`), the first still mapped after its handle is closed and left as it was while a second blob is mapped and written all over; nothing left after (contexts, resources, buffers, fences, mapped places) |
 
 The in-kernel side of the entry tests is a pair of probes in
 `tests/kernel/helpers.zig` (`installProbes`): they wrap the syscall handler
@@ -1494,15 +1507,17 @@ Tools ──┬── Host tests
         ├── Release ISO
         └── Build (Debug | ReleaseSafe | ReleaseFast)
               ├── QEMU tests | tests_smp | tests_kvm | others   (per mode)
+              │     (ReleaseSafe also: userland | desktop | gpu)
               └── QEMU uefi tests | tests_smp | hpet_off | others
                                   (Debug only: every scenario under OVMF)
 ```
 
-A pull request is 23 jobs, the 16 QEMU jobs at once. The longest path is
-the tools lookup, the Debug build (about 4 minutes with packing and
-upload) and a QEMU job: about 6 minutes for `tests`, 11 to 13 for a
-release build's `others` (about 4½ of them `userland`), against a limit
-of 30.
+A pull request is 26 jobs, the 19 QEMU jobs at once. The longest path is
+the tools lookup, a build (3 to 4 minutes with packing and upload) and
+the longest QEMU job, each against a limit of 30 minutes: about 6
+minutes for `tests`, 8 to 10 for an `others`, and in ReleaseSafe 8 to 11
+for `userland` (its boot into the installed Debian 6 to 8½ of them), 6
+to 7½ for `desktop` and about 9 or more for `gpu`.
 
 | Job | When | What it does |
 | --- | --- | --- |
@@ -1510,7 +1525,7 @@ of 30.
 | **Host tests** | Pull requests | `zig fmt --check`, `zig build test-host`, the model checks and the tests of the scripts (`test-next-version.sh`, `test-check-frames.sh`, `test-check-tools.sh`): what does not depend on the kernel's build mode, once |
 | **Host test coverage** | Pull requests | `zig build coverage`, and uploads the report. Informational: it does not fail the workflow, and it does not stand in for the host tests (it runs an LLVM build of them) |
 | **Build** (each mode) | Pull requests | Builds the kernel, the test kernel and the apps; runs the stack frame and syscall dispatch checks, which read that mode's kernels; packages the test image (`scripts/build.sh --package-test`, with the fixtures as cached: `MYOS_FIXTURES_PREBUILT=1`); builds the docs (Debug only); uploads what the QEMU jobs need as `build-<mode>` |
-| **QEMU** (each mode × `tests`, `tests_smp`, `tests_kvm`, `others`) | Pull requests | Unpacks its mode's build and boots scenarios from it without building anything (`MYOS_TEST_PREBUILT=1 scripts/test-qemu.sh ...`) |
+| **QEMU** (each mode × `tests`, `tests_smp`, `tests_kvm`, `others`; ReleaseSafe also `userland`, `desktop`, `gpu`) | Pull requests | Unpacks its mode's build and boots scenarios from it without building anything (`MYOS_TEST_PREBUILT=1 scripts/test-qemu.sh ...`) |
 | **QEMU uefi** (Debug × `tests`, `tests_smp`, `hpet_off`, `others`) | Pull requests | Every scenario but the KVM one, booted through OVMF as a machine that never booted before ([above](#what-every-boot-has)) |
 | **Release ISO** | Pull requests | `scripts/test-release.sh`: a release built as the release job builds it, and its ISO booted with the release kernel |
 | **Release** | Pushes to `main` | Tags the commit and publishes a GitHub release ([releases](development.md#releases)) |
@@ -1541,14 +1556,20 @@ they are never booted next to each other on one runner (four CPUs).
 
 - `tests_fxsave`, `hpet_off` and `e1000e`, each its own boot; the short
   scenarios, booted at once as locally; `persist`, `image`, `shell`,
-  `install`, `seed`, `userland` and `modetest`; and the KASLR check,
-  which compares the boots of the run it is in.
+  `install`, `seed`, `userland`, `modetest` and the desktops; and the
+  KASLR check, which compares the boots of the run it is in.
 - `MYOS_SEED_REQUIRED=1`: a build that came without the seed's image
   fails `seed` and `userland` instead of skipping them.
-- The ReleaseSafe job alone, the build a release is made with, restores
-  the archive, so `apt` installs Debian's own packages in `userland` and
-  `modetest` runs there; the Debug and ReleaseFast jobs leave that out,
-  saying so (`MYOS_USERLAND_APT=0`).
+- ReleaseSafe alone, the build a release is made with, runs `apt`
+  against the archive of Debian's own packages; the Debug and
+  ReleaseFast jobs leave that out, saying so (`MYOS_USERLAND_APT=0`),
+  and with it `modetest` and the desktops. Under the emulator those
+  scenarios are too long for one job, so ReleaseSafe has three more
+  parts, which its `others` leaves out (the step that runs the
+  scenarios lists them in one place): `userland`; `desktop`, which is
+  `modetest`, `desktop` and `desktop_virtio`; and `gpu`, which is
+  `virgl` and `desktop_virgl`. Those three restore the archive; `gpu`,
+  and the other modes' `others`, load `vgem` for a render node.
 - In Debug `others` leaves `hpet_off` out: the UEFI job runs it on the
   same kernel and the same machine without an HPET.
 - Two parts enable `/dev/kvm` (a udev rule: the hosted runners have KVM,
@@ -1559,7 +1580,7 @@ they are never booted next to each other on one runner (four CPUs).
   where `/dev/kvm` cannot be used: they would pass with `tests_kvm`
   skipped or the `dpkg` boots left out, a gate that never ran.
 - Every other scenario of the Debug `others` runs under the emulator
-  (each names the emulator's CPU itself), and the release `others` do
+  (each names the emulator's CPU itself), and the release builds' do
   throughout, `userland`'s boots with `dpkg` too (`MYOS_USERLAND_CPU=max`
   in those jobs): the emulator is slow and interleaves differently, and
   that is where timing bugs show.
@@ -1569,7 +1590,8 @@ they are never booted next to each other on one runner (four CPUs).
   cases it follows do not run.
 
 A failed job uploads its serial logs as `serial-logs-<mode>-<part>`. A
-failed `others` job also uploads what the host served in each boot of
+failed job that runs `userland` (the Debug and ReleaseFast `others`,
+ReleaseSafe's `userland`) also uploads what the host served in each boot of
 `userland` (`served.log`, and the whole server's `serve.log`) with the
 pcap of the boot into Debian where its checks failed, as
 `userland-net-<mode>`, kept 7 days: logs only, and the pcap with each
@@ -1641,7 +1663,8 @@ one file, `tools.versions`, with the checksum of each release archive:
 | --- | --- |
 | Zig | `scripts/install-zig.sh` (binary from ziglang.org) |
 | Limine | `scripts/install-limine.sh` (release tarball) |
-| QEMU | `scripts/install-qemu.sh` (built from source: the x86-64 system emulator only) |
+| QEMU, virglrenderer | `scripts/install-qemu.sh` (built from source: the x86-64 system emulator only, with virglrenderer built into its prefix for the virtio-gpu's 3D side) |
+| Mesa (llvmpipe, lavapipe) | `scripts/install-mesa.sh` (built from source with Ubuntu's LLVM 20 and a pinned meson run from its source, into a prefix of its own; the GPU scenarios' QEMU uses it through `MYOS_MESA`, as Ubuntu 24.04's Mesa crashes QEMU with Venus on lavapipe) |
 | xorriso | `scripts/install-xorriso.sh` (built from source) |
 | kcov | `scripts/install-kcov.sh` (built from source) |
 
@@ -1675,17 +1698,19 @@ The console font comes from `scripts/fetch-font.sh`. `objdump`, for the
 stack frame check, is the one tool taken from the runner's distribution as
 the runner has it. The packages from Ubuntu the jobs run with (`fsck.fat`,
 `mdir` and `mtype`, `mkfs.erofs` and `fsck.erofs`, and the shared
-libraries of the cached QEMU and kcov)
-are fetched by the tools job and installed from its cache
+libraries of the cached QEMU, Mesa and kcov, and Ubuntu's Mesa, which a
+QEMU without `MYOS_MESA` draws with) are fetched by the tools job and installed from its cache
 (`scripts/ci-debs.sh`), so a run whose caches are there fetches nothing
 from Ubuntu's mirror; if they do not install, the script takes them from
-the mirror. What building QEMU and kcov needs comes from the mirror, only
-when the tools job builds them.
+the mirror. What building QEMU, Mesa and kcov needs comes from the mirror,
+only when the tools job builds them.
 
 The tools job caches the Zig toolchain, Limine, and the QEMU, xorriso and
 kcov builds (keyed on `tools.versions` and the install script, so a version
 change rebuilds each once; QEMU takes several minutes to build when its
-cache is empty), the C library, the fixtures (keyed on their sources, their
+cache is empty), the Mesa build (keyed on its own versions in
+`tools.versions` and its script, so that it is built again only when they
+change; restored by the jobs that run the virgl scenarios alone), the C library, the fixtures (keyed on their sources, their
 script and `tools.versions`) and the Ubuntu packages. The jobs that
 compile (host tests, coverage, the builds and the release test)
 each cache the Zig build cache `.zig-cache`. The build cache is keyed on job, build mode,

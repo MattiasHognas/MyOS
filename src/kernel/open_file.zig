@@ -116,6 +116,8 @@ pub const OpenFile = struct {
     /// The claim of a PCI device handed to a process, for `pcidev`
     /// (`pcidev.zig`).
     pcidev: *@import("pcidev.zig").Claim = undefined,
+    /// The fences, for a sync file (`sync_file.zig`).
+    sync_file: *@import("sync_file.zig").SyncFile = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -266,6 +268,9 @@ pub const Kind = enum {
     /// `/dev/bus/pci/<address>`: a PCI device claimed by the open file,
     /// readable when an interrupt came (`pcidev.zig`).
     pcidev,
+    /// A sync file: fences of a device's work, readable once all of
+    /// them are signalled (`sync_file.zig`).
+    sync_file,
     /// A name and nothing opened (`O_PATH` of what is neither a directory
     /// nor a file of a filesystem: a symbolic link itself, a device's
     /// node, a FIFO, a socket's name, a text the kernel makes): the path
@@ -321,6 +326,7 @@ pub fn destroy(of: *OpenFile) void {
         .timerfd => @import("timerfd.zig").destroy(of.timerfd),
         .drm => @import("drm/drm.zig").close(of.drm),
         .pcidev => @import("pcidev.zig").close(of.pcidev),
+        .sync_file => @import("sync_file.zig").destroy(of.sync_file),
         .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd, .path => {},
     }
     freeContents(of);

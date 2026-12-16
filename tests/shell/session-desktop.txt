@@ -35,12 +35,14 @@
 # second picture. Then clients drawing with Mesa's CPU renderers:
 # vkcube on Vulkan's Wayland surface (lavapipe, which names its device
 # after llvmpipe; vulkaninfo says it is the CPU's and Mesa's llvmpipe
-# driver), focused beside the terminal, the host's pictures of two of
-# its frames; and a short run of glmark2's OpenGL ES build for Wayland
-# (llvmpipe; three scenes, of 3, 5 and 3 s), two pictures of it a
-# second apart while it runs,
-# what it says it drew with and its score. Then sway asked to exit, and
-# seatd and udevd ended.
+# driver), focused beside the terminal, the host's pictures of its
+# frames; and a short run of glmark2's OpenGL ES build for Wayland
+# (llvmpipe; three scenes, of 3, 5 and 3 s), its pictures taken once
+# its second scene is set up (seconds on a slow CPU, with nothing drawn
+# meanwhile), what it says it drew with and its score. Of each client a
+# picture and three more a second apart: a slow renderer may draw
+# nothing new for a second, one that stopped draws nothing new in three.
+# Then sway asked to exit, and seatd and udevd ended.
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
@@ -94,16 +96,28 @@ sleep 3; echo ready for a picture | tr a-z A-Z
 #screendump vkcube
 sleep 1; echo ready for a picture | tr a-z A-Z
 #until READY FOR A PICTURE
-#screendump vkcube-next
+#screendump vkcube-next1
+sleep 1; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump vkcube-next2
+sleep 1; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump vkcube-next3
 kill $vk; wait $vk; cat /tmp/vkcube.log
 echo vulkaninfo $(vulkaninfo --summary 2>/dev/null | grep -E "deviceType|driverID" | awk "{print \$3}")
-glmark2-es2-wayland -b build:duration=3 -b texture:duration=5 -b shading:shading=phong:duration=3 >/tmp/glmark2.log 2>&1 & gm=$!; w 3000 'grep -q FPS: /tmp/glmark2.log'; echo glmark2-running=$? focused $(focused)
+glmark2-es2-wayland -b build:duration=3 -b texture:duration=5 -b shading:shading=phong:duration=3 >/tmp/glmark2.log 2>&1 & gm=$!; w 3000 'grep -q "^\[texture\]" /tmp/glmark2.log'; echo glmark2-running=$? focused $(focused)
 echo ready for a picture | tr a-z A-Z
 #until READY FOR A PICTURE
 #screendump glmark2
 sleep 1; echo ready for a picture | tr a-z A-Z
 #until READY FOR A PICTURE
-#screendump glmark2-next
+#screendump glmark2-next1
+sleep 1; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump glmark2-next2
+sleep 1; echo ready for a picture | tr a-z A-Z
+#until READY FOR A PICTURE
+#screendump glmark2-next3
 wait $gm; echo glmark2=$?; cat /tmp/glmark2.log
 swaymsg exit; wait $sway_pid; echo sway-exit=$?
 kill $seatd_pid; wait $seatd_pid; udevadm control --exit; echo ended

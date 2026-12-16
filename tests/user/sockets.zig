@@ -526,13 +526,14 @@ fn datagrams() void {
 fn refusedDatagrams() void {
     var buf: [16]u8 = undefined;
     var from: u16 = 0;
-    // A port that was free a moment ago, and is again.
-    const gone = datagramSocket(0);
-    expect(bind(gone, LOOPBACK, 0) == 0, 135);
-    const closed = portOf(gone, Sys.getsockname) orelse 0;
-    expect(closed != 0 and lib.close(gone) == 0, 135);
+    // The discard port, which nothing here binds, and below the range
+    // ports are chosen from: never a sender's own. (A port freed a moment
+    // before could be the one chosen for the sender, once in some tens of
+    // thousands of runs; what it sent then came to itself.)
+    const closed: u16 = 9;
     const c = datagramSocket(SOCK.NONBLOCK);
     expect(connect(c, LOOPBACK, closed) == 0, 136);
+    expect(portOf(c, Sys.getsockname) != closed, 136);
     expect(send(c, "anyone?", 0) == 7, 137); // sent: the answer comes after
     // The answer is there when the call returns (loopback is taken in
     // before it does): poll says so, `recv` tells it, then nothing more.

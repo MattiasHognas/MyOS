@@ -110,6 +110,7 @@ pub const kernel = struct {
     pub const vdso = @import("kernel/vdso.zig");
     pub const user_memory = @import("kernel/user_memory.zig");
     pub const memfd = @import("kernel/memfd.zig");
+    pub const sync_file = @import("kernel/sync_file.zig");
     pub const fifo = @import("kernel/fifo.zig");
     pub const reclock = @import("kernel/reclock.zig");
     pub const inotify = @import("kernel/inotify.zig");

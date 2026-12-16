@@ -832,7 +832,15 @@ changes an output (turned on or off, resized), the driver asks again
 and the card sends a hotplug event (`HOTPLUG=1`), as Linux's does; a
 compositor then looks again (wlroots, as on Linux, only at connectors
 that came or went: a resized output keeps its mode until the
-compositor is told). The console stays on the firmware's screen. A desktop is Debian's, started from Debian's side as
+compositor is told). The console stays on the firmware's screen. Where the virtio-gpu has a 3D side (virgl), the card also answers
+Linux's `virtgpu` ioctls: each open file gets a context of the host's
+renderer that can name only the buffers the file holds, 3D resources,
+and command streams sent to it as they are, each with a fence that
+comes out as a sync file, and blob resources, whose memory of the
+host's is mapped into a program from the device's host-visible region
+(a place of it for each blob, given once); the render node `/dev/dri/renderD128` makes
+these calls alone
+([decisions](decisions.md#virtio-gpus-3d-side-a-context-of-the-hosts-renderer-for-each-file)). A desktop is Debian's, started from Debian's side as
 user 0: `systemd-udevd` and `udevadm trigger` give the input devices
 and the card their properties, `seatd` (with no virtual terminal,
 `SEATD_VTBOUND=0`) opens them for the compositor, and sway draws with
@@ -840,7 +848,11 @@ the CPU (`WLR_RENDERER=pixman`, `LIBSEAT_BACKEND=seatd`) in a runtime
 directory made for user 0. Its clients draw with the CPU too: OpenGL
 and OpenGL ES with Mesa's llvmpipe and Vulkan with its lavapipe, which
 hand sway their frames in shared memory (`wl_shm`) and need no GPU,
-render node or `udmabuf`. Read: `src/kernel/drm/drm.zig`,
+render node or `udmabuf`. Where the virtio-gpu has a 3D side, sway runs as a
+person in groups `video` and `render` and renders with OpenGL ES
+(`WLR_RENDERER=gles2`) through Mesa's virgl on the render node, as do
+OpenGL clients such as glmark2, and Vulkan clients such as vkcube go
+through Mesa's Venus where the host offers it. Read: `src/kernel/drm/drm.zig`,
 [decisions](decisions.md#a-desktop-session-is-started-from-debians-side).
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP

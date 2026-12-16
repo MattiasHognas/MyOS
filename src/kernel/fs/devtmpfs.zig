@@ -118,6 +118,7 @@ fn fill() void {
     var it = registry.iterator();
     while (it.next()) |d| devices.addBlock(&fs, d.name, @intCast(devnode.number(d))) catch {};
     for (0..evdev.deviceCount()) |i| devices.addInput(&fs, @intCast(i)) catch {};
+    if (@import("../drm/drm.zig").hasRenderNode()) devices.addRender(&fs) catch {};
     for (pcidev.all()) |*s| devices.addPci(&fs, s.nodeName(), pcidev_uapi.minorOf(s.dev.bus, s.dev.dev, s.dev.func)) catch {};
     filled = true;
     registry.on_added = added;

@@ -1081,6 +1081,14 @@ pub const Ops = struct {
     /// A region of a mapping of it comes (`take`) or goes: it holds the
     /// file meanwhile. `may_write`: a shared mapping that may write.
     hold_map: ?*const fn (node: *const Node, take: bool, may_write: bool) void = null,
+    /// For a device's memory that a shared mapping maps (a region of
+    /// kind `.device`, whose pages are never the process's): the page at
+    /// `offset` (of the node's `ctx`), null past its end or once the
+    /// device took it back. Called with the address-space lock held:
+    /// takes no lock that sleeps. `device_path` is what
+    /// `/proc/<pid>/maps` names it by.
+    device_page: ?*const fn (ctx: u64, offset: u64) ?DevicePage = null,
+    device_path: ?*const fn (ctx: u64) []const u8 = null,
     /// For a file on a disk that a shared mapping maps through the page
     /// cache (`filemap.zig`): the node of the file's object, which the
     /// mapping maps, made on the first use and held once for the caller.
@@ -1150,6 +1158,11 @@ pub fn flush(node: *const Node) Error!void {
 }
 
 pub const MapError = error{ PastEnd, OutOfMemory };
+
+/// A page of a device's memory (`Ops.device_page`): its physical address
+/// and the bits of a page-table entry that choose its memory type
+/// (PCD, PWT, PAT).
+pub const DevicePage = struct { phys: u64, cache: u64 };
 
 /// Whether a shared mapping can map the file's pages themselves.
 pub fn canMapShared(node: *const Node) bool {

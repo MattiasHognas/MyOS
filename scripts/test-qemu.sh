@@ -41,6 +41,12 @@
 #          first (tools/vnc-resize, through a VNC server of each output,
 #          as a viewer's window resized asks), and the hotplug event and
 #          the outputs' new modes are checked, and both outputs set to them
+#   virgl  a virtio-gpu with its 3D side (`virtio-gpu-gl-pci` on QEMU's
+#          D-Bus display with OpenGL: virglrenderer on the host's OpenGL):
+#          /test/drm_virgl has the host's renderer draw for it, maps
+#          blobs (with blob=on and a host-visible region where QEMU has
+#          them: gl_options), and cannot reach another process's
+#          resources
 #   panic  fail a subsystem assertion; must print a symbolized backtrace
 #   panic_smp  panic on a machine with four CPUs that are all printing;
 #          the report must come out whole, with nothing after it
@@ -182,12 +188,29 @@
 #          score shown (session-desktop.txt). QEMU's `screendump` of the
 #          two windows and of the one left is held by `tools/screen-check
 #          desktop` to sway's bar, the windows and the typed command's
-#          output, and those of vkcube's and glmark2's windows (two
+#          output, and those of vkcube's and glmark2's windows (four
 #          each, a second apart) by `tools/screen-check frame` to
-#          frames a client rendered;
+#          frames a client rendered (`client_frames`);
 #          the first is kept as desktop.png. Skipped as modetest is,
 #          with KVM as modetest (MYOS_USERLAND_TIMEOUT: the boot's limit
 #          in seconds, 1200)
+#   desktop_virgl  as desktop, on a virtio-gpu with its 3D side (as
+#          virgl's, which it needs a render node of the host's for):
+#          apt installs sway, foot, seatd, udev, grim, Mesa's OpenGL and
+#          glmark2; sway runs as user 1000 with OpenGL ES through
+#          Mesa's virgl on the render node, which udev's rule gives to
+#          group render and user 1000 without it is refused; a foot
+#          window, then glmark2, whose renderer is virgl, then (with
+#          Venus: QEMU's venus= and a Vulkan driver on the host) vkcube,
+#          whose device is Venus (session-desktop-virgl.txt). grim's
+#          pictures of sway's output, sent over the serial line, held by
+#          `tools/screen-check desktop` and `frame`. Skipped as modetest
+#          is. Without Venus, vkcube is a failure in CI and with
+#          MYOS_VENUS_REQUIRED=1, else said as skipped. Venus runs on
+#          the host's Vulkan driver for the GPU the host's OpenGL is
+#          on (`gl_options` chooses both; MYOS_RENDER_NODE and
+#          MYOS_VENUS_ICD name others); with none, or lavapipe without
+#          a /dev/udmabuf this user can open, Venus is not offered
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -225,6 +248,10 @@
 # with KASLR they must not be the same in every boot.
 #
 # Logs: zig-out/test/<scenario>/serial.log (raw) and serial-clean.log.
+#
+# MYOS_MESA=<prefix> runs the GPU scenarios' QEMU on the Mesa that
+# scripts/install-mesa.sh built into <prefix> (CI's pinned one: llvmpipe
+# and lavapipe) instead of the host's own (`gl_options`).
 #
 # MYOS_SIMULATE_FAILURE=true makes the run fail after all scenarios ran (used
 # by CI to check that the serial logs of a failing run are uploaded).
@@ -855,6 +882,120 @@ note_stack_peak() {
     fi
 }
 # Leave the current scenario out, saying why.
+# Whether there is a DRM render node this user can open: the virgl
+# scenario's QEMU draws through one.
+has_render_node() {
+    local n
+    for n in /dev/dri/renderD*; do
+        [[ -r "$n" && -w "$n" ]] && return 0
+    done
+    return 1
+}
+
+# The options of a virtio-gpu with its 3D side: with blob resources and
+# a host-visible region of 256 MiB where QEMU's virtio-gpu-gl has them
+# (QEMU 9.2 on; the guest's memory is then shared memory, which blobs of
+# the guest's memory need), and Venus where the host also has a Vulkan
+# driver for the GPU the host's OpenGL runs on. The render node QEMU's
+# OpenGL is on is chosen here and named to it (MYOS_RENDER_NODE, else
+# the first this user can open whose driver is Mesa's, else the first),
+# and Venus is given the Vulkan driver of that same GPU alone
+# (VK_ICD_FILENAMES; MYOS_VENUS_ICD names another): a window's buffers
+# go from vkcube's Vulkan to sway's OpenGL through the host, and two
+# GPUs' drivers leave vkcube waiting on a fence for ever. Mesa's
+# software OpenGL (vgem's node, as on CI's runners) goes with lavapipe,
+# which needs /dev/udmabuf for Venus.
+# With MYOS_MESA, QEMU, virglrenderer and its render server load that
+# Mesa's libraries (GBM, EGL through libglvnd, lavapipe) before the
+# host's, and Venus's driver is looked for there first.
+# Sets gl_device (the -device value), gl_machine (more options),
+# gl_display (the -display value), and gl_venus to 1 with Venus, or
+# gl_why to why not.
+gl_options() {
+    local icd_dirs=(/usr/share/vulkan/icd.d /etc/vulkan/icd.d)
+    if [[ -n "${MYOS_MESA:-}" ]]; then
+        local mesa
+        mesa="$(cd "$MYOS_MESA" && pwd)" && [[ -e "$mesa/lib/libgbm.so.1" ]] || {
+            echo "MYOS_MESA: no Mesa from scripts/install-mesa.sh in $MYOS_MESA" >&2
+            exit 1
+        }
+        [[ ":${LD_LIBRARY_PATH:-}:" == *":$mesa/lib:"* ]] ||
+            export LD_LIBRARY_PATH="$mesa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export GBM_BACKENDS_PATH="$mesa/lib/gbm"
+        export __EGL_VENDOR_LIBRARY_FILENAMES="$mesa/share/glvnd/egl_vendor.d/50_mesa.json"
+        icd_dirs=("$mesa/share/vulkan/icd.d" "${icd_dirs[@]}")
+        echo "note: QEMU's OpenGL and Vulkan from Mesa $(cat "$mesa/share/mesa-version" 2>/dev/null) in $mesa"
+    fi
+    gl_device="virtio-gpu-gl-pci,id=gpu0"
+    gl_machine=()
+    gl_venus=0
+    local node="${MYOS_RENDER_NODE:-}" n driver
+    if [[ -z "$node" ]]; then
+        for n in /dev/dri/renderD*; do
+            [[ -r "$n" && -w "$n" ]] || continue
+            driver=$(basename "$(readlink -f "/sys/class/drm/$(basename "$n")/device/driver" || true)")
+            [[ -n "$node" ]] || node="$n"
+            if [[ "$driver" != nvidia ]]; then
+                node="$n"
+                break
+            fi
+        done
+    fi
+    driver=$(basename "$(readlink -f "/sys/class/drm/$(basename "${node:-none}")/device/driver" || true)")
+    gl_display="dbus,gl=on,p2p=on"
+    [[ -n "$node" ]] && gl_display+=",rendernode=$node"
+    gl_why="QEMU's virtio-gpu-gl has no blob resources or Venus (QEMU 9.2 on, built with virglrenderer's Venus)"
+    local props
+    props=$(qemu-system-x86_64 -device virtio-gpu-gl-pci,help 2>/dev/null) || return 0
+    grep -q 'hostmem=' <<<"$props" && grep -q 'blob=' <<<"$props" && grep -q 'venus=' <<<"$props" || return 0
+    gl_device+=",blob=on,hostmem=256M"
+    gl_machine=(-object "memory-backend-memfd,id=gm,size=$mem,share=on" -machine memory-backend=gm)
+    if [[ "${MYOS_VENUS:-1}" == 0 ]]; then
+        gl_why="MYOS_VENUS=0"
+        return 0
+    fi
+    local icd="${MYOS_VENUS_ICD:-}" want
+    case "$driver" in
+        amdgpu | radeon) want=radeon_icd ;;
+        i915 | xe) want=intel_icd ;;
+        nouveau) want=nouveau_icd ;;
+        nvidia) want=nvidia_icd ;;
+        *) want=lvp_icd ;; # vgem and the like: OpenGL on llvmpipe
+    esac
+    if [[ -n "$icd" ]]; then
+        [[ -f "$icd" ]] || { echo "MYOS_VENUS_ICD: no such file: $icd" >&2; exit 1; }
+    else
+        local d
+        for d in "${icd_dirs[@]}"; do
+            icd=$(compgen -G "$d/$want*.json" || true)
+            icd="${icd%%$'\n'*}"
+            [[ -z "$icd" ]] || break
+        done
+    fi
+    if [[ -z "$icd" ]]; then
+        gl_why="no host Vulkan driver for the GPU the host's OpenGL runs on ($node, driver ${driver:-unknown}: no $want*.json in ${icd_dirs[*]})"
+        return 0
+    fi
+    # lavapipe exports its memory as dma-bufs only through /dev/udmabuf,
+    # and the guest's Venus offers no swapchain (VK_KHR_swapchain)
+    # without dma-bufs from the host: vkcube would end at once.
+    if [[ "$(basename "$icd")" == lvp_icd* && ! (-r /dev/udmabuf && -w /dev/udmabuf) ]]; then
+        gl_why="lavapipe ($icd) cannot export dma-bufs: /dev/udmabuf is missing or this user cannot open it ('modprobe udmabuf', and access to it), and without them Venus has no swapchain"
+        return 0
+    fi
+    export VK_ICD_FILENAMES="$icd"
+    gl_device+=",venus=on"
+    gl_venus=1
+    gl_why=""
+    echo "note: virgl's OpenGL on $node ($driver), Venus on $icd"
+}
+
+# Whether Venus must be tested where the desktop_virgl scenario runs: in
+# CI, or with MYOS_VENUS_REQUIRED=1 (0 lets it be skipped there too).
+venus_required() {
+    [[ "${MYOS_VENUS_REQUIRED:-}" == 1 ]] || [[ -z "${MYOS_VENUS_REQUIRED:-}" && "${CI:-}" == true ]]
+}
+
 skip() {
     echo "SKIP [$scenario]: $*"
     skipped+=("$scenario")
@@ -1067,6 +1208,32 @@ screen_dump() {
     [[ "$resp" == *'"return"'* ]] || echo "screendump $1: $resp" >&2
 }
 
+# A client's frames in the focused window, in pictures $1/$2.ppm and
+# $1/$2-next1.ppm to -next3.ppm taken a second apart after it: the first
+# a frame the client rendered, and one of the others different
+# (`screen-check frame`). A slow renderer may draw nothing new for a
+# second or more (glmark2 setting up a scene on an emulated CPU); a
+# client that stopped draws nothing new in all three.
+client_frames() {
+    local d="$1" client="$2" k found=0 said=""
+    for k in 1 2 3; do
+        [[ -s "$d/$client-next$k.ppm" ]] || continue
+        found=1
+        [[ -s "$d/$client.ppm" ]] || break
+        if zig-out/bin/screen-check frame "$d/$client.ppm" "$d/$client-next$k.ppm" >"$d/$client.txt"; then
+            [[ -z "$said" ]] || echo "note: $client drew nothing new at first: $said"
+            sed 's/^/note: /' "$d/$client.txt"
+            return 0
+        fi
+        said+="$(tr '\n' ' ' <"$d/$client.txt")"
+    done
+    if [[ ! -s "$d/$client.ppm" ]] || ((!found)); then
+        fail "no pictures of $client's window"
+    else
+        fail "no frames of $client on the screen: $said"
+    fi
+}
+
 # Press and release keys through QEMU's input devices, as a session's
 # "#keys DEVICE KEY..." asks, through the QMP socket at $screen_qmp_port:
 # addressed to the display device DEVICE (the input devices bound to
@@ -1123,7 +1290,7 @@ inject_keys() {
 key_seen() {
     local tries=1200 last
     while ((tries-- > 0)); do
-        last=$(tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -ao 'seen [0-9]*' | tail -1)
+        last=$(tail -c "+$((typed_at + 1))" "$raw" 2>/dev/null | grep -ao 'seen [0-9][0-9]*' | tail -1)
         if [[ -n "$last" ]] && ((${last#seen } >= $1)); then return 0; fi
         sleep 0.05
     done
@@ -1436,6 +1603,46 @@ boot_scenario() {
             kill "$serve_pid" 2>/dev/null || true
             wait "$serve_pid" 2>/dev/null || true
             ;;
+        # As the desktop scenario, on a virtio-gpu with its 3D side
+        # (virglrenderer on the host, as the virgl scenario's), the
+        # console on the VGA beside it: sway renders with OpenGL ES
+        # through Mesa's virgl, as user 1000.
+        desktop_virgl)
+            has_render_node || return 0
+            iso="$out/os-seed.iso"
+            mem=1G
+            local dg_cpu="${MYOS_USERLAND_CPU:-}"
+            if [[ -z "$dg_cpu" ]]; then
+                dg_cpu=max
+                [[ -w /dev/kvm ]] && dg_cpu=host
+            fi
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-600}"
+            local timeout_s="${MYOS_USERLAND_TIMEOUT:-1200}"
+            local d="$out/desktop_virgl"
+            local served="$d/archive" serve_pid port_file="$d/serve.port"
+            rm -f "$d/state.img" "$port_file" "$d/serve.log" "$d"/*.ppm
+            zig-out/bin/mkgpt --size 1G "$d/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$d/state.img" >/dev/null
+            zig-out/bin/net-peer --serve "$served" "$port_file" "$d/serve.log" &
+            serve_pid=$!
+            local waited=0
+            while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
+            gl_options
+            echo "$gl_venus" >"$d/venus"
+            echo "$gl_why" >"$d/venus-why"
+            local venus_lines="/^@V@/d"
+            ((gl_venus)) && venus_lines="s/^@V@//"
+            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "$venus_lines" tests/shell/session-desktop-virgl.txt >"$d/session.txt"
+            screen_qmp_port=$(usb_find_port) || screen_qmp_port=49784
+            screen_dir="$d"
+            scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
+                -device "$gl_device" "${gl_machine[@]}" -display "$gl_display"
+                -device virtio-keyboard-pci,iommu_platform=on -device virtio-tablet-pci,iommu_platform=on)
+            boot desktop_virgl "$dg_cpu" 2 desktop "$d/session.txt" "$d/state.img"
+            screen_qmp_port=""
+            kill "$serve_pid" 2>/dev/null || true
+            wait "$serve_pid" 2>/dev/null || true
+            ;;
         # The image alone (no seed), an empty state volume of 1 GiB and
         # the network outside: `userland install debian` as a person
         # types it, from Debian's own archive; then a restart, into the
@@ -1540,6 +1747,24 @@ boot_scenario() {
                 -fw_cfg "name=opt/myos/cases,string=virtio-gpu")
             boot virtio_gpu
             screen_qmp_port=""
+            ;;
+        # A virtio-gpu with a 3D side, its commands run by virglrenderer
+        # on the host's OpenGL (the host's GPU, or Mesa's llvmpipe where
+        # there is none), and the virgl case alone. The display is QEMU's
+        # D-Bus one with OpenGL, peer to peer (no bus, no client):
+        # `egl-headless` would do as well, but QEMU then crashes in the
+        # host's Mesa as it ends (seen with Mesa 26.3, not with Ubuntu
+        # 24.04's 25.2), and the scenario goes by QEMU's exit status.
+        # QEMU's OpenGL displays want a DRM render node, the host's GPU's
+        # or, with none, the kernel's vgem (`modprobe vgem`).
+        virgl)
+            # (Without a render node QEMU would only fail to start: not
+            # booted, run_scenario says why.)
+            has_render_node || return 0
+            gl_options
+            scenario_args+=(-device "$gl_device" "${gl_machine[@]}" -display "$gl_display"
+                -fw_cfg "name=opt/myos/cases,string=virgl")
+            boot virgl
             ;;
         tests_smp | panic_smp) boot "$1" max 4 ;;
         # Twice, the second time with the disk the first left: what the
@@ -1755,7 +1980,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | e1000e_amd | shell | seed | userland | modetest | desktop | desktop_virtio | apt | debian | install) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | e1000e_amd | shell | seed | userland | modetest | desktop | desktop_virtio | desktop_virgl | apt | debian | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -1785,6 +2010,10 @@ boot_short_scenarios() {
 run_scenario() {
     scenario="$1"
     echo "=== QEMU scenario: $scenario"
+    if [[ ("$scenario" == virgl || "$scenario" == desktop_virgl) ]] && ! has_render_node; then
+        fail "no DRM render node (/dev/dri/renderD*) that this user can open: QEMU's OpenGL display needs one; on a machine with no GPU, 'modprobe vgem' gives one"
+        return
+    fi
     if [[ "$scenario" == tests_kvm && ! -w /dev/kvm ]]; then
         skip "/dev/kvm cannot be used here"
         return
@@ -1792,7 +2021,7 @@ run_scenario() {
     # The image with the seed is made only where there is a seed
     # (scripts/fetch-seed.sh, or MYOS_SEED): skipped without one, unless
     # MYOS_SEED_REQUIRED=1 says it must be there.
-    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio) && ! -f "$out/os-seed.iso" ]]; then
+    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio || "$scenario" == desktop_virgl) && ! -f "$out/os-seed.iso" ]]; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
             fail "there is no image with the seed ($out/os-seed.iso): run scripts/fetch-seed.sh before packaging"
         else
@@ -1834,7 +2063,7 @@ run_scenario() {
     # MYOS_USERLAND_APT=0 leaves that part out on purpose, saying so, and
     # is no failure: CI runs it in one build's job alone (ReleaseSafe).
     if [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" && "${MYOS_USERLAND_APT:-1}" == 0 ]]; then
-        echo "note: MYOS_USERLAND_APT=0: what the userland scenario's apt installs from the archive of Debian's own packages is left out (CI runs it in the ReleaseSafe build's job)"
+        echo "note: MYOS_USERLAND_APT=0: what the userland scenario's apt installs from the archive of Debian's own packages is left out (CI runs it in the ReleaseSafe build's userland job)"
     elif [[ "$scenario" == userland && -f "$out/userland/archive/seed.list" ]] && ! make_debian_archive "$out/userland/archive"; then
         local pinned
         pinned="$(grep -v '^#' tools/archive/archive.sha256 | awk 'NF{print $1; exit}')"
@@ -1862,13 +2091,13 @@ run_scenario() {
     # the same ways: under UEFI (the BIOS run has them), on purpose
     # (MYOS_USERLAND_APT=0), and without an archive, which with
     # MYOS_SEED_REQUIRED=1 is a failure once one is pinned.
-    if [[ "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio ]]; then
+    if [[ "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio || "$scenario" == desktop_virgl ]]; then
         if ((uefi)); then
             skip "under UEFI (the BIOS run has it)"
             return
         fi
         if [[ "${MYOS_USERLAND_APT:-1}" == 0 ]]; then
-            skip "MYOS_USERLAND_APT=0: Debian's packages from the archive are left out (CI runs it in the ReleaseSafe build's job)"
+            skip "MYOS_USERLAND_APT=0: Debian's packages from the archive are left out (CI runs it in the ReleaseSafe build's jobs)"
             return
         fi
         mkdir -p "$out/$scenario"
@@ -2032,7 +2261,7 @@ run_scenario() {
             # The virtio-gpu case alone: the card, its two outputs, the
             # host turning on the second and resizing the first.
             expect_status 1
-            expect_line '^info\(virtio_gpu\): 2 output\(s\), EDID yes$'
+            expect_line '^info\(virtio_gpu\): 2 output\(s\), EDID yes, 3D no$'
             expect_line '^MYOS_VIRTIO_GPU_RESIZE$'
             expect_line '^MYOS_VIRTIO_GPU_RESIZED$'
             expect_line '^MYOS_VIRTIO_GPU_SHOWN$'
@@ -2049,6 +2278,16 @@ run_scenario() {
                     fail "$name: $(cat "$out/virtio_gpu/$name.txt")"
                 fi
             done
+            expect_line '^MYOS_TEST_PASS$'
+            expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'
+            if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
+            ;;
+        virgl)
+            # The virgl case alone: the card with its 3D side, and the
+            # program's commands drawn by the host's renderer.
+            expect_status 1
+            expect_line '^info\(virtio_gpu\): 1 output\(s\), EDID yes, 3D yes$'
+            if grep -q 'skipped: no virtio-gpu with a 3D side' "$log"; then fail "the virgl case did not find the 3D side"; fi
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
@@ -2250,18 +2489,10 @@ run_scenario() {
                 fi
             done
             # The clients' frames in the focused window: a rendered
-            # picture, and a second one a second later other (vkcube's
-            # cube turns, glmark2's scenes move).
-            local client
-            for client in vkcube glmark2; do
-                if [[ ! -f "$out/desktop/$client.ppm" || ! -f "$out/desktop/$client-next.ppm" ]]; then
-                    fail "no pictures of the screen: $client"
-                elif ! zig-out/bin/screen-check frame "$out/desktop/$client.ppm" "$out/desktop/$client-next.ppm" >"$out/desktop/$client.txt"; then
-                    fail "no frames of $client on the screen: $(tr '\n' ' ' <"$out/desktop/$client.txt")"
-                else
-                    sed 's/^/note: /' "$out/desktop/$client.txt"
-                fi
-            done
+            # picture, and one of three a second apart after it other
+            # (vkcube's cube turns, glmark2's scenes move).
+            client_frames "$out/desktop" vkcube
+            client_frames "$out/desktop" glmark2
             if [[ -f "$out/desktop/desktop.png" ]]; then echo "note: sway's screen: $out/desktop/desktop.png"; fi
             ;;
         desktop_virtio)
@@ -2315,6 +2546,89 @@ run_scenario() {
                     sed 's/^/note: /' "$out/desktop_virtio/$shot.txt"
                 fi
             done
+            ;;
+        desktop_virgl)
+            expect_status 1
+            expect_line '^desktop-update=0$'
+            expect_line '^desktop-install=0$'
+            # The render node: root's until udev's rule gives it to group
+            # render; user 1000 without that group is refused it.
+            expect_line '^render-before 600 root root$'
+            expect_line '^udevd=0$'
+            expect_line '^settle=0$'
+            expect_line '^render-after 660 root render$'
+            expect_line '^render-without-group=[12]$'
+            expect_line '^runtime=0$'
+            expect_line '^seatd=0$'
+            # sway as user 1000, rendering through Mesa's virgl, its
+            # buffers from GBM on the render node.
+            expect_line '^sway=0$'
+            expect_line '^sway-renderer GL renderer: virgl '
+            expect_line '^Using DRM node /dev/dri/renderD128$'
+            expect_line '^sway-user 1000$'
+            expect_line '^foot-one=0$'
+            expect_line '^picture-desktop=0$'
+            expect_line '^glmark2-running=0 focused glmark2$'
+            expect_line '^picture-glmark2=0$'
+            expect_line '^picture-glmark2-next1=0$'
+            expect_line '^picture-glmark2-next2=0$'
+            expect_line '^picture-glmark2-next3=0$'
+            expect_line '^glmark2=0$'
+            expect_line '^ +GL_RENDERER: +virgl '
+            expect_line '^ +glmark2 Score: [0-9]+ *$'
+            expect_line '^sway-exit=0$'
+            expect_line '^ended$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the desktop_virgl boot"
+            if grep -q '^waited out: ' "$log"; then fail "a wait in the session ran out: $(grep -m1 '^waited out: ' "$log")"; fi
+            echo "note: glmark2 on virgl: $(grep -a -m1 -o 'glmark2 Score: [0-9]*' "$log")"
+            # sway's output as grim reads it (QEMU's screendump has no
+            # picture of an output the host draws with OpenGL), sent
+            # through the serial line: sway's bar and the foot window,
+            # then frames glmark2 rendered (`client_frames`).
+            local shot d="$out/desktop_virgl"
+            for shot in desktop glmark2 glmark2-next{1..3}; do
+                sed -n "/^BEGIN PICTURE $shot\r*$/,/^END PICTURE $shot\r*$/p" "$log" | sed '1d;$d' | tr -d '\r' | base64 -d 2>/dev/null | gunzip >"$d/$shot.ppm" 2>/dev/null || rm -f "$d/$shot.ppm"
+            done
+            if [[ ! -s "$d/desktop.ppm" ]]; then
+                fail "no picture of sway's output"
+            elif ! zig-out/bin/screen-check desktop "$d/desktop.ppm" 1 >"$d/desktop.txt"; then
+                fail "the output is not sway's as it should be: $(tr '\n' ' ' <"$d/desktop.txt")"
+            else
+                sed 's/^/note: /' "$d/desktop.txt"
+            fi
+            client_frames "$d" glmark2
+            # With Venus (QEMU's and the host's Vulkan offer it): Debian's
+            # vkcube draws through it, its device Venus's, and its frames
+            # differ (`client_frames`). Without it: a failure in CI (or
+            # with MYOS_VENUS_REQUIRED=1), else said as a skip of that
+            # part.
+            if [[ "$(cat "$d/venus" 2>/dev/null)" != 1 ]]; then
+                if venus_required; then
+                    fail "Venus is required here but not offered: $(cat "$d/venus-why" 2>/dev/null)"
+                else
+                    echo "SKIP: no host Vulkan, Venus not tested ($(cat "$d/venus-why" 2>/dev/null))"
+                fi
+            else
+                expect_line '^venus-install=0$'
+                expect_line '^vulkaninfo deviceName = Virtio-GPU Venus '
+                expect_line '^vulkaninfo driverID = DRIVER_ID_MESA_VENUS$'
+                if grep -a -q '^vkcube-ended=' "$log"; then
+                    fail "vkcube ended before its window showed: $(sed -n '/^vkcube-ended=/,/^# /p' "$log" | grep -v '^# ' | grep -v '^$' | tr '\n' ' ')"
+                fi
+                expect_line '^vkcube-window=0 focused vkcube$'
+                expect_line '^picture-vkcube=0$'
+                expect_line '^picture-vkcube-next1=0$'
+                expect_line '^picture-vkcube-next2=0$'
+                expect_line '^picture-vkcube-next3=0$'
+                expect_line '^vkcube-closed=0$'
+                expect_line '^Selected GPU [0-9]+: Virtio-GPU Venus '
+                echo "note: vkcube on $(grep -a -m1 -o 'Virtio-GPU Venus ([^)]*)' "$log")"
+                for shot in vkcube vkcube-next{1..3}; do
+                    sed -n "/^BEGIN PICTURE $shot\r*$/,/^END PICTURE $shot\r*$/p" "$log" | sed '1d;$d' | tr -d '\r' | base64 -d 2>/dev/null | gunzip >"$d/$shot.ppm" 2>/dev/null || rm -f "$d/$shot.ppm"
+                done
+                client_frames "$d" vkcube
+            fi
             ;;
         panic)
             expect_status 3
@@ -3607,7 +3921,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e e1000e_amd usb input userdriver userdriver_amd virtio_gpu panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e e1000e_amd usb input userdriver userdriver_amd virtio_gpu virgl panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio desktop_virgl install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

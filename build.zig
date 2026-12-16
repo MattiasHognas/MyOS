@@ -283,6 +283,7 @@ pub fn build(b: *std.Build) void {
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
         "revoke",     "nl80211",     "packet",       "wifi_join",      "wifi_ap",
+        "drm_virgl",
     }) |name| {
         @setEvalBranchQuota(4000);
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);

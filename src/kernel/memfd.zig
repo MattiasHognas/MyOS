@@ -89,6 +89,21 @@ pub const Object = struct {
     dmabuf: bool = false,
 };
 
+/// How many objects there are that have been `dma-buf`s (tests: one
+/// whose every handle and descriptor is closed is gone).
+var dmabufs_live: std.atomic.Value(u32) = .init(0);
+
+/// `o` is a `dma-buf` from now on. Under the DRM device's lock.
+pub fn markDmabuf(o: *Object) void {
+    if (@atomicLoad(bool, &o.dmabuf, .acquire)) return;
+    _ = dmabufs_live.fetchAdd(1, .monotonic);
+    @atomicStore(bool, &o.dmabuf, true, .release);
+}
+
+pub fn dmabufsLive() u32 {
+    return dmabufs_live.load(.monotonic);
+}
+
 pub const CreateError = error{OutOfMemory};
 
 /// A new empty object named `name` (cut to what fits), sealable or not.
@@ -121,6 +136,7 @@ pub fn retain(o: *Object) void {
 /// the last one. No lock may be held but the caller's address-space lock.
 pub fn release(o: *Object) void {
     if (o.refs.fetchSub(1, .acq_rel) != 1) return;
+    if (o.dmabuf) _ = dmabufs_live.fetchSub(1, .monotonic);
     for (o.pages.items) |page| {
         if (page != 0) pmm.release(page);
     }

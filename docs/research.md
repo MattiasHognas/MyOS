@@ -844,12 +844,19 @@ over virtio (amdgpu: virglrenderer 1.1, Mesa 25 in the guest).
 Collabora's 2025 review: synchronization between guest and host is where
 the cost and instability still are.
 
-*For MyOS:* **adopt**, as a target (virtio-gpu's 2D side is there, not its 3D side): the
-most acceleration for the least kernel code, where MyOS runs. Before it,
+*For MyOS:* **adopt**, being built: virtio-gpu's 2D side is there, and of
+its 3D side virgl's contexts, 3D resources, command streams with
+fences and sync files, the render node, and blob resources with
+the host's memory mapped from the device's region, on which Venus
+runs. The most acceleration
+for the least kernel code, where MyOS runs. Before it,
 Mesa's CPU renderers (llvmpipe for OpenGL 4.5, lavapipe for Vulkan),
 which need nothing of the kernel and were Redox's and Haiku's first
-step, make GL programs start at all. Not known: whether CI can test the
-3D path with no GPU (virglrenderer on the host's lavapipe).
+step, make GL programs start at all. The 3D path can be tested without
+a GPU: CI's QEMU is built with virglrenderer, which draws on Mesa's
+llvmpipe (lavapipe for Venus). QEMU's OpenGL displays (`egl-headless`,
+D-Bus) want a DRM render node even then; on a runner with no GPU it is
+to come from the kernel's vgem, not yet seen there.
 
 ### Real GPUs: LinuxKPI, firmware-heavy GPUs, drivers as processes
 

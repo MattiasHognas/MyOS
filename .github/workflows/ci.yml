@@ -37,12 +37,15 @@ env:
 #   tools ──┬── host-tests
 #           ├── coverage
 #           └── build (Debug, ReleaseSafe, ReleaseFast)
-#                 └── qemu (each mode × tests, tests_smp, tests_kvm, others)
+#                 └── qemu (each mode × tests, tests_smp, tests_kvm, others;
+#                           ReleaseSafe also userland, desktop, gpu)
 #
 # The tools are made once, by the first job, and the others only restore
 # them. Each mode is built once and its test image booted in four jobs at
 # once: the three long suites one to a job (they time things, and a busy
-# runner would show in them) and everything else in the fourth.
+# runner would show in them) and everything else in the fourth; in
+# ReleaseSafe, the scenarios that install from Debian's archive in three
+# more.
 jobs:
   # Every tool cache, looked up and, where it is missing, made and saved;
   # the other jobs only restore them (.github/actions/tools, where the keys
@@ -65,23 +68,29 @@ jobs:
         id: cached
         uses: ./.github/actions/tools
         with:
-          tools: zig limine qemu xorriso kcov sysroot fixtures debs seed archive
+          tools: zig limine qemu mesa xorriso kcov sysroot fixtures debs seed archive
           lookup-only: "true"
 
-      # What building QEMU and kcov needs, only when one of them is to be
-      # built: each package fetched is a chance for a mirror to fail the job
-      # (2026-12-01: libslirp-dev, twice), and apt tries a fetch again
-      # before giving up.
-      - name: Install the packages QEMU and kcov are built with
-        if: steps.cached.outputs.qemu-hit != 'true' || steps.cached.outputs.kcov-hit != 'true'
+      # What building QEMU, Mesa and kcov needs, only when one of them is
+      # to be built: each package fetched is a chance for a mirror to fail
+      # the job (2026-12-01: libslirp-dev, twice), and apt tries a fetch
+      # again before giving up.
+      - name: Install the packages QEMU, Mesa and kcov are built with
+        if: steps.cached.outputs.qemu-hit != 'true' || steps.cached.outputs.mesa-hit != 'true' || steps.cached.outputs.kcov-hit != 'true'
         env:
           QEMU_CACHED: ${{ steps.cached.outputs.qemu-hit }}
+          MESA_CACHED: ${{ steps.cached.outputs.mesa-hit }}
           KCOV_CACHED: ${{ steps.cached.outputs.kcov-hit }}
         run: |
           apt_opts=(-o Acquire::Retries=5 -o Acquire::http::Timeout=30)
           packages=()
           if [[ "$QEMU_CACHED" != true ]]; then
-            packages+=(ninja-build pkg-config python3-venv libglib2.0-dev libpixman-1-dev libslirp-dev)
+            packages+=(ninja-build meson pkg-config python3-venv python3-yaml libglib2.0-dev libpixman-1-dev libslirp-dev
+              libepoxy-dev libdrm-dev libgbm-dev libvulkan-dev)
+          fi
+          if [[ "$MESA_CACHED" != true ]]; then
+            packages+=(ninja-build pkg-config python3-mako python3-yaml python3-packaging bison flex llvm-20-dev libdrm-dev
+              libglvnd-dev libexpat1-dev zlib1g-dev libzstd-dev glslang-tools)
           fi
           if [[ "$KCOV_CACHED" != true ]]; then
             packages+=(cmake binutils-dev libssl-dev libcurl4-openssl-dev libelf-dev zlib1g-dev libdw-dev libiberty-dev)
@@ -124,6 +133,18 @@ jobs:
         with:
           path: ${{ runner.temp }}/qemu
           key: ${{ steps.cached.outputs.qemu-key }}
+
+      # (Cold, a few minutes: OpenGL and Vulkan on the CPU alone.)
+      - name: Build Mesa
+        if: steps.cached.outputs.mesa-hit != 'true'
+        run: scripts/install-mesa.sh "$RUNNER_TEMP/mesa"
+
+      - name: Save Mesa
+        if: steps.cached.outputs.mesa-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/mesa
+          key: ${{ steps.cached.outputs.mesa-key }}
 
       - name: Build xorriso
         if: steps.cached.outputs.xorriso-hit != 'true'
@@ -428,7 +449,8 @@ jobs:
   # The QEMU scenarios of one build mode, booted from its build job's test
   # image without building anything (MYOS_TEST_PREBUILT): the long suites
   # one to a job, and the rest in "others", with the KASLR check (which
-  # compares their boots).
+  # compares their boots); in ReleaseSafe the scenarios with Debian's
+  # `apt` in jobs of their own (`include` below).
   qemu:
     name: QEMU ${{ matrix.part }} (${{ matrix.optimize }})
     needs: build
@@ -442,19 +464,32 @@ jobs:
       matrix:
         optimize: [Debug, ReleaseSafe, ReleaseFast]
         part: [tests, tests_smp, tests_kvm, others]
+        # ReleaseSafe, the build a release is made with, alone runs
+        # Debian's `apt` against the archive, and with it the scenarios
+        # that install from there, all under the emulator: too long for
+        # one job, so they have three of their own, which its "others"
+        # leaves out (the step that runs the scenarios lists them).
+        include:
+          - { optimize: ReleaseSafe, part: userland }
+          - { optimize: ReleaseSafe, part: desktop }
+          - { optimize: ReleaseSafe, part: gpu }
     steps:
       - uses: actions/checkout@v7
 
       # (The scenarios need only QEMU and the host's packages; and the
-      # scenario `userland`, where it boots into the Debian it installed,
-      # the archive `apt` installs from there: in "others" of ReleaseSafe
-      # alone, the build a release is made with. The other "others" boot
-      # into that Debian too, without `apt` against the archive:
-      # MYOS_USERLAND_APT=0 below.)
+      # scenarios that run Debian's `apt`, the archive it installs from:
+      # ReleaseSafe's userland, desktop and gpu parts. The other modes'
+      # "others" boot into the installed Debian too, without `apt`
+      # against the archive: MYOS_USERLAND_APT=0 below. Where the virgl
+      # scenarios run, Mesa built for them, which sets MYOS_MESA: QEMU
+      # draws on it rather than on Ubuntu's, whose Mesa crashes QEMU with
+      # Venus on lavapipe.)
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs ${{ (matrix.part == 'others' && matrix.optimize == 'ReleaseSafe') && 'archive' || '' }}
+          tools: >-
+            qemu debs ${{ contains(fromJSON('["userland", "desktop", "gpu"]'), matrix.part) && 'archive' || '' }}
+            ${{ (matrix.part == 'gpu' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe')) && 'mesa' || '' }}
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu
@@ -478,8 +513,8 @@ jobs:
       # and left them out, and with KVM the install after the removal is
       # all of Debian again, with a boot into it. Every other scenario of
       # that job asks for the emulator's CPU whatever /dev/kvm is, and the
-      # release "others" stay under the emulator throughout (they are
-      # where slow boots and other interleavings showed timing bugs).
+      # release builds' scenarios stay under the emulator throughout (they
+      # are where slow boots and other interleavings showed timing bugs).
       # These two jobs need KVM: a runner without it, or one where this
       # fails, fails the job, rather than passing it with tests_kvm skipped
       # or the dpkg boots left out (scripts/test-qemu.sh would only say so).
@@ -499,6 +534,38 @@ jobs:
             echo "::error::no KVM on this runner: tests_kvm would be skipped, and the Debug userland scenario would leave out its boots with Debian's dpkg"
             exit 1
           fi
+
+      # The scenarios virgl and desktop_virgl (ReleaseSafe's "gpu", the
+      # other modes' "others"): QEMU's virtio-gpu draws through
+      # virglrenderer on Mesa's llvmpipe, reached through a DRM render
+      # node. The runners have no GPU, so the kernel's vgem gives one (in
+      # the Azure kernel's linux-modules-extra, which the image may not
+      # have). No render node fails the job here, saying so. Venus on
+      # lavapipe needs /dev/udmabuf too (see below).
+      - name: A render node for the virgl scenario
+        if: matrix.part == 'gpu' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe')
+        run: |
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            sudo modprobe vgem || {
+              sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update &&
+                sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y "linux-modules-extra-$(uname -r)" &&
+                sudo modprobe vgem
+            } || true
+            sudo udevadm settle --timeout=30 || true
+          fi
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            echo "::error::no DRM render node on this runner (vgem could not be loaded): the virgl scenario cannot run"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/dri/renderD*
+          # Venus on lavapipe (desktop_virgl's vkcube) needs /dev/udmabuf:
+          # lavapipe exports dma-bufs only through it, and the guest's
+          # Venus has no swapchain without them. It is root's and group
+          # kvm's; without it scripts/test-qemu.sh says why Venus is off.
+          sudo modprobe udmabuf || true
+          [[ ! -e /dev/udmabuf ]] || sudo chmod 0666 /dev/udmabuf
+          ls -l /dev/udmabuf || true
+          ls -l /dev/dri
 
       - name: QEMU integration tests
         env:
@@ -520,13 +587,25 @@ jobs:
           # below hold nothing of Debian's packages.
           MYOS_USERLAND_PCAP_MAXLEN: "54"
         run: |
-          if [[ "$PART" == others ]]; then
+          # The scenarios of ReleaseSafe's own parts, which its "others"
+          # leaves out.
+          declare -A own=(
+            [userland]="userland"
+            [desktop]="modetest desktop desktop_virtio"
+            [gpu]="virgl desktop_virgl"
+          )
+          if [[ -n "${own[$PART]:-}" ]]; then
+            # shellcheck disable=SC2086 # the names, split into words
+            scripts/test-qemu.sh ${own[$PART]}
+          elif [[ "$PART" == others ]]; then
             # (hpet_off in Debug is the UEFI job's: the same kernel on
             # the same machine without an HPET, and the longest of the
             # scenarios here.)
-            hpet_off=()
-            [[ "$OPTIMIZE" == Debug ]] && hpet_off=(hpet_off)
-            scripts/test-qemu.sh --except tests tests_smp tests_kvm "${hpet_off[@]}"
+            except=(tests tests_smp tests_kvm)
+            [[ "$OPTIMIZE" == Debug ]] && except+=(hpet_off)
+            # shellcheck disable=SC2206 # the names, split into words
+            [[ "$OPTIMIZE" == ReleaseSafe ]] && except+=(${own[*]})
+            scripts/test-qemu.sh --except "${except[@]}"
           else
             scripts/test-qemu.sh "$PART"
           fi
@@ -543,7 +622,7 @@ jobs:
         run: scripts/test-qemu.sh tests
 
       - name: Upload serial logs
-        if: failure()
+        if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
           name: serial-logs-${{ matrix.optimize }}-${{ matrix.part }}
@@ -556,7 +635,7 @@ jobs:
       # check of that boot failed; headers alone, as above). Logs only:
       # nothing of the tree, the seed or the archive.
       - name: Upload the userland scenario's network logs
-        if: failure() && matrix.part == 'others'
+        if: failure() && (matrix.part == 'userland' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe'))
         uses: actions/upload-artifact@v7
         with:
           name: userland-net-${{ matrix.optimize }}
@@ -670,6 +749,29 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y ovmf
           fi
+
+      # The virgl scenario (in "others"): QEMU's virtio-gpu draws through
+      # virglrenderer on Mesa's llvmpipe, reached through a DRM render
+      # node. The runners have no GPU, so the kernel's vgem gives one (in
+      # the Azure kernel's linux-modules-extra, which the image may not
+      # have). No render node fails the job here, saying so.
+      - name: A render node for the virgl scenario
+        if: matrix.part == 'others'
+        run: |
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            sudo modprobe vgem || {
+              sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update &&
+                sudo apt-get -o Acquire::Retries=5 -o Acquire::http::Timeout=30 install -y "linux-modules-extra-$(uname -r)" &&
+                sudo modprobe vgem
+            } || true
+            sudo udevadm settle --timeout=30 || true
+          fi
+          if ! ls /dev/dri/renderD* >/dev/null 2>&1; then
+            echo "::error::no DRM render node on this runner (vgem could not be loaded): the virgl scenario cannot run"
+            exit 1
+          fi
+          sudo chmod 0666 /dev/dri/renderD*
+          ls -l /dev/dri
 
       - name: QEMU integration tests under UEFI
         env:

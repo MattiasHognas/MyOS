@@ -114,8 +114,9 @@ pub const Driver = enum {
     /// An input device's event device (`input/evdev.zig`), by its number
     /// (`Char.index`).
     input,
-    /// A DRM device's primary node, by its card's number (`Char.index`):
-    /// `/dev/dri/card<n>` (`drm/drm.zig`).
+    /// A DRM device's node, by its minor (`Char.index`): the primary node
+    /// `/dev/dri/card<n>` (`n`), the render node `/dev/dri/renderD128`
+    /// (128) (`drm/drm.zig`).
     drm,
     /// A PCI device handed to a process, by its bus, device and function
     /// (`Char.index`): `/dev/bus/pci/<address>` (`pcidev.zig`).
@@ -238,6 +239,13 @@ pub fn fill(fs: anytype, blocks: []const struct { []const u8, u32 }) !void {
     try fs.mkdir("/dri");
     try fs.mkfifoWith("/dri/card0", Special.node(.{ .type = .char, .rdev = makedev(DRM_MAJOR, 0) }).word, 0o600, 0, 0);
     for (blocks) |b| try addBlock(fs, b[0], b[1]);
+}
+
+/// The display's render node, `dri/renderD128`, in `fs` as `fill` makes
+/// it: root's alone as Linux's devtmpfs makes it (udev gives it to
+/// group `render`, 0660, on Debian).
+pub fn addRender(fs: anytype) !void {
+    try fs.mkfifoWith("/dri/renderD128", Special.node(.{ .type = .char, .rdev = makedev(DRM_MAJOR, 128) }).word, 0o600, 0, 0);
 }
 
 /// The node of the block device `name` of number `rdev`, in `fs` as

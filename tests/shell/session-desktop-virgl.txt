@@ -1,0 +1,68 @@
+# Typed in the "desktop_virgl" scenario's boot (scripts/test-qemu.sh),
+# as the desktop scenario's session, on a machine whose display is a
+# virtio-gpu with its 3D side (virglrenderer on the host): apt installs
+# sway, foot, seatd, udev, grim, Mesa's OpenGL and glmark2 from the
+# archive the host serves (@PORT@). The render node is root's (0600)
+# until udev's rule gives it to group render (0660); user 1000 outside
+# that group is refused it. sway, started by user 1000 in groups video
+# (which seatd hands the card and input devices to) and render, renders
+# with OpenGL ES (WLR_RENDERER=gles2) through Mesa's virgl on the render
+# node; a foot window, then glmark2 in a window of its own, which says it
+# renders through virgl; then, where QEMU and the host offer Venus (the
+# lines marked @V@, left out otherwise: scripts/test-qemu.sh), Mesa's
+# Vulkan drivers and vkcube, whose device is Venus (the wait for its
+# window ends early if it ends, and its log is shown then). Its runtime
+# directory is under /tmp: a person's default view leaves /run read-only. A picture of the output as grim
+# reads it from sway after each, sent gzipped in base64 between "BEGIN
+# PICTURE name" and "END PICTURE name" lines (QEMU's screendump has no
+# picture of an output the host draws with OpenGL); of glmark2 (once its
+# second scene is set up: nothing is drawn while it is) and of vkcube a
+# picture and three more a second apart, all sent after the last: a slow
+# renderer may draw nothing new for a second, one that stopped draws
+# nothing new in three. Each wait is a poll
+# with a deadline (`w TRIES COMMAND`: 0.2 s apart).
+echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
+echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
+export APT_CONFIG=/tmp/apt-debian.conf
+apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
+apt-get install -y -qq --no-install-recommends udev sway foot seatd grim libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 glmark2-es2-wayland >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
+w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
+echo render-before $(stat -c '%a %U %G' /dev/dri/renderD128)
+/usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
+udevadm trigger --type=subsystems --action=add; udevadm trigger --type=devices --action=add; timeout 120 udevadm settle; echo settle=$?
+echo render-after $(stat -c '%a %U %G' /dev/dri/renderD128)
+setpriv --reuid=1000 --regid=1000 --clear-groups sh -c 'exec 3<>/dev/dri/renderD128' 2>/dev/null; echo render-without-group=$?
+mkdir -p /tmp/run-1000 /tmp/home && chown 1000:1000 /tmp/run-1000 /tmp/home && chmod 0700 /tmp/run-1000; echo runtime=$?
+SEATD_VTBOUND=0 seatd -g video >/tmp/seatd.log 2>&1 & seatd_pid=$!; w 300 '[ -S /run/seatd.sock ]'; echo seatd=$?
+as_user() { setpriv --reuid=1000 --regid=1000 --groups=$(getent group video | cut -d: -f3),$(getent group render | cut -d: -f3) --inh-caps=-all env HOME=/tmp/home XDG_RUNTIME_DIR=/tmp/run-1000 "$@"; }
+as_user sh -c 'echo user $(id -u) groups $(id -G)'
+export WLR_RENDERER=gles2 LIBSEAT_BACKEND=seatd LANG=C.UTF-8
+as_user sway -d >/tmp/sway.log 2>&1 &
+w 600 'ls /tmp/run-1000/sway-ipc.1000.*.sock'; export SWAYSOCK=$(ls /tmp/run-1000/sway-ipc.1000.*.sock); sway_pid=$(echo $SWAYSOCK | cut -d. -f3)
+w 600 'as_user swaymsg -s $SWAYSOCK -t get_outputs | grep -q current_mode'; echo sway=$?; kill -0 $sway_pid 2>/dev/null || tail -60 /tmp/sway.log
+echo sway-renderer $(grep -m1 -o 'GL renderer: .*' /tmp/sway.log)
+grep -o 'Using \(DRM node\|render node\|EGL device\) .*\|Opened DRM device .*' /tmp/sway.log | sort -u
+echo sway-user $(stat -c %u /proc/$sway_pid)
+sm() { as_user swaymsg -s $SWAYSOCK "$@"; }
+focused() { sm -t get_tree | grep -A60 '"focused": true' | grep -m1 '"name"' | cut -d'"' -f4; }
+sm exec 'foot --title one'; w 600 'sm -t get_tree | grep -q "\"name\": \"one\""'; echo foot-one=$?
+grab() { as_user env WAYLAND_DISPLAY=$(grep -m1 -o "Running compositor on wayland display '[^']*'" /tmp/sway.log | cut -d"'" -f2) grim -t ppm /tmp/home/$1.ppm; echo picture-$1=$?; }
+send() { echo BEGIN PICTURE $1; gzip -c /tmp/home/$1.ppm | base64; echo END PICTURE $1; }
+pic() { grab $1; send $1; }
+frames() { grab $1; for i in 1 2 3; do sleep 1; grab $1-next$i; done; for s in $1 $1-next1 $1-next2 $1-next3; do send $s; done; }
+sleep 2; pic desktop
+sm exec 'glmark2-es2-wayland -b build:duration=3 -b texture:duration=20 >/tmp/glmark2.log 2>&1'; w 3000 'grep -q "^\[texture\]" /tmp/glmark2.log'; echo glmark2-running=$? focused $(focused)
+frames glmark2
+w 1500 'grep -q "glmark2 Score" /tmp/glmark2.log'; echo glmark2=$?
+grep -E 'GL_(VENDOR|RENDERER)|glmark2 Score|FPS:' /tmp/glmark2.log
+@V@apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools >/tmp/install-vk.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install-vk.log; echo venus-install=$s
+@V@as_user vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverID' | sed 's/^[[:space:]]*/vulkaninfo /' | tr -s ' '
+@V@echo 'vkcube --wsi wayland >/tmp/vkcube.log 2>&1; echo $? >/tmp/vkcube.exit' >/tmp/vkcube.sh; sm exec 'sh /tmp/vkcube.sh'; w 3000 '[ "$(focused)" = vkcube ] || [ -e /tmp/vkcube.exit ]'; echo vkcube-window=$? focused $(focused)
+@V@[ ! -e /tmp/vkcube.exit ] || { echo vkcube-ended=$(cat /tmp/vkcube.exit); tail -20 /tmp/vkcube.log; }
+@V@sleep 3; frames vkcube
+@V@sm kill; w 300 '! sm -t get_tree | grep -q "\"name\": \"vkcube\""'; echo vkcube-closed=$?
+@V@grep -m3 'Selected GPU\|ERROR\|error' /tmp/vkcube.log
+grep '[[]ERROR[]]' /tmp/sway.log | cut -d' ' -f2- | sort -u
+sm exit; w 300 '! kill -0 $sway_pid'; echo sway-exit=$?
+kill $seatd_pid; wait $seatd_pid; udevadm control --exit; echo ended
+exit 0

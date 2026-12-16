@@ -531,7 +531,12 @@ arming CPU's timer is set when a timer is added: no other CPU is told.
   returns nothing reaches the old pages. A fault in the range meanwhile
   finds no region, as it would a moment later. This is what Linux's
   `munmap` does under its lock taken for reading. With every slot taken,
-  an `munmap` flushes under the lock.
+  an `munmap` flushes under the lock. A device region's hold (a BAR of
+  a device handed to a process, a GPU blob's place in the host-visible
+  region) is given up only after the flush too: its entries own
+  nothing, so the hold is what keeps that memory from being given to
+  another program while a CPU can still reach it (as Linux puts a
+  mapping's object after `tlb_finish_mmu`).
 - **A file's page is writable only while it is dirty.** A shared mapping
   of a file on a disk maps the page cache's pages (`filemap.zig`): read
   only at first (`vmm.FILE_MAP`); a write faults, which marks the page

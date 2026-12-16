@@ -101,3 +101,92 @@ test "virtio-gpu: no entry of a backing is longer than its length holds" {
     try expectEqual(@as(u32, @intCast(cmd.RUN_MAX)), out[0].length);
     try expectEqual(@as(u32, 2 * P), out[1].length);
 }
+
+test "virtio-gpu: the 3D side's commands' bytes" {
+    const c: cmd.TransferHost3d = .{
+        .hdr = .{ .type = cmd.CMD3D.TRANSFER_FROM_HOST_3D, .ctx_id = 5 },
+        .box = .{ .x = 1, .w = 64, .h = 32, .d = 1 },
+        .offset = 0x1000,
+        .resource_id = 9,
+        .level = 2,
+        .stride = 256,
+        .layer_stride = 0,
+    };
+    const b = std.mem.asBytes(&c);
+    try expectEqual(@as(usize, 72), b.len);
+    try expectEqual(@as(u32, 0x0206), std.mem.readInt(u32, b[0..4], .little));
+    // The context in the header, after the type, the flags and the fence.
+    try expectEqual(@as(u32, 5), std.mem.readInt(u32, b[16..20], .little));
+    try expectEqual(@as(u32, 1), std.mem.readInt(u32, b[24..28], .little));
+    try expectEqual(@as(u32, 64), std.mem.readInt(u32, b[36..40], .little));
+    try expectEqual(@as(u64, 0x1000), std.mem.readInt(u64, b[48..56], .little));
+    try expectEqual(@as(u32, 9), std.mem.readInt(u32, b[56..60], .little));
+    try expectEqual(@as(u32, 256), std.mem.readInt(u32, b[64..68], .little));
+
+    var x: cmd.CtxCreate = .{ .hdr = .{ .type = cmd.CMD3D.CTX_CREATE, .ctx_id = 3 }, .context_init = cmd.CAPSET.VENUS, .nlen = 4 };
+    @memcpy(x.debug_name[0..4], "test");
+    const xb = std.mem.asBytes(&x);
+    try expectEqual(@as(u32, 0x0200), std.mem.readInt(u32, xb[0..4], .little));
+    try expectEqual(@as(u32, 4), std.mem.readInt(u32, xb[24..28], .little));
+    try expectEqual(@as(u32, 4), std.mem.readInt(u32, xb[28..32], .little)); // Venus's set
+    try expectEqualSlices(u8, "test", xb[32..36]);
+
+    const r: cmd.ResourceCreate3d = .{ .resource_id = 7, .target = 2, .format = 2, .bind = 2, .width = 64, .height = 64, .depth = 1, .array_size = 1, .last_level = 0, .nr_samples = 0, .flags = 0 };
+    const rb = std.mem.asBytes(&r);
+    try expectEqual(@as(u32, 0x0204), std.mem.readInt(u32, rb[0..4], .little));
+    try expectEqual(@as(u32, 7), std.mem.readInt(u32, rb[24..28], .little));
+    try expectEqual(@as(u32, 64), std.mem.readInt(u32, rb[40..44], .little));
+
+    const s: cmd.CmdSubmit = .{ .hdr = .{ .type = cmd.CMD3D.SUBMIT_3D, .ctx_id = 1 }, .size = 76 };
+    try expectEqual(@as(u32, 76), std.mem.readInt(u32, std.mem.asBytes(&s)[24..28], .little));
+}
+
+test "virtio-gpu: blob commands' bytes" {
+    const c: cmd.ResourceCreateBlob = .{ .hdr = .{ .type = cmd.CMD_BLOB.RESOURCE_CREATE_BLOB, .ctx_id = 2 }, .resource_id = 5, .blob_mem = cmd.BLOB_MEM.HOST3D, .blob_flags = cmd.BLOB_FLAG.MAPPABLE, .nr_entries = 0, .blob_id = 0x1122334455667788, .size = 0x10000 };
+    const b = std.mem.asBytes(&c);
+    try expectEqual(@as(u32, 0x010c), std.mem.readInt(u32, b[0..4], .little));
+    try expectEqual(@as(u32, 2), std.mem.readInt(u32, b[16..20], .little));
+    try expectEqual(@as(u32, 5), std.mem.readInt(u32, b[24..28], .little));
+    try expectEqual(@as(u32, 2), std.mem.readInt(u32, b[28..32], .little));
+    try expectEqual(@as(u32, 1), std.mem.readInt(u32, b[32..36], .little));
+    try expectEqual(@as(u32, 0), std.mem.readInt(u32, b[36..40], .little));
+    try expectEqual(@as(u64, 0x1122334455667788), std.mem.readInt(u64, b[40..48], .little));
+    try expectEqual(@as(u64, 0x10000), std.mem.readInt(u64, b[48..56], .little));
+
+    const m: cmd.ResourceMapBlob = .{ .resource_id = 5, .offset = 0x200000 };
+    const mb = std.mem.asBytes(&m);
+    try expectEqual(@as(u32, 0x0208), std.mem.readInt(u32, mb[0..4], .little));
+    try expectEqual(@as(u32, 5), std.mem.readInt(u32, mb[24..28], .little));
+    try expectEqual(@as(u64, 0x200000), std.mem.readInt(u64, mb[32..40], .little));
+
+    const u: cmd.ResourceUnmapBlob = .{ .resource_id = 5 };
+    try expectEqual(@as(u32, 0x0209), std.mem.readInt(u32, std.mem.asBytes(&u)[0..4], .little));
+}
+
+test "virtio-gpu: places of the host-visible region given once" {
+    const gpa = std.testing.allocator;
+    var s: cmd.Space = .{ .size = 16 * cmd.PAGE };
+    defer s.used.deinit(gpa);
+    const a = s.take(gpa, 4 * cmd.PAGE).?;
+    const b = s.take(gpa, 8 * cmd.PAGE).?;
+    try expectEqual(@as(u64, 0), a);
+    try expectEqual(@as(u64, 4 * cmd.PAGE), b);
+    // Not whole pages, nothing, and more than is left: none.
+    try expect(s.take(gpa, 100) == null);
+    try expect(s.take(gpa, 0) == null);
+    try expect(s.take(gpa, 5 * cmd.PAGE) == null);
+    // A place freed is given again, the first that fits; one given is
+    // never given to a second while it is held.
+    try expect(s.give(a));
+    try expect(!s.give(a));
+    const c = s.take(gpa, 2 * cmd.PAGE).?;
+    try expectEqual(@as(u64, 0), c);
+    const d = s.take(gpa, 4 * cmd.PAGE).?;
+    try expectEqual(@as(u64, 12 * cmd.PAGE), d);
+    const e = s.take(gpa, 2 * cmd.PAGE).?;
+    try expectEqual(@as(u64, 2 * cmd.PAGE), e);
+    try expect(s.take(gpa, cmd.PAGE) == null);
+    for (s.used.items, 0..) |p, i| {
+        if (i + 1 < s.used.items.len) try expect(p.start + p.len <= s.used.items[i + 1].start);
+    }
+}

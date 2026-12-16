@@ -467,7 +467,7 @@ under any view's root with no nodes.
   a node: a view that shows it shows its device, as a descriptor passed
   in would.
 - The input devices' nodes and the display's (`/dev/input/event<n>`,
-  `/dev/dri/card0`) are root's with mode 0600, as Linux's devtmpfs
+  `/dev/dri/card0`, `/dev/dri/renderD128`) are root's with mode 0600, as Linux's devtmpfs
   makes them (2026-12-13). The group `input` and 0660 come from udev's
   rules on Linux, and the kernel cannot know that group.
 
@@ -2408,8 +2408,130 @@ screen, which the machine keeps beside it.
   framebuffer has its buffer's rows and lies inside it (`ADDFB2`
   refuses another, which Linux would show wrongly).
 - Commands wait for their answer by polling the control queue, with
-  the device's lock held; only the configuration event interrupts.
-- Left out, compared to Linux: the cursor plane, the 3D side.
+  the device's lock held; the configuration event interrupts, and the
+  queue does only while a fenced command of the 3D side is out (next
+  section).
+- Left out, compared to Linux: the cursor plane, and of the 3D side
+  what the next section says.
+
+### virtio-gpu's 3D side: a context of the host's renderer for each file
+
+Decided 2026-12-15 (`src/drivers/virtio_gpu.zig`, `src/kernel/drm/drm.zig`).
+Where the device has a 3D side (`virtio-gpu-gl-pci`: feature `VIRGL`,
+and `CONTEXT_INIT` and `RESOURCE_BLOB` where offered), `/dev/dri/card0` and its render node
+`/dev/dri/renderD128` answer Linux's
+`virtgpu` ioctls as Linux's driver does: `GETPARAM`, `GET_CAPS` (the capability sets the device
+listed at boot), `CONTEXT_INIT`, `RESOURCE_CREATE`, `RESOURCE_INFO`,
+`MAP`, `TRANSFER_TO_HOST`, `TRANSFER_FROM_HOST`, `EXECBUFFER`, `WAIT`
+and `RESOURCE_CREATE_BLOB`, so Mesa's virgl and Venus run on it
+unmodified. The commands in a program's stream go to the host's
+renderer (virglrenderer, on the host's OpenGL, or for Venus on its
+Vulkan) as they are: the kernel does not
+read them.
+
+- **What a program can name is what its file holds.** Every open file
+  of the card gets a context of its own on the host, made at its first
+  call that needs one (as Linux's `virtio_gpu_create_context`). Each
+  buffer the file has a handle on is attached to that context, at its
+  first handle, and detached at its last (as Linux's
+  `virtio_gpu_gem_object_open` and `_close`); closing the file
+  destroys the context. virglrenderer looks up every resource a
+  command names among the resources attached to the context that sent
+  it, so a stream that names another program's resource by its number
+  (the numbers are the device's, and easy to guess) finds nothing: the
+  host refuses the command and marks the context in error, and the
+  other's resource is unchanged. The guard is the kernel's: what a
+  context holds is decided by the kernel from the file's handles
+  alone, never from a number in a program's stream (a resource number
+  there is a name for the host to look up, not a right), and the
+  kernel's own calls go by the file's handles alone (`ENOENT` for one
+  it has not). A resource reaches another file only as a `dma-buf`
+  (PRIME) the first one gave out. `/test/drm_virgl` checks both sides
+  from two processes; with the kernel attaching every buffer to every
+  context, its check that the other process's stream left the
+  resource as it was fails.
+- **The host's renderer is part of the trusted base under QEMU.** What
+  is the host's to check is the command stream itself: that each
+  command is well formed, its objects and resources are the context's,
+  and what it reads and writes lies inside them. virglrenderer does
+  that in the emulator's process (Venus in a render server of its
+  own); a bug there is the host's to contain, as for every Linux guest
+  on QEMU, and the kernel cannot stand in for it without reading every
+  command. The kernel's part is to attach only what a file holds, to
+  copy a stream into memory of its own before the device reads it (so
+  a program cannot change it while the host reads), and to give the
+  device only a buffer's own pages as its memory.
+- **Every stream with a fence, not waited for.** As Linux's driver,
+  each `EXECBUFFER` sends its stream with a fence (`FLAG_FENCE`, on the
+  context's ring with `RING_IDX`) and returns once it is queued: the
+  host answers a fenced command only when the work it asks for is
+  done, and the kernel signals the fence then (`sync_file.zig`). The
+  host runs a context's commands in order, so a transfer from the host
+  after a stream still sees what it drew. Each buffer a stream names
+  holds its fence, which `WAIT` waits for; `FENCE_FD_OUT` gives it out
+  as a sync file, and `FENCE_FD_IN` takes one in, waited for unless it
+  is of the timeline the stream goes on. The other commands are sent
+  and waited for one at a time, as the 2D side's. The control queue's
+  descriptors are taken and given back as commands come and go, and
+  the device interrupts (MSI-X entry 1) only while a fenced command is
+  out; the driver's thread then takes in the answers.
+- **One source for every sync file.** A sync file's waiters hook one
+  source that every fence signalled changes, and look at their own
+  fences again: fences and their waiters are few, and a fence needs no
+  list of the sync files that hold it. Merging leaves out the fences
+  already signalled and keeps the later of two on one timeline, as
+  Linux's `dma_fence_unwrap_merge`.
+- **Blobs, and the host's memory mapped from the device's region.**
+  `RESOURCE_CREATE_BLOB` makes a blob of the guest's memory (its pages
+  made and held, given to the host as a list of runs, mapped as a dumb
+  buffer's), of the host's (the object the file's context made under a
+  `blob_id`, by commands sent first as a stream of their own), or both,
+  as Linux's `virtio_gpu_resource_create_blob_ioctl`. A mappable blob of
+  the host's alone (what Venus maps its host-visible Vulkan memory as)
+  is shown, at once, at a place of the device's host-visible region
+  (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`, a BAR the shared-memory capability
+  names) that is its alone: the places are given out first fit and a
+  place is given again only after the host has unmapped it
+  (`RESOURCE_UNMAP_BLOB`). `mmap` maps that place as device memory, a
+  region whose pages are never the process's, of the memory type the
+  host's `map_info` asks for (write-combining, cached or uncached, as
+  Linux's `virtio_gpu_vram_mmap`), and never executable. The buffer and
+  each mapping hold the place: the last of them to go has the driver's
+  thread unmap it, unreference the resource and give the place back
+  (from a thread, since a mapping goes under a process's address-space
+  lock, where no command can be waited for). A file maps only a buffer
+  it has a handle on (`EACCES`, as Linux's `drm_vma_node_is_allowed`),
+  so one program cannot map another's blob by guessing the offset.
+  `/test/drm_virgl` checks the place given once (a second blob written
+  all over while the first is still mapped leaves the first as it was)
+  and that another process is refused the first's blob; with the
+  handle check taken out, that check fails.
+  Compared to Linux: a mapping of a blob of the host's is not kept by
+  `fork`'s child (Linux's is), and a `dma-buf` of one, mapped, gives
+  pages of nothing rather than the host's memory.
+- **No sync objects.** Mesa's virgl and Venus (whose sync objects are
+  its own, made of sync files, by default) do not use them, and
+  `DRM_CAP_SYNCOBJ` says 0, so a compositor does without explicit sync
+  objects. `EXECBUFFER` with sync objects is `EINVAL`.
+- **The render node is root's, 0600, as Linux's devtmpfs makes it; the
+  rules of the system installed open it.** `/dev/dri/renderD128` is
+  there where the virtio-gpu has a 3D side (without one it has nothing
+  to render with). A file of it makes the render calls alone
+  (`DRM_RENDER_ALLOW`; the rest is `EACCES`), is never master and needs
+  no authentication. The kernel does not give it 0666 itself: who may
+  use the host's renderer, which then parses that program's command
+  streams, is a grant, and the kernel cannot know the group a
+  distribution gives it. On Debian, udev's rule (systemd's
+  `50-udev-default.rules`) gives it to group `render` with mode 0660
+  once `udevadm trigger` has run, as on Linux, and a person's session
+  is given the group; under MyOS's own profiles it is a node a view
+  shows or does not. `/test/drm_virgl` checks that a process of
+  another user is refused it before any rule has run, and the
+  `desktop_virgl` scenario that one outside group `render` is refused
+  it after.
+- **Not there yet**, compared to Linux: sync objects, blobs shared
+  across devices (`CROSS_DEVICE`, resource UUIDs), and a 2D-only
+  `RESOURCE_CREATE` on a device without a 3D side.
 
 ### A desktop session is started from Debian's side
 
@@ -2425,8 +2547,16 @@ starts one, as user 0, from a shell:
    which a seat of MyOS's own will not need.
 3. sway, with `XDG_RUNTIME_DIR` a directory made for user 0 (0700),
    `LIBSEAT_BACKEND=seatd` and `WLR_RENDERER=pixman`: it draws with
-   the CPU into dumb buffers until a GPU is there. Its configuration
-   is Debian's `/etc/sway/config`.
+   the CPU into dumb buffers where the GPU has no 3D side. Its
+   configuration is Debian's `/etc/sway/config`.
+
+Where the virtio-gpu has a 3D side, sway runs as a person (user 1000,
+in groups `video` and `render`) with `WLR_RENDERER=gles2`: Mesa's virgl
+draws through the render node, which udev's rule has given to group
+`render`, and GBM there makes the buffers the card shows (a 3D
+resource's picture is the host's, so the card only flushes it). Its
+`XDG_RUNTIME_DIR` is under `/tmp`: a person's default view leaves
+`/run` read-only, so `/run/user/<uid>` cannot be made theirs yet.
 
 `/dev/shm` is where the compositor's keymap and its clients' buffers
 are shared. The input nodes and `/dev/dri/card0` are root's, 0600, as

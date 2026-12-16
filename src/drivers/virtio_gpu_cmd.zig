@@ -1,5 +1,6 @@
 //! virtio-gpu's commands and answers, as the virtio specification (1.2,
-//! 5.7 "GPU Device") lays them out: the 2D ones a display needs. All
+//! 5.7 "GPU Device") lays them out: the 2D ones a display needs, and the
+//! 3D ones of contexts, 3D resources and command streams. All
 //! little-endian, as the machine is. Apart from the driver
 //! (`virtio_gpu.zig`), so the host's tests hold their layout
 //! (`tests/host/virtio_gpu_test.zig`).
@@ -216,3 +217,255 @@ fn runEnd(pages: []const u64, i: usize) usize {
     while (end < pages.len and pages[end] == pages[end - 1] + PAGE and (end - i + 1) * PAGE <= RUN_MAX) end += 1;
     return end;
 }
+
+// The 3D side: contexts of the host's renderer (virglrenderer), each of
+// one capability set (virgl's, or Venus's with `CONTEXT_INIT`), the
+// resources attached to each, and the command streams submitted to them.
+
+/// The features of the 3D side: blob resources and contexts of a chosen
+/// capability set.
+pub const F_RESOURCE_BLOB: u6 = 3;
+pub const F_CONTEXT_INIT: u6 = 4;
+
+pub const CMD3D = struct {
+    pub const GET_CAPSET_INFO: u32 = 0x0108;
+    pub const GET_CAPSET: u32 = 0x0109;
+    pub const CTX_CREATE: u32 = 0x0200;
+    pub const CTX_DESTROY: u32 = 0x0201;
+    pub const CTX_ATTACH_RESOURCE: u32 = 0x0202;
+    pub const CTX_DETACH_RESOURCE: u32 = 0x0203;
+    pub const RESOURCE_CREATE_3D: u32 = 0x0204;
+    pub const TRANSFER_TO_HOST_3D: u32 = 0x0205;
+    pub const TRANSFER_FROM_HOST_3D: u32 = 0x0206;
+    pub const SUBMIT_3D: u32 = 0x0207;
+};
+
+pub const RESP3D = struct {
+    pub const OK_CAPSET_INFO: u32 = 0x1102;
+    pub const OK_CAPSET: u32 = 0x1103;
+};
+
+/// The capability sets (`VIRTIO_GPU_CAPSET_*`).
+pub const CAPSET = struct {
+    pub const VIRGL: u32 = 1;
+    pub const VIRGL2: u32 = 2;
+    pub const VENUS: u32 = 4;
+};
+
+/// The most capability sets the driver keeps (Linux's driver takes as
+/// many as the device has; QEMU offers at most a handful).
+pub const MAX_CAPSETS = 8;
+
+/// The header's flag that asks for a fence: the answer comes when the
+/// host's work before it is done.
+pub const FLAG_FENCE: u32 = 1;
+/// With `FLAG_FENCE`: the fence is on the context's ring `ring_idx`, not
+/// on the device's one timeline.
+pub const FLAG_INFO_RING_IDX: u32 = 2;
+
+pub const GetCapsetInfo = extern struct {
+    hdr: Header = .{ .type = CMD3D.GET_CAPSET_INFO },
+    capset_index: u32,
+    padding: u32 = 0,
+};
+
+pub const RespCapsetInfo = extern struct {
+    hdr: Header,
+    capset_id: u32,
+    capset_max_version: u32,
+    capset_max_size: u32,
+    padding: u32,
+};
+
+pub const GetCapset = extern struct {
+    hdr: Header = .{ .type = CMD3D.GET_CAPSET },
+    capset_id: u32,
+    capset_version: u32,
+};
+
+pub const CtxCreate = extern struct {
+    hdr: Header = .{ .type = CMD3D.CTX_CREATE },
+    nlen: u32 = 0,
+    /// The capability set the context is of (0: virgl's, as before
+    /// `CONTEXT_INIT`).
+    context_init: u32 = 0,
+    debug_name: [64]u8 = @splat(0),
+};
+
+pub const CtxDestroy = extern struct {
+    hdr: Header = .{ .type = CMD3D.CTX_DESTROY },
+};
+
+/// `CTX_ATTACH_RESOURCE`, `CTX_DETACH_RESOURCE`.
+pub const CtxResource = extern struct {
+    hdr: Header,
+    resource_id: u32,
+    padding: u32 = 0,
+};
+
+pub const ResourceCreate3d = extern struct {
+    hdr: Header = .{ .type = CMD3D.RESOURCE_CREATE_3D },
+    resource_id: u32,
+    target: u32,
+    format: u32,
+    bind: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    array_size: u32,
+    last_level: u32,
+    nr_samples: u32,
+    flags: u32,
+    padding: u32 = 0,
+};
+
+pub const Box = extern struct { x: u32 = 0, y: u32 = 0, z: u32 = 0, w: u32 = 0, h: u32 = 0, d: u32 = 0 };
+
+/// `TRANSFER_TO_HOST_3D`, `TRANSFER_FROM_HOST_3D`.
+pub const TransferHost3d = extern struct {
+    hdr: Header,
+    box: Box,
+    offset: u64,
+    resource_id: u32,
+    level: u32,
+    stride: u32,
+    layer_stride: u32,
+};
+
+/// `SUBMIT_3D`: the command stream of `size` bytes follows it.
+pub const CmdSubmit = extern struct {
+    hdr: Header = .{ .type = CMD3D.SUBMIT_3D },
+    size: u32,
+    padding: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(GetCapsetInfo) == 32);
+    std.debug.assert(@sizeOf(RespCapsetInfo) == 40);
+    std.debug.assert(@sizeOf(GetCapset) == 32);
+    std.debug.assert(@sizeOf(CtxCreate) == 96);
+    std.debug.assert(@sizeOf(CtxResource) == 32);
+    std.debug.assert(@sizeOf(ResourceCreate3d) == 72);
+    std.debug.assert(@sizeOf(TransferHost3d) == 72);
+    std.debug.assert(@sizeOf(CmdSubmit) == 32);
+}
+
+// Blob resources: memory of the guest's (a list of its pages, as a
+// backing), of the host's (made by a context's command stream, named by
+// its `blob_id`), or both; and the host's memory shown to the guest in
+// the device's host-visible region (`RESOURCE_MAP_BLOB`).
+
+pub const CMD_BLOB = struct {
+    pub const RESOURCE_CREATE_BLOB: u32 = 0x010c;
+    pub const RESOURCE_MAP_BLOB: u32 = 0x0208;
+    pub const RESOURCE_UNMAP_BLOB: u32 = 0x0209;
+};
+
+pub const RESP_OK_MAP_INFO: u32 = 0x1106;
+
+/// Where a blob's memory is (`VIRTIO_GPU_BLOB_MEM_*`, as Linux's uAPI
+/// `VIRTGPU_BLOB_MEM_*`).
+pub const BLOB_MEM = struct {
+    pub const GUEST: u32 = 1;
+    pub const HOST3D: u32 = 2;
+    pub const HOST3D_GUEST: u32 = 3;
+};
+
+/// What a blob is for (`VIRTIO_GPU_BLOB_FLAG_USE_*`).
+pub const BLOB_FLAG = struct {
+    pub const MAPPABLE: u32 = 1;
+    pub const SHAREABLE: u32 = 2;
+    pub const CROSS_DEVICE: u32 = 4;
+    pub const ALL: u32 = MAPPABLE | SHAREABLE | CROSS_DEVICE;
+};
+
+/// How the host's memory of a mapped blob is to be cached
+/// (`VIRTIO_GPU_MAP_CACHE_*`, the low bits of `map_info`).
+pub const MAP_CACHE = struct {
+    pub const MASK: u32 = 0x0f;
+    pub const CACHED: u32 = 1;
+    pub const UNCACHED: u32 = 2;
+    pub const WC: u32 = 3;
+};
+
+/// The shared-memory region of the host's memory the device shows
+/// (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`), and the PCI capability that
+/// says where it is (`VIRTIO_PCI_CAP_SHARED_MEMORY_CFG`).
+pub const SHM_ID_HOST_VISIBLE: u8 = 1;
+pub const PCI_CAP_SHARED_MEMORY: u8 = 8;
+
+/// `RESOURCE_CREATE_BLOB`: the backing's entries follow it.
+pub const ResourceCreateBlob = extern struct {
+    hdr: Header = .{ .type = CMD_BLOB.RESOURCE_CREATE_BLOB },
+    resource_id: u32,
+    blob_mem: u32,
+    blob_flags: u32,
+    nr_entries: u32,
+    blob_id: u64,
+    size: u64,
+};
+
+pub const ResourceMapBlob = extern struct {
+    hdr: Header = .{ .type = CMD_BLOB.RESOURCE_MAP_BLOB },
+    resource_id: u32,
+    padding: u32 = 0,
+    offset: u64,
+};
+
+pub const RespMapInfo = extern struct {
+    hdr: Header,
+    map_info: u32,
+    padding: u32,
+};
+
+pub const ResourceUnmapBlob = extern struct {
+    hdr: Header = .{ .type = CMD_BLOB.RESOURCE_UNMAP_BLOB },
+    resource_id: u32,
+    padding: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(ResourceCreateBlob) == 56);
+    std.debug.assert(@sizeOf(ResourceMapBlob) == 40);
+    std.debug.assert(@sizeOf(RespMapInfo) == 32);
+    std.debug.assert(@sizeOf(ResourceUnmapBlob) == 32);
+}
+
+/// The places of the host-visible region given to mapped blobs: each
+/// place is given to one blob, and given again only once it is freed.
+/// First fit, in pages, as Linux's `drm_mm` gives them out there. The
+/// caller holds a lock over it.
+pub const Space = struct {
+    size: u64 = 0,
+    /// The places given, by where they begin.
+    used: std.ArrayListUnmanaged(Place) = .empty,
+
+    pub const Place = struct { start: u64, len: u64 };
+
+    /// A place of `len` bytes (whole pages), or null if none is free or
+    /// there is no memory to note it in.
+    pub fn take(s: *Space, gpa: std.mem.Allocator, len: u64) ?u64 {
+        if (len == 0 or len % PAGE != 0) return null;
+        var at: u64 = 0;
+        var i: usize = 0;
+        while (i <= s.used.items.len) : (i += 1) {
+            const end = if (i < s.used.items.len) s.used.items[i].start else s.size;
+            if (end >= at and end - at >= len) {
+                s.used.insert(gpa, i, .{ .start = at, .len = len }) catch return null;
+                return at;
+            }
+            if (i < s.used.items.len) at = s.used.items[i].start + s.used.items[i].len;
+        }
+        return null;
+    }
+
+    /// The place that begins at `start` free again. Whether there was one.
+    pub fn give(s: *Space, start: u64) bool {
+        for (s.used.items, 0..) |p, i| {
+            if (p.start != start) continue;
+            _ = s.used.orderedRemove(i);
+            return true;
+        }
+        return false;
+    }
+};

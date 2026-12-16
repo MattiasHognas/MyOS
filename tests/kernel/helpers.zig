@@ -1880,6 +1880,111 @@ pub fn setLateFaultCall(on: bool) void {
     }
 }
 
+const SYS_FAKE_DEVICE = abi.Sys.PRIVATE_BASE + 0x130;
+var before_fake_device: ?arch_syscall.Handler = null;
+
+/// A device's memory for `/test/vmrace device`: one page, mapped as a
+/// device region (`vm_regions.Kind.device`) whose hold stands for what
+/// keeps a device's memory a process's (a GPU blob's place in the
+/// host-visible region, a BAR of a claimed device). When the last hold
+/// goes the page is "given to another program": its contents become
+/// `FAKE_OTHER`, and the release dawdles, so that a CPU still reaching
+/// the page through a translation of the old mapping reads them. Each
+/// release also checks that the page tables no longer map the region:
+/// a hold given up before the flush is given up before that.
+pub const FAKE_OWN: u64 = 0x0D0D_0D0D_0D0D_0D0D;
+pub const FAKE_OTHER: u64 = 0x0BAD_0BAD_0BAD_0BAD;
+const FAKE_DAWDLE_NS = 1_000_000;
+
+var fake_page: u64 = 0;
+var fake_proc: ?*process.Process = null;
+var fake_holds: std.atomic.Value(u32) = .init(0);
+/// Holds given up while the page tables still mapped their region.
+pub var fake_early: std.atomic.Value(u32) = .init(0);
+pub var fake_releases: std.atomic.Value(u32) = .init(0);
+
+fn fakeRead(_: *const vfs.Node, _: u64, _: []u8) usize {
+    return 0;
+}
+
+fn fakeMapPage(_: *const vfs.Node, _: u64) vfs.MapError!u64 {
+    return error.PastEnd;
+}
+
+fn fakeDevicePage(_: u64, offset: u64) ?vfs.DevicePage {
+    if (offset >= pmm.PAGE_SIZE) return null;
+    return .{ .phys = fake_page, .cache = 0 };
+}
+
+fn fakePath(_: u64) []const u8 {
+    return "/dev/fake";
+}
+
+/// The node's `ctx` is the address its one mapping was made at.
+fn fakeHold(n: *const vfs.Node, take: bool, _: bool) void {
+    if (take) {
+        _ = fake_holds.fetchAdd(1, .acq_rel);
+        return;
+    }
+    if (fake_proc) |p| {
+        // (At the process's end its address space is gone first: root 0.)
+        if (p.root != 0 and vmm.leafEntry(p.root, n.ctx) != null) _ = fake_early.fetchAdd(1, .acq_rel);
+    }
+    _ = fake_releases.fetchAdd(1, .acq_rel);
+    if (fake_holds.fetchSub(1, .acq_rel) != 1) return;
+    const word: *volatile u64 = @ptrCast(@alignCast(pmm.physToVirt(fake_page)));
+    word.* = FAKE_OTHER;
+    const until = clock.nanos() + FAKE_DAWDLE_NS;
+    while (clock.nanos() < until) {
+        kernel_root.arch.x86_64.ipi.poll(); // others' flushes need not wait for this
+        std.atomic.spinLoopHint();
+    }
+}
+
+const fake_ops = vfs.Ops{
+    .read = fakeRead,
+    .map_page = fakeMapPage,
+    .hold_map = fakeHold,
+    .device_page = fakeDevicePage,
+    .device_path = fakePath,
+};
+
+/// `/test/vmrace device`'s call: map the fake device's page at the
+/// address in the first argument (`MAP_FIXED`), its contents `FAKE_OWN`
+/// again if nothing held it. The address, or an error value.
+fn fakeDeviceHook(f: *arch_syscall.Frame) void {
+    if (f.rax != SYS_FAKE_DEVICE) return before_fake_device.?(f);
+    const p = thread.current().process.?;
+    fake_proc = p;
+    if (fake_holds.load(.acquire) == 0) {
+        const word: *volatile u64 = @ptrCast(@alignCast(pmm.physToVirt(fake_page)));
+        word.* = FAKE_OWN;
+    }
+    const node: vfs.Node = .{ .size = pmm.PAGE_SIZE, .ctx = f.rdi, .ops = &fake_ops };
+    const user_memory = kernel_root.kernel.user_memory;
+    f.rax = user_memory.mapShared(p, f.rdi, pmm.PAGE_SIZE, abi.PROT.READ | abi.PROT.WRITE, .fixed, node, true);
+}
+
+/// Have `/test/vmrace device`'s call answered (`fakeDeviceHook`), or
+/// not. False if there is no page for the device.
+pub fn setFakeDeviceCall(on: bool) bool {
+    const flags = cpu.saveAndDisableInterrupts();
+    defer cpu.restoreInterrupts(flags);
+    if (on and before_fake_device == null) {
+        fake_page = pmm.allocZeroed() orelse return false;
+        fake_early.store(0, .release);
+        fake_releases.store(0, .release);
+        before_fake_device = arch_syscall.setHandler(fakeDeviceHook);
+    } else if (!on) {
+        if (before_fake_device) |h| _ = arch_syscall.setHandler(h);
+        before_fake_device = null;
+        fake_proc = null;
+        if (fake_page != 0) pmm.free(fake_page);
+        fake_page = 0;
+    }
+    return true;
+}
+
 /// Timer handler installed by `installProbes`: check where the interrupt
 /// frame is and which address space is loaded, then run the real handler
 /// (which may switch threads).
@@ -4068,14 +4173,12 @@ pub fn networkDhcpLease() u32 {
     return 0;
 }
 
-/// A port no UDP endpoint has now (one was just given it and let go).
-fn closedUdpPort() ?u16 {
-    const stack = kernel_root.kernel.net.stack;
-    const u = stack.udpOpen() catch return null;
-    defer stack.udpClose(u);
-    stack.udpBindSocket(u, 0, 0) catch return null;
-    return stack.udpNames(u).port;
-}
+/// A port no UDP endpoint has: the discard port, which nothing binds, and
+/// below the range ports are chosen from, so never one given to a socket
+/// of the test. (A port given and let go a moment before could be the one
+/// chosen next for the sender, once in some tens of thousands of runs:
+/// what it sent then came to itself.)
+const CLOSED_UDP_PORT: u16 = 9;
 
 /// Hand the stack a frame as if the card had received it: a UDP datagram
 /// of 8 bytes from the host (10.0.2.2, at `mac`) to `dst`:`port`, in a
@@ -4103,7 +4206,7 @@ pub fn networkUdpRefused() u32 {
     var buf: [16]u8 = undefined;
     for ([_]u32{ ip(127, 0, 0, 1), stack.card.address }) |to| {
         if (to == 0) continue;
-        const closed = closedUdpPort() orelse return 1;
+        const closed = CLOSED_UDP_PORT;
         const u = stack.udpOpen() catch return 2;
         defer stack.udpClose(u);
         stack.udpConnect(u, to, closed) catch return 3;
@@ -4157,7 +4260,7 @@ pub fn networkUdpRefused() u32 {
         stack.receive(dev, frame[0 .. at + len]);
         if (stack.udpSendFrom(u, host, 1, "anyone?")) |_| return 25 else |e| if (e != error.Refused) return 25;
     }
-    const closed = closedUdpPort() orelse return 32;
+    const closed = CLOSED_UDP_PORT;
     const before = stack.stats.unreachable_sent;
     const everyone: [6]u8 = @splat(0xFF);
     injectUdp(dev, mac, everyone, host, ip(255, 255, 255, 255), closed);

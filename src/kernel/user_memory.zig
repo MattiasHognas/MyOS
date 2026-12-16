@@ -67,13 +67,26 @@
 //! 3. An `munmap` of a range with a busy slot in it waits for that slot
 //!    first: once it returns, nothing reaches the old pages, as when the
 //!    two calls take turns.
+//! 4. Nothing a region holds that its entries do not is let go before
+//!    the flush. A device's memory (a BAR of a device handed to a
+//!    process, a GPU blob's place in the host-visible region) is mapped
+//!    by entries that own nothing; only the region's hold keeps it the
+//!    process's, and once that goes the memory may be another program's
+//!    (the next claim of the device, the next blob given that place). So
+//!    the holds of device regions are kept (`vm_regions.Kept`) and given
+//!    up after the flush; an unmap of more of them than are kept, like
+//!    every other unmap under the lock (`unmapLocked`), flushes before
+//!    the regions go. Linux orders it so too: `vm_ops->close` and the
+//!    object's put come after `tlb_finish_mmu`.
 //!
 //! A fault in the range meanwhile finds no region and is a fault of the
 //! program, as it would be a moment later. `fork` copies the regions and
 //! the page tables, which no longer have the range; `execve` and the end
 //! of a process come after the other threads are gone, so no slot is
-//! busy then. With every slot busy, an `munmap` flushes under the lock,
-//! as before.
+//! busy then, and they let go of the old regions (and what those hold)
+//! only after the address space is loaded on no CPU (`vmm.unloadRoot`;
+//! loading other page tables drops its translations). With every slot
+//! busy, an `munmap` flushes under the lock, as before.
 
 const std = @import("std");
 
@@ -89,7 +102,6 @@ const vfs = @import("vfs.zig");
 const vdso = @import("vdso.zig");
 const memfd = @import("memfd.zig");
 const shm = @import("shm.zig");
-const pcidev = @import("pcidev.zig");
 const filemap = @import("filemap.zig");
 const cpu = @import("../arch/x86_64/cpu.zig");
 const ipi = @import("../arch/x86_64/ipi.zig");
@@ -189,6 +201,15 @@ fn waitRetired(p: *Process, start: u64, end: u64, held: *SpinLock.Held) void {
 /// so no unmap of theirs is still flushing in the old address space.
 pub fn assertNoneRetiring(p: *Process) void {
     for (&p.mem.retiring) |*s| assert.check(.vm, !@atomicLoad(bool, &s.busy, .acquire), "an unmap of 0x{x}-0x{x} still flushing as the program is replaced", .{ s.start, s.end });
+}
+
+/// Whether every slot is busy. Under the lock: none becomes busy
+/// meanwhile.
+fn retiringFull(m: *UserMemory) bool {
+    for (&m.retiring) |*s| {
+        if (!@atomicLoad(bool, &s.busy, .acquire)) return false;
+    }
+    return true;
 }
 
 /// Take a free slot for `[start, end)`, or null if every one is busy.
@@ -487,13 +508,16 @@ noinline fn sharedFault(p: *Process, region: *const vm_regions.Region, page: u64
     return false;
 }
 
-/// `faultLocked` for a page of a device's registers (`pcidev.zig`):
-/// uncached, and marked as no page of the process's own, so that
-/// unmapping it frees nothing. Past the registers' end: `PastEnd`.
+/// `faultLocked` for a page of a device's memory (a device's registers,
+/// `pcidev.zig`, uncached; a GPU's memory the host shows, `drm.zig`): of
+/// the memory type its node says (`vfs.Ops.device_page`), and marked as
+/// no page of the process's own, so that unmapping it frees nothing.
+/// Past its end: `PastEnd`.
 noinline fn deviceFault(p: *Process, region: *const vm_regions.Region, page: u64) FaultError!void {
-    const phys = pcidev.pageOf(region.backing.file[1], region.fileOffset(page)) orelse return error.PastEnd;
+    const node = nodeOf(region.backing);
+    const at = node.ops.device_page.?(region.backing.file[1], region.fileOffset(page)) orelse return error.PastEnd;
     var tables: usize = 0;
-    vmm.mapCounting(p.root, page, phys, pteFlags(region.prot) | vmm.SHARED | vmm.PCD | vmm.PWT, &tables) catch |e| return switch (e) {
+    vmm.mapCounting(p.root, page, at.phys, pteFlags(region.prot) | vmm.SHARED | at.cache, &tables) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         error.AlreadyMapped => {},
     };
@@ -873,11 +897,16 @@ fn tryHugePage(p: *Process, addr: u64, access: Access) bool {
 }
 
 /// Remove `[start, start + len)` from the regions of `p` and free what was
-/// mapped there. The lock must be held.
+/// mapped there. The lock must be held. The range is flushed from every
+/// CPU before the regions go and give up what they hold: a device's
+/// memory is held by its region alone, and may be another program's as
+/// soon as the hold goes (`vm_regions.Kept`). The regions are cut first,
+/// so that nothing fails once the pages are gone.
 fn unmapLocked(p: *Process, start: u64, len: u64) vm_regions.Error!void {
     try splitFor(p, start, start + len, false);
-    try p.mem.regions.remove(heap.allocator, start, len);
+    try p.mem.regions.isolate(heap.allocator, start, len);
     releasePages(p, start, start + len);
+    p.mem.regions.remove(heap.allocator, start, len) catch unreachable; // cut already
 }
 
 /// Split the 2 MiB pages `[start, end)` covers only partly (all of them,
@@ -1091,7 +1120,7 @@ fn mmapPlace(p: *Process, hint: u64, len: u64, prot: Prot, flags: u64, share_nod
         const backing: vm_regions.Backing = .{ .file = .{ n.size, n.ctx, @intFromPtr(n.ops) }, .offset = if (file) |f| f.offset else 0, .counted = true, .may_write = may_write };
         // A device's registers are a region of their own kind, which a
         // child made by `fork` does not get: the device is one process's.
-        const device = n.ops == &pcidev.region_ops;
+        const device = n.ops.device_page != null;
         p.mem.regions.addBacked(heap.allocator, addr, len, prot, if (device) .device else .shared, backing) catch |e| return mapError(e);
         if (device) p.mem.regions.setDontFork(heap.allocator, addr, len, true) catch |e| {
             unmapLocked(p, addr, len) catch {};
@@ -1343,7 +1372,7 @@ pub fn describe(p: *Process) error{OutOfMemory}![]u8 {
                         .device => "                         ",
                         .image, .anon, .file => "",
                     },
-                    if (r.kind == .device) pcidev.pathOf(r.backing.file[1]) else object_name,
+                    if (r.kind == .device) nodeOf(r.backing).ops.device_path.?(r.backing.file[1]) else object_name,
                     if (in_memory) " (deleted)" else "",
                 }) catch break :blk false;
                 len += line.len;
@@ -1425,20 +1454,23 @@ pub fn munmap(p: *Process, addr: u64, length: u64) u64 {
     // Another unmap of these addresses that is still flushing finishes
     // first (rule 3 of "Unmapping after the lock").
     waitRetired(p, addr, addr + len, &held);
+    // More device regions than can be kept until the flush, or every
+    // slot busy: flushed under the lock, before the regions go (rule 4).
+    if (p.mem.regions.devicesIn(addr, len) > vm_regions.Kept.MAX or retiringFull(&p.mem)) {
+        const result = unmapLocked(p, addr, len);
+        p.mem.lock.release(held);
+        return if (result) |_| 0 else |e| mapError(e);
+    }
     splitFor(p, addr, addr + len, false) catch |e| {
         p.mem.lock.release(held);
         return mapError(e);
     };
-    p.mem.regions.remove(heap.allocator, addr, len) catch |e| {
+    var kept: vm_regions.Kept = .{};
+    p.mem.regions.removeKeeping(heap.allocator, addr, len, &kept) catch |e| {
         p.mem.lock.release(held);
         return mapError(e);
     };
-    const slot = claimRetiring(&p.mem, addr, addr + len) orelse {
-        // Every slot busy: flushed under the lock, as it always was.
-        releasePages(p, addr, addr + len);
-        p.mem.lock.release(held);
-        return 0;
-    };
+    const slot = claimRetiring(&p.mem, addr, addr + len).?; // one was free, under the lock
     vmm.unmapUserRangeLater(&later, p.root, addr, addr + len);
     p.pages -|= later.freed;
     // The lock goes; interrupts stay off until the flush is done and the
@@ -1446,6 +1478,7 @@ pub fn munmap(p: *Process, addr: u64, length: u64) u64 {
     // keeps others waiting for the slot (`waitRetired`).
     p.mem.lock.drop();
     later.finish(); // every CPU flushed, then the pages and tables freed (rule 1)
+    kept.release(); // and only then the devices' memory (rule 4)
     @atomicStore(bool, &slot.busy, false, .release);
     cpu.restoreInterrupts(held.flags);
     return 0;
