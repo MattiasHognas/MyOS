@@ -1206,6 +1206,8 @@ To add one:
   or crashes on some of what its `mkfs.erofs` writes); `fsck.erofs`
   refusing an image `mkerofs` made is a failure everywhere, but for its
   crash on blocks smaller than a page.
+- **CI stops a test that runs past 5 minutes** (`--test-timeout 5m`):
+  it names the test, and the other tests still run.
 - **A passing run is cached.** If nothing changed, `zig build test-host`
   does not run the tests again and prints no stderr. A rerun after a
   real failure does run them again. A rerun after a pass does not, so it

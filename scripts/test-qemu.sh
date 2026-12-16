@@ -1746,9 +1746,13 @@ boot_scenario() {
             gl_options
             echo "$gl_venus" >"$d/venus"
             echo "$gl_why" >"$d/venus-why"
+            # With Venus, its packages are in the main install (@VPKGS@), and
+            # @V@ lines are kept.
             local venus_lines="/^@V@/d"
+            local venus_pkgs=""
             ((gl_venus)) && venus_lines="s/^@V@//"
-            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "$venus_lines" tests/shell/session-desktop-virgl.txt >"$d/session.txt"
+            ((gl_venus)) && venus_pkgs=" mesa-vulkan-drivers libvulkan1 vulkan-tools"
+            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "$venus_lines" -e "s/@VPKGS@/$venus_pkgs/" tests/shell/session-desktop-virgl.txt >"$d/session.txt"
             screen_qmp_port=$(usb_find_port) || screen_qmp_port=49784
             screen_dir="$d"
             scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
