@@ -194,9 +194,8 @@ snapshot archive does. Its boots:
    by the kernel's DHCP once joined (as `wpa_cli status` says it) and a
    TCP echo to the AP from bash, and a wrong passphrase failing at the
    4-way handshake (each access point set up before `wpa_supplicant`
-   starts; left out, with a SKIP line, only with the archive pinned
-   before it had `wpasupplicant`, and any other archive short of a
-   package of its list fails the scenario); `su` and `sudo` with a password typed on a
+   starts; an archive short of a package of its list fails the
+   scenario); `su` and `sudo` with a password typed on a
    pseudo-terminal; D-Bus's own `test-dbus-daemon` and
    `test-uid-permissions`; GLib's watch of a child through a pidfd;
    `sshd` started and asked for its key by `ssh-keyscan` (its host keys
