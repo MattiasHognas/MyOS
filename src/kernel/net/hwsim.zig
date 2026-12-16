@@ -53,8 +53,49 @@ var waiting: io.Queue = .{};
 var hearing: std.atomic.Value(u8) = .init(0xFF);
 var started = false;
 
-/// Frames sent, heard, and lost for want of room or memory.
-pub var stats: struct { sent: u64 = 0, heard: u64 = 0, lost: u64 = 0 } = .{};
+/// Frames sent (in all, and by each radio), heard, not heard (the other
+/// radio not listening, or on another channel), and lost for want of
+/// room or memory.
+pub var stats: struct { sent: u64 = 0, heard: u64 = 0, lost: u64 = 0, from: [2]u64 = .{ 0, 0 }, unheard: u64 = 0 } = .{};
+
+/// The last frames the air carried other than beacons, for a failing
+/// test to tell: the frame's number on the air, which radio sent it, its
+/// frame control, its first address's last octet, its length, the
+/// channel, and whether the other radio heard it.
+pub const Carried = struct { n: u64 = 0, from: u1 = 0, fc: [2]u8 = .{ 0, 0 }, a1: u8 = 0, len: u16 = 0, freq: u32 = 0, heard: bool = false };
+pub const RECENT = 48;
+pub var recent: [RECENT]Carried = @splat(.{});
+/// Frames put in `recent` so far.
+var noted: u64 = 0;
+
+fn noteCarried(f: *const Frame, was_heard: bool) void {
+    const n = stats.heard + stats.unheard;
+    if (f.bytes.len >= 1 and f.bytes[0] == 0x80) return; // a beacon
+    recent[noted % RECENT] = .{
+        .n = n,
+        .from = f.from,
+        .fc = if (f.bytes.len >= 2) f.bytes[0..2].* else .{ 0, 0 },
+        .a1 = if (f.bytes.len >= 10) f.bytes[9] else 0,
+        .len = @intCast(@min(f.bytes.len, 0xFFFF)),
+        .freq = f.freq,
+        .heard = was_heard,
+    };
+    noted += 1;
+}
+
+/// The frames of `recent`, oldest first, into `buf` as text.
+pub fn recentText(buf: []u8) []const u8 {
+    const held = lock.acquire();
+    defer lock.release(held);
+    var at: usize = 0;
+    var n = noted -| RECENT;
+    while (n < noted) : (n += 1) {
+        const c = recent[n % RECENT];
+        const line = std.fmt.bufPrint(buf[at..], "    #{d} from {d} fc {x:0>2}{x:0>2}{s} to ..:{x:0>2} len {d} {d} MHz {s}\n", .{ c.n, c.from, c.fc[0], c.fc[1], if (c.fc[1] & 0x40 != 0) " protected" else "", c.a1, c.len, c.freq, if (c.heard) "heard" else "not heard" }) catch break;
+        at += line.len;
+    }
+    return buf[0..at];
+}
 
 /// Radio `idx` (0 or 1) hears through `rx`, with `ctx`. The air's
 /// thread is started with the first. False without memory for it.
@@ -101,6 +142,13 @@ pub fn channel(idx: u1) u32 {
     return @atomicLoad(u32, &radios[idx].freq, .acquire);
 }
 
+/// What radio `idx` hears with now (its listener's context), if anything.
+pub fn listener(idx: u1) ?*anyopaque {
+    const held = lock.acquire();
+    defer lock.release(held);
+    return if (radios[idx].rx != null) radios[idx].ctx else null;
+}
+
 /// Send `frame` from radio `idx` on its channel. False if it was lost
 /// (no room, no memory).
 pub fn send(idx: u1, frame: []const u8) bool {
@@ -122,6 +170,7 @@ pub fn send(idx: u1, frame: []const u8) bool {
     tail = f;
     queued += 1;
     stats.sent += 1;
+    stats.from[idx] += 1;
     _ = waiting.endAll(0);
     return true;
 }
@@ -150,8 +199,13 @@ fn air() void {
             to = radios[1 - @as(u2, f.from)];
             if (to.rx != null and to.freq == f.freq) {
                 hearing.store(1 - @as(u8, f.from), .release);
+                noteCarried(f, true);
                 stats.heard += 1;
-            } else to.rx = null;
+            } else {
+                noteCarried(f, false);
+                to.rx = null;
+                stats.unheard += 1;
+            }
         }
         if (to.rx) |rx| rx(to.ctx, f.bytes, f.freq, SIGNAL_DBM);
         hearing.store(0xFF, .release);

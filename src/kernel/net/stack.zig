@@ -1,16 +1,22 @@
-//! The network stack's kernel half: one device (`netdev.zig`), one IPv4
-//! address, and what comes in handled on the device's thread.
+//! The network stack's kernel half: the card (`netdev.zig`) and the
+//! interfaces beside it (`links.zig`), each with one IPv4 address of its
+//! own (`Iface`, the card's `card`), and what comes in handled on the
+//! thread that took it.
 //!
-//! The address is asked for with DHCP (`configure`, and the lease kept
+//! The card's address is asked for with DHCP (`configure`, and the lease kept
 //! with `maintainLease`), or set by hand (`setAddress`); until then there
-//! is none (0), and only the loopback addresses work. ARP requests for
+//! is none (0), and only the loopback addresses work. Every interface
+//! beside the card that has a link and wants DHCP (a Wi-Fi station's)
+//! has its address asked for and kept the same way, by a thread of its
+//! own (`linkKeeper`), its lease in its slot (`Dhcp`). ARP requests for
 //! the address are answered and every ARP reply for it is kept
 //! (`packet.ArpCache`); ICMP echo requests are answered; an IPv4
 //! datagram is sent to its next hop (on the subnet, or the gateway) once
 //! ARP has said where that is; a TCP connection looks at its next hop
 //! again before its segments go (`route`), without waiting, so it follows
 //! new ARP answers and a changed gateway. UDP datagrams go to whoever has taken
-//! their port (`udpBind`, the DHCP client's) or to sockets. `ping` is
+//! their port (`udpBind`), to the DHCP exchange of the interface they
+//! came on (`dhcpIn`), or to sockets. `ping` is
 //! the kernel's own use, and the tests'. While the card's link is down
 //! nothing goes to it, and when it comes back TCP sends again at once and
 //! the lease is renewed (`linkChanged`).
@@ -53,12 +59,28 @@
 //! A connection's segments are written in a buffer of the CPU's own
 //! (`NetCpu.frame`), the stack's in `out` (a frame on the stack of
 //! whatever was interrupted would take 1.5 KiB of it).
+//!
+//! Beside the card, the interfaces of `links.zig` (a Wi-Fi station's
+//! `wlan0`) carry IPv4 once DHCP gives one an address or a program does
+//! through route netlink (`changeOther`, as `ip address add` does). Every interface is
+//! an `Iface` alike, the card's the first: its address, netmask, its own
+//! default route with a metric, and an ARP cache of its own; only the
+//! way its frames go out differs (`sendOn`). A datagram goes out on the interface its
+//! route names (`routeTo`: the longest prefix of the subnets, then the
+//! default route of the lowest metric, the card's first), from that
+//! interface's address. What such an interface sends waits in a queue of
+//! frames (`TxRing`) and is handed to its driver by a thread of the
+//! stack's, with no lock held: its driver takes a mutex of its own, which
+//! no spinlock may be held across. While no interface beside the card has
+//! an address, everything goes the way it went with the card alone.
 
 const std = @import("std");
 
 const packet = @import("packet.zig");
 const netdev = @import("netdev.zig");
+const links = @import("links.zig");
 const SpinLock = @import("../sync/spinlock.zig").SpinLock;
+const Mutex = @import("../sync/mutex.zig").Mutex;
 const io = @import("../io.zig");
 const timer = @import("../timer.zig");
 const clock = @import("../clock.zig");
@@ -71,19 +93,8 @@ const acpi = @import("../../firmware/acpi.zig");
 
 pub const Ip = packet.Ip;
 
-/// The machine's address on the card's network, its netmask and the
-/// gateway: none (0) until DHCP or `setAddress` gives them.
-pub var address: Ip = 0;
-pub var netmask: Ip = 0;
-pub var gateway: Ip = 0;
-/// The name server DHCP named (0: none); for `/etc/resolv.conf`.
-pub var dns: Ip = 0;
-/// Seconds the address is ours, as DHCP said (0: not from DHCP).
-pub var lease_seconds: u32 = 0;
-
 var lock: SpinLock = .{ .rank = .net_stack };
 var device: ?*const netdev.Device = null;
-var arp: packet.ArpCache = .{};
 /// Threads waiting for an ARP reply or an echo reply.
 var waiters: io.Queue = .{};
 /// (Longer than a frame: TCP writes a segment's data after room for its
@@ -126,6 +137,7 @@ var fragments: packet.reassembly.Table = .{ .slots = &reassembly_slots, .max_byt
 /// Take `dev` as the stack's device: what it receives comes here, and so
 /// does what its link does.
 pub fn init(dev: *const netdev.Device) void {
+    card.mac = dev.mac;
     device = dev;
     carrier.store(dev.link_up(), .release);
     netdev.receiver = receive;
@@ -153,7 +165,7 @@ pub fn linkIsUp() bool {
 /// not when its backed-off timer says (up to two minutes later; Linux
 /// waits for it): what was lost while the cable was out is all that TCP
 /// resends, and it goes at once. And a lease DHCP gave is renewed at once
-/// (`lease_verify`), as DHCP clients do when a link comes back (`dhcpcd`,
+/// (`Dhcp.verify`), as DHCP clients do when a link comes back (`dhcpcd`,
 /// `systemd-networkd`; RFC 4436): the cable may be in another network
 /// now, whose server says no.
 pub fn linkChanged(_: *const netdev.Device, up: bool) void {
@@ -164,19 +176,22 @@ pub fn linkChanged(_: *const netdev.Device, up: bool) void {
         if (carrier.load(.acquire) == up) return;
         carrier.store(up, .release);
         if (!up) {
-            arp = .{};
-        } else if (lease != null) {
-            lease_verify = true;
-            _ = lease_waiters.endAll(0);
+            card.arp = .{};
         } else {
-            // No lease to renew: whoever keeps asking for one asks now
-            // (`keepAddress`), not when its wait is over.
-            link_came = true;
-            _ = lease_waiters.endAll(0);
+            linkCameLocked(0);
         }
         _ = waiters.endAll(0); // (those waiting for ARP or an echo look again)
     }
     if (up) tcpLinkUp(nowMs());
+}
+
+/// The link of the interface in slot `ifc` came up: a lease DHCP gave is
+/// renewed now; with none, whoever keeps asking for one asks now
+/// (`keepAddressOn`), not when its wait is over. With the lock held.
+fn linkCameLocked(ifc: u8) void {
+    const d = &dhcps[ifc];
+    if (d.lease != null) d.verify = true else d.link_came = true;
+    _ = d.waiters.endAll(0);
 }
 
 /// The link came back: each connection that waits to send something again
@@ -220,35 +235,60 @@ fn tcpLinkUp(now: u64) void {
 pub fn start() void {
     for (0..@min(@max(acpi.cpu_count, 1), percpu.MAX_CPUS)) |i| _ = makeNetCpu(i);
     tcpInit();
+    links.ip_receiver = receiveOn;
+    links.ip_listener = otherLinkChanged;
+    links.down_listener = otherGoingDown;
 }
 
 /// A frame came in on `dev` (in its interrupt). Everything but TCP is
 /// handled with the stack's lock held; a TCP segment is taken in after
 /// it is let go (`tcpIn`), with its connection's.
-pub fn receive(dev: *const netdev.Device, frame: []const u8) void {
+pub fn receive(_: *const netdev.Device, frame: []const u8) void {
     var whole: ?[]u8 = null;
     const segment = blk: {
         const held = lock.acquire();
         defer unlock(held);
-        break :blk receiveLocked(dev, frame, &whole);
+        break :blk receiveLocked(card, frame, &whole);
     };
     if (segment) |s| tcpIn(s.p, s.from);
     if (whole) |w| giveBytes(w);
 }
 
-/// A TCP segment that came from the card, to be taken in.
-const Arrived = struct { p: packet.Ipv4, from: packet.Mac };
+/// A frame came in on the interface beside the card numbered `ifindex`
+/// (`links.deliver`, from its driver's thread, no spinlock held). Taken
+/// in as the card's are, if the interface has an address; else it is
+/// not the stack's (the packet sockets have it).
+pub fn receiveOn(ifindex: u32, frame: []const u8) void {
+    if (@atomicLoad(usize, &others_used, .acquire) == 0) return;
+    var whole: ?[]u8 = null;
+    const segment = blk: {
+        const held = lock.acquire();
+        defer unlock(held);
+        const ifc = otherByIndex(ifindex) orelse break :blk null;
+        break :blk receiveLocked(ifaceAt(ifc).?, frame, &whole);
+    };
+    if (segment) |s| tcpIn(s.p, s.from);
+    if (whole) |w| giveBytes(w);
+}
 
-/// `receive` with the stack's lock held: a TCP segment that is ours is
-/// given back, to be taken in without it. Its bytes are the frame's; one
-/// that came in fragments is copied into `whole.*` first (from the heap,
-/// the caller frees it), as the table it was put together in is the
-/// lock's.
-fn receiveLocked(dev: *const netdev.Device, frame: []const u8, whole: *?[]u8) ?Arrived {
+/// Where a frame came from or goes to on the wire: a hardware address on
+/// an interface (`ifc`: its slot in `ifaces`, 0 the card's).
+pub const Hw = struct { mac: packet.Mac, ifc: u8 = 0 };
+
+/// A TCP segment that came from the wire, to be taken in.
+const Arrived = struct { p: packet.Ipv4, from: Hw };
+
+/// `receive` with the stack's lock held, for what came on the interface
+/// `f`: a TCP segment that is ours is given back, to be taken in without
+/// it. Its bytes are the frame's; one that came in fragments is copied
+/// into `whole.*` first (from the heap, the caller frees it), as the
+/// table it was put together in is the lock's.
+fn receiveLocked(f: *Iface, frame: []const u8, whole: *?[]u8) ?Arrived {
     count(&stats.received);
     const eth = packet.parseEthernet(frame) orelse return dropped();
+    const from: Hw = .{ .mac = eth.src, .ifc = f.slot() };
     switch (eth.ethertype) {
-        packet.ETHERTYPE_ARP => arpIn(dev, packet.parseArp(eth.payload) orelse return dropped()),
+        packet.ETHERTYPE_ARP => arpIn(f, packet.parseArp(eth.payload) orelse return dropped()),
         packet.ETHERTYPE_IPV4 => {
             const piece = packet.parseIpv4(eth.payload) orelse return dropped();
             // Nothing from the wire is for the loopback addresses (RFC 1122).
@@ -256,18 +296,18 @@ fn receiveLocked(dev: *const netdev.Device, frame: []const u8, whole: *?[]u8) ?A
             // To us, or to everyone; and while there is no address yet
             // (DHCP is asking for one), whatever the card took in: the
             // server may answer to the address it is about to give.
-            const ours = piece.dst == address and address != 0;
-            if (!ours and address != 0 and !isBroadcast(piece.dst)) return dropped();
+            const ours = piece.dst == f.address and f.address != 0;
+            if (!ours and f.address != 0 and !f.isBroadcast(piece.dst)) return dropped();
             // Whoever sends to us is where it says it is: no ARP needed
             // to answer.
-            if (ours and sameSubnet(piece.src)) arp.insert(piece.src, eth.src);
+            if (ours and f.onSubnet(piece.src)) f.arp.insert(piece.src, eth.src);
             // A fragment waits for the rest; the last one to come brings
             // the datagram, handled as if it had come whole.
             var p = packet.reassemble(&fragments, nowMs(), piece) orelse return null;
             if (piece.isFragment()) count(&stats.reassembled);
             switch (p.proto) {
-                packet.PROTO_ICMP => if (ours) icmpIn(p, eth.src) else drop(),
-                packet.PROTO_UDP => udpIn(p, eth.src, eth.dst[0] & 1 != 0),
+                packet.PROTO_ICMP => if (ours) icmpIn(p, from) else drop(),
+                packet.PROTO_UDP => udpIn(p, from, eth.dst[0] & 1 != 0),
                 packet.PROTO_TCP => {
                     if (!ours) return dropped();
                     if (piece.isFragment()) {
@@ -275,7 +315,7 @@ fn receiveLocked(dev: *const netdev.Device, frame: []const u8, whole: *?[]u8) ?A
                         whole.* = copy;
                         p.payload = copy;
                     }
-                    return .{ .p = p, .from = eth.src };
+                    return .{ .p = p, .from = from };
                 },
                 else => drop(),
             }
@@ -361,7 +401,22 @@ pub fn isLoopback(a: Ip) bool {
 
 /// Whether what is sent to `a` comes back here.
 fn isLocal(a: Ip) bool {
-    return isLoopback(a) or (address != 0 and a == address);
+    if (isLoopback(a)) return true;
+    if (a == 0) return false;
+    for (&ifaces) |*f| if (f.ifindex != 0 and f.address == a) return true;
+    return false;
+}
+
+/// Whether `a` is one of this machine's addresses: a loopback one, or an
+/// interface's (what a socket may be bound to).
+pub fn isOurs(a: Ip) bool {
+    return isLocal(a);
+}
+
+/// The address a datagram to `dst`, one of ours, goes from: 127.0.0.1 to
+/// the loopback addresses, else `dst` itself.
+fn localSource(dst: Ip) Ip {
+    return if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else dst;
 }
 
 /// Queue the IPv4 datagram `datagram` for ourselves, in the running CPU's
@@ -531,27 +586,345 @@ fn drop() void {
 }
 
 fn sameSubnet(a: Ip) bool {
-    return a & netmask == address & netmask;
+    return a & card.netmask == card.address & card.netmask;
 }
 
 /// Where a datagram to `dst` goes first: `dst` itself on the subnet,
 /// else the gateway. Null when there is no way: no address, or no
 /// gateway for what is not on the subnet (Linux's `ENETUNREACH`).
 fn nextHop(dst: Ip) ?Ip {
-    if (address == 0) return null;
+    if (card.address == 0) return null;
     if (sameSubnet(dst)) return dst;
-    return if (gateway != 0) gateway else null;
+    return if (card.gateway != 0) card.gateway else null;
 }
 
 /// Everyone on this network: the limited broadcast, or the subnet's.
 fn isBroadcast(a: Ip) bool {
-    return a == packet.IP_BROADCAST or (address != 0 and a == (address | ~netmask));
+    return a == packet.IP_BROADCAST or (card.address != 0 and a == (card.address | ~card.netmask));
 }
 
-/// A UDP datagram came, from the card at `from` (null: from ourselves);
+/// `isBroadcast`, or the broadcast of another interface.
+fn isAnyBroadcast(a: Ip) bool {
+    if (isBroadcast(a)) return true;
+    if (@atomicLoad(usize, &others_used, .acquire) == 0) return false;
+    for (ifaces[1..]) |*o| if (o.ifindex != 0 and o.address != 0 and a == (o.address | ~o.netmask)) return true;
+    return false;
+}
+
+// The interfaces.
+
+/// The most interfaces the stack carries: the card and as many as
+/// `links.zig` has.
+pub const MAX_IFACES = 1 + links.MAX;
+
+/// A network interface the stack carries IPv4 on: the card (slot 0,
+/// `card`) or one of `links.zig`'s (a Wi-Fi station's), each with its
+/// number, its hardware address, its address and netmask (0: none, set by
+/// DHCP or a program), its default route's gateway (0: none) with that
+/// route's metric, and an ARP cache of its own. A slot other than the
+/// card's whose `ifindex` is 0 is free. How its frames go out is its
+/// device's (`sendOn`): the card's straight to its driver, the others'
+/// through the queue the stack's thread hands to theirs.
+pub const Iface = struct {
+    ifindex: u32 = 0,
+    mac: packet.Mac = @splat(0),
+    address: Ip = 0,
+    netmask: Ip = 0,
+    gateway: Ip = 0,
+    metric: u32 = 0,
+    arp: packet.ArpCache = .{},
+    /// Beside the card: whether its link is up (the card's is `carrier`).
+    carrier: bool = false,
+
+    fn onSubnet(f: *const Iface, a: Ip) bool {
+        return a & f.netmask == f.address & f.netmask;
+    }
+
+    fn isBroadcast(f: *const Iface, a: Ip) bool {
+        return a == packet.IP_BROADCAST or (f.address != 0 and a == (f.address | ~f.netmask));
+    }
+
+    /// Its slot, as a `Hw.ifc`.
+    fn slot(f: *const Iface) u8 {
+        return @intCast(f - &ifaces[0]);
+    }
+};
+
+var ifaces: [MAX_IFACES]Iface = blk: {
+    var all: [MAX_IFACES]Iface = @splat(.{});
+    all[0].ifindex = CARD_IFINDEX;
+    break :blk all;
+};
+/// The card's interface (`eth0`): its address and netmask, the default
+/// route, its ARP cache. Written with the stack's lock held.
+pub const card: *Iface = &ifaces[0];
+/// How many interfaces beside the card are used: while none are, nothing
+/// looks at them.
+var others_used: usize = 0;
+
+/// The slot (a `Hw.ifc`) of the interface beside the card numbered
+/// `ifindex`. With the lock held.
+fn otherByIndex(ifindex: u32) ?u8 {
+    if (ifindex == 0) return null;
+    // (Not one whose interface is gone, its keeper still ending.)
+    for (ifaces[1..], 1..) |*o, i| if (o.ifindex == ifindex and !dhcps[i].stop) return @intCast(i);
+    return null;
+}
+
+/// The interface in slot `ifc`; null if it is not there (no card, or a
+/// free slot). With the lock held.
+fn ifaceAt(ifc: u8) ?*Iface {
+    if (ifc == 0) return if (device != null) card else null;
+    const f = &ifaces[ifc];
+    return if (f.ifindex != 0) f else null;
+}
+
+/// Where a datagram to `dst` goes first, and through which interface.
+const Hop = struct { ifc: u8, hop: Ip };
+
+/// The route to `dst` (not one of ours), as Linux's main table finds it:
+/// the subnet of the longest prefix that holds it; else the default
+/// route of the lowest metric (the card's, whose metric is 0, first).
+/// Null when there is none (`ENETUNREACH`). With the lock held.
+fn routeTo(dst: Ip) ?Hop {
+    var best: ?Hop = null;
+    var best_len: i32 = -1;
+    for (&ifaces, 0..) |*f, i| {
+        if (f.ifindex == 0 or f.address == 0 or !f.onSubnet(dst)) continue;
+        const len: i32 = @popCount(f.netmask);
+        if (len > best_len) {
+            best = .{ .ifc = @intCast(i), .hop = dst };
+            best_len = len;
+        }
+    }
+    if (best) |b| return b;
+    var metric: u64 = std.math.maxInt(u64);
+    for (&ifaces, 0..) |*f, i| {
+        if (f.ifindex == 0 or f.address == 0 or f.gateway == 0 or f.metric >= metric) continue;
+        best = .{ .ifc = @intCast(i), .hop = f.gateway };
+        metric = f.metric;
+    }
+    return best;
+}
+
+/// Send `frame` (an Ethernet frame) through the interface `f`: to the
+/// card's driver, or into the queue of what the others send.
+fn sendOn(f: *const Iface, frame: []const u8) void {
+    if (f == card) return sendFrame(device orelse return drop(), frame);
+    txQueue(@atomicLoad(u32, &f.ifindex, .monotonic), frame);
+}
+
+/// What the interfaces beside the card send, waiting for the thread that
+/// hands it to their drivers (`txWorker`): their drivers take a mutex,
+/// and what sends here holds a spinlock. Its lock (rank `condition`) is
+/// taken inside the stack's and a connection's. Made with the first such
+/// interface given an address, never freed (50 KiB; Linux's queue of a
+/// card holds 1000 frames).
+const TX_SLOTS = 32;
+const TX_FRAME = 1514;
+const TxRing = struct {
+    lock: SpinLock = .{},
+    waiting: io.Queue = .{},
+    head: usize = 0,
+    count: usize = 0,
+    ifindex: [TX_SLOTS]u32 = @splat(0),
+    lens: [TX_SLOTS]u16 = @splat(0),
+    frames: [TX_SLOTS][TX_FRAME]u8 = undefined,
+    /// The frame the thread is handing over (its own, out of the lock),
+    /// and whether it is.
+    sending: [TX_FRAME]u8 = undefined,
+    busy: bool = false,
+};
+var tx_ring: ?*TxRing = null;
+
+/// Queue `frame` for the interface numbered `ifindex`; dropped if the
+/// queue is full, as a card's full queue drops.
+fn txQueue(ifindex: u32, frame: []const u8) void {
+    const r = @atomicLoad(?*TxRing, &tx_ring, .acquire) orelse return drop();
+    if (ifindex == 0 or frame.len > TX_FRAME) return drop();
+    const held = r.lock.acquire();
+    defer r.lock.release(held);
+    if (r.count == TX_SLOTS) return drop();
+    const slot = (r.head + r.count) % TX_SLOTS;
+    @memcpy(r.frames[slot][0..frame.len], frame);
+    r.lens[slot] = @intCast(frame.len);
+    r.ifindex[slot] = ifindex;
+    r.count += 1;
+    _ = r.waiting.endAll(0);
+}
+
+/// The thread that hands the queued frames to their interfaces' drivers
+/// (`links.send`), with no lock held.
+fn txWorker() void {
+    const r = tx_ring.?;
+    while (true) {
+        const ifindex, const len = blk: {
+            const held = r.lock.acquire();
+            defer r.lock.release(held);
+            r.busy = false;
+            while (r.count == 0) _ = io.waitKillable(&r.waiting, &r.lock);
+            const slot = r.head;
+            const n = r.lens[slot];
+            @memcpy(r.sending[0..n], r.frames[slot][0..n]);
+            r.head = (r.head + 1) % TX_SLOTS;
+            r.count -= 1;
+            r.busy = true;
+            break :blk .{ r.ifindex[slot], n };
+        };
+        links.send(ifindex, r.sending[0..len]) catch {
+            drop();
+            continue;
+        };
+        count(&stats.sent);
+    }
+}
+
+/// Wait up to `ms` for the queue to be handed over to the drivers (a
+/// lease given back before its interface goes down). From a thread, no
+/// lock held.
+fn txFlush(ms: u64) void {
+    const r = @atomicLoad(?*TxRing, &tx_ring, .acquire) orelse return;
+    var waited: u64 = 0;
+    while (waited < ms) : (waited += 1) {
+        {
+            const held = r.lock.acquire();
+            defer r.lock.release(held);
+            if (r.count == 0 and !r.busy) return;
+        }
+        timer.sleepMs(1);
+    }
+}
+
+/// Make the queue and its thread, once; false without memory. From a
+/// thread, no lock held.
+fn txStart() bool {
+    if (@atomicLoad(?*TxRing, &tx_ring, .acquire) != null) return true;
+    tx_start_lock.lock();
+    defer tx_start_lock.unlock();
+    if (tx_ring != null) return true;
+    const r = heap.allocator.create(TxRing) catch return false;
+    r.* = .{};
+    @atomicStore(?*TxRing, &tx_ring, r, .release);
+    _ = thread.spawn(txWorker, null) catch {
+        @atomicStore(?*TxRing, &tx_ring, null, .release);
+        heap.allocator.destroy(r);
+        return false;
+    };
+    return true;
+}
+var tx_start_lock: Mutex = .{};
+
+/// What a program set on an interface beside the card (route netlink):
+/// its address (0: none) with its netmask, and its default route.
+pub const OtherConfig = struct {
+    ifindex: u32 = 0,
+    address: Ip = 0,
+    netmask: Ip = 0,
+    gateway: Ip = 0,
+    metric: u32 = 0,
+
+    fn of(o: *const Iface) OtherConfig {
+        return .{ .ifindex = o.ifindex, .address = o.address, .netmask = o.netmask, .gateway = o.gateway, .metric = o.metric };
+    }
+
+    fn same(a: OtherConfig, b: OtherConfig) bool {
+        return a.address == b.address and a.netmask == b.netmask and a.gateway == b.gateway and a.metric == b.metric;
+    }
+};
+
+/// Set what the interface numbered `ifindex` (one of `links.zig`'s) has,
+/// if it is still `old` (false: it changed meanwhile, or there is no
+/// such interface, or no room; look again). An address of 0 takes it
+/// off the stack's interfaces, its routes with it (unless the kernel
+/// keeps its address: then its keeper asks for one again). A new
+/// address forgets what ARP knew on it. A new address, or none, is one
+/// set by hand: what DHCP gave is forgotten with its lease, as on the
+/// card (`changeConfig`), and the keeper leaves the interface alone
+/// while it has one.
+pub fn changeOther(ifindex: u32, old: OtherConfig, new: OtherConfig) bool {
+    const l = links.get(ifindex) orelse return false;
+    if (new.address != 0 and !txStart()) return false;
+    // (Route netlink is told from this small frame, not from the larger
+    // one of the change: the deepest path of a route netlink request.)
+    const done = changeOtherLocked(ifindex, l.mac, l.up and l.carrier, old, new);
+    tellChange();
+    return done;
+}
+
+noinline fn changeOtherLocked(ifindex: u32, mac: [6]u8, link_on: bool, old: OtherConfig, new: OtherConfig) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    const now: OtherConfig = if (otherByIndex(ifindex)) |i| OtherConfig.of(&ifaces[i]) else .{ .ifindex = ifindex };
+    if (!now.same(old)) return false;
+    const i: u8 = otherByIndex(ifindex) orelse blk: {
+        if (new.address == 0) return true;
+        for (ifaces[1..], 1..) |*o, n| if (o.ifindex == 0 and dhcps[n].keeper == .none) {
+            o.* = .{ .ifindex = ifindex, .mac = mac, .carrier = link_on };
+            @atomicStore(usize, &others_used, others_used + 1, .release);
+            break :blk @intCast(n);
+        };
+        return false;
+    };
+    const f = &ifaces[i];
+    const d = &dhcps[i];
+    if (new.address != f.address or new.netmask != f.netmask) {
+        if (d.lease != null) dropAddressLocked(i);
+        f.arp = .{};
+    }
+    f.address = new.address;
+    f.netmask = new.netmask;
+    f.gateway = if (new.address != 0) new.gateway else 0;
+    f.metric = if (new.address != 0) new.metric else 0;
+    if (new.address == 0) freeIfUnused(i);
+    // (Its keeper looks at what is there now.)
+    _ = d.waiters.endAll(0);
+    routeChanged();
+    return true;
+}
+
+/// An interface beside the card is gone (`present` false) or its link
+/// changed (`up`: up with its carrier there). Gone, it leaves the stack's
+/// interfaces with its address, its keeper told to end. Its link down,
+/// what ARP knew on it is forgotten, as on the card (`linkChanged`); the
+/// lease stays, renewed when the link comes back (`linkCameLocked`). Up,
+/// a keeper starts for it (`startKeeper`). From `links.zig`, no lock
+/// held.
+fn otherLinkChanged(ifindex: u32, present: bool, up: bool) void {
+    defer if (present and up) startKeeper(ifindex);
+    if (@atomicLoad(usize, &others_used, .acquire) == 0) return;
+    defer tellChange();
+    const held = lock.acquire();
+    defer unlock(held);
+    const i = otherByIndex(ifindex) orelse return;
+    const f = &ifaces[i];
+    const d = &dhcps[i];
+    if (!present) {
+        f.carrier = false;
+        if (d.keeper != .none) {
+            // (Its slot is freed by its keeper, which ends now.)
+            dropAddressLocked(i);
+            @atomicStore(bool, &d.stop, true, .release);
+            _ = d.waiters.endAll(0);
+        } else {
+            f.* = .{};
+            @atomicStore(usize, &others_used, others_used - 1, .release);
+            routeChanged();
+        }
+    } else if (f.carrier != up) {
+        f.carrier = up;
+        if (!up) f.arp = .{} else if (d.keeper != .none) linkCameLocked(i);
+    }
+    _ = waiters.endAll(0);
+}
+
+/// A UDP datagram came, from the wire at `from` (null: from ourselves);
 /// in a frame to everyone on the wire if `link_broadcast`.
-fn udpIn(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
+fn udpIn(p: packet.Ipv4, from: ?Hw, link_broadcast: bool) void {
     const u = packet.parseUdp(p.payload, p.src, p.dst) orelse return drop();
+    // A DHCP server's answer to an exchange of the interface it came on.
+    if (u.dst_port == dhcp.CLIENT_PORT and u.src_port == dhcp.SERVER_PORT) if (from) |hw| {
+        if (dhcpIn(hw.ifc, u.data)) return;
+    };
     for (udp_ports) |slot| {
         const s = slot orelse continue;
         if (s.port == u.dst_port) return s.handler(p.src, u.src_port, u.data);
@@ -559,8 +932,8 @@ fn udpIn(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
     // A socket's: into its queue, if it is bound to where this came to
     // and (once connected) it came from its peer.
     for (&udp_socks) |*sock| {
-        if (!sock.used or sock.echo or sock.port != u.dst_port) continue;
-        if (sock.addr != 0 and sock.addr != p.dst and !isBroadcast(p.dst)) continue;
+        if (!sock.used or sock.echo or sock.raw or sock.port != u.dst_port) continue;
+        if (sock.addr != 0 and sock.addr != p.dst and !isAnyBroadcast(p.dst)) continue;
         if (sock.peer_port != 0 and (sock.peer_addr != p.src or sock.peer_port != u.src_port)) continue;
         sock.push(p.src, u.src_port, p.dst, u.data);
         if (sock.on_change) |f| f(sock.ctx);
@@ -584,10 +957,14 @@ var icmp_errors: packet.TokenBucket = .{ .per_second = ICMP_ERRORS_PER_SECOND, .
 /// (`packet.icmpErrorAllowed`); from the wire only for what came to our
 /// own address, and within the limit. Over loopback there is no limit,
 /// as on Linux. With the lock held.
-fn portUnreachable(p: packet.Ipv4, from: ?packet.Mac, link_broadcast: bool) void {
-    if (!packet.icmpErrorAllowed(p, link_broadcast, if (address != 0) address | ~netmask else 0)) return;
+fn portUnreachable(p: packet.Ipv4, from: ?Hw, link_broadcast: bool) void {
+    // (The interface it came on; over loopback, the card's broadcast is
+    // the one not answered.)
+    const f: *const Iface = if (from) |h| &ifaces[h.ifc] else card;
+    const here = f.address;
+    if (!packet.icmpErrorAllowed(p, link_broadcast, if (here != 0) here | ~f.netmask else 0)) return;
     if (from != null) {
-        if (address == 0 or p.dst != address) return;
+        if (here == 0 or p.dst != here) return;
         if (!icmp_errors.take(nowMs())) return;
     }
     const at = packet.ETH_HEADER + packet.IP_HEADER;
@@ -650,6 +1027,13 @@ pub const Udp = struct {
     /// A socket for ICMP echo (`ping`), not for UDP: its "port" is the
     /// identifier its requests carry, by which their replies find it.
     echo: bool = false,
+    /// A raw socket's, of the protocol `raw_proto`: what it sends is
+    /// given an IP header of that protocol, or has the program's
+    /// (`rawSend`); given a copy of every datagram of that protocol that
+    /// comes to the machine, header first, as on Linux, where nothing is
+    /// delivered to protocol 255 (`IPPROTO_RAW`).
+    raw: bool = false,
+    raw_proto: u8 = 0,
 
     const RECORD = 12;
 
@@ -662,16 +1046,23 @@ pub const Udp = struct {
     }
 
     fn push(self: *Udp, src: Ip, src_port: u16, dst: Ip, data: []const u8) void {
-        if (self.len + RECORD + data.len > self.queue.len) return drop();
+        self.pushParts(src, src_port, dst, data, &.{});
+    }
+
+    /// `push` of a datagram given in two parts (a header and what
+    /// follows it).
+    fn pushParts(self: *Udp, src: Ip, src_port: u16, dst: Ip, data: []const u8, rest: []const u8) void {
+        if (self.len + RECORD + data.len + rest.len > self.queue.len) return drop();
         var record: [RECORD]u8 = undefined;
-        std.mem.writeInt(u16, record[0..2], @intCast(data.len), .little);
+        std.mem.writeInt(u16, record[0..2], @intCast(data.len + rest.len), .little);
         std.mem.writeInt(u32, record[2..6], src, .little);
         std.mem.writeInt(u16, record[6..8], src_port, .little);
         std.mem.writeInt(u32, record[8..12], dst, .little);
         const tail = (self.head + self.len) % self.queue.len;
         self.put(tail, &record);
         self.put(tail + RECORD, data);
-        self.len += RECORD + data.len;
+        self.put(tail + RECORD + data.len, rest);
+        self.len += RECORD + data.len + rest.len;
     }
 
     /// Take the first datagram: as much of it as `buf` holds (the rest is
@@ -746,17 +1137,77 @@ pub fn echoSend(u: *Udp, dst: Ip, seq: u16, data: []const u8) UdpError!void {
     if (data.len > ECHO_MAX) return error.TooLong;
     const icmp_at = packet.ETH_HEADER + packet.IP_HEADER;
     if (isLocal(dst)) {
-        const src = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
         const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, u.port, seq, data);
-        return ipSend(null, src, dst, packet.PROTO_ICMP, len);
+        return ipSend(null, localSource(dst), dst, packet.PROTO_ICMP, len);
     }
-    const dev = device orelse return error.NoDevice;
-    const next = nextHop(dst) orelse return error.NoRoute;
-    if (!carrier.load(.acquire)) return drop(); // (as a datagram: `udpSendFromLocked`)
-    const mac = resolveLocked(dev, next, 1000) orelse return drop(); // (the same)
-    // (After the wait for ARP: `out` is anybody's while the lock is let go.)
+    const r = routeTo(dst) orelse return if (device == null and others_used == 0) error.NoDevice else error.NoRoute;
+    const f = ifaceAt(r.ifc) orelse return error.NoDevice;
+    if (r.ifc == 0 and !carrier.load(.acquire)) return drop(); // (as a datagram: `udpSendFromLocked`)
+    const mac = resolveLocked(f, r.hop, 1000) orelse return drop(); // (the same)
+    // (After the wait for ARP: `out` is anybody's while the lock is let go;
+    // the address is looked at again.)
+    const src = (ifaceAt(r.ifc) orelse return drop()).address;
     const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, u.port, seq, data);
-    return ipSend(mac, address, dst, packet.PROTO_ICMP, len);
+    return ipSend(.{ .mac = mac, .ifc = r.ifc }, src, dst, packet.PROTO_ICMP, len);
+}
+
+/// The most a raw socket's datagram may be: one frame's, as it is never
+/// cut into fragments (Linux says `EMSGSIZE` beyond the route's MTU).
+pub const RAW_MAX = packet.IP_HEADER + packet.FRAGMENT_ROOM;
+
+/// A new endpoint for a raw socket of protocol `proto` (`IPPROTO_RAW`,
+/// 255, or ICMP): it has no port; what comes of ICMP is queued on an
+/// ICMP one (`icmpIn`), nothing on one of 255.
+pub fn rawOpen(proto: u8) UdpError!*Udp {
+    const u = try udpOpen();
+    const held = lock.acquire();
+    defer unlock(held);
+    u.raw = true;
+    u.raw_proto = proto;
+    return u;
+}
+
+/// Send `datagram`, an IPv4 datagram whose header the program wrote
+/// (`IP_HDRINCL`), towards `dst` (what `sendto` named, or `connect`
+/// gave), as Linux's `raw_send_hdrinc`: routed by `dst`, its header as
+/// written but for the total length and checksum, and the source address
+/// and identification where it left them 0 (`packet.fillRawHeader`).
+/// Without `header` (`IP_HDRINCL` off, as an ICMP socket starts)
+/// `datagram` is the payload, and the kernel's header around it says
+/// `proto`. From a thread (ARP may be asked).
+pub fn rawSend(dst: Ip, datagram: []const u8, header: bool, proto: u8) UdpError!void {
+    const len = if (header) datagram.len else packet.IP_HEADER + datagram.len;
+    if (len > RAW_MAX) return error.TooLong;
+    if (header) _ = packet.rawHeaderLen(datagram) orelse return error.BadHeader;
+    const held = lock.acquire();
+    defer unlock(held);
+    const at = packet.ETH_HEADER;
+    const d = out[at..][0..len];
+    if (isLocal(dst)) {
+        rawPut(d, datagram, header, proto, localSource(dst), dst);
+        return loopSend(d);
+    }
+    const r = routeTo(dst) orelse return if (device == null and others_used == 0) error.NoDevice else error.NoRoute;
+    const f = ifaceAt(r.ifc) orelse return error.NoDevice;
+    if (r.ifc == 0 and !carrier.load(.acquire)) return drop(); // (as a datagram: `udpSendFromLocked`)
+    const mac = if (f.isBroadcast(dst)) packet.BROADCAST else resolveLocked(f, r.hop, 1000) orelse return drop();
+    // (After the wait for ARP: `out` is anybody's while the lock is let
+    // go, and the interface is looked at again.)
+    const g = ifaceAt(r.ifc) orelse return drop();
+    rawPut(d, datagram, header, proto, g.address, dst);
+    packet.writeEthernet(&out, mac, g.mac, packet.ETHERTYPE_IPV4);
+    sendOn(g, out[0..@max(at + len, packet.ETH_MIN_FRAME)]);
+}
+
+/// `rawSend`'s datagram into `d`: the program's with what the kernel
+/// fills in, or its payload after the kernel's header.
+fn rawPut(d: []u8, datagram: []const u8, header: bool, proto: u8, src: Ip, dst: Ip) void {
+    if (header) {
+        @memcpy(d, datagram);
+        return packet.fillRawHeader(d, src, nextId());
+    }
+    @memcpy(d[packet.IP_HEADER..], datagram);
+    packet.writeIpv4(d, src, dst, proto, nextId(), datagram.len);
 }
 
 /// Let go of `u`: its waiters are woken and its queue freed.
@@ -837,15 +1288,24 @@ pub const CARD_IFINDEX = 2;
 /// address an answer goes from (`ipi_spec_dst`: `dst`, or for a broadcast
 /// the machine's address).
 pub fn arrivalInfo(dst: Ip) struct { ifindex: u32, spec_dst: Ip } {
+    if (@atomicLoad(usize, &others_used, .acquire) != 0) {
+        const held = lock.acquire();
+        defer unlock(held);
+        for (ifaces[1..]) |*o| {
+            if (o.ifindex == 0 or o.address == 0) continue;
+            if (dst == o.address) return .{ .ifindex = o.ifindex, .spec_dst = dst };
+            if (dst == o.address | ~o.netmask) return .{ .ifindex = o.ifindex, .spec_dst = o.address };
+        }
+    }
     return .{
         .ifindex = if (isLoopback(dst)) LOOPBACK_IFINDEX else CARD_IFINDEX,
-        .spec_dst = if (isBroadcast(dst)) address else dst,
+        .spec_dst = if (isBroadcast(dst)) card.address else dst,
     };
 }
 
 /// Whether there is an interface numbered `ifindex` (`IP_PKTINFO`).
 pub fn hasInterface(ifindex: u32) bool {
-    return ifindex == LOOPBACK_IFINDEX or (ifindex == CARD_IFINDEX and device != null);
+    return ifindex == LOOPBACK_IFINDEX or (ifindex == CARD_IFINDEX and device != null) or (ifindex > CARD_IFINDEX and links.get(ifindex) != null);
 }
 
 /// The next datagram that came for `u`, without waiting; null if none.
@@ -919,6 +1379,9 @@ pub const UdpError = error{
     /// A source address that cannot be used for that destination
     /// (`IP_PKTINFO`).
     BadSource,
+    /// A raw socket's datagram whose header is shorter than one or
+    /// longer than the datagram.
+    BadHeader,
 };
 
 /// Have `handler` take the datagrams that come for `port`.
@@ -966,14 +1429,18 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     if (data.len > UDP_MAX) return error.TooLong;
     // To ourselves: through the loopback queue, card or no card.
     if (isLocal(dst)) {
-        const src = if (chosen != 0) chosen else if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address;
+        const src = if (chosen != 0) chosen else localSource(dst);
         if (data.len > LOOP_MAX - packet.IP_HEADER - packet.UDP_HEADER) return loopSendUdp(src, dst, src_port, dst_port, data);
         const len = packet.writeUdp(out[udp_at..], src, dst, src_port, dst_port, data);
         return ipSend(null, src, dst, packet.PROTO_UDP, len);
     }
     // (A loopback address never goes on the wire: Linux says `EINVAL`.)
     if (chosen != 0 and isLoopback(chosen)) return error.BadSource;
-    const dev = device orelse return error.NoDevice;
+    // Through an interface beside the card, if the route says so.
+    if (@atomicLoad(usize, &others_used, .acquire) != 0 and !isBroadcast(dst)) {
+        if (routeTo(dst)) |r| if (r.ifc != 0) return udpSendOther(r, dst, src_port, dst_port, data);
+    }
+    if (device == null) return error.NoDevice;
     const next = if (isBroadcast(dst)) dst else nextHop(dst) orelse return error.NoRoute;
     // The link is down: the datagram is lost on the way and reported sent,
     // as Linux reports it (its card's queue drops it), without a wait for
@@ -986,12 +1453,28 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     // neighbour that is slow: one asked for just after the address was
     // set, on a machine whose host had stopped it for a second, made a
     // datagram beyond the gateway "unreachable".
-    const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(dev, next, 1000) orelse return drop();
+    const mac = if (isBroadcast(dst)) packet.BROADCAST else resolveLocked(card, next, 1000) orelse return drop();
     // (The address now: ARP's wait let the lock go.)
-    const src = address;
+    udpOut(card, .{ .mac = mac }, card.address, dst, src_port, dst_port, data);
+}
+
+/// `udpSendFromLocked` through the interface beside the card the route
+/// `r` names, from its address.
+fn udpSendOther(r: Hop, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) UdpError!void {
+    const f = ifaceAt(r.ifc) orelse return error.NoRoute;
+    const mac = if (f.isBroadcast(dst)) packet.BROADCAST else resolveLocked(f, r.hop, 1000) orelse return drop();
+    // (Looked at again: ARP's wait let the lock go.)
+    const g = ifaceAt(r.ifc) orelse return drop();
+    udpOut(g, .{ .mac = mac, .ifc = r.ifc }, g.address, dst, src_port, dst_port, data);
+}
+
+/// A UDP datagram from `src` to `dst` on the wire, to `to` through `f`:
+/// in one frame, or in fragments. With the lock held.
+fn udpOut(f: *Iface, to: Hw, src: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []const u8) void {
+    const udp_at = packet.ETH_HEADER + packet.IP_HEADER;
     if (packet.UDP_HEADER + data.len <= packet.FRAGMENT_ROOM) {
         const len = packet.writeUdp(out[udp_at..], src, dst, src_port, dst_port, data);
-        return ipSend(mac, src, dst, packet.PROTO_UDP, len);
+        return ipSend(to, src, dst, packet.PROTO_UDP, len);
     }
     // Longer than a frame: in fragments of 1480 bytes, one frame each,
     // all with one identification. (If the card's queue is full on the
@@ -1002,8 +1485,8 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
     var pieces: packet.Fragments = .{ .len = packet.UDP_HEADER + data.len };
     while (pieces.next()) |piece| {
         const len = packet.writeFragment(out[packet.ETH_HEADER..], src, dst, packet.PROTO_UDP, id, piece, &header, data);
-        packet.writeEthernet(&out, mac, dev.mac, packet.ETHERTYPE_IPV4);
-        sendFrame(dev, out[0..@max(packet.ETH_HEADER + len, packet.ETH_MIN_FRAME)]);
+        packet.writeEthernet(&out, to.mac, f.mac, packet.ETHERTYPE_IPV4);
+        sendOn(f, out[0..@max(packet.ETH_HEADER + len, packet.ETH_MIN_FRAME)]);
     }
 }
 
@@ -1011,33 +1494,111 @@ fn udpSendFromLocked(chosen: Ip, dst: Ip, src_port: u16, dst_port: u16, data: []
 
 const dhcp = packet.dhcp;
 
-/// The exchange going on (`configure`): its number, and the server's last
-/// answer in it.
-var dhcp_xid: u32 = 0;
-var dhcp_reply: ?dhcp.Reply = null;
+/// The metric of the default route a lease gives an interface beside the
+/// card (the card's is 0): NetworkManager's for Wi-Fi, so the card wins
+/// where both have one.
+pub const LINK_DHCP_METRIC: u32 = 600;
 
-fn dhcpIn(_: Ip, src_port: u16, data: []const u8) void {
-    if (src_port != dhcp.SERVER_PORT or dhcp_deaf) return;
-    const dev = device orelse return;
-    dhcp_reply = dhcp.parseReply(data, dhcp_xid, dev.mac) orelse return;
-    _ = waiters.endAll(0);
+/// What DHCP keeps for one interface, the card's (`card_dhcp`) or one
+/// beside it, in the slot of its `Iface` (`dhcps`, kept apart so that an
+/// `Iface` made anew leaves it be). With the stack's lock held.
+pub const Dhcp = struct {
+    /// The exchange going on (`configureOn`, `leaseStep`): its number (0:
+    /// none), and the server's last answer in it.
+    xid: u32 = 0,
+    reply: ?dhcp.Reply = null,
+    /// The lease the address came with (null: none, or the address was
+    /// not from DHCP), and when to ask again for it if the last ask got
+    /// no answer.
+    lease: ?dhcp.Lease = null,
+    retry_ms: u64 = 0,
+    /// The link came back: the lease is renewed now, whatever its phase;
+    /// with no answer it stays as it was.
+    verify: bool = false,
+    /// The link came up while there was no lease: whoever keeps asking
+    /// for one asks now (`keepAddressOn`), not when its wait is over.
+    link_came: bool = false,
+    /// The name server the lease named (0: none), and its seconds (0: not
+    /// from DHCP).
+    dns: Ip = 0,
+    lease_seconds: u32 = 0,
+    /// Whoever keeps the lease, woken when the link comes back, when a
+    /// program sets or takes the address, and when the interface goes.
+    waiters: io.Queue = .{},
+    /// An interface beside the card: whether a keeper of the stack's
+    /// (`linkKeeper`) has it, and whether it is to stop (the interface
+    /// is gone). While one has it, the interface's slot stays its own.
+    keeper: enum { none, starting, running } = .none,
+    stop: bool = false,
+};
+
+var dhcps: [MAX_IFACES]Dhcp = @splat(.{});
+/// The card's.
+pub const card_dhcp: *Dhcp = &dhcps[0];
+
+/// Whether the interfaces beside the card that may have DHCP
+/// (`links.Link.dhcp`, a Wi-Fi station's) have their address asked for
+/// and kept by the kernel once their link is up, each by a thread of its
+/// own (`linkKeeper`). Set at boot (`main.zig`); the test kernel leaves it
+/// to the cases and scenarios that want it.
+pub var dhcp_on_links: bool = false;
+
+/// The keepers of the interfaces beside the card that are running.
+var keepers: std.atomic.Value(usize) = .init(0);
+
+/// How many keepers of interfaces beside the card are running (tests).
+pub fn keepersRunning() usize {
+    return keepers.load(.acquire);
 }
 
-/// Send `message` to the DHCP server at `to` (the broadcast address:
-/// every server) and wait for an answer of kind `want`, sending again
-/// each second, for `ms` in all. With the lock held; released while
-/// waiting.
-fn dhcpExchange(to: Ip, message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
+/// A DHCP answer that came on the interface in slot `ifc`, with the lock
+/// held: taken (true) if that interface is in an exchange and it is the
+/// answer to it; else the sockets may have it.
+fn dhcpIn(ifc: u8, data: []const u8) bool {
+    const d = &dhcps[ifc];
+    if (d.xid == 0) return false;
+    if (dhcp_deaf) return true;
+    d.reply = dhcp.parseReply(data, d.xid, ifaces[ifc].mac) orelse return false;
+    _ = waiters.endAll(0);
+    return true;
+}
+
+/// Whether the link of the interface in slot `ifc` is up. With the lock
+/// held.
+fn linkUpAt(ifc: u8) bool {
+    return if (ifc == 0) carrier.load(.acquire) else ifaces[ifc].carrier;
+}
+
+/// Send a DHCP message from the interface in slot `ifc` to `to` (the
+/// broadcast address: every server on its link), from its address (none
+/// while it asks). Lost while its link is down, or if the server's
+/// hardware address is not found. With the lock held; ARP may let it go.
+fn dhcpSend(ifc: u8, to: Ip, message: []const u8) void {
+    if (!linkUpAt(ifc)) return drop();
+    const f = &ifaces[ifc];
+    const mac = if (to == packet.IP_BROADCAST) packet.BROADCAST else blk: {
+        const hop = if (f.address != 0 and f.onSubnet(to)) to else if (f.gateway != 0) f.gateway else return drop();
+        break :blk resolveLocked(f, hop, 1000) orelse return drop();
+    };
+    udpOut(f, .{ .mac = mac, .ifc = ifc }, f.address, to, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message);
+}
+
+/// Send `message` to the DHCP server at `to` from the interface in slot
+/// `ifc` and wait for an answer of kind `want`, sending again each
+/// second, for `ms` in all (less if the interface goes). With the lock
+/// held; released while waiting.
+fn dhcpExchange(ifc: u8, to: Ip, message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Reply {
+    const d = &dhcps[ifc];
     const until = clock.nanos() + ms * std.time.ns_per_ms;
     var again: u64 = 0;
-    dhcp_reply = null;
-    while (clock.nanos() < until) {
-        if (dhcp_reply) |r| {
+    d.reply = null;
+    while (clock.nanos() < until and !d.stop) {
+        if (d.reply) |r| {
             if (r.kind == want or r.kind == .nak) return r;
-            dhcp_reply = null; // an answer to an earlier message
+            d.reply = null; // an answer to an earlier message
         }
         if (clock.nanos() >= again) {
-            udpSendLocked(to, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message) catch return null;
+            dhcpSend(ifc, to, message);
             again = clock.nanos() + std.time.ns_per_s;
         }
         _ = io.waitTimeoutKillable(&waiters, &lock, timer.msToTicks(20));
@@ -1046,19 +1607,10 @@ fn dhcpExchange(to: Ip, message: []const u8, want: dhcp.Kind, ms: u64) ?dhcp.Rep
 }
 
 /// A number for an exchange nobody else on the wire is likely to use.
-fn newXid(dev: *const netdev.Device) u32 {
-    return @truncate(clock.nanos() ^ std.mem.readInt(u32, dev.mac[2..6], .big));
+fn newXid(mac: packet.Mac) u32 {
+    return @truncate(clock.nanos() ^ std.mem.readInt(u32, mac[2..6], .big));
 }
 
-/// The lease the address came with (null: none, or the address was not
-/// from DHCP), and when to ask again for it if the last ask got no answer.
-pub var lease: ?dhcp.Lease = null;
-var lease_retry_ms: u64 = 0;
-/// The link came back (`linkChanged`): the lease is renewed now, whatever
-/// its phase; with no answer it stays as it was.
-pub var lease_verify: bool = false;
-/// Whoever keeps the lease (`leaseWait`), woken when the link comes back.
-var lease_waiters: io.Queue = .{};
 /// The least time between two asks while renewing (RFC 2131 4.4.5: 60
 /// seconds); tests shorten it.
 pub var lease_min_retry_ms: u64 = 60_000;
@@ -1066,19 +1618,24 @@ pub var lease_min_retry_ms: u64 = 60_000;
 /// (QEMU's server cannot be stopped).
 pub var dhcp_deaf: bool = false;
 
-/// Take what an ACK said: the address and what goes with it, and the
-/// lease's times from `now_ms`. With the lock held.
-fn takeLease(r: dhcp.Reply, now_ms: u64) void {
-    if (address != r.address) arp = .{}; // another network, maybe: nothing known of it yet
-    address = r.address;
+/// Take what an ACK said for the interface in slot `ifc`: the address and
+/// what goes with it (its default route, of the card's metric or
+/// `LINK_DHCP_METRIC`), and the lease's times from `now_ms`. With the
+/// lock held.
+fn takeLease(ifc: u8, r: dhcp.Reply, now_ms: u64) void {
+    const f = &ifaces[ifc];
+    const d = &dhcps[ifc];
+    if (f.address != r.address) f.arp = .{}; // another network, maybe: nothing known of it yet
+    f.address = r.address;
     // A server that names no netmask: the address's old class would be
     // the rule; a /24 is what such servers mean in practice.
-    netmask = if (r.netmask != 0) r.netmask else packet.ip(255, 255, 255, 0);
-    gateway = r.router;
-    dns = r.dns;
-    lease_seconds = r.lease;
-    lease = dhcp.Lease.fromReply(r, now_ms);
-    lease_retry_ms = 0;
+    f.netmask = if (r.netmask != 0) r.netmask else packet.ip(255, 255, 255, 0);
+    f.gateway = r.router;
+    f.metric = if (ifc == 0) 0 else LINK_DHCP_METRIC;
+    d.dns = r.dns;
+    d.lease_seconds = r.lease;
+    d.lease = dhcp.Lease.fromReply(r, now_ms);
+    d.retry_ms = 0;
     routeChanged(); // (a renewal may name another gateway)
 }
 
@@ -1091,11 +1648,12 @@ pub fn setAddress(addr: Ip, mask: Ip, gw: Ip) void {
     defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
-    dropAddressLocked();
-    address = addr;
-    netmask = mask;
-    gateway = gw;
+    dropAddressLocked(0);
+    card.address = addr;
+    card.netmask = mask;
+    card.gateway = gw;
     routeChanged();
+    _ = card_dhcp.waiters.endAll(0);
 }
 
 /// What a program is told of the network (route netlink, `netlink.zig`):
@@ -1107,6 +1665,11 @@ pub const Config = struct {
     gateway: Ip = 0,
     /// Seconds left of the DHCP lease (null: none, set by hand).
     lease_left_s: ?u32 = null,
+    /// The interfaces beside the card with an address, in the slots they
+    /// have (one with `ifindex` 0: none).
+    others: [MAX_IFACES - 1]OtherConfig = @splat(.{}),
+    // (What is left of their leases is asked apart, `otherLeaseLeft`:
+    // every copy of this on the way to route netlink is on the stack.)
 };
 
 /// Who is told when the card's link, the address, the netmask or the
@@ -1138,26 +1701,46 @@ fn tellChange() void {
         const held = told_lock.acquire();
         defer told_lock.release(held);
         const same_card = if (told.card) |a| (if (now.card) |b| a.link_up == b.link_up and std.mem.eql(u8, &a.mac, &b.mac) else false) else now.card == null;
-        if (same_card and told.address == now.address and told.netmask == now.netmask and told.gateway == now.gateway) return;
+        if (same_card and told.address == now.address and told.netmask == now.netmask and told.gateway == now.gateway and std.meta.eql(told.others, now.others)) return;
         before = told;
         told = now;
     }
     hook(before, now);
 }
 
+/// Seconds left of the lease `l` at `now` (null: it never ends).
+fn leaseLeft(l: dhcp.Lease, now: u64) ?u32 {
+    const never = std.math.maxInt(u64);
+    return if (l.end_ms == never) null else @intCast(@min((l.end_ms -| now) / 1000, std.math.maxInt(u32) - 1));
+}
+
 /// The network as it is now: the card, the address, mask and gateway,
-/// and what is left of the DHCP lease (what route netlink answers from).
+/// and what is left of the card's DHCP lease (what route netlink answers
+/// from).
 pub fn config() Config {
     // (The card's link is asked before the lock: a driver's question.)
-    const card: @FieldType(Config, "card") = if (device) |d| .{ .mac = d.mac, .link_up = d.link_up() } else null;
+    const card_info: @FieldType(Config, "card") = if (device) |d| .{ .mac = d.mac, .link_up = d.link_up() } else null;
     const held = lock.acquire();
     defer unlock(held);
-    var c: Config = .{ .card = card, .address = address, .netmask = netmask, .gateway = gateway };
-    if (lease) |l| {
-        const never = std.math.maxInt(u64);
-        c.lease_left_s = if (l.end_ms == never) null else @intCast(@min((l.end_ms -| nowMs()) / 1000, std.math.maxInt(u32) - 1));
+    const now = nowMs();
+    var c: Config = .{ .card = card_info, .address = card.address, .netmask = card.netmask, .gateway = card.gateway };
+    for (ifaces[1..], &c.others) |*f, *o| {
+        // (A slot whose keeper is still asking has no address: not told.)
+        o.* = if (f.ifindex != 0 and f.address != 0) OtherConfig.of(f) else .{};
     }
+    if (card_dhcp.lease) |l| c.lease_left_s = leaseLeft(l, now);
     return c;
+}
+
+/// Seconds left of the DHCP lease of the interface `ifindex` beside the
+/// card (null: none, its address set by hand or not there).
+pub fn otherLeaseLeft(ifindex: u32) ?u32 {
+    const held = lock.acquire();
+    defer unlock(held);
+    const i = otherByIndex(ifindex) orelse return null;
+    if (ifaces[i].address == 0) return null;
+    const l = dhcps[i].lease orelse return null;
+    return leaseLeft(l, nowMs());
 }
 
 /// Set the address, netmask and gateway a program asked for, if they are
@@ -1169,12 +1752,15 @@ pub fn changeConfig(old: Config, addr: Ip, mask: Ip, gw: Ip) bool {
     defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
-    if (address != old.address or netmask != old.netmask or gateway != old.gateway) return false;
-    if (addr != address or mask != netmask) dropAddressLocked();
-    address = addr;
-    netmask = mask;
-    gateway = gw;
+    if (card.address != old.address or card.netmask != old.netmask or card.gateway != old.gateway) return false;
+    if (addr != card.address or mask != card.netmask) dropAddressLocked(0);
+    card.address = addr;
+    card.netmask = mask;
+    card.gateway = gw;
     routeChanged();
+    // (Its keeper looks at what is there now: an address by hand is left
+    // alone, none is asked for.)
+    _ = card_dhcp.waiters.endAll(0);
     return true;
 }
 
@@ -1183,58 +1769,70 @@ pub fn clearAddress() void {
     defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
-    dropAddressLocked();
+    dropAddressLocked(0);
 }
 
-/// No address any more (a lease run out or refused, one given back).
-/// With the lock held.
-fn dropAddressLocked() void {
-    address = 0;
-    netmask = 0;
-    gateway = 0;
-    dns = 0;
-    lease_seconds = 0;
-    lease = null;
-    lease_verify = false;
-    arp = .{};
+/// No address any more on the interface in slot `ifc` (a lease run out
+/// or refused, one given back, one set by hand instead). With the lock
+/// held.
+fn dropAddressLocked(ifc: u8) void {
+    const f = &ifaces[ifc];
+    const d = &dhcps[ifc];
+    f.address = 0;
+    f.netmask = 0;
+    f.gateway = 0;
+    if (ifc != 0) f.metric = 0;
+    d.dns = 0;
+    d.lease_seconds = 0;
+    d.lease = null;
+    d.verify = false;
+    f.arp = .{};
     routeChanged();
 }
 
-/// Ask for an address with DHCP and take what a server gives: the
-/// address, its netmask, the gateway, the name server. Up to `ms` for
-/// each of the two exchanges (DISCOVER and OFFER, REQUEST and ACK). False
-/// if no server gave one: then everything is as it was. From a thread.
-///
-/// While it asks there is no address (the datagrams are from 0.0.0.0, as
-/// the protocol wants), so nothing else can be sent or answered.
+/// Ask for the card's address with DHCP (`configureOn`).
 pub fn configure(ms: u64) bool {
+    return configureOn(0, ms);
+}
+
+/// Ask for an address for the interface in slot `ifc` with DHCP and take
+/// what a server gives: the address, its netmask, the gateway, the name
+/// server. Up to `ms` for each of the two exchanges (DISCOVER and OFFER,
+/// REQUEST and ACK). False if no server gave one: then everything is as
+/// it was. From a thread.
+///
+/// While it asks the interface has no address (the datagrams are from
+/// 0.0.0.0, as the protocol wants), so nothing else can be sent or
+/// answered through it.
+fn configureOn(ifc: u8, ms: u64) bool {
     defer tellChange();
-    udpBind(dhcp.CLIENT_PORT, dhcpIn) catch return false;
-    defer udpUnbind(dhcp.CLIENT_PORT);
     const held = lock.acquire();
     defer unlock(held);
-    const dev = device orelse return false;
-    const before = .{ address, netmask, gateway };
-    address = 0;
-    dhcp_xid = newXid(dev);
-    defer dhcp_xid = 0;
+    const f = ifaceAt(ifc) orelse return false;
+    const d = &dhcps[ifc];
+    if (d.stop) return false;
+    const before = .{ f.address, f.netmask, f.gateway };
+    f.address = 0;
+    d.xid = newXid(f.mac);
+    defer d.xid = 0;
     var message: [dhcp.MIN_LEN]u8 = undefined;
     const got: ?dhcp.Reply = blk: {
-        var len = dhcp.writeDiscover(&message, dhcp_xid, dev.mac);
-        const offer = dhcpExchange(packet.IP_BROADCAST, message[0..len], .offer, ms) orelse break :blk null;
+        var len = dhcp.writeDiscover(&message, d.xid, f.mac);
+        const offer = dhcpExchange(ifc, packet.IP_BROADCAST, message[0..len], .offer, ms) orelse break :blk null;
         if (offer.kind != .offer or offer.address == 0) break :blk null;
-        len = dhcp.writeRequest(&message, dhcp_xid, dev.mac, offer.address, offer.server);
-        const ack = dhcpExchange(packet.IP_BROADCAST, message[0..len], .ack, ms) orelse break :blk null;
+        len = dhcp.writeRequest(&message, d.xid, f.mac, offer.address, offer.server);
+        const ack = dhcpExchange(ifc, packet.IP_BROADCAST, message[0..len], .ack, ms) orelse break :blk null;
         if (ack.kind != .ack or ack.address != offer.address) break :blk null;
         break :blk ack;
     };
     const r = got orelse {
-        address, netmask, gateway = before;
+        // (Unless a program set one meanwhile: then that one stays.)
+        if (f.address == 0) f.address, f.netmask, f.gateway = before;
         routeChanged();
         return false;
     };
-    arp = .{}; // another network, maybe: nothing known of it yet
-    takeLease(r, nowMs());
+    f.arp = .{}; // another network, maybe: nothing known of it yet
+    takeLease(ifc, r, nowMs());
     return true;
 }
 
@@ -1255,97 +1853,111 @@ pub const LeaseEvent = enum {
     expired,
 };
 
-/// Keep the lease (RFC 2131 4.4.5): from T1 a REQUEST to the server that
-/// gave it, from T2 to everyone, each waiting up to `ms` for the answer
-/// and sent again later if none came (`dhcp.Lease.nextAt`); at the end
-/// of the lease the address is given up and asked for again
-/// (`configure`). While it asks, the address stays: everything else goes
-/// on. One step, for whatever is due now; from a thread (it waits).
+/// Keep the card's lease (`maintainLeaseOn`).
 pub fn maintainLease(ms: u64) LeaseEvent {
+    return maintainLeaseOn(0, ms);
+}
+
+/// Keep the lease of the interface in slot `ifc` (RFC 2131 4.4.5): from
+/// T1 a REQUEST to the server that gave it, from T2 to everyone, each
+/// waiting up to `ms` for the answer and sent again later if none came
+/// (`dhcp.Lease.nextAt`); at the end of the lease the address is given
+/// up and asked for again (`configureOn`). While it asks, the address
+/// stays: everything else goes on. One step, for whatever is due now;
+/// from a thread (it waits).
+fn maintainLeaseOn(ifc: u8, ms: u64) LeaseEvent {
     defer tellChange();
-    const event = leaseStep(ms);
-    if (event == .refused or event == .expired) _ = configure(ms);
+    const event = leaseStep(ifc, ms);
+    if (event == .refused or event == .expired) _ = configureOn(ifc, ms);
     return event;
 }
 
-fn leaseStep(ms: u64) LeaseEvent {
-    udpBind(dhcp.CLIENT_PORT, dhcpIn) catch return .nothing;
-    defer udpUnbind(dhcp.CLIENT_PORT);
+fn leaseStep(ifc: u8, ms: u64) LeaseEvent {
     const held = lock.acquire();
     defer unlock(held);
-    const dev = device orelse return .nothing;
-    const l = lease orelse return .nothing;
+    const f = ifaceAt(ifc) orelse return .nothing;
+    const d = &dhcps[ifc];
+    const l = d.lease orelse return .nothing;
     const now = nowMs();
     // The link came back: renewed now, from the server that gave it.
-    const verify = lease_verify;
-    lease_verify = false;
+    const verify = d.verify;
+    d.verify = false;
     const phase = l.phase(now);
     const to = switch (phase) {
         .bound => if (verify) l.server else return .nothing,
         .expired => {
-            dropAddressLocked();
+            dropAddressLocked(ifc);
             return .expired;
         },
         .renewing => l.server,
         .rebinding => packet.IP_BROADCAST,
     };
-    if (now < lease_retry_ms and !verify) return .nothing;
-    dhcp_xid = newXid(dev);
-    defer dhcp_xid = 0;
+    if (now < d.retry_ms and !verify) return .nothing;
+    d.xid = newXid(f.mac);
+    defer d.xid = 0;
     var message: [dhcp.MIN_LEN]u8 = undefined;
-    const len = dhcp.writeRenew(&message, dhcp_xid, dev.mac, l.address);
-    const r = dhcpExchange(to, message[0..len], .ack, ms) orelse {
+    const len = dhcp.writeRenew(&message, d.xid, f.mac, l.address);
+    const r = dhcpExchange(ifc, to, message[0..len], .ack, ms) orelse {
         // Not yet due: the lease goes on as it was, renewed at T1.
         if (phase == .bound) return .no_answer;
         // Counted from when it asked, in the phase it asked in: at T2 the
         // next ask goes to everyone at once.
-        lease_retry_ms = l.nextAt(now, lease_min_retry_ms);
+        if (d.lease != null) d.retry_ms = l.nextAt(now, lease_min_retry_ms);
         return .no_answer;
     };
+    // (A program set an address meanwhile: the lease is no longer its.)
+    if (d.lease == null) return .nothing;
     if (r.kind != .ack or r.address != l.address) {
-        dropAddressLocked();
+        dropAddressLocked(ifc);
         return .refused;
     }
     // (A server that does not name itself again is still the one.)
     var given = r;
     if (given.server == 0) given.server = l.server;
-    takeLease(given, nowMs());
+    takeLease(ifc, given, nowMs());
     return .renewed;
 }
 
-/// When `maintainLease` has something to do next (milliseconds of
-/// `clock.nanos`); null if there is no lease to keep.
+/// When `maintainLease` has something to do next for the card
+/// (`leaseNextMsOn`).
 pub fn leaseNextMs() ?u64 {
+    return leaseNextMsOn(0);
+}
+
+/// When `maintainLeaseOn` has something to do next for the interface in
+/// slot `ifc` (milliseconds of `clock.nanos`); null if there is no lease
+/// to keep.
+fn leaseNextMsOn(ifc: u8) ?u64 {
     const held = lock.acquire();
     defer unlock(held);
-    const l = lease orelse return null;
-    if (lease_verify) return nowMs();
+    const d = &dhcps[ifc];
+    const l = d.lease orelse return null;
+    if (d.verify) return nowMs();
     return switch (l.phase(nowMs())) {
         .bound => l.t1_ms,
-        .renewing, .rebinding => @max(lease_retry_ms, l.t1_ms),
+        .renewing, .rebinding => @max(d.retry_ms, l.t1_ms),
         .expired => nowMs(),
     };
 }
 
-/// Wait up to `ms` for the lease's next step, or less if the link comes
-/// back meanwhile (`linkChanged`). For the thread that keeps the lease.
-pub fn leaseWait(ms: u64) void {
+/// Wait up to `ms` for the lease's next step on the interface in slot
+/// `ifc`, or less if the link comes back meanwhile (`linkChanged`), a
+/// program changes the address, or the interface goes. For the thread
+/// that keeps the lease.
+fn leaseWait(ifc: u8, ms: u64) void {
     const held = lock.acquire();
     defer unlock(held);
-    if (lease_verify) return;
-    _ = io.waitTimeoutKillable(&lease_waiters, &lock, timer.msToTicks(ms));
+    const d = &dhcps[ifc];
+    if (d.verify or d.stop) return;
+    _ = io.waitTimeoutKillable(&d.waiters, &lock, timer.msToTicks(ms));
 }
-
-/// The link came up while there was no lease (`linkChanged`): the one who
-/// keeps asking for an address asks now. With the lock held.
-var link_came: bool = false;
 
 /// The first wait before DHCP is asked again when no server answered; it
 /// doubles with each ask that goes unanswered, to sixteen times
 /// (`discoverWaitMs`). Tests shorten it.
 pub var discover_wait_ms: u64 = 4000;
-/// How long `keepAddress` waits for a link that is down before it looks
-/// again (the tests make it short).
+/// How long `keepAddressOn` waits for a link that is down before it
+/// looks again (the tests make it short).
 pub var link_wait_ms: u64 = 60_000;
 
 /// How long to wait before asking DHCP again from scratch, after `tries`
@@ -1356,13 +1968,14 @@ pub fn discoverWaitMs(tries: u32) u64 {
     return discover_wait_ms << @intCast(@min(tries, 4));
 }
 
-/// The thread that keeps the address: how many asks in a row went
+/// The thread that keeps an address: how many asks in a row went
 /// unanswered.
 pub const Keeper = struct { unanswered: u32 = 0 };
 
 /// What `keepAddress` did.
 pub const Kept = union(enum) {
-    /// It waited: for the lease's next step, or to ask again.
+    /// It waited: for the lease's next step, for the link, or to ask
+    /// again.
     waited,
     /// A step of the lease (`maintainLease`).
     lease: LeaseEvent,
@@ -1370,64 +1983,75 @@ pub const Kept = union(enum) {
     address,
     /// DHCP was asked from scratch and nobody answered.
     no_answer,
-    /// There is no card: nothing to keep, ever.
+    /// There is no such interface (no card; one beside it gone): nothing
+    /// to keep, ever.
     no_card,
 };
 
-/// One step of keeping the network address, for the thread that does
-/// (the boot's, `main.zig`): the lease's next step when there is one
-/// (`maintainLease`, waiting for it first); with none, DHCP asked from
-/// scratch (`configure`), and again and again for as long as nobody
-/// answers, 4 s after the first and then at twice the time up to 64 s,
-/// at once when the link comes up. (It used to ask once: a lease that ran
-/// out with no server there, or a boot before the cable was in, left the
-/// machine without an address until it was started again.) An address
-/// set by hand (`setAddress`, route netlink) is left alone: nothing is
-/// asked while there is one without a lease. Each call waits `ms` at most
-/// for a server's answer. From a thread.
+/// One step of keeping the card's address (`keepAddressOn`), for the
+/// thread that does (the boot's, `main.zig`).
 pub fn keepAddress(k: *Keeper, ms: u64) Kept {
-    if (leaseNextMs()) |next| {
+    return keepAddressOn(0, k, ms);
+}
+
+/// One step of keeping the address of the interface in slot `ifc`, for
+/// the thread that does: the lease's next step when there is one
+/// (`maintainLeaseOn`, waiting for it first); with none, DHCP asked from
+/// scratch (`configureOn`), and again and again for as long as nobody
+/// answers, 4 s after the first and then at twice the time up to 64 s,
+/// at once when the link comes up. With the link down nothing is asked:
+/// the link is waited for. An address set by hand (`setAddress`, route
+/// netlink) is left alone: nothing is asked while there is one without a
+/// lease. Each call waits `ms` at most for a server's answer. From a
+/// thread.
+fn keepAddressOn(ifc: u8, k: *Keeper, ms: u64) Kept {
+    const d = &dhcps[ifc];
+    if (@atomicLoad(bool, &d.stop, .acquire)) return .no_card;
+    if (leaseNextMsOn(ifc)) |next| {
         k.unanswered = 0;
         const now = nowMs();
         if (next > now) {
-            leaseWait(@min(next - now, 60_000));
+            leaseWait(ifc, @min(next - now, 60_000));
             return .waited;
         }
-        const event = maintainLease(ms);
+        const event = maintainLeaseOn(ifc, ms);
         // (Run out or refused: asked again already, once.)
-        if ((event == .expired or event == .refused) and !hasLease()) k.unanswered = 1;
+        if ((event == .expired or event == .refused) and !hasLease(ifc)) k.unanswered = 1;
         return .{ .lease = event };
     }
     const State = enum { no_card, by_hand, down, none };
     const state: State = blk: {
         const held = lock.acquire();
         defer unlock(held);
-        if (device == null) break :blk .no_card;
-        const s: State = if (address != 0) .by_hand else .none;
+        const f = ifaceAt(ifc) orelse break :blk .no_card;
+        if (d.stop) break :blk .no_card;
+        const s: State = if (f.address != 0) .by_hand else .none;
         // With the link down nothing is asked: an ask would go nowhere,
         // and its answer be waited for in vain while the link comes up
         // (a card whose driver is a process attaches after the boot has
-        // started asking). The link coming up ends the wait.
-        if (s == .none and !carrier.load(.acquire) and !link_came) {
-            _ = io.waitTimeoutKillable(&lease_waiters, &lock, timer.msToTicks(link_wait_ms));
-            if (!link_came) break :blk .down;
+        // started asking; a Wi-Fi station is joined later). The link
+        // coming up ends the wait.
+        if (s == .none and !linkUpAt(ifc) and !d.link_came) {
+            _ = io.waitTimeoutKillable(&d.waiters, &lock, timer.msToTicks(link_wait_ms));
+            if (!d.link_came) break :blk .down;
             k.unanswered = 0;
-            link_came = false;
-            break :blk if (address != 0) .by_hand else .none;
+            d.link_came = false;
+            break :blk if (f.address != 0) .by_hand else .none;
         }
         // Not at once after an ask that went unanswered, and not at all
         // while an address is there by hand (looked at again now and
-        // then); the link coming up ends the wait.
+        // then, and when a program changes it); the link coming up ends
+        // the wait.
         const wait = if (s == .by_hand) discoverWaitMs(4) else if (k.unanswered != 0) discoverWaitMs(k.unanswered - 1) else 0;
-        if (wait != 0 and !link_came) {
-            _ = io.waitTimeoutKillable(&lease_waiters, &lock, timer.msToTicks(wait));
-            if (link_came) k.unanswered = 0;
-            link_came = false;
+        if (wait != 0 and !d.link_came) {
+            _ = io.waitTimeoutKillable(&d.waiters, &lock, timer.msToTicks(wait));
+            if (d.link_came) k.unanswered = 0;
+            d.link_came = false;
             // The wait before an ask is over: it goes now, unless there
             // is an address meanwhile (then that is looked at next).
-            break :blk if (s == .by_hand or address != 0) .by_hand else .none;
+            break :blk if (s == .by_hand or f.address != 0 or d.stop) .by_hand else .none;
         }
-        link_came = false;
+        d.link_came = false;
         break :blk s;
     };
     switch (state) {
@@ -1435,7 +2059,7 @@ pub fn keepAddress(k: *Keeper, ms: u64) Kept {
         .by_hand, .down => return .waited,
         .none => {},
     }
-    if (configure(ms)) {
+    if (configureOn(ifc, ms)) {
         k.unanswered = 0;
         return .address;
     }
@@ -1443,69 +2067,213 @@ pub fn keepAddress(k: *Keeper, ms: u64) Kept {
     return .no_answer;
 }
 
-fn hasLease() bool {
+fn hasLease(ifc: u8) bool {
     const held = lock.acquire();
     defer unlock(held);
-    return lease != null;
+    return dhcps[ifc].lease != null;
 }
 
-/// For tests: the lease runs from now with these times (ms from now), as
-/// if the server had given a short one.
+/// For tests: the card's lease runs from now with these times (ms from
+/// now), as if the server had given a short one.
 pub fn leaseShorten(t1_ms: u64, t2_ms: u64, end_ms: u64) void {
     const held = lock.acquire();
     defer unlock(held);
     const now = nowMs();
-    if (lease) |*l| {
+    if (card_dhcp.lease) |*l| {
         l.start_ms = now;
         l.t1_ms = now + t1_ms;
         l.t2_ms = now + t2_ms;
         l.end_ms = now + end_ms;
     }
-    lease_retry_ms = 0;
+    card_dhcp.retry_ms = 0;
 }
 
-/// Give the address back to the server that gave it (DHCPRELEASE, RFC
-/// 2131 4.4.6) and have none. False if there was no lease to give back.
-/// From a thread (the server's hardware address may have to be asked).
+/// Give the card's address back (`releaseOn`).
 pub fn release() bool {
+    return releaseOn(0);
+}
+
+/// Give the address of the interface in slot `ifc` back to the server
+/// that gave it (DHCPRELEASE, RFC 2131 4.4.6) and have none. False if
+/// there was no lease to give back. From a thread (the server's hardware
+/// address may have to be asked).
+fn releaseOn(ifc: u8) bool {
     defer tellChange();
     const held = lock.acquire();
     defer unlock(held);
-    const dev = device orelse return false;
-    const l = lease orelse return false;
+    const f = ifaceAt(ifc) orelse return false;
+    const l = dhcps[ifc].lease orelse return false;
     var message: [dhcp.MIN_LEN]u8 = undefined;
-    const len = dhcp.writeRelease(&message, newXid(dev), dev.mac, l.address, l.server);
+    const len = dhcp.writeRelease(&message, newXid(f.mac), f.mac, l.address, l.server);
     // (Nothing is answered; if it cannot be sent, the lease runs out.)
-    udpSendLocked(l.server, dhcp.CLIENT_PORT, dhcp.SERVER_PORT, message[0..len]) catch {};
-    dropAddressLocked();
+    dhcpSend(ifc, l.server, message[0..len]);
+    dropAddressLocked(ifc);
     return true;
 }
 
-fn arpIn(dev: *const netdev.Device, a: packet.Arp) void {
+// The keepers of the interfaces beside the card.
+
+/// The link of the interface beside the card numbered `ifindex` came up:
+/// a keeper of its own asks for its address and keeps it
+/// (`linkKeeper`), if it may have DHCP (`links.Link.dhcp`), the
+/// interfaces beside the card have it (`dhcp_on_links`) and none has it
+/// yet. Its slot is made if it has none. No lock held.
+fn startKeeper(ifindex: u32) void {
+    if (!@atomicLoad(bool, &dhcp_on_links, .acquire)) return;
+    const l = links.get(ifindex) orelse return;
+    if (!l.dhcp or !l.up or !l.carrier) return;
+    if (!txStart()) return;
+    const slot: u8 = blk_slot: {
+        const held = lock.acquire();
+        defer unlock(held);
+        const i = otherByIndex(ifindex) orelse blk: {
+            for (ifaces[1..], 1..) |*o, n| if (o.ifindex == 0 and dhcps[n].keeper == .none) {
+                o.* = .{ .ifindex = ifindex, .mac = l.mac, .carrier = true };
+                @atomicStore(usize, &others_used, others_used + 1, .release);
+                break :blk @as(u8, @intCast(n));
+            };
+            return;
+        };
+        if (dhcps[i].keeper != .none) return;
+        dhcps[i] = .{ .keeper = .starting };
+        break :blk_slot i;
+    };
+    _ = keepers.fetchAdd(1, .acq_rel);
+    _ = thread.spawn(linkKeeper, null) catch {
+        _ = keepers.fetchSub(1, .acq_rel);
+        const held = lock.acquire();
+        defer unlock(held);
+        dhcps[slot] = .{};
+        freeIfUnused(slot);
+    };
+}
+
+/// The slot `i` beside the card has no address and no keeper: it is free
+/// again. With the lock held.
+fn freeIfUnused(i: u8) void {
+    if (ifaces[i].address != 0 or dhcps[i].keeper != .none) return;
+    ifaces[i] = .{};
+    @atomicStore(usize, &others_used, others_used - 1, .release);
+    routeChanged();
+}
+
+/// The thread that keeps the address of an interface beside the card,
+/// as `main.zig`'s keeps the card's (`keepAddressOn`), one for each such
+/// interface: an exchange waits seconds for its server, and one
+/// interface's must not hold up another's renewal. It takes the slot
+/// `startKeeper` made it, and ends when its interface goes, its slot
+/// then freed.
+fn linkKeeper() void {
+    const log = std.log.scoped(.net);
+    const claimed: ?u8 = blk: {
+        const held = lock.acquire();
+        defer unlock(held);
+        for (dhcps[1..], 1..) |*d, i| if (d.keeper == .starting) {
+            d.keeper = .running;
+            break :blk @intCast(i);
+        };
+        break :blk null;
+    };
+    const ifc = claimed orelse {
+        _ = keepers.fetchSub(1, .acq_rel);
+        thread.exit();
+    };
+    var k: Keeper = .{};
+    var said_none = false;
+    while (true) {
+        switch (keepAddressOn(ifc, &k, 4000)) {
+            .waited => {},
+            .address => {
+                var line: [112]u8 = undefined;
+                log.info("interface {d}: {s} (from DHCP)", .{ ifaces[ifc].ifindex, describeOn(ifc, &line) });
+                said_none = false;
+            },
+            .no_answer => {
+                if (!said_none) log.info("interface {d}: no DHCP server answered; asking again now and then", .{ifaces[ifc].ifindex});
+                said_none = true;
+            },
+            .lease => {},
+            .no_card => break,
+        }
+    }
+    {
+        const held = lock.acquire();
+        defer unlock(held);
+        dropAddressLocked(ifc);
+        dhcps[ifc] = .{};
+        freeIfUnused(ifc);
+    }
+    tellChange();
+    _ = keepers.fetchSub(1, .acq_rel);
+    thread.exit();
+}
+
+/// A program brings the interface beside the card numbered `ifindex`
+/// down (`links.setUp`), its link still there: the lease its keeper
+/// holds is given back first (DHCPRELEASE), as `dhclient -r` does, and
+/// the frame let go before the link is (`txFlush`).
+fn otherGoingDown(ifindex: u32) void {
+    if (@atomicLoad(usize, &others_used, .acquire) == 0) return;
+    const ifc = blk: {
+        const held = lock.acquire();
+        defer unlock(held);
+        const i = otherByIndex(ifindex) orelse return;
+        if (dhcps[i].keeper == .none or dhcps[i].lease == null) return;
+        break :blk i;
+    };
+    if (releaseOn(ifc)) txFlush(200);
+}
+
+/// The names servers the leases named, the card's first, each once, in
+/// `out` (for `/etc/resolv.conf`).
+pub fn nameServers(into: []Ip) []Ip {
+    const held = lock.acquire();
+    defer unlock(held);
+    var n: usize = 0;
+    for (&ifaces, &dhcps, 0..) |*f, *d, i| {
+        if (n == into.len) break;
+        if (d.dns == 0 or (i != 0 and (f.ifindex == 0 or f.address == 0))) continue;
+        if (std.mem.indexOfScalar(Ip, into[0..n], d.dns) != null) continue;
+        into[n] = d.dns;
+        n += 1;
+    }
+    return into[0..n];
+}
+
+/// An ARP message came on the interface `f`, with its own cache.
+fn arpIn(f: *Iface, a: packet.Arp) void {
     // Merged as RFC 826 says: an address already known takes the
     // hardware address of any ARP message that carries it, also one not
     // for us (a gratuitous one, announcing a new card for an address);
     // one not known is kept only from what is for us. (As Linux by
     // default. Anyone on the wire can say anything here, as with ARP
     // anywhere.)
-    if (a.target_ip != address) {
-        if (address != 0 and a.sender_ip != 0 and a.sender_ip != address and arp.lookup(a.sender_ip) != null) {
-            arp.insert(a.sender_ip, a.sender_mac);
+    if (a.target_ip != f.address) {
+        if (f.address != 0 and a.sender_ip != 0 and a.sender_ip != f.address and f.arp.lookup(a.sender_ip) != null) {
+            f.arp.insert(a.sender_ip, a.sender_mac);
         }
         return;
     }
-    arp.insert(a.sender_ip, a.sender_mac);
+    f.arp.insert(a.sender_ip, a.sender_mac);
     _ = waiters.endAll(0);
     if (a.op != packet.ARP_REQUEST) return;
     @memset(out[0..packet.ETH_MIN_FRAME], 0);
-    packet.writeEthernet(&out, a.sender_mac, dev.mac, packet.ETHERTYPE_ARP);
-    packet.writeArp(out[packet.ETH_HEADER..], .{ .op = packet.ARP_REPLY, .sender_mac = dev.mac, .sender_ip = address, .target_mac = a.sender_mac, .target_ip = a.sender_ip });
-    sendFrame(dev, out[0..packet.ETH_MIN_FRAME]);
+    packet.writeEthernet(&out, a.sender_mac, f.mac, packet.ETHERTYPE_ARP);
+    packet.writeArp(out[packet.ETH_HEADER..], .{ .op = packet.ARP_REPLY, .sender_mac = f.mac, .sender_ip = f.address, .target_mac = a.sender_mac, .target_ip = a.sender_ip });
+    sendOn(f, out[0..packet.ETH_MIN_FRAME]);
 }
 
-/// An ICMP message came for us, from the card at `from_mac` (null: from
+/// An ICMP message came for us, from the wire at `from_mac` (null: from
 /// ourselves, through the loopback queue).
-fn icmpIn(p: packet.Ipv4, from_mac: ?packet.Mac) void {
+fn icmpIn(p: packet.Ipv4, from_mac: ?Hw) void {
+    // A copy to each raw ICMP socket, the header first, before the
+    // kernel looks at it (Linux's `raw_v4_input`): `ping` as user 0.
+    for (&udp_socks) |*sock| {
+        if (!sock.used or !sock.raw or sock.raw_proto != packet.PROTO_ICMP) continue;
+        sock.pushParts(p.src, 0, p.dst, p.header, p.payload);
+        if (sock.on_change) |f| f(sock.ctx);
+        _ = sock.waiting.endAll(0);
+    }
     const e = packet.parseIcmp(p.payload) orelse return drop();
     switch (e.type) {
         packet.ICMP_ECHO_REQUEST => {
@@ -1551,31 +2319,33 @@ fn sendFrame(dev: *const netdev.Device, frame: []const u8) void {
 
 /// Ask everyone on the wire who has `next` (ARP), in `out`; the answer
 /// comes to `arpIn`. With the lock held.
-fn arpRequest(dev: *const netdev.Device, next: Ip) void {
+fn arpRequest(f: *Iface, next: Ip) void {
     count(&stats.arp_asked);
+    // (The card's address as it is now: `f` may be from before a wait.)
+    const src = if (f.slot() == 0) card.address else f.address;
     @memset(out[0..packet.ETH_MIN_FRAME], 0);
-    packet.writeEthernet(&out, packet.BROADCAST, dev.mac, packet.ETHERTYPE_ARP);
-    packet.writeArp(out[packet.ETH_HEADER..], .{ .op = packet.ARP_REQUEST, .sender_mac = dev.mac, .sender_ip = address, .target_mac = @splat(0), .target_ip = next });
-    sendFrame(dev, out[0..packet.ETH_MIN_FRAME]);
+    packet.writeEthernet(&out, packet.BROADCAST, f.mac, packet.ETHERTYPE_ARP);
+    packet.writeArp(out[packet.ETH_HEADER..], .{ .op = packet.ARP_REQUEST, .sender_mac = f.mac, .sender_ip = src, .target_mac = @splat(0), .target_ip = next });
+    sendOn(f, out[0..packet.ETH_MIN_FRAME]);
 }
 
-/// The hardware address of `next` (on the subnet), asking with ARP and
-/// waiting up to `ms` for the answer. With the lock held; it is released
-/// while waiting.
-fn resolveLocked(dev: *const netdev.Device, next: Ip, ms: u64) ?packet.Mac {
-    if (arp.lookup(next)) |m| return m;
+/// The hardware address of `next` (on the subnet of `f`), asking with
+/// ARP and waiting up to `ms` for the answer. With the lock held; it is
+/// released while waiting.
+fn resolveLocked(f: *Iface, next: Ip, ms: u64) ?packet.Mac {
+    if (f.arp.lookup(next)) |m| return m;
     const until = clock.nanos() + ms * std.time.ns_per_ms;
     var asked: u64 = 0;
     while (clock.nanos() < until) {
-        if (arp.lookup(next)) |m| return m;
+        if (f.arp.lookup(next)) |m| return m;
         // Asked again every 200 ms, in case one was lost.
         if (clock.nanos() >= asked) {
-            arpRequest(dev, next);
+            arpRequest(f, next);
             asked = clock.nanos() + 200 * std.time.ns_per_ms;
         }
         _ = io.waitTimeoutKillable(&waiters, &lock, timer.msToTicks(20));
     }
-    return arp.lookup(next);
+    return f.arp.lookup(next);
 }
 
 /// Send an ICMP echo request to `dst` and wait up to `ms` for its reply.
@@ -1586,14 +2356,14 @@ pub fn ping(dst: Ip, id: u16, seq: u16, ms: u64) bool {
     const dev = device orelse return false;
     const next = nextHop(dst) orelse return false;
     if (!carrier.load(.acquire)) return false;
-    const mac = resolveLocked(dev, next, ms) orelse return false;
+    const mac = resolveLocked(card, next, ms) orelse return false;
     echo_wanted = .{ .from = dst, .id = id, .seq = seq };
     echo_seen = false;
     defer echo_wanted = null;
     packet.writeEthernet(&out, mac, dev.mac, packet.ETHERTYPE_IPV4);
     const icmp_at = packet.ETH_HEADER + packet.IP_HEADER;
     const len = packet.writeIcmpEcho(out[icmp_at..], packet.ICMP_ECHO_REQUEST, id, seq, "MyOS ping MyOS ping");
-    packet.writeIpv4(out[packet.ETH_HEADER..], address, dst, packet.PROTO_ICMP, nextId(), len);
+    packet.writeIpv4(out[packet.ETH_HEADER..], card.address, dst, packet.PROTO_ICMP, nextId(), len);
     sendFrame(dev, out[0..@max(icmp_at + len, packet.ETH_MIN_FRAME)]);
     const until = clock.nanos() + ms * std.time.ns_per_ms;
     while (!echo_seen and clock.nanos() < until) {
@@ -1609,11 +2379,17 @@ fn dotted(a: Ip) [4]u8 {
 /// The configuration in words, for the log: "10.0.2.15/24, gateway
 /// 10.0.2.2, name server 10.0.2.3".
 pub fn describe(buf: []u8) []const u8 {
-    const a = dotted(address);
-    const g = dotted(gateway);
-    const d = dotted(dns);
+    return describeOn(0, buf);
+}
+
+/// `describe` for the interface in slot `ifc`.
+fn describeOn(ifc: u8, buf: []u8) []const u8 {
+    const f = &ifaces[ifc];
+    const a = dotted(f.address);
+    const g = dotted(f.gateway);
+    const d = dotted(dhcps[ifc].dns);
     return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}/{d}, gateway {d}.{d}.{d}.{d}, name server {d}.{d}.{d}.{d}", .{
-        a[0], a[1], a[2], a[3], @popCount(netmask),
+        a[0], a[1], a[2], a[3], @popCount(f.netmask),
         g[0], g[1], g[2], g[3], d[0],
         d[1], d[2], d[3],
     }) catch "?";
@@ -1752,6 +2528,8 @@ pub const Conn = struct {
     hop: Ip = 0,
     route_gen: u32 = 0,
     mac: ?packet.Mac = null,
+    /// The interface `hop` is on (`Hw.ifc`: 0, the card).
+    ifc: u8 = 0,
     /// When ARP was last asked about `hop` for it (milliseconds; 0: never).
     arp_asked: u64 = 0,
     /// How many times ARP was asked about its hop for it: what a test
@@ -2298,32 +3076,33 @@ fn routeChanged() void {
 /// into the cache. (Linux confirms a neighbour from TCP's forward
 /// progress and asks again when it goes stale; this cache has no ages,
 /// so only the trouble is acted on.)
-fn route(cn: *Conn, now: u64) union(enum) { loopback, card: packet.Mac, nowhere } {
+fn route(cn: *Conn, now: u64) union(enum) { loopback, card: Hw, nowhere } {
     if (cn.loopback) return .loopback;
     const held = lock.acquire();
     defer lock.release(held);
     if (cn.route_gen != route_gen) {
-        const hop = nextHop(cn.c.remote.addr) orelse 0;
-        if (hop != cn.hop) {
-            cn.hop = hop;
+        const r = routeTo(cn.c.remote.addr) orelse Hop{ .ifc = cn.ifc, .hop = 0 };
+        if (r.hop != cn.hop or r.ifc != cn.ifc) {
+            cn.hop = r.hop;
+            cn.ifc = r.ifc;
             cn.mac = null;
             cn.arp_asked = 0;
         }
         cn.route_gen = route_gen;
     }
-    const dev = device orelse return .nowhere;
+    const f = ifaceAt(cn.ifc) orelse return .nowhere;
     if (cn.hop != 0) {
-        const known = arp.lookup(cn.hop);
+        const known = f.arp.lookup(cn.hop);
         if (known) |m| cn.mac = m;
         if (known == null or cn.c.retries >= 2) {
             if (cn.arp_asked == 0 or now -| cn.arp_asked >= 1000) {
                 cn.arp_asked = @max(now, 1);
-                arpRequest(dev, cn.hop);
+                arpRequest(f, cn.hop);
                 cn.arp_asks +%= 1;
             }
         }
     }
-    return if (cn.mac) |m| .{ .card = m } else .nowhere;
+    return if (cn.mac) |m| .{ .card = .{ .mac = m, .ifc = cn.ifc } } else .nowhere;
 }
 
 /// Everything `cn` has to say goes on the wire; whoever waits on it is
@@ -2402,18 +3181,18 @@ fn tcpPump(cn: *Conn) void {
 /// bytes of the protocol `proto`: a TCP segment, a UDP datagram) goes
 /// from `src` to `dst`: to the card at `mac`, or back to ourselves. With
 /// the stack's lock held.
-fn ipSend(mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, len: usize) void {
+fn ipSend(mac: ?Hw, src: Ip, dst: Ip, proto: u8, len: usize) void {
     ipSendIn(&out, mac, src, dst, proto, len);
 }
 
 /// `ipSend` from `frame`: `out`, or a CPU's own buffer.
-fn ipSendIn(frame: *[FRAME]u8, mac: ?packet.Mac, src: Ip, dst: Ip, proto: u8, len: usize) void {
+fn ipSendIn(frame: *[FRAME]u8, hw: ?Hw, src: Ip, dst: Ip, proto: u8, len: usize) void {
     const at = packet.ETH_HEADER + packet.IP_HEADER;
     packet.writeIpv4(frame[packet.ETH_HEADER..], src, dst, proto, nextId(), len);
-    const to = mac orelse return loopSend(frame[packet.ETH_HEADER .. at + len]);
-    const dev = device orelse return drop();
-    packet.writeEthernet(frame, to, dev.mac, packet.ETHERTYPE_IPV4);
-    sendFrame(dev, frame[0..@max(at + len, packet.ETH_MIN_FRAME)]);
+    const to = hw orelse return loopSend(frame[packet.ETH_HEADER .. at + len]);
+    const f = &ifaces[to.ifc];
+    packet.writeEthernet(frame, to.mac, f.mac, packet.ETHERTYPE_IPV4);
+    sendOn(f, frame[0..@max(at + len, packet.ETH_MIN_FRAME)]);
 }
 
 /// When the one timer is set to go off (milliseconds, as `nowMs`;
@@ -2542,16 +3321,22 @@ fn halfOpen(l: *const Listener) usize {
 /// Where a connection from `peer` that came from the card at `from`
 /// (null: from ourselves) sends: back there at first, and then where its
 /// next hop is (`route`).
-fn cameFrom(cn: *Conn, from: ?packet.Mac, peer: Ip) void {
+fn cameFrom(cn: *Conn, from: ?Hw, peer: Ip) void {
     cn.loopback = from == null;
-    cn.mac = from;
-    cn.hop = if (from != null) nextHop(peer) orelse 0 else 0;
     cn.route_gen = route_gen;
+    const h = from orelse return;
+    cn.mac = h.mac;
+    cn.ifc = h.ifc;
+    // (Its route's next hop if the route is through where it came from;
+    // else none, and it answers where it came from until the routing
+    // changes.)
+    const r = routeTo(peer);
+    cn.hop = if (r != null and r.?.ifc == h.ifc) r.?.hop else 0;
 }
 
 /// Answer the SYN `s` that came to `l` with a cookie, keeping nothing.
 /// With the stack's lock held.
-fn synCookie(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) void {
+fn synCookie(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?Hw) void {
     const now = nowMs();
     const iss = tcp.cookie.make(&cookie_secret, local, remote, s.seq, s.mss orelse 536, now);
     l.cookie_at = now;
@@ -2575,7 +3360,7 @@ const Taken = union(enum) {
 /// back a cookie `l` sent lately, the connection is made now, in `l`'s
 /// queue. Null if it was not a cookie, and it is answered as any segment
 /// for no connection. With the stack's lock held.
-fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?packet.Mac) ?Taken {
+fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Segment, from: ?Hw) ?Taken {
     const now = nowMs();
     const sent = l.cookie_at orelse return null;
     if (now -| sent >= tcp.cookie.LIFETIME) return null;
@@ -2600,7 +3385,7 @@ fn cookieAck(l: *Listener, local: tcp.Endpoint, remote: tcp.Endpoint, s: tcp.Seg
 /// A TCP segment came in an IPv4 datagram for us, from the card at `from`
 /// (null: from ourselves). With no lock held: its connection is found
 /// under the stack's lock and the segment taken in under its own.
-fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
+fn tcpIn(p: packet.Ipv4, from: ?Hw) void {
     const s = tcp.parse(p.payload, p.src, p.dst) orelse return drop();
     const local: tcp.Endpoint = .{ .addr = p.dst, .port = s.dst_port };
     const remote: tcp.Endpoint = .{ .addr = p.src, .port = s.src_port };
@@ -2667,7 +3452,7 @@ fn tcpIn(p: packet.Ipv4, from: ?packet.Mac) void {
 /// is said (as Linux), and the peer's SYN comes again. An acknowledgment
 /// for a listener may bring a cookie back. Anything else is answered
 /// with a reset.
-fn noConnection(p: packet.Ipv4, s: tcp.Segment, local: tcp.Endpoint, remote: tcp.Endpoint, from: ?packet.Mac) Taken {
+fn noConnection(p: packet.Ipv4, s: tcp.Segment, local: tcp.Endpoint, remote: tcp.Endpoint, from: ?Hw) Taken {
     if (s.flags.syn and !s.flags.ack and !s.flags.rst) {
         if (findListenerFor(s.dst_port, p.dst, remote)) |l| {
             const place = freePlace(l) orelse {
@@ -2753,17 +3538,23 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
         defer lock.release(held);
         var mac: ?packet.Mac = null;
         var hop: Ip = 0;
+        var ifc: u8 = 0;
         // (As the routing was before ARP was waited for: if it changed in
         // the meantime, the first segment looks again.)
         const gen = route_gen;
         const loopback = isLocal(dst);
+        var src = localSource(dst);
         if (!loopback) {
-            const dev = device orelse return error.NoDevice;
-            hop = nextHop(dst) orelse return error.NoRoute;
-            mac = resolveLocked(dev, hop, 3000) orelse return error.NoRoute;
+            const r = routeTo(dst) orelse return if (device == null and others_used == 0) error.NoDevice else error.NoRoute;
+            const f = ifaceAt(r.ifc) orelse return error.NoDevice;
+            hop = r.hop;
+            ifc = r.ifc;
+            mac = resolveLocked(f, hop, 3000) orelse return error.NoRoute;
+            // (Its address now: ARP's wait let the lock go.)
+            src = f.address;
         }
         const remote: tcp.Endpoint = .{ .addr = dst, .port = port };
-        var local: tcp.Endpoint = .{ .addr = if (isLoopback(dst)) packet.ip(127, 0, 0, 1) else address, .port = local_port };
+        var local: tcp.Endpoint = .{ .addr = src, .port = local_port };
         if (local_port != 0) {
             // Those four ends have a connection (TIME-WAIT too): as Linux.
             if (connExists(local, remote)) return error.NoPorts;
@@ -2786,6 +3577,7 @@ pub fn tcpOpen(dst: Ip, port: u16, local_port: u16) TcpError!*Conn {
         cn.hop = hop;
         cn.route_gen = gen;
         cn.mac = mac;
+        cn.ifc = ifc;
         cn.c.connect(nowMs(), local, remote, initialSequence(local, remote));
         hashConn(cn);
         cn.refs.store(1, .release); // the caller's
@@ -3406,12 +4198,12 @@ pub fn tcpReport(into: []ConnReport) usize {
 pub fn knows(a: Ip) bool {
     const held = lock.acquire();
     defer unlock(held);
-    return arp.lookup(a) != null;
+    return card.arp.lookup(a) != null;
 }
 
 /// Where ARP has said `a` is, if it has (for tests that make frames).
 pub fn macOf(a: Ip) ?packet.Mac {
     const held = lock.acquire();
     defer unlock(held);
-    return arp.lookup(a);
+    return card.arp.lookup(a);
 }

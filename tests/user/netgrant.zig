@@ -2,7 +2,11 @@
 //! narrows what of the network it may use; then what is outside is
 //! refused with `EACCES` (not tried and refused by the network), what is
 //! inside works, a socket it had goes on working, its own child has the
-//! same grant, and it cannot widen it again.
+//! same grant, and it cannot widen it again. Packet sockets and IPv4's
+//! raw sockets, whose frames and datagrams name any address, only with a
+//! grant that reaches every one: not made under a narrower one, and a
+//! raw socket made before does not send under it, nor under a narrower
+//! grant of its own.
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -18,6 +22,10 @@ const Sys = lib.Sys;
 const Rule = abi.NetRule;
 
 const LOOPBACK = [4]u8{ 127, 0, 0, 1 };
+
+/// An IPv4 datagram of protocol 253 to the loopback address, as a raw
+/// socket's program writes it (the kernel fills in the rest).
+const RAW_DATAGRAM = [_]u8{ 0x45, 0, 0, 0, 0, 0, 0, 0, 64, 253, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1, 'r', 'a', 'w', '!' };
 
 fn expect(ok: bool, check: u64) void {
     if (!ok) _ = lib.syscall(Sys.exit_group, check, 0, 0);
@@ -89,6 +97,13 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.myos_net, 8, 1, 0) == lib.err(.FAULT), 6);
     expect(lib.syscall(Sys.myos_net, 0, 17, 0) == lib.err(.INVAL), 7);
 
+    // A raw socket made while everything is allowed, connected to the
+    // loopback address, and what it sends: a datagram of protocol 253
+    // (for experiments), which nobody here takes.
+    const raw_before = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW, abi.IPPROTO.RAW);
+    expect(!lib.isError(raw_before) and connect(raw_before, LOOPBACK, 0) == 0, 8);
+    expect(lib.syscall(Sys.write, raw_before, @intFromPtr(&RAW_DATAGRAM), RAW_DATAGRAM.len) == RAW_DATAGRAM.len, 9);
+
     const child = lib.syscall(Sys.fork, 0, 0, 0);
     expect(!lib.isError(child), 10);
     if (child == 0) {
@@ -103,6 +118,11 @@ pub fn main() noreturn {
         // Frames as they are would reach any address: no packet socket.
         expect(lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.RAW, 0) == lib.err(.ACCES), 32);
         expect(lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.DGRAM, 0) == lib.err(.ACCES), 33);
+        // Nor a raw IPv4 socket, and the one from before sends nothing.
+        expect(lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW, abi.IPPROTO.RAW) == lib.err(.ACCES), 34);
+        expect(lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW, abi.IPPROTO.ICMP) == lib.err(.ACCES), 35);
+        expect(lib.syscall(Sys.write, raw_before, @intFromPtr(&RAW_DATAGRAM), RAW_DATAGRAM.len) == lib.err(.ACCES), 36);
+        expect(lib.syscall6(Sys.sendto, raw_before, @intFromPtr(&RAW_DATAGRAM), RAW_DATAGRAM.len, 0, 0, 0) == lib.err(.ACCES), 37);
         // Not allowed: said at once, and not by the network (there is a
         // listener there, and elsewhere there is nobody to refuse).
         const no = socket(abi.SOCK.STREAM);
@@ -158,6 +178,12 @@ pub fn main() noreturn {
     const pk = lib.syscall(Sys.socket, abi.AF.PACKET, abi.SOCK.RAW, 0);
     expect(!lib.isError(pk), 43);
     _ = lib.close(pk);
+    // The raw socket sends here still; narrowed by a grant of its own
+    // that does not reach every address, no more, here either.
+    expect(lib.syscall(Sys.write, raw_before, @intFromPtr(&RAW_DATAGRAM), RAW_DATAGRAM.len) == RAW_DATAGRAM.len, 44);
+    expect(socketNet(raw_before, &.{rule(Rule.CONNECT | Rule.BIND, LOOPBACK, 32, 0, 0xffff)}) == 0, 45);
+    expect(lib.syscall(Sys.write, raw_before, @intFromPtr(&RAW_DATAGRAM), RAW_DATAGRAM.len) == lib.err(.ACCES), 46);
+    _ = lib.close(raw_before);
 
     // Sockets that carry what may be done with them (`myos_socket_net`):
     // made here, where everything is allowed, narrowed to the one port,

@@ -282,7 +282,7 @@ pub fn build(b: *std.Build) void {
         "opath",      "pivots",      "fsize",        "cputime",        "devshm",
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
-        "revoke",     "nl80211",     "packet",       "wifi_join",
+        "revoke",     "nl80211",     "packet",       "wifi_join",      "wifi_ap",
     }) |name| {
         @setEvalBranchQuota(4000);
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
@@ -305,8 +305,9 @@ pub fn build(b: *std.Build) void {
             .target = user_target,
             .optimize = optimize,
         }));
-        // The Wi-Fi library: the test joins with its SAE and 4-way handshake.
-        if (comptime std.mem.eql(u8, name, "wifi_join")) exe.root_module.addImport("wifi", b.createModule(.{
+        // The Wi-Fi library: the test joins with its SAE and 4-way
+        // handshake, and the access point (`/test/wifi_ap`) answers with them.
+        if (comptime std.mem.startsWith(u8, name, "wifi_")) exe.root_module.addImport("wifi", b.createModule(.{
             .root_source_file = b.path("src/net/wifi/wifi.zig"),
             .target = user_target,
             .optimize = optimize,
@@ -840,12 +841,25 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // And the newer versions of the seed's packages it has.
     tests.root_module.addAnonymousImport("archive_updates", .{ .root_source_file = b.path("tools/archive/updates.list") });
     tests.root_module.addAnonymousImport("archive_updates_names", .{ .root_source_file = b.path("tools/archive/updates.txt") });
+    // The parser of wireless-regdb's db.txt, and the tree's db.txt.
+    tests.root_module.addImport("regdb_parse", b.createModule(.{
+        .root_source_file = b.path("tools/regdb/parse.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }));
+    tests.root_module.addAnonymousImport("regdb_txt", .{ .root_source_file = b.path("tools/regdb/db.txt") });
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
     imports.get("drm_kms").?.addImport("abi", imports.get("abi").?);
     // The station layer joins with the Wi-Fi library.
     imports.get("station").?.addImport("wifi", imports.get("wifi").?);
+    // The regulatory domain's countries, made from wireless-regdb's db.txt.
+    imports.get("nl80211").?.addImport("regdb", b.createModule(.{
+        .root_source_file = regdbTable(b),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    }));
     // The cache of names (in `vfs`) and the tar index hash names alike.
     imports.get("vfs").?.addImport("name_hash", imports.get("name_hash").?);
     imports.get("tar").?.addImport("name_hash", imports.get("name_hash").?);
@@ -925,6 +939,27 @@ fn framesMode(b: *std.Build, optimize: std.builtin.OptimizeMode, kopts: KernelOp
     if (kopts.stack_probe) name = b.fmt("{s}+stack-probe", .{name});
     if (kopts.allow_meltdown) name = b.fmt("{s}+allow-meltdown", .{name});
     return name;
+}
+
+var regdb_table: ?std.Build.LazyPath = null;
+
+/// The table of the regulatory domain's countries (`tools/regdb`: made
+/// from wireless-regdb's db.txt, its SHA-256 checked), made once.
+fn regdbTable(b: *std.Build) std.Build.LazyPath {
+    if (regdb_table) |t| return t;
+    const tool = b.addExecutable(.{
+        .name = "regdb",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/regdb/main.zig"),
+            .target = b.resolveTargetQuery(.{ .cpu_model = .baseline }),
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    const run = b.addRunArtifact(tool);
+    run.addFileArg(b.path("tools/regdb/db.txt"));
+    const t = run.addOutputFileArg("regdb.zig");
+    regdb_table = t;
+    return t;
 }
 
 fn kernelArtifact(
@@ -1020,6 +1055,17 @@ fn kernelArtifact(
     // share, a module of its own for the same reason.
     kernel.root_module.addImport("name_hash", b.createModule(.{
         .root_source_file = b.path("src/kernel/name_hash.zig"),
+        .target = target,
+        .optimize = optimize,
+        .red_zone = false,
+        .pic = true,
+        .sanitize_c = .off,
+        .omit_frame_pointer = false,
+        .error_tracing = false,
+    }));
+    // The regulatory domain's countries (`net/regdom.zig`).
+    kernel.root_module.addImport("regdb", b.createModule(.{
+        .root_source_file = regdbTable(b),
         .target = target,
         .optimize = optimize,
         .red_zone = false,

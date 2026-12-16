@@ -145,3 +145,30 @@ test "a changed confirm is refused" {
     msg[0] = 2; // another send-confirm
     try expectError(error.BadConfirm, sae.checkConfirm(&keys, &own, &peer, &msg));
 }
+
+test "hash-to-element's extras: rejected groups and the token container, and keys salted with the list" {
+    var buf: [64]u8 = undefined;
+    var n = try sae.putExtension(&buf, sae.EXT_REJECTED_GROUPS, &.{ 20, 0, 21, 0 });
+    n += try sae.putExtension(buf[n..], sae.EXT_ANTI_CLOGGING_TOKEN, "token");
+    const x = try sae.parseExtras(buf[0..n]);
+    try std.testing.expectEqualSlices(u8, &.{ 20, 0, 21, 0 }, x.rejected);
+    try std.testing.expectEqualSlices(u8, "token", x.token.?);
+    try std.testing.expect(sae.rejects(x.rejected, 20) and sae.rejects(x.rejected, 21) and !sae.rejects(x.rejected, 19));
+    try expectError(error.Truncated, sae.parseExtras(buf[0 .. n - 1]));
+    try expectError(error.Truncated, sae.parseExtras(&.{ 255, 2, 92, 20 }));
+    // Not an extension element: passed over.
+    try std.testing.expectEqual(@as(?[]const u8, null), (try sae.parseExtras(&.{ 221, 1, 0 })).token);
+    // Both sides salt with the list: the same keys, other than unsalted.
+    const pwe = try sae.pweFromToken(sae.passwordToken("byteme", "mekmitasdigoat", null), .{ 2, 0, 0, 0, 0, 1 }, .{ 2, 0, 0, 0, 0, 2 });
+    const a = try sae.Commit.init(pwe, @as([32]u8, @splat(3)), @as([32]u8, @splat(4)));
+    const b = try sae.Commit.init(pwe, @as([32]u8, @splat(5)), @as([32]u8, @splat(6)));
+    var ab: [sae.COMMIT_LEN]u8 = undefined;
+    var bb: [sae.COMMIT_LEN]u8 = undefined;
+    a.encode(&ab);
+    b.encode(&bb);
+    const ka = try sae.deriveKeysSalted(&a, &(try sae.parseCommit(&bb)), x.rejected);
+    const kb = try sae.deriveKeysSalted(&b, &(try sae.parseCommit(&ab)), x.rejected);
+    try std.testing.expectEqualSlices(u8, &ka.pmk, &kb.pmk);
+    const plain = try sae.deriveKeys(&a, &(try sae.parseCommit(&bb)));
+    try std.testing.expect(!std.mem.eql(u8, &ka.pmk, &plain.pmk));
+}

@@ -858,9 +858,21 @@ programs could read kernel memory (Meltdown) are refused. Read:
 
 **Network.** One card (virtio-net or the e1000e, whose drivers are
 processes across shared rings, the frames taken on the driver's thread
-with the card's interrupt off while there is work, as Linux's NAPI), ARP,
-IPv4 with fragments, ICMP, UDP, DHCP (the lease kept, renewed, and asked
-for again while nobody answers), and a TCP of MyOS's own: SACK with
+with the card's interrupt off while there is work, as Linux's NAPI),
+and IP over the interfaces beside it (a Wi-Fi station's `wlan0`) as
+over the card: every interface has its own address, subnet, default
+route with a metric and ARP table, set through route netlink as `ip
+address` and `ip route` set them; a datagram goes out on the subnet of
+the longest prefix that holds its destination, else by the default
+route of the lowest metric (the card's, metric 0, first); frames for
+an interface beside the card go through a ring and a thread of their
+own, since its station layer sleeps. ARP,
+IPv4 with fragments, ICMP, UDP, DHCP on every interface that has a
+link (`wlan0` once its supplicant has joined; the lease kept, renewed,
+given back when a program brings the interface down, and asked for
+again while nobody answers; a thread for each interface beside the
+card; an address set by hand is left alone; `/etc/resolv.conf` names
+each lease's name server), and a TCP of MyOS's own: SACK with
 RACK and D-SACK, PRR, delayed acknowledgments and Nagle, SYN cookies,
 keepalive, a lock per connection, loopback taken in on the sending CPU,
 local ports chosen as Linux chooses them (RFC 6056, a walk per peer).
@@ -872,7 +884,7 @@ route netlink, device events (`NETLINK_KOBJECT_UEVENT`: the
 kernel's, and udev's messages between programs, chosen by a socket's
 classic BPF filter), and generic netlink (`NETLINK_GENERIC`) with Wi-Fi's
 `nl80211`; and packet sockets (`AF_PACKET`) on the interfaces beside
-the stack's one card (a Wi-Fi station's, `net/links.zig`), which route
+the card (a Wi-Fi station's, `net/links.zig`), which route
 netlink and the interface `ioctl`s show and bring up. A process reaches the network only within its grant
 (`myos_net`); a packet socket only within one that reaches every
 address and port. Read:
@@ -888,7 +900,7 @@ randomness of its own (the caller gives the nonces and SAE's random
 values), so that the kernel or a driver process can take it as it is (the
 kernel's station layer does, below). 802.11's MAC headers in every addressing form,
 the management frames a station reads and sends (beacon, probe,
-authentication, association, deauthentication), elements with the RSN
+authentication, association, deauthentication, SA Query), elements with the RSN
 element as hostapd accepts it, a scan result summed up from a beacon,
 and data frames to and from Ethernet through LLC/SNAP. WPA2's keys: the
 PMK from a passphrase, the PTK by the SHA-1 PRF or the SHA-256 KDF, AES
@@ -901,27 +913,39 @@ the integrity group key in the third message, for the test's access
 point, whose beacons, authentication and association answers and data
 frames are built here too. SAE over P-256: the password element by hunting and
 pecking (all 40 rounds run) or by hash-to-element, the commit, the KCK,
-PMK and PMKID, and the confirms. CCMP-128 and -256 and GCMP-128 and
+PMK and PMKID, the confirms, and the anti-clogging token and rejected
+groups an access point may ask for. BIP (CMAC-128 and -256, GMAC-128
+and -256) over group-addressed management frames, with its Management
+MIC element. CCMP-128 and -256 and GCMP-128 and
 -256 over a whole MPDU, with the AAD and nonce from its header and a
-replay counter per TID. AES with CCM and GCM is its own (`aes.zig`):
+replay counter per TID. AES with CCM, GCM, CMAC and GMAC is its own (`aes.zig`):
 constant-time (the S-box computed by a bitsliced circuit, no table
 indexed by key or data) and a few hundred bytes of stack, as the
 kernel's data path needs; std.crypto's keeps kilobytes on the stack in
 a Debug build ([decisions](decisions.md#wi-fis-station-layer-is-in-the-kernel)).
-The hashes, HMAC, CMAC, PBKDF2, AES key wrap and the curve are
-std.crypto's, used by programs and the tests. Read: `src/net/wifi/`
+The hashes, HMAC, CMAC (for EAPOL-Key's MIC), PBKDF2, AES key wrap and
+the curve are std.crypto's, used by programs and the tests. Read: `src/net/wifi/`
 (`frame.zig`, `ie.zig`, `kdf.zig`, `eapol.zig`, `sae.zig`, `cipher.zig`,
-`aes.zig`), and
+`bip.zig`, `aes.zig`), and
 [research](research.md#wi-fi) for what the rest of Wi-Fi needs.
 
 **Wi-Fi as programs see it.** Generic netlink's controller and the
 `nl80211` family, Linux 6.12's messages to the byte, so that
 `wpa_supplicant` and `iw` find what they look for: the wiphys and what
 they can do (the dump split into Linux's parts when asked), their
-interfaces, scans and their results, the world's regulatory domain,
+interfaces, scans and their results, the regulatory domain,
 registrations for management frames, and the events of each on the
-family's groups. The messages, the checks and the state are pure code
-(`net/genetlink.zig`, `net/nl80211.zig`, host-tested);
+family's groups. The regulatory domain is the world's, built in, until
+a program sets a country (`REQ_SET_REG`: every country of
+wireless-regdb's database is built in, made from its `db.txt` by
+`tools/regdb` at build time); it holds every radio's
+channels as cfg80211 holds them (disabled where no rule allows a
+channel, passive where it forbids sending first, radar, the power),
+and a scan only listens where it is passive. An access point's
+Country element narrows it while a station is connected, intersected
+with what holds, so it never widens it; each change is told on
+`regulatory`. The messages, the checks and the state are pure code
+(`net/genetlink.zig`, `net/nl80211.zig`, `net/regdom.zig`, host-tested);
 `wireless.zig` holds the one state behind a mutex and sends what it
 causes to the sockets that listen. Below it is a radio
 (`net/radio.zig`, the part of Linux's `struct wiphy` and `cfg80211_ops`
@@ -941,8 +965,13 @@ tries 200 ms apart; the keys the supplicant installs; and the data
 path, Ethernet frames to data frames through LLC/SNAP and back, CCMP
 and GCMP with a replay counter per key, the port closed to all but the
 control port's EAPOL until the supplicant authorizes the AP, and
-deauthentication and disassociation protected and checked once
-management frames are protected. The 4-way handshake and SAE are the
+deauthentication, disassociation and robust action frames protected
+and checked once management frames are protected: the AP's to all
+under BIP with the IGTK, its IPN only ever growing; an unprotected
+one dropped and told on `mlme` as `UNPROT_DEAUTHENTICATE` or
+`UNPROT_DISASSOCIATE`, for the supplicant's SA Query; the AP's SA
+Query request answered by the station layer itself, other action
+frames passed to the program that registered for them. The 4-way handshake and SAE are the
 supplicant's, as with mac80211. The steps are pure code
 (`net/station.zig`, host-tested); `wlan.zig` gives them a mutex, the
 radio's frames, a scan in software (probes on each channel asked for,
@@ -951,13 +980,16 @@ what happened (never from within a call it made), and the station's
 network device `wlan0` beside the stack's card (`net/links.zig`: route
 netlink, the interface `ioctl`s and packet sockets see it; its carrier
 is the open port; each interface beside the stack's gets the next
-number, none given twice, as Linux's `dev_new_index`). The IP stack has one card, so there is no IP over
-`wlan0` yet; packet sockets carry its frames. Its radio is the virtual
+number, none given twice, as Linux's `dev_new_index`). Once a program
+gives `wlan0` an address, the IP stack carries its frames as the
+card's; packet sockets see them too. Its radio is the virtual
 pair's first (`net/hwsim.zig`, as Linux's `mac80211_hwsim`: an air
 between two radios, a frame heard by the other radio on the same
 channel); the second is `hwsim0`, its frames as they are through a
 packet socket, for a program to be the access point. The test kernel
-makes both; nothing else does until a card's driver is there. Read:
+makes both (and, when the host asks with `opt/myos/wifi`, the boot
+into Debian, for its `wpa_supplicant`); nothing else does until a
+card's driver is there. Read:
 `src/kernel/wlan.zig`, `src/kernel/net/station.zig`, `net/hwsim.zig`.
 
 

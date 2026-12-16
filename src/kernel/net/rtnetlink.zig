@@ -17,14 +17,14 @@
 //!
 //! What there is to tell, MyOS's network as it is: the loopback interface
 //! (`lo`, number 1, 127.0.0.1/8), the card (`eth0`, number 2, when there
-//! is one) with at most one IPv4 address, its subnet and one gateway (the
-//! default route), and the interfaces beside the stack (`Config.others`:
-//! a Wi-Fi station's), which carry no address. So the routes are the subnet's,
-//! the default one, and the local ones the addresses make. A change is
-//! checked against that picture (`apply`) and gives a new one, or the
-//! error Linux gives for it; what the picture cannot hold (a second
-//! address, a route to another network, IPv6) is `EOPNOTSUPP` or, for a
-//! second address on the card, `EBUSY`.
+//! is one) and the interfaces beside it (`Config.others`: a Wi-Fi
+//! station's), each with at most one IPv4 address, its subnet and one
+//! default route through a gateway on it (the others' with a metric). So
+//! the routes are the subnets', the default ones, and the local ones the
+//! addresses make. A change is checked against that picture (`apply`)
+//! and gives a new one, or the error Linux gives for it; what the picture
+//! cannot hold (a second address, a route to another network, IPv6) is
+//! `EOPNOTSUPP` or, for a second address on an interface, `EBUSY`.
 //!
 //! Every byte of a request is untrusted: lengths are checked before
 //! anything is read (`Messages`, `Attrs`), and a message that does not fit
@@ -181,9 +181,22 @@ pub const Other = struct {
     mtu: u32 = 1500,
     up: bool = false,
     carrier: bool = false,
+    /// Its IPv4 address (0: none) and prefix length, and its default
+    /// route's gateway (0: none) and metric (`RTA_PRIORITY`).
+    address: u32 = 0,
+    prefix: u8 = 0,
+    gateway: u32 = 0,
+    metric: u32 = 0,
+    /// Seconds left of the DHCP lease its address came with (the
+    /// kernel's keeper of it); null: set by hand, for ever.
+    lease_left: ?u32 = null,
 
     pub fn nameOf(o: *const Other) []const u8 {
         return o.name[0..o.name_len];
+    }
+
+    fn onSubnet(o: *const Other, a: u32) bool {
+        return o.address != 0 and a & mask(o.prefix) == o.address & mask(o.prefix);
     }
 };
 
@@ -203,6 +216,14 @@ pub const Config = struct {
     /// Seconds left of the DHCP lease the address came with; null: set by
     /// hand, for ever.
     lease_left: ?u32 = null,
+    /// In what `apply` gives back only: the interface beside the card the
+    /// change is to, as it is to be (the rest is as it was).
+    other_changed: ?Other = null,
+
+    fn other(cfg: *const Config, index: u32) ?*const Other {
+        for (cfg.others) |*o| if (o.index == index) return o;
+        return null;
+    }
 };
 
 /// The netmask of a prefix of `prefix` bits (host order; at most 32).
@@ -373,6 +394,8 @@ pub const RouteChange = struct {
     dst_len: u8,
     gateway: ?u32,
     oif: ?u32,
+    /// `RTA_PRIORITY`, if given.
+    metric: ?u32 = null,
     table: u32,
     kind: u8,
     flags: u16,
@@ -517,6 +540,7 @@ fn classifyChange(m: Message, family: u8) Request {
                 .dst_len = dst_len,
                 .gateway = p.addr(RTA_GATEWAY) catch return .{ .fail = E.INVAL },
                 .oif = p.int(RTA_OIF) catch return .{ .fail = E.INVAL },
+                .metric = p.int(RTA_PRIORITY) catch return .{ .fail = E.INVAL },
                 .table = table,
                 .kind = m.body[7],
                 .flags = flags,
@@ -541,84 +565,188 @@ pub const Outcome = union(enum) { ok: Config, err: u16 };
 /// What `cfg` becomes with `c`, or the error Linux answers (an `E`
 /// number) when it cannot be made, or when this picture cannot hold it.
 pub fn apply(c: Change, cfg: Config) Outcome {
-    switch (c) {
-        .new_addr => |a| {
-            const local = a.local.?;
-            if (a.index == LOOPBACK_INDEX) {
-                // 127.0.0.1/8 is there, and the only one it has.
-                if (local == LOOPBACK_ADDR and a.prefix == 8) return existing(a.flags, cfg);
-                return .{ .err = E.OPNOTSUPP };
-            }
-            if (a.index != CARD_INDEX or cfg.card == null) return .{ .err = E.NODEV };
-            if (isSpecial(local)) return .{ .err = E.INVAL };
-            if (cfg.address != 0) {
-                if (cfg.address == local and cfg.prefix == a.prefix) return existing(a.flags, cfg);
-                // One address on the card: another one takes its place
-                // only when asked to (`ip address replace`).
-                if (a.flags & NLM_F_REPLACE == 0) return .{ .err = E.BUSY };
-            }
-            var n = cfg;
-            n.address = local;
-            n.prefix = a.prefix;
-            n.lease_left = null;
-            // The default route goes if its gateway is not on the new subnet.
-            if (n.gateway != 0 and (n.gateway & mask(n.prefix)) != (local & mask(n.prefix))) n.gateway = 0;
-            return .{ .ok = n };
-        },
-        .del_addr => |a| {
-            if (a.index == LOOPBACK_INDEX) {
-                if (addrMatches(a, LOOPBACK_ADDR, 8)) return .{ .err = E.OPNOTSUPP };
-                return .{ .err = E.ADDRNOTAVAIL };
-            }
-            if (a.index != CARD_INDEX or cfg.card == null) return .{ .err = E.NODEV };
-            if (cfg.address == 0 or !addrMatches(a, cfg.address, cfg.prefix)) return .{ .err = E.ADDRNOTAVAIL };
-            var n = cfg;
-            n.address = 0;
-            n.prefix = 0;
-            n.gateway = 0; // (its routes go with it)
-            n.lease_left = null;
-            return .{ .ok = n };
-        },
-        .new_route => |r| {
-            if (!mainTable(r.table) or r.kind != RTN_UNICAST) return .{ .err = E.OPNOTSUPP };
-            if (r.oif) |o| {
-                if (o != LOOPBACK_INDEX and (o != CARD_INDEX or cfg.card == null)) return .{ .err = E.NODEV };
-                if (o == LOOPBACK_INDEX) return .{ .err = E.OPNOTSUPP };
-            }
-            if (r.dst_len == 0) {
-                // The default route: through a gateway on the subnet.
-                const gw = r.gateway orelse return .{ .err = E.OPNOTSUPP };
-                if (cfg.address == 0 or gw & mask(cfg.prefix) != cfg.address & mask(cfg.prefix) or gw == cfg.address or isSpecial(gw))
-                    return .{ .err = E.NETUNREACH };
-                if (cfg.gateway != 0) {
-                    if (r.flags & NLM_F_EXCL != 0) return .{ .err = E.EXIST };
-                    // One default route: another takes its place only
-                    // when asked to.
-                    if (r.flags & NLM_F_REPLACE == 0) return .{ .err = E.EXIST };
-                } else if (r.flags & NLM_F_CREATE == 0) return .{ .err = E.NOENT };
-                var n = cfg;
-                n.gateway = gw;
-                return .{ .ok = n };
-            }
-            // The subnet's route is there while the address is.
-            if (isSubnetRoute(r, cfg)) return existing(r.flags, cfg);
-            return .{ .err = E.OPNOTSUPP };
-        },
-        .del_route => |r| {
-            if (!mainTable(r.table)) return .{ .err = E.OPNOTSUPP };
-            if (r.dst_len == 0) {
-                if (cfg.gateway == 0) return .{ .err = E.SRCH };
-                if (r.gateway) |g| if (g != cfg.gateway) return .{ .err = E.SRCH };
-                if (r.oif) |o| if (o != CARD_INDEX) return .{ .err = E.SRCH };
-                var n = cfg;
-                n.gateway = 0;
-                return .{ .ok = n };
-            }
-            // (It goes with the address.)
-            if (isSubnetRoute(r, cfg)) return .{ .err = E.OPNOTSUPP };
-            return .{ .err = E.SRCH };
-        },
+    // One function a kind, none inlined: each has its own frame, one at
+    // a time.
+    return switch (c) {
+        .new_addr => |a| newAddr(a, cfg),
+        .del_addr => |a| delAddr(a, cfg),
+        .new_route => |r| newRoute(r, cfg),
+        .del_route => |r| delRoute(r, cfg),
+    };
+}
+
+noinline fn newAddr(a: AddrChange, cfg: Config) Outcome {
+    const local = a.local.?;
+    if (a.index == LOOPBACK_INDEX) {
+        // 127.0.0.1/8 is there, and the only one it has.
+        if (local == LOOPBACK_ADDR and a.prefix == 8) return existing(a.flags, cfg);
+        return .{ .err = E.OPNOTSUPP };
     }
+    if (a.index != CARD_INDEX) {
+        const o = cfg.other(a.index) orelse return .{ .err = E.NODEV };
+        if (isSpecial(local)) return .{ .err = E.INVAL };
+        if (o.address != 0) {
+            if (o.address == local and o.prefix == a.prefix) return existing(a.flags, cfg);
+            if (a.flags & NLM_F_REPLACE == 0) return .{ .err = E.BUSY };
+        }
+        var n = o.*;
+        n.address = local;
+        n.prefix = a.prefix;
+        n.lease_left = null;
+        if (n.gateway != 0 and !n.onSubnet(n.gateway)) n.gateway = 0;
+        return withOther(cfg, n);
+    }
+    if (cfg.card == null) return .{ .err = E.NODEV };
+    if (isSpecial(local)) return .{ .err = E.INVAL };
+    if (cfg.address != 0) {
+        if (cfg.address == local and cfg.prefix == a.prefix) return existing(a.flags, cfg);
+        // One address on the card: another one takes its place
+        // only when asked to (`ip address replace`).
+        if (a.flags & NLM_F_REPLACE == 0) return .{ .err = E.BUSY };
+    }
+    var n = cfg;
+    n.address = local;
+    n.prefix = a.prefix;
+    n.lease_left = null;
+    // The default route goes if its gateway is not on the new subnet.
+    if (n.gateway != 0 and (n.gateway & mask(n.prefix)) != (local & mask(n.prefix))) n.gateway = 0;
+    return .{ .ok = n };
+}
+
+noinline fn delAddr(a: AddrChange, cfg: Config) Outcome {
+    if (a.index == LOOPBACK_INDEX) {
+        if (addrMatches(a, LOOPBACK_ADDR, 8)) return .{ .err = E.OPNOTSUPP };
+        return .{ .err = E.ADDRNOTAVAIL };
+    }
+    if (a.index != CARD_INDEX) {
+        const o = cfg.other(a.index) orelse return .{ .err = E.NODEV };
+        if (o.address == 0 or !addrMatches(a, o.address, o.prefix)) return .{ .err = E.ADDRNOTAVAIL };
+        var n = o.*;
+        n.address = 0;
+        n.prefix = 0;
+        n.gateway = 0; // (its routes go with it)
+        n.metric = 0;
+        n.lease_left = null;
+        return withOther(cfg, n);
+    }
+    if (cfg.card == null) return .{ .err = E.NODEV };
+    if (cfg.address == 0 or !addrMatches(a, cfg.address, cfg.prefix)) return .{ .err = E.ADDRNOTAVAIL };
+    var n = cfg;
+    n.address = 0;
+    n.prefix = 0;
+    n.gateway = 0; // (its routes go with it)
+    n.lease_left = null;
+    return .{ .ok = n };
+}
+
+noinline fn newRoute(r: RouteChange, cfg: Config) Outcome {
+    if (!mainTable(r.table) or r.kind != RTN_UNICAST) return .{ .err = E.OPNOTSUPP };
+    if (r.oif) |o| {
+        if (o != LOOPBACK_INDEX and (o != CARD_INDEX or cfg.card == null) and cfg.other(o) == null) return .{ .err = E.NODEV };
+        if (o == LOOPBACK_INDEX) return .{ .err = E.OPNOTSUPP };
+    }
+    // On an interface beside the card: named, or the one whose
+    // subnet holds the gateway (the card's first).
+    const other: ?*const Other = blk: {
+        if (r.oif) |o| break :blk if (o == CARD_INDEX) null else cfg.other(o);
+        const g = r.gateway orelse break :blk null;
+        if (cfg.address != 0 and g & mask(cfg.prefix) == cfg.address & mask(cfg.prefix)) break :blk null;
+        for (cfg.others) |*o| if (o.onSubnet(g)) break :blk o;
+        break :blk null;
+    };
+    if (other) |o| return otherRoute(r, cfg, o);
+    if (r.dst_len == 0) {
+        // The default route: through a gateway on the subnet.
+        const gw = r.gateway orelse return .{ .err = E.OPNOTSUPP };
+        if (cfg.address == 0 or gw & mask(cfg.prefix) != cfg.address & mask(cfg.prefix) or gw == cfg.address or isSpecial(gw))
+            return .{ .err = E.NETUNREACH };
+        if (cfg.gateway != 0) {
+            if (r.flags & NLM_F_EXCL != 0) return .{ .err = E.EXIST };
+            // One default route: another takes its place only
+            // when asked to.
+            if (r.flags & NLM_F_REPLACE == 0) return .{ .err = E.EXIST };
+        } else if (r.flags & NLM_F_CREATE == 0) return .{ .err = E.NOENT };
+        var n = cfg;
+        n.gateway = gw;
+        return .{ .ok = n };
+    }
+    // The subnet's route is there while the address is.
+    if (isSubnetRoute(r, cfg)) return existing(r.flags, cfg);
+    return .{ .err = E.OPNOTSUPP };
+}
+
+noinline fn delRoute(r: RouteChange, cfg: Config) Outcome {
+    if (!mainTable(r.table)) return .{ .err = E.OPNOTSUPP };
+    if (r.dst_len == 0) {
+        if (cardDefault(r, cfg)) {
+            var n = cfg;
+            n.gateway = 0;
+            return .{ .ok = n };
+        }
+        if (otherDefault(r, cfg)) |o| {
+            var n = o.*;
+            n.gateway = 0;
+            n.metric = 0;
+            return withOther(cfg, n);
+        }
+        return .{ .err = E.SRCH };
+    }
+    // (It goes with the address.)
+    if (isSubnetRoute(r, cfg)) return .{ .err = E.OPNOTSUPP };
+    for (cfg.others) |*o| if (isOtherSubnetRoute(r, o)) return .{ .err = E.OPNOTSUPP };
+    return .{ .err = E.SRCH };
+}
+
+/// `cfg` with the interface beside the card `o` to be as it is now.
+fn withOther(cfg: Config, o: Other) Outcome {
+    var n = cfg;
+    n.other_changed = o;
+    return .{ .ok = n };
+}
+
+/// A route through `o`, an interface beside the card: its default route
+/// (one, with a gateway on its subnet and a metric), or its subnet's.
+fn otherRoute(r: RouteChange, cfg: Config, o: *const Other) Outcome {
+    if (r.dst_len == 0) {
+        const gw = r.gateway orelse return .{ .err = E.OPNOTSUPP };
+        if (!o.onSubnet(gw) or gw == o.address or isSpecial(gw)) return .{ .err = E.NETUNREACH };
+        if (o.gateway != 0) {
+            if (r.flags & NLM_F_EXCL != 0 or r.flags & NLM_F_REPLACE == 0) return .{ .err = E.EXIST };
+        } else if (r.flags & NLM_F_CREATE == 0) return .{ .err = E.NOENT };
+        var n = o.*;
+        n.gateway = gw;
+        n.metric = r.metric orelse 0;
+        return withOther(cfg, n);
+    }
+    if (isOtherSubnetRoute(r, o)) return existing(r.flags, cfg);
+    return .{ .err = E.OPNOTSUPP };
+}
+
+fn isOtherSubnetRoute(r: RouteChange, o: *const Other) bool {
+    if (o.address == 0 or r.gateway != null) return false;
+    if (r.oif) |i| if (i != o.index) return false;
+    return r.dst_len == o.prefix and r.dst == o.address & mask(o.prefix);
+}
+
+/// Whether a request to take a default route away names the card's.
+fn cardDefault(r: RouteChange, cfg: Config) bool {
+    if (cfg.gateway == 0) return false;
+    if (r.gateway) |g| if (g != cfg.gateway) return false;
+    if (r.oif) |o| if (o != CARD_INDEX) return false;
+    return true;
+}
+
+/// The interface beside the card whose default route a request to take
+/// one away names, if any.
+fn otherDefault(r: RouteChange, cfg: Config) ?*const Other {
+    for (cfg.others) |*o| {
+        if (o.gateway == 0) continue;
+        if (r.gateway) |g| if (g != o.gateway) continue;
+        if (r.oif) |i| if (i != o.index) continue;
+        if (r.metric) |m| if (m != o.metric) continue;
+        return o;
+    }
+    return null;
 }
 
 /// What is asked for is there already: `EEXIST`, unless replacing
@@ -658,9 +786,16 @@ pub const Touched = struct { net: u32, prefix: u8, gateway: ?u32 };
 pub fn touched(c: Change, cfg: Config) Touched {
     return switch (c) {
         .new_addr => |a| .{ .net = a.local.?, .prefix = 32, .gateway = null },
-        .del_addr => |a| .{ .net = a.local orelse cfg.address, .prefix = 32, .gateway = null },
-        .new_route, .del_route => |r| .{ .net = r.dst, .prefix = r.dst_len, .gateway = r.gateway orelse if (c == .del_route and r.dst_len == 0) cfg.gateway else null },
+        .del_addr => |a| .{ .net = a.local orelse if (cfg.other(a.index)) |o| o.address else cfg.address, .prefix = 32, .gateway = null },
+        .new_route, .del_route => |r| .{ .net = r.dst, .prefix = r.dst_len, .gateway = r.gateway orelse if (c == .del_route and r.dst_len == 0) defaultGateway(r, cfg) else null },
     };
+}
+
+/// The gateway of the default route a request to take one away names.
+fn defaultGateway(r: RouteChange, cfg: Config) u32 {
+    if (cardDefault(r, cfg)) return cfg.gateway;
+    if (otherDefault(r, cfg)) |o| return o.gateway;
+    return cfg.gateway;
 }
 
 // Writing answers.
@@ -871,20 +1006,42 @@ pub const Addr = struct {
     valid: u32,
 };
 
-/// The addresses: the loopback one, then the card's if it has one.
-pub fn addrs(cfg: Config, out: *[2]Addr) []Addr {
+/// The most addresses there are: the loopback's, the card's, one each of
+/// the interfaces beside it.
+pub const MAX_ADDRS = 2 + MAX_OTHERS;
+
+/// The addresses: the loopback one, the card's if it has one, then those
+/// of the interfaces beside it, as many as `out` holds. Their labels are
+/// `cfg`'s.
+pub fn addrs(cfg: Config, out: []Addr) []Addr {
     out[0] = .{ .index = LOOPBACK_INDEX, .address = LOOPBACK_ADDR, .prefix = 8, .scope = RT_SCOPE_HOST, .broadcast = null, .label = "lo", .valid = FOREVER };
-    if (cfg.card == null or cfg.address == 0) return out[0..1];
-    out[1] = .{
-        .index = CARD_INDEX,
-        .address = cfg.address,
-        .prefix = cfg.prefix,
-        .scope = RT_SCOPE_UNIVERSE,
-        .broadcast = if (cfg.prefix < 31) cfg.address | ~mask(cfg.prefix) else null,
-        .label = "eth0",
-        .valid = cfg.lease_left orelse FOREVER,
-    };
-    return out[0..2];
+    var n: usize = 1;
+    if (cfg.card != null and cfg.address != 0 and n < out.len) {
+        out[n] = .{
+            .index = CARD_INDEX,
+            .address = cfg.address,
+            .prefix = cfg.prefix,
+            .scope = RT_SCOPE_UNIVERSE,
+            .broadcast = if (cfg.prefix < 31) cfg.address | ~mask(cfg.prefix) else null,
+            .label = "eth0",
+            .valid = cfg.lease_left orelse FOREVER,
+        };
+        n += 1;
+    }
+    for (cfg.others) |*o| {
+        if (o.address == 0 or n == out.len) continue;
+        out[n] = .{
+            .index = o.index,
+            .address = o.address,
+            .prefix = o.prefix,
+            .scope = RT_SCOPE_UNIVERSE,
+            .broadcast = if (o.prefix < 31) o.address | ~mask(o.prefix) else null,
+            .label = o.nameOf(),
+            .valid = o.lease_left orelse FOREVER,
+        };
+        n += 1;
+    }
+    return out[0..n];
 }
 
 /// An `RTM_NEWADDR` message for `a`, laid out as Linux's
@@ -926,39 +1083,82 @@ pub const Route = struct {
     gateway: ?u32 = null,
     oif: u32,
     prefsrc: ?u32 = null,
+    /// Its metric (`RTA_PRIORITY`, told when not 0).
+    priority: u32 = 0,
     flags: u32 = 0,
 };
 
-/// The routes of the main table, then of the local one.
-pub fn routes(cfg: Config, out: *[5]Route) []Route {
+/// The most routes there are: the card's three, the loopback's two, and
+/// three of each interface beside the card.
+pub const MAX_ROUTES = 5 + 3 * MAX_OTHERS;
+
+/// The routes of the main table, then of the local one, as many as `out`
+/// holds: the default routes (the card's, then the others', each with its
+/// metric), the subnets, then the local addresses.
+pub fn routes(cfg: Config, out: []Route) []Route {
     var n: usize = 0;
+    const R = struct {
+        fn add(o: []Route, k: *usize, r: Route) void {
+            if (k.* == o.len) return;
+            o[k.*] = r;
+            k.* += 1;
+        }
+    };
     const card = cfg.card != null and cfg.address != 0;
-    if (card and cfg.gateway != 0) {
-        out[n] = .{ .table = RT_TABLE_MAIN, .dst = 0, .dst_len = 0, .protocol = if (cfg.lease_left != null) RTPROT_DHCP else RTPROT_BOOT, .scope = RT_SCOPE_UNIVERSE, .type = RTN_UNICAST, .gateway = cfg.gateway, .oif = CARD_INDEX };
-        n += 1;
-    }
-    if (card) {
-        out[n] = .{ .table = RT_TABLE_MAIN, .dst = cfg.address & mask(cfg.prefix), .dst_len = cfg.prefix, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_LINK, .type = RTN_UNICAST, .oif = CARD_INDEX, .prefsrc = cfg.address };
-        n += 1;
-        out[n] = .{ .table = RT_TABLE_LOCAL, .dst = cfg.address, .dst_len = 32, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_HOST, .type = RTN_LOCAL, .oif = CARD_INDEX, .prefsrc = cfg.address };
-        n += 1;
-    }
-    out[n] = .{ .table = RT_TABLE_LOCAL, .dst = LOOPBACK_NET, .dst_len = 8, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_HOST, .type = RTN_LOCAL, .oif = LOOPBACK_INDEX, .prefsrc = LOOPBACK_ADDR };
-    out[n + 1] = .{ .table = RT_TABLE_LOCAL, .dst = LOOPBACK_ADDR, .dst_len = 32, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_HOST, .type = RTN_LOCAL, .oif = LOOPBACK_INDEX, .prefsrc = LOOPBACK_ADDR };
-    return out[0 .. n + 2];
+    if (card and cfg.gateway != 0) R.add(out, &n, .{ .table = RT_TABLE_MAIN, .dst = 0, .dst_len = 0, .protocol = if (cfg.lease_left != null) RTPROT_DHCP else RTPROT_BOOT, .scope = RT_SCOPE_UNIVERSE, .type = RTN_UNICAST, .gateway = cfg.gateway, .oif = CARD_INDEX });
+    for (cfg.others) |*o| if (o.address != 0 and o.gateway != 0)
+        R.add(out, &n, .{ .table = RT_TABLE_MAIN, .dst = 0, .dst_len = 0, .protocol = if (o.lease_left != null) RTPROT_DHCP else RTPROT_BOOT, .scope = RT_SCOPE_UNIVERSE, .type = RTN_UNICAST, .gateway = o.gateway, .oif = o.index, .priority = o.metric });
+    if (card) R.add(out, &n, .{ .table = RT_TABLE_MAIN, .dst = cfg.address & mask(cfg.prefix), .dst_len = cfg.prefix, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_LINK, .type = RTN_UNICAST, .oif = CARD_INDEX, .prefsrc = cfg.address });
+    for (cfg.others) |*o| if (o.address != 0)
+        R.add(out, &n, .{ .table = RT_TABLE_MAIN, .dst = o.address & mask(o.prefix), .dst_len = o.prefix, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_LINK, .type = RTN_UNICAST, .oif = o.index, .prefsrc = o.address });
+    if (card) R.add(out, &n, .{ .table = RT_TABLE_LOCAL, .dst = cfg.address, .dst_len = 32, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_HOST, .type = RTN_LOCAL, .oif = CARD_INDEX, .prefsrc = cfg.address });
+    for (cfg.others) |*o| if (o.address != 0)
+        R.add(out, &n, .{ .table = RT_TABLE_LOCAL, .dst = o.address, .dst_len = 32, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_HOST, .type = RTN_LOCAL, .oif = o.index, .prefsrc = o.address });
+    R.add(out, &n, .{ .table = RT_TABLE_LOCAL, .dst = LOOPBACK_NET, .dst_len = 8, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_HOST, .type = RTN_LOCAL, .oif = LOOPBACK_INDEX, .prefsrc = LOOPBACK_ADDR });
+    R.add(out, &n, .{ .table = RT_TABLE_LOCAL, .dst = LOOPBACK_ADDR, .dst_len = 32, .protocol = RTPROT_KERNEL, .scope = RT_SCOPE_HOST, .type = RTN_LOCAL, .oif = LOOPBACK_INDEX, .prefsrc = LOOPBACK_ADDR });
+    return out[0..n];
 }
 
-/// The route a datagram to `dst` takes (`ip route get`); null when
-/// there is none (`ENETUNREACH`).
+/// The route a datagram to `dst` takes (`ip route get`), as the stack
+/// takes it: a local address; else the subnet of the longest prefix that
+/// holds it; else the default route of the lowest metric (the card's,
+/// metric 0, first). Null when there is none (`ENETUNREACH`).
 pub fn lookup(cfg: Config, dst: u32) ?Route {
-    if (dst >> 24 == 127 or (cfg.address != 0 and dst == cfg.address))
+    var local = dst >> 24 == 127 or (cfg.address != 0 and dst == cfg.address);
+    for (cfg.others) |*o| local = local or (o.address != 0 and dst == o.address);
+    if (local)
         return .{ .table = RT_TABLE_LOCAL, .dst = dst, .dst_len = 32, .protocol = 0, .scope = RT_SCOPE_UNIVERSE, .type = RTN_LOCAL, .oif = LOOPBACK_INDEX, .prefsrc = if (dst >> 24 == 127) LOOPBACK_ADDR else dst, .flags = RTM_F_CLONED };
-    if (cfg.card == null or cfg.address == 0) return null;
-    var r: Route = .{ .table = RT_TABLE_MAIN, .dst = dst, .dst_len = 32, .protocol = 0, .scope = RT_SCOPE_UNIVERSE, .type = RTN_UNICAST, .oif = CARD_INDEX, .prefsrc = cfg.address, .flags = RTM_F_CLONED };
-    if (dst & mask(cfg.prefix) == cfg.address & mask(cfg.prefix)) return r;
-    if (cfg.gateway == 0) return null;
-    r.gateway = cfg.gateway;
-    return r;
+    const card = cfg.card != null and cfg.address != 0;
+    var best: ?Route = null;
+    var best_len: i32 = -1;
+    const base: Route = .{ .table = RT_TABLE_MAIN, .dst = dst, .dst_len = 32, .protocol = 0, .scope = RT_SCOPE_UNIVERSE, .type = RTN_UNICAST, .oif = CARD_INDEX, .flags = RTM_F_CLONED };
+    if (card and dst & mask(cfg.prefix) == cfg.address & mask(cfg.prefix)) {
+        best = base;
+        best.?.prefsrc = cfg.address;
+        best_len = cfg.prefix;
+    }
+    for (cfg.others) |*o| if (o.onSubnet(dst) and @as(i32, o.prefix) > best_len) {
+        best = base;
+        best.?.oif = o.index;
+        best.?.prefsrc = o.address;
+        best_len = o.prefix;
+    };
+    if (best) |b| return b;
+    var metric: u64 = std.math.maxInt(u64);
+    if (card and cfg.gateway != 0) {
+        best = base;
+        best.?.prefsrc = cfg.address;
+        best.?.gateway = cfg.gateway;
+        metric = 0;
+    }
+    for (cfg.others) |*o| if (o.address != 0 and o.gateway != 0 and o.metric < metric) {
+        best = base;
+        best.?.oif = o.index;
+        best.?.prefsrc = o.address;
+        best.?.gateway = o.gateway;
+        metric = o.metric;
+    };
+    return best;
 }
 
 /// An `RTM_NEWROUTE` message for `r`, laid out as Linux's
@@ -978,6 +1178,7 @@ pub fn writeRouteAs(w: *Writer, kind: u16, r: Route, flags: u16, seq: u32, port:
     if (r.dst_len != 0) w.attrAddr(RTA_DST, r.dst);
     if (r.prefsrc) |s| w.attrAddr(RTA_PREFSRC, s);
     if (r.gateway) |g| w.attrAddr(RTA_GATEWAY, g);
+    if (r.priority != 0) w.attrU32(RTA_PRIORITY, r.priority);
     w.attrU32(RTA_OIF, r.oif);
     return w.end();
 }
@@ -986,14 +1187,18 @@ pub fn writeRouteAs(w: *Writer, kind: u16, r: Route, flags: u16, seq: u32, port:
 /// (`RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`, `RTMGRP_IPV4_ROUTE`).
 pub const Told = struct { group: u32, bytes: []const u8 };
 
-/// The most messages one change makes (`changes`): the link, an address
-/// gone and one come, four routes gone and four come.
-pub const TOLD_MAX = 11;
+/// The most messages one change makes (`changes`): the link, every
+/// address gone and come, every route gone and come.
+pub const TOLD_MAX = 1 + 2 * MAX_ADDRS + 2 * MAX_ROUTES;
 /// Room for all of them.
-pub const TOLD_BYTES = 1536;
+pub const TOLD_BYTES = 128 * TOLD_MAX;
+
+fn sameAddr(a: Addr, b: Addr) bool {
+    return a.index == b.index and a.address == b.address and a.prefix == b.prefix;
+}
 
 fn sameRoute(a: Route, b: Route) bool {
-    return a.table == b.table and a.dst == b.dst and a.dst_len == b.dst_len and a.protocol == b.protocol and a.scope == b.scope and a.type == b.type and a.gateway == b.gateway and a.oif == b.oif and a.prefsrc == b.prefsrc;
+    return a.table == b.table and a.dst == b.dst and a.dst_len == b.dst_len and a.protocol == b.protocol and a.scope == b.scope and a.type == b.type and a.gateway == b.gateway and a.oif == b.oif and a.prefsrc == b.prefsrc and a.priority == b.priority;
 }
 
 /// What the sockets that listen are told when the configuration goes
@@ -1005,55 +1210,78 @@ fn sameRoute(a: Route, b: Route) bool {
 /// comes). Sequence number and port 0: from the kernel, asked by nobody.
 /// Written into `buf`; the messages are slices of it, in `out`.
 pub fn changes(before: Config, after: Config, buf: *[TOLD_BYTES]u8, out: *[TOLD_MAX]Told) []Told {
-    var n: usize = 0;
-    var w: Writer = .{ .buf = buf };
-    const add = struct {
-        fn f(wr: *Writer, list: *[TOLD_MAX]Told, count: *usize, group: u32, ok: bool) void {
-            if (!ok or count.* == TOLD_MAX) return;
-            list[count.*] = .{ .group = group, .bytes = wr.buf[wr.start..wr.len] };
-            count.* += 1;
-        }
-    }.f;
+    var t: Telling = .{ .w = .{ .buf = buf }, .out = out };
+    // A part a function, none inlined: each has its own frame, one at a
+    // time.
+    linkChanges(&t, &before, &after);
+    addrChanges(&t, &before, &after);
+    routeChanges(&t, &before, &after);
+    return out[0..t.n];
+}
 
-    // The card's link.
+/// The messages `changes` has written so far.
+const Telling = struct {
+    w: Writer,
+    out: *[TOLD_MAX]Told,
+    n: usize = 0,
+
+    fn add(t: *Telling, group: u32, ok: bool) void {
+        if (!ok or t.n == TOLD_MAX) return;
+        t.out[t.n] = .{ .group = group, .bytes = t.w.buf[t.w.start..t.w.len] };
+        t.n += 1;
+    }
+};
+
+/// The card's link.
+noinline fn linkChanges(t: *Telling, before: *const Config, after: *const Config) void {
     var old_links: [2]Link = undefined;
     var new_links: [2]Link = undefined;
-    const lb = old_links[0..stackLinks(&before, &old_links)];
-    const la = new_links[0..stackLinks(&after, &new_links)];
+    const lb = old_links[0..stackLinks(before, &old_links)];
+    const la = new_links[0..stackLinks(after, &new_links)];
     if (la.len == 2) {
         const was: u32 = if (lb.len == 2) lb[1].flags else 0;
-        if (lb.len != 2 or was != la[1].flags) add(&w, out, &n, RTMGRP_LINK, writeLinkChanged(&w, la[1], was ^ la[1].flags, 0, 0, 0));
+        if (lb.len != 2 or was != la[1].flags) t.add(RTMGRP_LINK, writeLinkChanged(&t.w, la[1], was ^ la[1].flags, 0, 0, 0));
     }
+}
 
-    // The card's address.
-    var old_addrs: [2]Addr = undefined;
-    var new_addrs: [2]Addr = undefined;
-    const ab = addrs(before, &old_addrs);
-    const aa = addrs(after, &new_addrs);
-    const same_addr = ab.len == aa.len and (ab.len < 2 or (ab[1].address == aa[1].address and ab[1].prefix == aa[1].prefix));
-    if (!same_addr) {
-        if (ab.len == 2) add(&w, out, &n, RTMGRP_IPV4_IFADDR, writeAddrAs(&w, RTM_DELADDR, ab[1], 0, 0, 0));
-        if (aa.len == 2) add(&w, out, &n, RTMGRP_IPV4_IFADDR, writeAddrAs(&w, RTM_NEWADDR, aa[1], 0, 0, 0));
+/// The addresses: those gone, then those come.
+noinline fn addrChanges(t: *Telling, before: *const Config, after: *const Config) void {
+    var old_addrs: [MAX_ADDRS]Addr = undefined;
+    var new_addrs: [MAX_ADDRS]Addr = undefined;
+    const ab = addrs(before.*, &old_addrs);
+    const aa = addrs(after.*, &new_addrs);
+    for (ab) |a| {
+        const stays = for (aa) |x| {
+            if (sameAddr(a, x)) break true;
+        } else false;
+        if (!stays) t.add(RTMGRP_IPV4_IFADDR, writeAddrAs(&t.w, RTM_DELADDR, a, 0, 0, 0));
     }
+    for (aa) |a| {
+        const was = for (ab) |x| {
+            if (sameAddr(a, x)) break true;
+        } else false;
+        if (!was) t.add(RTMGRP_IPV4_IFADDR, writeAddrAs(&t.w, RTM_NEWADDR, a, 0, 0, 0));
+    }
+}
 
-    // The routes.
-    var old_routes: [5]Route = undefined;
-    var new_routes: [5]Route = undefined;
-    const rb = routes(before, &old_routes);
-    const ra = routes(after, &new_routes);
+/// The routes: those gone, then those come.
+noinline fn routeChanges(t: *Telling, before: *const Config, after: *const Config) void {
+    var old_routes: [MAX_ROUTES]Route = undefined;
+    var new_routes: [MAX_ROUTES]Route = undefined;
+    const rb = routes(before.*, &old_routes);
+    const ra = routes(after.*, &new_routes);
     for (rb) |r| {
         const stays = for (ra) |x| {
             if (sameRoute(r, x)) break true;
         } else false;
-        if (!stays) add(&w, out, &n, RTMGRP_IPV4_ROUTE, writeRouteAs(&w, RTM_DELROUTE, r, 0, 0, 0));
+        if (!stays) t.add(RTMGRP_IPV4_ROUTE, writeRouteAs(&t.w, RTM_DELROUTE, r, 0, 0, 0));
     }
     for (ra) |r| {
         const was = for (rb) |x| {
             if (sameRoute(r, x)) break true;
         } else false;
-        if (!was) add(&w, out, &n, RTMGRP_IPV4_ROUTE, writeRouteAs(&w, RTM_NEWROUTE, r, 0, 0, 0));
+        if (!was) t.add(RTMGRP_IPV4_ROUTE, writeRouteAs(&t.w, RTM_NEWROUTE, r, 0, 0, 0));
     }
-    return out[0..n];
 }
 
 /// What `dumpStep` did with one message.
@@ -1068,8 +1296,9 @@ pub const Step = enum {
     end,
 };
 
-/// Write the `i`th message of the dump `d` into `w` (`NLM_F_MULTI`).
-pub fn dumpStep(d: Dump, cfg: Config, i: usize, w: *Writer, seq: u32, port: u32) Step {
+/// Write the `i`th message of the dump `d` into `w` (`NLM_F_MULTI`). Not
+/// inlined: its lists are large.
+pub noinline fn dumpStep(d: Dump, cfg: Config, i: usize, w: *Writer, seq: u32, port: u32) Step {
     switch (d.kind) {
         .link => {
             var all: [MAX_LINKS]Link = undefined;
@@ -1080,7 +1309,7 @@ pub fn dumpStep(d: Dump, cfg: Config, i: usize, w: *Writer, seq: u32, port: u32)
         .addr => {
             // (No IPv6 here: a dump of its addresses is empty.)
             if (d.family == AF_INET6) return .end;
-            var all: [2]Addr = undefined;
+            var all: [MAX_ADDRS]Addr = undefined;
             const list = addrs(cfg, &all);
             if (i >= list.len) return .end;
             if (d.index != 0 and list[i].index != d.index) return .skipped;
@@ -1088,7 +1317,7 @@ pub fn dumpStep(d: Dump, cfg: Config, i: usize, w: *Writer, seq: u32, port: u32)
         },
         .route => {
             if (d.family == AF_INET6) return .end;
-            var all: [5]Route = undefined;
+            var all: [MAX_ROUTES]Route = undefined;
             const list = routes(cfg, &all);
             if (i >= list.len) return .end;
             if (d.table != 0 and list[i].table != d.table) return .skipped;
@@ -1196,7 +1425,7 @@ pub fn ifreq(request: u64, r: *[IFREQ]u8, cfg: *const Config) u16 {
             @memcpy(u[2..8], &l.mac);
         },
         SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFBRDADDR => {
-            var addrs_: [2]Addr = undefined;
+            var addrs_: [MAX_ADDRS]Addr = undefined;
             const a = for (addrs(cfg.*, &addrs_)) |one| {
                 if (one.index == l.index) break one;
             } else return E.ADDRNOTAVAIL;

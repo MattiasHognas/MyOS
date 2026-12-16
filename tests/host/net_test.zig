@@ -494,3 +494,35 @@ test "DHCP: a lease's times (T1 at half, T2 at seven eighths, or as the server s
     buf[len + 1] = 3; // a length that is not 4
     try expect(dhcp.parseReply(buf[0 .. len + 13], 42, mac) == null);
 }
+
+test "a raw socket's datagram: its header's length checked; total length, checksum, and the source and identification left 0 filled in" {
+    // A datagram as a DHCP client or ping write one for an `IPPROTO_RAW` socket:
+    // 0 where the kernel fills in, a UDP payload of 8 bytes.
+    var d = [_]u8{ 0x45, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x40, 0x11, 0x12, 0x34, 0, 0, 0, 0, 192, 168, 50, 1 } ++ [_]u8{ 0, 68, 0, 67, 0, 8, 0, 0 };
+    try expectEqual(@as(?usize, 20), net.rawHeaderLen(&d));
+    net.fillRawHeader(&d, net.ip(192, 168, 50, 2), 0x0102);
+    const p = net.parseIpv4(&d).?;
+    try expectEqual(net.ip(192, 168, 50, 2), p.src);
+    try expectEqual(net.ip(192, 168, 50, 1), p.dst);
+    try expectEqual(@as(u16, 28), std.mem.readInt(u16, d[2..4], .big));
+    try expectEqual(@as(u16, 0x0102), std.mem.readInt(u16, d[4..6], .big));
+    try expectEqual(@as(u16, 0), net.checksum(d[0..20], 0));
+    // What the program set stays: its source and identification.
+    var e = d;
+    e[4] = 0xaa;
+    e[15] = 9;
+    net.fillRawHeader(&e, net.ip(10, 0, 0, 1), 0x0303);
+    try expectEqual(@as(u8, 0xaa), e[4]);
+    try expectEqual(net.ip(192, 168, 50, 9), net.parseIpv4(&e).?.src);
+    try expectEqual(@as(u16, 0), net.checksum(e[0..20], 0));
+    // Shorter than a header, a header length under 5 words or past the end.
+    try expect(net.rawHeaderLen(d[0..19]) == null);
+    var short = d;
+    short[0] = 0x44;
+    try expect(net.rawHeaderLen(&short) == null);
+    var long = d;
+    long[0] = 0x48;
+    try expect(net.rawHeaderLen(long[0..28]) == null);
+    const padded = long ++ @as([4]u8, @splat(0));
+    try expectEqual(@as(?usize, 32), net.rawHeaderLen(&padded));
+}

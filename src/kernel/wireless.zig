@@ -96,6 +96,14 @@ pub fn firstInterface(idx: u32) u32 {
     return 0;
 }
 
+/// The channel at `freq` of the radio `idx` as the regulatory domain
+/// allows it (passive where it forbids sending first, `NO_IR`).
+pub fn channel(idx: u32, freq: u32) ?radio.Channel {
+    gate.lock();
+    defer gate.unlock();
+    return cfg.channelOf(idx, freq);
+}
+
 pub fn scanResult(idx: u32, r: radio.BssReport) bool {
     gate.lock();
     defer gate.unlock();

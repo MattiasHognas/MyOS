@@ -75,6 +75,9 @@ const Wlan = struct {
     /// The interface is up, and its port open (as last told to `links`).
     up: bool = false,
     carrier: bool = false,
+    /// The channel and signal of the frame being taken.
+    rx_freq: u32 = 0,
+    rx_signal: i8 = 0,
 
     scan_freqs: [MAX_SCAN_FREQS]u32 = undefined,
     n_freqs: usize = 0,
@@ -91,6 +94,27 @@ const Wlan = struct {
     ticking: bool = false,
     /// Threads of its own running (scans, deadlines).
     threads: std.atomic.Value(u32) = .init(0),
+    /// What its scans did (for the tests).
+    scans: ScanStats = .{},
+};
+
+/// What the station's scans did, counted since it came: channels
+/// scanned, passed over (not the radio's, or disabled), scanned
+/// actively and passively; probes sent; beacons and probe responses
+/// taken as results, refused by `nl80211`, and heard with no scan
+/// running; every frame heard; the flags of the last channel looked at.
+pub const ScanStats = struct {
+    scans: u32 = 0,
+    channels: u32 = 0,
+    skipped: u32 = 0,
+    active: u32 = 0,
+    passive: u32 = 0,
+    probes: u32 = 0,
+    results: u32 = 0,
+    refused: u32 = 0,
+    late: u32 = 0,
+    heard: u32 = 0,
+    last_flags: u32 = 0,
 };
 
 /// The one station there is (the threads it starts find it here).
@@ -164,6 +188,8 @@ fn postEvents(w: *Wlan) void {
         .leave => |x| post(w.ifindex, .{ .frame = .{ .cmd = if (x.disassoc) nl80211.CMD.DISASSOCIATE else nl80211.CMD.DEAUTHENTICATE } }, x.frame, &.{}, &.{}),
         .disconnect => |x| post(w.ifindex, .{ .disconnect = .{ .reason = x.reason, .by_ap = x.by_ap } }, &.{}, &.{}, &.{}),
         .control_port => |x| post(w.ifindex, .{ .control_port = .{ .src = x.src, .ethertype = x.ethertype, .unencrypted = x.unencrypted } }, x.payload, &.{}, &.{}),
+        .unprot_leave => |x| post(w.ifindex, .{ .frame = .{ .cmd = if (x.disassoc) nl80211.CMD.UNPROT_DISASSOCIATE else nl80211.CMD.UNPROT_DEAUTHENTICATE } }, x.frame, &.{}, &.{}),
+        .rx_mgmt => |f| post(w.ifindex, .{ .rx_mgmt = .{ .freq = w.rx_freq, .signal = w.rx_signal } }, f, &.{}, &.{}),
     };
 }
 
@@ -252,9 +278,13 @@ fn ticker() void {
 /// A frame heard on the radio (the air's thread).
 fn heard(ctx: *anyopaque, f: []const u8, freq: u32, signal_dbm: i8) void {
     const w: *Wlan = @ptrCast(@alignCast(ctx));
+    _ = @atomicRmw(u32, &w.scans.heard, .Add, 1, .monotonic);
     if (station.scanResult(f)) |h| {
-        if (!w.scanning.load(.acquire)) return;
-        _ = wireless.scanResult(w.wiphy, .{
+        if (!w.scanning.load(.acquire)) {
+            _ = @atomicRmw(u32, &w.scans.late, .Add, 1, .monotonic);
+            return;
+        }
+        const taken = wireless.scanResult(w.wiphy, .{
             .bssid = h.bssid,
             .freq = freq,
             .tsf = h.beacon.timestamp,
@@ -264,14 +294,13 @@ fn heard(ctx: *anyopaque, f: []const u8, freq: u32, signal_dbm: i8) void {
             .ies = h.beacon.ies,
             .probe_response = h.probe_response,
         });
-        return;
-    }
-    // Action frames to the program that registered for them.
-    if (f.len >= 24 and f[0] == 0xD0 and std.mem.eql(u8, f[4..10], &w.st.own)) {
-        post(w.ifindex, .{ .rx_mgmt = .{ .freq = freq, .signal = signal_dbm } }, f, &.{}, &.{});
+        _ = @atomicRmw(u32, if (taken) &w.scans.results else &w.scans.refused, .Add, 1, .monotonic);
         return;
     }
     w.mutex.lock();
+    // (Where an action frame for the programs registered for it was heard.)
+    w.rx_freq = freq;
+    w.rx_signal = signal_dbm;
     w.st.receive(f, signal_dbm, clock.nanos(), &w.out);
     const changed = finish(w);
     w.mutex.unlock();
@@ -330,15 +359,28 @@ fn scanner() void {
     const w = the.?;
     defer _ = w.threads.fetchSub(1, .acq_rel);
     var buf: [700]u8 = undefined;
+    w.scans.scans += 1;
     for (w.scan_freqs[0..w.n_freqs]) |freq| {
         if (w.abort.load(.acquire)) break;
+        const ch = wireless.channel(w.wiphy, freq) orelse {
+            w.scans.skipped += 1;
+            continue;
+        };
+        w.scans.last_flags = ch.flags;
+        if (ch.flags & radio.Channel.DISABLED != 0) {
+            w.scans.skipped += 1;
+            continue;
+        }
         hwsim.setChannel(w.hw, freq);
-        const ch = desc.channel(freq) orelse continue;
         const active = w.n_ssids != 0 and ch.flags & radio.Channel.NO_IR == 0;
+        w.scans.channels += 1;
+        if (active) w.scans.active += 1 else w.scans.passive += 1;
         if (active) for (0..w.n_ssids) |k| {
             w.scan_seq +%= 1;
             const rates: []const u8 = if (freq < 3000) &.{ 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 } else &.{ 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
-            if (station.probeRequest(&buf, w.st.own, w.scan_seq, w.scan_ssids[k][0..w.scan_ssid_lens[k]], rates, w.scan_ie[0..w.scan_ie_len])) |p| _ = hwsim.send(w.hw, p);
+            if (station.probeRequest(&buf, w.st.own, w.scan_seq, w.scan_ssids[k][0..w.scan_ssid_lens[k]], rates, w.scan_ie[0..w.scan_ie_len])) |p| {
+                if (hwsim.send(w.hw, p)) w.scans.probes += 1;
+            }
         };
         timer.sleepMs(if (active) DWELL_ACTIVE_MS else DWELL_PASSIVE_MS);
     }
@@ -443,7 +485,10 @@ fn mgmtTx(ctx: *anyopaque, ifindex: u32, freq: u32, f: []const u8) radio.Error!v
     _ = ifindex;
     _ = freq;
     const w = ctxOf(ctx);
-    if (!hwsim.send(w.hw, f)) return error.NoMemory;
+    w.mutex.lock();
+    defer w.mutex.unlock();
+    w.st.sendMgmt(f, &w.out) catch |e| return stationError(e);
+    _ = finish(w);
 }
 
 fn controlPortTx(ctx: *anyopaque, req: *const radio.ControlPortTx) radio.Error!void {
@@ -515,7 +560,7 @@ pub fn plugVirtual() ?u32 {
     };
     w.wiphy = idx;
     w.ifindex = wireless.firstInterface(idx);
-    var l: links.Link = .{ .index = w.ifindex, .mac = ADDR, .ctx = w, .send = linkSend, .set_up = linkSetUp };
+    var l: links.Link = .{ .index = w.ifindex, .mac = ADDR, .ctx = w, .send = linkSend, .set_up = linkSetUp, .dhcp = true };
     @memcpy(l.name[0..5], "wlan0");
     l.name_len = 5;
     _ = links.add(l);
@@ -544,6 +589,18 @@ pub fn unplug() bool {
     the = null;
     heap.allocator.destroy(w);
     return true;
+}
+
+/// What its scans did (for the tests).
+pub fn scanStats() ?ScanStats {
+    const w = the orelse return null;
+    return w.scans;
+}
+
+/// Whether the radio hears through the station there is (for the tests).
+pub fn listening() bool {
+    const w = the orelse return false;
+    return hwsim.listener(w.hw) == @as(*anyopaque, w);
 }
 
 /// What the station has counted (for the tests).

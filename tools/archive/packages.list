@@ -93,11 +93,15 @@ libnghttp2-14 1.64.0-1.1+deb13u1 76188 896cb217537c09251fb909b8541349010ac279d80
 libnghttp3-9 1.8.0-1 67656 388e4c33b72829cbf0d098afdc8539fa5ba7458eddb077f5538fdb4d5538716b pool/main/n/nghttp3/libnghttp3-9_1.8.0-1_amd64.deb
 libngtcp2-16 1.11.0-1+deb13u1 131904 627eec81ebbd48c4e6091f5cd9dc5070b792b7075000eed60ab08c7daa961caf pool/main/n/ngtcp2/libngtcp2-16_1.11.0-1+deb13u1_amd64.deb
 libngtcp2-crypto-gnutls8 1.11.0-1+deb13u1 29524 2a7f109c0c4db6a800e4661c5e5e34e1f1f83c8162482276183d1ada9da7c96c pool/main/n/ngtcp2/libngtcp2-crypto-gnutls8_1.11.0-1+deb13u1_amd64.deb
+libnl-3-200 3.7.0-2 59432 ce5c153953016be42def7b105f37d55eae07a9608d1dfe6bcb03cc017fc384cb pool/main/libn/libnl3/libnl-3-200_3.7.0-2_amd64.deb
+libnl-genl-3-200 3.7.0-2 18136 8f2f81ef4c6f8636f0b0cb2ff40b3c54a497d121f49c485620ae43c94782cd94 pool/main/libn/libnl3/libnl-genl-3-200_3.7.0-2_amd64.deb
+libnl-route-3-200 3.7.0-2 181704 1c8c95542688996cff8e954583642b10a3bd78b69954f565fda62144c2bc3897 pool/main/libn/libnl3/libnl-route-3-200_3.7.0-2_amd64.deb
 libp11-kit0 0.25.5-3 425240 784bf2063e166c8bc851a32623b74ebd85c499043a9d57c5bbd64fa63447f45a pool/main/p/p11-kit/libp11-kit0_0.25.5-3_amd64.deb
 libpango-1.0-0 1.56.3-1 226324 4fa38472696d2ddb10bfc9a4692a9446e8478fdb1f48c769a609fc9fec3adfc5 pool/main/p/pango1.0/libpango-1.0-0_1.56.3-1_amd64.deb
 libpangocairo-1.0-0 1.56.3-1 35748 6994729c5b7a9649661ec078cf039991f22eff44600543aa917894f83c89cd05 pool/main/p/pango1.0/libpangocairo-1.0-0_1.56.3-1_amd64.deb
 libpangoft2-1.0-0 1.56.3-1 55568 b506cf66f78ddf542ddb4bb4a68b3d748d41caa6e190e4480430a6630c1e5105 pool/main/p/pango1.0/libpangoft2-1.0-0_1.56.3-1_amd64.deb
 libpciaccess0 0.17-3+b3 51920 d9a0091071635a84e837051e4813005ac445071731becea28fba4d9806df5252 pool/main/libp/libpciaccess/libpciaccess0_0.17-3+b3_amd64.deb
+libpcsclite1 2.3.3-1 55248 a8bc4725549060d1e696d358e32a3699d947d5381871553a290389830bebccbd pool/main/p/pcsc-lite/libpcsclite1_2.3.3-1_amd64.deb
 libperl5.40 5.40.1-6+deb13u1 4325996 e44777ff47ad248d1debd57e1f96ab5e89061a341008ae39880ba3b5fc15f273 pool/main/p/perl/libperl5.40_5.40.1-6+deb13u1_amd64.deb
 libpipeline1 1.5.8-1 41992 edf2aadc18f204a3ebbda0ca2797bf0d1fe8f6534ac1b2c23195561eec87a796 pool/main/libp/libpipeline/libpipeline1_1.5.8-1_amd64.deb
 libpixman-1-0 0.44.0-3 247888 3862c87596f6b4b60fc916395fd69aa10af28a875a8e5c081a8cf30ddd120bd6 pool/main/p/pixman/libpixman-1-0_0.44.0-3_amd64.deb
@@ -105,6 +109,7 @@ libpng16-16t64 1.6.48-1+deb13u5 283204 2465b4e9fa85cff54dc10a6da3e64074d8d9292c8
 libproc2-0 2:4.0.4-9 65596 c9d61caab1b2ddfc3f17edb95be31b9809fcb2daf27d853dff615bc4ebd08b4b pool/main/p/procps/libproc2-0_4.0.4-9_amd64.deb
 libpsl5t64 0.21.2-1.1+b1 57188 59d42bb1f9ebc0d1776fe616efb08a7a8568b05982e00f70b03c63863db768ab pool/main/libp/libpsl/libpsl5t64_0.21.2-1.1+b1_amd64.deb
 libpython3.13-minimal 3.13.5-2+deb13u5 863168 a4aa6a9a8c77f87bfe545e1d14ec42c001d189ace90e3aa75deec882b39dee49 pool/main/p/python3.13/libpython3.13-minimal_3.13.5-2+deb13u5_amd64.deb
+libreadline8t64 8.2-6 168832 eeadf2b5e755c9f183883feea2d9b5b28560284275d5f54d3e55d0923b1d0967 pool/main/r/readline/libreadline8t64_8.2-6_amd64.deb
 librtmp1 2.4+20151223.gitfa8646d.1-2+b5 58840 93baa2004cbe6c8721b9e81beed078612540aef120970b4751305c51c6697368 pool/main/r/rtmpdump/librtmp1_2.4+20151223.gitfa8646d.1-2+b5_amd64.deb
 libsasl2-2 2.1.28+dfsg1-9 57512 66e49d7ae026811b49a0050f18b0325960a2625ffd1ff60d91b7844a815fa9d2 pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-9_amd64.deb
 libsasl2-modules-db 2.1.28+dfsg1-9 19768 a5c38659fbd62c33c6d9bfa2be43e75a572d1818531aad32dd74d0a58cc4bd19 pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28+dfsg1-9_amd64.deb
@@ -179,6 +184,7 @@ perl-modules-5.40 5.40.1-6+deb13u1 3013728 4c46cdd8f3135aa1c95f07e817f8e5d9be590
 procps 2:4.0.4-9 882088 4db90bb6776772fc52585d6b1fbfc52ec2a85480e1b4363b743fbb2ffa2a5375 pool/main/p/procps/procps_4.0.4-9_amd64.deb
 python3-minimal 3.13.5-1 27248 a5d2371bebf3689f676e3f3bae800371bcc4392a8a51269e23d528249b399615 pool/main/p/python3-defaults/python3-minimal_3.13.5-1_amd64.deb
 python3.13-minimal 3.13.5-2+deb13u5 2224552 c1fda9e7b1bf15b2fa75a238d8a8710e142fe14c722fc650c5fc614f078c9073 pool/main/p/python3.13/python3.13-minimal_3.13.5-2+deb13u5_amd64.deb
+readline-common 8.2-6 69360 f77e8aa0bf0de618f11cb0b21658a4ed60f177d63b3cf26d7fc3706b6d0eaaa9 pool/main/r/readline/readline-common_8.2-6_all.deb
 runit-helper 2.16.4 7296 8a5866d3036a1645a1cff2bfe7dcf5b62e8d2c30ec31a115d4ccd2486645a54e pool/main/d/dh-runit/runit-helper_2.16.4_all.deb
 seatd 0.9.1-1 27312 f2f36d7660ca281c1e2603c21f6f87acc0990149017a49777d222cdca9a4a3c6 pool/main/s/seatd/seatd_0.9.1-1_amd64.deb
 sensible-utils 0.0.25 24992 873a9b73c3478cc3148cdbf5cc2084949a0a8e4fa16131d1cbc895d2f1f3470e pool/main/s/sensible-utils/sensible-utils_0.0.25_all.deb
@@ -194,5 +200,6 @@ vim-tiny 2:9.1.1230-2 775840 675534b5adc7b92603287feac3cbfd5cbb4f5f0dc301878e40e
 vulkan-tools 1.4.304.0+dfsg1-1 304412 742d1cd78c333a94b8214e21ba455d47884dc32f110016ffe6998cf88f2a2f94 pool/main/v/vulkan-tools/vulkan-tools_1.4.304.0+dfsg1-1_amd64.deb
 wayland-utils 1.2.0-2 16776 cea7102753e9c070b17061f288e2ae00b80c951a8ccd6c281afef53fe9357fc8 pool/main/w/wayland-utils/wayland-utils_1.2.0-2_amd64.deb
 wlr-randr 0.4.1-1 12328 fd6a462fca32c9555f11b40eaeba61c7c31ed7b56d0cbd5bb3db06f92d0ec4fb pool/main/w/wlr-randr/wlr-randr_0.4.1-1_amd64.deb
+wpasupplicant 2:2.10-24 1426452 99f50410baddebd421497703ad9b6d0e05deb3dfda99a96b2814f630d9b84498 pool/main/w/wpa/wpasupplicant_2.10-24_amd64.deb
 wtype 0.4-3 9700 242f187a2da3a910fcbf28d4f13d4f6905b1eb2c3c666597dd1e45c4d3258c32 pool/main/w/wtype/wtype_0.4-3_amd64.deb
 xkb-data 2.42-1 789736 196ff18533382f64e057ea49df2bb486bd4275a4cc0917361edb560b8756dada pool/main/x/xkeyboard-config/xkb-data_2.42-1_all.deb

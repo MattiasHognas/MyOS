@@ -274,9 +274,9 @@ pub fn runProgramArgs(path: []const u8, argv: []const []const u8, envp: []const 
 /// number of the first failing check.
 pub fn resolveNames(path: []const u8) u32 {
     const stack = kernel_root.kernel.net.stack;
-    const before = stack.dns;
-    stack.dns = 0x7F00_0001;
-    defer stack.dns = before;
+    const before = stack.card_dhcp.dns;
+    stack.card_dhcp.dns = 0x7F00_0001;
+    defer stack.card_dhcp.dns = before;
     const server = process.spawnPath("/test/dns", .{ .randomize = randomize_layout }) catch return 1;
     var failed: u32 = 0;
     // (The server binds its port at once; a question sent before it has
@@ -299,16 +299,16 @@ pub fn resolveNames(path: []const u8) u32 {
 /// check.
 pub fn resolveByOwnPrograms() u32 {
     const stack = kernel_root.kernel.net.stack;
-    const before = stack.dns;
-    defer stack.dns = before;
+    const before = stack.card_dhcp.dns;
+    defer stack.card_dhcp.dns = before;
     const ping = "/usr/bin/ping";
     var failed: u32 = 0;
-    stack.dns = 0;
+    stack.card_dhcp.dns = 0;
     if (runProgramArgs(ping, &.{ "ping", "-c", "1", "loop.test" }, &.{}) != 2) failed = 1; // nobody to ask
     if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "localhost" }, &.{}) != 0) failed = 2; // /etc/hosts
     if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "127.0.0.1" }, &.{}) != 0) failed = 3;
     if (failed != 0) return failed;
-    stack.dns = 0x7F00_0001;
+    stack.card_dhcp.dns = 0x7F00_0001;
     const server = process.spawnPath("/test/dns", .{ .randomize = randomize_layout }) catch return 4;
     if (runProgramArgs(ping, &.{ "ping", "-c", "1", "loop.test" }, &.{}) != 0) failed = 5;
     if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "LOOP.Test." }, &.{}) != 0) failed = 6;
@@ -3060,7 +3060,7 @@ fn arpCapture(_: *const netdev.Device, frame: []const u8) void {
 pub fn useQemuAddress() void {
     const ip = kernel_root.kernel.net.packet.ip;
     const stack = kernel_root.kernel.net.stack;
-    if (stack.address == ip(10, 0, 2, 15) and stack.gateway == ip(10, 0, 2, 2)) return;
+    if (stack.card.address == ip(10, 0, 2, 15) and stack.card.gateway == ip(10, 0, 2, 2)) return;
     stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), ip(10, 0, 2, 2));
 }
 
@@ -3087,7 +3087,7 @@ pub fn networkNoAddress() u32 {
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     const host = ip(10, 0, 2, 2);
-    if (stack.address != 0 or stack.netmask != 0 or stack.gateway != 0 or stack.lease != null) return 1;
+    if (stack.card.address != 0 or stack.card.netmask != 0 or stack.card.gateway != 0 or stack.card_dhcp.lease != null) return 1;
     if (!loopbackWorks()) return 2;
     const u = stack.udpOpen() catch return 3;
     defer stack.udpClose(u);
@@ -3100,7 +3100,7 @@ pub fn networkNoAddress() u32 {
     // By hand.
     stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), host);
     defer stack.clearAddress();
-    if (stack.address != ip(10, 0, 2, 15) or stack.netmask != ip(255, 255, 255, 0) or stack.gateway != host) return 10;
+    if (stack.card.address != ip(10, 0, 2, 15) or stack.card.netmask != ip(255, 255, 255, 0) or stack.card.gateway != host) return 10;
     if (!loopbackWorks()) return 11;
     const card = netdev.first() != null;
     if (card and !stack.ping(host, 0x4d59, 21, 2000)) {
@@ -3120,7 +3120,7 @@ pub fn networkNoAddress() u32 {
     if (card and !stack.ping(host, 0x4d59, 22, 2000)) return 14;
     // Cleared: none again, loopback still there.
     stack.clearAddress();
-    if (stack.address != 0 or stack.gateway != 0) return 15;
+    if (stack.card.address != 0 or stack.card.gateway != 0) return 15;
     if (stack.ping(host, 0x4d59, 23, 500)) return 16;
     if (!loopbackWorks()) return 17;
     return 0;
@@ -3684,7 +3684,7 @@ pub fn networkLinkChange() u32 {
         const flags = std.mem.readInt(u32, message[24..28], .little);
         if ((flags & 0x40 != 0) != running or std.mem.readInt(u32, message[28..32], .little) != 0x10040) return 33;
     }
-    if (!stack.lease_verify) return 18; // the lease to be renewed now
+    if (!stack.card_dhcp.verify) return 18; // the lease to be renewed now
     // Everything back from the echo server: sent again when the link came
     // back, before the timer's next try.
     var got: usize = 0;
@@ -3707,7 +3707,7 @@ pub fn networkLinkChange() u32 {
     const next = stack.leaseNextMs() orelse return 24;
     if (next > clock.nanos() / std.time.ns_per_ms) return 25;
     if (stack.maintainLease(2000) != .renewed) return 26;
-    if (stack.lease_verify) return 27;
+    if (stack.card_dhcp.verify) return 27;
     return 0;
 }
 
@@ -3823,7 +3823,7 @@ pub fn networkNextHop() u32 {
     const stack = kernel_root.kernel.net.stack;
     const packet = kernel_root.kernel.net.packet;
     const ip = packet.ip;
-    const us = stack.address;
+    const us = stack.card.address;
     const gw = ip(10, 0, 2, 2);
     const peer = ip(10, 0, 2, 77);
     const everyone: [6]u8 = @splat(0xFF);
@@ -3912,17 +3912,17 @@ pub fn networkDhcp() u32 {
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     // Wrong on purpose, so that what is there afterwards is the server's.
-    stack.netmask = ip(255, 0, 0, 0);
-    stack.gateway = ip(10, 9, 9, 9);
+    stack.card.netmask = ip(255, 0, 0, 0);
+    stack.card.gateway = ip(10, 9, 9, 9);
     if (!stack.configure(3000)) return 1;
-    if (stack.address != ip(10, 0, 2, 15)) return 2;
-    if (stack.netmask != ip(255, 255, 255, 0)) return 3;
-    if (stack.gateway != ip(10, 0, 2, 2)) return 4;
-    if (stack.dns != ip(10, 0, 2, 3)) return 5;
-    if (stack.lease_seconds == 0) return 6;
-    if (!stack.ping(stack.gateway, 0x4d59, 3, 2000)) return 7;
+    if (stack.card.address != ip(10, 0, 2, 15)) return 2;
+    if (stack.card.netmask != ip(255, 255, 255, 0)) return 3;
+    if (stack.card.gateway != ip(10, 0, 2, 2)) return 4;
+    if (stack.card_dhcp.dns != ip(10, 0, 2, 3)) return 5;
+    if (stack.card_dhcp.lease_seconds == 0) return 6;
+    if (!stack.ping(stack.card.gateway, 0x4d59, 3, 2000)) return 7;
     // Asked again (as when a lease runs out): the same answer.
-    if (!stack.configure(3000) or stack.address != ip(10, 0, 2, 15)) return 8;
+    if (!stack.configure(3000) or stack.card.address != ip(10, 0, 2, 15)) return 8;
     return 0;
 }
 
@@ -3954,9 +3954,9 @@ pub fn networkDhcpLease() u32 {
     defer stack.lease_min_retry_ms = 60_000;
     defer stack.dhcp_deaf = false;
     if (!stack.configure(3000)) return 1;
-    const l = stack.lease orelse return 2;
+    const l = stack.card_dhcp.lease orelse return 2;
     if (l.address != qemu or l.server != ip(10, 0, 2, 2)) return 3;
-    if (l.end_ms - l.start_ms != @as(u64, stack.lease_seconds) * 1000) return 4;
+    if (l.end_ms - l.start_ms != @as(u64, stack.card_dhcp.lease_seconds) * 1000) return 4;
     if (stack.maintainLease(300) != .nothing) return 5; // bound: nothing due
 
     // T1: the server gives it again, for its whole time.
@@ -3972,27 +3972,27 @@ pub fn networkDhcpLease() u32 {
         if (asked_at - shortened_at < 100 * std.time.ns_per_ms) return 10;
         if (at_once != .renewed) return 11;
     }
-    if (stack.address != qemu) return 12;
-    const renewed = stack.lease orelse return 13;
+    if (stack.card.address != qemu) return 12;
+    const renewed = stack.card_dhcp.lease orelse return 13;
     if (renewed.end_ms - renewed.start_ms < 1000 * 1000) return 14; // QEMU's day, not 2 s
 
     // The server in the lease is gone (an address nobody has): renewing
     // gets no answer and the address stays; at T2 everyone is asked,
     // and QEMU's server answers.
     stack.leaseShorten(100, 1500, 30_000);
-    stack.lease.?.server = ip(10, 0, 2, 99);
+    stack.card_dhcp.lease.?.server = ip(10, 0, 2, 99);
     if (leaseEvent(3000) != .no_answer) return 20;
-    if (stack.address != qemu or stack.lease == null) return 21;
+    if (stack.card.address != qemu or stack.card_dhcp.lease == null) return 21;
     if (!stack.ping(ip(10, 0, 2, 2), 0x4d59, 11, 2000)) return 22; // and it works meanwhile
     // (Asked again before T2, perhaps, with no answer: ARP takes a second
     // to give up on the server.)
     const rebound = while (true) {
         const e = leaseEvent(5000);
         if (e != .no_answer) break e;
-        if (stack.address != qemu) return 21;
+        if (stack.card.address != qemu) return 21;
     };
     if (rebound != .renewed) return 23;
-    if (stack.lease.?.server != ip(10, 0, 2, 2)) return 24;
+    if (stack.card_dhcp.lease.?.server != ip(10, 0, 2, 2)) return 24;
 
     // No server answers: asked at T1 and T2 and again, the address
     // kept, until the lease runs out; then it is given up and asked for
@@ -4004,23 +4004,23 @@ pub fn networkDhcpLease() u32 {
         const e = leaseEvent(5000);
         if (e != .no_answer) break e;
         unanswered += 1;
-        if (stack.address != qemu) return 30; // kept while it asks
+        if (stack.card.address != qemu) return 30; // kept while it asks
     };
     if (event != .expired) return 31;
     if (unanswered < 2) return 32; // renewing and rebinding
-    if (stack.address != 0 or stack.lease != null) return 33;
+    if (stack.card.address != 0 or stack.card_dhcp.lease != null) return 33;
     if (stack.maintainLease(300) != .nothing) return 34; // no lease: nothing to keep
     if (stack.leaseNextMs() != null) return 35;
 
     // A server again.
     stack.dhcp_deaf = false;
-    if (!stack.configure(3000) or stack.address != qemu or stack.lease == null) return 40;
+    if (!stack.configure(3000) or stack.card.address != qemu or stack.card_dhcp.lease == null) return 40;
 
     // Given back: no address, no lease; nothing to give back the second time.
     if (!stack.release()) return 50;
-    if (stack.address != 0 or stack.lease != null) return 51;
+    if (stack.card.address != 0 or stack.card_dhcp.lease != null) return 51;
     if (stack.release()) return 52;
-    if (!stack.configure(3000) or stack.address != qemu) return 53;
+    if (!stack.configure(3000) or stack.card.address != qemu) return 53;
 
     // Kept (`stack.keepAddress`, the boot thread's steps): with no lease
     // and nobody answering, DHCP is asked again, after a wait that
@@ -4038,14 +4038,14 @@ pub fn networkDhcpLease() u32 {
     before = clock.nanos();
     if (stack.keepAddress(&keeper, 3000) != .address or keeper.unanswered != 0) return 63;
     if (clock.nanos() - before < (100 - 20) * std.time.ns_per_ms) return 64; // twice the wait
-    if (stack.address != qemu or stack.lease == null) return 65;
+    if (stack.card.address != qemu or stack.card_dhcp.lease == null) return 65;
     // With a lease there is nothing to ask: its next step is waited for
     // (not here: it is half the lease away). An address set by hand is
     // left alone, and looked at again after a while.
     const by_hand = ip(10, 0, 2, 99);
     stack.setAddress(by_hand, ip(255, 255, 255, 0), ip(10, 0, 2, 2));
-    if (stack.keepAddress(&keeper, 200) != .waited or stack.address != by_hand or stack.lease != null) return 66;
-    if (!stack.configure(3000) or stack.address != qemu) return 67;
+    if (stack.keepAddress(&keeper, 200) != .waited or stack.card.address != by_hand or stack.card_dhcp.lease != null) return 66;
+    if (!stack.configure(3000) or stack.card.address != qemu) return 67;
     // With the link down nothing is asked: the keeper waits for the link
     // (here 100 ms), and asks as soon as it comes up.
     const dev = netdev.first() orelse return 68;
@@ -4064,7 +4064,7 @@ pub fn networkDhcpLease() u32 {
         return 70; // no ask went out
     }
     stack.linkChanged(dev, true);
-    if (stack.keepAddress(&keeper, 3000) != .address or stack.address != qemu) return 71;
+    if (stack.keepAddress(&keeper, 3000) != .address or stack.card.address != qemu) return 71;
     return 0;
 }
 
@@ -4101,7 +4101,7 @@ pub fn networkUdpRefused() u32 {
     const stack = kernel_root.kernel.net.stack;
     const ip = kernel_root.kernel.net.packet.ip;
     var buf: [16]u8 = undefined;
-    for ([_]u32{ ip(127, 0, 0, 1), stack.address }) |to| {
+    for ([_]u32{ ip(127, 0, 0, 1), stack.card.address }) |to| {
         if (to == 0) continue;
         const closed = closedUdpPort() orelse return 1;
         const u = stack.udpOpen() catch return 2;
@@ -4123,7 +4123,7 @@ pub fn networkUdpRefused() u32 {
     }
     const dev = netdev.first() orelse return 0;
     const host = ip(10, 0, 2, 2);
-    if (stack.address == 0) return 0;
+    if (stack.card.address == 0) return 0;
     if (!stack.ping(host, 0x4d59, 9, 2000)) return 30;
     const mac = stack.macOf(host) orelse return 31;
     {
@@ -4137,14 +4137,14 @@ pub fn networkUdpRefused() u32 {
         stack.udpConnect(u, host, 1) catch return 21;
         stack.udpSendFrom(u, host, 1, "anyone?") catch return 22;
         var sent: [packet.IP_HEADER + packet.UDP_HEADER + 7]u8 = undefined;
-        const ulen = packet.writeUdp(sent[packet.IP_HEADER..], stack.address, host, stack.udpNames(u).port, 1, "anyone?");
-        packet.writeIpv4(&sent, stack.address, host, packet.PROTO_UDP, 1, ulen);
+        const ulen = packet.writeUdp(sent[packet.IP_HEADER..], stack.card.address, host, stack.udpNames(u).port, 1, "anyone?");
+        packet.writeIpv4(&sent, stack.card.address, host, packet.PROTO_UDP, 1, ulen);
         const original = packet.parseIpv4(&sent) orelse return 23;
         var frame: [packet.ETH_HEADER + packet.IP_HEADER + packet.ICMP_HEADER + sent.len]u8 = undefined;
         packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
         const at = packet.ETH_HEADER + packet.IP_HEADER;
         const len = packet.writeIcmpUnreachable(frame[at..], packet.ICMP_PORT_UNREACHABLE, original);
-        packet.writeIpv4(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_ICMP, 2, len);
+        packet.writeIpv4(frame[packet.ETH_HEADER..], host, stack.card.address, packet.PROTO_ICMP, 2, len);
         // For another port of ours first: nobody is told.
         std.mem.writeInt(u16, frame[at + packet.ICMP_HEADER + packet.IP_HEADER ..][0..2], stack.udpNames(u).port +% 1, .big);
         std.mem.writeInt(u16, frame[at + 2 ..][0..2], 0, .big);
@@ -4161,12 +4161,12 @@ pub fn networkUdpRefused() u32 {
     const before = stack.stats.unreachable_sent;
     const everyone: [6]u8 = @splat(0xFF);
     injectUdp(dev, mac, everyone, host, ip(255, 255, 255, 255), closed);
-    injectUdp(dev, mac, dev.mac, host, stack.address | ~stack.netmask, closed);
-    injectUdp(dev, mac, everyone, host, stack.address, closed); // to us, in a frame to everyone
-    injectUdp(dev, mac, dev.mac, 0, stack.address, closed);
+    injectUdp(dev, mac, dev.mac, host, stack.card.address | ~stack.card.netmask, closed);
+    injectUdp(dev, mac, everyone, host, stack.card.address, closed); // to us, in a frame to everyone
+    injectUdp(dev, mac, dev.mac, 0, stack.card.address, closed);
     injectUdp(dev, mac, dev.mac, host, ip(224, 0, 0, 251), closed);
     if (stack.stats.unreachable_sent != before) return 33;
-    for (0..20) |_| injectUdp(dev, mac, dev.mac, host, stack.address, closed);
+    for (0..20) |_| injectUdp(dev, mac, dev.mac, host, stack.card.address, closed);
     const answered = stack.stats.unreachable_sent - before;
     // At most the burst, and one more if a second went by meanwhile (a
     // datagram to a closed port earlier in the boot may have used some).
@@ -4212,7 +4212,7 @@ pub fn networkUdpLarge() u32 {
     const tx = stack.udpOpen() catch return 4;
     defer stack.udpClose(tx);
     if (stack.udpSendFrom(tx, ip(127, 0, 0, 1), port, buf[0 .. stack.UDP_MAX + 1])) |_| return 5 else |e| if (e != error.TooLong) return 5;
-    for ([_]u32{ ip(127, 0, 0, 1), stack.address }) |to| {
+    for ([_]u32{ ip(127, 0, 0, 1), stack.card.address }) |to| {
         if (to == 0) continue;
         for ([_]usize{ 20000, stack.UDP_MAX }) |size| {
             for (buf[0..size], 0..) |*b, i| b.* = udpPattern(i, size);
@@ -4225,7 +4225,7 @@ pub fn networkUdpLarge() u32 {
     }
 
     const dev = netdev.first() orelse return 0;
-    if (stack.address == 0) return 0;
+    if (stack.card.address == 0) return 0;
     const host = ip(10, 0, 2, 2);
     var text: [16]u8 = undefined;
     if (tcpEchoPort(&text)) |echo_text| {
@@ -4251,7 +4251,7 @@ pub fn networkUdpLarge() u32 {
     const data = buf[0..3000];
     for (data, 0..) |*b, i| b.* = udpPattern(i, 3);
     var header: [packet.UDP_HEADER]u8 = undefined;
-    packet.writeUdpHeader(&header, host, stack.address, 40000, port, data);
+    packet.writeUdpHeader(&header, host, stack.card.address, 40000, port, data);
     var frame: [packet.ETH_HEADER + 1500]u8 = undefined;
     const Piece = packet.Fragments.Piece;
     const pieces = [_]Piece{
@@ -4269,11 +4269,11 @@ pub fn networkUdpLarge() u32 {
             if (round == 1 and k == 1) {
                 // An overlap before the rest: the datagram is dropped.
                 const across: Piece = .{ .offset = 2952, .len = 16, .more = true };
-                const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_UDP, id, across, &header, data);
+                const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.card.address, packet.PROTO_UDP, id, across, &header, data);
                 packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
                 stack.receive(dev, frame[0 .. packet.ETH_HEADER + len]);
             }
-            const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.address, packet.PROTO_UDP, id, pieces[o], &header, data);
+            const len = packet.writeFragment(frame[packet.ETH_HEADER..], host, stack.card.address, packet.PROTO_UDP, id, pieces[o], &header, data);
             packet.writeEthernet(&frame, dev.mac, mac, packet.ETHERTYPE_IPV4);
             stack.receive(dev, frame[0 .. packet.ETH_HEADER + len]);
         }
@@ -9818,4 +9818,18 @@ pub fn printNetState() void {
             pcinet.isUp(c),
         });
     }
+}
+
+/// The card's driver waited for and the card given an address of its own
+/// if it has none (QEMU's 10.0.2.15/24, through 10.0.2.2), for a case
+/// that runs IP over another interface beside an addressed `eth0`:
+/// whether one was set here (the caller takes it away after, with
+/// `stack.setAddress(0, 0, 0)`).
+pub fn cardAddressed() bool {
+    const stack = kernel_root.kernel.net.stack;
+    const ip = kernel_root.kernel.net.packet.ip;
+    _ = driver_programs.waitCards(10_000);
+    if (stack.card.address != 0) return false;
+    stack.setAddress(ip(10, 0, 2, 15), ip(255, 255, 255, 0), ip(10, 0, 2, 2));
+    return true;
 }

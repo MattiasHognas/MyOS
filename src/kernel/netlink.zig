@@ -187,7 +187,7 @@ pub fn create(admin: bool, protocol: u32, view: ?*kview.View) error{OutOfMemory}
 var hooked: std.atomic.Value(bool) = .init(false);
 
 /// The stack's configuration went from `before` to `after` (the card's
-/// link, the address, the netmask, the gateway: set by a program, by
+/// link, an interface's address, netmask or default route: set by a program, by
 /// DHCP, by a lease running out): every socket that listens to a group
 /// the change belongs to (`RTMGRP_LINK`, `RTMGRP_IPV4_IFADDR`,
 /// `RTMGRP_IPV4_ROUTE`; `bind`'s `nl_groups`, `NETLINK_ADD_MEMBERSHIP`)
@@ -200,10 +200,10 @@ pub fn configChanged(before: stack.Config, after: stack.Config) void {
     // what makes them, is more than a function of the kernel's may have
     // on its stack (`scripts/check-frames.sh`). Without memory for them
     // nobody is told of this change.
-    const Scratch = struct { buf: [rt.TOLD_BYTES]u8, list: [rt.TOLD_MAX]rt.Told };
+    const Scratch = struct { buf: [rt.TOLD_BYTES]u8, list: [rt.TOLD_MAX]rt.Told, was: [rt.MAX_OTHERS]rt.Other, is: [rt.MAX_OTHERS]rt.Other };
     const s = heap.allocator.create(Scratch) catch return;
     defer heap.allocator.destroy(s);
-    const told = rt.changes(toPicture(before), toPicture(after), &s.buf, &s.list);
+    const told = rt.changes(toPicture(before, &s.was), toPicture(after, &s.is), &s.buf, &s.list);
     for (told) |t| tell(t.group, t.bytes);
 }
 
@@ -525,31 +525,15 @@ pub fn genericEvent(group: u32, port: u32, bytes: []const u8) void {
 }
 
 /// Answer `m`. The error to acknowledge it with (0: none), or null if it
-/// was answered already.
-fn handle(nl: *Netlink, m: rt.Message, who: Who, port: u32, answers: *Answers) ?u16 {
+/// was answered already. (Not inlined: with it, `send` would have a frame
+/// over the limit for the kernel.)
+noinline fn handle(nl: *Netlink, m: rt.Message, who: Who, port: u32, answers: *Answers) ?u16 {
     const seq = m.header.seq;
     var store: [rt.MAX_OTHERS]rt.Other = undefined;
     switch (rt.classify(m, nl.strict)) {
         .skip => return 0,
         .fail => |e| return e,
-        .dump => |d| {
-            const cfg = picture(&store);
-            if (!answers.newPart()) return null;
-            var i: usize = 0;
-            while (true) {
-                switch (rt.dumpStep(d, cfg, i, &answers.w, seq, port)) {
-                    .written, .skipped => i += 1,
-                    .no_room => if (!answers.newPart()) return null,
-                    .end => break,
-                }
-            }
-            if (!rt.writeDone(&answers.w, seq, port)) {
-                if (!answers.newPart()) return null;
-                _ = rt.writeDone(&answers.w, seq, port);
-            }
-            answers.flushPart();
-            return null;
-        },
+        .dump => |d| return dump(d, seq, port, answers),
         .get_link => |g| {
             const cfg = picture(&store);
             const l = rt.findLink(&cfg, g.index, g.name) orelse return rt.E.NODEV;
@@ -561,30 +545,70 @@ fn handle(nl: *Netlink, m: rt.Message, who: Who, port: u32, answers: *Answers) ?
             return applySetUp(rt.setUp(&cfg, s.index, s.name, s.up));
         },
         .get_route => |g| {
-            const r = rt.lookup(toPicture(stack.config()), g.dst) orelse return rt.E.NETUNREACH;
+            const r = rt.lookup(picture(&store), g.dst) orelse return rt.E.NETUNREACH;
             return one(answers, m, port, .{ .route = r });
         },
         .unsupported_change => return if (allowedAtAll(nl, who)) rt.E.OPNOTSUPP else rt.E.PERM,
-        .change => |c| {
-            if (!allowedAtAll(nl, who)) return rt.E.PERM;
-            // The picture may change between the look and the change (DHCP,
-            // another program): then the change is looked at again.
-            var tries: usize = 0;
-            while (tries < 8) : (tries += 1) {
-                const now = stack.config();
-                const cfg = toPicture(now);
-                const t = rt.touched(c, cfg);
-                if (!netgrant.allowsConfigure(who.grant, t.net, t.prefix)) return rt.E.ACCES;
-                if (t.gateway) |g| if (!netgrant.allowsConfigure(who.grant, g, 32)) return rt.E.ACCES;
-                const next = switch (rt.apply(c, cfg)) {
-                    .ok => |n| n,
-                    .err => |e| return e,
-                };
-                if (stack.changeConfig(now, next.address, rt.mask(next.prefix), next.gateway)) return 0;
-            }
-            return rt.E.BUSY;
-        },
+        .change => |c| return change(nl, who, c),
     }
+}
+
+/// Make the change `c` asked for: the error to acknowledge it with (0:
+/// none).
+noinline fn change(nl: *Netlink, who: Who, c: rt.Change) u16 {
+    if (!allowedAtAll(nl, who)) return rt.E.PERM;
+    var store: [rt.MAX_OTHERS]rt.Other = undefined;
+    // The picture may change between the look and the change (DHCP,
+    // another program): then the change is looked at again.
+    var tries: usize = 0;
+    while (tries < 8) : (tries += 1) {
+        const now = stack.config();
+        const cfg = toPicture(now, &store);
+        const t = rt.touched(c, cfg);
+        if (!netgrant.allowsConfigure(who.grant, t.net, t.prefix)) return rt.E.ACCES;
+        if (t.gateway) |g| if (!netgrant.allowsConfigure(who.grant, g, 32)) return rt.E.ACCES;
+        const next = switch (rt.apply(c, cfg)) {
+            .ok => |n| n,
+            .err => |e| return e,
+        };
+        if (next.other_changed) |o| {
+            // An interface beside the card: what it has, and what
+            // it is to have.
+            var old: stack.OtherConfig = .{ .ifindex = o.index };
+            for (now.others) |x| if (x.ifindex == o.index) {
+                old = x;
+            };
+            const new: stack.OtherConfig = .{ .ifindex = o.index, .address = o.address, .netmask = rt.mask(o.prefix), .gateway = o.gateway, .metric = o.metric };
+            if (stack.changeOther(o.index, old, new)) return 0;
+            if (links.get(o.index) == null) return rt.E.NODEV;
+            continue;
+        }
+        if (stack.changeConfig(now, next.address, rt.mask(next.prefix), next.gateway)) return 0;
+    }
+    return rt.E.BUSY;
+}
+
+/// Answer the dump `d`, its parts in `answers` (`NLM_F_MULTI`, then
+/// `NLMSG_DONE`): null, answered already, or the error to acknowledge it
+/// with. (Not inlined, as `change`: each has its own frame.)
+noinline fn dump(d: rt.Dump, seq: u32, port: u32, answers: *Answers) ?u16 {
+    var store: [rt.MAX_OTHERS]rt.Other = undefined;
+    const cfg = picture(&store);
+    if (!answers.newPart()) return null;
+    var i: usize = 0;
+    while (true) {
+        switch (rt.dumpStep(d, cfg, i, &answers.w, seq, port)) {
+            .written, .skipped => i += 1,
+            .no_room => if (!answers.newPart()) return null,
+            .end => break,
+        }
+    }
+    if (!rt.writeDone(&answers.w, seq, port)) {
+        if (!answers.newPart()) return null;
+        _ = rt.writeDone(&answers.w, seq, port);
+    }
+    answers.flushPart();
+    return null;
 }
 
 /// Whether `who` may change anything through `nl` (Linux's
@@ -609,19 +633,24 @@ fn one(answers: *Answers, m: rt.Message, port: u32, what: union(enum) { link: rt
     return 0;
 }
 
-fn toPicture(c: stack.Config) rt.Config {
+/// The network as `c` has it, as route netlink tells it: the interfaces
+/// beside the card in `store` (`others`).
+fn toPicture(c: stack.Config, store: *[rt.MAX_OTHERS]rt.Other) rt.Config {
     return .{
         .card = if (c.card) |k| .{ .mac = k.mac, .carrier = k.link_up } else null,
         .address = c.address,
         .prefix = rt.prefixOf(c.netmask),
         .gateway = c.gateway,
         .lease_left = c.lease_left_s,
+        .others = others(c, store),
     };
 }
 
-/// The interfaces beside the stack's (`net/links.zig`) as route netlink
-/// tells them, copied into `store`.
-fn others(store: *[rt.MAX_OTHERS]rt.Other) []const rt.Other {
+/// The interfaces beside the card (`net/links.zig`) as route netlink
+/// tells them, with the addresses and routes `c` gives them, copied into
+/// `store`. One `c` has an address for and that is gone is there, with no
+/// name, so its address can be told gone.
+noinline fn others(c: stack.Config, store: *[rt.MAX_OTHERS]rt.Other) []const rt.Other {
     var all: [links.MAX]links.Link = undefined;
     var n: usize = 0;
     for (links.all(&all)) |l| {
@@ -629,6 +658,22 @@ fn others(store: *[rt.MAX_OTHERS]rt.Other) []const rt.Other {
         store[n] = .{ .index = l.index, .mac = l.mac, .mtu = l.mtu, .up = l.up, .carrier = l.carrier, .name_len = @intCast(l.name_len) };
         @memcpy(store[n].name[0..l.name_len], l.nameOf());
         n += 1;
+    }
+    for (c.others) |o| {
+        if (o.ifindex == 0) continue;
+        const at = for (store[0..n]) |*s| {
+            if (s.index == o.ifindex) break s;
+        } else blk: {
+            if (n == rt.MAX_OTHERS) continue;
+            store[n] = .{ .index = o.ifindex, .mac = @splat(0) };
+            n += 1;
+            break :blk &store[n - 1];
+        };
+        at.address = o.address;
+        at.prefix = rt.prefixOf(o.netmask);
+        at.gateway = o.gateway;
+        at.metric = o.metric;
+        at.lease_left = stack.otherLeaseLeft(o.ifindex);
     }
     return store[0..n];
 }
@@ -667,9 +712,7 @@ pub const IFREQ = rt.IFREQ;
 /// The network as route netlink tells it; the interfaces beside the
 /// stack's in `store`.
 fn picture(store: *[rt.MAX_OTHERS]rt.Other) rt.Config {
-    var cfg = toPicture(stack.config());
-    cfg.others = others(store);
-    return cfg;
+    return toPicture(stack.config(), store);
 }
 
 /// `/proc/net/dev`: the interfaces and what has passed through them, in

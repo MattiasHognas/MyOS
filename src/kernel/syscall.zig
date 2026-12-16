@@ -1511,6 +1511,15 @@ fn socketNetAllows(of: *OpenFile, action: u32, addr: u32, port: u16) bool {
     return ksocket.grantAllows(of.socket, action, addr, port) orelse proc.netAllows(action, addr, port);
 }
 
+/// Whether a raw socket `of` may send: what it sends names its own
+/// destination, any address, so only by a grant that reaches every one,
+/// the socket's own if it carries one (`myos_socket_net`), else the
+/// calling process's, as a packet socket is made.
+fn rawSendAllowed(of: *OpenFile) bool {
+    if (@atomicLoad(?*knetgrant.Grant, &of.socket.grant, .acquire)) |g| return knetgrant.allowsLink(g);
+    return proc.netAllowsLink();
+}
+
 /// The rights of descriptor `fd` of the calling process (`proc.Rights`);
 /// all of them for one that is not open (the call says `EBADF` itself).
 fn rightsOf(fd_arg: u64) proc.Rights {
@@ -8560,16 +8569,17 @@ fn installSocket(sock: *ksocket.Socket, nonblock: bool, cloexec: bool) u64 {
     };
 }
 
-/// `socket(domain, type, protocol)`: IPv4 (TCP, UDP, ICMP echo), the Unix
-/// domain, route netlink. `EAFNOSUPPORT` for other families (IPv6 is to
-/// come), `EPROTONOSUPPORT` for other types and protocols, `EINVAL` for
-/// unknown flags; `EPERM` for a raw or packet socket without
-/// `CAP_NET_RAW`.
+/// `socket(domain, type, protocol)`: IPv4 (TCP, UDP, ICMP echo, raw of
+/// protocol 255 or ICMP), the Unix domain, netlink, packet sockets.
+/// `EAFNOSUPPORT` for other families (IPv6 is to come),
+/// `EPROTONOSUPPORT` for other types and protocols, `EINVAL` for unknown
+/// flags; `EPERM` for a raw or packet socket without `CAP_NET_RAW`.
 fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
     if (kind & ~@as(u64, abi.SOCK.TYPE_MASK | abi.SOCK.NONBLOCK | abi.SOCK.CLOEXEC) != 0) return err(.INVAL);
-    // Raw sockets and packet sockets are not there; one without
-    // `CAP_NET_RAW` is told what Linux tells it first (`packet_create`,
-    // `inet_create`: `EPERM`), one with it that there are none.
+    // A raw or packet socket without `CAP_NET_RAW` is told what Linux
+    // tells it first (`packet_create`, `inet_create`: `EPERM`). Of raw
+    // IPv4 sockets only those of protocol 255 and of ICMP are there
+    // (`createRaw`).
     const raw_ask = domain == abi.AF.PACKET or (domain == abi.AF.INET and kind & abi.SOCK.TYPE_MASK == abi.SOCK.RAW and protocol < 263); // IPPROTO_MAX
     if (raw_ask and !kcred.capable(&thread.current().cred, .net_raw)) return err(.PERM);
     if (domain != abi.AF.INET and domain != abi.AF.UNIX and domain != abi.AF.NETLINK and domain != abi.AF.PACKET) return err(.AFNOSUPPORT);
@@ -8585,6 +8595,13 @@ fn sysSocket(domain: u64, kind: u64, protocol: u64) u64 {
         abi.SOCK.STREAM => blk: {
             if (protocol != 0 and protocol != abi.IPPROTO.TCP) return err(.PROTONOSUPPORT);
             break :blk ksocket.create() catch return err(.NOMEM);
+        },
+        abi.SOCK.RAW => blk: {
+            if (protocol != abi.IPPROTO.RAW and protocol != abi.IPPROTO.ICMP) return err(.PROTONOSUPPORT);
+            // What it sends reaches any address: only within a grant
+            // that reaches every one, as a packet socket.
+            if (!proc.netAllowsLink()) return err(.ACCES);
+            break :blk ksocket.createRaw(@intCast(protocol)) catch return err(.NOMEM);
         },
         abi.SOCK.DGRAM => blk: {
             // ICMP echo for any program, as Linux has it for `ping`.
@@ -9646,6 +9663,7 @@ fn streamDiscard(of: *OpenFile, len: u64, nonblock: bool, peek: bool) u64 {
 /// One datagram from the program's `count` bytes at `ptr`, to `to` or
 /// the socket's peer. `EMSGSIZE` if it does not fit one.
 fn datagramSend(of: *OpenFile, ptr: u64, count: u64, to: ?ksocket.Name) u64 {
+    if (of.socket.raw and !rawSendAllowed(of)) return err(.ACCES);
     if (count > knet.UDP_MAX) return err(.MSGSIZE);
     const len: usize = @intCast(count);
     // (Up to 64 KiB: on the heap, not the kernel stack.)
@@ -9878,6 +9896,7 @@ noinline fn sendMsgDatagram(of: *OpenFile, msg: *const abi.MsgHdr, flags: u64, s
     if (to) |t| {
         if (!socketNetAllows(of, knetgrant.CONNECT, if (t.addr == 0) 0x7F00_0001 else t.addr, t.port)) return err(.ACCES);
     }
+    if (of.socket.raw and !rawSendAllowed(of)) return err(.ACCES);
     return switch (ksocket.sendTo(of.socket, whole, to, src)) {
         .n => |n| n,
         .err => |e| err(e),
@@ -9936,7 +9955,7 @@ fn netControl(of: *OpenFile, control: u64, len: u64) union(enum) { src: knet.Ip,
             const info = fromUser(abi.InPktinfo, control + at + head) orelse return .{ .err = err(.FAULT) };
             if (info.ifindex < 0 or (info.ifindex != 0 and !knet.hasInterface(@intCast(info.ifindex)))) return .{ .err = err(.NODEV) };
             const want = std.mem.readInt(u32, &info.spec_dst, .big);
-            if (want != 0 and !knet.isLoopback(want) and want != knet.address) return .{ .err = err(.INVAL) };
+            if (want != 0 and !knet.isOurs(want)) return .{ .err = err(.INVAL) };
             src = want;
         }
         const next = std.mem.alignForward(u64, h.len, 8);
@@ -10484,6 +10503,11 @@ fn sysSetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len: u64) u64 {
             // Each datagram received says where it came to (`recvmsg`);
             // taken on any socket of the network, as on Linux.
             abi.IP.PKTINFO => sock.pktinfo = value != 0,
+            // Who writes a raw socket's IP header; a socket of
+            // another type has no such option (`ENOPROTOOPT`).
+            abi.IP.HDRINCL => if (sock.raw) {
+                sock.hdrincl = value != 0;
+            } else return err(.NOPROTOOPT),
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {
@@ -10587,9 +10611,9 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
     const value: u32 = switch (level) {
         abi.SOL.SOCKET => switch (name) {
             abi.SO.ERROR => ksocket.takeError(sock),
-            abi.SO.TYPE => if (ksocket.isDatagram(sock)) abi.SOCK.DGRAM else abi.SOCK.STREAM,
+            abi.SO.TYPE => if (sock.raw) abi.SOCK.RAW else if (ksocket.isDatagram(sock)) abi.SOCK.DGRAM else abi.SOCK.STREAM,
             abi.SO.DOMAIN => abi.AF.INET,
-            abi.SO.PROTOCOL => if (ksocket.isDatagram(sock)) abi.IPPROTO.UDP else abi.IPPROTO.TCP,
+            abi.SO.PROTOCOL => if (sock.raw) sock.raw_proto else if (sock.echo) abi.IPPROTO.ICMP else if (ksocket.isDatagram(sock)) abi.IPPROTO.UDP else abi.IPPROTO.TCP,
             abi.SO.ACCEPTCONN => @intFromBool(sock.state.load(.acquire) == .listening),
             abi.SO.REUSEADDR => @intFromBool(sock.reuse_addr),
             abi.SO.REUSEPORT => @intFromBool(sock.reuse_port),
@@ -10599,6 +10623,7 @@ fn sysGetSockOpt(fd: u64, level: u64, name: u64, value_ptr: u64, len_ptr: u64) u
         },
         abi.IPPROTO.IP => switch (name) {
             abi.IP.PKTINFO => @intFromBool(sock.pktinfo),
+            abi.IP.HDRINCL => if (sock.raw) @intFromBool(sock.hdrincl) else return err(.NOPROTOOPT),
             else => return err(.NOPROTOOPT),
         },
         abi.IPPROTO.TCP => switch (name) {

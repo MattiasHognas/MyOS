@@ -153,9 +153,10 @@ pub const File = enum {
     node_list,
     node_cpumap,
     /// `/etc/resolv.conf`, when the filesystem has none of its own: the
-    /// name server the network was told of (DHCP), as the C libraries'
-    /// resolvers read it. Not under `/proc`, but made the same way: the
-    /// kernel knows the answer, and no program has to write it down.
+    /// name servers the network was told of (DHCP, on each interface), as
+    /// the C libraries' resolvers read it. Not under `/proc`, but made
+    /// the same way: the kernel knows the answer, and no program has to
+    /// write it down.
     resolv_conf,
     cg_controllers,
     cg_memory_max,
@@ -205,14 +206,22 @@ pub fn find(name: []const u8, per_process: bool) ?File {
     return null;
 }
 
-/// The text of `/etc/resolv.conf` for the name server `dns` (an IPv4
-/// address, 0 for none: then no server is named, and a resolver asks
-/// nobody, or the one on the loopback address as glibc does).
-pub fn resolvConf(dns: u32) error{OutOfMemory}![]u8 {
-    if (dns == 0) return heap.allocator.dupe(u8, "# No name server is known: the network has not been told of one.\n");
-    return std.fmt.allocPrint(heap.allocator, "# From the network's configuration (DHCP).\nnameserver {d}.{d}.{d}.{d}\n", .{
-        @as(u8, @truncate(dns >> 24)), @as(u8, @truncate(dns >> 16)), @as(u8, @truncate(dns >> 8)), @as(u8, @truncate(dns)),
-    });
+/// The text of `/etc/resolv.conf` for the name servers `servers` (IPv4
+/// addresses, the leases' with the card's first: `stack.nameServers`;
+/// none: then no server is named, and a resolver asks nobody, or the one
+/// on the loopback address as glibc does). At most three, as the C
+/// libraries read (`MAXNS`).
+pub fn resolvConf(servers: []const u32) error{OutOfMemory}![]u8 {
+    if (servers.len == 0) return heap.allocator.dupe(u8, "# No name server is known: the network has not been told of one.\n");
+    var text: [48 + 3 * 28]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&text);
+    w.writeAll("# From the network's configuration (DHCP).\n") catch unreachable;
+    for (servers[0..@min(servers.len, 3)]) |dns| {
+        w.print("nameserver {d}.{d}.{d}.{d}\n", .{
+            @as(u8, @truncate(dns >> 24)), @as(u8, @truncate(dns >> 16)), @as(u8, @truncate(dns >> 8)), @as(u8, @truncate(dns)),
+        }) catch unreachable;
+    }
+    return heap.allocator.dupe(u8, w.buffered());
 }
 
 /// Everything there is below `/sys`: directories, and the generated
@@ -855,7 +864,10 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
         ),
         .task_comm, .task_stat, .task_status => return heap.allocator.dupe(u8, ""), // through `generateThread`
         .node_list => return heap.allocator.dupe(u8, "0\n"),
-        .resolv_conf => return resolvConf(@import("net/stack.zig").dns),
+        .resolv_conf => {
+            var servers: [3]u32 = undefined;
+            return resolvConf(@import("net/stack.zig").nameServers(&servers));
+        },
         .node_cpumap => return cpuMask(percpu.count()),
         .cpus_online, .cg_cpuset => {
             var buf: [24]u8 = undefined;

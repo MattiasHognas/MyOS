@@ -711,3 +711,164 @@ test "an interface beside the stack's: listed, asked for, brought up" {
     std.mem.writeInt(u32, body[12..16], rt.IFF_UP | 0x100, .little);
     try expectEqual(rt.Request.unsupported_change, rt.classify(only(request(&req, rt.RTM_SETLINK, rt.NLM_F_REQUEST, 1, &body)), false));
 }
+
+/// A Wi-Fi station beside the card (`wlan0`, number 3), up, with no
+/// address yet.
+fn wlan(o: *rt.Other) void {
+    o.* = .{ .index = 3, .mac = .{ 0x02, 0, 0, 0, 0, 1 }, .up = true, .carrier = true, .name_len = 5 };
+    @memcpy(o.name[0..5], "wlan0");
+}
+
+fn addrChange(index: u32, local: u32, prefix: u8) rt.AddrChange {
+    return .{ .index = index, .local = local, .peer = local, .prefix = prefix, .flags = rt.NLM_F_CREATE | rt.NLM_F_EXCL };
+}
+
+test "a second device: its own address, subnet and default route, through route netlink" {
+    var others: [1]rt.Other = undefined;
+    wlan(&others[0]);
+    var cfg = qemu;
+    cfg.others = &others;
+
+    // An address on wlan0 (`ip address add 192.168.50.2/24 dev wlan0`):
+    // the card keeps its own.
+    const add = rt.apply(.{ .new_addr = addrChange(3, ip(192, 168, 50, 2), 24) }, cfg);
+    const n = add.ok.other_changed.?;
+    try expectEqual(@as(u32, 3), n.index);
+    try expectEqual(ip(192, 168, 50, 2), n.address);
+    try expectEqual(@as(u8, 24), n.prefix);
+    try expectEqual(qemu.address, add.ok.address);
+    others[0] = n;
+    // A second one on it is EBUSY, as on the card; the same one EEXIST;
+    // on an interface that is not there ENODEV.
+    try expectEqual(rt.E.BUSY, rt.apply(.{ .new_addr = addrChange(3, ip(192, 168, 50, 3), 24) }, cfg).err);
+    try expectEqual(rt.E.EXIST, rt.apply(.{ .new_addr = addrChange(3, ip(192, 168, 50, 2), 24) }, cfg).err);
+    try expectEqual(rt.E.NODEV, rt.apply(.{ .new_addr = addrChange(9, ip(192, 168, 50, 2), 24) }, cfg).err);
+
+    // Both addresses told, each on its interface and named by it.
+    var as: [rt.MAX_ADDRS]rt.Addr = undefined;
+    const al = rt.addrs(cfg, &as);
+    try expectEqual(@as(usize, 3), al.len);
+    try expectEqual(@as(u32, 3), al[2].index);
+    try expectEqualStrings("wlan0", al[2].label);
+    try expectEqual(ip(192, 168, 50, 255), al[2].broadcast.?);
+
+    // Its subnet goes over wlan0, the rest over the card; its address is
+    // local.
+    const near = rt.lookup(cfg, ip(192, 168, 50, 1)).?;
+    try expectEqual(@as(u32, 3), near.oif);
+    try expectEqual(ip(192, 168, 50, 2), near.prefsrc.?);
+    try expect(near.gateway == null);
+    const far = rt.lookup(cfg, ip(192, 0, 2, 1)).?;
+    try expectEqual(@as(u32, 2), far.oif);
+    try expectEqual(qemu.gateway, far.gateway.?);
+    try expectEqual(rt.RTN_LOCAL, rt.lookup(cfg, ip(192, 168, 50, 2)).?.type);
+
+    // A default route through the AP with a metric (`ip route add default
+    // via 192.168.50.1 dev wlan0 metric 600`): the card's (metric 0)
+    // still wins.
+    const gw: rt.RouteChange = .{ .dst = 0, .dst_len = 0, .gateway = ip(192, 168, 50, 1), .oif = 3, .metric = 600, .table = rt.RT_TABLE_MAIN, .kind = rt.RTN_UNICAST, .flags = rt.NLM_F_CREATE | rt.NLM_F_EXCL };
+    others[0] = rt.apply(.{ .new_route = gw }, cfg).ok.other_changed.?;
+    try expectEqual(@as(u32, 600), others[0].metric);
+    try expectEqual(@as(u32, 2), rt.lookup(cfg, ip(192, 0, 2, 1)).?.oif);
+    try expectEqual(rt.E.EXIST, rt.apply(.{ .new_route = gw }, cfg).err);
+    // A gateway not on its subnet is ENETUNREACH.
+    var off = gw;
+    off.gateway = ip(10, 9, 9, 9);
+    try expectEqual(rt.E.NETUNREACH, rt.apply(.{ .new_route = off }, cfg).err);
+
+    // The routes: the card's default, then wlan0's with its metric; the
+    // subnets; the local ones; the loopback's.
+    var rs: [rt.MAX_ROUTES]rt.Route = undefined;
+    const rl = rt.routes(cfg, &rs);
+    try expectEqual(@as(usize, 8), rl.len);
+    try expectEqual(@as(u32, 2), rl[0].oif);
+    try expectEqual(@as(u32, 3), rl[1].oif);
+    try expectEqual(@as(u32, 600), rl[1].priority);
+    try expectEqual(@as(u32, 3), rl[3].oif);
+    try expectEqual(@as(u8, 24), rl[3].dst_len);
+    try expectEqual(rt.RTN_LOCAL, rl[5].type);
+    try expectEqual(@as(u32, 3), rl[5].oif);
+    // Its metric told as RTA_PRIORITY.
+    var wb: [512]u8 = undefined;
+    var w: rt.Writer = .{ .buf = &wb };
+    try expect(rt.writeRoute(&w, rl[1], 0, 1, 0));
+    try expect(std.mem.indexOf(u8, wb[0..w.len], &.{ 8, 0, rt.RTA_PRIORITY, 0, 88, 2, 0, 0 }) != null);
+
+    // With the card's default route gone, the rest goes over wlan0.
+    var no_card_gw = cfg;
+    no_card_gw.gateway = 0;
+    const via = rt.lookup(no_card_gw, ip(192, 0, 2, 1)).?;
+    try expectEqual(@as(u32, 3), via.oif);
+    try expectEqual(ip(192, 168, 50, 1), via.gateway.?);
+    try expectEqual(ip(192, 168, 50, 2), via.prefsrc.?);
+
+    // The change told: wlan0's address, its subnet and local routes and
+    // its default one; nothing of the card's.
+    var before_others: [1]rt.Other = undefined;
+    wlan(&before_others[0]);
+    var before = cfg;
+    before.others = &before_others;
+    var buf: [rt.TOLD_BYTES]u8 = undefined;
+    var list: [rt.TOLD_MAX]rt.Told = undefined;
+    const told = rt.changes(before, cfg, &buf, &list);
+    try expectEqual(@as(usize, 1 + 3), told.len);
+    try expectEqual(rt.RTM_NEWADDR, toldKind(told[0]));
+    try expectEqual(@as(i32, 3), std.mem.readInt(i32, told[0].bytes[20..24], .little));
+    for (told[1..]) |t| try expectEqual(rt.RTM_NEWROUTE, toldKind(t));
+
+    // Its default route taken away by its gateway, then its address:
+    // its routes go with it.
+    const del_gw: rt.RouteChange = .{ .dst = 0, .dst_len = 0, .gateway = ip(192, 168, 50, 1), .oif = 3, .table = rt.RT_TABLE_MAIN, .kind = rt.RTN_UNICAST, .flags = 0 };
+    const no_gw = rt.apply(.{ .del_route = del_gw }, cfg).ok.other_changed.?;
+    try expectEqual(@as(u32, 0), no_gw.gateway);
+    try expectEqual(qemu.gateway, rt.apply(.{ .del_route = del_gw }, cfg).ok.gateway);
+    const gone = rt.apply(.{ .del_addr = addrChange(3, ip(192, 168, 50, 2), 24) }, cfg).ok.other_changed.?;
+    try expectEqual(@as(u32, 0), gone.address);
+    try expectEqual(@as(u32, 0), gone.gateway);
+    try expectEqual(rt.E.ADDRNOTAVAIL, rt.apply(.{ .del_addr = addrChange(3, ip(192, 168, 50, 9), 24) }, cfg).err);
+    others[0] = gone;
+    try expectEqual(@as(u32, 2), rt.lookup(cfg, ip(192, 168, 50, 1)).?.oif);
+}
+
+test "a second device: the card's routes and changes told as before when it has no address" {
+    var others: [1]rt.Other = undefined;
+    wlan(&others[0]);
+    var cfg = qemu;
+    cfg.others = &others;
+    var a: [rt.MAX_ROUTES]rt.Route = undefined;
+    var b: [rt.MAX_ROUTES]rt.Route = undefined;
+    const with = rt.routes(cfg, &a);
+    const without = rt.routes(qemu, &b);
+    try expectEqual(without.len, with.len);
+    for (with, without) |x, y| try expect(std.meta.eql(x, y));
+}
+
+test "a second device's address from DHCP: its lifetime the lease's, its default route DHCP's, until set by hand" {
+    var others: [1]rt.Other = undefined;
+    wlan(&others[0]);
+    others[0].address = ip(192, 168, 50, 2);
+    others[0].prefix = 24;
+    others[0].gateway = ip(192, 168, 50, 1);
+    others[0].metric = 600;
+    others[0].lease_left = 3000;
+    var cfg = qemu;
+    cfg.others = &others;
+
+    var as: [rt.MAX_ADDRS]rt.Addr = undefined;
+    const al = rt.addrs(cfg, &as);
+    try expectEqual(@as(u32, 3000), al[2].valid);
+    var rs: [rt.MAX_ROUTES]rt.Route = undefined;
+    const rl = rt.routes(cfg, &rs);
+    try expectEqual(@as(u32, 3), rl[1].oif);
+    try expectEqual(rt.RTPROT_DHCP, rl[1].protocol);
+    try expectEqual(rt.RTPROT_BOOT, rl[0].protocol); // (the card's, set by hand)
+
+    // Another address in its place (`ip address replace`): set by hand,
+    // for ever; taken away, its lease too.
+    var replace = addrChange(3, ip(192, 168, 50, 3), 24);
+    replace.flags |= rt.NLM_F_REPLACE;
+    const n = rt.apply(.{ .new_addr = replace }, cfg).ok.other_changed.?;
+    try expect(n.lease_left == null);
+    const gone = rt.apply(.{ .del_addr = addrChange(3, ip(192, 168, 50, 2), 24) }, cfg).ok.other_changed.?;
+    try expect(gone.lease_left == null and gone.address == 0);
+}

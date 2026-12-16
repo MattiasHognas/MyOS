@@ -84,6 +84,14 @@ pub const Socket = struct {
     udp: ?*stack.Udp = null,
     /// That endpoint is for ICMP echo, not UDP (`createEcho`).
     echo: bool = false,
+    /// That endpoint is a raw socket's (`createRaw`), of the protocol
+    /// `raw_proto`, and the address `connect` gave it (0: none).
+    raw: bool = false,
+    raw_proto: u8 = 0,
+    raw_peer: Ip = 0,
+    /// `IP_HDRINCL`: a raw socket's program writes the IP header (on
+    /// from the start for protocol 255).
+    hdrincl: bool = false,
     /// For a socket of the Unix domain: the socket itself (`unix.zig`).
     unix: ?*kunix.Unix = null,
     /// For a netlink socket: the socket itself (`netlink.zig`).
@@ -182,6 +190,27 @@ pub fn createEcho() error{ OutOfMemory, TooMany }!*Socket {
     return s;
 }
 
+/// A raw IPv4 socket of protocol `proto` (`socket(AF_INET, SOCK_RAW,
+/// proto)`), as Linux has it, for 255 (`IPPROTO_RAW`) and ICMP: what it
+/// sends is the payload of a datagram of its protocol, or with
+/// `IP_HDRINCL` (on from the start for 255) the whole datagram, its
+/// header the program's; an ICMP one is given every ICMP datagram that
+/// comes, header first, one of 255 none. A DHCP client such as `udhcpc`
+/// opens one of 255 only to ask for an interface's index and address by
+/// `ioctl`; a `ping` run as user 0, one of ICMP.
+pub fn createRaw(proto: u8) error{ OutOfMemory, TooMany }!*Socket {
+    const s = try create();
+    s.udp = stack.rawOpen(proto) catch |e| {
+        heap.allocator.destroy(s);
+        return if (e == error.OutOfMemory) error.OutOfMemory else error.TooMany;
+    };
+    s.raw = true;
+    s.raw_proto = proto;
+    s.hdrincl = proto == 255;
+    stack.udpNotify(s.udp.?, datagramChanged, @intFromPtr(s));
+    return s;
+}
+
 /// Whether `s` is a UDP socket.
 pub fn isDatagram(s: *const Socket) bool {
     return s.udp != null;
@@ -259,7 +288,7 @@ fn udpErrno(e: stack.UdpError) E {
         error.NoDevice, error.NoRoute => .NETUNREACH,
         error.TooLong => .MSGSIZE,
         error.Refused => .CONNREFUSED,
-        error.BadSource => .INVAL,
+        error.BadSource, error.BadHeader => .INVAL,
     };
 }
 
@@ -415,13 +444,19 @@ fn errno(e: stack.TcpError) E {
 /// Whether `addr` is one a socket here may be bound to: any, the
 /// loopback addresses, or the machine's own.
 fn ours(addr: Ip) bool {
-    return addr == 0 or stack.isLoopback(addr) or addr == stack.address;
+    return addr == 0 or stack.isOurs(addr);
 }
 
 /// `bind`: the address and port it will listen on or connect from.
 pub fn bind(s: *Socket, addr: Ip, port: u16) ?E {
     if (s.state.load(.acquire) != .fresh or s.bound) return .INVAL;
     if (!ours(addr)) return .ADDRNOTAVAIL;
+    // A raw socket: the address only (Linux's `raw_bind`).
+    if (s.raw) {
+        s.addr = addr;
+        s.bound = true;
+        return null;
+    }
     if (s.udp) |u| {
         if (stack.udpNames(u).port != 0) return .INVAL; // sending gave it one already
         stack.udpBindSocket(u, addr, port) catch |e| return udpErrno(e);
@@ -544,6 +579,11 @@ fn settle(s: *Socket) void {
 /// `SO_SNDTIMEO`); then, as on Linux, the connection goes on being made
 /// and the answer is `EINPROGRESS`, as if it had not waited.
 pub fn connect(s: *Socket, addr: Ip, port: u16, nonblock: bool, timeout_ms: u32) ?E {
+    // A raw socket: where what it sends without an address goes.
+    if (s.raw) {
+        s.raw_peer = addr;
+        return null;
+    }
     // A datagram socket: nothing is sent; it has a peer from now on.
     if (s.udp) |u| {
         stack.udpConnect(u, if (addr == 0 and port != 0) packet.ip(127, 0, 0, 1) else addr, port) catch |e| return udpErrno(e);
@@ -676,6 +716,11 @@ fn tellFailure(s: *Socket, e: stack.TcpError) ?E {
 pub fn sendTo(s: *Socket, data: []const u8, to: ?Name, src: Ip) Bytes {
     const u = s.udp orelse return .{ .err = .OPNOTSUPP };
     if (s.shut_write) return .{ .err = .PIPE }; // as on Linux
+    if (s.raw) {
+        const where = if (to) |t| t.addr else if (s.raw_peer != 0) s.raw_peer else return .{ .err = .DESTADDRREQ };
+        stack.rawSend(if (where == 0) packet.ip(127, 0, 0, 1) else where, data, s.hdrincl, s.raw_proto) catch |e| return .{ .err = udpErrno(e) };
+        return .{ .n = data.len };
+    }
     const names = stack.udpNames(u);
     if (s.echo) {
         // An echo request: the header the program wrote says which kind
@@ -746,6 +791,8 @@ pub const Name = struct { addr: Ip, port: u16 };
 
 /// The socket's own address (`getsockname`).
 pub fn localName(s: *Socket) Name {
+    // A raw socket's "port" is its protocol, as Linux tells it.
+    if (s.raw) return .{ .addr = s.addr, .port = s.raw_proto };
     if (s.udp) |u| {
         const names = stack.udpNames(u);
         return .{ .addr = names.addr, .port = names.port };

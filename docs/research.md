@@ -1276,14 +1276,14 @@ its own, and tested on the host against published vectors
 ([architecture](architecture.md#subsystems)): the frames and
 elements a station reads and sends, WPA2's key derivations and the
 supplicant's 4-way and group key handshakes, SAE over P-256 by both
-password-element methods, and CCMP and GCMP. The AES modes, hashes,
+password-element methods, CCMP, GCMP and BIP. The AES modes, hashes,
 PBKDF2 and the curve are std.crypto's; AES key wrap and 802.11's PRF
 and KDF are built on them. Generic netlink and `nl80211` are there as
 far as a radio's description, interfaces, scanning and frame
-registrations go ([architecture](architecture.md#subsystems)). What is
-still to do, in order: the station layer under `nl80211`'s joining
-commands with a virtual radio pair under it, `wpa_supplicant` run
-unmodified against them in CI, then the card's driver as a process
+registrations go ([architecture](architecture.md#subsystems)), and so
+is the station layer under `nl80211`'s joining commands, with a
+virtual radio pair under it, against which Debian's `wpa_supplicant`
+runs unmodified. What is still to do is the card's driver as a process,
 with me at the machine.
 
 ## Not looked at

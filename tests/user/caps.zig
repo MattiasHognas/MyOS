@@ -557,8 +557,13 @@ fn rawSockets() noreturn {
     const echo = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM, 1);
     expect(!lib.isError(echo), 182);
     _ = lib.close(echo);
-    // With it: no raw IP socket (Linux would make one); a packet socket.
-    expect(withAll() and lib.syscall(Sys.socket, abi.AF.INET, RAW, 1) == lib.err(.PROTONOSUPPORT), 183);
+    // With it: a raw ICMP socket, as Linux makes one (one of a protocol
+    // MyOS has none of, UDP's, is not there); a packet socket.
+    expect(withAll(), 183);
+    const raw = lib.syscall(Sys.socket, abi.AF.INET, RAW, 1);
+    expect(!lib.isError(raw), 185);
+    _ = lib.close(raw);
+    expect(lib.syscall(Sys.socket, abi.AF.INET, RAW, 17) == lib.err(.PROTONOSUPPORT), 186);
     const pk = lib.syscall(Sys.socket, abi.AF.PACKET, RAW, 0);
     expect(!lib.isError(pk), 184);
     _ = lib.close(pk);

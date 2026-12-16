@@ -64,7 +64,9 @@ test "the numbers are Linux's" {
         .{ "NL80211_CMD_DEL_KEY", nl.CMD.DEL_KEY, 12 },
         .{ "NL80211_CMD_GET_STATION", nl.CMD.GET_STATION, 17 },
         .{ "NL80211_CMD_SET_STATION", nl.CMD.SET_STATION, 18 },
+        .{ "NL80211_CMD_REQ_SET_REG", nl.CMD.REQ_SET_REG, 27 },
         .{ "NL80211_CMD_GET_REG", nl.CMD.GET_REG, 31 },
+        .{ "NL80211_CMD_REG_CHANGE", nl.CMD.REG_CHANGE, 36 },
         .{ "NL80211_CMD_GET_SCAN", nl.CMD.GET_SCAN, 32 },
         .{ "NL80211_CMD_TRIGGER_SCAN", nl.CMD.TRIGGER_SCAN, 33 },
         .{ "NL80211_CMD_NEW_SCAN_RESULTS", nl.CMD.NEW_SCAN_RESULTS, 34 },
@@ -140,6 +142,7 @@ test "the numbers are Linux's" {
         .{ "NL80211_ATTR_MAX_MATCH_SETS", nl.ATTR.MAX_MATCH_SETS, 133 },
         .{ "NL80211_ATTR_FEATURE_FLAGS", nl.ATTR.FEATURE_FLAGS, 143 },
         .{ "NL80211_ATTR_DFS_REGION", nl.ATTR_DFS_REGION, 146 },
+        .{ "NL80211_ATTR_USER_REG_HINT_TYPE", nl.ATTR_USER_REG_HINT_TYPE, 154 },
         .{ "NL80211_ATTR_RX_SIGNAL_DBM", nl.ATTR_RX_SIGNAL_DBM, 151 },
         .{ "NL80211_ATTR_WDEV", nl.ATTR.WDEV, 153 },
         .{ "NL80211_ATTR_SCAN_FLAGS", nl.ATTR.SCAN_FLAGS, 158 },
@@ -795,6 +798,30 @@ test "interfaces: listed, made, changed, taken away, each told to config" {
     try expectEqual(@as(u8, nl.CMD.DEL_INTERFACE), t.ev.list.items[0].bytes[16]);
 }
 
+test "an interface's number comes from the kernel's shared source" {
+    const shared = struct {
+        var next: u32 = 40;
+        fn give() u32 {
+            const n = next;
+            // (41 went to another device meanwhile.)
+            next += if (n == 40) 2 else 1;
+            return n;
+        }
+    };
+    var ev: nl.Events = .{ .allocator = testing.allocator };
+    defer ev.deinit();
+    var cfg: nl.Cfg = .{ .allocator = testing.allocator, .new_ifindex = shared.give };
+    defer cfg.deinit();
+    var stub: Stub = .{};
+    const desc = description(false);
+    const r: radio.Radio = .{ .ctx = &stub, .ops = &stub_ops, .desc = &desc };
+    const a = cfg.addRadio(r, "wlan0", &ev).?;
+    const b = cfg.addRadio(r, "wlan1", &ev).?;
+    try expect(cfg.iface(40) != null and cfg.iface(40).?.wiphy == a);
+    try expect(cfg.iface(41) == null);
+    try expect(cfg.iface(42) != null and cfg.iface(42).?.wiphy == b);
+}
+
 test "an interface a socket owns goes with it" {
     var t: T = undefined;
     t.init(false);
@@ -987,6 +1014,147 @@ test "the regulatory domain: the world's" {
     try expectEqual(@as(usize, 8), n);
 }
 
+/// The channel at `freq` as a wiphy dump tells it: its flags as
+/// attributes and its power.
+const Told = struct { disabled: bool, no_ir: bool, radar: bool, power: u32 };
+
+fn toldChannel(t: *T, freq: u32) ?Told {
+    var rb: [256]u8 = undefined;
+    var mb: [65536]u8 = undefined;
+    var a: A = .{};
+    a.init();
+    a.w.int32(nl.ATTR.WIPHY, 0);
+    t.send(req(&rb, nl.FAMILY_ID, REQ, 4, nl.CMD.GET_WIPHY, a.bytes()), false, .{}, 0);
+    var bands: genl.Attrs = .{ .bytes = getAttr(attrsOf(first(t.messages(&mb))), nl.ATTR.WIPHY_BANDS) orelse return null };
+    while (bands.next()) |band| {
+        var fi: genl.Attrs = .{ .bytes = getAttr(band.data, nl.BAND_ATTR.FREQS) orelse continue };
+        while (fi.next()) |c| {
+            if (genl.u32Of(getAttr(c.data, nl.FREQUENCY_ATTR.FREQ).?) != freq) continue;
+            return .{
+                .disabled = getAttr(c.data, nl.FREQUENCY_ATTR.DISABLED) != null,
+                .no_ir = getAttr(c.data, nl.FREQUENCY_ATTR.NO_IR) != null,
+                .radar = getAttr(c.data, nl.FREQUENCY_ATTR.RADAR) != null,
+                .power = genl.u32Of(getAttr(c.data, nl.FREQUENCY_ATTR.MAX_TX_POWER).?),
+            };
+        }
+    }
+    return null;
+}
+
+fn setReg(t: *T, alpha2: []const u8, admin: bool) i32 {
+    var rb: [256]u8 = undefined;
+    var mb: [4096]u8 = undefined;
+    var a: A = .{};
+    a.init();
+    a.w.string(nl.ATTR.REG_ALPHA2, alpha2);
+    t.send(req(&rb, nl.FAMILY_ID, REQ | ACK, 4, nl.CMD.REQ_SET_REG, a.bytes()), admin, .{}, 0);
+    return errnoOf(first(t.messages(&mb)));
+}
+
+test "the regulatory domain: a country set (REQ_SET_REG), told, and the channels held to it" {
+    var t: T = undefined;
+    t.init(false);
+    defer t.deinit();
+    // The world's: channel 13 and 36 passive, 100 radar, all 20 dBm.
+    try expectEqual(Told{ .disabled = false, .no_ir = true, .radar = false, .power = 2000 }, toldChannel(&t, 2472).?);
+    try expectEqual(Told{ .disabled = false, .no_ir = true, .radar = false, .power = 2000 }, toldChannel(&t, 5180).?);
+    try expectEqual(Told{ .disabled = false, .no_ir = true, .radar = true, .power = 2000 }, toldChannel(&t, 5500).?);
+    try expectEqual(Told{ .disabled = false, .no_ir = false, .radar = false, .power = 2000 }, toldChannel(&t, 2412).?);
+
+    // Only with CAP_NET_ADMIN; two letters, or "00"; a hint type other
+    // than the user's is not here.
+    try expectEqual(@as(i32, -1), setReg(&t, "SE", false));
+    try expectEqual(@as(i32, -22), setReg(&t, "S", true));
+    try expectEqual(@as(i32, -22), setReg(&t, "1E", true));
+    try expectEqual(@as(i32, -34), setReg(&t, "SWE", true));
+    {
+        var rb: [256]u8 = undefined;
+        var mb: [4096]u8 = undefined;
+        var a: A = .{};
+        a.init();
+        t.send(req(&rb, nl.FAMILY_ID, REQ | ACK, 4, nl.CMD.REQ_SET_REG, a.bytes()), true, .{}, 0);
+        try expectEqual(@as(i32, -22), errnoOf(first(t.messages(&mb))));
+        a.init();
+        a.w.string(nl.ATTR.REG_ALPHA2, "SE");
+        a.w.int32(nl.ATTR_USER_REG_HINT_TYPE, nl.USER_REG_HINT_INDOOR);
+        t.send(req(&rb, nl.FAMILY_ID, REQ | ACK, 4, nl.CMD.REQ_SET_REG, a.bytes()), true, .{}, 0);
+        try expectEqual(@as(i32, -95), errnoOf(first(t.messages(&mb))));
+    }
+    // A country the database does not hold: answered, nothing changes.
+    try expectEqual(@as(i32, 0), setReg(&t, "XX", true));
+    try expectEqual(@as(usize, 0), t.ev.list.items.len);
+
+    // Sweden: REG_CHANGE on `regulatory`, by the user, a country.
+    try expectEqual(@as(i32, 0), setReg(&t, "SE", true));
+    try expectEqual(@as(usize, 1), t.ev.list.items.len);
+    try expectEqual(nl.GROUP_REGULATORY, t.ev.list.items[0].group);
+    const e = first(t.ev.list.items[0].bytes);
+    try expectEqual(@as(u8, nl.CMD.REG_CHANGE), e.body[0]);
+    try expectEqual(@as(u8, 1), getAttr(attrsOf(e), nl.ATTR.REG_INITIATOR).?[0]);
+    try expectEqual(@as(u8, 0), getAttr(attrsOf(e), nl.ATTR.REG_TYPE).?[0]);
+    try expectEqualSlices(u8, "SE\x00", getAttr(attrsOf(e), nl.ATTR.REG_ALPHA2).?);
+    // The same again: nothing told.
+    try expectEqual(@as(i32, 0), setReg(&t, "se", true));
+    try expectEqual(@as(usize, 0), t.ev.list.items.len);
+    // GET_REG tells Sweden's rules and its DFS region (ETSI).
+    {
+        var rb: [256]u8 = undefined;
+        var mb: [16384]u8 = undefined;
+        t.send(req(&rb, nl.FAMILY_ID, REQ, 4, nl.CMD.GET_REG, &.{}), false, .{}, 0);
+        const m = first(t.messages(&mb));
+        try expectEqualSlices(u8, "SE\x00", getAttr(attrsOf(m), nl.ATTR.REG_ALPHA2).?);
+        try expectEqual(@as(u8, 2), getAttr(attrsOf(m), nl.ATTR_DFS_REGION).?[0]);
+        var rules: genl.Attrs = .{ .bytes = getAttr(attrsOf(m), nl.ATTR.REG_RULES).? };
+        var n: usize = 0;
+        while (rules.next()) |_| n += 1;
+        try expectEqual(@as(usize, 7), n);
+    }
+    // The channels: 13 and 36 open (36 allows 23 dBm, more than the
+    // radio's own 20), 100 radar but not passive, 149 at 13 dBm.
+    try expectEqual(Told{ .disabled = false, .no_ir = false, .radar = false, .power = 2000 }, toldChannel(&t, 2472).?);
+    try expectEqual(Told{ .disabled = false, .no_ir = false, .radar = false, .power = 2000 }, toldChannel(&t, 5180).?);
+    try expectEqual(Told{ .disabled = false, .no_ir = false, .radar = true, .power = 2000 }, toldChannel(&t, 5500).?);
+    try expectEqual(@as(u32, 1300), toldChannel(&t, 5745).?.power);
+    // The world's again.
+    try expectEqual(@as(i32, 0), setReg(&t, "00", true));
+    try expectEqual(@as(u8, 1), getAttr(attrsOf(first(t.ev.list.items[0].bytes)), nl.ATTR.REG_TYPE).?[0]);
+    try expect(getAttr(attrsOf(first(t.ev.list.items[0].bytes)), nl.ATTR.REG_ALPHA2) == null);
+    try expect(toldChannel(&t, 2472).?.no_ir);
+}
+
+test "the regulatory domain: an access point's Country element narrows it while connected" {
+    var t: T = undefined;
+    t.init(false);
+    defer t.deinit();
+    const BSS = [6]u8{ 2, 0, 0, 0, 0, 0x42 };
+    // An access point that claims the US's rules at full power: 30 dBm
+    // on channels 1 to 11, 5 GHz at 30.
+    const ies = [_]u8{ 0, 2, 'a', 'p', 7, 12, 'U', 'S', ' ', 1, 11, 30, 36, 4, 30, 149, 5, 30 };
+    try expect(t.cfg.scanResult(0, .{ .bssid = BSS, .freq = 2412, .ies = &ies }, 0));
+    t.clear();
+    t.cfg.connectResult(3, BSS, 0, &.{}, &.{}, &t.ev);
+    // CONNECT, then REG_CHANGE by the Country element, an intersection.
+    try expectEqual(@as(usize, 2), t.ev.list.items.len);
+    const e = first(t.ev.list.items[1].bytes);
+    try expectEqual(@as(u8, nl.CMD.REG_CHANGE), e.body[0]);
+    try expectEqual(@as(u8, 3), getAttr(attrsOf(e), nl.ATTR.REG_INITIATOR).?[0]);
+    try expectEqual(@as(u8, 3), getAttr(attrsOf(e), nl.ATTR.REG_TYPE).?[0]);
+    // Never wider than the world's: 20 dBm, 5 GHz still passive, channels
+    // 12 and 13 (which it did not name) gone, those 52 to 144 gone.
+    try expectEqual(Told{ .disabled = false, .no_ir = false, .radar = false, .power = 2000 }, toldChannel(&t, 2437).?);
+    try expect(toldChannel(&t, 5180).?.no_ir);
+    try expectEqual(@as(u32, 2000), toldChannel(&t, 5180).?.power);
+    try expect(toldChannel(&t, 2472).?.disabled);
+    try expect(toldChannel(&t, 5500).?.disabled);
+    // Disconnected: the world's again, told.
+    t.clear();
+    t.cfg.disconnected(3, 3, false, &t.ev);
+    try expectEqual(@as(usize, 2), t.ev.list.items.len);
+    try expectEqual(@as(u8, nl.CMD.REG_CHANGE), first(t.ev.list.items[1].bytes).body[0]);
+    try expect(!toldChannel(&t, 2472).?.disabled);
+    try expect(toldChannel(&t, 2472).?.no_ir);
+}
+
 // Frames and the station layer.
 
 test "registering for frames, with Linux's errors" {
@@ -1080,6 +1248,7 @@ const Sl = struct {
     authorized: ?bool = null,
     leaves: u32 = 0,
     last_reason: u16 = 0,
+    last_local: bool = true,
     cp_payload: [64]u8 = undefined,
     cp_len: usize = 0,
 
@@ -1097,10 +1266,11 @@ const Sl = struct {
         of(ctx).assoc = a.*;
     }
     fn deauth(ctx: *anyopaque, ifindex: u32, bssid: radio.Addr, reason: u16, local: bool, disassoc: bool) radio.Error!void {
-        _ = .{ ifindex, bssid, local, disassoc };
+        _ = .{ ifindex, bssid, disassoc };
         const s = of(ctx);
         s.leaves += 1;
         s.last_reason = reason;
+        s.last_local = local;
     }
     fn addKey(ctx: *anyopaque, k: *const radio.KeyRequest) radio.Error!void {
         const s = of(ctx);
@@ -1328,6 +1498,18 @@ test "joining through the station layer: authenticate, associate, keys, authoriz
     t.cfg.connectResult(3, BSSID, 0, &.{}, &.{}, &t.ev);
     t.cfg.portClosed(77, &t.ev);
     try expectEqual(@as(u32, 2), ts.sl.leaves);
+    t.cfg.disconnected(3, 3, false, &t.ev);
+
+    // Connected again, the interface brought down: the station leaves
+    // with a deauthentication sent, reason 3 (DEAUTH_LEAVING), as
+    // cfg80211_leave has mac80211 send one.
+    joinAttrs(&a);
+    t.send(req(&rb, nl.FAMILY_ID, REQ | ACK, 4, nl.CMD.ASSOCIATE, a.bytes()), true, .{}, 0);
+    t.cfg.connectResult(3, BSSID, 0, &.{}, &.{}, &t.ev);
+    _ = t.cfg.setUp(3, false, &t.ev);
+    try expectEqual(@as(u32, 3), ts.sl.leaves);
+    try expect(ts.sl.last_reason == 3 and !ts.sl.last_local);
+    _ = t.cfg.setUp(3, true, &t.ev);
 
     // What wpa_supplicant asks and no radio here does: EOPNOTSUPP.
     a.init();

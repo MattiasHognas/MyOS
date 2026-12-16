@@ -6,7 +6,13 @@
 //! netlink's dump; a raw socket for every protocol and one for a single
 //! EtherType, a frame sent and its answer taken with where it came from;
 //! a datagram socket, whose header the kernel makes and takes off;
-//! readiness; what a socket of one protocol does not get; errors.
+//! readiness; what a socket of one protocol does not get; errors. And
+//! IPv4's raw socket of protocol 255 (`IPPROTO_RAW`), as a DHCP client
+//! such as `udhcpc` opens one for the interface's `ioctl`s: a datagram whose header
+//! the program wrote sent over the loopback to a UDP socket, with what
+//! the kernel fills in; the options and names it has. And a raw ICMP
+//! socket, as a `ping` run as user 0 opens one: an echo request over
+//! the loopback, its reply taken with the IP header first.
 //!
 //! Exits with 0, or the number of the first failing check.
 
@@ -190,14 +196,145 @@ fn run() void {
     expect(lib.syscall(Sys.listen, loose, 1, 0) == lib.err(.OPNOTSUPP), 83);
     _ = lib.syscall(Sys.close, loose, 0, 0);
 
+    rawIp(udp);
+    rawIcmp();
+
     // Who may not open one: no CAP_NET_RAW; nor bring an interface up.
     expect(lib.syscall(Sys.setresuid, NONE, 1000, NONE) == 0, 90);
     expect(packetSocket(abi.SOCK.RAW, abi.ETH_P_ALL) == lib.err(.PERM), 91);
+    expect(lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW, abi.IPPROTO.RAW) == lib.err(.PERM), 94);
+    expect(lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW, abi.IPPROTO.ICMP) == lib.err(.PERM), 95);
     r = named("test0");
     expect(ifreq(udp, SIOCSIFFLAGS, &r) == lib.err(.PERM), 92);
     expect(lib.syscall(Sys.setresuid, NONE, 0, NONE) == 0, 93);
 
     for ([_]u64{ raw, sock2, other, dgram, udp }) |fd| expect(lib.syscall(Sys.close, fd, 0, 0) == 0, 99);
+}
+
+/// IPv4's raw socket of protocol 255: what it is, the interface's number
+/// through it, and a datagram written whole sent to `udp` (a UDP socket,
+/// bound here to the loopback) and taken there.
+fn rawIp(udp: u64) void {
+    const raw = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW | abi.SOCK.CLOEXEC, abi.IPPROTO.RAW);
+    expect(!lib.isError(raw), 100);
+    // Only protocol 255's.
+    expect(lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW, abi.IPPROTO.UDP) == lib.err(.PROTONOSUPPORT), 101);
+    var opt: u32 = 0;
+    var opt_len: u32 = 4;
+    expect(lib.syscall6(Sys.getsockopt, raw, abi.SOL.SOCKET, abi.SO.TYPE, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == 0 and opt == abi.SOCK.RAW, 102);
+    expect(lib.syscall6(Sys.getsockopt, raw, abi.SOL.SOCKET, abi.SO.PROTOCOL, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == 0 and opt == abi.IPPROTO.RAW, 103);
+    expect(lib.syscall6(Sys.getsockopt, raw, abi.IPPROTO.IP, abi.IP.HDRINCL, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == 0 and opt == 1, 104);
+    expect(lib.syscall6(Sys.getsockopt, udp, abi.IPPROTO.IP, abi.IP.HDRINCL, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == lib.err(.NOPROTOOPT), 105);
+    // What a DHCP client such as `udhcpc` asks of it.
+    var r = named("test0");
+    expect(ifreq(raw, SIOCGIFINDEX, &r) == 0 and std.mem.readInt(i32, r[16..20], .little) == test0_index, 106);
+    var name: abi.SockaddrIn = undefined;
+    var name_len: u32 = @sizeOf(abi.SockaddrIn);
+    expect(lib.syscall(Sys.getsockname, raw, @intFromPtr(&name), @intFromPtr(&name_len)) == 0 and std.mem.eql(u8, &name.port, &[2]u8{ 0, 255 }), 107);
+
+    // The UDP socket on the loopback, at a port of its own.
+    const lo = [4]u8{ 127, 0, 0, 1 };
+    var at: abi.SockaddrIn = .{ .addr = lo };
+    expect(lib.syscall(Sys.bind, udp, @intFromPtr(&at), @sizeOf(abi.SockaddrIn)) == 0, 108);
+    var at_len: u32 = @sizeOf(abi.SockaddrIn);
+    expect(lib.syscall(Sys.getsockname, udp, @intFromPtr(&at), @intFromPtr(&at_len)) == 0 and !std.mem.eql(u8, &at.port, &[2]u8{ 0, 0 }), 109);
+
+    // A datagram as the program writes it: source, identification,
+    // length and checksum 0 for the kernel; UDP from port 4242, no UDP
+    // checksum.
+    var d: [33]u8 = .{ 0x45, 0, 0, 0, 0, 0, 0x40, 0, 64, 17, 0, 0, 0, 0, 0, 0, 127, 0, 0, 1, 0x10, 0x92, 0, 0, 0, 13, 0, 0 } ++ "hello".*;
+    @memcpy(d[22..24], &at.port);
+    const to: abi.SockaddrIn = .{ .addr = lo };
+    expect(lib.syscall6(Sys.sendto, raw, @intFromPtr(&d), d.len, 0, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == d.len, 110);
+    expect(readable(udp, 1000), 111);
+    var got: [16]u8 = undefined;
+    var from: abi.SockaddrIn = undefined;
+    var from_len: u32 = @sizeOf(abi.SockaddrIn);
+    expect(lib.syscall6(Sys.recvfrom, udp, @intFromPtr(&got), got.len, 0, @intFromPtr(&from), @intFromPtr(&from_len)) == 5, 112);
+    expect(std.mem.eql(u8, got[0..5], "hello") and std.mem.eql(u8, &from.addr, &lo) and std.mem.eql(u8, &from.port, &[2]u8{ 0x10, 0x92 }), 113);
+
+    // Nothing comes to it; no address, not connected; a header longer
+    // than the datagram; then connected, sent without an address.
+    expect(lib.syscall6(Sys.recvfrom, raw, @intFromPtr(&got), got.len, abi.MSG.DONTWAIT, 0, 0) == lib.err(.AGAIN), 114);
+    expect(lib.syscall6(Sys.sendto, raw, @intFromPtr(&d), d.len, 0, 0, 0) == lib.err(.DESTADDRREQ), 115);
+    var long = d;
+    long[0] = 0x4F; // 60 bytes of header in 33
+    expect(lib.syscall6(Sys.sendto, raw, @intFromPtr(&long), long.len, 0, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == lib.err(.INVAL), 116);
+    expect(lib.syscall(Sys.connect, raw, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == 0, 117);
+    expect(lib.syscall6(Sys.sendto, raw, @intFromPtr(&d), d.len, 0, 0, 0) == d.len, 118);
+    expect(readable(udp, 1000) and lib.syscall6(Sys.recvfrom, udp, @intFromPtr(&got), got.len, 0, 0, 0) == 5, 119);
+
+    // `IP_HDRINCL` off: the kernel's header, protocol 255, which nobody
+    // here takes.
+    opt = 0;
+    expect(lib.syscall6(Sys.setsockopt, raw, abi.IPPROTO.IP, abi.IP.HDRINCL, @intFromPtr(&opt), 4, 0) == 0, 120);
+    expect(lib.syscall6(Sys.getsockopt, raw, abi.IPPROTO.IP, abi.IP.HDRINCL, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == 0 and opt == 0, 121);
+    expect(lib.syscall6(Sys.sendto, raw, @intFromPtr("x"), 1, 0, 0, 0) == 1, 122);
+    expect(!readable(udp, 50), 123);
+    expect(lib.syscall(Sys.close, raw, 0, 0) == 0, 124);
+}
+
+/// A raw ICMP socket: its options, an echo request to the loopback
+/// written whole by the program (checksum too), and the datagrams that
+/// come of ICMP, each with its IP header: the request itself and the
+/// kernel's reply.
+fn rawIcmp() void {
+    const icmp = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.RAW | abi.SOCK.CLOEXEC, abi.IPPROTO.ICMP);
+    expect(!lib.isError(icmp), 130);
+    var opt: u32 = 9;
+    var opt_len: u32 = 4;
+    expect(lib.syscall6(Sys.getsockopt, icmp, abi.SOL.SOCKET, abi.SO.PROTOCOL, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == 0 and opt == abi.IPPROTO.ICMP, 131);
+    expect(lib.syscall6(Sys.getsockopt, icmp, abi.IPPROTO.IP, abi.IP.HDRINCL, @intFromPtr(&opt), @intFromPtr(&opt_len), 0) == 0 and opt == 0, 132);
+    var req: [12]u8 = .{ 8, 0, 0, 0, 0x4d, 0x59, 0, 1 } ++ "ping".*;
+    const sum = checksum(&req);
+    req[2] = @truncate(sum >> 8);
+    req[3] = @truncate(sum);
+    const to: abi.SockaddrIn = .{ .addr = .{ 127, 0, 0, 1 } };
+    expect(lib.syscall6(Sys.sendto, icmp, @intFromPtr(&req), req.len, 0, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == req.len, 133);
+    // The request and the reply, in either order; each with its header.
+    var seen_request = false;
+    var seen_reply = false;
+    for (0..2) |_| {
+        expect(readable(icmp, 1000), 134);
+        var got: [64]u8 = undefined;
+        var from: abi.SockaddrIn = undefined;
+        var from_len: u32 = @sizeOf(abi.SockaddrIn);
+        const n = lib.syscall6(Sys.recvfrom, icmp, @intFromPtr(&got), got.len, 0, @intFromPtr(&from), @intFromPtr(&from_len));
+        expect(n == 20 + req.len, 135);
+        expect(got[0] == 0x45 and got[9] == abi.IPPROTO.ICMP and std.mem.eql(u8, &from.addr, &.{ 127, 0, 0, 1 }), 136);
+        expect(std.mem.eql(u8, got[24..32], req[4..12]), 137);
+        if (got[20] == 8) seen_request = true;
+        if (got[20] == 0) seen_reply = true;
+    }
+    expect(seen_request and seen_reply, 138);
+    // A copy, not the datagram: an ICMP echo socket's request, sent while
+    // the raw one is open, has its reply all the same (and the raw one
+    // its copies).
+    const echo = lib.syscall(Sys.socket, abi.AF.INET, abi.SOCK.DGRAM | abi.SOCK.CLOEXEC, abi.IPPROTO.ICMP);
+    expect(!lib.isError(echo), 140);
+    var echo_req: [12]u8 = .{ 8, 0, 0, 0, 0, 0, 0, 2 } ++ "echo".*;
+    expect(lib.syscall6(Sys.sendto, echo, @intFromPtr(&echo_req), echo_req.len, 0, @intFromPtr(&to), @sizeOf(abi.SockaddrIn)) == echo_req.len, 141);
+    expect(readable(echo, 1000), 142);
+    var reply: [32]u8 = undefined;
+    expect(lib.syscall6(Sys.recvfrom, echo, @intFromPtr(&reply), reply.len, 0, 0, 0) == echo_req.len and reply[0] == 0 and std.mem.eql(u8, reply[8..12], "echo"), 143);
+    var copies: usize = 0;
+    while (readable(icmp, 200)) {
+        var got: [64]u8 = undefined;
+        if (lib.syscall6(Sys.recvfrom, icmp, @intFromPtr(&got), got.len, 0, 0, 0) == 20 + echo_req.len and std.mem.eql(u8, got[28..32], "echo")) copies += 1;
+    }
+    expect(copies == 2, 144);
+    expect(lib.syscall(Sys.close, echo, 0, 0) == 0, 145);
+    expect(lib.syscall(Sys.close, icmp, 0, 0) == 0, 139);
+}
+
+/// The Internet checksum of `b`, to be stored big-endian.
+fn checksum(b: []const u8) u16 {
+    var s: u32 = 0;
+    var i: usize = 0;
+    while (i + 1 < b.len) : (i += 2) s += @as(u32, b[i]) << 8 | b[i + 1];
+    if (i < b.len) s += @as(u32, b[i]) << 8;
+    while (s >> 16 != 0) s = (s & 0xffff) + (s >> 16);
+    return ~@as(u16, @truncate(s));
 }
 
 /// Whether route netlink's dump of the links has `test0`, with its number,

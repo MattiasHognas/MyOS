@@ -24,7 +24,7 @@ needed*.
 
 - The drivers in the kernel moved out to processes, one at a time (HW-18)
 - The GPU: virtio-gpu's 3D side with Mesa's renderers, then a real one served by a process, whose rights can be taken back (DESK-16, DESK-17, DESK-18, DESK-19)
-- Wi-Fi: protected management frames, the regulatory domain, IP over a second card, wpa_supplicant; then the card, with me at it (NET-32, NET-33, NET-36, NET-34, HW-3)
+- Wi-Fi: the card, with me at it (HW-3)
 - A second desktop: niri, unmodified, on the GPU (DESK-31, DESK-34)
 - A person logs in, and the desktop runs as them (DESK-9)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -1417,37 +1417,6 @@ Next free id: NET-40
 
 *Planned*
 
-- [ ] **NET-32 The rest of protected management frames and SAE**: BIP
-  (BIP-CMAC-128, and GMAC where the AP chooses it) over group-addressed
-  management frames, with the IGTK the station layer keeps already and
-  its IPN replay check; an unprotected deauthentication or
-  disassociation that is not believed answered by the SA Query, as
-  mac80211 does, rather than only dropped; and SAE's anti-clogging
-  token and rejected groups in the test's access point.
-  - *Done when*: host tests pass (against a published BIP vector if
-    one is found), and the ring-3 join test sees a broadcast
-    deauthentication under BIP taken and a forged one dropped.
-- [ ] **NET-33 The regulatory domain**: the world domain built in,
-  passive scanning where `NO-IR` holds, an access point's Country
-  element only ever narrowing it, `GET_REG` and its events
-  (wireless-regdb's signed database when needed).
-  - *Done when*: a host test holds channels and power to the world
-    domain, and a Country element narrows and never widens them.
-- [ ] **NET-34 `wpa_supplicant` unmodified** from Debian joins WPA2 and
-  WPA3 networks (it needs no D-Bus and does its own cryptography;
-  `iwd` would need both D-Bus and `AF_ALG`). The `wpasupplicant`
-  package needs my yes when it is added.
-  - *Needs* NET-32, NET-33. *Done when*: in a
-    CI scenario `wpa_supplicant` joins a WPA2-PSK and a WPA3-SAE network
-    on the virtual radio, pings across, and a wrong passphrase fails.
-- [ ] **NET-36 IP over a second network device**: the stack has one card
-  and its address; `wlan0` carries frames only through packet sockets.
-  Addresses, routes and the neighbour table per device, as Linux's
-  `ip addr`/`ip route` set them through rtnetlink, so DHCP and traffic
-  run over `wlan0` beside or instead of `eth0`.
-  - *Done when*: in the Wi-Fi test, `wlan0` gets its address by DHCP
-    from the access point's side and a TCP connection runs over it
-    while `eth0` is up with an address of its own.
 - [ ] **NET-1 Per-core connection tables**: a connection's work on the CPU its
   program runs on, from the card's interrupt to the woken thread
   ([decisions](decisions.md#a-tcp-stack-of-myoss-own-in-the-kernel)). Needs a virtio-net
@@ -2819,7 +2788,7 @@ Next free id: HW-26
   The driver never writes the card's efuse or any other memory that
   outlives a reset (it only reads the efuse, as Linux's `rtw89` does):
   a write there is for ever.
-  - *Needs* HW-2, NET-34. *Done when*: the test machine joins a WPA2 and
+  - *Needs* HW-2. *Done when*: the test machine joins a WPA2 and
     a WPA3 network with `wpa_supplicant` unmodified and `apt` works over
     it; in CI its code is built and its host tests (the registers'
     order against a model of the card) pass, and a host test shows the
@@ -2969,7 +2938,7 @@ Next free id: HW-26
 
 ## Testing, CI and observability
 
-Next free id: TEST-37
+Next free id: TEST-38
 
 *Planned*
 
@@ -2999,6 +2968,25 @@ Next free id: TEST-37
   a number after it and bash says `arithmetic syntax error`; the match
   takes `seen` and digits only.
   - *Done when*: the desktop scenarios print no shell error.
+
+- [ ] **TEST-37 A WPA3 join's data once unanswered in CI**: in one CI
+  run (49683117185) both release `tests_kvm` jobs failed
+  `/test/wifi_join wpa3` at check 104: after the WPA3 join, the ARP
+  request for the AP through a packet socket on `wlan0` got no reply in
+  5 s. The same jobs passed in 7 runs since, on that code and after, and
+  in over 400 local runs (KVM, two host CPUs shared with busy loops).
+  Read and ruled out: the 4-way handshake's last message going after
+  the ARP, a DHCP keeper on `wlan0`, the stack taking the reply from the
+  packet socket, SAE and association retries, netlink ports, a lost
+  wakeup in a timed receive. On a failure of check 104 the test now
+  prints the AP's stage, keys and data counts, the station's counters
+  with the line of its last drop, the air's last 48 frames with their
+  protected bit, the packet socket's delivery counts and the socket's
+  queued bytes: read them the next time it is seen, find the cause and
+  fix it. Beside it, unlike mac80211, `cipher.Replay.slot` counts
+  non-QoS data on the management frames' slot (16, not 0).
+  - *Done when*: the cause is found and fixed, with a check that fails
+    without the fix.
 
 *When needed*
 

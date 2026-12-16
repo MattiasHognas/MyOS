@@ -1,6 +1,6 @@
 //! Network interfaces beside the stack's card: a Wi-Fi station's
-//! (`wlan.zig`), which the IP stack (`stack.zig`, one card) does not
-//! carry yet. Each has a number after the stack's own (`lo` 1, `eth0`
+//! (`wlan.zig`), which the IP stack (`stack.zig`) carries once a program
+//! gives it an address. Each has a number after the stack's own (`lo` 1, `eth0`
 //! 2), a name, an Ethernet address, whether it is up (`IFF_UP`, set by
 //! a program) and whether its link is there (associated and its port
 //! open: `IFF_RUNNING`, `IFF_LOWER_UP`). Route netlink and the interface
@@ -25,6 +25,10 @@ pub const Link = struct {
     mtu: u32 = 1500,
     up: bool = false,
     carrier: bool = false,
+    /// Whether the kernel asks for its address with DHCP and keeps it
+    /// once its link is up (`stack.dhcp_on_links`): a station's, not a
+    /// monitor's or a test's.
+    dhcp: bool = false,
     ctx: *anyopaque,
     /// Send an Ethernet frame (header and payload) through it.
     send: *const fn (ctx: *anyopaque, frame: []const u8) SendError!void,
@@ -78,11 +82,14 @@ pub fn add(l: Link) bool {
 
 /// The link numbered `index` is gone.
 pub fn remove(index: u32) void {
-    const held = lock.acquire();
-    defer lock.release(held);
-    for (&table) |*s| if (s.*) |x| if (x.index == index) {
-        s.* = null;
-    };
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        for (&table) |*s| if (s.*) |x| if (x.index == index) {
+            s.* = null;
+        };
+    }
+    if (ip_listener) |f| f(index, false, false);
 }
 
 /// A copy of the link numbered `index`, if there is one.
@@ -141,12 +148,15 @@ pub fn setState(index: u32, up: bool, carrier: bool) void {
         };
     }
     if (was) |w| if (state_listener) |f| f(index, w);
+    if (was != null) if (ip_listener) |f| f(index, true, up and carrier);
 }
 
 /// Bring the link numbered `index` up or down (`SIOCSIFFLAGS`, `ip link
 /// set`): false if there is none or it could not be.
 pub fn setUp(index: u32, up: bool) bool {
     const l = get(index) orelse return false;
+    // (What the stack has to say on the link first: a lease given back.)
+    if (!up and l.up) if (down_listener) |f| f(index);
     return l.set_up(l.ctx, up);
 }
 
@@ -162,7 +172,18 @@ pub fn send(index: u32, frame: []const u8) SendError!void {
 /// the call.
 pub var receiver: ?*const fn (index: u32, frame: []const u8, outgoing: bool) void = null;
 
+/// The IP stack (`stack.zig`): given what every link receives, after
+/// the packet sockets, and told when a link goes (`present` false) or
+/// its link comes or goes (`up`: up and its carrier there). Called with
+/// no lock of the link's held.
+pub var ip_receiver: ?*const fn (index: u32, frame: []const u8) void = null;
+pub var ip_listener: ?*const fn (index: u32, present: bool, up: bool) void = null;
+/// The IP stack, told that a program brings the link numbered `index`
+/// down, before it goes (`setUp`). With no lock held.
+pub var down_listener: ?*const fn (index: u32) void = null;
+
 /// From a link's driver: `frame` (an Ethernet frame) came in on it.
 pub fn deliver(index: u32, frame: []const u8) void {
     if (receiver) |r| r(index, frame, false);
+    if (ip_receiver) |r| r(index, frame);
 }

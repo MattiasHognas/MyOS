@@ -25,6 +25,7 @@
 const std = @import("std");
 pub const genl = @import("genetlink.zig");
 pub const radio = @import("radio.zig");
+pub const regdom = @import("regdom.zig");
 
 pub const Writer = genl.Writer;
 pub const Out = genl.Out;
@@ -60,11 +61,13 @@ pub const CMD = struct {
     pub const GET_STATION = 17;
     pub const SET_STATION = 18;
     pub const NEW_STATION = 19;
+    pub const REQ_SET_REG = 27;
     pub const GET_REG = 31;
     pub const GET_SCAN = 32;
     pub const TRIGGER_SCAN = 33;
     pub const NEW_SCAN_RESULTS = 34;
     pub const SCAN_ABORTED = 35;
+    pub const REG_CHANGE = 36;
     pub const AUTHENTICATE = 37;
     pub const ASSOCIATE = 38;
     pub const DEAUTHENTICATE = 39;
@@ -78,6 +81,8 @@ pub const CMD = struct {
     pub const REGISTER_FRAME = 58;
     pub const FRAME = 59;
     pub const FRAME_TX_STATUS = 60;
+    pub const UNPROT_DEAUTHENTICATE = 70;
+    pub const UNPROT_DISASSOCIATE = 71;
     pub const GET_WOWLAN = 73;
     pub const SET_REKEY_OFFLOAD = 79;
     pub const GET_PROTOCOL_FEATURES = 95;
@@ -327,6 +332,10 @@ pub const RRF = struct {
 };
 
 pub const ATTR_DFS_REGION = 146;
+pub const ATTR_USER_REG_HINT_TYPE = 154;
+/// `enum nl80211_user_reg_hint_type`.
+pub const USER_REG_HINT_USER = 0;
+pub const USER_REG_HINT_INDOOR = 2;
 pub const REGDOM_TYPE_WORLD = 1;
 
 /// An 802.11 management frame's type as `NL80211_ATTR_FRAME_TYPE` has it
@@ -424,6 +433,7 @@ pub const ops = [_]genl.Op{
     .{ .cmd = CMD.GET_STATION, .dump = true },
     .{ .cmd = CMD.SET_STATION, .flags = U },
     .{ .cmd = CMD.GET_REG, .dump = true },
+    .{ .cmd = CMD.REQ_SET_REG, .flags = genl.GENL_ADMIN_PERM },
     .{ .cmd = CMD.TRIGGER_SCAN, .flags = U },
     .{ .cmd = CMD.ABORT_SCAN, .flags = U },
     .{ .cmd = CMD.GET_SCAN, .do = false, .dump = true },
@@ -593,6 +603,37 @@ pub const Cfg = struct {
     /// other interfaces (`links.newIndex`); null: `next_ifindex` (the host
     /// tests).
     new_ifindex: ?*const fn () u32 = null,
+    /// The regulatory domain that holds every radio's channels, and the
+    /// one a program set (`REQ_SET_REG`; the world's until then), which
+    /// an access point's Country element narrows for as long as the
+    /// station is connected to it.
+    reg: regdom.Domain = regdom.world,
+    user_reg: regdom.Domain = regdom.world,
+
+    /// `ch` of a radio as the regulatory domain allows it.
+    pub fn regulated(c: *const Cfg, ch: radio.Channel) radio.Channel {
+        return regdom.channel(&c.reg, ch);
+    }
+
+    /// The channel at `freq` of the radio `idx`, as the regulatory domain
+    /// allows it; null if the radio has none there.
+    pub fn channelOf(c: *Cfg, idx: u32, freq: u32) ?radio.Channel {
+        const w = c.wiphy(idx) orelse return null;
+        return c.regulated(w.radio.desc.channel(freq) orelse return null);
+    }
+
+    /// The domain becomes `d`, asked for by `initiator`: told on
+    /// `regulatory` (`nl80211_send_reg_change_event`) when it changed.
+    fn setReg(c: *Cfg, d: regdom.Domain, initiator: u8, ev: *Events) void {
+        if (c.reg.eql(&d)) return;
+        c.reg = d;
+        const Ctx = struct { d: *const regdom.Domain, initiator: u8 };
+        ev.emit(GROUP_REGULATORY, 0, Ctx{ .d = &c.reg, .initiator = initiator }, struct {
+            fn g(x: Ctx, wr: *Writer) bool {
+                return writeRegChange(wr, x.d, x.initiator);
+            }
+        }.g);
+    }
 
     pub fn deinit(c: *Cfg) void {
         for (&c.wiphys) |*w| if (w.*) |*x| if (x.scan) |s| {
@@ -695,11 +736,13 @@ pub const Cfg = struct {
     }
 
     /// The interface `ifindex` is up or down (its network device's
-    /// `IFF_UP`); a scan it runs ends when it goes down.
+    /// `IFF_UP`); a scan it runs ends when it goes down, and a station
+    /// connected leaves with a deauthentication sent, reason 3
+    /// (`DEAUTH_LEAVING`), as `cfg80211_leave` has it.
     pub fn setUp(c: *Cfg, ifindex: u32, up: bool, ev: *Events) bool {
         const i = c.iface(ifindex) orelse return false;
         i.up = up;
-        if (!up and i.connected) c.leaveNow(i, 3, true);
+        if (!up and i.connected) c.leaveNow(i, 3, false);
         if (!up) if (c.wiphy(i.wiphy)) |w| if (w.scan) |s| if (s.wdev == i.identifier) c.scanDone(w.idx, true, ev);
         return true;
     }
@@ -820,6 +863,7 @@ pub const Cfg = struct {
             CMD.ABORT_SCAN => Cmd.abortScan,
             CMD.GET_SCAN => Cmd.dumpScan,
             CMD.GET_REG => Cmd.reg,
+            CMD.REQ_SET_REG => Cmd.reqSetReg,
             CMD.REGISTER_FRAME => Cmd.registerFrame,
             else => Cmd.station,
         };
@@ -860,6 +904,9 @@ pub const Cfg = struct {
         }
         fn reg(c: *Cfg, a: *const Args) Result {
             return if (a.r.dump) c.dumpReg(a.r, a.port, a.out, a.opts) else c.getReg(a.r, a.port, a.out);
+        }
+        fn reqSetReg(c: *Cfg, a: *const Args) Result {
+            return c.reqSetReg(a.r, a.ev);
         }
         fn registerFrame(c: *Cfg, a: *const Args) Result {
             return c.registerFrame(a.r, a.port);
@@ -1104,7 +1151,7 @@ pub const Cfg = struct {
         s.n_ssids = 0;
         s.ie_len = 0;
         s.flags = 0;
-        const errno = startScan(w, r, s);
+        const errno = startScan(w, &c.reg, r, s);
         if (errno != 0) {
             c.allocator.destroy(s);
             return .fail(errno);
@@ -1128,7 +1175,7 @@ pub const Cfg = struct {
     /// The channels a scan asks for (`validate_scan_freqs`: each a u32,
     /// none twice, each the radio's), its disabled ones passed over; all
     /// of the radio's if none are named. 0, or the error.
-    fn scanFreqs(desc: *const radio.Description, r: *const Request, s: *ScanState) u16 {
+    fn scanFreqs(desc: *const radio.Description, reg: *const regdom.Domain, r: *const Request, s: *ScanState) u16 {
         if (r.get(ATTR.SCAN_FREQUENCIES)) |nest| {
             var it: genl.Attrs = .{ .bytes = nest };
             var count: usize = 0;
@@ -1143,7 +1190,7 @@ pub const Cfg = struct {
             if (count == 0) return E.INVAL;
             it = .{ .bytes = nest };
             while (it.next()) |a| {
-                const ch = desc.channel(genl.u32Of(a.data)) orelse return E.INVAL;
+                const ch = regdom.channel(reg, desc.channel(genl.u32Of(a.data)) orelse return E.INVAL);
                 if (ch.flags & radio.Channel.DISABLED != 0) continue;
                 if (s.n_freqs == MAX_SCAN_FREQS) return E.INVAL;
                 s.freqs[s.n_freqs] = ch.freq;
@@ -1152,7 +1199,8 @@ pub const Cfg = struct {
         } else {
             for (desc.bands) |b| {
                 const band = b orelse continue;
-                for (band.channels) |ch| {
+                for (band.channels) |radio_ch| {
+                    const ch = regdom.channel(reg, radio_ch);
                     if (ch.flags & radio.Channel.DISABLED != 0) continue;
                     if (s.n_freqs == MAX_SCAN_FREQS) break;
                     s.freqs[s.n_freqs] = ch.freq;
@@ -1166,9 +1214,9 @@ pub const Cfg = struct {
     /// What a scan asks for checked as Linux checks it and put in `s`,
     /// then the radio told to scan (`s` is the wiphy's then): 0, or the
     /// error.
-    fn startScan(w: *Wiphy, r: Request, s: *ScanState) u16 {
+    fn startScan(w: *Wiphy, reg: *const regdom.Domain, r: Request, s: *ScanState) u16 {
         const desc = w.radio.desc;
-        const bad = scanFreqs(desc, &r, s);
+        const bad = scanFreqs(desc, reg, &r, s);
         if (bad != 0) return bad;
         var n_ssids: usize = 0;
         if (r.get(ATTR.SCAN_SSIDS)) |nest| {
@@ -1270,15 +1318,40 @@ pub const Cfg = struct {
         // (With a wiphy named, its own rules if it manages them; none here
         // does, and Linux then answers with the common domain all the same.)
         if (r.get(ATTR.WIPHY)) |d| if (c.wiphy(genl.u32Of(d)) == null) return .fail(E.NODEV);
-        if (!out.putAlone(genl.REPLYSIZE, RegCtx{ .seq = r.seq(), .port = port, .flags = 0 }, writeRegCtx)) return .fail(E.NOBUFS);
+        if (!out.putAlone(genl.REPLYSIZE, RegCtx{ .d = &c.reg, .seq = r.seq(), .port = port, .flags = 0 }, writeRegCtx)) return .fail(E.NOBUFS);
         return .{};
     }
 
     fn dumpReg(c: *Cfg, r: Request, port: u32, out: *Out, opts: genl.AckOptions) Result {
-        _ = c;
-        _ = out.put(RegCtx{ .seq = r.seq(), .port = port, .flags = genl.NLM_F_MULTI }, writeRegCtx);
+        _ = out.put(RegCtx{ .d = &c.reg, .seq = r.seq(), .port = port, .flags = genl.NLM_F_MULTI }, writeRegCtx);
         out.done(r.message, 0, port, opts, .{});
         return .{ .dumped = true };
+    }
+
+    /// A country asked for (`nl80211_req_set_reg`, `regulatory_hint_user`,
+    /// as `iw reg set` asks): two letters, or "00" for the world's. The
+    /// database's rules for it hold from then on, told with
+    /// `REG_CHANGE`; a country the database does not hold changes
+    /// nothing, as on Linux, where the answer comes before the database
+    /// is read.
+    fn reqSetReg(c: *Cfg, r: Request, ev: *Events) Result {
+        if (r.get(ATTR_USER_REG_HINT_TYPE)) |t| {
+            if (t.len != 4) return .fail(E.INVAL);
+            switch (genl.u32Of(t)) {
+                USER_REG_HINT_USER => {},
+                // (Cellular base stations and indoor operation: not here.)
+                1, USER_REG_HINT_INDOOR => return .fail(E.OPNOTSUPP),
+                else => return .fail(E.INVAL),
+            }
+        }
+        var a = r.get(ATTR.REG_ALPHA2) orelse return .fail(E.INVAL);
+        if (a.len != 0 and a[a.len - 1] == 0) a = a[0 .. a.len - 1];
+        if (a.len > 2) return .fail(E.RANGE);
+        if (a.len != 2 or !regdom.validAlpha2(a)) return .fail(E.INVAL);
+        const d = regdom.find(a) orelse return .{};
+        c.user_reg = d;
+        c.setReg(d, regdom.INITIATOR_USER, ev);
+        return .{};
     }
 
     fn registerFrame(c: *Cfg, r: Request, port: u32) Result {
@@ -1929,6 +2002,7 @@ pub const Cfg = struct {
             i.connected = true;
             i.bssid = bssid;
         } else i.conn_owner = 0;
+        defer if (status == 0) c.countryHint(i, bssid, ev);
         const Ctx = struct { i: *const Iface, bssid: radio.Addr, status: u16, req_ie: []const u8, resp_ie: []const u8 };
         ev.emit(GROUP_MLME, 0, Ctx{ .i = i, .bssid = bssid, .status = status, .req_ie = req_ie, .resp_ie = resp_ie }, struct {
             fn g(x: Ctx, wr: *Writer) bool {
@@ -1944,11 +2018,42 @@ pub const Cfg = struct {
         }.g);
     }
 
+    /// The Country element of the access point `i` joined, as its BSS
+    /// was heard (`regulatory_hint_country_ie`): the domain narrowed to
+    /// what it and the database's rules for its country allow, never
+    /// widened.
+    fn countryHint(c: *Cfg, i: *const Iface, bssid: radio.Addr, ev: *Events) void {
+        const b = for (&c.bss) |*s| {
+            if (s.*) |*x| if (x.wiphy == i.wiphy and std.mem.eql(u8, &x.bssid, &bssid)) break x;
+        } else return;
+        var at: usize = 0;
+        while (at + 2 <= b.ies.len) {
+            const len = b.ies[at + 1];
+            if (at + 2 + len > b.ies.len) return;
+            if (b.ies[at] == ELEMENT_COUNTRY) {
+                var d: regdom.Domain = undefined;
+                if (!regdom.narrow(&d, &c.reg, b.ies[at + 2 ..][0..len])) return;
+                c.setReg(d, regdom.INITIATOR_COUNTRY_IE, ev);
+                return;
+            }
+            at += 2 + len;
+        }
+    }
+
     /// The connection is over (`nl80211_send_disconnected`).
     pub fn disconnected(c: *Cfg, ifindex: u32, reason: u16, by_ap: bool, ev: *Events) void {
         const i = c.iface(ifindex) orelse return;
         i.connected = false;
         i.conn_owner = 0;
+        // What an access point's Country element narrowed is the
+        // program's (or the world's) again once no station is connected
+        // (`restore_regulatory_settings`).
+        defer {
+            const still = for (c.ifaces) |x| {
+                if (x != null and x.?.connected) break true;
+            } else false;
+            if (!still) c.setReg(c.user_reg, regdom.INITIATOR_CORE, ev);
+        }
         const Ctx = struct { i: *const Iface, reason: u16, by_ap: bool };
         ev.emit(GROUP_MLME, 0, Ctx{ .i = i, .reason = reason, .by_ap = by_ap }, struct {
             fn g(x: Ctx, wr: *Writer) bool {
@@ -2200,7 +2305,7 @@ pub fn writeWiphy(w: *Writer, c: *const Cfg, wy: *const Wiphy, cmd: u8, flags: u
             },
             2 => putIftypes(w, ATTR.SUPPORTED_IFTYPES, d.interface_modes),
             3 => {
-                putBands(w, d, state);
+                putBands(w, c, d, state);
                 if (state.band_start != 0 or state.chan_start != 0) {
                     // (More of the bands is left: this part again next.)
                     if (split) {
@@ -2263,7 +2368,7 @@ pub fn writeWiphy(w: *Writer, c: *const Cfg, wy: *const Wiphy, cmd: u8, flags: u
 /// `NL80211_ATTR_WIPHY_BANDS` from where `state` is (`nl80211_send_wiphy`'s
 /// third part): split, a band's rates in one message and each channel in
 /// one of its own; unsplit, the 2.4 and 5 GHz bands whole.
-fn putBands(w: *Writer, d: *const radio.Description, state: *DumpState) void {
+fn putBands(w: *Writer, c: *const Cfg, d: *const radio.Description, state: *DumpState) void {
     const split = state.split;
     const bands = w.open(ATTR.WIPHY_BANDS);
     var band: u32 = state.band_start;
@@ -2284,7 +2389,7 @@ fn putBands(w: *Writer, d: *const radio.Description, state: *DumpState) void {
             var k: u32 = state.chan_start - 1;
             while (k < sb.channels.len) : (k += 1) {
                 const one = w.open(@intCast(k));
-                putChannel(w, sb.channels[k], split);
+                putChannel(w, c.regulated(sb.channels[k]), split);
                 w.close(one);
                 if (split) break;
             }
@@ -2433,52 +2538,45 @@ pub fn writeBss(w: *Writer, wy: *const Wiphy, i: *const Iface, b: *const Bss, se
     return w.end();
 }
 
-/// The world domain ("00") as Linux builds it in
-/// (`world_regdom` in `net/wireless/reg.c`): the rules, each a frequency
-/// range in kHz, its widest channel, its antenna gain of 6 dBi and power of 20 dBm (none at
-/// 60 GHz), and
-/// what it forbids.
-pub const WorldRule = struct { start: u32, end: u32, max_bw: u32, flags: u32 };
+/// The element of a Country (802.11d) in a beacon.
+const ELEMENT_COUNTRY = 7;
 
-pub const world_rules = [_]WorldRule{
-    // Channels 1 to 11, then 12 and 13 passive, 14 passive and no OFDM.
-    .{ .start = 2402000, .end = 2472000, .max_bw = 40000, .flags = 0 },
-    .{ .start = 2457000, .end = 2482000, .max_bw = 20000, .flags = RRF.NO_IR | RRF.AUTO_BW },
-    .{ .start = 2474000, .end = 2494000, .max_bw = 20000, .flags = RRF.NO_IR | RRF.NO_OFDM },
-    // UNII-1, UNII-2 (DFS), UNII-2e (DFS), UNII-3: passive.
-    .{ .start = 5170000, .end = 5250000, .max_bw = 80000, .flags = RRF.NO_IR | RRF.AUTO_BW },
-    .{ .start = 5250000, .end = 5330000, .max_bw = 80000, .flags = RRF.DFS | RRF.NO_IR | RRF.AUTO_BW },
-    .{ .start = 5490000, .end = 5730000, .max_bw = 160000, .flags = RRF.DFS | RRF.NO_IR },
-    .{ .start = 5735000, .end = 5835000, .max_bw = 80000, .flags = RRF.NO_IR },
-    // 60 GHz, channels 1 to 4.
-    .{ .start = 57240000, .end = 63720000, .max_bw = 2160000, .flags = 0 },
-};
-
-const RegCtx = struct { seq: u32, port: u32, flags: u16 };
+const RegCtx = struct { d: *const regdom.Domain, seq: u32, port: u32, flags: u16 };
 
 fn writeRegCtx(x: RegCtx, w: *Writer) bool {
-    return writeReg(w, x.flags, x.seq, x.port);
+    return writeReg(w, x.d, x.flags, x.seq, x.port);
 }
 
-/// The regulatory domain (`nl80211_get_reg_do`, `nl80211_put_regdom`):
-/// "00", the world, with its rules nested from 0 (its DFS region is
-/// none, so not told).
-pub fn writeReg(w: *Writer, flags: u16, seq: u32, port: u32) bool {
+/// The regulatory domain `d` (`nl80211_get_reg_do`, `nl80211_put_regdom`):
+/// its country, its DFS region when it has one, its rules nested from 0.
+pub fn writeReg(w: *Writer, d: *const regdom.Domain, flags: u16, seq: u32, port: u32) bool {
     w.begin(FAMILY_ID, flags, seq, port, CMD.GET_REG, VERSION);
-    w.string(ATTR.REG_ALPHA2, "00");
+    w.string(ATTR.REG_ALPHA2, &d.alpha2);
+    if (d.dfs_region != 0) w.int8(ATTR_DFS_REGION, d.dfs_region);
     const rules = w.open(ATTR.REG_RULES);
-    for (world_rules, 0..) |r, k| {
+    for (d.rules(), 0..) |r, k| {
         const one = w.open(@intCast(k));
         w.int32(REG_RULE.FLAGS, r.flags);
         w.int32(REG_RULE.FREQ_RANGE_START, r.start);
         w.int32(REG_RULE.FREQ_RANGE_END, r.end);
         w.int32(REG_RULE.FREQ_RANGE_MAX_BW, r.max_bw);
-        w.int32(REG_RULE.POWER_RULE_MAX_ANT_GAIN, if (r.start > 57000000) 0 else 600);
-        w.int32(REG_RULE.POWER_RULE_MAX_EIRP, if (r.start > 57000000) 0 else 2000);
-        w.int32(REG_RULE.DFS_CAC_TIME, 0);
+        w.int32(REG_RULE.POWER_RULE_MAX_ANT_GAIN, r.ant_gain);
+        w.int32(REG_RULE.POWER_RULE_MAX_EIRP, r.eirp);
+        w.int32(REG_RULE.DFS_CAC_TIME, r.cac_ms);
         w.close(one);
     }
     w.close(rules);
+    return w.end();
+}
+
+/// The domain changed (`nl80211_reg_change_event_fill`): who asked, its
+/// kind, and its country when it is one.
+pub fn writeRegChange(w: *Writer, d: *const regdom.Domain, initiator: u8) bool {
+    w.begin(FAMILY_ID, 0, 0, 0, CMD.REG_CHANGE, VERSION);
+    w.int8(ATTR.REG_INITIATOR, initiator);
+    const kind = regdom.typeOf(d);
+    w.int8(ATTR.REG_TYPE, kind);
+    if (kind == regdom.TYPE_COUNTRY) w.string(ATTR.REG_ALPHA2, &d.alpha2);
     return w.end();
 }
 
