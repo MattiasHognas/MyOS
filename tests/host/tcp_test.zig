@@ -3400,11 +3400,16 @@ test "a connection to one of our own ports is never given that port: it would op
         try expectEqual(@as(?u16, null), lp.connectPort(loopback, self, set, PortSet.taken, 0));
         // The same port of another machine: that one is ours to take.
         try expectEqual(@as(?u16, closed), lp.connectPort(loopback, .{ .addr = net.ip(10, 0, 2, 2), .port = closed }, set, PortSet.taken, 0));
-        // Odd ports free: one of them, never the peer's.
+        // Two odd ports free, the peer's and one more: always the other
+        // one, from wherever the walk starts. (Each call walks every even
+        // port first, so a few calls, not one for each port of the range.)
+        const other: u16 = if (closed == tcp.PORT_LAST) tcp.PORT_FIRST + 1 else closed + 2;
         set.* = .{};
         p = tcp.PORT_FIRST;
-        while (p <= tcp.PORT_LAST) : (p += 2) set.bits.set(p);
-        for (0..tcp.PORT_COUNT) |_| try expect(lp.connectPort(loopback, self, set, PortSet.taken, 0).? != closed);
+        while (p <= tcp.PORT_LAST) : (p += 1) {
+            if (p != closed and p != other) set.bits.set(p);
+        }
+        for (0..64) |r| try expectEqual(@as(?u16, other), lp.connectPort(loopback, self, set, PortSet.taken, @intCast(r)));
     }
 }
 
