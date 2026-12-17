@@ -102,6 +102,7 @@ const pmm = @import("pmm.zig");
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 const thread = @import("thread.zig");
+const stats = @import("stats.zig");
 const cputime = @import("cputime.zig");
 const kclock = @import("clock.zig");
 const percpu = @import("../arch/x86_64/percpu.zig");
@@ -791,10 +792,19 @@ pub fn cpuTimersChangedLocked(p: *Process) void {
 }
 
 /// Start counting the time of `p` for its CPU-time timers and limit, if
-/// that is not done already: from its whole time so far. Tree lock held.
+/// that is not done already: from its whole time so far, up to one
+/// moment, and each thread charged from that moment on. Counted from
+/// its whole time and charged from its last sample, a thread's time
+/// between the two would be counted twice: up to
+/// `timer.ALONE_SAMPLE_NS` of it, and `RLIMIT_CPU` would kill a process
+/// before its limit. Tree lock held.
 fn watchCpuLocked(p: *Process) void {
     if (p.cpu_watch.load(.monotonic)) return;
-    p.watch_prof.store(cpuSumsLocked(p).total, .monotonic);
+    const now = stats.rdtsc();
+    var total = p.dead_run_cycles;
+    var t = p.thread_list;
+    while (t) |one| : (t = one.proc_next) total +|= thread.watchFrom(one, now);
+    p.watch_prof.store(total, .monotonic);
     p.watch_virt.store(0, .monotonic);
 }
 

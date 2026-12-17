@@ -396,7 +396,9 @@ interrupted gets the time since the last sample), as Linux's default
 accounting does, and the whole is divided in the samples' proportion,
 never telling a part smaller than before; the entries to the kernel
 read no clock. The CPU-time interval timers and `RLIMIT_CPU` are looked
-at in each tick. POSIX timers (`timer_create`) are a process's own: on a
+at in each tick, against a count that starts from the process's whole
+time at the moment the first of them is set and charges each thread
+from that moment on, not again from its last sample. POSIX timers (`timer_create`) are a process's own: on a
 clock of time a kernel timer due at its nanosecond; on a CPU-time clock
 looked at in the tick, as the interval timers. Each sends its signal with
 an entry of its own, queued once at a time, and counts against

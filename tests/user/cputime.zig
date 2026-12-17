@@ -563,6 +563,10 @@ fn cpuLimitOnce() struct { used: u64, xcpu_at: u64 } {
     if (pid == 0) {
         xcpu_pipe = @intCast(fds[1]);
         catchSignal(SIGXCPU);
+        // CPU time before the limit is set, most of it not yet sampled
+        // (a program alone on its CPU is sampled every 100 ms): it is
+        // counted once, not again from the sample before it.
+        spinCpu(abi.CLOCK.PROCESS_CPUTIME_ID, 80 * MS, 60_000, 4);
         const rl: abi.RLimit = .{ .cur = 1, .max = 2 };
         if (lib.syscall(Sys.setrlimit, RLIMIT_CPU, @intFromPtr(&rl), 0) != 0) lib.exit(1);
         // Until the kernel ends it; 30 s is too long.
