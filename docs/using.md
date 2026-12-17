@@ -60,14 +60,21 @@ Boot must be off; Limine is not signed.
 
 What it drives:
 
-- **Disks**: NVMe only, and only the first controller.
+- **Disks**: NVMe, every controller: the disks are `nvme0n1`,
+  `nvme1n1`, ... in the order their controllers are found.
 - **Network**: Intel e1000e and virtio-net cards, by cable, with an
   address from DHCP.
 - **Keyboards and mice**: USB (through an xHCI controller) and PS/2.
+- **Display**: the firmware's framebuffer only; there is no driver for
+  a real GPU yet. sway should run on it, drawing with the CPU, as it
+  does on QEMU's plain VGA; it has been tried only in QEMU. niri needs
+  a GPU and does not run there.
 
-**Turn the IOMMU on in the firmware first.** Every driver but the
-display's and the PS/2 keyboard's is a process, and a device is handed to
-one only where an IOMMU holds its DMA. The firmware's settings call it
+**Turn the IOMMU on in the firmware first.** Every driver of a device
+that reaches memory by DMA is a process, and a device is handed to one
+only where an IOMMU holds its DMA (the serial port, the PS/2 keyboard
+and mouse and the firmware's framebuffer stay in the kernel). The
+firmware's settings call it
 "IOMMU", "AMD-Vi", "VT-d", "Intel Virtualization Technology for
 Directed I/O" or "SVM/VT-d"; it is often off by default. With it off,
 the NVMe disk, the network card and the USB controller are left without
@@ -75,8 +82,9 @@ drivers, so the machine has no disk (MyOS runs from the ISO's memory
 alone), no network and no USB keyboard or mouse, and the boot
 log says so for each such device: `... is left without a driver: no
 IOMMU is on. Enable the IOMMU in the firmware settings ...`. A virtual
-machine needs one too (QEMU: `-device intel-iommu`), and virtio-net's
-DMA must go through it (`disable-legacy=on,iommu_platform=on`).
+machine needs one too (QEMU: `-device intel-iommu`), and the DMA of
+virtio-net, virtio-gpu and virtio-input must go through it
+(`iommu_platform=on`; for virtio-net also `disable-legacy=on`).
 
 It needs 1 GiB of memory at the least: the system's image is held in
 memory while it boots.
@@ -193,7 +201,7 @@ own `login` (Debian's `login`, PAM and `elogind` are not used):
 ```
 # apt install passwd
 # useradd -m -s /bin/bash -G video ana
-# chpasswd <<<'ana:a password'
+# echo 'ana:a password' | chpasswd
 # profiles load
 # login
 myos login: ana
@@ -216,7 +224,119 @@ ana@myos:~$
   the person's last session. The prompt is user 0's again.
 - A compositor runs as the person: `seatd -g video` started by user 0
   gives it the display and the input devices, and the person starts
-  `sway` from their shell (with `LIBSEAT_BACKEND=seatd`).
+  `sway` from their shell (with `LIBSEAT_BACKEND=seatd`), as below.
+
+### A desktop
+
+Debian's sway, and niri, run in a virtual machine whose display is a
+virtio-gpu. On QEMU's `virtio-gpu-gl` both render with OpenGL ES
+through virgl, and Vulkan programs go through Venus where the host
+has a Vulkan driver. On the plain virtio-gpu, and on the firmware's
+framebuffer, sway draws with the CPU; niri has no CPU renderer and
+needs the 3D side.
+
+The machine, as in [Boot from the disk](#3-boot-from-the-disk), with a
+virtio-gpu with its 3D side, a virtio keyboard and tablet (with the
+PS/2 ones alone sway finds no input device and does not start), and a
+window that shows it with OpenGL:
+
+```bash
+qemu-system-x86_64 -machine q35,memory-backend=mem -enable-kvm -cpu host -m 1G \
+  -object memory-backend-memfd,id=mem,size=1G,share=on -serial stdio \
+  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d,bootindex=1 \
+  -device intel-iommu -netdev user,id=n \
+  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on \
+  -device virtio-gpu-gl-pci,iommu_platform=on,blob=on,hostmem=256M \
+  -device virtio-keyboard-pci,iommu_platform=on \
+  -device virtio-tablet-pci,iommu_platform=on \
+  -display gtk,gl=on
+```
+
+QEMU's `sdl,gl=on` did not start virgl where I tried it; `gtk,gl=on`
+did.
+
+- The console stays on the VGA QEMU adds beside the card, the desktop
+  is on the virtio-gpu's; QEMU's View menu switches between them.
+- The memory backend's `size` is the same as `-m`: the guest's memory
+  is shared with the host for the GPU's blobs.
+- For Vulkan, add `,venus=on` to the card. QEMU then needs a host
+  Vulkan driver for the same GPU its OpenGL runs on; on a host with two
+  GPUs, name it (`VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/<driver>.json`).
+- Without OpenGL on the host, use `-device virtio-gpu-pci,iommu_platform=on`
+  and `-display gtk` and leave out the memory backend: sway then draws
+  with the CPU. Not `virtio-vga`: the card that holds the firmware's
+  framebuffer stays the console's.
+
+In Debian, as user 0, the packages (`--no-install-recommends`: what
+sway recommends beside is not needed):
+
+```
+# apt install --no-install-recommends passwd udev sway foot seatd \
+    libgl1-mesa-dri libegl-mesa0 libegl1 libgles2
+# apt install --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools   # for Vulkan
+```
+
+Then the devices and the seat, and a person in groups `video` (the
+seat's) and `render` (the GPU's render node):
+
+```
+# /usr/lib/systemd/systemd-udevd --daemon
+# udevadm trigger --type=subsystems --action=add
+# udevadm trigger --type=devices --action=add
+# udevadm settle
+# SEATD_VTBOUND=0 seatd -g video &
+# useradd -m -s /bin/bash -G video,render ana
+# echo 'ana:a password' | chpasswd
+# profiles load
+# login
+```
+
+`SEATD_VTBOUND=0`: MyOS has no virtual terminals. Then, as the person:
+
+```
+$ export LIBSEAT_BACKEND=seatd WLR_RENDERER=gles2 LANG=C.UTF-8
+$ sway
+```
+
+With the plain virtio-gpu, or on a real machine's framebuffer,
+`WLR_RENDERER=pixman` in place of `gles2`. `foot` is sway's terminal
+(`Super+Enter`).
+
+**niri** is in no Debian release. It is built from its pinned source
+on the host, in a container (podman):
+
+```bash
+tools/niri/build.sh niri-build      # writes niri-build/niri
+```
+
+The guest reaches the host at `10.0.2.2` through QEMU's user network.
+Serve `niri-build` with a web server on the host and fetch it in the
+guest with apt's own helper, which needs nothing more installed:
+
+```
+# /usr/lib/apt/apt-helper download-file http://10.0.2.2:<port>/niri /usr/local/bin/niri
+# chmod 755 /usr/local/bin/niri
+# apt install --no-install-recommends passwd udev foot seatd \
+    libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 libpangocairo-1.0-0 \
+    libcairo2 libdisplay-info2 libgbm1 libseat1 libinput10 \
+    libpixman-1-0 libxkbcommon0
+```
+
+udev, seatd and the person as for sway; then, as the person:
+
+```
+$ export LIBSEAT_BACKEND=seatd LANG=C.UTF-8
+$ niri >/tmp/niri.log 2>&1 &
+```
+
+At its first start niri writes its default configuration to
+`~/.config/niri/config.kdl`, whose terminal (`Super+T`) is
+`alacritty`. Once niri shows its screen, this makes it foot (niri
+reads the file again when it changes):
+
+```
+$ sed -i 's/"alacritty"/"foot"/' ~/.config/niri/config.kdl
+```
 
 To take Debian away again:
 
@@ -244,9 +364,10 @@ The next boot from the first entry is then MyOS's own as well.
 
 ## What is not there
 
-- No desktop: the console and the serial line only.
+- No driver for a real GPU: on a real machine the firmware's
+  framebuffer only, drawn with the CPU.
 - Disks: NVMe only, and a kept install needs a whole disk.
-- Network: no Realtek or Wi-Fi cards.
+- Network: no Realtek cards, and no Wi-Fi card's driver.
 - At most 1024 open files per process.
 
 What is planned is in the [roadmap](todo.md). The full list of what

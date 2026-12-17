@@ -687,7 +687,7 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net and Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as processes: below), virtio-input and xHCI with USB keyboards and mice (likewise), and NVMe (likewise, below). No driver of a device that reaches memory by DMA is in the kernel but the display's (`virtio_gpu.zig`): a machine without an IOMMU has no disk and no network card driven. Read: `src/drivers/`,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net and Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as processes: below), virtio-input and xHCI with USB keyboards and mice (likewise), NVMe and virtio-gpu (likewise, below). No driver of a device that reaches memory by DMA is in the kernel: a machine without an IOMMU has no disk, no network card and no virtio-gpu driven. Read: `src/drivers/`,
 `src/arch/x86_64/apic.zig`, `src/firmware/acpi.zig`.
 
 **Drivers as processes.** A PCI device no driver in the kernel takes,
