@@ -293,6 +293,15 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
         // While the display has requests the driver has not ended, it
         // looks for their answers a while before it waits (`pollGpu`).
         if (gpu != null and gpu_stats.requests != gpu_stats.ends and pollGpu(check, arg)) return;
+        // Requests the display's driver would not take (its queue was
+        // full), with none of its own out any more: the answers that made
+        // room were taken in by the check after the requests were refused,
+        // and nothing would wake it for them, the kernel telling only of a
+        // ring it finds emptied. Handed to it again.
+        if (gpuLeft() and gpu_stats.requests == gpu_stats.ends) {
+            _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+            continue;
+        }
         // While the disk has requests the driver has not ended, or the
         // device commands it has not answered (`device_busy`), the wait
         // ends at least every `BLOCK_TICK_MS`, so that the driver's check
@@ -863,6 +872,14 @@ fn gpuData(_: ?*anyopaque) callconv(.c) ?[*]u8 {
 fn gpuCounters(_: ?*anyopaque) callconv(.c) ?*driver.GpuCounters {
     if (gpu == null) return null;
     return @ptrCast(&gpuHeader().counters);
+}
+
+/// Whether the kernel has requests in the display's ring the driver has
+/// not taken (it refused them for want of room).
+fn gpuLeft() bool {
+    if (gpu == null) return false;
+    const h = gpuHeader();
+    return @atomicLoad(u32, &h.sq_head, .acquire) != @atomicLoad(u32, &h.sq_tail, .monotonic);
 }
 
 /// Before the driver waits: its ends told of, and every request the
