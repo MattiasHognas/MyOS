@@ -953,7 +953,7 @@ jobs:
             echo "truncate -s 8G disk.img"
             echo "qemu-system-x86_64 -machine q35 -cpu max -m 1G -serial stdio -cdrom myos-$VERSION.iso -boot d \\"
             echo "  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d \\"
-            echo "  -netdev user,id=n -device virtio-net-pci,netdev=n"
+            echo "  -device intel-iommu -netdev user,id=n -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on"
             echo '```'
             echo
             echo "After \`myos-install\`, start it again without \`-cdrom myos-$VERSION.iso -boot d\` (and with \`-enable-kvm -cpu host\` where there is KVM: installing Debian is slow without)."

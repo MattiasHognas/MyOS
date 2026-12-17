@@ -13,7 +13,6 @@ const usercopy = kernel_root.arch.x86_64.usercopy;
 const idt = kernel_root.arch.x86_64.idt;
 const gdt = kernel_root.arch.x86_64.gdt;
 const uaccess = kernel_root.kernel.uaccess;
-const nvme = kernel_root.drivers.nvme;
 const elf = kernel_root.kernel.elf;
 const heap = kernel_root.kernel.heap;
 const kstack = kernel_root.kernel.kstack;
@@ -566,16 +565,6 @@ pub fn tarfsRead(image: []const u8, path: []const u8, offset: u64, buf: []u8) ?u
     defer _ = tarfs.use(kernel_root.initrd_image);
     const node = fs.lookup(fs.ctx, path) orelse return null;
     return vfs.read(&node, offset, buf);
-}
-
-/// Read the sector at `lba` from the NVMe disk into `buf`.
-/// Returns the sector's bytes, or null if there is no working NVMe disk or
-/// The read fails.
-pub fn nvmeRead(lba: u64, buf: []u8) ?[]u8 {
-    if (!nvme.ready) return null;
-    const sector = buf[0..nvme.sector_size];
-    nvme.read(lba, 1, sector) catch return null;
-    return sector;
 }
 
 /// A block device (`src/kernel/block/device.zig`).
@@ -2300,9 +2289,15 @@ pub const Footprint = struct {
     threads_made: usize = 0,
     threads_freed: usize = 0,
     processes: usize = 0,
+    /// Requests sent to the disks' drivers since boot. The free pages are
+    /// compared only when none was sent between two footprints: a disk's
+    /// driver is a process, whose own memory moves as it works (its stack
+    /// reaching a page it had not, a new process after a kill), and the
+    /// IOMMU keeps the tables its requests' mappings made.
+    disk_sent: u64 = 0,
 
     pub fn eql(a: Footprint, b: Footprint) bool {
-        return a.pages == b.pages and a.heap_bytes == b.heap_bytes and a.stacks == b.stacks;
+        return (a.pages == b.pages or a.disk_sent != b.disk_sent) and a.heap_bytes == b.heap_bytes and a.stacks == b.stacks;
     }
 };
 
@@ -2324,6 +2319,7 @@ pub fn footprint() Footprint {
         f.threads_made = made;
         f.threads_freed = freed;
         f.processes = process.liveCount();
+        for (kernel_root.kernel.pcblock.all()) |*d| f.disk_sent += @atomicLoad(u64, &d.stats.sent, .monotonic);
         if (thread.spawnedCount() == made and thread.reapedCount() == freed and settled()) break;
     }
     return f;
@@ -8182,8 +8178,6 @@ pub fn clockChecks() u32 {
 
 // NVMe
 
-/// The NVMe driver, for the cases that look at it directly.
-pub const nvme_driver = nvme;
 /// Which NVMe disk the NVMe helpers use, and what they see of its driver.
 pub const nvme_target = @import("nvme_target.zig");
 const disk_target = nvme_target;
@@ -8292,25 +8286,18 @@ pub fn nvmeParallel(first: u64) u32 {
 
 // NVMe: recovery, queues
 
-/// Workers of `nvmeResetUnderLoad` and `nvmePerCpu`: how many there are,
+/// Workers of `nvmeResetUnderLoad`: how many there are,
 /// how many have finished, and the errors they met.
 var nvme_stop: Atomic(bool) = .init(false);
-/// The CPU each worker of `nvmePerCpu` keeps to (null: any).
-var nvme_pinned: bool = false;
 /// Rounds each worker has done.
 var nvme_rounds: [NVME_WORKERS]Atomic(u32) = @splat(.init(0));
 
-/// One of the workers of `nvmeResetUnderLoad` and `nvmePerCpu`: writes and
-/// reads back its own blocks, round after round, until told to stop and
-/// at least `NVME_ROUNDS` rounds are done; with `nvme_pinned`, worker n
-/// first moves to CPU n and checks it stays there.
+/// One of the workers of `nvmeResetUnderLoad`: writes and reads back its
+/// own blocks, round after round, until told to stop and at least
+/// `NVME_ROUNDS` rounds are done.
 fn nvmeLoadWorker() void {
     defer signalDone(&nvme_done, &done_queue);
     const me = nvme_next_worker.fetchAdd(1, .monotonic);
-    if (nvme_pinned) {
-        thread.setAffinity(thread.current(), @as(u64, 1) << @intCast(me));
-        thread.moveIfNotAllowed();
-    }
     const d = blockDevice(disk_target.name("")) orelse return noteNvmeError();
     const len = 64 * 512;
     const w = heap.allocator.alloc(u8, len) catch return noteNvmeError();
@@ -8328,23 +8315,14 @@ fn nvmeLoadWorker() void {
         @memset(r[0 .. n * 512], 0xEE);
         d.read(lba, n, r[0 .. n * 512]) catch return noteNvmeError();
         if (!isDiskPattern(r[0 .. n * 512], lba, seed)) return noteNvmeError();
-        if (nvme_pinned and !onCpu(me)) return noteNvmeError();
         nvme_rounds[me].store(round + 1, .release);
     }
 }
 
-/// True if the calling thread runs on CPU number `n` now.
-fn onCpu(n: usize) bool {
-    const flags = cpu.saveAndDisableInterrupts();
-    defer cpu.restoreInterrupts(flags);
-    return percpu.current().id == n;
-}
-
 /// Start `n` workers of `nvmeLoadWorker` on the blocks from `first`;
 /// false if not all could be started (those that were are waited for).
-fn startNvmeWorkers(first: u64, n: usize, pinned: bool) bool {
+fn startNvmeWorkers(first: u64, n: usize) bool {
     nvme_first = first;
-    nvme_pinned = pinned;
     nvme_stop.store(false, .release);
     nvme_next_worker.store(0, .monotonic);
     nvme_errors.store(0, .monotonic);
@@ -8362,7 +8340,7 @@ fn startNvmeWorkers(first: u64, n: usize, pinned: bool) bool {
 
 /// The controller reset three times while eight threads write and read
 /// the disk (`nvmeLoadWorker`), each time with commands of theirs held
-/// unstarted in the queues (`nvme.hold_doorbell`), so that the reset ends
+/// unstarted in the queues (`nvme_target.hold`), so that the reset ends
 /// commands in flight and they are sent again: every worker's every
 /// round reads back what it wrote, no request fails, and nothing is left
 /// allocated. Returns 0 or the first failing check.
@@ -8371,7 +8349,7 @@ pub fn nvmeResetUnderLoad(first: u64) u32 {
     const resets = disk_target.resets();
     const retries = disk_target.retries();
     const failures = disk_target.failures();
-    if (!startNvmeWorkers(first, NVME_WORKERS, false)) return 1;
+    if (!startNvmeWorkers(first, NVME_WORKERS)) return 1;
     var asked = true;
     for (0..3) |_| {
         timer.sleepMs(30);
@@ -8389,35 +8367,6 @@ pub fn nvmeResetUnderLoad(first: u64) u32 {
     if (disk_target.failures() != failures) return 6;
     for (&nvme_rounds) |*x| if (x.load(.monotonic) < NVME_ROUNDS) return 7;
     return if (untilFootprint(before)) 0 else 8;
-}
-
-/// A worker on every CPU that runs threads, each kept to its CPU, all
-/// writing and reading the disk at once: each CPU's commands go to its
-/// own queue (`nvme.queueOfCpu`), one per CPU, and that queue's
-/// completions come by interrupt to that CPU. Returns 0 or the first
-/// failing check.
-pub fn nvmePerCpu(first: u64) u32 {
-    const before = footprint();
-    const cpus = percpu.count();
-    for (1..cpus) |i| if (thread.isParked(i)) return 1;
-    if (nvme.ioQueues() != @min(cpus, nvme.max_io_queues)) return 2;
-    var queues_before: [NVME_WORKERS]nvme.QueueStats = undefined;
-    const workers = @min(cpus, NVME_WORKERS);
-    for (0..workers) |i| queues_before[i] = nvme.queueStats(nvme.queueOfCpu(@intCast(i)));
-    if (!startNvmeWorkers(first, workers, true)) return 3;
-    nvme_stop.store(true, .release);
-    waitForDone(&nvme_done, workers, &done_queue);
-    if (nvme_errors.load(.monotonic) != 0) return 4;
-    for (0..workers) |i| {
-        const q = nvme.queueOfCpu(@intCast(i));
-        if (q != i) return 5; // CPU i, queue i
-        const now = nvme.queueStats(q);
-        // Its worker's writes and reads at least (two commands a round).
-        if (now.commands - queues_before[i].commands < 2 * NVME_ROUNDS) return 6;
-        if (now.irq_cpu != i) return 7;
-        if (now.by_interrupt == queues_before[i].by_interrupt) return 8;
-    }
-    return if (untilFootprint(before)) 0 else 9;
 }
 
 /// `len` bytes from the kernel heap, or null.
@@ -9739,7 +9688,6 @@ pub fn pageCacheNvmeRuns() u32 {
         }
         disk_target.resetPeak();
         const started_before = pagecache.stats().started;
-        const by_waiter_before = disk_target.byWaiter();
         pagecache.prefetch(o, RUN_FIRST, RUN_PAGES);
         @memset(buf, 0);
         for (0..RUN_PAGES) |p| {
@@ -9747,10 +9695,9 @@ pub fn pageCacheNvmeRuns() u32 {
         }
         if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 25;
         if (pagecache.stats().started < started_before + 8) return 26;
-        // (A driver that is a process looks at its queues on its way back
-        // to waiting, and may find completions there before their
-        // interrupt: no thread waits for them either way.)
-        if (disk_target.proc_disk == null and disk_target.byWaiter() != by_waiter_before) return 27;
+        // (The driver looks at its queues on its way back to waiting, and
+        // may find completions there before their interrupt: no thread of
+        // the kernel's waits for them either way, so that is not counted.)
         // Put back.
         _ = pagecache.write(o, RUN_FIRST * CACHE_PAGE, saved) catch return 17;
         pagecache.sync(o) catch return 18;

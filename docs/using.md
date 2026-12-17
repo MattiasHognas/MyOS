@@ -66,12 +66,13 @@ What it drives:
 - **Keyboards and mice**: USB (through an xHCI controller) and PS/2.
 
 **Turn the IOMMU on in the firmware first.** Every driver but the
-disk's and the PS/2 keyboard's is a process, and a device is handed to
+display's and the PS/2 keyboard's is a process, and a device is handed to
 one only where an IOMMU holds its DMA. The firmware's settings call it
 "IOMMU", "AMD-Vi", "VT-d", "Intel Virtualization Technology for
 Directed I/O" or "SVM/VT-d"; it is often off by default. With it off,
-the network card and the USB controller are left without drivers, so
-the machine has no network and no USB keyboard or mouse, and the boot
+the NVMe disk, the network card and the USB controller are left without
+drivers, so the machine has no disk (MyOS runs from the ISO's memory
+alone), no network and no USB keyboard or mouse, and the boot
 log says so for each such device: `... is left without a driver: no
 IOMMU is on. Enable the IOMMU in the firmware settings ...`. A virtual
 machine needs one too (QEMU: `-device intel-iommu`), and virtio-net's

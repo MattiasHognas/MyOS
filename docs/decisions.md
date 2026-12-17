@@ -2310,9 +2310,14 @@ there: no long sections with interrupts off.
 
 Decided 2026-12-15 (`drivers/nvme_driver.zig`, `drivers/nvme_main.zig`;
 the interface's version 5 with `block_counters`). The NVMe driver runs
-as a process against the disk's rings; for now it drives a controller
-the kernel's own driver leaves (a second one, `pci.unbind`), and the
-kernel's driver keeps the first, the root's ([the plan](todo.md)).
+as a process against the disk's rings, and drives every NVMe
+controller: there is no NVMe driver in the kernel. A disk is made and
+named when its driver program is found at boot (`nvme0n1` for the first
+controller found), and the boot waits up to 10 s for every disk's driver
+to say it has attached (a controller's CAP.TO can be several seconds),
+then goes on without the disks that did not, with a log line. A machine
+without an IOMMU has no NVMe disk: the initrd alone ([its
+task](todo.md)).
 
 - **One thread, up to four I/O queue pairs of 64 entries,** made at
   start and after a reset; a request goes to the first queue with room,
@@ -2320,7 +2325,7 @@ kernel's driver keeps the first, the root's ([the plan](todo.md)).
   all. Completions come on MSI-X entry 0, one vector for every queue;
   the driver looks at all its queues when it wakes. Doorbells are rung
   once for a batch (each is an exit under QEMU). A process has no CPU
-  of its own to pin a queue to, so the kernel's queue per CPU is not
+  of its own to pin a queue to, so Linux's queue per CPU is not
   copied: a queue is chosen by room.
 - **No copy, no list to build where it can be helped.** A request's
   pages are one run of bus addresses (the kernel maps them so): where
@@ -2344,7 +2349,7 @@ kernel's driver keeps the first, the root's ([the plan](todo.md)).
   and left out: under KVM the sleep's timer wakes a halted CPU as
   slowly as the interrupt does
   ([numbers](development.md#a-disk-whose-driver-is-a-process)).
-- **Its recovery inside it,** as the kernel's driver's: a command not
+- **Its recovery inside it,** as Linux's: a command not
   completed in 30 s is aborted, then the controller reset (CC.EN to 0
   and back, queues made again, the namespace checked to be the same
   disk) and its commands sent again; a status that allows it is sent

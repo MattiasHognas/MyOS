@@ -47,8 +47,6 @@ pub const drivers = struct {
     pub const hpet = @import("drivers/hpet.zig");
     pub const pm_timer = @import("drivers/pm_timer.zig");
     pub const rtc = @import("drivers/rtc.zig");
-    pub const nvme = @import("drivers/nvme.zig");
-    pub const nvme_block = @import("drivers/nvme_block.zig");
     pub const pci = @import("drivers/pci.zig");
     pub const ps2_keyboard = @import("drivers/ps2_keyboard.zig");
     pub const serial = @import("drivers/serial.zig");
@@ -228,7 +226,6 @@ const vfs = kernel.vfs;
 const tarfs = kernel.fs.tarfs;
 const tmpfs = kernel.fs.tmpfs;
 const pci = drivers.pci;
-const nvme = drivers.nvme;
 const driver_impl = @import("kernel/driver_impl.zig");
 const assert = kernel.debug.assert;
 const backtrace = kernel.debug.backtrace;
@@ -359,7 +356,6 @@ fn hangReport() void {
         backtrace.print(.{ .pc = at.rip }, at.rbp);
     }
     kernel.thread.dumpForPanic(print);
-    nvme.dumpForPanic(print);
     kernel.net.stack.dumpForPanic(print);
 }
 
@@ -658,10 +654,9 @@ noinline fn initRest() void {
     // The machine's drivers: the PCI core calls each probe with the
     // devices found that it matches, so nothing here has to know which
     // drivers the machine has.
-    pci.register(.{ .match = .{ .class = .{ .class = 0x01, .subclass = 0x08, .progif = 0x02 } }, .probe = nvme.probe });
     pci.register(.{ .match = drivers.virtio_gpu.MATCH, .probe = drivers.virtio_gpu.probe });
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
-    // A queue pair for each CPU the bootloader found (they are started later).
+    // The CPUs the bootloader found (they are started later), for the probes.
     const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
     pci.bind(.{ .cpus = cpus }, &driver_impl.api);
     // The IOMMU's units, and the devices no driver here took that can be
@@ -690,18 +685,12 @@ noinline fn initRest() void {
     idt.register(apic.TIMER_VECTOR, onTick);
     apic.timerInit();
     log.info("APIC timer: {s} ({d} ticks/ms in count mode), running at {d} Hz", .{ @tagName(apic.timerMode()), apic.ticks_per_ms, kernel.timer.HZ });
-    // The disk's commands wait for their interrupts from now on: their waits have a timeout.
-    nvme.useInterrupts();
-
     syscall.init();
 
     // The other CPUs, now that the boot CPU is set up the way each of them must be.
     arch.x86_64.ipi.init();
     arch.x86_64.smp.init(mp.response);
-    // Each of the disk's queues interrupts its own CPU, now that they are up.
-    nvme.spreadInterrupts();
-    // Debian's first tree, if the boot loader brought it (`block/seed.zig`):
-    // after the disks, so their numbers are what they are without it.
+    // Debian's first tree, if the boot loader brought it (`block/seed.zig`).
     if (findModule("seed.tar")) |s| kernel.block.seed.register(s);
     // What the machine was started with, for the installer, and the
     // system's image when the boot loader brought it (`block/bootfiles.zig`).
@@ -790,6 +779,10 @@ fn startUserSpace() noreturn {
     if (!kernel.driver_programs.waitInputs(3000)) log.warn("an input device's driver did not attach in 3 s", .{});
     drivers.ps2_mouse.init();
     keyboard.init();
+    // The disks, whose drivers are processes: each attached and its
+    // partitions read before the system's image is looked for on them
+    // (up to 10 s: a controller's CAP.TO can be several seconds).
+    if (!kernel.driver_programs.waitDisks(10_000)) log.warn("a disk's driver did not attach in 10 s: going on without it", .{});
     // The system's image and state, if the command line names them.
     kernel.fs.sysdisk.useAtBoot(commandLine());
     // The first program, which starts the shell and adopts orphans. It
