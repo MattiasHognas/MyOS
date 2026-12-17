@@ -210,6 +210,47 @@ pub fn auxValue(key: usize) ?usize {
     return null;
 }
 
+/// The address of `name` among the vDSO's dynamic symbols: through its
+/// program headers to the dynamic section, then the symbol table, whose
+/// size the hash table gives (the way Go's runtime reads it). The ELF
+/// fields are read at their offsets in the 64-bit format.
+pub fn vdsoSymbol(base: usize, name: []const u8) ?usize {
+    const Phdr = extern struct { p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_paddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64 };
+    const Dyn = extern struct { tag: i64, val: u64 };
+    const Sym = extern struct { name: u32, info: u8, other: u8, shndx: u16, value: u64, size: u64 };
+    const phoff = @as(*align(1) const u64, @ptrFromInt(base + 32)).*;
+    const phentsize = @as(*align(1) const u16, @ptrFromInt(base + 54)).*;
+    const phnum = @as(*align(1) const u16, @ptrFromInt(base + 56)).*;
+    var dynamic: ?[*]const Dyn = null;
+    var bias: usize = base;
+    for (0..phnum) |k| {
+        const ph: *const Phdr = @ptrFromInt(base + phoff + k * phentsize);
+        if (ph.p_type == 1) bias = base + ph.p_offset - ph.p_vaddr; // PT_LOAD
+        if (ph.p_type == 2) dynamic = @ptrFromInt(base + ph.p_offset); // PT_DYNAMIC
+    }
+    const dyn = dynamic orelse return null;
+    var symtab: usize = 0;
+    var strtab: usize = 0;
+    var hash: usize = 0;
+    var i: usize = 0;
+    while (dyn[i].tag != 0) : (i += 1) {
+        switch (dyn[i].tag) {
+            6 => symtab = bias + dyn[i].val, // DT_SYMTAB
+            5 => strtab = bias + dyn[i].val, // DT_STRTAB
+            4 => hash = bias + dyn[i].val, // DT_HASH
+            else => {},
+        }
+    }
+    if (symtab == 0 or strtab == 0 or hash == 0) return null;
+    const nchain = @as([*]const u32, @ptrFromInt(hash))[1];
+    const syms: [*]const Sym = @ptrFromInt(symtab);
+    for (0..nchain) |k| {
+        const sym_name: [*:0]const u8 = @ptrFromInt(strtab + syms[k].name);
+        if (std.mem.eql(u8, std.mem.span(sym_name), name)) return bias + syms[k].value;
+    }
+    return null;
+}
+
 /// Start the program at `path` with the arguments `arg_list` and the
 /// environment `env_list` (each a NULL-terminated array of strings, or null)
 /// and wait for it to exit. Returns as `run` does.

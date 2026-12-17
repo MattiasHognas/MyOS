@@ -2395,6 +2395,49 @@ fn kvmclock() TestError!void {
     try check(failed == 0);
 }
 
+/// The watch over the TSC, where it runs (QEMU's `-cpu max` without KVM:
+/// a TSC the CPU does not say is invariant). Half a second into a program
+/// that reads the clock through the vDSO (`/test/clock_watch`), the TSC
+/// as the watch reads it is made to run a fifth fast, as a TSC that
+/// parted from the HPET would: the watch leaves the TSC for the HPET at
+/// its next look that counts, while the program runs (it reads until it
+/// sees that in the vDSO's page), and the program sees
+/// the time go on without a step back, from the vDSO and from the system
+/// call; the vDSO says the TSC is not the clock from then on. The TSC is
+/// made the clock again after, for the cases that follow. Nothing to
+/// check where the TSC is not watched.
+fn tscWatch() TestError!void {
+    const clock = root.kernel.clock;
+    if (!clock.watching()) return;
+    tsc_watch_skewed.store(false, .release);
+    _ = root.kernel.thread.spawn(skewTscLater, null) catch return error.Failed;
+    const before = clock.nanos();
+    const code = helpers.runProgram("/test/clock_watch");
+    const after = clock.nanos();
+    var waited: u32 = 0;
+    while (!tsc_watch_skewed.load(.acquire) and waited < 5000) : (waited += 10) root.kernel.timer.sleepMs(10);
+    const left = clock.testLeftAt();
+    const tsc_after = clock.usingTsc();
+    const vdso_tsc = clock.vdsoState().tsc;
+    clock.testRestoreTsc();
+    if (code) |c| {
+        if (c != 0) report("/test/clock_watch failed check", c);
+    }
+    try check(code == 0);
+    if (tsc_after or vdso_tsc) report("the TSC still the clock after the watch's look (1: in the vDSO)", @intFromBool(vdso_tsc));
+    try check(!tsc_after and !vdso_tsc);
+    if (left <= before or left >= after) report("the TSC left at ns, after the program's start by", left -% before);
+    try check(left > before and left < after);
+}
+
+var tsc_watch_skewed = std.atomic.Value(bool).init(false);
+
+fn skewTscLater() void {
+    root.kernel.timer.sleepMs(500);
+    root.kernel.clock.testSkewWatch();
+    tsc_watch_skewed.store(true, .release);
+}
+
 /// What a failing check of `helpers.clockChecks` saw.
 fn reportClockCheck(failed: u32) void {
     if (failed != 0) report("clock check", failed);
@@ -6757,6 +6800,7 @@ fn runCases() noreturn {
         .{ .name = "execve: arguments, descriptors, signal actions, scripts, threads (ring 3)", .func = execProgram, .fxsave = true },
         .{ .name = "clocks: TSC, kvmclock or HPET, in step on every CPU; sleeps; the wall clock from the RTC", .func = clocks, .fxsave = true },
         .{ .name = "clocks: kvmclock under KVM, with the HPET and never back across CPUs", .func = kvmclock },
+        .{ .name = "clocks: the TSC left for the HPET when the watch sees it part, with programs reading it", .func = tscWatch },
         .{ .name = "APIC timer: TSC-deadline mode where the CPU has it, count mode otherwise; sleeps take their ticks", .func = apicTimerMode, .fxsave = true },
         .{ .name = "extended state setup (SSE, XSAVE or FXSAVE)", .func = extendedStateSetup, .fxsave = true },
         .{ .name = "x87/SSE/AVX registers survive process switches", .func = extendedStateSwitching, .fxsave = true },

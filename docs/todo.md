@@ -22,7 +22,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A clock without a system call (MEM-29)
 - A woken thread that does not wait for a busy one's first tick (MEM-30)
 - Mesa 26 in the guest, and which of Venus's races it was (DESK-48)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
@@ -1597,7 +1596,7 @@ Next free id: NET-40
 
 ## Memory and scheduling
 
-Next free id: MEM-31
+Next free id: MEM-32
 
 *Planned*
 
@@ -1690,25 +1689,17 @@ Next free id: MEM-31
     waited for (its address space, page tables and descriptors given
     back at its end), and a ring-3 check of a fork-and-exit loop whose
     orphans are collected slowly shows memory not growing with them.
-- [ ] **MEM-29 The TSC as the clock where Linux trusts it**: on a CPU
-  whose CPUID does not say the TSC is invariant, with no kvmclock (QEMU
-  without KVM, `-cpu max`, as the `desktop_virgl` and `desktop_niri`
-  scenarios run), `clock.zig` makes the HPET the monotonic clock, and
-  the vDSO's `clock_gettime` falls back to the system call, which reads
-  the emulated HPET under QEMU's big lock, where it waits behind the
-  virtio-gpu's work. Linux registers the TSC there too (rated above the
-  HPET), takes `constant_tsc` from the vendor and family as well as from
-  CPUID, and its clocksource watchdog leaves the TSC if it parts from
-  the HPET: programs read the TSC through the vDSO with no system call.
-  To do: the same choice, and a watch after bring-up that falls back
-  to the HPET while programs read the vDSO (with MEM-2).
-  - *Done when*: the vDSO reads the TSC wherever Linux would, a watch
-    falls back to the HPET when the TSC proves unstable, and the cost
-    of `clock_gettime` and glmark2's score in `desktop_virgl` are
-    measured before and after.
 
 *When needed*
 
+- [ ] **MEM-31 The CPUs' TSCs compared with each other at each watch look**:
+  the watch of a TSC that is not invariant compares it with the HPET
+  on CPU 0 alone. Linux's clocksource watchdog also compares the other
+  CPUs' TSCs with CPU 0's, so a TSC that drifts apart on another CPU
+  after bring-up is left too.
+  - *Needs* nothing. *Done when*: each look compares every CPU's TSC
+    with CPU 0's, as Linux's does, a CPU whose TSC parts makes the
+    clock leave the TSC, and a test that skews one CPU's TSC sees it.
 - [ ] **MEM-27 A short sleep on an idle virtual machine, early by what
   the host takes to wake**: under KVM a sleep of a few milliseconds
   ends about 325 µs late (`sleep_late_5ms` 381 µs, Linux 71 µs) because
@@ -3281,9 +3272,9 @@ them, and a graphical terminal runs.
   fixed that in 26.0). In every version, including Mesa's main, the
   driver sends a wake-up at most once a millisecond, timed after it has
   read the flag, and can skip one that is needed. Which of the two
-  happens here is not known. Every `clock_gettime` there is a system
-  call reading the emulated HPET (MEM-29), which widens the second
-  one's window. The session runs vkcube with
+  happens here is not known. Under the emulator `clock_gettime` read
+  the emulated HPET through a system call until the TSC was made the
+  clock there, which widened the second one's window. The session runs vkcube with
   `VN_PERF=no_fence_feedback`: a fence is then asked through the ring,
   and those calls wake it again. Without it, about 1 run of CI's gpu
   job in 5 hung; with it, none has. When Debian's

@@ -689,6 +689,7 @@ noinline fn initRest() void {
     // The other CPUs, now that the boot CPU is set up the way each of them must be.
     arch.x86_64.ipi.init();
     arch.x86_64.smp.init(mp.response);
+    kernel.clock.startWatch(); // the TSC watched against the HPET where Linux would watch it
     // Debian's first tree, if the boot loader brought it (`block/seed.zig`).
     if (findModule("seed.tar")) |s| kernel.block.seed.register(s);
     // What the machine was started with, for the installer, and the

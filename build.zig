@@ -301,7 +301,7 @@ pub fn build(b: *std.Build) void {
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
         "revoke",     "nl80211",     "packet",       "wifi_join",      "wifi_ap",
-        "drm_virgl",  "login",       "blockdrv",
+        "drm_virgl",  "login",       "blockdrv",     "clock_watch",
     }) |name| {
         @setEvalBranchQuota(4000);
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
@@ -772,6 +772,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "random_core", "src/kernel/random_core.zig" },
         .{ "meltdown_rule", "src/arch/x86_64/meltdown_rule.zig" },
         .{ "tsc_sync", "src/kernel/tsc_sync.zig" },
+        .{ "tsc_trust", "src/kernel/tsc_trust.zig" },
         .{ "ap_start", "src/arch/x86_64/ap_start.zig" },
         .{ "timer_queue", "src/kernel/sync/timer_queue.zig" },
         .{ "io_core", "src/kernel/io_core.zig" },

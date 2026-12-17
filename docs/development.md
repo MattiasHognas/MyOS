@@ -1354,6 +1354,35 @@ times and take the `MYOS_DRM_COMMIT_US` lines; `MYOS_VENUS_REQUIRED=1
 scripts/test-qemu.sh desktop_virgl` for glmark2's score and vkcube's
 time.
 
+### The clock where the TSC is not invariant
+
+Where the CPU does not say its TSC is invariant, the TSC is the clock
+where Linux makes it one, watched against the HPET
+([decisions](decisions.md#the-tsc-is-the-clock-where-linux-makes-it-one-and-watched-where-linux-watches-it)).
+`clock_gettime(CLOCK_MONOTONIC)` from ring 3, ReleaseSafe, 2 CPUs on the
+Zen 5 machine, medians in ns, with the clock each machine has now and
+the one it had before the TSC was taken where it is not invariant:
+
+| QEMU's CPU | Clock | vDSO | System call | Before: clock, vDSO |
+| --- | --- | --- | --- | --- |
+| `-cpu max`, no KVM (AuthenticAMD family 6, one socket) | TSC, watched | 42.3 | 232 | HPET, 578 |
+| `-cpu host`, KVM | kvmclock | 54.0 | 52.5 | kvmclock, 53.8 |
+| `-cpu host,-kvmclock`, KVM | TSC, watched | 16.5 | 46.9 | HPET, 5061 |
+
+Linux 7.3.8 on the same `-cpu max -smp 2` reads the TSC through its
+vDSO too: 28.4 ns, its system call 337 ns.
+
+`desktop_virgl` as CI's gpu job runs it (ReleaseSafe, `-cpu max`
+without KVM, `/dev/udmabuf` hidden from QEMU), two runs each, the two
+kernels in turn: glmark2's score 1118 and 1122 against 1085 and 1020
+with the HPET; `build` 1198 and 1213 fps against 1186 and 1083;
+`texture` 1040 and 1033 against 987 and 959; vkcube's 600 frames 306
+and 293 ms against 324 and 328.
+
+`tools/bench/run.sh` runs KVM with `-cpu host,+invtsc`; for the rows
+above its QEMU line was given the CPU of each row, with `--myos-only
+--cpus 2 --only clock_gettime`.
+
 ### A driver that is a process
 
 The e1000e is one: `drivers/e1000e_main.zig` is its program, built by

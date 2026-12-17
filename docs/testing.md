@@ -522,6 +522,12 @@ runners may be one), hide it:
 `MYOS_QEMU_EXTRA="-cpu host,+invtsc,kvmclock-stable-bit=off" scripts/test-qemu.sh tests_kvm`
 (the later `-cpu` wins). The boot log says which clock it is.
 
+Under the emulator (`-cpu max`, no invariant TSC) the clock is the TSC
+too, watched against the HPET as Linux watches it; the case "clocks:
+the TSC left for the HPET ..." makes the watch see it part and checks
+the change while a program reads the clock. Where the TSC is not
+watched (`tests_kvm`, `hpet_off`) that case has nothing to check.
+
 ### Poisoned memory, and what it costs under the emulator
 
 The test kernel (and every Debug build, `-Dpoison`) fills freed heap
@@ -925,6 +931,7 @@ Processes, threads, signals and time:
 | `recurse` | A program that starts itself until the kernel refuses: `ENOMEM` when memory runs out, `EAGAIN` at the descendant limit |
 | `open_count`, `run_many` | The descriptor limit; children that have exited no longer count against the descendant limit |
 | `clock`, `itimer`, `timerfd` | The clocks and sleeps from ring 3; `alarm` and the interval timers with `fork` and `execve`; timers read as descriptors |
+| `clock_watch` | The monotonic clock through the vDSO while the watch over the TSC leaves it for the HPET, until the vDSO says so and 300 ms more: never back, and in order with the system call's readings around it |
 | `hrtimer` | Timers at their time, not at the next tick: the timer slack (`PR_SET_TIMERSLACK`); sleeps of 200 µs, 1 ms, 3 ms and 15 ms never short, within 2 ms in the median under KVM, and not spent on the CPU; `poll`, `epoll_wait` and futex timeouts of 1 ms; a timerfd every 2 ms read for 100 ms, a read for each expiration; `setitimer` at 1 ms, once and repeating, and `alarm`'s rounding; sleeps on several CPUs 2 ms apart ending in order; a timer cancelled costing its CPU no interrupt (`/proc/interrupts`). The figures are printed; the bounds on lateness only under KVM |
 | `cputime` | CPU time, each against a loop of known length: the two CPU-time clocks (a busy loop advances them by about its time, a sleep by almost nothing), another thread's and a process's clock by ID, user and system time apart in `getrusage`, `times` and `/proc/self/stat`, a child's after `wait4`, `ITIMER_VIRTUAL` and `ITIMER_PROF`, and `RLIMIT_CPU` (`SIGXCPU` at the soft limit, `SIGKILL` at the hard one) |
 | `posixtimer` | POSIX timers: what `timer_create` and the rest refuse and with which error; IDs given on from the last; no `sigevent` (`SIGALRM`, the ID as value); one-shot timers, relative and absolute, on the monotonic, real-time, boot and TAI clocks, never early, within 5 ms under KVM; a repeating timer every 5 ms, each signal no earlier than the expirations it tells of; overruns while the signal is blocked, between what the times around allow, and `timer_getoverrun` the same; `SIGEV_NONE` through `timer_gettime`; `SIGEV_THREAD_ID` to a second thread; the signal from a signalfd; timers on the process's and the thread's CPU-time clocks, expiring in a busy loop, not in a sleep, never before the clock reads their time; a pending signal taken back by setting or deleting the timer; deletion while armed, and by two threads while their timers fire every 20 µs; a child ending with timers firing on several CPUs; `fork` gives none, `execve` deletes them; `RLIMIT_SIGPENDING`; `/proc/self/timers`. The in-kernel case checks no kernel timer of one is left. The C libraries' own `timer_create` (`SIGEV_SIGNAL` and `SIGEV_THREAD`) is run by the next case, from the fixtures `musl-posix-timers-static` and `glibc-posix-timers-dynamic` |
