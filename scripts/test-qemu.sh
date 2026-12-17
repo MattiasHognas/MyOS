@@ -46,7 +46,11 @@
 #          then the host turns the second output on and resizes the
 #          first (tools/vnc-resize, through a VNC server of each output,
 #          as a viewer's window resized asks), and the hotplug event and
-#          the outputs' new modes are checked, and both outputs set to them
+#          the outputs' new modes are checked, and both outputs set to them;
+#          its driver, a process behind the IOMMU, is killed while both
+#          show pictures, and the host's pictures of them taken after
+#          the next has made them again (MYOS_VIRTIO_GPU_CPU, default
+#          max: the CPU model, host for timing under KVM)
 #   virgl  a virtio-gpu with its 3D side (`virtio-gpu-gl-pci` on QEMU's
 #          D-Bus display with OpenGL: virglrenderer on the host's OpenGL):
 #          /test/drm_virgl has the host's renderer draw for it, maps
@@ -1019,7 +1023,7 @@ gl_options() {
         icd_dirs=("$mesa/share/vulkan/icd.d" "${icd_dirs[@]}")
         echo "note: QEMU's OpenGL and Vulkan from Mesa $(cat "$mesa/share/mesa-version" 2>/dev/null) in $mesa"
     fi
-    gl_device="virtio-gpu-gl-pci,id=gpu0"
+    gl_device="virtio-gpu-gl-pci,id=gpu0,iommu_platform=on"
     gl_machine=()
     gl_venus=0
     local node="${MYOS_RENDER_NODE:-}" n driver
@@ -1727,7 +1731,7 @@ boot_scenario() {
             screen_qmp_port=$(usb_find_port) || screen_qmp_port=49782
             screen_dir="$d"
             scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
-                -device virtio-gpu-pci,max_outputs=2,id=gpu0
+                -device virtio-gpu-pci,max_outputs=2,id=gpu0,iommu_platform=on
                 -vnc "unix:$d/vnc0.sock,id=vnc0,display=gpu0,head=0"
                 -vnc "unix:$d/vnc1.sock,id=vnc1,display=gpu0,head=1"
                 -device virtio-keyboard-pci,iommu_platform=on -device virtio-tablet-pci,iommu_platform=on)
@@ -1927,12 +1931,12 @@ boot_scenario() {
             screen_qmp_port=$(usb_find_port) || screen_qmp_port=49781
             screen_dir="$out/virtio_gpu"
             rm -f "$out/virtio_gpu/vnc0.sock" "$out/virtio_gpu/vnc1.sock" "$out/virtio_gpu/vnc-resize.log"
-            scenario_args+=(-device virtio-gpu-pci,max_outputs=2,id=gpu0
+            scenario_args+=(-device virtio-gpu-pci,max_outputs=2,id=gpu0,iommu_platform=on
                 -vnc "unix:$out/virtio_gpu/vnc0.sock,id=vnc0,display=gpu0,head=0"
                 -vnc "unix:$out/virtio_gpu/vnc1.sock,id=vnc1,display=gpu0,head=1"
                 -qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
                 -fw_cfg "name=opt/myos/cases,string=virtio-gpu")
-            boot virtio_gpu
+            boot virtio_gpu "${MYOS_VIRTIO_GPU_CPU:-max}"
             screen_qmp_port=""
             ;;
         # A virtio-gpu with a 3D side, its commands run by virglrenderer
@@ -2480,9 +2484,13 @@ run_scenario() {
             ;;
         virtio_gpu)
             # The virtio-gpu case alone: the card, its two outputs, the
-            # host turning on the second and resizing the first.
+            # host turning on the second and resizing the first, its
+            # driver killed and the display made again by the next.
             expect_status 1
-            expect_line '^info\(virtio_gpu\): 2 output\(s\), EDID yes, 3D no$'
+            expect_line '^virtio_gpu: 2 output\(s\), EDID yes, 3D no$'
+            expect_line '^info\(drivers\): virtio_gpu started for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+\)$'
+            expect_line '^info\(drivers\): virtio_gpu started again for 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(process [0-9]+, start 2\)$'
+            expect_line '^info\(pcgpu\): the display made again: [1-9][0-9]* resource\(s\), the outputs'"'"' scanouts set$'
             expect_line '^MYOS_VIRTIO_GPU_RESIZE$'
             expect_line '^MYOS_VIRTIO_GPU_RESIZED$'
             expect_line '^MYOS_VIRTIO_GPU_SHOWN$'
@@ -2507,7 +2515,7 @@ run_scenario() {
             # The virgl case alone: the card with its 3D side, and the
             # program's commands drawn by the host's renderer.
             expect_status 1
-            expect_line '^info\(virtio_gpu\): 1 output\(s\), EDID yes, 3D yes$'
+            expect_line '^virtio_gpu: 1 output\(s\), EDID yes, 3D yes$'
             if grep -q 'skipped: no virtio-gpu with a 3D side' "$log"; then fail "the virgl case did not find the 3D side"; fi
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'

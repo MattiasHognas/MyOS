@@ -154,6 +154,25 @@ fn inputAdded(index: u32) void {
     devices.addInput(&fs, index) catch {};
 }
 
+/// The display's render node, once its driver has made it one with a 3D
+/// side (`pcgpu.zig`, after the nodes were made): told to every mount's
+/// cache of names, and so is the directory.
+pub fn renderAdded() void {
+    {
+        // Before `fill`, which makes it then (it looks under the lock).
+        const held = lock.acquire();
+        defer lock.release(held);
+        if (!filled) return;
+    }
+    const dir = others("/dri");
+    defer dir.end();
+    const c = others("/dri/renderD128");
+    defer c.end();
+    const held = lock.acquire();
+    defer lock.release(held);
+    devices.addRender(&fs) catch {};
+}
+
 /// The places `mount` (the system call) put this filesystem or devpts
 /// (`fs/devpts.zig`): their paths, the heap's, so that `umount` finds
 /// them. The boot's mounts are not here, and stay.

@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The display's driver moved out to a process (HW-18, DESK-46, HW-26)
+- A disk under CPU load, and fences in the order they are sent (HW-26, DESK-46)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
 - A login on the console at boot (DESK-45)
@@ -2865,18 +2865,6 @@ Next free id: HW-27
     both systems start from the boot loader's menu, and every byte of
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
-
-- [ ] **HW-18 The display's driver moved out**: virtio-gpu's driver,
-  the last device driver in the kernel that reaches memory by DMA, as a
-  process, with its own measurement. What must stay
-  in the kernel is named with its reason (the serial port for the
-  kernel's own messages, the timers and the interrupt controllers,
-  PCI's enumeration, the PS/2 controller with the kernel console's
-  keyboard).
-  - *Done when*: no device driver but those named is in
-    ring 0; the suite and every scenario pass; and the display's cost
-    in ring 3 is measured against the driver in the kernel, within what
-    is decided then, in numbers.
 
 - [ ] **HW-26 A disk under CPU load**: while it has requests in flight,
   the disk's driver program looks for their answers between

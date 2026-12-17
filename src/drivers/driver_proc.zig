@@ -37,6 +37,12 @@
 //! process"): each time the driver comes to wait, the ends it put in are
 //! told of in one call, and every request the kernel put in is handed
 //! to the driver's `submit`, for as long as it takes them.
+//! A display it registers is the kernel's display for the device
+//! (`pcidev_uapi.zig`, "A display whose driver is the process") in the
+//! same way: its requests handed to its `submit`, its ends told of in
+//! one call before it waits, and while it has requests the device has
+//! not answered it looks for a while first (`pollGpu`). What its
+//! outputs are goes to the kernel in a call of its own (`gpu_outputs`).
 //! Freestanding: it makes its own system calls and imports nothing but
 //! the two files beside it.
 
@@ -73,6 +79,12 @@ const YIELD_RAN_NS = 5 * 1000;
 /// Whether the driver looks before it waits (`pollBlock`): its program
 /// may say not, for the tests of its interrupt.
 pub var block_look: *const fn () bool = &alwaysLook;
+
+/// Whether the device has commands it has not answered, for a driver
+/// that must tell it of them again when it does not (its program says
+/// so): while it does, the wait ends every `BLOCK_TICK_MS`, as a disk's
+/// does, so that the driver's check can look at their time.
+pub var device_busy: ?*const fn () bool = null;
 
 fn alwaysLook() bool {
     return true;
@@ -184,6 +196,11 @@ pub const api: driver.Api = .{
     .block_complete = &blockComplete,
     .block_ready = &blockReady,
     .block_counters = &blockCounters,
+    .gpu_register = &gpuRegister,
+    .gpu_complete = &gpuComplete,
+    .gpu_outputs = &gpuOutputs,
+    .gpu_data = &gpuData,
+    .gpu_counters = &gpuCounters,
 };
 
 fn pciBar(_: driver.Device, idx: u8) callconv(.c) u64 {
@@ -268,6 +285,7 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
         netService();
         tellInput();
         const refused = blockService();
+        gpuService();
         if (check(arg)) return;
         // Requests the driver would not take (a reset under way), with
         // none of its own out: nothing would wake it for them, the kernel
@@ -276,12 +294,22 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
             _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
             continue;
         }
-        // While the disk has requests the driver has not ended, the wait
+        // While the display has requests the driver has not ended, it
+        // looks for their answers a while before it waits (`pollGpu`).
+        if (gpu != null and gpu_stats.requests != gpu_stats.ends and pollGpu(check, arg)) return;
+        // While the disk has requests the driver has not ended, or the
+        // device commands it has not answered (`device_busy`), the wait
         // ends at least every `BLOCK_TICK_MS`, so that the driver's check
         // can watch their time (a command its device never ends); and
-        // before it, the driver looks for a while (`pollBlock`).
+        // before it, a disk's driver looks for a while (`pollBlock`).
         if (block != null and block_stats.requests != block_stats.ends) {
             if (block_look() and pollBlock(check, arg)) return;
+        }
+        // The ends the check put in told of before the wait.
+        _ = tellGpuEnded();
+        const tick = (block != null and block_stats.requests != block_stats.ends) or
+            (if (device_busy) |busy| busy() else false);
+        if (tick) {
             var pfd = [1]PollFd{.{ .fd = @intCast(fd), .events = POLLIN }};
             const ts = [2]u64{ 0, BLOCK_TICK_MS * 1_000_000 };
             const n = syscall6(SYS_PPOLL, @intFromPtr(&pfd), 1, @intFromPtr(&ts), 0, 8, 0);
@@ -330,6 +358,7 @@ fn threadYield() callconv(.c) void {
     netService();
     tellInput();
     _ = blockService();
+    gpuService();
     _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 }
 
@@ -746,4 +775,153 @@ fn blockService() bool {
         tail +%= 1;
         @atomicStore(u32, &h.sq_tail, tail, .release);
     }
+}
+
+// A display: DRM's card of the kernel's, the driver behind its rings.
+
+/// The shared memory (null: no display registered), and the driver's
+/// function each request is handed to.
+var gpu: ?[*]u8 = null;
+var gpu_submit: ?*const fn (req: *const driver.GpuRequest) callconv(.c) bool = null;
+/// Ends put in and not yet told of (`GPU_KICK`).
+var gpu_untold: u32 = 0;
+
+/// What the display did, counted from its start.
+pub var gpu_stats: struct {
+    /// Requests handed to the driver, ends put in, `GPU_KICK`s, and those
+    /// the kernel refused (an end it found wrong).
+    requests: u64 = 0,
+    ends: u64 = 0,
+    kicks: u64 = 0,
+    refused_kicks: u64 = 0,
+} = .{};
+
+/// How long the driver looks for its device's answers before it waits
+/// for their interrupt, while it has requests not ended (`pollGpu`): a
+/// 2D command's answer under QEMU comes in some tens of microseconds,
+/// and a flip took 121 µs with 50 here, 92 with 150.
+pub const GPU_POLL_NS = 150 * 1000;
+
+fn gpuHeader() *uapi.GpuHeader {
+    return @ptrCast(@alignCast(gpu.?));
+}
+
+comptime {
+    if (@sizeOf(driver.GpuRequest) > uapi.GPU_REQUEST) @compileError("a display's request fits its slot");
+    if (@sizeOf(driver.GpuCounters) > uapi.GPU_COUNTERS * 8) @compileError("the display's counters fit their place in the header");
+    if (@sizeOf(driver.GpuDescription) + 16 != @sizeOf(uapi.GpuAttach)) @compileError("a display's description is its attach's");
+}
+
+fn gpuRegister(desc: *const driver.GpuDescription, submit: *const fn (req: *const driver.GpuRequest) callconv(.c) bool) callconv(.c) ?*anyopaque {
+    if (gpu != null) return null; // one display
+    var req: uapi.GpuAttach = .{ .outputs = desc.outputs, .features = desc.features, .n_capsets = desc.n_capsets };
+    for (&req.capsets, desc.capsets) |*o, c| o.* = .{ .id = c.id, .max_version = c.max_version, .max_size = c.max_size };
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.GPU_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
+    const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared
+    if (failed(at)) return null;
+    gpu = @ptrFromInt(at);
+    gpu_submit = submit;
+    return @ptrCast(&gpu);
+}
+
+/// A request's end put in the ring, its answer in its slot: told of the
+/// next time the driver waits. The ring holds as many ends as the driver
+/// can have requests, so it is never full while the kernel takes them in.
+fn gpuComplete(_: ?*anyopaque, tag: u32, status: u32, value: u64) callconv(.c) void {
+    const base = gpu orelse return;
+    const h = gpuHeader();
+    const slot: *driver.GpuRequest = @ptrCast(@alignCast(base + uapi.gpuSlot(tag & 0xFFFF)));
+    @atomicStore(u64, &slot.value, value, .monotonic);
+    const head = @atomicLoad(u32, &h.cq_head, .monotonic);
+    if ((uapi.gpuFilled(head, @atomicLoad(u32, &h.cq_tail, .acquire)) orelse uapi.GPU_SLOTS) >= uapi.GPU_SLOTS) _ = tellGpuEnded();
+    const entry: *u64 = @ptrCast(&h.cq[head % uapi.GPU_SLOTS]);
+    @atomicStore(u64, entry, @as(u64, status) << 32 | tag, .monotonic);
+    @atomicStore(u32, &h.cq_head, head +% 1, .release);
+    gpu_untold += 1;
+    gpu_stats.ends += 1;
+}
+
+/// The ends put in told of, in one call: the kernel's answer (0, or
+/// `EINVAL` when it found one wrong).
+pub fn tellGpuEnded() u64 {
+    if (gpu_untold == 0) return 0;
+    gpu_untold = 0;
+    gpu_stats.kicks += 1;
+    const r = syscall6(SYS_IOCTL, fd, uapi.GPU_KICK, 0, 0, 0, 0);
+    if (failed(r)) gpu_stats.refused_kicks += 1;
+    return r;
+}
+
+fn gpuOutputs(_: ?*anyopaque, outputs: *const driver.GpuOutputs) callconv(.c) void {
+    if (gpu == null) return;
+    _ = syscall6(SYS_IOCTL, fd, uapi.GPU_OUTPUTS, @intFromPtr(outputs), 0, 0, 0);
+}
+
+fn gpuData(_: ?*anyopaque) callconv(.c) ?[*]u8 {
+    const base = gpu orelse return null;
+    return base + uapi.gpuData();
+}
+
+/// The counters in the header the kernel reads (`uapi.GpuHeader.counters`).
+fn gpuCounters(_: ?*anyopaque) callconv(.c) ?*driver.GpuCounters {
+    if (gpu == null) return null;
+    return @ptrCast(&gpuHeader().counters);
+}
+
+/// Before the driver waits: its ends told of, and every request the
+/// kernel put in handed to it while it takes them.
+fn gpuService() void {
+    const base = gpu orelse return;
+    _ = tellGpuEnded();
+    const h = gpuHeader();
+    var tail = @atomicLoad(u32, &h.sq_tail, .monotonic);
+    while (true) {
+        const head = @atomicLoad(u32, &h.sq_head, .acquire);
+        if (head == tail) {
+            // Empty as far as it was seen: the counter written, then read
+            // again (the kernel tells only when it finds the ring emptied).
+            @atomicStore(u32, &h.sq_tail, tail, .seq_cst);
+            asm volatile ("mfence" ::: .{ .memory = true });
+            if (@atomicLoad(u32, &h.sq_head, .seq_cst) == tail) return;
+            continue;
+        }
+        if (uapi.gpuFilled(head, tail) == null) {
+            // A counter that cannot be: start from what the kernel wrote.
+            tail = head;
+            continue;
+        }
+        const tag = @atomicLoad(u32, &h.sq[tail % uapi.GPU_SLOTS], .monotonic);
+        // A copy: the kernel's slot is not read twice.
+        var req: driver.GpuRequest = undefined;
+        const bytes: *[@sizeOf(driver.GpuRequest)]u8 = @ptrCast(&req);
+        @memcpy(bytes, (base + uapi.gpuSlot(tag & 0xFFFF))[0..@sizeOf(driver.GpuRequest)]);
+        req.tag = tag;
+        if (!gpu_submit.?(&req)) {
+            // No room in the driver now: the rest handed to it the next
+            // time it waits.
+            @atomicStore(u32, &h.sq_tail, tail, .release);
+            return;
+        }
+        gpu_stats.requests += 1;
+        tail +%= 1;
+        @atomicStore(u32, &h.sq_tail, tail, .release);
+    }
+}
+
+/// Looks again and again, for up to `GPU_POLL_NS`, at what the kernel put
+/// in and what the device answered (the driver's check). Unlike
+/// `pollBlock` it does not give its CPU away between looks: a `sched_yield`
+/// to a program that draws (glmark2, its compositor) left the driver ready
+/// but not running until that program waited, its device's interrupt
+/// waking nothing, and every answer then came about a millisecond late
+/// (`docs/development.md`, "A display whose driver is a process").
+fn pollGpu(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque) bool {
+    const start = clockNs();
+    while (gpu_stats.requests != gpu_stats.ends) {
+        gpuService();
+        if (check(arg)) return true;
+        if (clockNs() -| start > GPU_POLL_NS) return false;
+        asm volatile ("pause");
+    }
+    return false;
 }

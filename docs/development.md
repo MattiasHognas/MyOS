@@ -1261,6 +1261,57 @@ to run (`http_go` 6.6 / 8.6 / 11.4 µs a request and 6.5 / 10.0 / 11.8
 request for the device instead of copying the small ones; `--only`
 takes several names apart by `|`.
 
+### A display whose driver is a process
+
+A commit's time, from the call to its end (`/test/drm_virtio` in the
+`virtio_gpu` scenario, `MYOS_VIRTIO_GPU_CPU=host`, KVM, one CPU): 64
+page flips of a 1280x800 picture, each a scanout, a transfer of the
+whole picture and a flush, and 64 `DIRTYFB`s of 64x64; medians, µs,
+of three runs each, the 90th percentile after the slash:
+
+| | Flip | `DIRTYFB` |
+| --- | --- | --- |
+| The driver in the kernel | 84 / 86 | 22 / 22 |
+| The driver in the kernel, the device behind the IOMMU (its domain passed through) | 83 / 85 | 22 / 22 |
+| The driver a process, behind the IOMMU | 87 / 90 | 31 / 33 |
+
+The process adds 4 µs to a flip and 9 µs to a `DIRTYFB`: the
+kernel's request wakes the driver, and the driver's end wakes the
+caller. Looking for the answer before the driver waits (`GPU_POLL_NS`)
+is 150 µs: at 50 µs a flip was 121 µs (one run). The driver tells the
+device of its queue again when a command has gone 50 ms unanswered:
+QEMU 11.1's `virtio-gpu-gl`, reset while a blob of the host's was
+still being unmapped, puts off its first look at the queue and does
+not look again until it is told, and the next driver would wait for
+ever.
+
+glmark2 and vkcube under sway (`desktop_virgl`, KVM, two CPUs, the
+host's GPU through virgl and Venus, vkcube with Venus's fence feedback
+on, before `VN_PERF=no_fence_feedback`): medians of three runs each,
+the two kernels run in turn:
+
+| | glmark2 score | `build` fps | `texture` fps | vkcube, 600 frames |
+| --- | --- | --- | --- | --- |
+| The driver in the kernel (its domain passed through) | 4063 | 3923 | 4207 | 167 ms |
+| The driver a process, behind the IOMMU | 3629 | 3715 | 3559 | 188 ms |
+
+QEMU's part of the difference is close to nothing: its trace
+(`virtio_gpu_*`, `vtd_*`) shows a frame's three command streams, its
+scanout and its flush answered within 0.11 ms, no command held back,
+no IOMMU invalidation while a scene runs, and some 11,000 IOTLB misses
+in a whole run. What is left is the round trip through the process:
+the request ring, the driver's wake-up and its kick. While it looks for
+answers (`pollGpu`) the driver does not give its CPU away: with a
+`sched_yield` between looks, the `texture` scene ran at 1448 fps, every
+answer about a millisecond late, as the driver waited, ready, behind
+glmark2 or sway, with its device's interrupt waking nothing.
+
+
+Run `MYOS_VIRTIO_GPU_CPU=host scripts/test-qemu.sh virtio_gpu` three
+times and take the `MYOS_DRM_COMMIT_US` lines; `MYOS_VENUS_REQUIRED=1
+scripts/test-qemu.sh desktop_virgl` for glmark2's score and vkcube's
+time.
+
 ### A driver that is a process
 
 The e1000e is one: `drivers/e1000e_main.zig` is its program, built by
@@ -1289,6 +1340,11 @@ on, across the memory the two share. An input device's driver registers
 its device (`input_register`, with what it is) and reports its events
 (`input_report`), which reach the kernel's event device for it in a
 page the two share.
+A display's driver registers its display (`gpu_register`, with its
+outputs, features and capability sets, and the function the kernel's
+requests are handed to), ends each request (`gpu_complete`), and tells
+the kernel what its outputs are (`gpu_outputs`, with their EDIDs as
+bytes); a capability set's data goes in the page `gpu_data` gives.
 
 ### Waiting, locking and time in kernel code
 

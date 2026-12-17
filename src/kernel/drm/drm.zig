@@ -1,7 +1,8 @@
 //! The display through Linux's DRM uAPI: `/dev/dri/card0`, a mode-setting
 //! device whose one output is the firmware's framebuffer, as Linux's
 //! `simpledrm` makes one of it, or whose outputs are a virtio-gpu's, as
-//! Linux's `virtio_gpu` makes them (the driver: `drivers/virtio_gpu.zig`;
+//! Linux's `virtio_gpu` makes them (the device's side: `pcgpu.zig`, whose
+//! driver is a process, `drivers/virtio_gpu.zig`;
 //! a plane, a CRTC, an encoder and a connector for each output, with the
 //! modes of its EDID). What a compositor's DRM backend and libdrm's
 //! `modetest` call is here: the device's objects (for the firmware's
@@ -220,6 +221,9 @@ pub const File = struct {
     ctx_id: u32 = 0,
     ctx_capset: u32 = 0,
     ctx_rings: u32 = 0,
+    /// The device's generation its context was made in (`Virgl.generation`):
+    /// in a later one it is lost, and the file's 3D calls `ECANCELED`.
+    ctx_gen: u32 = 0,
     /// The first of the fence timelines of its rings (one for each), as
     /// `CONTEXT_INIT` made them (0: none).
     fence_ctx: u64 = 0,
@@ -400,6 +404,10 @@ pub const Virgl = struct {
     /// unreferenced and the place given back, later, by the driver's
     /// thread. Called from any context, with any lock held.
     dropMapped: *const fn (m: *HostMap) void,
+    /// The device's generation: each start of its driver is one, and what
+    /// the host's renderer held (contexts, 3D resources) is lost with the
+    /// one it was made in.
+    generation: *const fn () u32,
 };
 
 /// A blob resource as `VIRTGPU_RESOURCE_CREATE_BLOB` asks for it.
@@ -1123,8 +1131,8 @@ fn attachToHolders(g: *const Gem) void {
 /// every resource it has a handle on attached. `ENOMEM` if the host
 /// would not make it.
 fn ensureContext(f: *File) ?E {
-    if (f.ctx_id != 0) return null;
     const v = virgl orelse return .NODEV;
+    if (f.ctx_id != 0) return if (f.ctx_gen == v.generation()) null else .CANCELED;
     var id: u32 = 1;
     while (for (files.items) |o| {
         if (o.ctx_id == id) break true;
@@ -1132,6 +1140,7 @@ fn ensureContext(f: *File) ?E {
     const t = thread.current();
     if (!v.ctxCreate(id, f.ctx_capset, t.comm[0..t.comm_len])) return .NOMEM;
     f.ctx_id = id;
+    f.ctx_gen = v.generation();
     for (f.handles.items, 0..) |h, i| {
         // Once for each buffer, at its first handle.
         const seen = for (f.handles.items[0..i]) |e| {
@@ -2051,6 +2060,9 @@ fn sendStream(f: *File, v: *const Virgl, ptr: u64, size: u32, ring: ?u8) union(e
     }
     const base = @atomicLoad(u64, &f.fence_ctx, .acquire);
     const timeline = if (ring != null and base != 0) base + ring.? else deviceTimeline();
+    // Numbered and queued under DRM's lock (`v.submit` puts the request
+    // in the display's queue before it returns), so a timeline's numbers
+    // go up in the order its streams reach the device.
     fence_seqno += 1;
     const fence = sync_file.create(timeline, fence_seqno, "virtio_gpu", "controlq") catch return .{ .err = .NOMEM };
     if (!v.submit(f.ctx_id, ring, pages, size, fence)) {

@@ -258,6 +258,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(userProgram(b, "driver-virtio_net", "src/drivers/virtio_net_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-virtio_input", "src/drivers/virtio_input_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-xhci", "src/drivers/xhci_main.zig", 0x40_0000, user_target, .ReleaseSafe));
+    b.installArtifact(userProgram(b, "driver-virtio_gpu", "src/drivers/virtio_gpu_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     // NVMe's, as it ships, and for the tests with the test kernel's
     // faults (`/test/nvmedrv`, which the test kernel starts instead).
     inline for (.{ .{ "driver-nvme", false }, .{ "test-nvmedrv", true } }) |v| {

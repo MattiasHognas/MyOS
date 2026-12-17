@@ -12,8 +12,10 @@
 # sway, started by them, renders with OpenGL ES (WLR_RENDERER=gles2)
 # through Mesa's virgl on the render node, in their runtime directory; a
 # foot window, then glmark2 in a window of its own, which says it renders
-# through virgl; then, with Venus, vkcube, whose device is Venus (the
-# wait for its window ends early if it ends, and its log is shown then).
+# through virgl; then, with Venus, vkcube timed: run for 60 frames and
+# for 660, the difference the time of 600 (`vkcube-exit` its two exit
+# statuses), then in a window, its device Venus (the wait for its
+# window ends early if it ends, and its log is shown then).
 # vkcube runs with Venus's fence feedback off (VN_PERF=no_fence_feedback):
 # Mesa's Venus driver can leave the host's command ring asleep with
 # work in it (it may skip the wake-up the ring needs), and a fence read
@@ -69,6 +71,8 @@ frames glmark2
 w 1500 'grep -q "glmark2 Score" /tmp/glmark2.log'; echo glmark2=$?
 grep -E 'GL_(VENDOR|RENDERER)|glmark2 Score|FPS:' /tmp/glmark2.log
 @V@vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverID' | sed 's/^[[:space:]]*/vulkaninfo /' | tr -s ' '
+@V@vkc() { t0=$(date +%s%N); timeout 300 env VN_PERF=no_fence_feedback vkcube --wsi wayland --c $1 >/dev/null 2>&1; s=$?; echo $s $(( ($(date +%s%N) - t0) / 1000000 )); }
+@V@set -- $(vkc 60) $(vkc 660); echo vkcube-exit=$1,$3 600-frames-ms=$(( $4 - $2 ))
 @V@echo 'VN_PERF=no_fence_feedback vkcube --wsi wayland >/tmp/vkcube.log 2>&1; echo $? >/tmp/vkcube.exit' >/tmp/vkcube.sh; swaymsg exec 'sh /tmp/vkcube.sh'; w 3000 '[ "$(focused)" = vkcube ] || [ -e /tmp/vkcube.exit ]'; echo vkcube-window=$? focused $(focused)
 @V@[ ! -e /tmp/vkcube.exit ] || { echo vkcube-ended=$(cat /tmp/vkcube.exit); tail -20 /tmp/vkcube.log; }
 @V@sleep 3; frames vkcube

@@ -57,6 +57,11 @@ pub const api: driver.Api = .{
     .block_complete = &blockComplete,
     .block_ready = &blockReady,
     .block_counters = &blockCounters,
+    .gpu_register = &gpuRegister,
+    .gpu_complete = &gpuComplete,
+    .gpu_outputs = &gpuOutputs,
+    .gpu_data = &gpuData,
+    .gpu_counters = &gpuCounters,
 };
 
 fn pciBar(d: pci.Device, idx: u8) callconv(.c) u64 {
@@ -279,5 +284,24 @@ fn blockComplete(_: ?*anyopaque, _: u32, _: u16) callconv(.c) void {}
 fn blockReady(_: ?*anyopaque) callconv(.c) void {}
 
 fn blockCounters(_: ?*anyopaque) callconv(.c) ?*driver.BlockCounters {
+    return null;
+}
+
+// A display's driver runs as a process only (`pcgpu.zig`): in the
+// kernel's ring there is none.
+
+fn gpuRegister(_: *const driver.GpuDescription, _: *const fn (req: *const driver.GpuRequest) callconv(.c) bool) callconv(.c) ?*anyopaque {
+    return null;
+}
+
+fn gpuComplete(_: ?*anyopaque, _: u32, _: u32, _: u64) callconv(.c) void {}
+
+fn gpuOutputs(_: ?*anyopaque, _: *const driver.GpuOutputs) callconv(.c) void {}
+
+fn gpuData(_: ?*anyopaque) callconv(.c) ?[*]u8 {
+    return null;
+}
+
+fn gpuCounters(_: ?*anyopaque) callconv(.c) ?*driver.GpuCounters {
     return null;
 }
