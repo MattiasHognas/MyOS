@@ -21,6 +21,9 @@
 //! attaches; the test kernel starts its build with the faults the tests
 //! make (`/test/nvmedrv`) instead of the one that ships. There is no NVMe
 //! driver in the kernel: a machine without an IOMMU has no NVMe disk.
+//! A virtio-gpu gets the kernel's display before the first start
+//! (`pcgpu.zig`), made DRM's card when its driver first attaches, and
+//! made again as it was at each attach after.
 //!
 //! Starting again: a moment after the end, longer each time one ends
 //! soon after it started (a driver that cannot bring its device up must
@@ -51,6 +54,7 @@ const process = @import("process.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
 const pcblock = @import("pcblock.zig");
+const pcgpu = @import("pcgpu.zig");
 const build_options = @import("build_options");
 
 const log = std.log.scoped(.drivers);
@@ -59,16 +63,19 @@ const log = std.log.scoped(.drivers);
 /// makes before the driver's first start (`pcinet.zig`), input devices,
 /// which its drivers make (`pcinput.zig`), or a disk, which the kernel
 /// makes before the first start and registers at its first attach
-/// (`pcblock.zig`).
-const Kind = enum { net, input, disk };
+/// (`pcblock.zig`), or a display, which the kernel makes before the first
+/// start and makes DRM's card at its first attach (`pcgpu.zig`).
+const Kind = enum { net, input, disk, display };
 
 /// The driver programs there are, by name.
-const programs = [_]struct { name: []const u8, kind: Kind }{
+const Program = struct { name: []const u8, kind: Kind };
+const programs = [_]Program{
     .{ .name = "e1000e", .kind = .net },
     .{ .name = "virtio_net", .kind = .net },
     .{ .name = "virtio_input", .kind = .input },
     .{ .name = "xhci", .kind = .input },
     .{ .name = "nvme", .kind = .disk },
+    .{ .name = "virtio_gpu", .kind = .display },
 };
 /// Where they are in the initrd (without the leading slash, as the
 /// archive names them).
@@ -87,6 +94,8 @@ pub const Running = struct {
     inputs: ?*pcinput.Group = null,
     /// The disk it drives, for a disk's driver (`pcblock.zig`).
     disk: ?*pcblock.Disk = null,
+    /// The display it drives, for a display's driver (`pcgpu.zig`).
+    gpu: ?*pcgpu.Gpu = null,
     /// The process now (0 while none runs), and how many times one has
     /// been started.
     pid: std.atomic.Value(u64) = .init(0),
@@ -138,6 +147,42 @@ pub fn matches(d: *const driver.Descriptor, dev: pci.Device) bool {
 /// matches, and make a card of the kernel's for each network card among
 /// them and an input for each input device. After the devices that can be
 /// handed out are found, before the network stack takes its card.
+/// What the kernel makes for device `s` before its driver `program`
+/// starts: a card, a disk, a display or input devices, in `r`. False,
+/// with a line said, when it cannot be made. Apart from `find`, whose
+/// frame it would make too large.
+noinline fn makeDevice(program: Program, s: *pcidev.Slot, r: *Running, cards: *usize, nvme_disks: *usize) bool {
+    const name = program.name;
+    switch (program.kind) {
+        .net => {
+            var card_name: [16]u8 = undefined;
+            const n = std.fmt.bufPrint(&card_name, "{s}{d}", .{ name, cards.* }) catch name;
+            r.card = pcinet.make(s, n) orelse {
+                log.warn("{s}: no card for it", .{s.nodeName()});
+                return false;
+            };
+            cards.* += 1;
+        },
+        .disk => {
+            r.disk = makeDisk(s, nvme_disks.*) orelse {
+                log.warn("{s}: no disk for it", .{s.nodeName()});
+                return false;
+            };
+            nvme_disks.* += 1;
+        },
+        .display => r.gpu = pcgpu.make(s) orelse {
+            log.warn("{s}: no display for it", .{s.nodeName()});
+            return false;
+        },
+        // Input devices: their event devices come with the driver.
+        .input => r.inputs = pcinput.make(s) orelse {
+            log.warn("{s}: no input for it", .{s.nodeName()});
+            return false;
+        },
+    }
+    return true;
+}
+
 pub fn find(tar: []const u8) void {
     var cards: usize = 0;
     var nvme_disks: usize = 0;
@@ -159,29 +204,7 @@ pub fn find(tar: []const u8) void {
             if (!matches(&desc, s.dev) or n_running == MAX_RUNNING) continue;
             const r = &running[n_running];
             r.* = .{ .name = name, .image = image, .slot = s, .card = null };
-            if (program.kind == .net) {
-                var card_name: [16]u8 = undefined;
-                const n = std.fmt.bufPrint(&card_name, "{s}{d}", .{ name, cards }) catch name;
-                r.card = pcinet.make(s, n) orelse {
-                    log.warn("{s}: no card for it", .{s.nodeName()});
-                    continue;
-                };
-                cards += 1;
-            }
-            if (program.kind == .disk) {
-                r.disk = makeDisk(s, nvme_disks) orelse {
-                    log.warn("{s}: no disk for it", .{s.nodeName()});
-                    continue;
-                };
-                nvme_disks += 1;
-            }
-            // Input devices: their event devices come with the driver.
-            if (program.kind == .input) {
-                r.inputs = pcinput.make(s) orelse {
-                    log.warn("{s}: no input for it", .{s.nodeName()});
-                    continue;
-                };
-            }
+            if (!makeDevice(program, s, r, &cards, &nvme_disks)) continue;
             n_running += 1;
         }
         // A device the program matches that cannot be handed out has no
@@ -251,7 +274,7 @@ fn watch() void {
             continue;
         };
         const began = timer.now();
-        const attaches_before = if (r.disk) |d| @atomicLoad(u64, &d.stats.attaches, .acquire) else 0;
+        const attaches_before = if (r.disk) |d| @atomicLoad(u64, &d.stats.attaches, .acquire) else if (r.gpu) |g| pcgpu.attaches(g) else 0;
         r.pid.store(p.pid, .release);
         const n = r.starts.fetchAdd(1, .acq_rel) + 1;
         if (n == 1) log.info("{s} started for {s} (process {d})", .{ r.name, r.slot.nodeName(), p.pid }) else log.info("{s} started again for {s} (process {d}, start {d})", .{ r.name, r.slot.nodeName(), p.pid, n });
@@ -264,10 +287,10 @@ fn watch() void {
             return;
         }
         const ran_ms = (timer.now() - began) * (1000 / timer.HZ);
-        // A disk's driver that attached served its disk: started again
-        // after the shortest pause, as one that ran long (it was killed, or died, not one that
-        // cannot bring its device up).
-        const attached = if (r.disk) |d| d.stats.attaches != attaches_before else false;
+        // A disk's or a display's driver that attached served its device:
+        // started again after the shortest pause, as one that ran long (it
+        // was killed, or died, not one that cannot bring its device up).
+        const attached = if (r.disk) |d| d.stats.attaches != attaches_before else if (r.gpu) |g| pcgpu.attaches(g) != attaches_before else false;
         pause_ms = if (ran_ms >= RAN_LONG_MS or attached) RESTART_MIN_MS else @min(pause_ms * 2, RESTART_MAX_MS);
         log.warn("{s} for {s} ended (status {d}) after {d} ms: starting it again in {d} ms", .{ r.name, r.slot.nodeName(), status, ran_ms, pause_ms });
         timer.sleepMs(pause_ms);
@@ -323,4 +346,32 @@ pub fn waitDisks(ms: u64) bool {
         if (timer.now() >= until) return false;
         timer.sleepTicks(1);
     }
+}
+
+/// Wait until every display with a driver has been made DRM's card with
+/// its outputs (`pcgpu.isReady`), for up to `ms` milliseconds: false if
+/// one has not by then. For the boot, so that the first program finds
+/// the card it will draw on, and for the test kernel.
+pub fn waitDisplay(ms: u64) bool {
+    const until = timer.now() + ms * timer.HZ / 1000;
+    while (true) {
+        const up = for (running[0..n_running]) |*r| {
+            if (r.gpu) |g| if (!r.given_up.load(.acquire) and !pcgpu.isReady(g)) break false;
+        } else true;
+        if (up) return true;
+        if (timer.now() >= until) return false;
+        timer.sleepTicks(1);
+    }
+}
+
+/// The display's driver killed (test kernel: a driver that ends, and the
+/// display made again by the next). Its process, 0 for none.
+pub fn killDisplayDriver() u64 {
+    for (running[0..n_running]) |*r| {
+        const g = r.gpu orelse continue;
+        const pid = pcgpu.driverPid(g);
+        if (pid != 0) _ = process.signalPid(pid, 9);
+        return pid;
+    }
+    return 0;
 }

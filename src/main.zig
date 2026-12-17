@@ -52,7 +52,6 @@ pub const drivers = struct {
     pub const serial = @import("drivers/serial.zig");
     pub const iommu = @import("drivers/iommu.zig");
     pub const msi = @import("drivers/msi.zig");
-    pub const virtio_gpu = @import("drivers/virtio_gpu.zig");
     pub const ps2_mouse = @import("drivers/ps2_mouse.zig");
 };
 
@@ -118,6 +117,7 @@ pub const kernel = struct {
     pub const pcinet = @import("kernel/pcinet.zig");
     pub const pcblock = @import("kernel/pcblock.zig");
     pub const pcinput = @import("kernel/pcinput.zig");
+    pub const pcgpu = @import("kernel/pcgpu.zig");
     pub const driver_programs = @import("kernel/driver_programs.zig");
     pub const shm = @import("kernel/shm.zig");
     pub const readiness = @import("kernel/readiness.zig");
@@ -654,7 +654,6 @@ noinline fn initRest() void {
     // The machine's drivers: the PCI core calls each probe with the
     // devices found that it matches, so nothing here has to know which
     // drivers the machine has.
-    pci.register(.{ .match = drivers.virtio_gpu.MATCH, .probe = drivers.virtio_gpu.probe });
     const mp: *volatile @TypeOf(mp_request) = &mp_request;
     // The CPUs the bootloader found (they are started later), for the probes.
     const cpus: usize = if (mp.response) |r| @intCast(r.cpu_count) else 1;
@@ -777,6 +776,9 @@ fn startUserSpace() noreturn {
     // devices first (a moment after their drivers start), so that the
     // first program finds every input device there.
     if (!kernel.driver_programs.waitInputs(3000)) log.warn("an input device's driver did not attach in 3 s", .{});
+    // A virtio-gpu's driver made DRM's card of it, so that the first
+    // program finds the display it will draw on.
+    if (!kernel.driver_programs.waitDisplay(3000)) log.warn("the display's driver did not attach in 3 s", .{});
     drivers.ps2_mouse.init();
     keyboard.init();
     // The disks, whose drivers are processes: each attached and its

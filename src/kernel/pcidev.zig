@@ -39,6 +39,8 @@
 //! the block layer: rings of requests and their ends, whose `read` ends
 //! when there are requests; its requests' pages are mapped in the
 //! device's domain while they are the driver's.
+//! For a display (`pcgpu.zig`), likewise with DRM's card: rings of
+//! requests and their ends, and the outputs the driver tells of.
 //!
 //! **Taken back.** The device is stopped (MSI and MSI-X off, memory, I/O
 //! and bus mastering off), its domain taken down (its DMA stopped and
@@ -80,6 +82,7 @@ const user_memory = @import("user_memory.zig");
 const pcinet = @import("pcinet.zig");
 const pcinput = @import("pcinput.zig");
 const pcblock = @import("pcblock.zig");
+const pcgpu = @import("pcgpu.zig");
 const clock = @import("clock.zig");
 const thread = @import("thread.zig");
 const stats = @import("stats.zig");
@@ -121,6 +124,8 @@ pub const Slot = struct {
     inputs: ?*pcinput.Group = null,
     /// Its disk, when it is one whose driver is a process (`pcblock.zig`).
     disk: ?*pcblock.Disk = null,
+    /// Its display, when it is one whose driver is a process (`pcgpu.zig`).
+    gpu: ?*pcgpu.Gpu = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
@@ -180,6 +185,7 @@ pub const Claim = struct {
     /// kernel. For a disk's (`pcblock.zig`), likewise.
     net_mem: ?*memfd.Object = null,
     block_mem: ?*memfd.Object = null,
+    gpu_mem: ?*memfd.Object = null,
     /// The times the driver was told of frames to send or requests since
     /// its last `read` (under the slot's lock).
     events: u64 = 0,
@@ -242,9 +248,9 @@ pub fn init() void {
     iommu.on_fault = &onFault;
     for (pci.devices()) |d| {
         if (n_slots == MAX_SLOTS) break;
-        // Not a bridge, nor a display: the kernel draws on the firmware's
-        // framebuffer, which is in the display's BAR.
-        if (pci.isBound(d) or d.class == 0x06 or d.class == 0x03) continue;
+        // Not a bridge, nor the display whose BAR holds the firmware's
+        // framebuffer, which the console draws on.
+        if (pci.isBound(d) or d.class == 0x06 or holdsFramebuffer(d)) continue;
         if (pci.read8(d, 0x0E) & 0x7F != 0) continue; // only an endpoint's header
         if (!iommu.covers(d)) continue;
         const s = &slots[n_slots];
@@ -254,6 +260,24 @@ pub fn init() void {
         n_slots += 1;
         log.info("{s} ({x:0>4}:{x:0>4}) can be handed to a process", .{ s.nodeName(), d.vendor, d.device });
     }
+}
+
+/// Whether `d` is a display one of whose memory BARs holds the firmware's
+/// framebuffer (`vmm.framebuffer`): that one stays the console's.
+fn holdsFramebuffer(d: pci.Device) bool {
+    if (d.class != 0x03) return false;
+    const fb = vmm.framebuffer;
+    if (fb.end <= fb.start) return false;
+    var i: u8 = 0;
+    while (i < 6) : (i += 1) {
+        const b = pci.barSize(d, i);
+        if (b.size != 0 and !b.io) {
+            const base = pci.bar(d, i);
+            if (fb.start >= base and fb.start - base < b.size) return true;
+        }
+        if (b.is64) i += 1;
+    }
+    return false;
 }
 
 /// The devices that can be handed out, for their nodes.
@@ -358,13 +382,17 @@ fn stop(c: *Claim) void {
     // A disk's requests the driver had go back to its queue; their pages
     // stay held by the domain until it is taken down below.
     pcblock.detach(c);
+    // A display's requests end; its resources are made again by the next.
+    pcgpu.detach(c);
     msi.disableAll(d);
     pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
     iommu.detach(&c.domain, d);
     pcblock.released(c);
+    pcgpu.released(c);
     for (c.dma[0..c.n_dma]) |m| memfd.release(m.mem);
     if (c.net_mem) |m| memfd.release(m);
     if (c.block_mem) |m| memfd.release(m);
+    if (c.gpu_mem) |m| memfd.release(m);
     for (c.input_mem[0..c.n_inputs]) |m| if (m) |one| memfd.release(one);
 }
 
@@ -432,6 +460,19 @@ pub fn pathOf(ctx: u64) []const u8 {
 pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+    if (offset >= uapi.GPU_OFFSET) {
+        // A display's rings.
+        if (offset != uapi.GPU_OFFSET or length > uapi.GPU_SIZE) return err(.INVAL);
+        const mem = blk: {
+            const held = c.slot.lock.acquire();
+            defer c.slot.lock.release(held);
+            const m = c.gpu_mem orelse return err(.INVAL);
+            memfd.retain(m);
+            break :blk m;
+        };
+        defer memfd.release(mem);
+        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+    }
     if (offset >= uapi.BLOCK_OFFSET) {
         // A disk's rings.
         if (offset != uapi.BLOCK_OFFSET or length > uapi.BLOCK_SIZE) return err(.INVAL);
@@ -544,6 +585,9 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.BLOCK_ATTACH => pcblock.attach(c, arg),
         uapi.BLOCK_KICK => pcblock.kick(c),
         uapi.BLOCK_READY => pcblock.setReady(c),
+        uapi.GPU_ATTACH => pcgpu.attach(c, arg),
+        uapi.GPU_KICK => pcgpu.kick(c),
+        uapi.GPU_OUTPUTS => pcgpu.setOutputs(c, arg),
         else => err(.NOTTY),
     };
 }

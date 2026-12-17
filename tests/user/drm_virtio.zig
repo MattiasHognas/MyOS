@@ -11,7 +11,9 @@
 //! resizes the first (`MYOS_VIRTIO_GPU_RESIZE`: the `virtio_gpu`
 //! scenario, `tools/vnc-resize`), the hotplug event (`HOTPLUG=1` from
 //! the card) and the outputs' new modes, and one commit that sets both
-//! outputs to them, each shown; what a commit refuses across outputs.
+//! outputs to them, each shown; what a commit refuses across outputs;
+//! the display's driver killed (it is a process), and the pictures
+//! shown again and flips going through once the next has attached.
 //!
 //! What reached each output is asked of the test kernel
 //! (`tests/kernel/drm_cases.zig`). Exits with 0, or with the number of
@@ -35,7 +37,7 @@ fn expect(ok: bool, check: u64) void {
 }
 
 const SYS_SCREEN = abi.Sys.PRIVATE_BASE + 0x120;
-const Ask = enum(u64) { output_pixel = 8, output_size = 9, hotplugs = 10 };
+const Ask = enum(u64) { output_pixel = 8, output_size = 9, hotplugs = 10, restart_driver = 12 };
 
 fn screen(what: Ask, a: u64, b: u64) u64 {
     return lib.syscall6(SYS_SCREEN, @backingInt(what), a, b, 0, 0, 0);
@@ -233,6 +235,48 @@ fn has(msg: []const u8, want: []const u8) bool {
     return false;
 }
 
+fn nowNs() u64 {
+    var ts: abi.TimeSpec = .{ .sec = 0, .nsec = 0 };
+    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&ts), 0); // CLOCK_MONOTONIC
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// The median and the 90th percentile of `t`, in microseconds (sorted).
+fn spread(t: []u64) [2]u64 {
+    std.mem.sort(u64, t, {}, std.sort.asc(u64));
+    return .{ t[t.len / 2] / 1000, t[t.len * 9 / 10] / 1000 };
+}
+
+/// What a commit costs, for the measurements (docs/development.md, "A
+/// display whose driver is a process"): page flips between `a` and `b`
+/// on the first output, each to its event, and a small part of the
+/// buffer shown told written (`DIRTYFB`), each timed. Ends with `b`
+/// shown. Printed as a line of its own.
+fn timeCommits(fd: u64, a: Buffer, b: Buffer) void {
+    const N = 64;
+    var flips: [N]u64 = undefined;
+    for (&flips, 0..) |*t, i| {
+        const to = if (i % 2 == 0) a else b;
+        var flip: uapi.CrtcPageFlip = .{ .crtc_id = heads[0].crtc, .fb_id = to.fb, .flags = uapi.PAGE_FLIP.EVENT, .user_data = 1 };
+        const t0 = nowNs();
+        expect(ioctl(fd, R.MODE_PAGE_FLIP, &flip) == 0, 120);
+        var ev: uapi.EventVblank = .{};
+        expect(pollIn(fd, 1000) and lib.read(fd, std.mem.asBytes(&ev)) == 32, 121);
+        t.* = nowNs() - t0;
+    }
+    var dirty: [N]u64 = undefined;
+    for (&dirty) |*t| {
+        var clip: uapi.ClipRect = .{ .x2 = 64, .y2 = 64 };
+        var d: uapi.FbDirtyCmd = .{ .fb_id = b.fb, .num_clips = 1, .clips_ptr = @intFromPtr(&clip) };
+        const t0 = nowNs();
+        expect(ioctl(fd, R.MODE_DIRTYFB, &d) == 0, 122);
+        t.* = nowNs() - t0;
+    }
+    const f = spread(&flips);
+    const d = spread(&dirty);
+    lib.print("MYOS_DRM_COMMIT_US flip={d} flip_p90={d} dirty={d} dirty_p90={d} size={d}x{d}\n", .{ f[0], f[1], d[0], d[1], a.w, a.h });
+}
+
 /// The sizes the host is asked for (`scripts/test-qemu.sh`).
 const FIRST_W = 1024;
 const FIRST_H = 768;
@@ -339,6 +383,8 @@ pub fn main() noreturn {
     expect(pollIn(fd, 1000) and lib.read(fd, std.mem.asBytes(&ev)) == 32, 45);
     expect(ev.base.type == uapi.EVENT_FLIP_COMPLETE and ev.user_data == 0x77 and ev.crtc_id == heads[0].crtc, 46);
     expect(shows(0, b), 47);
+    timeCommits(fd, a, b);
+    expect(shows(0, b), 47);
     // The second output's CRTC, plane or connector are not the first's.
     r = .{};
     r.add(heads[0].plane, p_crtc, heads[1].crtc);
@@ -425,6 +471,21 @@ pub fn main() noreturn {
     ev = .{};
     expect(pollIn(fd, 1000) and lib.read(fd, std.mem.asBytes(&ev)) == 32 and ev.crtc_id == heads[1].crtc and ev.user_data == 0x55, 82);
     expect(shows(1, small2) and shows(0, big), 83);
+
+    // The display's driver killed while both outputs show their
+    // pictures: the next one makes the display again as it was, the
+    // pictures the host is about to take of the device's outputs those
+    // shown before; a commit goes through it as before.
+    expect(screen(.restart_driver, 0, 0) == 1, 87);
+    expect(shows(1, small2) and shows(0, big), 88);
+    flip = .{ .crtc_id = heads[1].crtc, .fb_id = small.fb, .flags = uapi.PAGE_FLIP.EVENT, .user_data = 0x56 };
+    expect(ioctl(fd, R.MODE_PAGE_FLIP, &flip) == 0, 89);
+    ev = .{};
+    expect(pollIn(fd, 1000) and lib.read(fd, std.mem.asBytes(&ev)) == 32 and ev.user_data == 0x56, 89);
+    flip = .{ .crtc_id = heads[1].crtc, .fb_id = small2.fb, .flags = uapi.PAGE_FLIP.EVENT, .user_data = 0x57 };
+    expect(ioctl(fd, R.MODE_PAGE_FLIP, &flip) == 0, 89);
+    ev = .{};
+    expect(pollIn(fd, 1000) and lib.read(fd, std.mem.asBytes(&ev)) == 32 and ev.user_data == 0x57, 89);
 
     // The host takes a picture of each output (the device's own), then
     // resizes the second once more: a resize while it shows a picture

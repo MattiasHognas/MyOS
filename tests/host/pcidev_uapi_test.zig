@@ -1,7 +1,8 @@
-//! Host tests for the rings a network card's or an input device's driver
-//! in a process shares with the kernel (`src/drivers/pcidev_uapi.zig`):
+//! Host tests for the rings a network card's, an input device's or a
+//! display's driver in a process shares with the kernel (`src/drivers/pcidev_uapi.zig`):
 //! their layout, the counters a consumer takes from, and when a producer
-//! tells; and an input device's description (`driver.zig`).
+//! tells; an input device's description (`driver.zig`), and what a
+//! display's attach must say.
 
 const std = @import("std");
 const uapi = @import("pcidev_uapi");
@@ -95,4 +96,80 @@ test "an input device's description: Linux's evdev's bit maps, laid out for the 
     driver.InputDescription.set(&d.rel, 64);
     try expect(!driver.InputDescription.has(&d.rel, 64));
     try expectEqual(@as(u64, 0), d.rel[0]);
+}
+
+test "a display's shared memory: a header, a slot for each request, then a page of data, each in its own place" {
+    // The kernel's and the driver's counters on cache lines of their own.
+    try expect(@offsetOf(uapi.GpuHeader, "sq_tail") - @offsetOf(uapi.GpuHeader, "sq_head") >= 64);
+    try expect(@offsetOf(uapi.GpuHeader, "cq_head") - @offsetOf(uapi.GpuHeader, "sq_tail") >= 64);
+    try expect(@offsetOf(uapi.GpuHeader, "cq_tail") - @offsetOf(uapi.GpuHeader, "cq_head") >= 64);
+    try expect(@sizeOf(uapi.GpuHeader) <= 4096);
+    // Each end is one 8-byte word, read whole.
+    try expectEqual(@as(usize, 8), @sizeOf(uapi.GpuCqe));
+    try expect(@offsetOf(uapi.GpuHeader, "cq") % 8 == 0);
+    // A request fits its slot; the slots follow the header's page, the
+    // data their last.
+    try expect(@sizeOf(driver.GpuRequest) <= uapi.GPU_REQUEST);
+    try expectEqual(@as(u64, 4096), uapi.gpuSlot(0));
+    try expectEqual(@as(u64, 4096 + 255 * uapi.GPU_REQUEST), uapi.gpuSlot(255));
+    try expectEqual(uapi.gpuSlot(255) + uapi.GPU_REQUEST, uapi.gpuData());
+    try expectEqual(uapi.GPU_SIZE, uapi.gpuData() + 4096);
+    try expect(uapi.GPU_SIZE % 4096 == 0);
+    // The kernel's description of an attach is the driver's, and the
+    // place it answers with.
+    try expectEqual(@sizeOf(driver.GpuDescription) + 16, @sizeOf(uapi.GpuAttach));
+    try expect(@sizeOf(driver.GpuCounters) <= uapi.GPU_COUNTERS * 8);
+    // Its region apart from the others'.
+    try expect(uapi.GPU_OFFSET > uapi.BLOCK_OFFSET);
+}
+
+test "what the kernel may take of the display's ends: up to a full ring, across the wrap" {
+    try expectEqual(@as(?u32, 0), uapi.gpuFilled(7, 7));
+    try expectEqual(@as(?u32, uapi.GPU_SLOTS), uapi.gpuFilled(uapi.GPU_SLOTS, 0));
+    try expectEqual(@as(?u32, 2), uapi.gpuFilled(0, 0xFFFF_FFFE));
+    try expectEqual(@as(?u32, null), uapi.gpuFilled(uapi.GPU_SLOTS + 1, 0));
+    try expectEqual(@as(?u32, null), uapi.gpuFilled(3, 4));
+}
+
+test "a display's attach: what the kernel takes, and the same device found again" {
+    var a: uapi.GpuAttach = std.mem.zeroes(uapi.GpuAttach);
+    // No outputs, or more than the most, is no display.
+    try expect(!uapi.gpuAttachValid(&a));
+    a.outputs = uapi.GPU_MAX_OUTPUTS + 1;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.outputs = 2;
+    a.features = uapi.GPU_F_EDID;
+    try expect(uapi.gpuAttachValid(&a));
+    // A feature it does not know, or one of the 3D side without it.
+    a.features = 1 << 20;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.features = uapi.GPU_F_EDID | uapi.GPU_F_BLOB;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.features = uapi.GPU_F_EDID;
+    a.n_capsets = 1;
+    a.capsets[0] = .{ .id = 2, .max_version = 2, .max_size = 1024 };
+    try expect(!uapi.gpuAttachValid(&a));
+    // With it: capability sets, each of a size the data page holds.
+    a.features = uapi.GPU_F_EDID | uapi.GPU_F_3D | uapi.GPU_F_BLOB | uapi.GPU_F_CONTEXT_INIT;
+    try expect(uapi.gpuAttachValid(&a));
+    a.capsets[0].max_size = uapi.GPU_MAX_CAPSET_SIZE + 1;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.capsets[0].max_size = 0;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.capsets[0].max_size = 1024;
+    a.n_capsets = uapi.GPU_MAX_CAPSETS + 1;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.n_capsets = 1;
+    // The next driver's attach says the same device, or is refused.
+    var b = a;
+    b.size = 123; // the kernel's answer, not what the device is
+    try expect(uapi.gpuSameDevice(&a, &b));
+    b.outputs = 1;
+    try expect(!uapi.gpuSameDevice(&a, &b));
+    b = a;
+    b.features &= ~uapi.GPU_F_BLOB;
+    try expect(!uapi.gpuSameDevice(&a, &b));
+    b = a;
+    b.capsets[0].max_version = 1;
+    try expect(!uapi.gpuSameDevice(&a, &b));
 }

@@ -18,7 +18,9 @@
 /// (`input_register`, `input_report`). 4: the clock (`clock_ns`), for a
 /// driver that waits on its device within a deadline. 5: disks
 /// (`block_register`, `block_complete`, `block_ready`, `block_counters`).
-pub const VERSION: u32 = 5;
+/// 6: displays (`gpu_register`, `gpu_complete`, `gpu_outputs`, `gpu_data`,
+/// `gpu_counters`).
+pub const VERSION: u32 = 6;
 
 /// A PCI device the PCI core found: its bus address and its IDs.
 pub const Device = extern struct {
@@ -181,6 +183,28 @@ pub const Api = extern struct {
     /// tests and benchmarks and never relies on: null when it has no such
     /// place.
     block_counters: *const fn (disk: ?*anyopaque) callconv(.c) ?*BlockCounters,
+
+    /// A display: what it is (`desc`), and the driver's function that is
+    /// handed each request (`GpuRequest`) and says whether it took it
+    /// (false: no room now; it is handed again later). The display's
+    /// handle, or null when none could be made (or the display the kernel
+    /// has is another). Only a driver that runs as a process has displays.
+    gpu_register: *const fn (
+        desc: *const GpuDescription,
+        submit: *const fn (req: *const GpuRequest) callconv(.c) bool,
+    ) callconv(.c) ?*anyopaque,
+    /// A request of the display whose handle came from `gpu_register`
+    /// ended, by its tag: with 0 or an error (`pcidev_uapi.zig`'s
+    /// `GPU_REFUSED` and those after it), and its answer (`value`).
+    gpu_complete: *const fn (gpu: ?*anyopaque, tag: u32, status: u32, value: u64) callconv(.c) void,
+    /// What the display's outputs are now (`announce` set for a change the
+    /// device told of, which programs are told of in turn).
+    gpu_outputs: *const fn (gpu: ?*anyopaque, outputs: *const GpuOutputs) callconv(.c) void,
+    /// Where the data of a capability set asked for is written: 4096 bytes.
+    gpu_data: *const fn (gpu: ?*anyopaque) callconv(.c) ?[*]u8,
+    /// Where the display keeps its driver's counters (`GpuCounters`), which
+    /// the kernel reads for its tests and never relies on.
+    gpu_counters: *const fn (gpu: ?*anyopaque) callconv(.c) ?*GpuCounters,
 };
 
 /// What a disk's driver did, counted from its start, kept where the
@@ -420,4 +444,107 @@ pub const BlockRequest = extern struct {
     bytes: u32,
     lba: u64,
     iova: u64,
+};
+
+/// What a display is, as its driver tells it (`gpu_register`).
+pub const GpuDescription = extern struct {
+    /// Its outputs, 1 to 16.
+    outputs: u32,
+    /// What it does: EDIDs (1), a 3D side (2), contexts of a chosen
+    /// capability set (4), blob resources (8).
+    features: u32,
+    /// Its capability sets, `n_capsets` of them.
+    n_capsets: u32,
+    _pad: u32 = 0,
+    capsets: [8]GpuCapset = @splat(.{}),
+};
+
+pub const GpuCapset = extern struct { id: u32 = 0, max_version: u32 = 0, max_size: u32 = 0, _pad: u32 = 0 };
+
+/// What each output of a display is now (`gpu_outputs`): whether the
+/// host shows it, the size it gives it, and its EDID's bytes.
+pub const GpuOutputs = extern struct {
+    announce: u32 = 0,
+    n: u32 = 0,
+    outputs: [16]GpuOutput = @splat(.{}),
+};
+
+pub const GpuOutput = extern struct {
+    enabled: u32 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    edid_len: u32 = 0,
+    edid: [1024]u8 = @splat(0),
+};
+
+/// A request handed to a display's driver (`pcidev_uapi.zig`'s `GPU_*`
+/// say what each asks and which fields it uses), ended with
+/// `gpu_complete` and its `tag`. Memory it names is at the bus addresses
+/// `iova` to `iova + bytes`, one run.
+pub const GpuRequest = extern struct {
+    tag: u32 = 0,
+    op: u32 = 0,
+    resource: u32 = 0,
+    ctx: u32 = 0,
+    flags: u32 = 0,
+    head: u32 = 0,
+    ring: u32 = 0,
+    format: u32 = 0,
+    /// A rectangle (`x`, `y`, `w`, `h`), or a box with `z` and `d`.
+    x: u32 = 0,
+    y: u32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+    z: u32 = 0,
+    d: u32 = 0,
+    /// A 3D resource's: Gallium's terms.
+    target: u32 = 0,
+    bind: u32 = 0,
+    depth: u32 = 0,
+    array_size: u32 = 0,
+    last_level: u32 = 0,
+    nr_samples: u32 = 0,
+    res_flags: u32 = 0,
+    /// A 3D transfer's.
+    level: u32 = 0,
+    stride: u32 = 0,
+    layer_stride: u32 = 0,
+    /// A capability set asked for.
+    capset: u32 = 0,
+    version: u32 = 0,
+    /// A blob's.
+    blob_mem: u32 = 0,
+    blob_flags: u32 = 0,
+    offset: u64 = 0,
+    iova: u64 = 0,
+    bytes: u64 = 0,
+    blob_id: u64 = 0,
+    size: u64 = 0,
+    /// The answer, where one has one (a mapped blob's `map_info`).
+    value: u64 = 0,
+    /// A context's name, for the host's logs: `name_len` bytes.
+    name_len: u32 = 0,
+    _pad: u32 = 0,
+    name: [64]u8 = @splat(0),
+};
+
+/// What a display's driver did, counted from its start, kept where the
+/// kernel can read it (`gpu_counters`), for the tests and never relied on.
+pub const GpuCounters = extern struct {
+    /// Commands sent to the device, those it refused, and the most in
+    /// flight at once.
+    commands: u64 = 0,
+    refused: u64 = 0,
+    peak_in_flight: u64 = 0,
+    /// Command streams sent with a fence, and the fences answered.
+    submitted: u64 = 0,
+    fences: u64 = 0,
+    /// Changes of the outputs the device told of.
+    config_changes: u64 = 0,
+    /// Answers taken in, and the queue's interrupts (fewer: the driver
+    /// takes answers as it looks too).
+    answers: u64 = 0,
+    interrupts: u64 = 0,
+    /// Times the device was told of the queue again, a command unanswered.
+    renotified: u64 = 0,
 };

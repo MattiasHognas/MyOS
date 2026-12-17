@@ -470,10 +470,21 @@ Every other number returns `ENOSYS`.
   disk, `EBUSY` when it has a driver), `BLOCK_KICK` (the ends put in
   taken in and their requests ended; `EINVAL` when one has a tag of no
   request the driver has, or a status that cannot be, or the counter
-  cannot be) and `BLOCK_READY` (the driver serves requests);
+  cannot be) and `BLOCK_READY` (the driver serves requests); and for a
+  display the kernel made for its device (`pcgpu.zig`): `GPU_ATTACH`
+  (what the display is, `GpuAttach`: its outputs, up to 16, what it
+  does and its capability sets, up to 8 of up to 4 KiB; `EINVAL` for
+  one that cannot be, or one that is not the display the first attach
+  said; the shared memory made, `mmap` at `GPU_OFFSET`; `ENODEV` for a
+  device with no display, `EBUSY` when it has a driver), `GPU_KICK`
+  (the ends put in taken in and their requests ended; `EINVAL` when one
+  has a tag of no request the driver has, or a status that cannot be,
+  or the counter cannot be) and `GPU_OUTPUTS` (what the outputs are,
+  `driver.GpuOutputs`, each with its size and EDID; `EINVAL` for
+  another number of outputs than the attach said);
   `ENOTTY` for any other. `read` of 8 bytes: how many interrupts came
   since the last read (of 16 or more, each entry's count apart), waiting while none has and, for a card's
-  driver, no frame to send was put in an emptied ring (for a disk's, no request) (`EAGAIN` with
+  driver, no frame to send was put in an emptied ring (for a disk's or a display's, no request) (`EAGAIN` with
   `O_NONBLOCK`; `EINVAL` for less than 8 bytes or before `IRQ_ENABLE`);
   `poll` and `epoll` say readable while one waits; `write` is
   `EINVAL`. When the descriptor and every mapping of the registers are
@@ -638,7 +649,11 @@ Every other number returns `ENOSYS`.
   when the region has no room; `mmap` of a blob of the host's that is
   not mappable is `EINVAL`). Each file has a context of its own on the
   host, which can name only the buffers the file has handles on; a
-  buffer of another file is not mapped (`EACCES`). Without a 3D side `GETPARAM` says
+  buffer of another file is not mapped (`EACCES`). The device's driver is a
+  process: when it ends and the next starts, what the host's renderer
+  held is lost, and a file whose context was made before gets
+  `ECANCELED` from every `virtgpu` call that needs it until it is
+  closed (Linux has no such case: its driver is in the kernel). Without a 3D side `GETPARAM` says
   so and the rest is `ENOSYS`; on the firmware's screen they are
   `EINVAL`.
   The card's render node (`/dev/dri/renderD128`, 226:128, mode 0600,

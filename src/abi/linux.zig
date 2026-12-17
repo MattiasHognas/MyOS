@@ -645,6 +645,8 @@ pub const E = enum(u16) {
     ALREADY = 114,
     /// The connection is being made (`connect` without waiting).
     INPROGRESS = 115,
+    /// What the call worked on is gone (a GPU context its device lost).
+    CANCELED = 125,
 };
 
 /// Largest error number a syscall result can encode, as on Linux: results

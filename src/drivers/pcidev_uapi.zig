@@ -26,6 +26,9 @@
 //! - `ioctl(BLOCK_ATTACH)`, `ioctl(BLOCK_KICK)`, `ioctl(BLOCK_READY)`: for a
 //!   disk, the kernel's block device on the other side of memory the two
 //!   share (below, "A disk");
+//! - `ioctl(GPU_ATTACH)`, `ioctl(GPU_KICK)`, `ioctl(GPU_OUTPUTS)`: for a
+//!   display, DRM's card on the other side of memory the two share (below,
+//!   "A display");
 //! - `ioctl(BUS_MASTER)`: the device may answer to memory and do DMA;
 //! - `ioctl(CONFIG_READ)`: a word of its configuration space;
 //! - `ioctl(FAULTS)`: the IOMMU's faults for it since it was claimed;
@@ -541,5 +544,191 @@ pub fn blockGeometryValid(a: *const BlockAttach) bool {
 pub fn blockSameDisk(a: *const BlockAttach, b: *const BlockAttach) bool {
     if (a.block_size != b.block_size or a.blocks != b.blocks or a.max_blocks != b.max_blocks) return false;
     for (a.model, b.model) |x, y| if (x != y) return false;
+    return true;
+}
+
+// A display whose driver is the process.
+//
+// The display is the kernel's: DRM's card (`kernel/drm/drm.zig`) on the
+// other side of `kernel/pcgpu.zig`, made for the device at its driver's
+// first attach, `GPU_ATTACH`, whose argument says what the device has
+// (`GpuAttach`: its outputs, its features, its capability sets). A later
+// attach, by the driver started again, must say the same, or it is
+// refused (`EINVAL`). The attach makes memory the two share, `mmap` at
+// `GPU_OFFSET` (`GPU_SIZE` bytes):
+//
+// - a header (`GpuHeader`, the first page): four counters, the two rings
+//   and the driver's counters;
+// - `GPU_SLOTS` requests (`driver.GpuRequest`, `GPU_REQUEST` bytes each),
+//   in the pages after it: what the kernel asks, each in a slot of its
+//   own until it ends, and what the driver answers (its `value`);
+// - a page of data (`gpuData`): a capability set's bytes, written by the
+//   driver for the one request that asks for them.
+//
+// The submission ring holds the tags of requests the kernel put in their
+// slots, the completion ring each one's tag and status, as a disk's: one
+// producer and one consumer each, counters free-running. A request's
+// memory is in the device's domain at the bus addresses it names (`iova`,
+// `bytes` from there, one run): a resource's pages for as long as it is,
+// a command stream's for as long as its request is the driver's.
+//
+// The events: the kernel tells the driver of requests by ending its
+// `read` when it put one into a ring the driver had emptied; the driver
+// tells the kernel of ends with `GPU_KICK`, once for as many as it put
+// in, and of its outputs (when it starts, and when the host changes
+// them) with `GPU_OUTPUTS`, whose argument points to a
+// `driver.GpuOutputs` in the process. A request in its slot is a
+// `driver.GpuRequest`.
+
+/// The `mmap` offset of the shared memory.
+pub const GPU_OFFSET: u64 = 12 << REGION_SHIFT;
+/// Requests the kernel may have at once, and the entries of each ring.
+pub const GPU_SLOTS: u32 = 256;
+/// The bytes of a request's slot.
+pub const GPU_REQUEST: u64 = 256;
+/// The shared memory's size: the header's page, the slots, the data page.
+pub const GPU_SIZE: u64 = 4096 + GPU_SLOTS * GPU_REQUEST + 4096;
+
+/// Where the request of slot `i` is in the shared memory.
+pub fn gpuSlot(i: u32) u64 {
+    return 4096 + @as(u64, i % GPU_SLOTS) * GPU_REQUEST;
+}
+
+/// Where the page of data is in the shared memory.
+pub fn gpuData() u64 {
+    return 4096 + GPU_SLOTS * GPU_REQUEST;
+}
+
+/// A request's end in the completion ring.
+pub const GpuCqe = extern struct {
+    tag: u32,
+    status: u32,
+};
+
+/// The first page of the shared memory. Each counter has a cache line of
+/// its own.
+pub const GpuHeader = extern struct {
+    /// Requests the kernel has put in (the kernel's).
+    sq_head: u32 align(64),
+    /// Requests the driver has taken (the driver's).
+    sq_tail: u32 align(64),
+    /// Ends the driver has put in (the driver's).
+    cq_head: u32 align(64),
+    /// Ends the kernel has taken in (the kernel's).
+    cq_tail: u32 align(64),
+    sq: [GPU_SLOTS]u32 align(64),
+    cq: [GPU_SLOTS]GpuCqe align(64),
+    /// The driver's own counters (`driver.GpuCounters`), written by it
+    /// only: for the tests, never relied on.
+    counters: [GPU_COUNTERS]u64 align(64),
+};
+
+pub const GPU_COUNTERS = 32;
+
+comptime {
+    if (@sizeOf(GpuHeader) > 4096) @compileError("the display's header is one page");
+}
+
+/// `GPU_ATTACH`: what the device has, in; the shared memory's size and
+/// `mmap` offset, out.
+pub const GpuAttach = extern struct {
+    /// Its outputs, 1 to `GPU_MAX_OUTPUTS`.
+    outputs: u32,
+    /// What it does (`GPU_F_*`).
+    features: u32,
+    /// Its capability sets, `n_capsets` of them.
+    n_capsets: u32,
+    _pad: u32 = 0,
+    capsets: [GPU_MAX_CAPSETS]GpuCapset = @splat(.{}),
+    size: u64 = 0,
+    offset: u64 = 0,
+};
+
+pub const GpuCapset = extern struct { id: u32 = 0, max_version: u32 = 0, max_size: u32 = 0, _pad: u32 = 0 };
+
+pub const GPU_MAX_OUTPUTS = 16;
+pub const GPU_MAX_CAPSETS = 8;
+/// The largest capability set's data: what the page of data holds.
+pub const GPU_MAX_CAPSET_SIZE = 4096;
+
+/// What a device does: EDIDs for its outputs, a 3D side, contexts of a
+/// chosen capability set, blob resources.
+pub const GPU_F_EDID: u32 = 1;
+pub const GPU_F_3D: u32 = 2;
+pub const GPU_F_CONTEXT_INIT: u32 = 4;
+pub const GPU_F_BLOB: u32 = 8;
+
+pub const GPU_ATTACH = ioc(R | W, 16, @sizeOf(GpuAttach));
+pub const GPU_KICK = ioc(0, 17, 0);
+/// (Its argument is a pointer to a `driver.GpuOutputs`, larger than an
+/// `ioctl` number says a size.)
+pub const GPU_OUTPUTS = ioc(W, 18, 0);
+
+/// What a request asks (`driver.GpuRequest.op`).
+pub const GPU_CREATE_2D: u32 = 1;
+pub const GPU_CREATE_3D: u32 = 2;
+pub const GPU_CREATE_BLOB: u32 = 3;
+/// A resource gone; with `GPU_FLAG_DETACH` its memory detached first.
+pub const GPU_DESTROY: u32 = 4;
+pub const GPU_SCANOUT: u32 = 5;
+pub const GPU_TRANSFER_2D: u32 = 6;
+pub const GPU_FLUSH: u32 = 7;
+pub const GPU_CTX_CREATE: u32 = 8;
+pub const GPU_CTX_DESTROY: u32 = 9;
+pub const GPU_CTX_ATTACH: u32 = 10;
+pub const GPU_CTX_DETACH: u32 = 11;
+/// A box between a resource's memory and the host's; with
+/// `GPU_FLAG_TO_HOST` to the host.
+pub const GPU_TRANSFER_3D: u32 = 12;
+/// A command stream, ended when the host has done what it asks; with
+/// `GPU_FLAG_RING` on the context's ring `ring`.
+pub const GPU_SUBMIT: u32 = 13;
+/// A capability set's data, into the page of data.
+pub const GPU_GET_CAPSET: u32 = 14;
+/// A blob's memory of the host's shown at `offset` of the host-visible
+/// region: its `map_info` in `value`.
+pub const GPU_MAP_BLOB: u32 = 15;
+/// A mapped blob unmapped and gone.
+pub const GPU_UNMAP_BLOB: u32 = 16;
+pub const GPU_OP_LAST: u32 = 16;
+
+pub const GPU_FLAG_DETACH: u32 = 1;
+pub const GPU_FLAG_TO_HOST: u32 = 2;
+pub const GPU_FLAG_RING: u32 = 4;
+
+/// How a request ended (`GpuCqe.status`).
+pub const GPU_OK: u32 = 0;
+/// The device refused it.
+pub const GPU_REFUSED: u32 = 1;
+/// The device did not answer, or is given up on.
+pub const GPU_NO_DEVICE: u32 = 2;
+/// A request the driver does not know.
+pub const GPU_UNKNOWN: u32 = 3;
+
+/// How many entries a ring's consumer may take, its producer's counter
+/// being `head` and its own `tail`: null when the two cannot be.
+pub fn gpuFilled(head: u32, tail: u32) ?u32 {
+    const n = head -% tail;
+    return if (n > GPU_SLOTS) null else n;
+}
+
+/// Whether two attaches say the same device: a driver started again
+/// finds the display the kernel has.
+pub fn gpuSameDevice(a: *const GpuAttach, b: *const GpuAttach) bool {
+    if (a.outputs != b.outputs or a.features != b.features or a.n_capsets != b.n_capsets) return false;
+    for (a.capsets[0..@min(a.n_capsets, GPU_MAX_CAPSETS)], b.capsets[0..@min(b.n_capsets, GPU_MAX_CAPSETS)]) |x, y| {
+        if (x.id != y.id or x.max_version != y.max_version or x.max_size != y.max_size) return false;
+    }
+    return true;
+}
+
+/// Whether what an attach says is one the kernel takes.
+pub fn gpuAttachValid(a: *const GpuAttach) bool {
+    if (a.outputs == 0 or a.outputs > GPU_MAX_OUTPUTS or a.n_capsets > GPU_MAX_CAPSETS) return false;
+    if (a.features & ~(GPU_F_EDID | GPU_F_3D | GPU_F_CONTEXT_INIT | GPU_F_BLOB) != 0) return false;
+    if (a.features & GPU_F_3D == 0 and (a.features & (GPU_F_CONTEXT_INIT | GPU_F_BLOB) != 0 or a.n_capsets != 0)) return false;
+    for (a.capsets[0..a.n_capsets]) |c| {
+        if (c.max_size == 0 or c.max_size > GPU_MAX_CAPSET_SIZE) return false;
+    }
     return true;
 }

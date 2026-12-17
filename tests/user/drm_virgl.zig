@@ -20,6 +20,10 @@
 //! of its own that names that resource leaves it as it was, while the
 //! same commands on a resource of its own do what they say.
 //!
+//! And that a file's context is lost with the device's driver, a
+//! process: its calls `ECANCELED` once the next has started, and a file
+//! opened after drawn by the next.
+//!
 //! Exits with 0, or with the number of the first failing check (from
 //! 100 for the other process's).
 
@@ -34,6 +38,10 @@ const abi = lib.abi;
 const Sys = lib.Sys;
 const uapi = @import("drm_uapi");
 const V = uapi.VIRTGPU;
+
+/// The test kernel's call (`tests/kernel/drm_cases.zig`): 12 has the
+/// display's driver killed, and says 1 once the next has attached.
+const SYS_SCREEN = abi.Sys.PRIVATE_BASE + 0x120;
 
 fn expect(ok: bool, check: u64) void {
     if (!ok) _ = lib.syscall(Sys.exit_group, check, 0, 0);
@@ -275,6 +283,25 @@ pub fn main() noreturn {
     // Its handle closed, the resource goes (the test kernel counts them).
     expect(ioctl(fd, uapi.IOCTL.GEM_CLOSE, &uapi.GemClose{ .handle = a.handle }) == 0, 42);
     expect(move(fd, a.handle, false) == lib.err(.NOENT), 43);
+
+    // The device's driver killed (it is a process, `tests/kernel/drm_cases.zig`
+    // asks the next to start): what the host's renderer held for this
+    // file is lost with it, and the file's calls that need its context
+    // are `ECANCELED` until it is closed; a file opened after gets a new
+    // context, drawn by the next driver.
+    const b = create(fd, 160);
+    expect(lib.syscall6(SYS_SCREEN, 12, 0, 0, 0, 0, 0) == 1, 163);
+    expect(clear(fd, b.handle, b.res, 1, RED) == lib.err(.CANCELED), 164);
+    expect(move(fd, b.handle, false) == lib.err(.CANCELED), 165);
+    _ = lib.syscall(Sys.munmap, @intFromPtr(b.pixels), SIZE, 0);
+    _ = lib.close(fd);
+    const again = openRender();
+    expect(!lib.isError(again), 166);
+    const c = create(again, 167);
+    expect(clear(again, c.handle, c.res, 1, RED) == 0, 170);
+    var wait_c: uapi.VirtgpuWait = .{ .handle = c.handle };
+    expect(ioctl(again, V.WAIT, &wait_c) == 0, 171);
+    expect(move(again, c.handle, false) == 0 and all(c.pixels, RED), 172);
     lib.exit(0);
 }
 

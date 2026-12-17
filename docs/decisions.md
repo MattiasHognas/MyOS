@@ -2372,6 +2372,57 @@ task](todo.md)).
   pause** (50 ms), whatever its run's length: it brought its device up,
   and its end was a kill or a crash.
 
+### The display driver as a process
+
+Decided 2026-12-16 (`kernel/pcgpu.zig`, `drivers/virtio_gpu.zig`,
+`drivers/virtio_gpu_main.zig`; the interface's version 6 with
+`gpu_register`, `gpu_complete`, `gpu_outputs`, `gpu_data` and
+`gpu_counters`). The virtio-gpu driver runs as a process, behind the
+IOMMU, as the network, input and disk drivers do; nothing of virtio-gpu
+is left in ring 0.
+
+- **The kernel keeps what DRM depends on.** DRM's objects and uAPI
+  stay in the kernel, and so do the resource numbers (a driver started
+  again cannot hand out a number already in use), the mapping of each
+  resource's pages (one run of bus addresses, so the backing is one
+  entry), the copy of each command stream into a pool of the kernel's
+  own (the driver never sees the program's pages), the places of the
+  host-visible region (no place is given twice, whatever the driver
+  says) and the reading of EDIDs (the driver passes them on as bytes;
+  a bad one would otherwise be a parser's input in two places).
+- **The driver keeps the device:** its queue, its commands and its
+  answers, its interrupts, and what the outputs are. A request is one
+  of 256 slots of 256 bytes in memory the two share, its tag in a ring;
+  the driver turns it into one or two of the device's commands (a
+  resource made and its backing attached, or detached and unreferenced)
+  and ends it with the answer.
+- **One wait a commit, none for a stream.** The scanout and the
+  transfer of a commit are not waited for; the flush is, and the
+  driver ends requests in order, so a commit costs one round trip to
+  the process. A command stream's request ends when the device answers
+  its fence, and that end signals the fence.
+- **The firmware's framebuffer and the console stay in ring 0.** A
+  panic must be able to draw without any process, so the display
+  whose BAR holds the firmware's framebuffer is never handed out; on
+  QEMU that is the VGA beside the virtio-gpu.
+- **A driver that ends:** its requests end with an error and their
+  fences are signalled, so nothing waits on a dead process. Requests
+  wait up to 5 s for the next driver, and a driver that holds one
+  longer than 10 s is killed. At the next attach the kernel first makes
+  the display again (each 2D resource with its number on its pages,
+  then each output's scanout, picture and flush), so a compositor's
+  outputs come back without it knowing. What the host's renderer held
+  cannot be made again (the streams that made it are the programs',
+  and are not kept): contexts, 3D resources and blobs are lost, and a
+  file whose context was made before gets `ECANCELED` from its 3D calls
+  until it closes (Linux has no such case to follow). A place of the
+  host-visible region a mapping still holds stays held until the
+  mapping goes.
+- **Left open for real GPUs.** The requests are the device's commands
+  in kind, not in format: a driver for another GPU gives the same
+  `driver.GpuRequest`s its own meaning, and the kernel side stays the
+  same. Only one display a machine is made for now.
+
 ### The kernel starts the driver programs and starts them again
 
 Decided 2026-12-15 (`kernel/driver_programs.zig`). A driver program is

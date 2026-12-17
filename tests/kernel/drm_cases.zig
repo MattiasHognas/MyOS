@@ -11,6 +11,7 @@ const cpu = kernel_root.arch.x86_64.cpu;
 const arch_syscall = kernel_root.arch.x86_64.syscall;
 const abi = kernel_root.abi;
 const helpers = @import("helpers.zig");
+const pcgpu = kernel_root.kernel.pcgpu;
 
 const SYS_SCREEN = abi.Sys.PRIVATE_BASE + 0x120;
 var before: ?arch_syscall.Handler = null;
@@ -56,6 +57,9 @@ fn screenHook(f: *arch_syscall.Frame) void {
         10 => @atomicLoad(u64, &drm.hotplugs, .acquire),
         // 11 how many buffers' memories that were `dma-buf`s are left.
         11 => kernel_root.kernel.memfd.dmabufsLive(),
+        // 12 the display's driver killed, and 1 once the next has
+        // attached and made the display again (0 if none did in 5 s).
+        12 => @intFromBool(restartDisplay()),
         7 => {
             kernel_root.firmware.power.hold_before_exit = true;
             kernel_root.kernel.debug.panic.panicFmt("forced while DRM shows a picture: {d} DRM files open", .{drm.counts().files});
@@ -86,6 +90,20 @@ fn screenHash() u64 {
         h *%= 0x100000001b3;
     }
     return h;
+}
+
+/// The display's driver killed (`driver_programs.killDisplayDriver`),
+/// and whether the next attached and made the display again in 5 s.
+fn restartDisplay() bool {
+    const g = pcgpu.get() orelse return false;
+    const before_attaches = pcgpu.attaches(g);
+    if (kernel_root.kernel.driver_programs.killDisplayDriver() == 0) return false;
+    var tries: usize = 0;
+    while (tries < 500) : (tries += 1) {
+        if (pcgpu.attaches(g) != before_attaches and pcgpu.isServing(g)) return true;
+        kernel_root.kernel.timer.sleepMs(10);
+    }
+    return false;
 }
 
 const PANIC_TEXT = "KERNEL PANIC";
@@ -160,10 +178,12 @@ pub fn leftBehind() u32 {
 /// Skipped on a machine without one. 0, or the number of the first
 /// check that failed (100 and on: the program's).
 pub fn virtioGpu() u32 {
-    if (!kernel_root.drivers.virtio_gpu.isPresent()) {
+    const g = pcgpu.get() orelse {
         kernel_root.print("  skipped: no virtio-gpu\n", .{});
         return 0;
-    }
+    };
+    // Its driver, a process, has made it DRM's card with its outputs.
+    if (!kernel_root.kernel.driver_programs.waitDisplay(5000)) return 8;
     setScreenCall(true);
     defer setScreenCall(false);
     const code = helpers.runProgram("/test/drm_virtio") orelse return 1;
@@ -175,11 +195,14 @@ pub fn virtioGpu() u32 {
     for (0..2) |h| {
         if (drm.outputSize(@intCast(h)) != 0) return 3;
     }
-    if (kernel_root.drivers.virtio_gpu.errors != 0) return 4;
+    if (g.stats.errors != 0) return 4;
     // Each of its dumb buffers was a resource of the device's, and none
     // is left.
-    if (kernel_root.drivers.virtio_gpu.resources != 0) return 5;
-    if (kernel_root.drivers.virtio_gpu.resources_made < 6) return 6;
+    if (g.stats.resources != 0) return 5;
+    if (g.stats.resources_made < 6) return 6;
+    // Its driver was killed while it showed pictures, and the next made
+    // them again.
+    if (g.stats.attaches < 2 or g.stats.remade == 0) return 7;
     return 0;
 }
 
@@ -188,11 +211,15 @@ pub fn virtioGpu() u32 {
 /// device having refused no command, and no resource, buffer or file
 /// left once it has gone.
 pub fn virgl() u32 {
-    const gpu = kernel_root.drivers.virtio_gpu;
-    if (!gpu.isPresent() or !gpu.has3d()) {
+    const gpu = pcgpu.get() orelse null;
+    if (gpu != null and !kernel_root.kernel.driver_programs.waitDisplay(5000)) return 10;
+    if (gpu == null or !gpu.?.has_3d) {
         kernel_root.print("  skipped: no virtio-gpu with a 3D side\n", .{});
         return 0;
     }
+    const s = &gpu.?.stats;
+    setScreenCall(true);
+    defer setScreenCall(false);
     const code = helpers.runProgram("/test/drm_virgl") orelse return 1;
     if (code != 0) return @intCast(100 + code);
     const c = drm.counts();
@@ -200,15 +227,17 @@ pub fn virgl() u32 {
     // A mapped blob is unmapped by the driver's thread once nothing holds
     // it: a moment after the program has gone.
     var tries: usize = 0;
-    while (@atomicLoad(u64, &gpu.mapped, .acquire) != 0 and tries < 200) : (tries += 1) kernel_root.kernel.timer.sleepMs(10);
-    if (gpu.mapped != 0) return 8;
-    if (gpu.hasHostVisible() and gpu.unmapped == 0) return 9;
-    if (gpu.errors != 0) return 3;
-    if (gpu.resources != 0) return 4;
-    if (gpu.contexts != 0) return 5;
+    while (@atomicLoad(u64, &s.mapped, .acquire) != 0 and tries < 200) : (tries += 1) kernel_root.kernel.timer.sleepMs(10);
+    if (s.mapped != 0) return 8;
+    if (gpu.?.host_visible and s.unmapped == 0) return 9;
+    if (s.errors != 0) return 3;
+    if (s.resources != 0) return 4;
+    if (s.contexts != 0) return 5;
     // Every stream went with a fence, and every fence is gone with the
     // files and buffers that held it.
-    if (gpu.submitted == 0) return 6;
+    if (s.submitted == 0) return 6;
+    // Its driver was killed and the next served it.
+    if (s.attaches < 2) return 11;
     if (kernel_root.kernel.sync_file.live.load(.acquire) != 0) return 7;
     return 0;
 }

@@ -827,6 +827,43 @@ disk's driver to attach before it looks for the system's image on them,
 then goes on without the ones that did not, with a log line
 ([why](decisions.md#the-nvme-driver-as-a-process)).
 
+A virtio-gpu is DRM's card (`src/kernel/pcgpu.zig`), made for its
+device by whoever starts its driver
+(`src/drivers/virtio_gpu.zig`, `/usr/lib/myos/drivers/virtio_gpu`,
+behind the IOMMU: QEMU's `iommu_platform=on`) and made the card at
+the driver's first attach, with what the driver says the display is
+(outputs, features, capability sets). What the card needs to stay
+right is the kernel's: the resource numbers, the pages of each
+resource mapped as one run of bus addresses, command streams copied
+into a pool of 2 MiB of the kernel's own (mapped once in each
+driver's domain) and the device's until their fence is answered, the
+places of the host-visible region, and the EDIDs, which the driver
+hands over as bytes and the kernel checks and makes modes of. The
+driver turns each request (`driver.GpuRequest`, 256 bytes, in one of
+256 slots the two share; a ring of tags each way, as a disk's) into
+the device's commands and ends it with the device's answer. A commit
+is sent whole and waited for once, at its flush; a command stream is
+not waited for, its fence signalled when its request ends. The
+firmware's framebuffer and the console stay in the kernel, and a
+display whose BAR holds that framebuffer is not handed out. When the
+driver ends, its requests end with an error and their fences are
+signalled; requests wait up to 5 s for the next, and a driver that
+holds a request longer than 10 s is killed. At the next attach the
+kernel first makes the display again: each 2D resource with its number
+on its pages, then each output's scanout and picture. Contexts of the
+host's renderer, 3D resources and blobs are lost with the driver, and
+a file whose context was made before gets `ECANCELED` until it closes
+([why](decisions.md#the-display-driver-as-a-process)).
+
+With the display out, no device driver that reaches memory by DMA is
+left in ring 0. What stays there, and why: the serial port, for the
+kernel's own messages even when nothing else works; the timers and
+the interrupt controllers, which the scheduler and every driver's
+interrupts rest on; PCI's enumeration, which finds the devices that
+are handed out; the PS/2 controller, the kernel console's keyboard
+([why](decisions.md#the-ps2-keyboard-and-mouse-stay-in-the-kernel));
+and the firmware's framebuffer the console draws on.
+
 **Device nodes.** A device is reached through a node of the tree, as on
 Linux: a name with a type (character or block) and a device number
 (Linux's major and minor, `src/kernel/devices.zig`). A filesystem keeps a
@@ -899,7 +936,8 @@ buffers, framebuffers, atomic commits, and PRIME, by which a dumb
 buffer leaves as a `dma-buf` and comes back as a handle in another
 file of the card. Its driver is the firmware's framebuffer, as
 `simpledrm`, or, where the machine has one, virtio-gpu's 2D side
-(`src/drivers/virtio_gpu.zig`) as Linux's `virtio_gpu`: an output (a
+(`src/kernel/pcgpu.zig`, its driver a process, below) as Linux's
+`virtio_gpu`: an output (a
 plane, a CRTC, an encoder and a `Virtual` connector) for each the
 device has, any size from 32 to 8192, the modes from each output's
 EDID; each dumb buffer is a resource of the device's over its own
