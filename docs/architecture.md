@@ -388,8 +388,10 @@ alone), every 10 ms again for a program with CPU-time timers or
 `RLIMIT_CPU`, and not at all while it idles (CPU 0's timer comes once a
 second then). A program's sleep or wait with a timeout ends at its time
 and its timer slack after it (50 µs, as Linux's). The
-clock is the TSC where it is invariant, else the HPET; a vDSO lets
-programs read it without a system call. CPU time: a thread's run time
+clock is the TSC where Linux would make it so (invariant, or one
+package, or Intel's), watched against the HPET where Linux watches
+it, else kvmclock under KVM or the HPET; a vDSO lets programs read the
+TSC without a system call. CPU time: a thread's run time
 is exact, added at each switch and read to the moment; how it divides
 into user and system time is sampled by the timer interrupt (what it
 interrupted gets the time since the last sample), as Linux's default

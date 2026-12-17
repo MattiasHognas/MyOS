@@ -219,7 +219,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.sysinfo, 8, 0, 0) == lib.err(.FAULT), 108);
 
     // The vDSO's clock, as glibc and Go call it, against the system call.
-    const vdso_clock = vdsoSymbol(vdso_base, "__vdso_clock_gettime") orelse lib.exit(162);
+    const vdso_clock = lib.vdsoSymbol(vdso_base, "__vdso_clock_gettime") orelse lib.exit(162);
     const clock_fn: *const fn (i32, *abi.TimeSpec) callconv(.c) i32 = @ptrFromInt(vdso_clock);
     for ([_]i32{ abi.CLOCK.MONOTONIC, abi.CLOCK.REALTIME, abi.CLOCK.BOOTTIME, abi.CLOCK.MONOTONIC_COARSE }) |clk| {
         var t0: abi.TimeSpec = undefined;
@@ -260,7 +260,7 @@ pub fn main() noreturn {
         expect(!lib.isError(mask_len), 171);
         var ncpu: u32 = 0;
         for (cpus[0..@intCast(mask_len)]) |byte| ncpu += @popCount(byte);
-        const vdso_getcpu = vdsoSymbol(vdso_base, "__vdso_getcpu") orelse lib.exit(172);
+        const vdso_getcpu = lib.vdsoSymbol(vdso_base, "__vdso_getcpu") orelse lib.exit(172);
         const getcpu_fn: *const fn (?*u32, ?*u32, ?*anyopaque) callconv(.c) i32 = @ptrFromInt(vdso_getcpu);
         var agreed = false;
         for (0..100) |_| {
@@ -356,45 +356,4 @@ pub fn main() noreturn {
 
     _ = lib.syscall(Sys.exit_group, 0, 0, 0);
     lib.exit(99); // exit_group returned
-}
-
-/// The address of `name` among the vDSO's dynamic symbols: through its
-/// program headers to the dynamic section, then the symbol table, whose
-/// size the hash table gives (the way Go's runtime reads it). The ELF
-/// fields are read at their offsets in the 64-bit format.
-fn vdsoSymbol(base: usize, name: []const u8) ?usize {
-    const Phdr = extern struct { p_type: u32, p_flags: u32, p_offset: u64, p_vaddr: u64, p_paddr: u64, p_filesz: u64, p_memsz: u64, p_align: u64 };
-    const Dyn = extern struct { tag: i64, val: u64 };
-    const Sym = extern struct { name: u32, info: u8, other: u8, shndx: u16, value: u64, size: u64 };
-    const phoff = @as(*align(1) const u64, @ptrFromInt(base + 32)).*;
-    const phentsize = @as(*align(1) const u16, @ptrFromInt(base + 54)).*;
-    const phnum = @as(*align(1) const u16, @ptrFromInt(base + 56)).*;
-    var dynamic: ?[*]const Dyn = null;
-    var bias: usize = base;
-    for (0..phnum) |k| {
-        const ph: *const Phdr = @ptrFromInt(base + phoff + k * phentsize);
-        if (ph.p_type == 1) bias = base + ph.p_offset - ph.p_vaddr; // PT_LOAD
-        if (ph.p_type == 2) dynamic = @ptrFromInt(base + ph.p_offset); // PT_DYNAMIC
-    }
-    const dyn = dynamic orelse return null;
-    var symtab: usize = 0;
-    var strtab: usize = 0;
-    var hash: usize = 0;
-    var i: usize = 0;
-    while (dyn[i].tag != 0) : (i += 1) {
-        switch (dyn[i].tag) {
-            6 => symtab = bias + dyn[i].val, // DT_SYMTAB
-            5 => strtab = bias + dyn[i].val, // DT_STRTAB
-            4 => hash = bias + dyn[i].val, // DT_HASH
-            else => {},
-        }
-    }
-    if (symtab == 0 or strtab == 0 or hash == 0) return null;
-    const nchain = @as([*]const u32, @ptrFromInt(hash))[1];
-    const syms: [*]const Sym = @ptrFromInt(symtab);
-    for (0..nchain) |k| {
-        const sym_name: [*:0]const u8 = @ptrFromInt(strtab + syms[k].name);
-        if (std.mem.eql(u8, std.mem.span(sym_name), name)) return bias + syms[k].value;
-    }
-    return null;
 }

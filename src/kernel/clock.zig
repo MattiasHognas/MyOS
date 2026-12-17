@@ -2,15 +2,19 @@
 //!
 //! **Monotonic time** comes from one of three (`Source`):
 //!
-//! - **The TSC**, where the CPU's is invariant (it runs at one rate
-//!   whatever the CPU's speed and sleep states: CPUID 0x80000007, EDX bit
-//!   8), calibrated at boot -- against the HPET where there is one, else
-//!   from the CPUID's leaves 0x15 and 0x16, and where those say nothing
-//!   against the PM timer (`pm_timer.zig`) -- and every CPU's in step with
-//!   the boot CPU's. Reading it is an instruction, and programs read it
-//!   through the vDSO without the kernel. Under KVM only where KVM says it
-//!   keeps the virtual CPUs' TSCs in step (`kvmclock.tscStable`).
-//! - **kvmclock**, under KVM where it does not say so (`kvmclock.zig`):
+//! - **The TSC**, where Linux would make it the clock (`tsc_trust.zig`):
+//!   where the CPU's is invariant (it runs at one rate whatever the CPU's
+//!   speed and sleep states: CPUID 0x80000007, EDX bit 8), and where it
+//!   is not but the CPU is not taken to have TSCs out of step (any
+//!   vendor's on one package, Intel's on any number; QEMU's emulated
+//!   `-cpu max` is such a CPU). Calibrated at boot -- against the HPET
+//!   where there is one, else from the CPUID's leaves 0x15 and 0x16, and
+//!   where those say nothing against the PM timer (`pm_timer.zig`) -- and
+//!   every CPU's in step with the boot CPU's. Reading it is an
+//!   instruction, and programs read it through the vDSO without the
+//!   kernel. Under KVM only where it is invariant and KVM says it keeps
+//!   the virtual CPUs' TSCs in step (`kvmclock.tscStable`).
+//! - **kvmclock**, under KVM otherwise (`kvmclock.zig`):
 //!   the TSC turned into the host's time by what KVM keeps for each
 //!   virtual CPU, kept in order across CPUs by one latest value (as Linux's
 //!   `pvclock_clocksource_read`); programs make the system call, as on
@@ -48,9 +52,16 @@
 //! says it keeps them all the same (its master clock) or not. On bare
 //! metal the TSCs run from one clock from reset, as Linux trusts too.
 //!
-//! What it does not do: watch the TSCs after bring-up (Linux's clocksource
-//! watchdog, against the HPET), for a machine whose TSCs drift apart
-//! later, or follow KVM taking back its word later.
+//! **Watched after bring-up.** A TSC that is the clock without the CPU
+//! saying it is invariant and has `IA32_TSC_ADJUST`, on at most four
+//! packages, is watched against the HPET as Linux's clocksource watchdog
+//! watches it (`tsc_trust.Watch`): every half second on the boot CPU,
+//! the time each gave since the last look compared, and a TSC that parts
+//! from the HPET is left for it (or for kvmclock) for good. The time goes
+//! on from where the TSC's was (`disableTsc`), and programs make the system
+//! call from then on. What it does not watch: the TSCs of the CPUs
+//! against each other after bring-up (Linux's watchdog compares one CPU
+//! with another at each look too), and KVM taking back its word later.
 //!
 //! The conversion is `ns = base_ns + ((tsc - base_tsc) * mult) >> SHIFT`,
 //! with `mult` fixed at calibration: no division when the clock is read.
@@ -65,7 +76,11 @@ const hpet = @import("../drivers/hpet.zig");
 const pm_timer = @import("../drivers/pm_timer.zig");
 const rtc = @import("../drivers/rtc.zig");
 const tsc_sync = @import("tsc_sync.zig");
+const tsc_trust = @import("tsc_trust.zig");
 const kvmclock = @import("../arch/x86_64/kvmclock.zig");
+const acpi = @import("../firmware/acpi.zig");
+const timer = @import("timer.zig");
+const build_options = @import("build_options");
 
 const log = std.log.scoped(.clock);
 
@@ -126,6 +141,35 @@ pub inline fn rdtsc() u64 {
 fn invariantTsc() bool {
     if (cpu.cpuid(0x8000_0000, 0).eax < 0x8000_0007) return false;
     return cpu.cpuid(0x8000_0007, 0).edx & (1 << 8) != 0;
+}
+
+/// What the TSC can be on this machine (`tsc_trust.trust`), from what
+/// the CPU says and the CPUs the firmware lists.
+fn trustHere() tsc_trust.Trust {
+    const v0 = cpu.cpuid(0, 0);
+    const vendor = tsc_trust.vendorOf(v0.ebx, v0.edx, v0.ecx);
+    const l1 = cpu.cpuid(1, 0);
+    const fm = tsc_trust.familyModel(l1.eax);
+    const invariant = invariantTsc();
+    const constant = tsc_trust.constantRate(vendor, fm.family, fm.model, invariant);
+    var levels: [8][2]u32 = undefined;
+    var n: usize = 0;
+    if (v0.eax >= 0x0B and cpu.cpuid(0x0B, 0).ebx != 0) {
+        while (n < levels.len) {
+            const l = cpu.cpuid(0x0B, @intCast(n));
+            levels[n] = .{ l.eax, l.ecx };
+            n += 1;
+            if ((l.ecx >> 8) & 0xff == 0) break;
+        }
+    }
+    const amd_ecx: ?u32 = if (vendor != .intel and cpu.cpuid(0x8000_0000, 0).eax >= 0x8000_0008) cpu.cpuid(0x8000_0008, 0).ecx else null;
+    const shift = tsc_trust.packageShift(levels[0..n], amd_ecx, l1.ebx, l1.edx & (1 << 28) != 0);
+    const package_count = tsc_trust.packages(acpi.cpu_ids[0..acpi.cpu_count], shift);
+    const t = tsc_trust.trust(vendor, constant, invariant, hasTscAdjust(), package_count);
+    log.info("TSC: {s} family {x} model {x}, {d} package(s), {s}constant rate: {s}", .{
+        @tagName(vendor), fm.family, fm.model, package_count, if (constant) "" else "no ", @tagName(t),
+    });
+    return t;
 }
 
 /// The TSC and the HPET read at one moment, as nearly as can be: the HPET
@@ -268,6 +312,7 @@ pub fn init() void {
             // KVM's time, counted from where the clock's is.
             kvm_offset = ref_ns -% kvmclock.timeAt(t1);
         }
+        const trust = trustHere();
         if (invariantTsc() and hz != 0) {
             tsc_hz = hz;
             if (kvm and !kvmclock.tscStable()) {
@@ -275,13 +320,23 @@ pub fn init() void {
                 log.info("TSC: invariant, {d} MHz; KVM does not say the CPUs' TSCs are in step: the monotonic clock is kvmclock", .{hz / 1_000_000});
             } else {
                 source.store(.tsc, .release);
-                log.info("TSC: invariant, {d} MHz, the monotonic clock{s}", .{ hz / 1_000_000, if (kvm) " (KVM keeps the CPUs' TSCs in step)" else "" });
+                watched = trust == .watched and hpet.present;
+                log.info("TSC: invariant, {d} MHz, the monotonic clock{s}{s}", .{
+                    hz / 1_000_000,
+                    if (kvm) " (KVM keeps the CPUs' TSCs in step)" else "",
+                    if (watched) ", watched against the HPET" else "",
+                });
             }
         } else if (kvm) {
             source.store(.kvmclock, .release);
             log.info("TSC: not invariant; the monotonic clock is kvmclock", .{});
+        } else if (hpet.present and hz != 0 and trust != .unsynchronized) {
+            // As Linux: rated above the HPET, and watched against it.
+            source.store(.tsc, .release);
+            watched = true;
+            log.info("TSC: not invariant, {d} MHz; the monotonic clock, watched against the HPET", .{hz / 1_000_000});
         } else if (hpet.present) {
-            log.info("TSC: not invariant; the monotonic clock is the HPET", .{});
+            log.info("TSC: not invariant{s}; the monotonic clock is the HPET", .{if (trust == .unsynchronized) " and taken to be out of step between packages" else ""});
         } else if (hz != 0) {
             // No HPET and the TSC not invariant: the TSC is the clock,
             // which may drift -- the machine has nothing better.
@@ -307,8 +362,29 @@ pub fn nanos() u64 {
     return switch (source.load(.acquire)) {
         .tsc => tscNanos(),
         .kvmclock => kvmNanos(),
-        .hpet => hpet.nanos(),
+        .hpet => hpetNanos(),
     };
+}
+
+/// What is added to the HPET's time (wrapping: it may be negative) where
+/// the TSC was left for it after bring-up, for the time to go on from
+/// where the TSC's was; and whether that happened. Written before the
+/// source is (`disableTsc`), read after it.
+var hpet_offset: u64 = 0;
+var hpet_floored = false;
+/// The latest time `hpetNanos` gave on any CPU, once the TSC was left.
+var hpet_last = std.atomic.Value(u64).init(0);
+
+/// The HPET's time. Where the TSC was the clock before, never earlier
+/// than any time given since it was left: a reading of the TSC begun
+/// before that on another CPU may come out a moment later than the
+/// HPET's first.
+fn hpetNanos() u64 {
+    const raw = hpet.nanos() +% hpet_offset;
+    if (!hpet_floored) return raw;
+    var last = hpet_last.load(.acquire);
+    while (raw > last) last = hpet_last.cmpxchgWeak(last, raw, .acq_rel, .acquire) orelse return raw;
+    return last;
 }
 
 fn tscNanos() u64 {
@@ -505,21 +581,148 @@ fn underHypervisor() bool {
 }
 
 /// Leave the TSC for kvmclock where there is one, else the HPET, on every
-/// CPU, saying why. Only while CPUs come up, before any program has read
-/// the clock. kvmclock's time starts no earlier than the TSC's last.
+/// CPU, saying why: while CPUs come up, or when the watch sees it part
+/// from the HPET (`watchLook`). Once; the time goes on from where the
+/// TSC's is, and programs make the system call from then on.
 pub fn disableTsc(why: []const u8) void {
+    if (source.load(.acquire) != .tsc) return;
+    if (leaving.swap(true, .acq_rel)) return;
+    // Programs make the system call first, and the kernel leaves the
+    // TSC only then: a program that read the kernel's new time can no
+    // longer read the TSC's after it, which may be behind by the drift
+    // that made it be left (`vdsoState` says no TSC while `leaving`).
+    @import("vdso.zig").update();
+    const flags = cpu.saveAndDisableInterrupts();
     const to: Source = if (kvm) .kvmclock else .hpet;
-    if (to == .kvmclock) _ = kvm_last.fetchMax(tscNanos(), .acq_rel);
-    if (source.cmpxchgStrong(.tsc, to, .acq_rel, .acquire) != null) return;
+    // The new clock read first and the TSC after it, and the new clock
+    // set to the TSC's time then: from that moment on it is never behind
+    // the TSC (it may be ahead by how long the two readings took, a step
+    // forward of a few microseconds), so no time the TSC gave on any CPU
+    // before the switch is later than one the new clock gives after it.
+    // (The TSC read first and the HPET after, the HPET's time came out
+    // behind by the HPET's read, microseconds under the emulator, and a
+    // program saw the time go back: the case "the TSC left for the
+    // HPET", 1 run in 50 on four CPUs.)
+    if (to == .kvmclock) {
+        // Moved forward to the TSC's time where KVM's is behind; held by
+        // the latest value given (`kvmNanos`) where it is ahead.
+        const k: ?u64 = if (kvmclock.readyHere()) kvmclock.timeAt(rdtsc()) +% kvm_offset else null;
+        const now = tscNanos();
+        left_at = now;
+        if (k) |kv| {
+            if (now > kv) kvm_offset +%= now - kv;
+        }
+        _ = kvm_last.fetchMax(now, .acq_rel);
+    } else {
+        const h = hpet.nanos();
+        const now = tscNanos();
+        left_at = now;
+        hpet_offset = now -% h;
+        hpet_last.store(now, .release);
+        hpet_floored = true;
+    }
+    source.store(to, .release);
+    cpu.restoreInterrupts(flags);
     log.warn("TSC: {s}; the monotonic clock is {s}", .{ why, if (to == .kvmclock) "kvmclock" else "the HPET" });
-    @import("vdso.zig").update(); // programs make the system call from now on
+}
+
+/// Set once the TSC is being left (`disableTsc`), so that it is left once.
+var leaving = std.atomic.Value(bool).init(false);
+/// The TSC's time when it was left (0: not left).
+var left_at: u64 = 0;
+
+// The watch over the TSC (`tsc_trust.Watch`), on the boot CPU
+
+/// Whether the TSC is to be watched while it is the clock.
+var watched = false;
+var watch: tsc_trust.Watch = .{};
+var watch_timer: timer.Timer = .{ .callback = &watchLook };
+/// Test kernel: from what TSC time on the watch reads the TSC as running
+/// a fifth fast (`testSkewWatch`); 0 for not.
+var watch_skew_from = std.atomic.Value(u64).init(0);
+
+/// Start the watch where the TSC is the clock and is to be watched. Once,
+/// on the boot CPU, once the CPUs are up and timers run.
+pub fn startWatch() void {
+    if (!watched or !usingTsc()) return;
+    log.info("TSC: watched against the HPET every {d} ms", .{tsc_trust.Watch.INTERVAL_NS / 1_000_000});
+    timer.addAt(&watch_timer, nanos() + tsc_trust.Watch.INTERVAL_NS);
+}
+
+/// Whether the watch runs (for the tests).
+pub fn watching() bool {
+    return watched and usingTsc();
+}
+
+const WatchReader = struct {
+    pub fn read(_: WatchReader) tsc_trust.Watch.Reading {
+        const wd0 = hpet.nanos();
+        const cs = if (comptime build_options.is_test) testSkewed(tscNanos()) else tscNanos();
+        const wd1 = hpet.nanos();
+        return .{ .wd0 = wd0, .cs = cs, .wd1 = wd1 };
+    }
+};
+
+/// One look, in the boot CPU's timer interrupt: the TSC left if it parted
+/// from the HPET, else the next look armed.
+fn watchLook(_: *timer.Timer) void {
+    if (!usingTsc()) return;
+    switch (watch.check(WatchReader{})) {
+        .skewed => {
+            log.warn("TSC: {d} ns over the last look, the HPET {d} ns", .{ watch.cs_delta, watch.wd_delta });
+            disableTsc("it parted from the HPET");
+            return;
+        },
+        .ok, .reset, .timeout => {},
+    }
+    timer.addAt(&watch_timer, nanos() + tsc_trust.Watch.INTERVAL_NS);
+}
+
+/// Test kernel: make the TSC, as the watch reads it, run a fifth faster
+/// from now on, as a TSC that parted from the HPET would: whenever the
+/// watch looks (and however often a look counts for nothing), the time
+/// since its last look is a fifth longer than the HPET's.
+pub fn testSkewWatch() void {
+    comptime std.debug.assert(build_options.is_test);
+    watch_skew_from.store(tscNanos(), .monotonic);
+}
+
+fn testSkewed(cs: u64) u64 {
+    const from = watch_skew_from.load(.monotonic);
+    return if (from != 0 and cs > from) cs + (cs - from) / 5 else cs;
+}
+
+/// When the TSC was left, by the clock after it; 0 if it was not.
+pub fn testLeftAt() u64 {
+    comptime std.debug.assert(build_options.is_test);
+    return left_at;
+}
+
+/// Test kernel: the TSC made the clock again after the watch left it,
+/// going on from the time now, and watched again, for the cases after.
+pub fn testRestoreTsc() void {
+    comptime std.debug.assert(build_options.is_test);
+    watch_skew_from.store(0, .monotonic);
+    if (usingTsc()) return;
+    const flags = cpu.saveAndDisableInterrupts();
+    const now = nanos();
+    base_tsc = rdtsc();
+    base_ns = now + 1;
+    left_at = 0;
+    watch = .{};
+    source.store(.tsc, .release);
+    leaving.store(false, .release);
+    cpu.restoreInterrupts(flags);
+    @import("vdso.zig").update();
+    _ = timer.cancel(&watch_timer);
+    timer.addAt(&watch_timer, nanos() + tsc_trust.Watch.INTERVAL_NS);
 }
 
 /// What the vDSO computes the time from (`vdso.zig`): the TSC's base and
 /// rate as `nanos` uses them, and the wall clock's offset.
 pub fn vdsoState() struct { tsc: bool, tsc_base: u64, ns_base: u64, mult: u64, shift: u32, realtime_offset: i64 } {
     return .{
-        .tsc = usingTsc(),
+        .tsc = usingTsc() and !leaving.load(.acquire),
         .tsc_base = base_tsc,
         .ns_base = base_ns,
         .mult = mult,

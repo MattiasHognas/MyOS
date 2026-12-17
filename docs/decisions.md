@@ -1096,8 +1096,32 @@ other's before it. On a machine of its own a TSC out of step is moved
 once with `IA32_TSC_ADJUST`, and any reading out of order after that
 makes the HPET the clock. Under a hypervisor it is not moved: kvmclock
 (or the HPET) is the clock. A run the host cut short is made again,
-and after four the TSC is left for kvmclock. Nothing watches the
-clocks after bring-up, as Linux's clocksource watchdog does.
+and after four the TSC is left for kvmclock. After bring-up the CPUs'
+TSCs are not compared with each other again (Linux's watchdog compares
+two CPUs at each look); a TSC that is watched is watched against the
+HPET only.
+
+### The TSC is the clock where Linux makes it one, and watched where Linux watches it
+
+Decided 2026-12-17 (`clock.zig`, `tsc_trust.zig`), as Linux 7.x
+decides it (`unsynchronized_tsc`, `check_system_tsc_reliable`, the
+vendors' `constant_tsc`, the clocksource watchdog). A TSC the CPU does
+not say is invariant is the clock still, above the HPET, unless it is
+not taken to run at a constant rate and is on more than one package of
+a vendor other than Intel. QEMU's `-cpu max` without KVM (AuthenticAMD,
+family 0, no invariant TSC, every virtual CPU in one socket) is such a
+machine: Linux reads the TSC there through its vDSO, and so do
+programs here, where before each `clock_gettime` read the emulated
+HPET under QEMU's global lock. Every TSC that is the clock is watched
+against the HPET every half second, unless the CPU says it is
+invariant and has `IA32_TSC_ADJUST`, on at most four packages; a look
+in which the two parted by more than 1/256 of the time is the end of
+the TSC as the clock, for good, and the time goes on from where its was.
+
+The bound is Linux's for a clock not calibrated as closely as its
+own, which refines the rate over a second; this one is measured over
+50 ms. Under KVM kvmclock is still preferred to a TSC that is not
+invariant, as Linux rates it (400 against 300).
 
 ### A CPU gets 10 s to enter the kernel, and is either taken in or halts
 
