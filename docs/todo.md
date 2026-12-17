@@ -1595,7 +1595,7 @@ Next free id: NET-40
 
 ## Memory and scheduling
 
-Next free id: MEM-29
+Next free id: MEM-30
 
 *Planned*
 
@@ -1659,6 +1659,22 @@ Next free id: MEM-29
     waited for (its address space, page tables and descriptors given
     back at its end), and a ring-3 check of a fork-and-exit loop whose
     orphans are collected slowly shows memory not growing with them.
+- [ ] **MEM-29 The TSC as the clock where Linux trusts it**: on a CPU
+  whose CPUID does not say the TSC is invariant, with no kvmclock (QEMU
+  without KVM, `-cpu max`, as the `desktop_virgl` and `desktop_niri`
+  scenarios run), `clock.zig` makes the HPET the monotonic clock, and
+  the vDSO's `clock_gettime` falls back to the system call, which reads
+  the emulated HPET under QEMU's big lock, where it waits behind the
+  virtio-gpu's work. Linux registers the TSC there too (rated above the
+  HPET), takes `constant_tsc` from the vendor and family as well as from
+  CPUID, and its clocksource watchdog leaves the TSC if it parts from
+  the HPET: programs read the TSC through the vDSO with no system call.
+  To do: the same choice, and a watch after bring-up that falls back
+  to the HPET while programs read the vDSO (with MEM-2).
+  - *Done when*: the vDSO reads the TSC wherever Linux would, a watch
+    falls back to the HPET when the TSC proves unstable, and the cost
+    of `clock_gettime` and glmark2's score in `desktop_virgl` are
+    measured before and after.
 
 *When needed*
 
@@ -3244,23 +3260,29 @@ them, and a graphical terminal runs.
 
 *The GPU*
 
-- [ ] **DESK-44 vkcube under host load does not end after `swaymsg
-  kill`**: in `desktop_virgl` with the host's CPUs busy (QEMU held to
-  four loaded CPUs, CI's Mesa), vkcube on Venus renders its frames, but
-  after `swaymsg kill` its window is still there 60 s later
-  (`vkcube-closed=1`), with Mesa patched and unpatched alike; once it
-  showed no new frame after its first either (`screen-check frame`
-  failed). The render
-  server is idle then and the Venus context gone: vkcube waits on
-  something inside the guest. Not seen again in five loaded runs at
-  QEMU's own priority (glmark2 scoring 195 to 209; the runs that failed
-  scored about 165). Two places it may wait, from reading Mesa: its
-  Wayland WSI waiting on its own event queue with no time limit while
-  the window's close sits on the default queue, or the teardown after
-  `vkDestroyInstance`.
-  - *Needs* nothing. *Done when*: where vkcube waits in the guest is
-    found and fixed, and loaded runs of `desktop_virgl` show its window
-    gone after the kill.
+- [ ] **DESK-44 Venus's ring left asleep with work in it, worked around
+  in `desktop_virgl`**: under host load, with QEMU without KVM, vkcube
+  on Venus at times stops drawing and its window does not close after
+  `swaymsg kill`. Its one thread polls a fence for ever (its log: "stuck
+  in fence wait"), while the host's ring thread (virglrenderer's
+  `vkr_ring_thread`) sleeps until it is woken (`vkNotifyRingMESA`).
+  Mesa's Venus driver, which wakes it (`vn_ring_submit_internal` in
+  `src/virtio/vulkan/vn_ring.c`), can leave it asleep in two ways. In
+  Debian's 25.0.7, the guest's, the tail is stored with release order
+  before the idle flag is loaded, and the two may pass each other (Mesa
+  fixed that in 26.0). In every version, including Mesa's main, the
+  driver sends a wake-up at most once a millisecond, timed after it has
+  read the flag, and can skip one that is needed. Which of the two
+  happens here is not known. Every `clock_gettime` there is a system
+  call reading the emulated HPET (MEM-29), which widens the second
+  one's window. The session runs vkcube with
+  `VN_PERF=no_fence_feedback`: a fence is then asked through the ring,
+  and those calls wake it again. Without it, about 1 run of CI's gpu
+  job in 5 hung; with it, none has. When Debian's
+  `mesa-vulkan-drivers` has the fixes, the variable goes from
+  `tests/shell/session-desktop-virgl.txt`.
+  - *Done when*: a Mesa with both fixed is the guest's, and vkcube runs
+    in `desktop_virgl` without `VN_PERF`.
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
   takes no fence today. The plane's `IN_FENCE_FD` is there and takes
   only -1 (`EINVAL` for a descriptor, as Linux answers one that is no
