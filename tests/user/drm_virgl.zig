@@ -250,6 +250,7 @@ pub fn main() noreturn {
     expect(all(a.pixels, RED), 33);
 
     fences(fd, a);
+    fenceOrder(fd);
 
     // What is refused.
     var none: uapi.VirtgpuWait = .{ .handle = 999 };
@@ -609,4 +610,113 @@ fn mappedShared(maps: []const u8, addr: u64, path: []const u8) bool {
         if (std.mem.startsWith(u8, l, start)) return std.mem.indexOf(u8, l, " rw-s ") != null and std.mem.endsWith(u8, l, path);
     }
     return false;
+}
+
+// Fences numbered in the order of the queue: streams sent from two
+// threads at once on one timeline.
+
+const CLONE_THREAD_FLAGS = 0x100 | 0x200 | 0x400 | 0x800 | 0x10000 | 0x100000 | 0x200000; // VM, FS, FILES, SIGHAND, THREAD, PARENT_SETTID, CHILD_CLEARTID
+
+// clone(flags, stack, ptid, ctid, tls) -> tid, as in `/test/threads`: the
+// new thread pops its argument and its function from its stack.
+comptime {
+    asm (
+        \\.section .text
+        \\.global virgl_clone
+        \\virgl_clone:
+        \\  mov %rcx, %r10
+        \\  mov $56, %eax
+        \\  syscall
+        \\  test %rax, %rax
+        \\  jnz 1f
+        \\  pop %rdi
+        \\  pop %rax
+        \\  call *%rax
+        \\  mov %eax, %edi
+        \\  mov $60, %eax
+        \\  syscall
+        \\  ud2
+        \\1:
+        \\  ret
+    );
+}
+extern fn virgl_clone(flags: u64, stack: u64, ptid: u64, ctid: u64, tls: u64) callconv(.c) u64;
+
+/// Streams each thread sends.
+const ORDER_SENT = 64;
+/// Each thread's sync files, in the order it sent their streams.
+var order_fds: [2][ORDER_SENT]i32 = @splat(@splat(-1));
+var order_card: u64 = 0;
+var order_ready: std.atomic.Value(u32) = .init(0);
+var order_go: std.atomic.Value(u32) = .init(0);
+var order_tid: std.atomic.Value(u32) = .init(0);
+var order_stack: [64 * 1024]u8 align(16) = undefined;
+
+/// Sends `ORDER_SENT` streams (a virgl `NOP` each) on the device's
+/// timeline, each fence out as a sync file, once both threads are there.
+fn sendNops(t: u64) callconv(.c) u32 {
+    const nop = [_]u32{cmd0(0, 0, 0)};
+    _ = order_ready.fetchAdd(1, .acq_rel);
+    while (order_go.load(.acquire) == 0) std.atomic.spinLoopHint();
+    for (&order_fds[t]) |*out| {
+        var x: uapi.VirtgpuExecbuffer = .{ .flags = uapi.EXECBUF.FENCE_FD_OUT, .size = 4, .command = @intFromPtr(&nop) };
+        out.* = if (ioctl(order_card, V.EXECBUFFER, &x) == 0) x.fence_fd else -1;
+    }
+    return 0;
+}
+
+/// A sync file's one fence: its number (the last of its name,
+/// "virtio_gpu-controlq<timeline>-<number>", as Linux names it) and when
+/// it was signalled, waited for.
+const Seen = struct { seqno: u64, at: u64, thread: u8 };
+
+fn seen(sf: i32, thread: u8, check: u64) Seen {
+    expect(sf >= 0 and pollIn(sf, 5000), check);
+    var fi: uapi.SyncFenceInfo = .{};
+    var info: uapi.SyncFileInfo = .{ .num_fences = 1, .sync_fence_info = @intFromPtr(&fi) };
+    expect(ioctl(@intCast(sf), uapi.SYNC_IOC.FILE_INFO, &info) == 0 and info.num_fences == 1 and fi.status == 1, check + 1);
+    const name = std.mem.sliceTo(&info.name, 0);
+    const dash = std.mem.lastIndexOfScalar(u8, name, '-') orelse 0;
+    const seqno = std.fmt.parseInt(u64, name[dash + 1 ..], 10) catch 0;
+    expect(dash != 0 and seqno != 0 and fi.timestamp_ns != 0, check + 2);
+    return .{ .seqno = seqno, .at = fi.timestamp_ns, .thread = thread };
+}
+
+/// Two threads send streams on one timeline at once: every fence has a
+/// number of its own, each thread's go up in the order it sent them, and
+/// in the order of their numbers the fences were signalled, which is the
+/// order the device took them in (it ends a timeline's fences in its
+/// queue's order): a merge, which keeps the later number of a timeline,
+/// keeps the fence signalled last.
+fn fenceOrder(fd: u64) void {
+    order_card = fd;
+    const top: [*]u64 = @ptrCast(@alignCast(&order_stack[order_stack.len - 16]));
+    (top - 1)[0] = @intFromPtr(&sendNops);
+    (top - 2)[0] = 1;
+    expect(!lib.isError(virgl_clone(CLONE_THREAD_FLAGS, @intFromPtr(top - 2), @intFromPtr(&order_tid), @intFromPtr(&order_tid), 0)), 180);
+    while (order_ready.load(.acquire) < 1) std.atomic.spinLoopHint();
+    order_go.store(1, .release);
+    _ = sendNops(0);
+    while (true) {
+        const tid = order_tid.load(.acquire);
+        if (tid == 0) break;
+        _ = lib.syscall6(Sys.futex, @intFromPtr(&order_tid), abi.FUTEX.WAIT, tid, 0, 0, 0);
+    }
+    var got: [2 * ORDER_SENT]Seen = undefined;
+    for (0..2) |t| {
+        for (order_fds[t], 0..) |sf, i| {
+            got[t * ORDER_SENT + i] = seen(sf, @intCast(t), 181);
+            if (i > 0) expect(got[t * ORDER_SENT + i].seqno > got[t * ORDER_SENT + i - 1].seqno, 184);
+            _ = lib.close(@intCast(sf));
+        }
+    }
+    std.mem.sort(Seen, &got, {}, struct {
+        fn lt(_: void, a: Seen, b: Seen) bool {
+            return a.seqno < b.seqno;
+        }
+    }.lt);
+    for (got[1..], got[0 .. got.len - 1]) |b, a| {
+        expect(b.seqno != a.seqno, 185);
+        expect(b.at >= a.at, 186);
+    }
 }

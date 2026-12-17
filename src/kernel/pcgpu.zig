@@ -1158,7 +1158,8 @@ fn transfer3d(ctx: u32, to_host: bool, id: u32, t: drm.Transfer3d) bool {
 }
 
 /// DRM's `submit`: the stream in `pages` copied into a block of the pool
-/// (waited for while the pool is full) and sent with its fence; the
+/// (waited for while the pool is full) and sent with its fence, which
+/// is numbered as it is put in the queue (`drm.nextFenceSeqno`); the
 /// pages are freed here. False, the pages still the caller's, if it
 /// could not be sent.
 fn submit(ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.Fence) bool {
@@ -1192,6 +1193,9 @@ fn submit(ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.
         r.ring = x;
     }
     sync_file.retain(fence);
+    // Numbered under the lock it is queued with: the numbers of a
+    // timeline in the order the device takes its streams.
+    fence.seqno = drm.nextFenceSeqno();
     sendLocked(g, i, &r, .fenced);
     g.reqs[i].fence = fence;
     g.reqs[i].pooled = block;

@@ -624,6 +624,7 @@ Every other number returns `ENOSYS`.
   context with a fence of its own and not waited for: the host runs a
   context's commands in order; each buffer it names holds that fence;
   `FENCE_FD_OUT` gives the fence out as a sync file in `fence_fd`,
+  which holds it even if it was signalled before the call returned,
   `FENCE_FD_IN` waits for the sync file's fences first, but those of
   the timeline the stream goes on, which the host keeps in order;
   `ENOENT` for a buffer handle the file has not, `EINVAL` for an

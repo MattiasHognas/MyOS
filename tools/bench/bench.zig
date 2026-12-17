@@ -181,6 +181,32 @@ fn selected(name: []const u8) bool {
     return false;
 }
 
+/// Threads kept busy on the CPUs while the benchmark runs (`run.sh
+/// --busy N`: "busy=N" as the first word of the selection): plain loops
+/// at the same priority as the rest, so that what a disk or a card gives
+/// under CPU load can be measured, its driver competing for the CPU.
+/// They end with the process.
+fn startBusy() void {
+    const want = only orelse return;
+    if (!std.mem.startsWith(u8, want, "busy=")) return;
+    const end = std.mem.indexOfScalar(u8, want, '|') orelse want.len;
+    const n = std.fmt.parseInt(usize, want["busy=".len..end], 10) catch fail("busy=N");
+    only = if (end < want.len) want[end + 1 ..] else null;
+    for (0..n) |_| {
+        const t = std.Thread.spawn(.{ .stack_size = 16 * 1024 }, busyMain, .{}) catch fail("busy thread");
+        t.detach();
+    }
+    print("bench,note,{d} threads kept busy\n", .{n});
+}
+
+fn busyMain() void {
+    var x: u64 = 1;
+    while (true) {
+        x = x *% 6364136223846793005 +% 1442695040888963407;
+        std.mem.doNotOptimizeAway(x);
+    }
+}
+
 fn bench(name: []const u8, op: Op) void {
     if (!selected(name)) return;
     _ = timeRun(op); // warm up
@@ -501,6 +527,7 @@ pub fn main(init: std.process.Init.Minimal) void {
     if (linux.getpid() == 1) becomeConsole();
     const args = init.args.vector;
     if (args.len > 1 and std.mem.span(args[1]).len > 0) only = std.mem.span(args[1]);
+    startBusy();
     if (args.len > 2) host_port = std.fmt.parseInt(u16, std.mem.span(args[2]), 10) catch 0;
     // A fourth argument "overlay": the kernel has an overlay at `FS_MNT`,
     // and only its benchmarks are run (`runOverlay`).

@@ -2337,9 +2337,11 @@ task](todo.md)).
 - **It looks before it waits.** While the disk has requests out, the
   driver looks at its queues again and again for up to 100 µs before it
   waits for its interrupt (`driver_proc`'s `pollBlock`), as Linux's
-  polled I/O does for requests that ask for it; between looks it gives
-  the CPU to any other thread that is ready, and stops looking once one
-  ran (Linux's polling stops at `need_resched`). An interrupt wakes a
+  polled I/O does for requests that ask for it. It keeps its CPU while
+  it looks, as the display's driver does: with a `sched_yield` between
+  looks, a program that kept the CPUs busy took the CPU for the rest of
+  its time slice, and the driver waited behind it, ready but not
+  running, with its device's interrupt waking nothing. An interrupt wakes a
   process later than it does the kernel's handler (a halted CPU, the
   return from `ppoll`), and under QEMU that is most of a cold read's
   extra time. With nothing out it does not look at all; while it looks
@@ -2750,10 +2752,15 @@ read them.
   context's ring with `RING_IDX`) and returns once it is queued: the
   host answers a fenced command only when the work it asks for is
   done, and the kernel signals the fence then (`sync_file.zig`). The
+  fence is numbered as its stream is put in the display's queue, under
+  the queue's lock, so a timeline's numbers go up in the order the
+  device takes its streams: a merge keeps the later number of a
+  timeline, which must be the fence signalled last. The
   host runs a context's commands in order, so a transfer from the host
   after a stream still sees what it drew. Each buffer a stream names
   holds its fence, which `WAIT` waits for; `FENCE_FD_OUT` gives it out
-  as a sync file, and `FENCE_FD_IN` takes one in, waited for unless it
+  as a sync file of that fence, signalled or not (Linux's
+  `sync_file_create`), and `FENCE_FD_IN` takes one in, waited for unless it
   is of the timeline the stream goes on. The other commands are sent
   and waited for one at a time, as the 2D side's. The control queue's
   descriptors are taken and given back as commands come and go, and

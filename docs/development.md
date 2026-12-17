@@ -122,7 +122,7 @@ scripts/run-qemu.sh   # boots into the shell; try "ls /usr/bin", or "exit"
 | `zig build coverage` | Host tests under kcov; report in `zig-out/coverage/`. |
 | `scripts/fetch-seed.sh` | Fetch the seed (Debian's first tree, [below](#the-seed-debians-first-tree)) into `zig-out/seed/seed.tar` from the "Seed" workflow's artifact (with `gh`) and check it against `tools/seed/seed.sha256`; does nothing when it is there, or when none is pinned; says what to do when there is none to fetch. `scripts/build.sh --package-test` then also makes `zig-out/test/os-seed.iso`, which the QEMU scenario `seed` boots. |
 | `scripts/test-release.sh` | Build a release (`scripts/build.sh --release 0.0.0-test`), check its files (one ISO, the kernel with symbols, `SHA256SUMS`; nothing of Debian's on the ISO) and boot that ISO with the release kernel and an empty disk: the prompt from memory, `myos-install`, then the disk alone; and with the seed (`scripts/fetch-seed.sh`), Debian installed from that prompt, the boot into it, and a package `apt` installs ([testing](testing.md#ci)). |
-| `tools/bench/run.sh [--cpus N] [--save] [--only NAME] [--myos-only]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest and a MyOS guest under the same QEMU and KVM, the medians side by side ([below](#how-it-is-measured)). Needs KVM. |
+| `tools/bench/run.sh [--cpus N] [--save] [--only NAME] [--myos-only] [--busy N]` | The benchmark (`tools/bench/bench.zig`) in a Linux guest and a MyOS guest under the same QEMU and KVM, the medians side by side ([below](#how-it-is-measured)). Needs KVM. |
 
 Build options (they apply to the test commands too):
 
@@ -264,7 +264,7 @@ where things stand.
 
 ### How it is measured
 
-`tools/bench/run.sh [--cpus N] [--save] [--only NAME] [--myos-only]`
+`tools/bench/run.sh [--cpus N] [--save] [--only NAME] [--myos-only] [--busy N]`
 runs one static program (`tools/bench/bench.zig`) in a Linux guest and
 a MyOS guest under the same QEMU and KVM, with the same CPUs (4 unless
 `--cpus` says otherwise) and 1 GiB of memory, and prints the medians
@@ -317,8 +317,11 @@ what is more than 10% worse. A commit that changes speed keeps its
 results, so the next one is compared with it.
 
 `--only NAME` runs the benchmarks whose name contains NAME, and
-`--myos-only` leaves Linux out. The profile samples at 100 Hz, so one
-short benchmark gets about a dozen samples: to profile one, loop it in
+`--myos-only` leaves Linux out. `--busy N` keeps N threads of the
+benchmark's own busy in plain loops, at the same priority, while it
+runs: what a disk or a card gives with the CPUs taken. The profile
+samples at 100 Hz, so one short benchmark gets about a dozen samples:
+to profile one, loop it in
 a local build of `bench.zig`.
 
 What spread to expect, on the AMD Zen 5 development machine:
@@ -1256,6 +1259,45 @@ run, and their medians without and with it differ only as much as run
 to run (`http_go` 6.6 / 8.6 / 11.4 µs a request and 6.5 / 10.0 / 11.8
 µs with 1, 2 and 4 threads; `http_aspnet` 8.9 / 11.4 / 14.3 and 8.7 /
 11.8 / 13.4 µs; `dotnet_threadpool` 62 / 106 / 205 and 61 / 86 / 202).
+
+Under CPU load (`--busy 4`: four threads of the benchmark's own in
+plain loops beside it on the 4 CPUs; KVM, `intel-iommu`, the image on
+btrfs), µs an operation with one thread, medians of three runs: the
+driver with a `sched_yield` between its looks, as it ships (it keeps
+its CPU while it looks, up to 100 µs), and two scheduler variants
+measured once each and not in the kernel, in which a woken thread may
+take a CPU from a thread that has run 1 ms or 3 ms since it got it
+(the kernel waits for that thread's first tick, up to 10 ms); a quiet
+machine for comparison:
+
+| Benchmark | Yield | As it ships | And 1 ms | And 3 ms | Quiet |
+| --- | --- | --- | --- | --- | --- |
+| `native_rand_read_cold` | 17,217 | 11,818 | 7,130 | 9,516 | 69 |
+| `native_seq_read_cold` | 4,512 | 1,466 | 684 | 334 | 36 |
+| `native_rand_write_cold` | 1,942 | 1,485 | 1,018 | 1,144 | 17 |
+| `native_fsync_append` | 77,584 | 64,784 | 44,415 | 52,906 | 655 |
+| `native_seq_write` | 342 | 313 | 234 | 283 | 55 |
+| `native_tree_walk_cold` | 1,349 | 878 | 557 | 712 | 5.4 |
+| `native_lookup_cold` | 29,529 | 66 | 9,685 | 13,432 | 70 |
+
+(`native_lookup_cold` as it ships: 63 and 66 µs in two runs, 19,259 in
+the third; under load the runs of one build part that way now and
+then.) With the yield, the driver's notes say why: 6.1 ms from its
+device's interrupt to its read, nearly all of it ready but not
+running, and 2 ms of looking a request, most of it the time slice of
+the busy thread it yielded to. As it ships the look is 22 µs a
+request, as on a quiet machine, and the wait from the interrupt
+1.1 ms; what is left is the scheduler's: once the look is over the
+driver waits for its interrupt, and when that wakes it, and when the
+driver's kick wakes the benchmark's thread, each waits for a CPU
+whose busy thread has had its first tick (0.84 ms from the interrupt
+with the 1 ms variant, 0.76 ms with 3 ms). On a quiet machine the
+storage set is as it was with the yield: of the 152 storage
+benchmarks one is more than 10% slower (`native_rand_write` with 2
+threads, 12%, within run to run), four are more than 10% faster, and
+the look takes 23 µs a request either way. The look costs the
+other programs at most 100 µs of a CPU each time the driver waits
+with requests out, and nothing with none.
 
 `BENCH_BLOCK_ZERO_COPY=1 tools/bench/run.sh --myos-only` maps every
 request for the device instead of copying the small ones; `--only`
