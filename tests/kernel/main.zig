@@ -3360,10 +3360,30 @@ fn wokenAfterThird() TestError!void {
     try expectChecks("woken after a third thread", result);
 }
 
+/// A thread woken while a third had the CPU from a busy one whose slice
+/// ran out does not wait out the busy one's next slice
+/// (`helpers.wokenAtSliceEnd`).
+fn wokenAtSliceEnd() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const stalls = helpers.end_stalls;
+    const result = helpers.wokenAtSliceEnd();
+    // Tries made again because CPU 0 was stopped in them (the host's doing).
+    if (helpers.end_stalls != stalls) report("woken at a slice's end: tries made again, CPU 0 stopped", helpers.end_stalls - stalls);
+    try expectChecks("woken at a slice's end", result);
+}
+
 fn wakeLatency() TestError!void {
-    const worst = helpers.wakeLatency() orelse return error.Failed;
-    if (worst > 1) report("timer interrupts of its CPU from a wake-up to running", worst);
-    try check(worst <= 1); // at once, or at the next (a slice is 5)
+    const seen = helpers.wakeLatency() orelse return error.Failed;
+    if (seen.worst > 1) report("ticks of its CPU from a wake-up to running", seen.worst);
+    try check(seen.worst <= 1); // at once, or at the next (a slice is 5)
+    // Woken while the CPU's thread had had no tick yet (a third had had
+    // the CPU meanwhile, or a host held the CPU up and its first tick
+    // came in the interrupt of the wake): its first, then the woken one's
+    // turn (`thread.preemptForWoken`).
+    if (seen.fresh != 0) report("wakes that found the CPU's thread without a tick yet", seen.fresh);
+    if (seen.worst_fresh > 2) report("ticks of its CPU from such a wake-up to running", seen.worst_fresh);
+    try check(seen.worst_fresh <= 2);
 }
 
 /// Signals: handlers with their arguments, a context they may change and
@@ -6830,6 +6850,7 @@ fn runCases() noreturn {
         .{ .name = "pivot_root is the mount table's: every process and thread that sees the table and had the old root has the new one, a root and a table of its own are kept, the machine's is not pivoted; a pivot beside walks, fork, a narrowing and exits; nothing left once the processes end (ring 3)", .func = pivotShared },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
+        .{ .name = "a thread woken while a third has the CPU a busy thread's slice ran out for does not wait out its next slice", .func = wokenAtSliceEnd },
         .{ .name = "a spurious kernel page fault (stale TLB entry) is retried", .func = spuriousKernelFault },
         .{ .name = "eventfd and epoll: counters, waiting on several descriptors (ring 3)", .func = eventLoop },
         .{ .name = "poll and epoll report hang-ups, edges, one-shot and nested instances as Linux (ring 3)", .func = readinessReports },

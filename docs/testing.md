@@ -1132,8 +1132,12 @@ what the kernel did, not how long it took:
   most three ticks late, one a wake-up ends within ten ticks), not on
   each: a kernel that is late every time still fails it.
 - A latency is counted where the mechanism counts: a woken thread's in
-  the timer interrupts of its CPU (a slice is five of them), not in
-  ticks of the clock.
+  the ticks of its CPU (`PerCpu.sched_ticks`; a slice is five of them),
+  not in ticks of the clock, and not in its timer interrupts: one that
+  came for another timer between the wake and the tick is not a tick.
+  A wake that finds the CPU's thread without a tick of its own yet (a
+  third thread had the CPU meanwhile) waits for that tick by design,
+  and is checked against that bound apart.
 - "Another thread has got there" is waited for (`untilBlocked`, a
   counter it moves), not taken to be true after a few ticks; "it was not
   woken" is read at once from the thread itself (still blocked, its

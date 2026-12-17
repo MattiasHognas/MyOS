@@ -498,8 +498,9 @@ pub const Thread = struct {
     /// the next is never less. Under the tree lock.
     cpu_told: cputime.Split = .{},
     /// What was left of its slice (ticks) when it was switched away from
-    /// while it could run on; 0: its next slice is a whole one
-    /// (`switchToNext`). Under the scheduler lock.
+    /// while it could run on (`SLICE_TICKS` if it had used it up); 0 if
+    /// it was not, having blocked or being new: its next slice is a whole
+    /// one either way (`switchToNext`). Under the scheduler lock.
     slice_rest: u32 = 0,
     id: usize,
     /// Saved stack pointer while the thread is not running.
@@ -1309,8 +1310,9 @@ fn switchToNext() bool {
         // (the network card's, for a frame) had "not run a tick yet" when
         // it came back, was not to be preempted (`preemptible`), and a
         // thread woken just then waited its whole slice out. A slice used
-        // up, or not begun, is a new one.
-        prev.slice_rest = if (c.slice_left < SLICE_TICKS) c.slice_left else 0;
+        // up, or not begun, is a new one: a whole slice, said as such
+        // (never 0, which is a woken thread's: `asked` below).
+        prev.slice_rest = if (c.slice_left != 0 and c.slice_left < SLICE_TICKS) c.slice_left else SLICE_TICKS;
         if (c.runs_threads and allowed(prev, c.id)) {
             // Back in this CPU's queue; an idle CPU may take it over, so
             // it need not wait for this one to come back to it.
@@ -1348,13 +1350,16 @@ fn switchToNext() bool {
     c.thread = next;
     c.slice_left = if (next.slice_rest != 0) next.slice_rest else SLICE_TICKS;
     // A woken thread asked for this CPU (`preemptForWoken`), and the CPU
-    // goes back to a thread that was only taken off it for a moment (it
-    // comes back to the rest of its slice) while others still wait: the
-    // request stands, for the next of them, from the first tick after
-    // this one's first (`tick`). Cleared, it left the woken thread
-    // waiting out the slice: woken while a third thread had the CPU, it
-    // was queued behind the thread the third had taken the CPU from, and
-    // a second wake of it found it ready already and asked nothing.
+    // goes back to a thread that was switched away from while it could
+    // run on (it comes back to the rest of its slice, or to a new one if
+    // it had used its slice up) while others still wait: the request
+    // stands, for the next of them, from the first tick after this one's
+    // first (`tick`). Cleared, it left the woken thread waiting out a
+    // slice: woken while a third thread had the CPU, it was queued behind
+    // the thread the third had taken the CPU from, and a second wake of
+    // it found it ready already and asked nothing. (Taken at the end of
+    // its slice, that thread came back to a whole new one, and the woken
+    // one waited all of it.)
     const asked = c.preempt_requested and next.slice_rest != 0 and queues[c.id].len != 0;
     next.slice_rest = 0;
     c.fresh = true;
