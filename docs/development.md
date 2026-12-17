@@ -15,6 +15,7 @@ Everything needed to build, run and work on MyOS. See also
 | OVMF (edk2) | any | UEFI boot in `scripts/run-qemu.sh` (optional, `--bios` works without) |
 | GDB | any | debugging (optional) |
 | kcov | 43 | `zig build coverage` (optional) |
+| podman | any | building niri for the scenario `desktop_niri` (`tools/niri/build.sh`, optional) |
 
 The versions are the ones in `tools.versions`, which CI installs exactly
 (kcov: 43). The build compares your tools with that file and prints a
@@ -1638,6 +1639,39 @@ package
   2026-12-15): `archive.tar` is 150.1 MiB (157,440,000 bytes), 201
   packages (199 of `packages.list` and the 2 of `updates.list`) and two
   indexes.
+
+### niri, the second desktop's compositor
+
+niri is in no Debian release, so the QEMU scenario `desktop_niri` runs
+one built here from its source, unmodified, served to the machine under
+test beside the archive. It is not committed and not published, and
+nothing of MyOS's own needs it.
+
+- **Built** by `tools/niri/build.sh <dir>` into `<dir>/niri` (CI and
+  the scenario use `zig-out/niri`): niri's source (GitHub's archive of
+  the release's tag) and the crates it is built with (niri's own
+  `vendored-dependencies` archive beside that release, Smithay's git
+  revision among them), each checked against its SHA-256 in
+  `tools.versions`, built in Debian 13's container image, named there by
+  its digest, with podman. Rust, the C compiler and the libraries'
+  headers come from the archive's two Debian snapshots
+  (`tools/archive/packages.list` and `updates.list`), so niri is linked
+  against the libraries the machine under test installs. The build
+  itself has no network (`cargo build --release --locked --offline
+  --no-default-features`: no D-Bus, systemd or PipeWire) and is
+  stripped: 20.9 MB for 26.04, a few minutes on a fast host. Every
+  library it loads is in the archive.
+- **Fetched in the guest** by apt's own helper, `apt-helper
+  download-file`, from `net-peer --serve`, checked against the SHA-256
+  the host puts into the session; then put at `/usr/local/bin/niri`.
+- **In CI** the `tools` job builds it on a cache miss and saves
+  `zig-out/niri` under a key of niri's pins, the script and the
+  archive's lists; the ReleaseSafe `gpu` part restores it. A missing
+  niri fails `desktop_niri` in CI (and with `MYOS_NIRI_REQUIRED=1`),
+  and is a skip elsewhere; `MYOS_NIRI=<file>` names another binary.
+- **To move to a new release**: its version and the two checksums in
+  `tools.versions`, and Smithay's revision in `tools/niri/build.sh` if
+  its `Cargo.lock` names another (the script stops, saying so).
 
 ### Debian from the prompt
 

@@ -927,7 +927,9 @@ render node or `udmabuf`. Where the virtio-gpu has a 3D side, sway runs as a
 person in groups `video` and `render` and renders with OpenGL ES
 (`WLR_RENDERER=gles2`) through Mesa's virgl on the render node, as do
 OpenGL clients such as glmark2, and Vulkan clients such as vkcube go
-through Mesa's Venus where the host offers it. Read: `src/kernel/drm/drm.zig`,
+through Mesa's Venus where the host offers it. niri, built
+from its pinned source for the tests, runs the same way on that 3D side
+(it takes no software renderer). Read: `src/kernel/drm/drm.zig`,
 [decisions](decisions.md#a-desktop-session-is-started-from-debians-side).
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP

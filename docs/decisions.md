@@ -2794,6 +2794,18 @@ compositor. Left out, compared to Linux: virtual-terminal switching,
 devices plugged in while the session runs, and Xwayland, which is not
 installed.
 
+### niri is built from its pinned source, and served as the archive is
+
+Decided 2026-12-17. niri is in no Debian release. It is built from its
+release's source and niri's own archive of its crates, each pinned by
+SHA-256, in a pinned image of Debian 13 with the build's packages from
+the archive's snapshots and no network (`tools/niri/build.sh`), and
+served to the machine under test beside the archive; the binary is not
+committed and not published. It runs unmodified, on the GPU's 3D side
+(it takes no software renderer), started by a person logged in as sway
+is. Chosen over niri with its renderer check taken out and over niri
+inside sway. Nothing of MyOS's own depends on it.
+
 ### Atomic mode setting: one state, changed only by commits
 
 Decided 2026-12-14; before, the device presented itself without atomic

@@ -1,4 +1,5 @@
-//! What `screen-check desktop` finds in a picture of sway's screen, by
+//! What `screen-check desktop` finds in a picture of sway's screen (and
+//! `screen-check niri` in niri's, `examineNiri`), by
 //! the colours of sway's own configuration (Debian's `/etc/sway/config`
 //! and sway's defaults) and foot's, and by nothing of any font: the bar
 //! across the top, its focused workspace's button, the windows' title
@@ -98,11 +99,123 @@ pub fn examine(img: anytype) Found {
     var right = mid;
     while (right < w and img.at(right, top) == color.terminal) right += 1;
     if (right <= left + 8) return f;
+    // Down to its bottom border.
+    var bottom = top;
+    while (bottom < h and img.at(left, bottom) != color.focused) bottom += 1;
+    const t = textIn(img, left, right, top, bottom);
+    f.lines = t.lines;
+    f.echo = t.echo;
+    return f;
+}
+
+/// What `screen-check niri` finds in a picture of niri's screen, by the
+/// layout the scenario's configuration gives it: no bar and no title
+/// bars, windows in columns side by side, the focused one ringed in
+/// `ring` (`focus-ring`'s `active-color`, `width` 4), the windows
+/// drawing no decorations of their own (`prefer-no-csd`).
+pub const Niri = struct {
+    /// The focus ring's box, `[x0, x1)` by `[y0, y1)`; `x1 == 0` for none.
+    x0: u32 = 0,
+    x1: u32 = 0,
+    y0: u32 = 0,
+    y1: u32 = 0,
+    /// Whether every pixel of the box's edge, `RING_WIDTH` deep, is the
+    /// ring's.
+    whole_ring: bool = false,
+    /// Terminal windows seen side by side across a row near the bottom
+    /// of the focused one.
+    windows: u32 = 0,
+    /// Of them, how many are to the left of the focused one.
+    left_of_focused: u32 = 0,
+    /// Whether the leftmost of them is cut by the screen's left edge: the
+    /// view scrolled right past part of it.
+    cut_left: bool = false,
+    lines: u32 = 0,
+    echo: ?Echo = null,
+};
+
+pub const niri_color = struct {
+    pub const ring = 0x7fc8ff;
+};
+pub const RING_WIDTH = 4;
+
+pub fn examineNiri(img: anytype) Niri {
+    var f: Niri = .{};
+    const w = img.width;
+    const h = img.height;
+    if (w < 64 or h < 64) return f;
+    var x0: u32 = w;
+    var x1: u32 = 0;
+    var y0: u32 = h;
+    var y1: u32 = 0;
+    for (0..h) |yu| {
+        const y: u32 = @intCast(yu);
+        for (0..w) |xu| {
+            const x: u32 = @intCast(xu);
+            if (img.at(x, y) != niri_color.ring) continue;
+            x0 = @min(x0, x);
+            x1 = @max(x1, x + 1);
+            y0 = @min(y0, y);
+            y1 = @max(y1, y + 1);
+        }
+    }
+    if (x1 <= x0 + 4 * RING_WIDTH or y1 <= y0 + 4 * RING_WIDTH) return f;
+    f.x0 = x0;
+    f.x1 = x1;
+    f.y0 = y0;
+    f.y1 = y1;
+    // The ring: its rows at the top and bottom, its columns at the sides.
+    f.whole_ring = true;
+    for (0..RING_WIDTH) |du| {
+        const d: u32 = @intCast(du);
+        var x = x0;
+        while (x < x1) : (x += 1) {
+            if (img.at(x, y0 + d) != niri_color.ring or img.at(x, y1 - 1 - d) != niri_color.ring) f.whole_ring = false;
+        }
+        var y = y0;
+        while (y < y1) : (y += 1) {
+            if (img.at(x0 + d, y) != niri_color.ring or img.at(x1 - 1 - d, y) != niri_color.ring) f.whole_ring = false;
+        }
+    }
+    const left = x0 + RING_WIDTH;
+    const right = x1 - RING_WIDTH;
+    const top = y0 + RING_WIDTH;
+    const bottom = y1 - RING_WIDTH;
+    // The windows: runs of the terminal's background an eighth of the
+    // screen wide or more, in a row just above the focused one's bottom
+    // (below its text).
+    const row = bottom - 2;
+    var x: u32 = 0;
+    while (x < w) {
+        if (img.at(x, row) != color.terminal) {
+            x += 1;
+            continue;
+        }
+        const start = x;
+        while (x < w and img.at(x, row) == color.terminal) x += 1;
+        if (x - start < w / 8) continue;
+        if (f.windows == 0 and start == 0) f.cut_left = true;
+        f.windows += 1;
+        if (x <= x0) f.left_of_focused += 1;
+    }
+    const t = textIn(img, left, right, top, bottom);
+    f.lines = t.lines;
+    f.echo = t.echo;
+    return f;
+}
+
+/// The lines of text on a terminal's background in `[left, right)` by
+/// `[top, bottom)`, and a later line's text drawn again in an earlier
+/// one at another place.
+const Text = struct { lines: u32 = 0, echo: ?Echo = null };
+
+fn textIn(img: anytype, left: u32, right: u32, top: u32, bottom: u32) Text {
     var bands: [MAX_LINES]Band = undefined;
     var n: u32 = 0;
     var in_band = false;
-    y = top;
-    while (y < h and img.at(left, y) != color.focused) : (y += 1) {
+    var r: Text = .{};
+    var y = top;
+    while (y < bottom) : (y += 1) {
         var bx0: u32 = right;
         var bx1: u32 = left;
         for (left..right) |xu| {
@@ -124,7 +237,7 @@ pub fn examine(img: anytype) Found {
         }
         in_band = ink;
     }
-    f.lines = n;
+    r.lines = n;
     // A later line's text found again in an earlier one, elsewhere.
     var later: u32 = 1;
     while (later < n) : (later += 1) {
@@ -133,12 +246,12 @@ pub fn examine(img: anytype) Found {
         var earlier: u32 = 0;
         while (earlier < later) : (earlier += 1) {
             if (findCopy(img, t, bands[earlier], left, right)) |shift| {
-                f.echo = .{ .earlier = earlier, .later = later, .width = t.x1 - t.x0, .height = t.y1 - t.y0, .shift = shift };
-                return f;
+                r.echo = .{ .earlier = earlier, .later = later, .width = t.x1 - t.x0, .height = t.y1 - t.y0, .shift = shift };
+                return r;
             }
         }
     }
-    return f;
+    return r;
 }
 
 /// The focused window's inside: below its title bar, within its borders,

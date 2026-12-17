@@ -3162,7 +3162,8 @@ fn readIoVec(iov: u64, index: usize) ?abi.IoVec {
     return v;
 }
 
-/// `ioctl`: the terminal's requests on the console (attributes, window
+/// `ioctl`: on any descriptor `FIONBIO`, `FIOCLEX` and `FIONCLEX`; the
+/// terminal's requests on the console (attributes, window
 /// size, the foreground group, what is typed), `FIONREAD` on a socket or a pipe,
 /// the interface requests of `netlink.zig` on any socket, and a block
 /// device's size. Anything else on an open descriptor is `ENOTTY` ("not a
@@ -3171,6 +3172,24 @@ fn readIoVec(iov: u64, index: usize) ?abi.IoVec {
 fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     if (lacks(fd, "ioctl")) return err(.NOTTY); // as for what is no terminal: programs go on without
     const of = getFile(fd) orelse return badFd(fd);
+    // What every descriptor takes before its kind's own requests
+    // (Linux's `do_vfs_ioctl`): close-on-exec set and cleared, and
+    // `O_NONBLOCK` set or cleared from an `int` (Rust's standard library
+    // sets it so).
+    switch (@as(u32, @truncate(request))) {
+        abi.TIOC.FIOCLEX, abi.TIOC.FIONCLEX => {
+            putFile(of);
+            return setCloexec(fd, @as(u32, @truncate(request)) == abi.TIOC.FIOCLEX);
+        },
+        abi.TIOC.FIONBIO => {
+            defer putFile(of);
+            var on: i32 = 0;
+            uaccess.copyFromUser(std.mem.asBytes(&on), arg) catch return err(.FAULT);
+            open_file.setNonblocking(of, on != 0);
+            return 0;
+        },
+        else => {},
+    }
     const kind = of.kind;
     // A socket has one: how much there is to read (glibc's resolver asks
     // before it reads an answer).
@@ -7622,13 +7641,11 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
     switch (command) {
         0, 1030 => return sysDup(fd, arg, command == 1030), // F_DUPFD, F_DUPFD_CLOEXEC
         1, 2 => { // F_GETFD, F_SETFD: FD_CLOEXEC, the only descriptor flag
+            if (command == 2) return setCloexec(fd, arg & 1 != 0);
             const held = p.files_lock.acquire();
             defer p.files_lock.release(held);
             if (fd >= p.files.len or p.files[nospec.index(fd, p.files.len)] != of) return err(.BADF); // closed meanwhile
-            const at = nospec.index(fd, p.files.len);
-            if (command == 1) return @intFromBool(p.fd_info[at].cloexec);
-            p.fd_info[at].cloexec = arg & 1 != 0;
-            return 0;
+            return @intFromBool(p.fd_info[nospec.index(fd, p.files.len)].cloexec);
         },
         3 => { // F_GETFL
             if (of.path_flags != 0) return of.path_flags;
@@ -7670,6 +7687,18 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
         },
         else => return err(.INVAL),
     }
+}
+
+/// The descriptor `fd`'s close-on-exec flag set or cleared (`fcntl`'s
+/// `F_SETFD`, `ioctl`'s `FIOCLEX` and `FIONCLEX`): `EBADF` if it was
+/// closed meanwhile.
+fn setCloexec(fd: u64, on: bool) u64 {
+    const p = thread.current().process.?;
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
+    if (fd >= p.files.len or p.files[nospec.index(fd, p.files.len)] == null) return err(.BADF);
+    p.fd_info[nospec.index(fd, p.files.len)].cloexec = on;
+    return 0;
 }
 
 /// `fcntl`'s `F_SETFL` with `O_NOATIME` of the open file `of`: only by

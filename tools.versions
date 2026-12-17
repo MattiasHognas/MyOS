@@ -40,3 +40,13 @@ XORRISO_SHA256=b1455ecafbf0692ddafe1d71002a96f2ce2d77f4deae602678261ce033f97bc8
 
 KCOV_VERSION=43
 KCOV_SHA256=4cbba86af11f72de0c7514e09d59c7927ed25df7cebdad087f6d3623213b95bf
+
+# niri, the second desktop's compositor, built for the QEMU scenario
+# desktop_niri (tools/niri/build.sh): its source (GitHub's archive of the
+# release's tag) and the crates it is built with (the release's
+# vendored-dependencies archive), and the image of Debian 13 it is built
+# in, by its digest.
+NIRI_VERSION=26.04
+NIRI_SHA256=134c602d8e0d53413a52d6cd58f9ce7e79a07d03288ee0a51ba1abd5db1b1ad9
+NIRI_VENDOR_SHA256=407c525cd78710e72455c48741756857ca47dc32910a42f82cd40992a34beed6
+NIRI_IMAGE=sha256:1c2fd3096624441883bc13fd646c376664b3ee8a990fde0f6246e567349512e9
