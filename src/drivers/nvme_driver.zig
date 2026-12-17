@@ -50,9 +50,12 @@
 //! (`nvme_options.faults`; the driver that ships has none of it): the
 //! test kernel writes what it wants into `BlockCounters.test_control`, a
 //! sequence number in word 0 last, and the driver takes it in before each
-//! request and each time it looks: word 1 a fault's kind (1: the status
-//! of word 3 put on the completion, as if the controller had sent it; 2:
-//! the completion lost), word 2 the first block of the reads and writes
+//! request and each time it looks: word 1 a fault's kind in its low byte
+//! (1: the status of word 3 put on the completion, as if the controller
+//! had sent it; 2: the completion lost) and above it a number the test
+//! kernel changes for each fault it asks for, so that a fault is taken
+//! in once and not again with the next change of another word; word 2
+//! the first block of the reads and writes
 //! it is aimed at, word 4 how many completions; word 5 flags (1: I/O
 //! doorbells held, so commands never start; 2: a reset fails, as if the
 //! controller did not come back; 4: the hold ends at the next reset; 8:
@@ -765,6 +768,8 @@ fn giveUp(why: Why) void {
 
 var control_seq: u64 = 0;
 var resets_asked: u64 = 0;
+/// Word 1 as last taken in: a fault is taken in when it changes.
+var fault_word: u64 = 0;
 var fault_kind: u64 = 0;
 var fault_lba: u64 = 0;
 var fault_status: u16 = 0;
@@ -788,10 +793,14 @@ fn takeControl() void {
     const seq = @atomicLoad(u64, &ctl[0], .acquire);
     if (seq == control_seq) return;
     control_seq = seq;
-    fault_kind = @atomicLoad(u64, &ctl[1], .monotonic);
-    fault_lba = @atomicLoad(u64, &ctl[2], .monotonic);
-    fault_status = @truncate(@atomicLoad(u64, &ctl[3], .monotonic));
-    faults_left = @atomicLoad(u64, &ctl[4], .monotonic);
+    const fault = @atomicLoad(u64, &ctl[1], .monotonic);
+    if (fault != fault_word) {
+        fault_word = fault;
+        fault_kind = fault & 0xFF;
+        fault_lba = @atomicLoad(u64, &ctl[2], .monotonic);
+        fault_status = @truncate(@atomicLoad(u64, &ctl[3], .monotonic));
+        faults_left = @atomicLoad(u64, &ctl[4], .monotonic);
+    }
     const flags = @atomicLoad(u64, &ctl[5], .monotonic);
     hold_doorbell = flags & 1 != 0;
     fail_reinit = flags & 2 != 0;

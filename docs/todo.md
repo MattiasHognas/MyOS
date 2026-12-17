@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The drivers in the kernel moved out to processes, one at a time (HW-18, DESK-46)
+- The display's driver moved out to a process (HW-18, DESK-46, HW-26)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
 - A login on the console at boot (DESK-45)
@@ -1595,7 +1595,7 @@ Next free id: NET-40
 
 ## Memory and scheduling
 
-Next free id: MEM-29
+Next free id: MEM-30
 
 *Planned*
 
@@ -1659,6 +1659,22 @@ Next free id: MEM-29
     waited for (its address space, page tables and descriptors given
     back at its end), and a ring-3 check of a fork-and-exit loop whose
     orphans are collected slowly shows memory not growing with them.
+- [ ] **MEM-29 The TSC as the clock where Linux trusts it**: on a CPU
+  whose CPUID does not say the TSC is invariant, with no kvmclock (QEMU
+  without KVM, `-cpu max`, as the `desktop_virgl` and `desktop_niri`
+  scenarios run), `clock.zig` makes the HPET the monotonic clock, and
+  the vDSO's `clock_gettime` falls back to the system call, which reads
+  the emulated HPET under QEMU's big lock, where it waits behind the
+  virtio-gpu's work. Linux registers the TSC there too (rated above the
+  HPET), takes `constant_tsc` from the vendor and family as well as from
+  CPUID, and its clocksource watchdog leaves the TSC if it parts from
+  the HPET: programs read the TSC through the vDSO with no system call.
+  To do: the same choice, and a watch after bring-up that falls back
+  to the HPET while programs read the vDSO (with MEM-2).
+  - *Done when*: the vDSO reads the TSC wherever Linux would, a watch
+    falls back to the HPET when the TSC proves unstable, and the cost
+    of `clock_gettime` and glmark2's score in `desktop_virgl` are
+    measured before and after.
 
 *When needed*
 
@@ -2779,7 +2795,7 @@ Next free id: PROG-63
 
 ## Hardware and platform
 
-Next free id: HW-26
+Next free id: HW-27
 
 *Planned* (the first boot on a real machine)
 
@@ -2850,56 +2866,36 @@ Next free id: HW-26
     the other system's partitions is as it was; `myos-install` refuses
     space that is in use.
 
-- [ ] **HW-18 The other drivers moved out, one at a time**:
-  NVMe and the display. Each is one change with its own measurement,
-  the disk's last: NVMe is under every read and write that misses the
-  cache, so its cost in ring 3 (requests in batches, a queue the
-  process and the kernel share, polling while busy) is measured against
-  today's before it replaces the driver in the kernel. What must stay
+- [ ] **HW-18 The display's driver moved out**: virtio-gpu's driver,
+  the last device driver in the kernel that reaches memory by DMA, as a
+  process, with its own measurement. What must stay
   in the kernel is named with its reason (the serial port for the
   kernel's own messages, the timers and the interrupt controllers,
   PCI's enumeration, the PS/2 controller with the kernel console's
   keyboard).
-  - *NVMe, the last step* (the IOMMU's side, the kernel's side of a
-    disk whose driver is a process, `kernel/pcblock.zig`, and the driver
-    as a process, `drivers/nvme_driver.zig`, which drives the
-    controllers the kernel's driver leaves, are there; the `nvme_proc`
-    scenario runs the NVMe cases on it, kills it under myfs writes and
-    checks the volume with `fsck-myfs`):
-    - *The switch*: the in-kernel `nvme*.zig` removed (the host tests
-      of `nvme_cmd.zig` kept); the first controller's disk named
-      `nvme0n1` and made when its driver program is found; the boot and
-      the test kernel wait for the disk's driver to say it has attached
-      (up to 10 s: a controller's CAP.TO can be several seconds) or go
-      on without the disk with a log line; a machine without an IOMMU
-      has no disk (the initrd alone) until HW-25; the cases on
-      `nvme0n1` through `nvme_target.zig` all on the process. The
-      storage benchmarks under KVM with QEMU's `intel-iommu`, medians
-      of 3, against today's ring-0 NVMe passed through, from the same
-      filesystem (`BENCH_NVME=process`): within 10% everywhere, QEMU's
-      cost of translating the disk's DMA at all counted in it; a gap
-      beyond explained with the disk's notes (`bench,note,nvme0n1`).
-      Today 148 of 152 are within it
-      ([numbers](development.md#a-disk-whose-driver-is-a-process));
-      over it are FAT32's sequential writes with 1 and 2 threads (11
-      and 12%), its cached random writes with 1 thread (20%; 13% faster
-      than the kernel's driver where the look did not stop for other
-      threads) and
-      the cold overlay listing of `/lib` (12%). Before the switch:
-      these brought within it, measured with QEMU's disk image on
-      tmpfs too; why a 512 KiB request's unmapping takes 120 to 130 µs
-      while the pool is mapped (11 µs without it).
   - *Done when*: no device driver but those named is in
-    ring 0; the suite and every scenario pass; and the storage and
-    network benchmarks are within what was decided, in numbers, when
-    each driver's cost was measured.
+    ring 0; the suite and every scenario pass; and the display's cost
+    in ring 3 is measured against the driver in the kernel, within what
+    is decided then, in numbers.
+
+- [ ] **HW-26 A disk under CPU load**: while it has requests in flight,
+  the disk's driver program looks for their answers between
+  `sched_yield`s (`pollBlock`). With the CPUs busy the yield hands the CPU
+  to another program and the driver stays ready but not running, so the
+  device's interrupt wakes nothing and an answer waits until that
+  program blocks. The display's driver lost two thirds of a glmark2
+  scene the same way, and spins a short while instead.
+  - *Done when*: a storage benchmark with the CPUs kept busy is measured
+    before and after, the driver no longer loses its answers to the
+    yield, and the numbers are in development.md.
 
 *When needed*
 
 - [ ] **HW-25 Devices on a machine without an IOMMU**: a driver process is
   given a device only under VT-d or AMD-Vi, so a machine whose IOMMU is
   missing or off in the firmware (and a VM without an emulated one) has
-  no network, no USB keyboard or mouse, and no disk driven by a process.
+  no network, no USB keyboard or mouse, and no disk: MyOS runs from the
+  initrd alone.
   A way for such a machine, decided then: an opt-in mode with DMA not
   confined (Linux's VFIO no-IOMMU is the comparison), or drivers kept in
   the kernel for it.
@@ -3264,23 +3260,29 @@ them, and a graphical terminal runs.
 
 *The GPU*
 
-- [ ] **DESK-44 vkcube under host load does not end after `swaymsg
-  kill`**: in `desktop_virgl` with the host's CPUs busy (QEMU held to
-  four loaded CPUs, CI's Mesa), vkcube on Venus renders its frames, but
-  after `swaymsg kill` its window is still there 60 s later
-  (`vkcube-closed=1`), with Mesa patched and unpatched alike; once it
-  showed no new frame after its first either (`screen-check frame`
-  failed). The render
-  server is idle then and the Venus context gone: vkcube waits on
-  something inside the guest. Not seen again in five loaded runs at
-  QEMU's own priority (glmark2 scoring 195 to 209; the runs that failed
-  scored about 165). Two places it may wait, from reading Mesa: its
-  Wayland WSI waiting on its own event queue with no time limit while
-  the window's close sits on the default queue, or the teardown after
-  `vkDestroyInstance`.
-  - *Needs* nothing. *Done when*: where vkcube waits in the guest is
-    found and fixed, and loaded runs of `desktop_virgl` show its window
-    gone after the kill.
+- [ ] **DESK-44 Venus's ring left asleep with work in it, worked around
+  in `desktop_virgl`**: under host load, with QEMU without KVM, vkcube
+  on Venus at times stops drawing and its window does not close after
+  `swaymsg kill`. Its one thread polls a fence for ever (its log: "stuck
+  in fence wait"), while the host's ring thread (virglrenderer's
+  `vkr_ring_thread`) sleeps until it is woken (`vkNotifyRingMESA`).
+  Mesa's Venus driver, which wakes it (`vn_ring_submit_internal` in
+  `src/virtio/vulkan/vn_ring.c`), can leave it asleep in two ways. In
+  Debian's 25.0.7, the guest's, the tail is stored with release order
+  before the idle flag is loaded, and the two may pass each other (Mesa
+  fixed that in 26.0). In every version, including Mesa's main, the
+  driver sends a wake-up at most once a millisecond, timed after it has
+  read the flag, and can skip one that is needed. Which of the two
+  happens here is not known. Every `clock_gettime` there is a system
+  call reading the emulated HPET (MEM-29), which widens the second
+  one's window. The session runs vkcube with
+  `VN_PERF=no_fence_feedback`: a fence is then asked through the ring,
+  and those calls wake it again. Without it, about 1 run of CI's gpu
+  job in 5 hung; with it, none has. When Debian's
+  `mesa-vulkan-drivers` has the fixes, the variable goes from
+  `tests/shell/session-desktop-virgl.txt`.
+  - *Done when*: a Mesa with both fixed is the guest's, and vkcube runs
+    in `desktop_virgl` without `VN_PERF`.
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
   takes no fence today. The plane's `IN_FENCE_FD` is there and takes
   only -1 (`EINVAL` for a descriptor, as Linux answers one that is no

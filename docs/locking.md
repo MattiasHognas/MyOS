@@ -152,7 +152,6 @@ What follows from them:
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
 | An epoll instance's ready-list lock | `epoll_ready` | The watches of the instance that have something to report; a watched object's change puts a watch on it holding the object's pollers' lock | `epoll.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
-| An NVMe queue pair's lock (the admin queue's, and each CPU's I/O queue's) | `nvme_queue` | Its submission and completion queues, the command IDs in flight and the threads waiting for each; taken by a thread submitting a command, by the interrupt handler of the CPU the queue's interrupts go to, which wakes the threads whose commands completed and ends the requests of those nobody waits for (their callbacks called once it is let go), by the driver's watchdog, and by a controller reset, which ends the commands still in flight and empties the queue; never two at once; released while a thread sleeps, and while it sends an Abort for its command or resets the controller. The admin queue's is also the condition lock of the threads waiting for a reset to end | `drivers/nvme.zig` |
 | Timer lock | `timer` | A CPU's timer queue (one lock for each CPU's; never two held) | `timer.zig` |
 | Scheduler lock (one, global) | `scheduler` | Every CPU's ready queue, every thread's `state`, `link`, `on_cpu` and wake-up permit, the idle CPUs, the zombie list | `thread.zig` |
 | Heap lock | `kernel_region` | The kernel heap, and the page tables of the heap's region | `heap.zig` |
@@ -208,16 +207,15 @@ above it or of its own rank.
 19. `readiness`: an object's pollers' lock (`readiness.zig`)
 20. `epoll_ready`: an epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock
 21. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
-22. `nvme_queue`: an NVMe queue pair's lock (`drivers/nvme.zig`; never two of them), also taken by the interrupt handler of the queue's CPU and by a reset, one queue at a time; a thread waiting for a command sets a timer and is woken under it
-23. `timer`: a CPU's timer lock
-24. `scheduler`: the scheduler lock
-25. `heap_cache`: a CPU's heap-cache lock (never two of them)
-26. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
-27. `page_cache`: a CPU's cache of free pages' lock (never two of them)
-28. `page_allocator`: the page-allocator lock
-29. `random`: the random-generator lock
-30. `pci_config`: the PCI configuration lock
-31. `console`: the console lock
+22. `timer`: a CPU's timer lock
+23. `scheduler`: the scheduler lock
+24. `heap_cache`: a CPU's heap-cache lock (never two of them)
+25. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
+26. `page_cache`: a CPU's cache of free pages' lock (never two of them)
+27. `page_allocator`: the page-allocator lock
+28. `random`: the random-generator lock
+29. `pci_config`: the PCI configuration lock
+30. `console`: the console lock
 
 `tests/host/lock_order_test.zig` holds the ranks to this order.
 
@@ -424,14 +422,11 @@ on its instance's ready list and ends the requests of the threads in
 `epoll_wait` (the instance's queue). The edges are Linux's
 (`epoll.zig`).
 
-**The disk.** An NVMe command is a request too: the driver keeps the
-request of each command ID, and the interrupt that takes the completion
-ends it, after letting the queue's lock go (its callback may take the
-page cache's lock, which ranks before the queue's). A status that asks
-for the command to be sent again sends it again from there; a command
-ended by a controller reset is sent again by the reset once the
-controller is back; a command that takes too long is found by the
-driver's watchdog, which aborts it and resets the controller. The page
+**The disk.** A disk request is a request too: it is put in the ring of
+the disk's driver, a process (`pcblock.zig`), and ended when the driver
+tells of its end (`BLOCK_KICK`), with no lock held, by the driver's
+thread or a thread of the kernel's; what is sent again, aborted or
+reset is the driver's own. The page
 cache's requests of many pages (`pagecache_core.Run`) are started by
 the I/O threads and ended by those callbacks, so an I/O thread waits
 for none of them: it starts what is queued and takes the next. A request that failed is
@@ -439,8 +434,7 @@ handed back to an I/O thread, which tries its pages one at a time on its
 own stack.
 
 **Lock order.** A request's queue is under its object's lock, a
-condition lock. The disk's callbacks run in the interrupt handler with
-no lock held, and take the page cache's lock (`cached_pages`). The page
+condition lock. The disk's callbacks run with no lock held, and take the page cache's lock (`cached_pages`). The page
 cache's index has locks of its own (`cached_index`, one per group of
 hash chains), taken after
 `cached_pages`, or alone by a read of cached pages, which also tells its

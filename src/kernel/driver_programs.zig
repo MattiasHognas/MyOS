@@ -15,11 +15,12 @@
 //! Input devices (a virtio keyboard, a USB controller's keyboards and
 //! mice) get their event devices from their first driver
 //! (`pcinput.zig`), and keep them while drivers come and go.
-//! An NVMe controller the kernel's own driver left (`pci.unbind`) gets
-//! the kernel's disk before the first start (`pcblock.zig`), named on
-//! from the kernel's own (`nvme1n1`), registered when its driver first
+//! An NVMe controller gets the kernel's disk before the first start
+//! (`pcblock.zig`), named in the order the controllers were found
+//! (`nvme0n1`, `nvme1n1`, ...), registered when its driver first
 //! attaches; the test kernel starts its build with the faults the tests
-//! make (`/test/nvmedrv`) instead of the one that ships.
+//! make (`/test/nvmedrv`) instead of the one that ships. There is no NVMe
+//! driver in the kernel: a machine without an IOMMU has no NVMe disk.
 //!
 //! Starting again: a moment after the end, longer each time one ends
 //! soon after it started (a driver that cannot bring its device up must
@@ -50,7 +51,6 @@ const process = @import("process.zig");
 const thread = @import("thread.zig");
 const timer = @import("timer.zig");
 const pcblock = @import("pcblock.zig");
-const nvme = @import("../drivers/nvme.zig");
 const build_options = @import("build_options");
 
 const log = std.log.scoped(.drivers);
@@ -140,8 +140,7 @@ pub fn matches(d: *const driver.Descriptor, dev: pci.Device) bool {
 /// handed out are found, before the network stack takes its card.
 pub fn find(tar: []const u8) void {
     var cards: usize = 0;
-    // The disks' names go on from the kernel's own NVMe controller's.
-    var nvme_disks: usize = @intFromBool(nvme.ready);
+    var nvme_disks: usize = 0;
     for (programs) |program| {
         const name = program.name;
         var path_buf: [64]u8 = undefined;
@@ -312,7 +311,8 @@ pub fn waitCards(ms: u64) bool {
 /// Wait until every disk with a driver has it attached and serving, and
 /// is registered with its partitions, for up to `ms` milliseconds
 /// (a controller's CAP.TO can be several seconds): false if one has not
-/// by then. For the test kernel's cases and benchmarks on such a disk.
+/// by then. For the boot, before the system's image is looked for on
+/// the disks, and for the test kernel.
 pub fn waitDisks(ms: u64) bool {
     const until = timer.now() + ms * timer.HZ / 1000;
     while (true) {

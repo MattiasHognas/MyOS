@@ -13,7 +13,6 @@ const usercopy = kernel_root.arch.x86_64.usercopy;
 const idt = kernel_root.arch.x86_64.idt;
 const gdt = kernel_root.arch.x86_64.gdt;
 const uaccess = kernel_root.kernel.uaccess;
-const nvme = kernel_root.drivers.nvme;
 const elf = kernel_root.kernel.elf;
 const heap = kernel_root.kernel.heap;
 const kstack = kernel_root.kernel.kstack;
@@ -566,16 +565,6 @@ pub fn tarfsRead(image: []const u8, path: []const u8, offset: u64, buf: []u8) ?u
     defer _ = tarfs.use(kernel_root.initrd_image);
     const node = fs.lookup(fs.ctx, path) orelse return null;
     return vfs.read(&node, offset, buf);
-}
-
-/// Read the sector at `lba` from the NVMe disk into `buf`.
-/// Returns the sector's bytes, or null if there is no working NVMe disk or
-/// The read fails.
-pub fn nvmeRead(lba: u64, buf: []u8) ?[]u8 {
-    if (!nvme.ready) return null;
-    const sector = buf[0..nvme.sector_size];
-    nvme.read(lba, 1, sector) catch return null;
-    return sector;
 }
 
 /// A block device (`src/kernel/block/device.zig`).
@@ -2300,9 +2289,15 @@ pub const Footprint = struct {
     threads_made: usize = 0,
     threads_freed: usize = 0,
     processes: usize = 0,
+    /// Requests sent to the disks' drivers since boot. The free pages are
+    /// compared only when none was sent between two footprints: a disk's
+    /// driver is a process, whose own memory moves as it works (its stack
+    /// reaching a page it had not, a new process after a kill), and the
+    /// IOMMU keeps the tables its requests' mappings made.
+    disk_sent: u64 = 0,
 
     pub fn eql(a: Footprint, b: Footprint) bool {
-        return a.pages == b.pages and a.heap_bytes == b.heap_bytes and a.stacks == b.stacks;
+        return (a.pages == b.pages or a.disk_sent != b.disk_sent) and a.heap_bytes == b.heap_bytes and a.stacks == b.stacks;
     }
 };
 
@@ -2324,6 +2319,7 @@ pub fn footprint() Footprint {
         f.threads_made = made;
         f.threads_freed = freed;
         f.processes = process.liveCount();
+        for (kernel_root.kernel.pcblock.all()) |*d| f.disk_sent += @atomicLoad(u64, &d.stats.sent, .monotonic);
         if (thread.spawnedCount() == made and thread.reapedCount() == freed and settled()) break;
     }
     return f;
@@ -5150,15 +5146,26 @@ pub fn waitQueueChecks() u32 {
 
 /// What a sleep on a timer of the case's own (`sleepSeen`) saw: how long
 /// it took, when its timer was due, what the timer interrupt that fired
-/// it was set for (`PerCpu.timer_came_for`), on which CPU, and how many
-/// timer interrupts the sleeper's CPU took after the one that fired it
-/// until the sleeper ran again (if it ran on the CPU it slept on; else null).
+/// it was set for (`PerCpu.timer_came_for`), on which CPU, how many ticks
+/// of the sleeper's CPU came after the interrupt that fired it until the
+/// sleeper ran again (if it ran on the CPU it slept on; else null), and
+/// whether the thread its CPU ran when it was woken had had a tick yet.
 pub const SleepSeen = struct {
     took_ns: u64,
     due_ns: u64,
     came_for_ns: u64,
     fired_on: usize,
+    /// Counted in the CPU's ticks (`PerCpu.sched_ticks`), where the
+    /// scheduler counts slices and switches; not in its timer interrupts,
+    /// some of which come for another timer only (seen under TCG on a
+    /// loaded host, on one CPU, between a wake and the tick).
     ticks_to_run: ?u64,
+    /// The CPU's thread at the wake had had no tick since it got the CPU
+    /// (`PerCpu.fresh`): a third thread had had the CPU during the sleep,
+    /// or a host held the CPU up and its first tick came in the interrupt
+    /// of the wake. The woken thread then waits for that thread's first
+    /// tick and runs at the next (`thread.preemptForWoken`): two ticks.
+    cpu_fresh: bool,
 
     /// The interrupt that ended it was set for its deadline, not later:
     /// a sleep is "not a tick more" by what the kernel did. How much later
@@ -5179,6 +5186,7 @@ const OwnSleep = struct {
     came_for: u64 = 0,
     fired_on: usize = 0,
     ticks_at_fire: u64 = 0,
+    cpu_fresh: bool = false,
 
     /// In the timer interrupt, as `timer.WakeTimer`'s: what the interrupt
     /// was set for, then the wake, then nothing of the sleeper's touched.
@@ -5187,9 +5195,12 @@ const OwnSleep = struct {
         const c = percpu.current();
         self.came_for = c.timer_came_for;
         self.fired_on = c.id;
-        // (This interrupt is counted already: the count is made before
-        // the timers run.)
-        self.ticks_at_fire = @atomicLoad(u64, &self.on.ticks, .monotonic);
+        // (This interrupt is counted already, if it is the tick: the count
+        // is made before the timers run.)
+        self.ticks_at_fire = @atomicLoad(u64, &self.on.sched_ticks, .monotonic);
+        // (Read before the wake looks at it, and before this interrupt's
+        // tick, if it is one, clears it: `timer.tick` runs the timers first.)
+        self.cpu_fresh = self.on.fresh;
         self.fired.store(true, .release);
         thread.wake(self.sleeper);
         self.finished.store(true, .release);
@@ -5280,7 +5291,7 @@ pub fn sleepSeen(n: u64) SleepSeen {
     while (!s.fired.load(.acquire)) thread.block();
     const took = clock.nanos() - began;
     const here = percpu.current();
-    const ticks_now = @atomicLoad(u64, &here.ticks, .monotonic);
+    const ticks_now = @atomicLoad(u64, &here.sched_ticks, .monotonic);
     while (!s.finished.load(.acquire)) {
         ipi.poll();
         std.atomic.spinLoopHint();
@@ -5291,6 +5302,7 @@ pub fn sleepSeen(n: u64) SleepSeen {
         .came_for_ns = s.came_for,
         .fired_on = s.fired_on,
         .ticks_to_run = if (here == on) ticks_now -% s.ticks_at_fire else null,
+        .cpu_fresh = s.cpu_fresh,
     };
 }
 
@@ -7764,7 +7776,7 @@ pub fn syscallHandlerReplaceable() bool {
 
 var lat_stop: Atomic(bool) = .init(false);
 var lat_done: usize = 0;
-var lat_worst: u64 = 0;
+var lat_seen: WakeLatency = .{};
 const LAT_SLEEPS = 20;
 
 fn latencySpinner() void {
@@ -7774,13 +7786,20 @@ fn latencySpinner() void {
 
 fn latencySleeper() void {
     for (0..LAT_SLEEPS) |_| {
-        // How many timer interrupts its CPU took from the one its timer
-        // fired in until it ran again: the latency, counted where the
-        // slices are counted. (Not ticks of the clock, which a virtual CPU
-        // the host holds up advances while nothing can run.) It is kept
-        // to its CPU, so it wakes where it slept.
+        // How many ticks its CPU took after the interrupt its timer fired
+        // in until it ran again: the latency, counted where the slices
+        // are counted. (Not ticks of the clock, which a virtual CPU the
+        // host holds up advances while nothing can run; nor timer
+        // interrupts, `SleepSeen.ticks_to_run`.) It is kept to its CPU,
+        // so it wakes where it slept.
         const seen = sleepSeen(2);
-        lat_worst = @max(lat_worst, seen.ticks_to_run orelse std.math.maxInt(u64));
+        const ticks = seen.ticks_to_run orelse std.math.maxInt(u64);
+        // A thread on the CPU that had had no tick yet (`SleepSeen.cpu_fresh`):
+        // the woken one waits for its first tick, by design.
+        if (seen.cpu_fresh) {
+            lat_seen.fresh += 1;
+            lat_seen.worst_fresh = @max(lat_seen.worst_fresh, ticks);
+        } else lat_seen.worst = @max(lat_seen.worst, ticks);
     }
     lat_stop.store(true, .release);
     signalDone(&lat_done, &done_queue);
@@ -7791,7 +7810,9 @@ var third_done: usize = 0;
 var third_go: [2]bool = .{ false, false };
 var third_queue: WaitQueue = .{};
 var third_ran_at: [2]u64 = .{ 0, 0 };
-var third_ran_ticks: u64 = 0;
+/// CPU 1's ticks when each ran, read before interrupts were on again
+/// after the switch to it (`thirdWoken`).
+var third_ran_ticks: [2]u64 = .{ 0, 0 };
 var third_next: Atomic(usize) = .init(0);
 
 fn thirdSpinner() void {
@@ -7806,8 +7827,12 @@ fn thirdWoken() void {
         const held = test_lock.acquire();
         defer test_lock.release(held);
         while (!third_go[me]) third_queue.wait(&test_lock);
+        // Read with interrupts still off since the switch to this thread
+        // (the lock keeps them off): the tick it was switched to in. Read
+        // after the lock, it was once a tick later: CPU 1, held up by the
+        // host after the switch, took its next tick first.
+        third_ran_ticks[me] = @atomicLoad(u64, &percpu.current().sched_ticks, .monotonic);
     }
-    if (me == 1) third_ran_ticks = percpu.current().ticks;
     third_ran_at[me] = clock.nanos();
     signalDone(&third_done, &done_queue);
 }
@@ -7837,13 +7862,22 @@ pub fn wokenAfterThird() u32 {
     // a real one) while CPU 1 runs on lets CPU 1 tick through what CPU 0
     // was about to do: its spinner's slice runs out before the third is
     // woken (it then rightly gets a new one: check 5), or ticks pass
-    // between counting and waking the last (check 7). Such a try says
-    // nothing about the scheduler: it is made again (`STALLED`), up to 20
-    // times. A failure is a failure the first time.
+    // between counting and waking the last (check 7). One that holds CPU 1
+    // up before it takes the request to switch for the third does the
+    // same (`THIRD_LATE`). Such a try says nothing about the scheduler: it
+    // is made again, up to 20 times. A failure is a failure the first
+    // time; and a third late every time is one (a CPU that does not
+    // switch when asked).
+    var all_late = true;
     for (0..20) |_| {
         const result = wokenAfterThirdOnce();
-        if (result != STALLED) return result;
+        if (result != STALLED and result != THIRD_LATE) return result;
+        if (result != THIRD_LATE) all_late = false;
         third_stalls += 1;
+    }
+    if (all_late) {
+        kernel_root.print("  woken after a third thread: the third got CPU 1 only at its next tick, 20 times\n", .{});
+        return 8;
     }
     kernel_root.print("  woken after a third thread: CPU 0 stopped mid-try 20 times; nothing measured\n", .{});
     return 0;
@@ -7851,6 +7885,8 @@ pub fn wokenAfterThird() u32 {
 
 /// What a try that CPU 0 was stopped in returns.
 const STALLED: u32 = 100;
+/// What a try returns in which the third got CPU 1 only at a tick.
+const THIRD_LATE: u32 = 101;
 /// Tries made again for it, since boot: for the case's log.
 pub var third_stalls: u64 = 0;
 var third_waited: u64 = 0;
@@ -7868,6 +7904,7 @@ fn wokenAfterThirdOnce() u32 {
     third_done = 0;
     third_go = .{ false, false };
     third_ran_at = .{ 0, 0 };
+    third_ran_ticks = .{ 0, 0 };
     third_next.store(0, .monotonic);
     const one = percpu.get(1);
     var failed: u32 = 0;
@@ -7891,18 +7928,20 @@ fn wokenAfterThirdOnce() u32 {
     var at_ready: u64 = 0;
     while (failed == 0) {
         const on = thread.runningOn(1);
-        at_ready = @atomicLoad(u64, &one.ticks, .monotonic);
+        at_ready = @atomicLoad(u64, &one.sched_ticks, .monotonic);
         const ready = third_next.load(.monotonic) == 2 and on.thread == @as(?*anyopaque, @ptrCast(spinner));
         // Any part of the slice gone and some left: watched for exactly one
         // tick gone, a CPU 0 the host runs seldom missed it for seconds.
-        if (ready and on.slice_left >= 1 and on.slice_left < thread.SLICE_TICKS) break;
+        // (And a tick of its own since it got the CPU: the third then takes
+        // it at once, `ipi.preempt`, not at the tick after the spinner's first.)
+        if (ready and !on.fresh and on.slice_left >= 1 and on.slice_left < thread.SLICE_TICKS) break;
         if (clock.nanos() > until) failed = 3;
         std.atomic.spinLoopHint();
     }
     if (failed == 0) {
         thirdTell(0); // the third: takes the CPU from the spinner, and ends
         // CPU 1 ticked while this CPU got there: it was stopped meanwhile.
-        if (@atomicLoad(u64, &one.ticks, .monotonic) != at_ready) failed = STALLED;
+        if (@atomicLoad(u64, &one.sched_ticks, .monotonic) != at_ready) failed = STALLED;
     }
     var back_left: u32 = 0;
     if (failed == 0) {
@@ -7919,13 +7958,18 @@ fn wokenAfterThirdOnce() u32 {
             std.atomic.spinLoopHint();
         }
     }
+    // The third got the CPU only at a tick of CPU 1, not when it was asked
+    // to switch (`ipi.preempt`): CPU 1 was held up before it took the
+    // request, and that tick may have ended the spinner's slice (it then
+    // rightly comes back to a new one: check 5).
+    if (failed == 0 and third_ran_ticks[0] != at_ready) failed = THIRD_LATE;
     if (failed == 0) {
         // Back to what was left (a tick may have passed: less, never a new slice).
         if (back_left >= thread.SLICE_TICKS) failed = 5;
-        const told = @atomicLoad(u64, &one.ticks, .monotonic);
+        const told = @atomicLoad(u64, &one.sched_ticks, .monotonic);
         thirdTell(1);
         // A tick between counting and the wake: this CPU was stopped.
-        const stalled = @atomicLoad(u64, &one.ticks, .monotonic) != told;
+        const stalled = @atomicLoad(u64, &one.sched_ticks, .monotonic) != told;
         const after = thread.runningOn(1);
         while (third_ran_at[1] == 0) {
             if (clock.nanos() > until) {
@@ -7935,7 +7979,7 @@ fn wokenAfterThirdOnce() u32 {
             std.atomic.spinLoopHint();
         }
         // (Counted in the ticks CPU 1 took meanwhile: the spinner had two at most.)
-        third_waited = third_ran_ticks -| told;
+        third_waited = third_ran_ticks[1] -| told;
         if (failed == 0 and stalled) failed = STALLED;
         if (failed == 0 and third_waited > 2) {
             failed = 7;
@@ -7957,15 +8001,200 @@ fn wokenAfterThirdOnce() u32 {
     return failed;
 }
 
+var end_stop: Atomic(bool) = .init(false);
+var end_release: Atomic(bool) = .init(false);
+var end_done: usize = 0;
+var end_go: bool = false;
+var end_queue: WaitQueue = .{};
+var end_waiting: Atomic(bool) = .init(false);
+/// CPU 1's ticks, one more (0: not yet): when the third began, when it
+/// was let go, and when the woken one ran.
+var end_third_from: Atomic(u64) = .init(0);
+var end_third_to: Atomic(u64) = .init(0);
+var end_woken_at: Atomic(u64) = .init(0);
+
+fn endSpinner() void {
+    while (!end_stop.load(.acquire)) std.atomic.spinLoopHint();
+    signalDone(&end_done, &done_queue);
+}
+
+/// Holds the CPU from when it gets it until it is let go.
+fn endThird() void {
+    const c = percpu.current();
+    end_third_from.store(@atomicLoad(u64, &c.sched_ticks, .monotonic) + 1, .release);
+    while (!end_release.load(.acquire)) std.atomic.spinLoopHint();
+    end_third_to.store(@atomicLoad(u64, &c.sched_ticks, .monotonic) + 1, .release);
+    signalDone(&end_done, &done_queue);
+}
+
+/// Waits to be told, and says when it then ran.
+fn endWoken() void {
+    {
+        const held = test_lock.acquire();
+        defer test_lock.release(held);
+        end_waiting.store(true, .release);
+        while (!end_go) end_queue.wait(&test_lock);
+        // Read before interrupts are on again after the switch to this
+        // thread: the tick it was switched to in (`thirdWoken`).
+        end_woken_at.store(@atomicLoad(u64, &percpu.current().sched_ticks, .monotonic) + 1, .release);
+    }
+    signalDone(&end_done, &done_queue);
+}
+
+fn endTell() void {
+    const held = test_lock.acquire();
+    defer test_lock.release(held);
+    end_go = true;
+    _ = end_queue.wakeAll();
+}
+
+/// A thread woken while a third has the CPU, which a busy thread's slice
+/// ran out for, does not wait out the busy thread's next slice. On CPU 1
+/// (every thread here is kept to it; this one to CPU 0): a spinner and a
+/// sleeper; a third started while the spinner runs (started, not woken,
+/// it asks for no switch: it waits for the spinner's slice to end, takes
+/// the CPU at its last tick, and holds it); then the sleeper woken, while
+/// the third still has the CPU; then the third let go. The spinner, first
+/// in the queue, gets the CPU back with a new slice; the woken one must
+/// run when CPU 1 has taken two ticks at most since (the spinner's first
+/// and the next), not the five of the spinner's slice: the request to
+/// switch for it used to be dropped as the spinner came back to a whole
+/// slice. Needs two CPUs (0 without them). Returns 0, or the first
+/// failing check.
+pub fn wokenAtSliceEnd() u32 {
+    if (percpu.count() < 2 or thread.isParked(1) or thread.isParked(0)) return 0;
+    // As `wokenAfterThird`: a try in which CPU 0 was stopped while CPU 1
+    // ticked on through what it was about to do is made again.
+    for (0..20) |_| {
+        const result = wokenAtSliceEndOnce();
+        if (result != STALLED) return result;
+        end_stalls += 1;
+    }
+    kernel_root.print("  woken at a slice's end: CPU 0 stopped mid-try 20 times; nothing measured\n", .{});
+    return 0;
+}
+
+/// Tries made again (`STALLED`), since boot: for the case's log.
+pub var end_stalls: u64 = 0;
+
+fn wokenAtSliceEndOnce() u32 {
+    const mine = thread.affinityOf(thread.current());
+    thread.setAffinity(thread.current(), 1 << 0);
+    thread.moveIfNotAllowed();
+    defer thread.setAffinity(thread.current(), mine);
+    // (Slices are counted by ticks, and a thread alone on a CPU takes none.)
+    const no_tick = timer.no_tick_when_alone;
+    @atomicStore(bool, &timer.no_tick_when_alone, false, .monotonic);
+    defer @atomicStore(bool, &timer.no_tick_when_alone, no_tick, .monotonic);
+    end_stop.store(false, .release);
+    end_release.store(false, .release);
+    end_done = 0;
+    end_go = false;
+    end_waiting.store(false, .release);
+    end_third_from.store(0, .release);
+    end_third_to.store(0, .release);
+    end_woken_at.store(0, .release);
+    const one = percpu.get(1);
+    var failed: u32 = 0;
+    var started: usize = 0;
+    const spinner = thread.create(endSpinner, null) catch return 1;
+    spinner.affinity = 1 << 1;
+    thread.start(spinner);
+    started += 1;
+    var third: ?*thread.Thread = null;
+    if (thread.create(endWoken, null)) |t| {
+        t.affinity = 1 << 1;
+        thread.start(t);
+        started += 1;
+        third = thread.create(endThird, null) catch null;
+    } else |_| {}
+    if (third == null) failed = 2;
+    // The sleeper waits, and the spinner runs with nobody queued; its
+    // slice has `left` ticks left. (Any number: the third, started, waits
+    // for the slice's end. Watched for one tick left alone, a CPU 0 the
+    // host held up missed it for seconds.)
+    const until = clock.nanos() + 3 * std.time.ns_per_s;
+    var at_ready: u64 = 0;
+    var left: u64 = 0;
+    while (failed == 0) {
+        const on = thread.runningOn(1);
+        at_ready = @atomicLoad(u64, &one.sched_ticks, .monotonic);
+        left = on.slice_left;
+        const ready = end_waiting.load(.acquire) and on.thread == @as(?*anyopaque, @ptrCast(spinner));
+        if (ready and left >= 1 and !on.switch_asked and on.queued == 0) break;
+        if (clock.nanos() > until) failed = 3;
+        std.atomic.spinLoopHint();
+    }
+    if (failed == 0) {
+        third.?.affinity = 1 << 1;
+        thread.start(third.?);
+        third = null;
+        started += 1;
+        while (end_third_from.load(.acquire) == 0) {
+            if (clock.nanos() > until) {
+                failed = 4;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+    // It took the CPU at the slice's last tick, not later (nor earlier:
+    // CPU 1 ticked between the two readings above, or before the third
+    // was there to take the CPU, CPU 0 held up meanwhile).
+    const taken_at = at_ready + left;
+    if (failed == 0 and end_third_from.load(.acquire) != taken_at + 1) failed = STALLED;
+    if (failed == 0) {
+        endTell(); // queued behind the spinner, while the third has the CPU
+        // The third must not have had a tick of its own yet: with one it
+        // is switched from for the woken one, `wokenAfterThird`'s path.
+        const third_ticked = @atomicLoad(u64, &one.sched_ticks, .monotonic) != taken_at;
+        end_release.store(true, .release);
+        if (third_ticked) failed = STALLED;
+    }
+    if (failed == 0) {
+        while (end_woken_at.load(.acquire) == 0 or end_third_to.load(.acquire) == 0) {
+            if (clock.nanos() > until) {
+                failed = 5;
+                break;
+            }
+            std.atomic.spinLoopHint();
+        }
+    }
+    if (failed == 0) {
+        // In CPU 1's ticks after the third let it go.
+        const waited = end_woken_at.load(.acquire) -| end_third_to.load(.acquire);
+        if (waited > 2) {
+            failed = 6;
+            kernel_root.print("  woken at a slice's end: ran after {d} ticks of CPU 1 (a slice is {d})\n", .{ waited, thread.SLICE_TICKS });
+        }
+    }
+    if (third) |t| thread.destroy(t);
+    end_stop.store(true, .release);
+    end_release.store(true, .release);
+    endTell();
+    waitForDone(&end_done, started, &done_queue);
+    return failed;
+}
+
+/// What `wakeLatency` saw: the most ticks from a wake to running.
+pub const WakeLatency = struct {
+    /// Of the wakes that found the CPU's thread had had its tick.
+    worst: u64 = 0,
+    /// Of those that found it had not (`SleepSeen.cpu_fresh`), and how many.
+    worst_fresh: u64 = 0,
+    fresh: u64 = 0,
+};
+
 /// With a spinning thread on every CPU, a thread that sleeps 2 ticks over
-/// and over, kept to a CPU: returns the most timer interrupts that CPU took
-/// after the one its timer fired in until it ran again (null if a thread
-/// could not be made). Without preemption on wake-up that is up to a time
-/// slice.
-pub fn wakeLatency() ?u64 {
+/// and over, kept to a CPU: returns the most ticks that CPU took after the
+/// interrupt its timer fired in until it ran again (null if a thread
+/// could not be made), apart for the wakes that found the CPU's thread
+/// without a tick of its own yet. Without preemption on wake-up that is
+/// up to a time slice.
+pub fn wakeLatency() ?WakeLatency {
     lat_stop.store(false, .release);
     lat_done = 0;
-    lat_worst = 0;
+    lat_seen = .{};
     // A spinner kept to each CPU that takes threads, and the sleeper to
     // the last of them.
     var started: usize = 0;
@@ -7984,7 +8213,7 @@ pub fn wakeLatency() ?u64 {
         started += 1;
     } else |_| lat_stop.store(true, .release);
     waitForDone(&lat_done, started, &done_queue);
-    return if (started == schedulingCpus() + 1) lat_worst else null;
+    return if (started == schedulingCpus() + 1) lat_seen else null;
 }
 
 /// A kernel page whose permissions are widened without a flush, as
@@ -8182,8 +8411,6 @@ pub fn clockChecks() u32 {
 
 // NVMe
 
-/// The NVMe driver, for the cases that look at it directly.
-pub const nvme_driver = nvme;
 /// Which NVMe disk the NVMe helpers use, and what they see of its driver.
 pub const nvme_target = @import("nvme_target.zig");
 const disk_target = nvme_target;
@@ -8292,25 +8519,18 @@ pub fn nvmeParallel(first: u64) u32 {
 
 // NVMe: recovery, queues
 
-/// Workers of `nvmeResetUnderLoad` and `nvmePerCpu`: how many there are,
+/// Workers of `nvmeResetUnderLoad`: how many there are,
 /// how many have finished, and the errors they met.
 var nvme_stop: Atomic(bool) = .init(false);
-/// The CPU each worker of `nvmePerCpu` keeps to (null: any).
-var nvme_pinned: bool = false;
 /// Rounds each worker has done.
 var nvme_rounds: [NVME_WORKERS]Atomic(u32) = @splat(.init(0));
 
-/// One of the workers of `nvmeResetUnderLoad` and `nvmePerCpu`: writes and
-/// reads back its own blocks, round after round, until told to stop and
-/// at least `NVME_ROUNDS` rounds are done; with `nvme_pinned`, worker n
-/// first moves to CPU n and checks it stays there.
+/// One of the workers of `nvmeResetUnderLoad`: writes and reads back its
+/// own blocks, round after round, until told to stop and at least
+/// `NVME_ROUNDS` rounds are done.
 fn nvmeLoadWorker() void {
     defer signalDone(&nvme_done, &done_queue);
     const me = nvme_next_worker.fetchAdd(1, .monotonic);
-    if (nvme_pinned) {
-        thread.setAffinity(thread.current(), @as(u64, 1) << @intCast(me));
-        thread.moveIfNotAllowed();
-    }
     const d = blockDevice(disk_target.name("")) orelse return noteNvmeError();
     const len = 64 * 512;
     const w = heap.allocator.alloc(u8, len) catch return noteNvmeError();
@@ -8328,23 +8548,14 @@ fn nvmeLoadWorker() void {
         @memset(r[0 .. n * 512], 0xEE);
         d.read(lba, n, r[0 .. n * 512]) catch return noteNvmeError();
         if (!isDiskPattern(r[0 .. n * 512], lba, seed)) return noteNvmeError();
-        if (nvme_pinned and !onCpu(me)) return noteNvmeError();
         nvme_rounds[me].store(round + 1, .release);
     }
 }
 
-/// True if the calling thread runs on CPU number `n` now.
-fn onCpu(n: usize) bool {
-    const flags = cpu.saveAndDisableInterrupts();
-    defer cpu.restoreInterrupts(flags);
-    return percpu.current().id == n;
-}
-
 /// Start `n` workers of `nvmeLoadWorker` on the blocks from `first`;
 /// false if not all could be started (those that were are waited for).
-fn startNvmeWorkers(first: u64, n: usize, pinned: bool) bool {
+fn startNvmeWorkers(first: u64, n: usize) bool {
     nvme_first = first;
-    nvme_pinned = pinned;
     nvme_stop.store(false, .release);
     nvme_next_worker.store(0, .monotonic);
     nvme_errors.store(0, .monotonic);
@@ -8362,7 +8573,7 @@ fn startNvmeWorkers(first: u64, n: usize, pinned: bool) bool {
 
 /// The controller reset three times while eight threads write and read
 /// the disk (`nvmeLoadWorker`), each time with commands of theirs held
-/// unstarted in the queues (`nvme.hold_doorbell`), so that the reset ends
+/// unstarted in the queues (`nvme_target.hold`), so that the reset ends
 /// commands in flight and they are sent again: every worker's every
 /// round reads back what it wrote, no request fails, and nothing is left
 /// allocated. Returns 0 or the first failing check.
@@ -8371,7 +8582,7 @@ pub fn nvmeResetUnderLoad(first: u64) u32 {
     const resets = disk_target.resets();
     const retries = disk_target.retries();
     const failures = disk_target.failures();
-    if (!startNvmeWorkers(first, NVME_WORKERS, false)) return 1;
+    if (!startNvmeWorkers(first, NVME_WORKERS)) return 1;
     var asked = true;
     for (0..3) |_| {
         timer.sleepMs(30);
@@ -8389,35 +8600,6 @@ pub fn nvmeResetUnderLoad(first: u64) u32 {
     if (disk_target.failures() != failures) return 6;
     for (&nvme_rounds) |*x| if (x.load(.monotonic) < NVME_ROUNDS) return 7;
     return if (untilFootprint(before)) 0 else 8;
-}
-
-/// A worker on every CPU that runs threads, each kept to its CPU, all
-/// writing and reading the disk at once: each CPU's commands go to its
-/// own queue (`nvme.queueOfCpu`), one per CPU, and that queue's
-/// completions come by interrupt to that CPU. Returns 0 or the first
-/// failing check.
-pub fn nvmePerCpu(first: u64) u32 {
-    const before = footprint();
-    const cpus = percpu.count();
-    for (1..cpus) |i| if (thread.isParked(i)) return 1;
-    if (nvme.ioQueues() != @min(cpus, nvme.max_io_queues)) return 2;
-    var queues_before: [NVME_WORKERS]nvme.QueueStats = undefined;
-    const workers = @min(cpus, NVME_WORKERS);
-    for (0..workers) |i| queues_before[i] = nvme.queueStats(nvme.queueOfCpu(@intCast(i)));
-    if (!startNvmeWorkers(first, workers, true)) return 3;
-    nvme_stop.store(true, .release);
-    waitForDone(&nvme_done, workers, &done_queue);
-    if (nvme_errors.load(.monotonic) != 0) return 4;
-    for (0..workers) |i| {
-        const q = nvme.queueOfCpu(@intCast(i));
-        if (q != i) return 5; // CPU i, queue i
-        const now = nvme.queueStats(q);
-        // Its worker's writes and reads at least (two commands a round).
-        if (now.commands - queues_before[i].commands < 2 * NVME_ROUNDS) return 6;
-        if (now.irq_cpu != i) return 7;
-        if (now.by_interrupt == queues_before[i].by_interrupt) return 8;
-    }
-    return if (untilFootprint(before)) 0 else 9;
 }
 
 /// `len` bytes from the kernel heap, or null.
@@ -9739,7 +9921,6 @@ pub fn pageCacheNvmeRuns() u32 {
         }
         disk_target.resetPeak();
         const started_before = pagecache.stats().started;
-        const by_waiter_before = disk_target.byWaiter();
         pagecache.prefetch(o, RUN_FIRST, RUN_PAGES);
         @memset(buf, 0);
         for (0..RUN_PAGES) |p| {
@@ -9747,10 +9928,9 @@ pub fn pageCacheNvmeRuns() u32 {
         }
         if (!isDiskPattern(buf, RUN_FIRST * 8, 21)) return 25;
         if (pagecache.stats().started < started_before + 8) return 26;
-        // (A driver that is a process looks at its queues on its way back
-        // to waiting, and may find completions there before their
-        // interrupt: no thread waits for them either way.)
-        if (disk_target.proc_disk == null and disk_target.byWaiter() != by_waiter_before) return 27;
+        // (The driver looks at its queues on its way back to waiting, and
+        // may find completions there before their interrupt: no thread of
+        // the kernel's waits for them either way, so that is not counted.)
         // Put back.
         _ = pagecache.write(o, RUN_FIRST * CACHE_PAGE, saved) catch return 17;
         pagecache.sync(o) catch return 18;

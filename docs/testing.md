@@ -30,7 +30,7 @@ larger areas in files of their own:
 | `drm_cases.zig`, `fb_cases.zig`, `input_cases.zig` | The display through DRM, the framebuffer and the console, the input devices |
 | `iommu_cases.zig` | The IOMMU's mappings made one request at a time, on QEMU's `edu` device: DMA through them, a page the device may only read, an unmapped page out of its reach at once, pages held while mapped, a 2 MiB leaf; the time a mapping and its unmapping take |
 | `pcblock_cases.zig` | A disk whose driver is a process, driven by `/test/blockdrv` on QEMU's `edu` device: registered at the first attach, read and written through its rings (pages as they are, and a buffer copied), DMA outside a write's pages stopped, another geometry and ends of no request refused, a request ended while the driver has another (by the kernel's thread, its page out of the window as it ends), a killed driver's requests ended once by the next, 256 in flight, a stuck driver killed by the kernel, requests copied through the disk's pool (a driver killed with some, their pages changed after they were made), a request with no driver ended with `NoDevice` |
-| `nvme_proc_cases.zig`, `nvme_target.zig` | An NVMe disk whose driver is a process (`/test/nvmedrv`, the `nvme_proc` scenario): the NVMe cases of `main.zig` run on it too, through `nvme_target.zig`, which says which disk they use and gives them its driver's counters and faults (the kernel's driver's, or the process's through the shared header's test control, which also has it wait for its interrupt without looking first where a case counts completions by interrupt); and its own: 256 requests of 128 pages given to a driver as it starts, spread over its queues, their ends looked for before it waits, with the longest hold of the ring's lock (`MYOS_NVME_PUMP_MAX_NS`); a myfs volume written while the driver is killed ten times, read back whole after a remount; a controller given up on, then the driver killed and started again |
+| `nvme_proc_cases.zig`, `nvme_target.zig` | The NVMe disks, whose driver is a process (`/test/nvmedrv`): the NVMe cases of `main.zig` run on `nvme0n1`, and in the `nvme_proc` scenario on a second controller's `nvme1n1`, through `nvme_target.zig`, which says which disk they use and gives them its driver's counters and faults (through the shared header's test control, which also has it wait for its interrupt without looking first where a case counts completions by interrupt); and on the second disk alone: 256 requests of 128 pages given to a driver as it starts, spread over its queues, their ends looked for before it waits, with the longest hold of the ring's lock (`MYOS_NVME_PUMP_MAX_NS`); a myfs volume written while the driver is killed ten times, read back whole after a remount; a controller given up on, then the driver killed and started again |
 | `fw_cfg.zig` | Reading the scenario's name from QEMU |
 
 ## QEMU integration-test scenarios
@@ -57,7 +57,7 @@ The suites:
 | `usb` | The usb case alone, with an xHCI controller, a USB keyboard, mouse and tablet, the controller's driver a process behind the IOMMU: the devices are enumerated and bound, and the host injects a tablet move, keys and a mouse move and click through QMP once the kernel prints `MYOS_USB_KEYS` (the keys read from the terminal and the event devices); then the driver killed with a key down and started again, the key let go of and the same event devices attached again; then `/test/evdev usb-latency`, the latency of 40 key events through the second driver, each press a character on the terminal too (`MYOS_USB_CPU=host` for KVM) | Exit code 0, the driver started and started again, the ports, slots and three devices bound, the tablet's report in the driver's line, the latency line, no xHCI driver in the kernel, `MYOS_TEST_SUMMARY passed=1 failed=0`, the stack peak under its limit |
 | `userdriver` | The driver cases with QEMU's `edu` device behind Intel's IOMMU (`-device intel-iommu,intremap=on`, `-machine q35,kernel-irqchip=split`): `/test/pcidev` drives it from ring 3, its interrupt, DMA, two DMAs outside its memory, a driver killed while its DMA runs; then the kernel claims it and has it copy through mappings made one request at a time (`iommu_cases.zig`), and times them (`MYOS_USERDRIVER_CPU=host,+invtsc` for KVM, where the TSC gives the times); then a disk whose driver is `/test/blockdrv` (`pcblock_cases.zig`) | Exit code 0, the unit and the device found, translation turned on, the two faults logged (a write, and a read of `0xf000000`), the device taken back, `MYOS_TEST_SUMMARY passed=4 failed=0`, no case skipped, the stack peak reported |
 | `userdriver_amd` | As `userdriver`, behind AMD's IOMMU (as `e1000e_amd`); the fw_cfg entry `opt/myos/qemu-amd-iommu` says the IOMMU is QEMU's, so `/test/pcidev` is given `qemu-amd` | As `userdriver`, with the AMD-Vi unit found; the two DMAs outside its memory logged as page faults, a write's and a read's by their reasons (QEMU's `amd-iommu` 11.1 writes every event's address as 0 and a page fault's access outside the RW flag) |
-| `nvme_proc` | The cases of an NVMe disk whose driver is a process: a second NVMe controller with a copy of the test disk, behind Intel's IOMMU (as `userdriver`), which the kernel's driver leaves to `/test/nvmedrv` while it keeps the first; two CPUs (`MYOS_NVME_PROC_CPU`, `MYOS_NVME_PROC_CPUS`) | Exit code 0, the controller left and offered, `MYOS_NVME_PUMP_MAX_NS`, the files written while the driver was killed, `MYOS_TEST_SUMMARY passed=12 failed=0`, no case skipped, the stack peak reported; then `fsck-myfs` finds the second disk's myfs volume whole |
+| `nvme_proc` | The cases of an NVMe disk whose driver is a process: a second NVMe controller with a copy of the test disk, behind Intel's IOMMU (as `userdriver`), driven by a `/test/nvmedrv` of its own beside the first's; two CPUs (`MYOS_NVME_PROC_CPU`, `MYOS_NVME_PROC_CPUS`) | Exit code 0, the second disk's driver attached, `MYOS_NVME_PUMP_MAX_NS`, the files written while the driver was killed, `MYOS_TEST_SUMMARY passed=12 failed=0`, no case skipped, the stack peak reported; then `fsck-myfs` finds the second disk's myfs volume whole |
 | `input` | The input cases, on two CPUs (the driver processes start side by side), with a virtio keyboard and tablet bound to the display beside the PS/2 devices (their drivers processes, behind the IOMMU): `/test/evdev`; then the virtio keyboard's driver killed with a key down and started again, the key let go of; then `/test/evdev injected`, which reads what the host injects through QMP from each of the four event devices, and the latency of 40 key events to each keyboard (`MYOS_INPUT_CPU=host` for KVM, `MYOS_INPUT_CPUS=1` for one CPU) | Exit code 0, the four devices registered, the virtio drivers started and one started again, `MYOS_INPUT_INJECT`, the tablet's move read, `MYOS_INPUT_SEEN`, both latency lines, `MYOS_TEST_SUMMARY passed=2 failed=0` |
 | `virtio_gpu` | The virtio-gpu case, on a virtio-gpu of two outputs (`max_outputs=2`) beside the VGA the console is on, each output with a VNC server of its own on a socket: `/test/drm_virtio` sets modes and flips on both outputs; when it says `MYOS_VIRTIO_GPU_RESIZE` the host turns on the second output and resizes the first through `tools/vnc-resize` (RFB's `SetDesktopSize`, as a viewer's window resized asks); when it says `MYOS_VIRTIO_GPU_SHOWN`, QMP's `screendump` of each output, and the second resized once more | Exit code 0, the device's two outputs with EDID, the markers, `MYOS_TEST_SUMMARY passed=1 failed=0`; each output's picture held pixel for pixel by `tools/screen-check drm` to the picture the program drew last, at the size the host asked for |
 | `virgl` | The virgl case, on a virtio-gpu with its 3D side (`virtio-gpu-gl-pci` on QEMU's D-Bus display with OpenGL, peer to peer: virglrenderer on the host's OpenGL, the host's GPU or Mesa's llvmpipe; with blob resources and a host-visible region of 256 MiB, and the guest's memory shared, where QEMU has them, and Venus where the host also has a Vulkan driver): `/test/drm_virgl` | Exit code 0, the device with `3D yes`, the case not skipped, `MYOS_TEST_SUMMARY passed=1 failed=0` |
@@ -374,20 +374,19 @@ a program and generated files, some compressed with LZ4 under
 `data/z`) and the fourth a myfs volume (`tools/mkfs-myfs`, from
 `tests/fixtures/myfs`). The suites use it as the block device `nvme0n1`,
 as its partitions `nvme0n1p1` to `nvme0n1p4`, which the kernel found at
-boot, and through the filesystems on them; the comment above `make_gpt`
+boot once the disk's driver, a process behind QEMU's IOMMU
+(which every scenario but `poweroff` has), had attached, and through the filesystems on them; the comment above `make_gpt`
 in `build.zig` says which blocks are where.
 
 QEMU's controller does not fail commands or lose completions when asked,
-so the test kernel's NVMe driver can be told to (`nvme.injectFault`): to
-change the status of the next completions of reads and writes at a given
-block, or to take them off the queue and forget them; to hold back the
-doorbell of I/O commands (`hold_doorbell`), so they never start; to reset
-the controller now (`resetNow`); and to fail the reset after the
-controller has stopped (`fail_reinit`). The cases that use them lower the
-timeouts to 50 to 150 ms and check the driver's counters (`retries`,
-`aborts`, `resets`, `failures`) besides the data.
-
-The NVMe driver that runs as a process is told the same through eight
+so the NVMe driver can be told to (`nvme_target.zig`): to change the
+status of the next completions of reads and writes at a given block, or
+to take them off the queue and forget them; to hold back the doorbell of
+I/O commands, so they never start; to reset the controller now; and to
+fail the reset after the controller has stopped. The cases that use them
+lower the timeouts to 50 to 150 ms and check the driver's counters
+(`retries`, `aborts`, `resets`, `failures`) besides the data. It is told
+so through eight
 words of the header it shares with the kernel (`BlockCounters.test_control`:
 the fault, its block, status and count, the held doorbell, the failed
 reset, the timeout, a reset asked for), which only the test kernel
@@ -1133,8 +1132,12 @@ what the kernel did, not how long it took:
   most three ticks late, one a wake-up ends within ten ticks), not on
   each: a kernel that is late every time still fails it.
 - A latency is counted where the mechanism counts: a woken thread's in
-  the timer interrupts of its CPU (a slice is five of them), not in
-  ticks of the clock.
+  the ticks of its CPU (`PerCpu.sched_ticks`; a slice is five of them),
+  not in ticks of the clock, and not in its timer interrupts: one that
+  came for another timer between the wake and the tick is not a tick.
+  A wake that finds the CPU's thread without a tick of its own yet (a
+  third thread had the CPU meanwhile) waits for that tick by design,
+  and is checked against that bound apart.
 - "Another thread has got there" is waited for (`untilBlocked`, a
   counter it moves), not taken to be true after a few ticks; "it was not
   woken" is read at once from the thread itself (still blocked, its

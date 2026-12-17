@@ -36,8 +36,8 @@
 #          the IOMMU, the driver killed and the device taken back
 #   userdriver_amd  the same behind AMD's IOMMU (as `e1000e_amd`)
 #   nvme_proc  a second NVMe controller, with a copy of the test disk,
-#          driven by a process (/test/nvmedrv, behind VT-d) while the
-#          kernel's driver keeps the first: its reads, writes and
+#          driven by its own driver process (/test/nvmedrv, behind
+#          VT-d), beside the first: its reads, writes and
 #          flushes, faults the test kernel asks of it, 256 large requests
 #          at once, a myfs volume written while the driver is killed
 #          (checked by fsck-myfs after), a controller given up on
@@ -1905,9 +1905,8 @@ boot_scenario() {
             boot userdriver_amd "${MYOS_USERDRIVER_CPU:-max}" 1 userdriver
             ;;
         # A second NVMe controller, with a copy of the test disk, whose
-        # driver is a process (/test/nvmedrv, behind VT-d), while the
-        # kernel's own driver keeps the first: the cases of that disk
-        # alone.
+        # driver is a process of its own (/test/nvmedrv, behind VT-d)
+        # beside the first's: the cases of that disk alone.
         nvme_proc)
             mkdir -p "$out/nvme_proc"
             rm -f "$out/nvme_proc/second.img"
@@ -2460,13 +2459,13 @@ run_scenario() {
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
             ;;
         nvme_proc)
-            # The second controller left by the kernel's driver and
-            # offered, its driver started and serving it as nvme1n1; its
+            # The second controller offered, its driver started and
+            # serving it as nvme1n1; its
             # cases; the myfs volume on it, written while the driver was
             # killed, checked by fsck-myfs.
             expect_status 1
             expect_iommu
-            expect_line 'a second NVMe controller .*: left to a driver process, this one has one$'
+            expect_line '^info\(pcblock\): nvme1n1: driver attached, '
             expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(1b36:0010\) can be handed to a process$'
             expect_line '^MYOS_NVME_PUMP_MAX_NS [0-9]+$'
             expect_line '^  [0-9]+ files written while the driver was killed 10 times$'
@@ -3119,7 +3118,7 @@ run_scenario() {
             expect_line '^MyOS runs from memory: nothing written here is kept when the machine stops\. `myos-install` installs MyOS onto a disk\.$'
             expect_line '^userland: MyOS runs from memory here \(no state volume is laid over the root\), so Debian.s tree could not be kept: nothing was done\.'
             expect_line '^userland status 1$'
-            expect_line 'a second NVMe controller .*: left to a driver process, this one has one$'
+            expect_line '^info\(pcblock\): nvme1n1: driver attached, '
             expect_line '^  nvme0n1  4 GiB  QEMU NVMe Ctrl$'
             expect_line 'myos-install: nvme9n1: no such disk$' # after the question
             expect_line 'Stopped: nothing was written\.$'

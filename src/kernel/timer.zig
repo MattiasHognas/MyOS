@@ -378,6 +378,7 @@ pub fn tick() bool {
         const t = clock.nanos();
         if (t + TICK_EARLY_NS >= c.tick_due) {
             is_tick = true;
+            c.sched_ticks += 1;
             c.tick_due = std.math.maxInt(u64); // `arm` sets the next
         }
     }

@@ -214,15 +214,6 @@ pub fn bind(boot: Boot, api: *const driver.Api) void {
     }
 }
 
-/// The driver in the kernel that matched `d` does not drive it (a
-/// second controller of a driver that has one): it is no longer bound,
-/// and can be handed to a process (`kernel/pcidev.zig`).
-pub fn unbind(d: Device) void {
-    for (found[0..count], 0..) |f, i| {
-        if (f.bus == d.bus and f.dev == d.dev and f.func == d.func) bound[i] = false;
-    }
-}
-
 /// Every device the scan found.
 pub fn devices() []const Device {
     return found[0..count];

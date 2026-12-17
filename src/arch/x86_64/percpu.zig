@@ -118,6 +118,10 @@ pub const PerCpu = extern struct {
     halts: u64 = 0,
     /// Timer interrupts this CPU has taken.
     ticks: u64 = 0,
+    /// Of those, the ones that were its tick (`timer.tick`), at which the
+    /// scheduler counts slices and switches; the rest came for a timer
+    /// only. For tests that count in the scheduler's ticks.
+    sched_ticks: u64 = 0,
     /// When its timer is set to fire next (`clock.nanos`), or the largest
     /// value for not at all: `timer.arm` sets it, and arming a kernel timer
     /// due sooner sets the CPU's anew.

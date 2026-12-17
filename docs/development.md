@@ -186,6 +186,7 @@ It runs roughly:
 qemu-system-x86_64 -M q35 -m 2G -cdrom os.iso \
   -bios /usr/share/edk2/x64/OVMF.4m.fd \
   -serial stdio -no-reboot -no-shutdown -enable-kvm -cpu host \
+  -device intel-iommu,intremap=off \
   -drive file=disk.img,if=none,id=nvm,format=raw \
   -device nvme,serial=myos0001,drive=nvm
 ```
@@ -1113,7 +1114,7 @@ that copies a link of the image up through the overlay into myfs
 | `src/abi/linux.zig` | The user/kernel ABI (Linux's syscall numbers, error values and flags), imported by the kernel and by user programs (see [syscalls](syscalls.md)) |
 | `src/arch/x86_64/` | GDT/TSS with the double-fault, NMI, debug and machine-check emergency stacks, IDT and interrupt entry, APIC, paging (`vmm`), context switch, syscall entry and the `sysretq`/`iretq` choice (`syscall`, `sysret`), per-CPU data behind the GS base (`percpu`), starting the other CPUs (`smp`), requests between CPUs (`ipi`), x87/SSE/AVX state (`fpu`), fault-tolerant user copies and UMIP/SMEP/SMAP (`usercopy`), speculation guards (`nospec`), the Meltdown check (`meltdown`), port I/O |
 | `src/boot/limine.zig` | Limine boot protocol requests and responses |
-| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI (`msi`) and MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against and the same interface for a driver that runs as a process (`driver_proc`, over the calls of `pcidev_uapi`), the IOMMU (`iommu`, over Intel's `vtd`, its tables and registers `vtd_core`, and AMD's `amdvi`, its tables, commands and events `amdvi_core`), NVMe (`nvme`, its commands `nvme_cmd`, and the block device `nvme_block`), virtio-net, the e1000e (and `e1000e_main`, its program: it runs as a process), virtio-input (and `virtio_input_main`: likewise), USB (`xhci`, `hid`, and `xhci_main`: likewise), the keyboards' key codes (`keymap`) |
+| `src/drivers/` | Serial, PS/2 keyboard, HPET, the RTC, PCI with MSI (`msi`) and MSI-X and the registry that binds drivers to the devices found, the driver interface (`driver.zig`) the e1000e is written against and the same interface for a driver that runs as a process (`driver_proc`, over the calls of `pcidev_uapi`), the IOMMU (`iommu`, over Intel's `vtd`, its tables and registers `vtd_core`, and AMD's `amdvi`, its tables, commands and events `amdvi_core`), NVMe (`nvme_driver`, and `nvme_main`, its program: it runs as a process; its commands `nvme_cmd`), virtio-net, the e1000e (and `e1000e_main`, its program: it runs as a process), virtio-input (and `virtio_input_main`: likewise), USB (`xhci`, `hid`, and `xhci_main`: likewise), the keyboards' key codes (`keymap`) |
 | `src/firmware/acpi.zig` | ACPI table discovery and MADT parsing |
 | `src/kernel/` | Physical memory (`pmm`, `page_bitmap`), heap, guarded kernel stacks (`kstack`), user memory (`vm_regions`, `user_memory`), threads and the scheduler, processes and their limits, signals, futexes, the random-number generator, ELF loading (`elf_image`, `elf`), the drivers that are processes, started and started again (`driver_programs`), a PCI device handed to a process (`pcidev`), a network card whose driver is one (`pcinet`) and the input devices whose driver is one (`pcinput`), the system calls (`syscall`, `uaccess`), the VFS, `/proc` (`procfs`), pipes, epoll and readiness, sockets (`socket`, `unix`, `netlink`), views and the network grant (`view`, `viewids`, `netgrant`), the page cache (`pagecache_core`, `pagecache`, `filemap`), the terminal, the vDSO's data (`vdso`), counters and the profiler (`stats`, `profile`) |
 | `src/kernel/block/` | The block layer: devices and their registry, GPT partitions, nodes in `/dev`, a disk in memory, the recorder of writes for the crash replay |
@@ -1161,66 +1162,51 @@ A test program (`/test/<name>`, in the test image only) is
 
 ### A disk whose driver is a process
 
-The storage benchmarks of `tools/bench/run.sh` (KVM, 4 CPUs,
-`--myos-only`, QEMU's `intel-iommu` on the machine either way), the
-same disk through the kernel's NVMe driver (passed through by the
-IOMMU) and through the driver that runs as a process
-(`BENCH_NVME=process`: the test kernel leaves the controller to
-`/usr/lib/myos/drivers/nvme`, the disk still `nvme0n1`); medians of
-three runs each, ns an operation, and how many of the 152 storage
-benchmarks are more than 10% slower than through the kernel's driver.
-Where QEMU's disk image lies matters more than the driver: on a btrfs
-volume the kernel's driver's `fsync`s take 3 to 4 times what they take
-on tmpfs, so each set below is measured against the kernel's driver
-with its image in the same place.
+The NVMe driver runs as a process (`/usr/lib/myos/drivers/nvme`). Its
+cost was measured against an NVMe driver in ring 0 (the kernel's own,
+its device passed through by the IOMMU) on the same disk, with the
+storage benchmarks of `tools/bench/run.sh` (KVM, 4 CPUs, `--myos-only`,
+QEMU's `intel-iommu` on the machine either way): medians of three runs
+each, ns an operation, and how many of the 152 storage benchmarks are
+more than 10% slower than through the driver in ring 0. Where QEMU's
+disk image lies matters more than the driver: on a btrfs volume the
+`fsync`s take 3 to 4 times what they take on tmpfs, so each set is
+measured against ring 0 with its image in the same place.
 
-As it ships (small requests copied through the disk's pool, the driver
-looking for its ends before it waits), the image on btrfs:
+As it ships (requests of up to 32 pages copied through the disk's pool
+of 2 MiB, larger ones mapped for the device, the driver looking for its
+ends before it waits), and three other ways: the pool used for every
+request up to 512 KiB, at 4 MiB and at 8 MiB a disk; and the ends of
+mapped requests held while any other mapped request is out, so that one
+invalidation unmaps several (batching):
 
-| Benchmark | Kernel's driver | Pool | Pool, looking | Pool, looking without stopping |
-| --- | --- | --- | --- | --- |
-| Over 10% | | 5 of 152 | 4 | 2 |
-| `native_rand_read` (cached) | 212 | 212 | 212 | 214 |
-| `native_rand_read_cold`, 1 / 4 | 76,074 / 87,053 | 78,930 / 90,386 | 68,079 / 65,936 | 67,434 / 65,148 |
-| `native_seq_read_cold`, 1 / 4 | 37,048 / 61,898 | 38,814 / 60,456 | 35,835 / 56,544 | 35,092 / 52,913 |
-| `erofs_rand_read_cold`, 4 | 82,849 | 84,568 | 61,885 | 59,759 |
-| `erofs_seq_read_cold`, 2 / 4 | 40,384 / 58,458 | 41,405 / 57,604 | 33,446 / 54,484 | 32,777 / 49,911 |
-| `native_seq_write`, 4 | 154,415 | 167,302 | 166,253 | 165,794 |
-| `vfat_seq_write`, 1 | 24,930 | 27,898 | 27,626 | 27,637 |
-| `vfat_rand_write`, 1 | 8,578 | 7,736 | 10,305 | 7,431 |
-| `native_fsync_append`, 1 | 709,352 | 696,429 | 635,145 | 638,196 |
-| `vfat_fsync_append`, 4 | 3,285,909 | 3,270,144 | 3,152,414 | 3,018,865 |
-| `overlay_ls_bin_cold` | 5,400 | 6,202 | 5,671 | 5,746 |
-| `overlay_ls_lib_cold` | 8,454 | 9,321 | 9,464 | 9,125 |
+| Benchmark | Ring 0 | As it ships | Pool 4 MiB | Pool 8 MiB | Batching |
+| --- | --- | --- | --- | --- | --- |
+| Over 10%, image on btrfs | | 6 of 152 | 2 | 1 | 3 |
+| `vfat_seq_write`, 1 / 2 | 24,538 / 47,050 | 27,377 / 53,776 | 25,258 / 47,951 | 22,252 / 42,982 | 28,054 / 54,418 |
+| `vfat_rand_write` (cached), 1 | 8,689 | 7,269 | 7,976 | 7,404 | 7,499 |
+| `overlay_ls_lib_cold` | 8,481 | 9,433 | 9,354 | 8,470 | 9,090 |
+| `native_seq_write`, 4 | 151,278 | 164,000 | 158,278 | 148,593 | 167,868 |
+| Over 10%, image on tmpfs | | 5 of 152 | | 2 | 5 |
+| `vfat_seq_write`, 1 / 2 | 23,061 / 43,026 | 26,029 / 48,069 | | 20,916 / 38,199 | 25,952 / 47,867 |
+| `vfat_rand_write` (cached), 1 | 3,968 | 2,477 | | 2,467 | 2,532 |
+| `overlay_ls_lib_cold` | 7,291 | 7,318 | | 6,915 | 7,147 |
+| `erofs_seq_read_cold`, 4 | 50,157 | 67,963 | | 69,980 | 71,468 |
+| `native_seq_read_cold`, 4 | 51,551 | 59,847 | | 57,314 | 59,898 |
 
 Over 10% as it ships: FAT32's sequential writes with 1 and 2 threads
-(11 and 12%), its cached `vfat_rand_write` with 1 thread (20%) and the
-cold overlay listing of `/lib` (12%). "Without stopping" is the look
-that goes on when another thread was given the CPU between looks.
-
-The other ways, the image on tmpfs: every request's pages mapped for
-the device (`BENCH_BLOCK_ZERO_COPY=1`), without the look and with it;
-with the look and Linux's hybrid polling before it (the driver sleeps
-half the time its device took of late, then looks); and the pool
-without the look:
-
-| Benchmark | Kernel's driver | Mapped | Mapped, looking | Mapped, hybrid | Pool |
-| --- | --- | --- | --- | --- | --- |
-| Over 10% | | 24 of 152 | 8 | 25 | 12 |
-| `native_rand_read_cold`, 1 / 4 | 75,703 / 43,745 | 80,104 / 66,324 | 24,956 / 48,562 | 85,667 / 48,733 | 73,422 / 51,366 |
-| `native_seq_read_cold`, 1 / 4 | 23,148 / 52,237 | 27,472 / 68,106 | 24,102 / 77,834 | 23,035 / 64,466 | 18,067 / 64,265 |
-| `erofs_rand_read_cold`, 4 | 39,518 | 74,341 | 42,801 | 43,464 | 59,313 |
-| `erofs_seq_read_cold`, 2 / 4 | 23,063 / 52,931 | 32,536 / 65,314 | 31,799 / 88,213 | 32,366 / 64,316 | 22,214 / 75,189 |
-| `native_seq_write`, 4 | 144,951 | 157,459 | 156,676 | 153,898 | 154,579 |
-| `vfat_seq_write`, 1 | 22,854 | 25,740 | 26,381 | 25,661 | 25,759 |
-| `native_fsync_append`, 1 | 234,285 | 269,717 | 103,197 | 286,666 | 254,891 |
-| `vfat_fsync_append`, 4 | 787,383 | 1,058,488 | 324,688 | 324,015 | 1,008,019 |
-| `overlay_ls_bin_cold` | 3,884 | 5,264 | 3,111 | 5,381 | 4,829 |
-| `overlay_ls_lib_cold` | 5,876 | 8,475 | 4,927 | 8,299 | 7,441 |
+(12 to 14%), on both; the cold overlay listing of `/lib` on btrfs (11%,
+none on tmpfs); and on tmpfs the cold sequential reads with 4 threads,
+which a pool as large as every request does not change either. The
+rest of the rows over 10% in a set move from run to run more than
+between the drivers: `native_seq_write` with 1 thread takes 38 to 143
+µs a write in the runs of either driver, and is over in one set and
+under in the next. The pool of 4 MiB is full about 3,300 times a run
+(the request then mapped instead); the one of 8 MiB never is, and then
+nothing is unmapped at all.
 
 Where a request's time goes, from the disk's own stamps (the TSC's
-`clock.nanos`, `bench,note,nvme0n1`: about 442,000 requests a run, of
-up to 512 KiB, as the kernel's driver sends them):
+`clock.nanos`, `bench,note,nvme0n1`):
 
 - To the ring: 48 to 57 ns a request, nothing.
 - The driver's wake-up, without the look: 7.9 µs (tmpfs) to 11.7 µs
@@ -1229,15 +1215,22 @@ up to 512 KiB, as the kernel's driver sends them):
   woken under KVM, the return from `ppoll` and the `read`; then 8.2 to
   9 µs from that read to its `BLOCK_KICK` (its completions taken in,
   the doorbells, each an exit to QEMU).
-- Unmapping, for a request whose pages are mapped: 11.4 µs a kick
-  (one waited invalidation, an exit to QEMU) with every request
-  mapped. The kick ends them itself only when the driver has nothing
-  else in flight; otherwise a thread of the kernel's does (about a
-  quarter of the kicks), so the driver goes on with its device in the
-  meantime. With the pool 94% of the requests are copied (up to 32
-  pages under QEMU) and none of them waits for an invalidation; the
-  few left mapped, 512 KiB ones, take 120 to 130 µs each to unmap then,
-  not 11.
+- Unmapping: one waited invalidation for all the ends a `BLOCK_KICK`
+  tells of (about 3.3 requests), 8 µs when it unmaps a page or a few,
+  about 180 µs when it unmaps a request of 512 KiB, with the pool or
+  without it. Nearly all of it is the one write of VT-d's queue tail
+  register: QEMU handles the IOMMU's registers under its global lock,
+  which its main loop holds while the emulated controller translates
+  the DMA of the other requests out, page by page through the IOMMU,
+  and a request of 128 pages at bus addresses new to it is 128
+  translations. The page tables and the IOMMU's lock take under 1% of
+  it. Hardware's VT-d has no such lock: there the invalidation is the
+  IOMMU's own time. Batching cuts it to 23 µs, the write then coming
+  while the controller has nothing of the window's out, but the
+  requests wait for each other's ends and the writes are no faster.
+  The kick ends them itself only when the driver has nothing else in
+  flight; otherwise a thread of the kernel's does, so the driver goes
+  on with its device in the meantime.
 - No IOMMU invalidation for a mapping: QEMU's `intel-iommu` reports no
   caching of entries that are not present unless it has
   `caching-mode=on`, so a new mapping needs none (its `amd-iommu` does
@@ -1247,27 +1240,26 @@ up to 512 KiB, as the kernel's driver sends them):
   it does not run at all. It takes 93 to 99.5% of the completions,
   without an interrupt's wake-up.
 
-So a cold read at a depth of one, or an `fsync`, pays the wake-up and,
-mapped, the unmapping: some 25 µs more than the kernel's driver, whose
-interrupt ends the request in its handler. The look takes the wake-up
-out, and with it more than the kernel's driver pays for its own (a
-halted CPU woken under KVM): those are then faster than through the
-kernel's driver. The hybrid sleep gives that back, its timer waking a
-halted CPU as slowly as the interrupt. Large sequential reads and
-writes pay QEMU's translation of every page the device reaches at new
-bus addresses, which the passed-through disk does not.
+So FAT32's sequential writes, whose requests are 512 KiB, pay QEMU's
+lock for each one's unmapping, which a driver in ring 0 whose device is
+passed through does not, and a pool large enough to copy them does not
+either. Linux's NVMe driver keeps no such pool behind an IOMMU: its
+queues (64 KiB of commands and 16 KiB of completions a CPU, at its
+depth of 1,024) and its requests come to 1 to 2 MiB a controller on 4
+CPUs, so a pool of 8 MiB is 4 to 8 times what Linux keeps. A cold read
+at a depth of one, or an `fsync`, pays the wake-up, which the look
+takes out; with it those are as fast as through ring 0 or faster.
 
-The HTTP and .NET benchmarks (`--only "http_|dotnet"`, the disk's
-driver a process) hardly reach the disk (91 requests a run, all at
-boot): the look spends about 2 ms a run, and their medians without and
-with it differ only as much as run to run (`http_go` 6.6 / 8.6 / 11.4
-µs a request and 6.5 / 10.0 / 11.8 µs with 1, 2 and 4 threads;
-`http_aspnet` 8.9 / 11.4 / 14.3 and 8.7 / 11.8 / 13.4 µs;
-`dotnet_threadpool` 62 / 106 / 205 and 61 / 86 / 202).
+The HTTP and .NET benchmarks (`--only "http_|dotnet"`) hardly reach the
+disk (91 requests a run, all at boot): the look spends about 2 ms a
+run, and their medians without and with it differ only as much as run
+to run (`http_go` 6.6 / 8.6 / 11.4 µs a request and 6.5 / 10.0 / 11.8
+µs with 1, 2 and 4 threads; `http_aspnet` 8.9 / 11.4 / 14.3 and 8.7 /
+11.8 / 13.4 µs; `dotnet_threadpool` 62 / 106 / 205 and 61 / 86 / 202).
 
-Run `BENCH_NVME=process tools/bench/run.sh --myos-only` and without
-it, three times each, from the same place, and compare the medians;
-`--only` takes several names apart by `|`.
+`BENCH_BLOCK_ZERO_COPY=1 tools/bench/run.sh --myos-only` maps every
+request for the device instead of copying the small ones; `--only`
+takes several names apart by `|`.
 
 ### A driver that is a process
 

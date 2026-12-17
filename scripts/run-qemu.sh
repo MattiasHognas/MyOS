@@ -32,6 +32,9 @@ done
 args=(
     -M q35 -m 2G -smp "$smp" -cdrom os.iso
     -serial stdio -no-reboot -no-shutdown
+    # The disk's driver is a process, which drives a device only behind
+    # an IOMMU.
+    -device intel-iommu,intremap=off
     -drive file=disk.img,if=none,id=nvm,format=raw
     -device nvme,serial=myos0001,drive=nvm
 )

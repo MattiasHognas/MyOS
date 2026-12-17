@@ -267,8 +267,15 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
         // send handed to it, before it waits.
         netService();
         tellInput();
-        blockService();
+        const refused = blockService();
         if (check(arg)) return;
+        // Requests the driver would not take (a reset under way), with
+        // none of its own out: nothing would wake it for them, the kernel
+        // telling only of a ring it finds emptied. Handed to it again.
+        if (refused and block_stats.requests == block_stats.ends) {
+            _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
+            continue;
+        }
         // While the disk has requests the driver has not ended, the wait
         // ends at least every `BLOCK_TICK_MS`, so that the driver's check
         // can watch their time (a command its device never ends); and
@@ -306,7 +313,7 @@ fn pollBlock(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
     const c = blockCounters(null).?;
     defer c.poll_ns += clockNs() -| start;
     while (block_stats.requests != block_stats.ends) {
-        blockService();
+        _ = blockService();
         if (check(arg)) {
             c.poll_found += 1;
             return true;
@@ -322,7 +329,7 @@ fn pollBlock(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
 fn threadYield() callconv(.c) void {
     netService();
     tellInput();
-    blockService();
+    _ = blockService();
     _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
 }
 
@@ -705,9 +712,10 @@ comptime {
 }
 
 /// Before the driver waits: its ends told of, and every request the
-/// kernel put in handed to it while it takes them.
-fn blockService() void {
-    const base = block orelse return;
+/// kernel put in handed to it while it takes them. True when it refused
+/// one, which is left in the ring.
+fn blockService() bool {
+    const base = block orelse return false;
     _ = tellEnded();
     const h = blockHeader();
     var tail = @atomicLoad(u32, &h.sq_tail, .monotonic);
@@ -718,7 +726,7 @@ fn blockService() void {
             // again (the kernel tells only when it finds the ring emptied).
             @atomicStore(u32, &h.sq_tail, tail, .seq_cst);
             asm volatile ("mfence" ::: .{ .memory = true });
-            if (@atomicLoad(u32, &h.sq_head, .seq_cst) == tail) return;
+            if (@atomicLoad(u32, &h.sq_head, .seq_cst) == tail) return false;
             continue;
         }
         if (uapi.blockFilled(head, tail) == null) {
@@ -732,7 +740,7 @@ fn blockService() void {
             // No room in the driver now: what it took given back, the
             // rest handed to it the next time it waits.
             @atomicStore(u32, &h.sq_tail, tail, .release);
-            return;
+            return true;
         }
         block_stats.requests += 1;
         tail +%= 1;

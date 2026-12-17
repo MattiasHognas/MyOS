@@ -3,9 +3,8 @@
 //! building a command's PRP entries for a buffer, the queues' index
 //! arithmetic, the bookkeeping of command IDs, what a completion's
 //! status means and whether the command is sent again, and which queue
-//! and interrupt each CPU gets. `nvme.zig` (the kernel's driver) and
-//! `nvme_driver.zig` (the one that runs as a process) put them to work
-//! on a controller; here they are tested on the host
+//! and interrupt each CPU gets. `nvme_driver.zig` (the driver, which
+//! runs as a process) puts them to work on a controller; here they are tested on the host
 //! (`tests/host/nvme_test.zig`) with a fake completion queue and fake
 //! page tables.
 //!
@@ -541,7 +540,7 @@ pub fn Slots(comptime n: u16) type {
         }
 
         /// Make a finished command busy again, as if its completion had
-        /// never come: the test kernel's lost completion (`nvme.zig`).
+        /// never come: a lost completion, for the tests.
         pub fn reopen(s: *Self, cid: u16) void {
             std.debug.assert(s.state[cid] == .done);
             s.state[cid] = .busy;

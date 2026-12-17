@@ -687,10 +687,7 @@ image on the disk as its root and a myfs volume as its writable state
 `src/kernel/block/`, `src/kernel/pagecache_core.zig`, `pagecache.zig`.
 
 **Devices.** Serial port, framebuffer console, PS/2 keyboard and mouse, HPET, local
-APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net and Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as processes: below), virtio-input and xHCI with USB keyboards and mice (likewise), and NVMe (a queue pair per CPU,
-completions by interrupt that end the requests through their callbacks,
-commands retried and the controller reset as Linux does, a watchdog for
-the commands nobody waits for). Read: `src/drivers/`,
+APIC (x2APIC where the CPU has it) and I/O APIC, PCI with MSI and MSI-X, the IOMMU (`src/drivers/iommu.zig`, Intel's VT-d in `vtd.zig` or AMD's AMD-Vi in `amdvi.zig`, which holds the DMA of a device handed to a process to its memory and passes the others through), virtio-net and Intel e1000e (written against the driver interface `src/drivers/driver.zig`, and run as processes: below), virtio-input and xHCI with USB keyboards and mice (likewise), and NVMe (likewise, below). No driver of a device that reaches memory by DMA is in the kernel but the display's (`virtio_gpu.zig`): a machine without an IOMMU has no disk and no network card driven. Read: `src/drivers/`,
 `src/arch/x86_64/apic.zig`, `src/firmware/acpi.zig`.
 
 **Drivers as processes.** A PCI device no driver in the kernel takes,
@@ -822,8 +819,12 @@ request's run of bus addresses in one SGL descriptor where the
 controller takes them (PRP lists in pages mapped once where not),
 doorbells rung once a batch, completions on one MSI-X vector (looked for up to 100 µs before
 it waits for it, while it has requests out),
-and its own aborts, resets and retries. For now it drives the NVMe controllers
-the kernel's own driver leaves: the first is the kernel's, the root's
+and its own aborts, resets and retries. It drives every NVMe controller,
+the root's disk's too: each disk is made and named (`nvme0n1`,
+`nvme1n1`, ... in the order the controllers were found) when its driver
+program is found at boot, and the boot waits up to 10 s for every
+disk's driver to attach before it looks for the system's image on them,
+then goes on without the ones that did not, with a log line
 ([why](decisions.md#the-nvme-driver-as-a-process)).
 
 **Device nodes.** A device is reached through a node of the tree, as on

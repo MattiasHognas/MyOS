@@ -1,10 +1,10 @@
 //! Kernel test cases of an NVMe disk whose driver is a process
 //! (`drivers/nvme_driver.zig`, started by the kernel as `/test/nvmedrv`,
 //! its build with the test kernel's faults), on the second NVMe
-//! controller of the `nvme_proc` scenario, behind VT-d, while the
-//! kernel's own driver has the first. The cases the kernel's driver has
-//! run here too (`main.zig`, through `nvme_target.zig`); these are the
-//! process's own: many large requests at once, a myfs volume written
+//! controller of the `nvme_proc` scenario, behind VT-d, beside the
+//! first. The NVMe cases of the first disk run here too (`main.zig`,
+//! through `nvme_target.zig`); these are the ones that kill the driver
+//! or give the controller up: many large requests at once, a myfs volume written
 //! while the driver is killed again and again, and a controller given up
 //! on and brought back by the driver started again. Each returns 0, or
 //! the number of the first failing check.
@@ -24,9 +24,9 @@ const blk = kernel_root.kernel.block.device;
 const helpers = @import("helpers.zig");
 const target = helpers.nvme_target;
 
-/// The disk whose driver is a process, if the machine has one.
+/// The second NVMe controller's disk (`nvme1n1`), if the machine has one.
 pub fn disk() ?*pcblock.Disk {
-    for (driver_programs.all()) |*r| if (r.disk) |d| return d;
+    for (pcblock.all()) |*d| if (std.mem.eql(u8, d.nameOf(), "nvme1n1")) return d;
     return null;
 }
 
