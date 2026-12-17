@@ -22,11 +22,10 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The drivers in the kernel moved out to processes, one at a time (HW-18)
+- The drivers in the kernel moved out to processes, one at a time (HW-18, DESK-46)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
-- A second desktop: niri, unmodified, on the GPU (DESK-34)
-- A person logs in, and the desktop runs as them (DESK-9, DESK-45)
+- A login on the console at boot (DESK-45)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - What the desktops left: who may change the machine's network (VIEW-6)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -2434,7 +2433,7 @@ Next free id: PROG-63
   as Debian's is now. With it: where the packages are kept, how they
   are signed and updated, and whether a shell and a terminal are chosen
   with `install`.
-  - *Needs* DESK-34. *Done when*: the choice and its reasons are in
+  - *Needs* nothing. *Done when*: the choice and its reasons are in
     [decisions](decisions.md), and the tasks it makes are here.
 
 - [ ] **PROG-62 Drivers as packages**: a driver program and its
@@ -3243,7 +3242,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-46
+Next free id: DESK-48
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3251,42 +3250,8 @@ What the desktop is to be is in
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
 
-*A first desktop, without a GPU*
-
-- [ ] **DESK-34 niri running**, as the second desktop. Found by
-  reading niri 26.04, Smithay and Mesa 25.0.7 (2026-12-15):
-  - niri is in no Debian release, and is built from its source in a
-    `debian:trixie` container (trixie's Rust 1.85 builds it;
-    `cargo build --release --locked --no-default-features` leaves out
-    D-Bus, systemd and PipeWire; 21 MB stripped). Every library it
-    loads is in the archive already.
-  - It draws through OpenGL ES only, and refuses a software renderer
-    (`src/backend/tty.rs`, "software EGL renderers are skipped"; since
-    25.11, no switch). On a display with no GPU driver Mesa has only
-    its software one (llvmpipe through `kms_swrast`), so niri as it is
-    comes up with no output there. It is run as it is, on the GPU's
-    3D side (virgl): not with that check taken out in the build, and
-    not inside sway.
-  - Of the kernel, beyond what sway needs: a dumb buffer given out as
-    a `dma-buf` (PRIME: `PRIME_HANDLE_TO_FD`, `lseek` to the end of
-    that descriptor giving the size, `PRIME_FD_TO_HANDLE` giving the
-    same handle back). No render node, no sync files.
-  - It needs `XDG_RUNTIME_DIR`, the seat, udev and libinput as sway
-    does, and writes its own configuration when there is none.
-  - *Needs* nothing. *Done when*: in QEMU niri comes up, a
-    terminal opens in it, text typed through the injected keyboard
-    shows in the screen dump, and a second window scrolls into view
-    beside the first.
-
 *The session and sound*
 
-- [ ] **DESK-9 A session set up at login**: what is left of it. A person
-  logs in on the console through MyOS's `login` and lands in sway,
-  drawing with the CPU (the `desktop` and `desktop_virtio` scenarios)
-  and on the GPU (`desktop_virgl`); left: niri (DESK-34) started from a
-  login too.
-  - *Needs* DESK-34. *Done when*: niri draws on the GPU as a person
-    logged in through `login`, in the scenario that starts it.
 - [ ] **DESK-45 A login on the console at boot**: today `init` gives
   the console a root shell. It is to start MyOS's `login` there
   instead, as Linux distributions start a getty, and start it again
@@ -3307,7 +3272,12 @@ them, and a graphical terminal runs.
   showed no new frame after its first either (`screen-check frame`
   failed). The render
   server is idle then and the Venus context gone: vkcube waits on
-  something inside the guest.
+  something inside the guest. Not seen again in five loaded runs at
+  QEMU's own priority (glmark2 scoring 195 to 209; the runs that failed
+  scored about 165). Two places it may wait, from reading Mesa: its
+  Wayland WSI waiting on its own event queue with no time limit while
+  the window's close sits on the default queue, or the teardown after
+  `vkDestroyInstance`.
   - *Needs* nothing. *Done when*: where vkcube waits in the guest is
     found and fixed, and loaded runs of `desktop_virgl` show its window
     gone after the kill.
@@ -3326,6 +3296,19 @@ them, and a graphical terminal runs.
     that is signalled later and sees the framebuffer shown only then,
     reads a commit's out-fence, and gets `EBUSY` for a commit made
     while one waits.
+- [ ] **DESK-46 A fence's number taken in the order of the queue**:
+  `sendStream` in `drm.zig` numbers a command's fence from a plain
+  global (`fence_seqno += 1`) before `submit` takes the queue's lock
+  (`q_lock`). Today the device's lock is held across both, so the
+  numbers come in the order the commands are queued; nothing at the
+  queue keeps them so once the submit is made outside it (the driver
+  as a process). Then two threads on one timeline can get numbers out
+  of the order their commands reach the device, and a merge of sync
+  files, which keeps the later number of a timeline, can keep the
+  wrong fence and be signalled early.
+  - *Needs* nothing. *Done when*: the number is taken under the queue's
+    lock as the command is queued, and a test that sends from two
+    threads on one timeline sees the numbers in the queue's order.
 - [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
   and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
   emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
@@ -3395,6 +3378,15 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-47 A `dma-buf`'s fences as a sync file, and back**:
+  `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` and `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`
+  are not there (a `dma-buf` takes `DMA_BUF_IOCTL_SYNC` alone): the
+  implicit side of fencing, which Mesa's Vulkan and compositors use to
+  join explicit sync with buffers that carry their fences.
+  - *Needs* nothing. *Done when*: a ring-3 test exports the fence of a
+    buffer a command stream is writing, sees it signalled when the
+    stream is done, and a fence it imports is waited for by the next
+    reader.
 - [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
   and control calls PipeWire uses), virtio-snd first, then Intel HDA and
   USB audio for a real machine; PipeWire and WirePlumber unmodified on
@@ -3478,7 +3470,7 @@ them, and a graphical terminal runs.
     built or is a task.
 - [ ] **DESK-8 D-Bus**, unmodified: the system bus and a session's bus
   (`dbus-daemon` or `dbus-broker`, whichever Debian's packages bring).
-  DESK-9, DESK-11 and DESK-13 are spoken over it. It knows who is at the
+  DESK-11 and DESK-13 are spoken over it. It knows who is at the
   other end of a Unix socket by `SO_PEERCRED` and `SCM_CREDENTIALS`.
   - *Needs* PROG-1. *Done when*: both buses start, `busctl` or
     `dbus-send` lists and calls a service on each, a service is
@@ -3488,7 +3480,7 @@ them, and a graphical terminal runs.
   user units (PipeWire, the portals) and nothing on MyOS reads them.
   Decide what starts them (init reading the units' few keys, a list in
   the session's profile, or D-Bus activation alone) and build it.
-  - *Needs* DESK-9. *Done when*: after a login PipeWire and the
+  - *Needs* nothing. *Done when*: after a login PipeWire and the
     portal are running without anyone having started them by hand,
     one that ends is started again, and all end with the session.
 - [ ] **DESK-11 xdg-desktop-portal** with a backend: the D-Bus interface

@@ -489,6 +489,11 @@ pub const Thread = struct {
     user_sampled: u64 = 0,
     sys_sampled: u64 = 0,
     sample_at: u64 = 0,
+    /// When its process's CPU time began to be watched (`watchFrom`):
+    /// what it ran before is in the count it starts from, and is not
+    /// charged again from its last sample (TSC). Written under the tree
+    /// lock, read by the CPU it runs on.
+    watch_from: u64 = 0,
     /// The user and system time told of it last (`cputime.adjust`), that
     /// the next is never less. Under the tree lock.
     cpu_told: cputime.Split = .{},
@@ -1322,7 +1327,7 @@ fn switchToNext() bool {
         // Its CPU-time timers and limit have the time since its last
         // sample (`sampleCpuTime`): the tick that looks at them next
         // finds it there.
-        if (p.cpu_watch.load(.monotonic)) proc.chargeAtSwitch(p, prev, now -| @max(prev.sample_at, prev.run_since));
+        if (p.cpu_watch.load(.monotonic)) proc.chargeAtSwitch(p, prev, now -| unchargedSince(prev));
     }
     // Its run time, and that it runs no more: a reader on another CPU
     // (`runTime`) sees both or neither.
@@ -1434,6 +1439,33 @@ pub fn runTime(t: *const Thread) u64 {
     }
 }
 
+/// Where the time of `t` not yet charged to its process's CPU-time timers
+/// and limit begins (`sampleCpuTime`, `switchToNext`): its last sample,
+/// the start of its slice, or the moment the watch began, whichever is
+/// last.
+fn unchargedSince(t: *const Thread) u64 {
+    return @max(@max(t.sample_at, t.run_since), @atomicLoad(u64, &t.watch_from, .monotonic));
+}
+
+/// The CPU time of `t` (cycles) at the moment `now` its process's CPU
+/// time begins to be watched, and from then on charged from `now`: the
+/// time it ran before is not charged again from its last sample, which
+/// may be up to `timer.ALONE_SAMPLE_NS` back. Tree lock held.
+pub fn watchFrom(t: *Thread, now: u64) u64 {
+    @atomicStore(u64, &t.watch_from, now, .monotonic);
+    while (true) {
+        const seq = @atomicLoad(u32, &t.run_seq, .acquire);
+        if (seq & 1 != 0) {
+            std.atomic.spinLoopHint();
+            continue;
+        }
+        const cycles = @atomicLoad(u64, &t.run_cycles, .acquire);
+        const since = @atomicLoad(u64, &t.run_since, .acquire);
+        if (@atomicLoad(u32, &t.run_seq, .acquire) != seq) continue;
+        return cycles +| (if (since != 0) stats.cyclesSince(now, since) else 0);
+    }
+}
+
 /// The timer interrupted this CPU, in the program if `user`: the time of
 /// the thread here since its last sample is user or system time
 /// (`cputime.zig`), and goes to its process's CPU-time timers and limit,
@@ -1444,7 +1476,7 @@ pub fn sampleCpuTime(user: bool) void {
     const p = t.process orelse return;
     if (t.run_since == 0) return;
     const now = stats.rdtsc();
-    const d = now -| @max(t.sample_at, t.run_since);
+    const d = now -| unchargedSince(t);
     @atomicStore(u64, &t.sample_at, now, .monotonic);
     if (user) {
         @atomicStore(u64, &t.user_sampled, t.user_sampled +| d, .monotonic);

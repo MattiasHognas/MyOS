@@ -225,6 +225,23 @@
 #          MYOS_RENDER_SERVER_VIA=<command> starts Venus's render server
 #          through that command, which gives it the /dev/udmabuf QEMU
 #          itself is kept from (CI: llvmpipe's fence race, `gl_options`)
+#   desktop_niri  the second desktop, on desktop_virgl's machine: niri,
+#          built from its pinned source (tools/niri/build.sh, into
+#          zig-out/niri; MYOS_NIRI names another binary), served beside
+#          the archive and fetched by apt's helper against its SHA-256;
+#          apt installs foot, seatd, udev, grim, Mesa's OpenGL and the
+#          libraries niri is linked with; a person in groups video and
+#          render logs in through `login` and runs niri, unmodified,
+#          rendering through Mesa's virgl; two foot windows opened
+#          through `niri msg` in columns two thirds of the output wide,
+#          the second beside the first, focused and scrolled into view,
+#          a command typed into it by QEMU's virtio keyboard
+#          (session-desktop-niri.txt). grim's picture of niri's output,
+#          sent over the serial line, held by `tools/screen-check niri`
+#          to two windows side by side, the focused one ringed and whole,
+#          the first cut by the left edge, and the
+#          typed command's output in it. Skipped as modetest is, and
+#          without niri (a failure in CI and with MYOS_NIRI_REQUIRED=1)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
 #          it). Two boots on one empty state volume, the image without
@@ -1763,6 +1780,42 @@ boot_scenario() {
             kill "$serve_pid" 2>/dev/null || true
             wait "$serve_pid" 2>/dev/null || true
             ;;
+        # As desktop_virgl's machine, with niri (tools/niri/build.sh)
+        # served beside the archive: niri on the GPU as a person logged
+        # in through `login`, two foot windows and keys typed into one.
+        desktop_niri)
+            has_render_node || return 0
+            iso="$out/os-seed.iso"
+            mem=1G
+            local dn_cpu="${MYOS_USERLAND_CPU:-}"
+            if [[ -z "$dn_cpu" ]]; then
+                dn_cpu=max
+                [[ -w /dev/kvm ]] && dn_cpu=host
+            fi
+            local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-600}"
+            local timeout_s="${MYOS_USERLAND_TIMEOUT:-1200}"
+            local d="$out/desktop_niri"
+            local served="$d/archive" serve_pid port_file="$d/serve.port"
+            rm -f "$d/state.img" "$port_file" "$d/serve.log" "$d"/*.ppm
+            zig-out/bin/mkgpt --size 1G "$d/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
+            zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$d/state.img" >/dev/null
+            cp "$niri_binary" "$served/niri"
+            zig-out/bin/net-peer --serve "$served" "$port_file" "$d/serve.log" &
+            serve_pid=$!
+            local waited=0
+            while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
+            gl_options
+            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@NIRI_SHA@/$(sha256sum "$served/niri" | cut -d' ' -f1)/" tests/shell/session-desktop-niri.txt >"$d/session.txt"
+            screen_qmp_port=$(usb_find_port) || screen_qmp_port=49786
+            screen_dir="$d"
+            scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
+                -device "$gl_device" "${gl_machine[@]}" -display "$gl_display"
+                -device virtio-keyboard-pci,iommu_platform=on -device virtio-tablet-pci,iommu_platform=on)
+            boot desktop_niri "$dn_cpu" 2 desktop "$d/session.txt" "$d/state.img"
+            screen_qmp_port=""
+            kill "$serve_pid" 2>/dev/null || true
+            wait "$serve_pid" 2>/dev/null || true
+            ;;
         # The image alone (no seed), an empty state volume of 1 GiB and
         # the network outside: `userland install debian` as a person
         # types it, from Debian's own archive; then a restart, into the
@@ -2115,7 +2168,7 @@ boot_scenario() {
 # time things, and a busy host would show in them.
 is_short() {
     case "$1" in
-        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | e1000e_amd | shell | seed | userland | modetest | desktop | desktop_virtio | desktop_virgl | apt | debian | install) return 1 ;;
+        tests | tests_fxsave | tests_smp | tests_kvm | hpet_off | e1000e | e1000e_amd | shell | seed | userland | modetest | desktop | desktop_virtio | desktop_virgl | desktop_niri | apt | debian | install) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -2145,7 +2198,7 @@ boot_short_scenarios() {
 run_scenario() {
     scenario="$1"
     echo "=== QEMU scenario: $scenario"
-    if [[ ("$scenario" == virgl || "$scenario" == desktop_virgl) ]] && ! has_render_node; then
+    if [[ ("$scenario" == virgl || "$scenario" == desktop_virgl || "$scenario" == desktop_niri) ]] && ! has_render_node; then
         fail "no DRM render node (/dev/dri/renderD*) that this user can open: QEMU's OpenGL display needs one; on a machine with no GPU, 'modprobe vgem' gives one"
         return
     fi
@@ -2156,7 +2209,7 @@ run_scenario() {
     # The image with the seed is made only where there is a seed
     # (scripts/fetch-seed.sh, or MYOS_SEED): skipped without one, unless
     # MYOS_SEED_REQUIRED=1 says it must be there.
-    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio || "$scenario" == desktop_virgl) && ! -f "$out/os-seed.iso" ]]; then
+    if [[ ("$scenario" == seed || "$scenario" == apt || "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio || "$scenario" == desktop_virgl || "$scenario" == desktop_niri) && ! -f "$out/os-seed.iso" ]]; then
         if [[ "${MYOS_SEED_REQUIRED:-}" == 1 ]]; then
             fail "there is no image with the seed ($out/os-seed.iso): run scripts/fetch-seed.sh before packaging"
         else
@@ -2226,7 +2279,7 @@ run_scenario() {
     # the same ways: under UEFI (the BIOS run has them), on purpose
     # (MYOS_USERLAND_APT=0), and without an archive, which with
     # MYOS_SEED_REQUIRED=1 is a failure once one is pinned.
-    if [[ "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio || "$scenario" == desktop_virgl ]]; then
+    if [[ "$scenario" == modetest || "$scenario" == desktop || "$scenario" == desktop_virtio || "$scenario" == desktop_virgl || "$scenario" == desktop_niri ]]; then
         if ((uefi)); then
             skip "under UEFI (the BIOS run has it)"
             return
@@ -2251,6 +2304,20 @@ run_scenario() {
         if [[ "$scenario" == modetest && ! -f src/assets/font.psf ]]; then
             fail "there is no console font to read the panic's text with (src/assets/font.psf: scripts/fetch-font.sh)"
             return
+        fi
+        # niri, built from its pinned source (tools/niri/build.sh; CI
+        # keeps it in a cache): a failure in CI or with
+        # MYOS_NIRI_REQUIRED=1 without it, else a skip.
+        if [[ "$scenario" == desktop_niri ]]; then
+            niri_binary="${MYOS_NIRI:-zig-out/niri/niri}"
+            if [[ ! -x "$niri_binary" ]]; then
+                if [[ "${MYOS_NIRI_REQUIRED:-}" == 1 || (-z "${MYOS_NIRI_REQUIRED:-}" && "${CI:-}" == true) ]]; then
+                    fail "there is no niri ($niri_binary: tools/niri/build.sh zig-out/niri builds it)"
+                else
+                    skip "no niri (tools/niri/build.sh zig-out/niri builds it; MYOS_NIRI names one)"
+                fi
+                return
+            fi
         fi
     fi
     if [[ "$scenario" == install && ! -f "$out/os-install.iso" ]]; then
@@ -2809,6 +2876,55 @@ run_scenario() {
                     sed -n "/^BEGIN PICTURE $shot\r*$/,/^END PICTURE $shot\r*$/p" "$log" | sed '1d;$d' | tr -d '\r' | base64 -d 2>/dev/null | gunzip >"$d/$shot.ppm" 2>/dev/null || rm -f "$d/$shot.ppm"
                 done
                 client_frames "$d" vkcube
+            fi
+            ;;
+        desktop_niri)
+            expect_status 1
+            expect_line '^desktop-update=0$'
+            expect_line '^desktop-install=0$'
+            expect_line '^niri-fetched=0$'
+            expect_line '^niri-libs-missing=0$'
+            expect_line '^udevd=0$'
+            expect_line '^settle=0$'
+            expect_line '^useradd=0$'
+            expect_line '^chpasswd=0$'
+            expect_line '^profiles=0$'
+            expect_line '^seatd=0$'
+            # niri as a person logged in on the console, rendering
+            # through Mesa's virgl.
+            expect_line '^session ana 1000 groups=ana,(video,render|render,video) runtime=/run/user/1000$'
+            expect_line '^niri=0$'
+            expect_line '^niri-mode Current mode: [0-9]+x[0-9]+ '
+            expect_line '^niri-renderer GL Renderer: virgl '
+            expect_line '^using as the render node: "/dev/dri/renderD128"$'
+            expect_line '^niri-user 1000$'
+            expect_line '^foot-one=0 focused one$'
+            expect_line '^foot-two=0 focused two windows 2$'
+            # The second window in a column of its own to the right of
+            # the first.
+            expect_line '^niri-window Scrolling position: column 1, tile 1$'
+            expect_line '^niri-window Scrolling position: column 2, tile 1$'
+            expect_line '^typed=0 typed in foot$'
+            expect_line '^keys-in-foot=0 36$'
+            expect_line '^picture-niri=0$'
+            expect_line '^niri-exit=0$'
+            expect_line '^after-logout runtime=gone$'
+            expect_line '^ended$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the desktop_niri boot"
+            if grep -q '^waited out: ' "$log"; then fail "a wait in the session ran out: $(grep -m1 '^waited out: ' "$log")"; fi
+            # niri's output as grim reads it: two windows side by side,
+            # the focused one at the right and scrolled into view, the
+            # first cut by the screen's left edge, the typed command and
+            # what it printed in the focused one.
+            local d="$out/desktop_niri"
+            sed -n "/^BEGIN PICTURE niri\r*$/,/^END PICTURE niri\r*$/p" "$log" | sed '1d;$d' | tr -d '\r' | base64 -d 2>/dev/null | gunzip >"$d/niri.ppm" 2>/dev/null || rm -f "$d/niri.ppm"
+            if [[ ! -s "$d/niri.ppm" ]]; then
+                fail "no picture of niri's output"
+            elif ! zig-out/bin/screen-check niri "$d/niri.ppm" 2 echo >"$d/niri.txt"; then
+                fail "the output is not niri's as it should be: $(tr '\n' ' ' <"$d/niri.txt")"
+            else
+                sed 's/^/note: /' "$d/niri.txt"
             fi
             ;;
         panic)
@@ -4102,7 +4218,7 @@ run_scenario() {
     fi
 }
 
-all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e e1000e_amd usb input userdriver userdriver_amd nvme_proc virtio_gpu virgl panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio desktop_virgl install reboot poweroff halt)
+all_scenarios=(tests tests_fxsave tests_smp tests_kvm hpet_off e1000e e1000e_amd usb input userdriver userdriver_amd nvme_proc virtio_gpu virgl panic panic_smp fault smap smep double_fault stack_overflow use_after_free relro text_alias lock_order sleep_with_lock persist image shell seed userland modetest desktop desktop_virtio desktop_virgl desktop_niri install reboot poweroff halt)
 if [[ "${1:-}" == --except ]]; then
     # All but the ones named: CI runs the long suites in jobs of their own
     # and the rest with this, so a scenario added above is not missed.

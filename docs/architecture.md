@@ -396,7 +396,9 @@ interrupted gets the time since the last sample), as Linux's default
 accounting does, and the whole is divided in the samples' proportion,
 never telling a part smaller than before; the entries to the kernel
 read no clock. The CPU-time interval timers and `RLIMIT_CPU` are looked
-at in each tick. POSIX timers (`timer_create`) are a process's own: on a
+at in each tick, against a count that starts from the process's whole
+time at the moment the first of them is set and charges each thread
+from that moment on, not again from its last sample. POSIX timers (`timer_create`) are a process's own: on a
 clock of time a kernel timer due at its nanosecond; on a CPU-time clock
 looked at in the tick, as the interval timers. Each sends its signal with
 an entry of its own, queued once at a time, and counts against
@@ -927,7 +929,9 @@ render node or `udmabuf`. Where the virtio-gpu has a 3D side, sway runs as a
 person in groups `video` and `render` and renders with OpenGL ES
 (`WLR_RENDERER=gles2`) through Mesa's virgl on the render node, as do
 OpenGL clients such as glmark2, and Vulkan clients such as vkcube go
-through Mesa's Venus where the host offers it. Read: `src/kernel/drm/drm.zig`,
+through Mesa's Venus where the host offers it. niri, built
+from its pinned source for the tests, runs the same way on that 3D side
+(it takes no software renderer). Read: `src/kernel/drm/drm.zig`,
 [decisions](decisions.md#a-desktop-session-is-started-from-debians-side).
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP

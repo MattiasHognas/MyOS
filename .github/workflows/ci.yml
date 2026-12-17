@@ -68,7 +68,7 @@ jobs:
         id: cached
         uses: ./.github/actions/tools
         with:
-          tools: zig limine qemu mesa xorriso kcov sysroot fixtures debs seed archive
+          tools: zig limine qemu mesa xorriso kcov sysroot fixtures debs seed archive niri
           lookup-only: "true"
 
       # What building QEMU, Mesa and kcov needs, only when one of them is
@@ -255,6 +255,22 @@ jobs:
         with:
           path: zig-out/archive
           key: ${{ steps.cached.outputs.archive-key }}
+
+      # niri, for the QEMU scenario desktop_niri: built from its pinned
+      # source in a pinned image of Debian 13, with podman (the runner's
+      # own; tools/niri/build.sh), the crates from niri's own archive of
+      # them and the build with no network. A few minutes, once for each
+      # set of pins.
+      - name: Build niri
+        if: steps.cached.outputs.niri-hit != 'true'
+        run: tools/niri/build.sh zig-out/niri
+
+      - name: Save niri
+        if: steps.cached.outputs.niri-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: zig-out/niri
+          key: ${{ steps.cached.outputs.niri-key }}
 
   # The host's unit tests and the other checks that do not depend on the
   # kernel's build mode, once (until 2026-12-01 the unit tests ran in every
@@ -485,13 +501,14 @@ jobs:
       # against the archive: MYOS_USERLAND_APT=0 below. Where the virgl
       # scenarios run, Mesa built for them, which sets MYOS_MESA: QEMU
       # draws on it rather than on Ubuntu's, whose Mesa crashes QEMU with
-      # Venus on lavapipe.)
+      # Venus on lavapipe; and in the gpu part niri, for desktop_niri.)
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
           tools: >-
             qemu debs ${{ contains(fromJSON('["userland", "desktop", "gpu"]'), matrix.part) && 'archive' || '' }}
             ${{ (matrix.part == 'gpu' || (matrix.part == 'others' && matrix.optimize != 'ReleaseSafe')) && 'mesa' || '' }}
+            ${{ matrix.part == 'gpu' && 'niri' || '' }}
 
       - name: Check tool versions
         run: scripts/check-tools.sh qemu
@@ -537,8 +554,8 @@ jobs:
             exit 1
           fi
 
-      # The scenarios virgl and desktop_virgl (ReleaseSafe's "gpu", the
-      # other modes' "others"): QEMU's virtio-gpu draws through
+      # The scenarios virgl, desktop_virgl and desktop_niri (ReleaseSafe's
+      # "gpu", the other modes' "others"): QEMU's virtio-gpu draws through
       # virglrenderer on Mesa's llvmpipe, reached through a DRM render
       # node. The runners have no GPU, so the kernel's vgem gives one (in
       # the Azure kernel's linux-modules-extra, which the image may not
@@ -610,7 +627,7 @@ jobs:
           declare -A own=(
             [userland]="userland"
             [desktop]="modetest desktop desktop_virtio"
-            [gpu]="virgl desktop_virgl"
+            [gpu]="virgl desktop_virgl desktop_niri"
           )
           if [[ -n "${own[$PART]:-}" ]]; then
             # shellcheck disable=SC2086 # the names, split into words

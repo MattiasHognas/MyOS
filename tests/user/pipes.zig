@@ -2,7 +2,8 @@
 //! streams, duplicates, and pipes: what goes in comes out in order, a
 //! write of up to `PIPE_BUF` from several writers at once is never mixed
 //! with another's, and on a non-blocking descriptor goes in whole or
-//! not at all; `FIONREAD` at either end says what a read would find.
+//! not at all; `FIONREAD` at either end says what a read would find;
+//! `FIONBIO`, `FIOCLEX` and `FIONCLEX` work on any descriptor.
 //!
 //! Without arguments it runs the checks that must succeed and exits with
 //! 0, or with the number of the first failing check. With `blocked` a
@@ -354,6 +355,34 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.ioctl, fd(fr[0]), abi.TIOC.FIONREAD, 8) == lib.err(.FAULT), 138);
     expect(lib.syscall(Sys.ioctl, fd(fr[0]), abi.TIOC.TCGETS, @intFromPtr(&buf)) == lib.err(.NOTTY), 139);
     expect(lib.close(fd(fr[0])) == 0 and lib.close(fd(fr[1])) == 0, 140);
+
+    // What every descriptor takes before its own requests (Linux's
+    // `do_vfs_ioctl`): `FIONBIO` sets and clears `O_NONBLOCK` (Rust's
+    // standard library sets it so, on a listening Unix socket in a
+    // Wayland compositor), `FIOCLEX` and `FIONCLEX` close-on-exec.
+    const fb = pipe(0);
+    var on: i32 = 1;
+    expect(lib.syscall(Sys.ioctl, fd(fb[0]), abi.TIOC.FIONBIO, @intFromPtr(&on)) == 0, 141);
+    expect(lib.syscall(Sys.fcntl, fd(fb[0]), 3, 0) & abi.O.NONBLOCK != 0, 142); // F_GETFL
+    expect(lib.read(fd(fb[0]), buf[0..1]) == lib.err(.AGAIN), 143);
+    on = 0;
+    expect(lib.syscall(Sys.ioctl, fd(fb[0]), abi.TIOC.FIONBIO, @intFromPtr(&on)) == 0, 144);
+    expect(lib.syscall(Sys.fcntl, fd(fb[0]), 3, 0) & abi.O.NONBLOCK == 0, 145);
+    expect(lib.syscall(Sys.ioctl, fd(fb[0]), abi.TIOC.FIONBIO, 8) == lib.err(.FAULT), 146);
+    expect(lib.syscall(Sys.ioctl, fd(fb[1]), abi.TIOC.FIOCLEX, 0) == 0, 147);
+    expect(lib.syscall(Sys.fcntl, fd(fb[1]), 1, 0) == 1, 148); // F_GETFD
+    expect(lib.syscall(Sys.fcntl, fd(fb[0]), 1, 0) == 0, 149); // the other end's its own
+    expect(lib.syscall(Sys.ioctl, fd(fb[1]), abi.TIOC.FIONCLEX, 0) == 0, 150);
+    expect(lib.syscall(Sys.fcntl, fd(fb[1]), 1, 0) == 0, 151);
+    expect(lib.close(fd(fb[0])) == 0 and lib.close(fd(fb[1])) == 0, 152);
+    expect(lib.syscall(Sys.ioctl, fd(fb[0]), abi.TIOC.FIOCLEX, 0) == lib.err(.BADF), 153);
+    // On a Unix socket, as niri's.
+    const us = lib.syscall(Sys.socket, abi.AF.UNIX, abi.SOCK.STREAM, 0);
+    expect(!lib.isError(us), 154);
+    on = 1;
+    expect(lib.syscall(Sys.ioctl, us, abi.TIOC.FIONBIO, @intFromPtr(&on)) == 0, 155);
+    expect(lib.syscall(Sys.fcntl, us, 3, 0) & abi.O.NONBLOCK != 0, 156);
+    expect(lib.close(us) == 0, 157);
 
     // What is refused, and nothing stays open after a failure.
     expect(lib.syscall(Sys.pipe2, 8, 0, 0) == lib.err(.FAULT), 110);

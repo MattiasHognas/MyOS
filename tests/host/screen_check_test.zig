@@ -292,3 +292,76 @@ test "a client's frame in the focused window: its inside, its colours, a later f
     const b = try screen.parsePpm(blank);
     try expectEqual(@as(?desktop.Area, null), desktop.inside(b, desktop.examine(b)));
 }
+
+/// niri's screen as `desktop.examineNiri` knows it, made small: a
+/// background, two terminal windows in columns, the right one ringed (4
+/// pixels; a pixel of it missing with `broken_ring`), with
+/// `Sway.glyphs` at (180, 40) and (230, 40), and at (180, 50); with
+/// `third`, a strip of the terminal's colour between them too narrow
+/// for a window. The left one is cut by the screen's left edge, as a
+/// column the view scrolled past, unless `not_scrolled`.
+const NiriScreen = struct {
+    broken_ring: bool = false,
+    third: bool = false,
+    not_scrolled: bool = false,
+
+    fn at(s: NiriScreen, x: u32, y: u32, _: u32, _: u32) u32 {
+        const bg = 0x404040;
+        if (y < 8 or y >= 192) return bg;
+        // The left window, partly off the screen's left edge as a
+        // column scrolled out of view (or all of it on the screen).
+        if (x < 148) return if (!s.not_scrolled or x >= 4) desktop.color.terminal else bg;
+        if (s.third and x >= 150 and x < 158) return desktop.color.terminal;
+        if (x < 160 or x >= 316) return bg;
+        // The focused window's ring.
+        if (x < 164 or x >= 312 or y < 12 or y >= 188) {
+            if (s.broken_ring and x == 315 and y == 191) return bg;
+            return desktop.niri_color.ring;
+        }
+        if (y >= 40 and y < 46) {
+            if (x >= 180 and x < 216) if (Sway.glyphs(x - 180, y - 40)) |c| return c;
+            if (x >= 230 and x < 266) if (Sway.glyphs(x - 230, y - 40)) |c| return c;
+        }
+        if (y >= 50 and y < 56 and x >= 180 and x < 216) if (Sway.glyphs(x - 180, y - 50)) |c| return c;
+        return desktop.color.terminal;
+    }
+};
+
+test "niri's screen: two windows in columns, the right one ringed and scrolled into view, a line's text echoed in it" {
+    const bytes = try ppm(320, 200, NiriScreen{});
+    defer testing.allocator.free(bytes);
+    const f = desktop.examineNiri(try screen.parsePpm(bytes));
+    try expectEqual(@as(u32, 160), f.x0);
+    try expectEqual(@as(u32, 316), f.x1);
+    try expectEqual(@as(u32, 8), f.y0);
+    try expectEqual(@as(u32, 192), f.y1);
+    try testing.expect(f.whole_ring);
+    try expectEqual(@as(u32, 2), f.windows);
+    try expectEqual(@as(u32, 1), f.left_of_focused);
+    try testing.expect(f.cut_left);
+    try expectEqual(@as(u32, 2), f.lines);
+    const e = f.echo orelse return error.NoEcho;
+    try expectEqual(@as(i32, 50), e.shift);
+    // A ring with a pixel missing is not whole.
+    const broken = try ppm(320, 200, NiriScreen{ .broken_ring = true });
+    defer testing.allocator.free(broken);
+    try testing.expect(!desktop.examineNiri(try screen.parsePpm(broken)).whole_ring);
+    // A strip of the terminal's colour too narrow for a window is none.
+    const strip = try ppm(320, 200, NiriScreen{ .third = true });
+    defer testing.allocator.free(strip);
+    try expectEqual(@as(u32, 2), desktop.examineNiri(try screen.parsePpm(strip)).windows);
+    // Both windows whole on the screen: nothing scrolled.
+    const whole = try ppm(320, 200, NiriScreen{ .not_scrolled = true });
+    defer testing.allocator.free(whole);
+    try testing.expect(!desktop.examineNiri(try screen.parsePpm(whole)).cut_left);
+    // A screen of one colour has no ring.
+    const blank = try ppm(320, 200, struct {
+        fn at(_: @This(), _: u32, _: u32, _: u32, _: u32) u32 {
+            return 0;
+        }
+    }{});
+    defer testing.allocator.free(blank);
+    const b = desktop.examineNiri(try screen.parsePpm(blank));
+    try expectEqual(@as(u32, 0), b.x1);
+    try expectEqual(@as(u32, 0), b.windows);
+}

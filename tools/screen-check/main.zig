@@ -1,7 +1,7 @@
 //! `screen-check`: a picture of the screen, taken by QEMU's `screendump`
 //! (a binary PPM), held to what libdrm's `modetest` shows, made again
 //! from libdrm's rules for the picture's size (`screen.zig`). What the
-//! QEMU scenarios `modetest` and `desktop` (`scripts/test-qemu.sh`) check
+//! QEMU scenarios `modetest` and the desktops (`scripts/test-qemu.sh`) check
 //! their pictures with.
 //!
 //!   screen-check smpte PICTURE      every pixel the SMPTE pattern's
@@ -27,6 +27,14 @@
 //!                                   again, pixel for pixel, further
 //!                                   right in an earlier line (a command
 //!                                   and what it printed)
+//!   screen-check niri PICTURE N [echo]
+//!                                   niri's screen (`desktop.zig`): N
+//!                                   terminal windows side by side, the
+//!                                   last of them focused and scrolled
+//!                                   into view (its focus ring whole at
+//!                                   the right edge, the leftmost window
+//!                                   cut by the left one); with `echo`,
+//!                                   as `desktop`'s
 //!   screen-check drm PICTURE K W H  a picture of W by H whose every pixel
 //!                                   is the DRM test programs' picture K
 //!                                   (`tests/user/drm_virtio.zig`)
@@ -88,7 +96,7 @@ fn picture(path: []const u8) ?screen.Image {
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
     if (argv.len < 3) {
-        out("usage: screen-check smpte|flipping PICTURE, screen-check panic PICTURE FONT, screen-check desktop PICTURE WINDOWS [echo], or screen-check frame PICTURE NEXT", .{});
+        out("usage: screen-check smpte|flipping PICTURE, screen-check panic PICTURE FONT, screen-check desktop|niri PICTURE WINDOWS [echo], or screen-check frame PICTURE NEXT", .{});
         return 2;
     }
     const what = std.mem.span(argv[1]);
@@ -150,6 +158,26 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         ok = ok and f.x1 - f.x0 + 8 >= img.width / want and f.x1 - f.x0 <= img.width / want;
         if (echo) ok = ok and f.echo != null and f.echo.?.shift > 0;
         if (!ok) out("not sway's screen with {d} windows side by side{s}", .{ want, if (echo) " and a line's text echoed in the focused one" else "" });
+        return if (ok) 0 else 1;
+    }
+    if (std.mem.eql(u8, what, "niri")) {
+        if (argv.len != 4 and argv.len != 5) return 2;
+        const img = picture(path) orelse return 2;
+        const want = std.fmt.parseInt(u32, std.mem.span(argv[3]), 10) catch return 2;
+        if (want == 0) return 2;
+        const echo = argv.len == 5 and std.mem.eql(u8, std.mem.span(argv[4]), "echo");
+        const f = desktop.examineNiri(img);
+        const ring: []const u8 = if (f.whole_ring) "" else " (not whole)";
+        const cut: []const u8 = if (f.cut_left) ", the leftmost cut by the screen's edge" else "";
+        out("{s}: {d}x{d}, the focus ring from ({d}, {d}) to ({d}, {d}){s}, {d} windows, {d} of them left of the focused one{s}, {d} lines of text in it", .{ path, img.width, img.height, f.x0, f.y0, f.x1, f.y1, ring, f.windows, f.left_of_focused, cut, f.lines });
+        if (f.echo) |e| out("the text of line {d} ({d}x{d} pixels) is drawn again in line {d}, {d} pixels to the right", .{ e.later + 1, e.width, e.height, e.earlier + 1, e.shift });
+        // The focused window last of `want` side by side, scrolled into
+        // view: all of it on the screen at its right edge (less a gap),
+        // and the leftmost window cut by the left one.
+        var ok = f.whole_ring and f.windows == want and f.left_of_focused == want - 1 and f.cut_left;
+        ok = ok and f.x1 + 32 >= img.width;
+        if (echo) ok = ok and f.echo != null and f.echo.?.shift > 0;
+        if (!ok) out("not niri's screen with {d} windows side by side, the last focused and scrolled into view{s}", .{ want, if (echo) ", and a line's text echoed in it" else "" });
         return if (ok) 0 else 1;
     }
     if (std.mem.eql(u8, what, "drm")) {
