@@ -141,6 +141,20 @@ pub fn fromFences(fences: []const *Fence) error{OutOfMemory}!*SyncFile {
     return s;
 }
 
+/// A sync file of the one fence `f` (held anew), signalled or not, as
+/// Linux's `sync_file_create` makes the one a driver gives out: its
+/// `FILE_INFO` tells of the fence even when the work was done before
+/// the file was made.
+pub fn ofFence(f: *Fence) error{OutOfMemory}!*SyncFile {
+    const list = try heap.allocator.alloc(*Fence, 1);
+    errdefer heap.allocator.free(list);
+    const s = try heap.allocator.create(SyncFile);
+    list[0] = f;
+    s.* = .{ .fences = list };
+    retain(f);
+    return s;
+}
+
 pub fn destroy(s: *SyncFile) void {
     for (s.fences) |f| release(f);
     heap.allocator.free(s.fences);

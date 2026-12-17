@@ -5,7 +5,7 @@
 # guest under the same QEMU and KVM, with the same CPUs and memory, and
 # print the two side by side. The same static program runs on both.
 #
-#   tools/bench/run.sh [--cpus N] [--save] [--only NAME] [--myos-only]
+#   tools/bench/run.sh [--cpus N] [--save] [--only NAME] [--myos-only] [--busy N]
 #
 # BENCH_NIC=e1000e gives MyOS the e1000e instead of virtio-net, for the
 # benchmarks through the card (`tcp_rx_host`, `udp_rtt_host`).
@@ -21,6 +21,10 @@
 # --only runs the benchmarks whose name contains NAME (to profile one
 # alone: MyOS's kernel then samples where its time goes, in
 # zig-out/bench/myos-profile.txt); --myos-only leaves Linux out.
+#
+# --busy N keeps N threads of the benchmark's own busy on the CPUs (plain
+# loops, at the same priority as the rest) while it runs: what a disk or
+# a card gives under CPU load, its driver competing for the CPU.
 #
 # The Linux guest boots the host's own kernel image (/usr/lib/modules/
 # $(uname -r)/vmlinuz, or $BENCH_LINUX_KERNEL) with the benchmark as its
@@ -70,6 +74,7 @@ cd "$(dirname "$0")/../.."  # the repository root
 cpus=4
 save=false
 only=""
+busy=0
 linux=true
 while (($#)); do
     case "$1" in
@@ -77,9 +82,12 @@ while (($#)); do
         --save) save=true; shift ;;
         --only) only="$2"; shift 2 ;;
         --myos-only) linux=false; shift ;;
-        *) echo "Usage: $0 [--cpus N] [--save] [--only NAME] [--myos-only]" >&2; exit 2 ;;
+        --busy) busy="$2"; shift 2 ;;
+        *) echo "Usage: $0 [--cpus N] [--save] [--only NAME] [--myos-only] [--busy N]" >&2; exit 2 ;;
     esac
 done
+# The busy threads go to the benchmark as the first word of its selection.
+((busy > 0)) && only="busy=$busy${only:+|$only}"
 [[ -w /dev/kvm ]] || { echo "bench: needs KVM (/dev/kvm)" >&2; exit 1; }
 memory=1G
 out=zig-out/bench

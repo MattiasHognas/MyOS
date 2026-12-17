@@ -71,10 +71,6 @@ pub const BLOCK_TICK_MS = 10;
 /// under QEMU, so that its end is taken as it comes, without the
 /// interrupt's wake-up.
 pub const BLOCK_POLL_NS = 100 * 1000;
-/// A `sched_yield` that took longer than this gave the CPU to another
-/// thread that was ready: the look ends there, and the driver waits for
-/// its interrupt (Linux's polling stops at `need_resched` so).
-const YIELD_RAN_NS = 5 * 1000;
 
 /// Whether the driver looks before it waits (`pollBlock`): its program
 /// may say not, for the tests of its interrupt.
@@ -331,11 +327,14 @@ fn waitWhile(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
 /// Looks again and again, for up to `BLOCK_POLL_NS`, at what the kernel
 /// put in and what the device ended (the driver's check, which takes its
 /// completions): true as soon as the check says something ended, false
-/// when the time is up, or as soon as another thread wanted the CPU: it
-/// is given to any that is ready between looks (`sched_yield`), and the
-/// look ends when one ran, so a busy machine loses nothing to it. NAPI's
-/// way: while requests come and go, their ends are taken without an
-/// interrupt's wake-up each.
+/// when the time is up. It keeps its CPU while it looks, as `pollGpu`
+/// does: a `sched_yield` to a program that keeps the CPUs busy left the
+/// driver ready but not running until that program's time slice ran out,
+/// its device's interrupt waking nothing, and an answer then came a
+/// slice late (`docs/development.md`, "A disk whose driver is a
+/// process"). Bounded so, it costs the others at most `BLOCK_POLL_NS`
+/// of the CPU a wait. NAPI's way: while requests come and go, their ends
+/// are taken without an interrupt's wake-up each.
 fn pollBlock(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque) bool {
     const start = clockNs();
     const c = blockCounters(null).?;
@@ -346,10 +345,8 @@ fn pollBlock(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque)
             c.poll_found += 1;
             return true;
         }
-        const before = clockNs();
-        if (before -| start > BLOCK_POLL_NS) return false;
-        _ = syscall6(SYS_SCHED_YIELD, 0, 0, 0, 0, 0, 0);
-        if (clockNs() -| before > YIELD_RAN_NS) return false;
+        if (clockNs() -| start > BLOCK_POLL_NS) return false;
+        asm volatile ("pause");
     }
     return false;
 }
@@ -909,8 +906,8 @@ fn gpuService() void {
 }
 
 /// Looks again and again, for up to `GPU_POLL_NS`, at what the kernel put
-/// in and what the device answered (the driver's check). Unlike
-/// `pollBlock` it does not give its CPU away between looks: a `sched_yield`
+/// in and what the device answered (the driver's check). As
+/// `pollBlock`, it does not give its CPU away between looks: a `sched_yield`
 /// to a program that draws (glmark2, its compositor) left the driver ready
 /// but not running until that program waited, its device's interrupt
 /// waking nothing, and every answer then came about a millisecond late

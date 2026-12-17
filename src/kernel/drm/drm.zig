@@ -382,7 +382,9 @@ pub const Virgl = struct {
     /// A command stream of `size` bytes in the pages at `pages` (the
     /// driver's from then on, if it was sent), on ring `ring` of the
     /// context (null: the device's one timeline), with `fence` signalled
-    /// once the host has done it. Not waited for.
+    /// once the host has done it. Not waited for. `fence` comes without
+    /// its number: it is given one (`nextFenceSeqno`) under the lock the
+    /// stream is queued with.
     submit: *const fn (ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.Fence) bool,
     maxSubmitPages: *const fn () usize,
     /// Whether the device makes blob resources, and has a host-visible
@@ -1380,8 +1382,7 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
     if (result == 0) if (prime.fence_out) |fence| {
         prime.fence_out = null;
         const x = as(uapi.VirtgpuExecbuffer, k.ptr);
-        const one = [_]*sync_file.Fence{fence};
-        const made = sync_file.fromFences(&one);
+        const made = sync_file.ofFence(fence);
         sync_file.release(fence);
         if (made) |s| switch (fds.sync.install(s)) {
             .fd => |fd| x.fence_fd = fd,
@@ -2060,11 +2061,10 @@ fn sendStream(f: *File, v: *const Virgl, ptr: u64, size: u32, ring: ?u8) union(e
     }
     const base = @atomicLoad(u64, &f.fence_ctx, .acquire);
     const timeline = if (ring != null and base != 0) base + ring.? else deviceTimeline();
-    // Numbered and queued under DRM's lock (`v.submit` puts the request
-    // in the display's queue before it returns), so a timeline's numbers
-    // go up in the order its streams reach the device.
-    fence_seqno += 1;
-    const fence = sync_file.create(timeline, fence_seqno, "virtio_gpu", "controlq") catch return .{ .err = .NOMEM };
+    // Its number comes as it is queued (`v.submit`, `nextFenceSeqno`),
+    // not here: DRM's lock is not what keeps a timeline's numbers in the
+    // order its streams reach the device.
+    const fence = sync_file.create(timeline, 0, "virtio_gpu", "controlq") catch return .{ .err = .NOMEM };
     if (!v.submit(f.ctx_id, ring, pages, size, fence)) {
         sync_file.release(fence);
         return .{ .err = .IO };
@@ -2075,7 +2075,16 @@ fn sendStream(f: *File, v: *const Virgl, ptr: u64, size: u32, ring: ?u8) union(e
 
 /// The last fence's number: one count for every timeline, so each
 /// timeline's go up.
-var fence_seqno: u64 = 0;
+var fence_seqno: std.atomic.Value(u64) = .init(0);
+
+/// A stream's fence's number, taken by the backend's `submit` under the
+/// lock it puts the stream in its queue with, so that the numbers of a
+/// timeline go up in the order the device takes its streams in (a merge
+/// of sync files keeps a timeline's later number, and must keep the
+/// fence signalled last).
+pub fn nextFenceSeqno() u64 {
+    return fence_seqno.fetchAdd(1, .monotonic) + 1;
+}
 
 fn copyField(text: []const u8, len: *u64, ptr: u64) ?E {
     const n = kms.fieldCopy(text.len, len.*);
