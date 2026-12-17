@@ -23,6 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - A disk under CPU load, and fences in the order they are sent (HW-26, DESK-46)
+- Mesa 26 in the guest, and which of Venus's races it was (DESK-48)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
 - A login on the console at boot (DESK-45)
@@ -3226,7 +3227,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-48
+Next free id: DESK-49
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3271,6 +3272,18 @@ them, and a graphical terminal runs.
   `tests/shell/session-desktop-virgl.txt`.
   - *Done when*: a Mesa with both fixed is the guest's, and vkcube runs
     in `desktop_virgl` without `VN_PERF`.
+- [ ] **DESK-48 Mesa 26 in the guest, from trixie-backports**: Debian's
+  trixie-backports has Mesa 26.1, which has the ordering fix DESK-44
+  names. The pinned archive takes `mesa-vulkan-drivers` and the GL
+  packages the desktops install from trixie-backports, with what they
+  need from there (the list approved before the pin changes). Then
+  vkcube runs in `desktop_virgl` without `VN_PERF` in CI's gpu job
+  enough times to tell which of DESK-44's two ways it was: if it no
+  longer hangs, the variable goes and DESK-44 with it; if it does, a
+  report to Mesa of the notify throttle, with the evidence.
+  - *Needs* nothing. *Done when*: the guest's Mesa is 26.1 from
+    trixie-backports, the desktops pass on it, and DESK-44 is either
+    done or reported to Mesa with the run that shows it.
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
   takes no fence today. The plane's `IN_FENCE_FD` is there and takes
   only -1 (`EINVAL` for a descriptor, as Linux answers one that is no
