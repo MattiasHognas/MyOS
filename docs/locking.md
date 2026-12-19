@@ -152,8 +152,8 @@ What follows from them:
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
 | An epoll instance's ready-list lock | `epoll_ready` | The watches of the instance that have something to report; a watched object's change puts a watch on it holding the object's pollers' lock | `epoll.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
-| Timer lock | `timer` | A CPU's timer queue (one lock for each CPU's; never two held) | `timer.zig` |
 | Scheduler lock (one, global) | `scheduler` | Every CPU's ready queue, every thread's `state`, `link`, `on_cpu` and wake-up permit, the idle CPUs, the zombie list | `thread.zig` |
+| Timer lock | `timer` | A CPU's timer queue (one lock for each CPU's; never two held); taken under the scheduler lock, which arms a CPU's timer when a thread gets it | `timer.zig` |
 | Heap lock | `kernel_region` | The kernel heap, and the page tables of the heap's region | `heap.zig` |
 | Kernel-stack lock | `kernel_region` | The stack slots, and the page tables of the stack region | `kstack.zig` |
 | Device-window lock | `kernel_region` | Where the next device mapping goes, and the page tables of the device window | `vmm.zig` |
