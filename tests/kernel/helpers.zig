@@ -3556,7 +3556,14 @@ pub fn networkRxFlood() u32 {
     var request: [32]u8 = undefined;
     stack.udpSend(host, FLOOD_PORT, port, std.fmt.bufPrint(&request, "flood {d} {d}", .{ FLOOD_COUNT, FLOOD_SIZE }) catch unreachable) catch return 4;
     const sent_by = clock.nanos() + 2 * std.time.ns_per_s;
+    // Interrupts on while the request goes out: the send's interrupt wakes
+    // the driver's thread (it cannot run with this CPU's interrupts off),
+    // and the loop ends as soon as the request is handed to the device --
+    // before the flood it brings back can arrive, so the flood waits in the
+    // ring while the driver is stopped.
+    const irq = enableInterrupts();
     while (cardCounters(v).sent == before.sent and clock.nanos() < sent_by) std.atomic.spinLoopHint();
+    restoreInterrupts(irq);
     if (!signalDriver(v, abi.SIGSTOP)) return 5;
     // Frames come in and wait (the ring holds 128; QEMU keeps the rest).
     // Each batch raises the device's interrupt, which no driver turns off
