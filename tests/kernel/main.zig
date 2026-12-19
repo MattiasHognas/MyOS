@@ -3416,6 +3416,19 @@ fn wokenAtSliceEnd() TestError!void {
     try expectChecks("woken at a slice's end", result);
 }
 
+/// The preempt window a woken thread takes a busy CPU from (`thread.preemptWindowNs`):
+/// Linux's EEVDF slice minimum (0.75 ms) times 1 + log2 of the CPUs, and
+/// shorter than a tick, so a wake does not wait one for its CPU.
+fn preemptWindow() TestError!void {
+    const percpu = root.arch.x86_64.percpu;
+    var n: u64 = @max(percpu.count(), 1);
+    var scale: u64 = 1; // 1 + log2 of the CPUs
+    while (n > 1) : (n >>= 1) scale += 1;
+    const window = root.kernel.thread.preemptWindowNs();
+    try check(window == 750_000 * scale);
+    try check(window < root.kernel.timer.NS_PER_TICK);
+}
+
 fn wakeLatency() TestError!void {
     const seen = helpers.wakeLatency() orelse return error.Failed;
     if (seen.worst > 1) report("ticks of its CPU from a wake-up to running", seen.worst);
@@ -6893,6 +6906,7 @@ fn runCases() noreturn {
         .{ .name = "mounts in a table of the caller's own: unshare -m and mount's calls, bwrap's whole sequence with a tmpfs as its base and both its pivot_roots, unshare -m and chroot, mount -t tmpfs with its options, clone with CLONE_NEWNS, seen by no other process; no mount, no memory and no held directory left once the processes end (ring 3)", .func = bindMounts },
         .{ .name = "a mount table, root, working directory and mask of one thread's own: unshare(CLONE_NEWNS) and CLONE_FS by one thread of several, the threads it makes, fork and execve from it, a view narrowed beside it; nothing left once the processes end (ring 3)", .func = threadFs },
         .{ .name = "pivot_root is the mount table's: every process and thread that sees the table and had the old root has the new one, a root and a table of its own are kept, the machine's is not pivoted; a pivot beside walks, fork, a narrowing and exits; nothing left once the processes end (ring 3)", .func = pivotShared },
+        .{ .name = "the preempt window a woken thread takes a busy CPU from is Linux's slice, scaled by the CPUs", .func = preemptWindow },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },
         .{ .name = "a thread woken while a third has the CPU a busy thread's slice ran out for does not wait out its next slice", .func = wokenAtSliceEnd },

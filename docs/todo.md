@@ -22,7 +22,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- A woken thread that does not wait for a busy one's first tick (MEM-30)
 - Mesa 26 in the guest, and which of Venus's races it was (DESK-48)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
@@ -1600,35 +1599,6 @@ Next free id: MEM-32
 
 *Planned*
 
-- [ ] **MEM-30 A woken thread that does not wait for a busy one's
-  first tick**: a woken thread takes a CPU from a busy thread only once
-  that thread has had a tick since it got the CPU (`preemptible`,
-  `PerCpu.fresh`), and a tick is 10 ms. With the CPUs kept busy, every
-  wake-up of a disk's driver and of the program its answer is for
-  waits for such a tick: under `tools/bench/run.sh --busy 4` (4 CPUs,
-  KVM, the disk's driver a process) a cold random read takes 17.2 ms
-  with the driver yielding between its looks, 11.8 ms with the look
-  that keeps its CPU (as it ships), 7.1 ms with a woken thread let
-  take a CPU from one that has run 1 ms and 9.5 ms from one that has
-  run 3 ms (measured once each, with no timer at that mark, so a thread
-  that has not run that long still keeps the CPU to its tick); a cold
-  sequential read 4.5 / 1.5 / 0.68 / 0.33 ms, an `fsync`ed append
-  78 / 65 / 44 / 53 ms ([numbers](development.md#a-disk-whose-driver-is-a-process)).
-  The driver waits 1.1 ms from its interrupt, ready but not running, as
-  it ships. Linux's EEVDF lets a woken task preempt once the current
-  one has had its slice (0.75 ms times 1 + log2 of the CPUs, about
-  2.25 ms on 4). The guard is there so that threads waking each other
-  cannot starve a third; a time on the CPU, with a timer at its end,
-  keeps that and does not make a wake wait 10 ms.
-  - *Done when*: a woken thread waits at most a short, bounded time on
-    the CPU (Linux's slice or less) for a busy thread, the scheduler's
-    tests still pass ("a woken thread preempts a busy CPU", "a thread
-    woken after a third took the CPU for a moment does not wait a
-    slice", "a thread woken while a third has the CPU a busy thread's
-    slice ran out for does not wait out its next slice"), the storage
-    benchmarks under `--busy 4` are measured against these numbers, and
-    the storage set and the switching benchmarks on a quiet machine are
-    no worse beyond run to run.
 - [ ] **MEM-6 The scheduler's lock under servers that wake threads**:
   one lock covers every CPU's ready queue
   ([decisions](decisions.md#a-ready-queue-for-each-cpu-under-one-scheduler-lock)).

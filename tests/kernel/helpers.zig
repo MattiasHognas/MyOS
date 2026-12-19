@@ -5161,7 +5161,7 @@ pub const SleepSeen = struct {
     /// loaded host, on one CPU, between a wake and the tick).
     ticks_to_run: ?u64,
     /// The CPU's thread at the wake had had no tick since it got the CPU
-    /// (`PerCpu.fresh`): a third thread had had the CPU during the sleep,
+    /// (`thread.ranWindow`): a third thread had had the CPU during the sleep,
     /// or a host held the CPU up and its first tick came in the interrupt
     /// of the wake. The woken thread then waits for that thread's first
     /// tick and runs at the next (`thread.preemptForWoken`): two ticks.
@@ -5200,7 +5200,10 @@ const OwnSleep = struct {
         self.ticks_at_fire = @atomicLoad(u64, &self.on.sched_ticks, .monotonic);
         // (Read before the wake looks at it, and before this interrupt's
         // tick, if it is one, clears it: `timer.tick` runs the timers first.)
-        self.cpu_fresh = self.on.fresh;
+        // Whether the CPU's thread has run the preempt window yet
+        // (`thread.preemptible`): a woken thread takes the CPU from it
+        // then, and waits the window's end otherwise.
+        self.cpu_fresh = !thread.ranWindow(self.on);
         self.fired.store(true, .release);
         thread.wake(self.sleeper);
         self.finished.store(true, .release);
@@ -7794,7 +7797,7 @@ fn latencySleeper() void {
         // so it wakes where it slept.
         const seen = sleepSeen(2);
         const ticks = seen.ticks_to_run orelse std.math.maxInt(u64);
-        // A thread on the CPU that had had no tick yet (`SleepSeen.cpu_fresh`):
+        // A thread on the CPU that had not run the preempt window yet (`SleepSeen.cpu_fresh`):
         // the woken one waits for its first tick, by design.
         if (seen.cpu_fresh) {
             lat_seen.fresh += 1;
@@ -7932,8 +7935,8 @@ fn wokenAfterThirdOnce() u32 {
         const ready = third_next.load(.monotonic) == 2 and on.thread == @as(?*anyopaque, @ptrCast(spinner));
         // Any part of the slice gone and some left: watched for exactly one
         // tick gone, a CPU 0 the host runs seldom missed it for seconds.
-        // (And a tick of its own since it got the CPU: the third then takes
-        // it at once, `ipi.preempt`, not at the tick after the spinner's first.)
+        // (And the preempt window run since it got the CPU: the third then
+        // takes it at once, `ipi.preempt`, not at the window's end.)
         if (ready and !on.fresh and on.slice_left >= 1 and on.slice_left < thread.SLICE_TICKS) break;
         if (clock.nanos() > until) failed = 3;
         std.atomic.spinLoopHint();
@@ -7988,7 +7991,7 @@ fn wokenAfterThirdOnce() u32 {
                 third_waited,
                 if (after.thread == @as(?*anyopaque, @ptrCast(spinner))) "the spinner" else "another",
                 after.slice_left,
-                if (after.fresh) "no tick yet" else "ticked",
+                if (after.fresh) "within the window" else "window run",
                 if (after.switch_asked) "a" else "no",
                 after.queued,
             });
