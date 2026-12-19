@@ -70,9 +70,10 @@ pub const PerCpu = extern struct {
     // The scheduler's (`thread.zig`).
     /// Timer ticks left of the running thread's time slice.
     slice_left: u32 = 0,
-    /// TSC (`stats.rdtsc`) when the thread running now got the CPU: it is
-    /// taken from for a woken thread once it has run the preempt window
-    /// (`thread.preemptible`); 0 for no thread on it yet.
+    /// When the thread running now got the CPU, nanoseconds of the
+    /// monotonic clock (`clock.nanos`): it is taken from for a woken
+    /// thread once it has run the preempt window (`thread.preemptible`);
+    /// 0 for no thread on it yet.
     on_cpu_at: u64 = 0,
     /// When this CPU's preempt window ends (`clock.nanos`): `timer.arm`
     /// brings the CPU's timer interrupt forward to it, so a thread woken

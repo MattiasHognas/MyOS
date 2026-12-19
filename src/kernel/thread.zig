@@ -949,12 +949,10 @@ pub fn preemptWindowNs() u64 {
 
 /// Whether the thread running on `c` has run the preempt window since it
 /// got the CPU (`switchToNext` sets `on_cpu_at`). False where no thread
-/// runs on it yet, or there is no clock to tell by.
+/// runs on it yet. On the monotonic clock, whatever the clock's source is.
 pub fn ranWindow(c: *const percpu.PerCpu) bool {
-    const hz = clock.tscHz();
-    if (c.on_cpu_at == 0 or hz == 0) return false;
-    const window = preemptWindowNs() * hz / std.time.ns_per_s;
-    return stats.cyclesSince(c.on_cpu_at, stats.rdtsc()) >= window;
+    if (c.on_cpu_at == 0) return false;
+    return clock.nanos() -| c.on_cpu_at >= preemptWindowNs();
 }
 
 /// For tests: leave a request to switch threads standing on this CPU, as
@@ -1383,8 +1381,9 @@ fn switchToNext() bool {
     // the CPU's timer is set for the window's end, so a thread woken
     // within it takes the CPU then (`preemptForWoken` leaves the request
     // standing until then) rather than at the next tick.
-    c.on_cpu_at = now;
-    c.preempt_due = clock.nanos() + preemptWindowNs();
+    const now_ns = clock.nanos();
+    c.on_cpu_at = now_ns;
+    c.preempt_due = now_ns + preemptWindowNs();
     if (apic.timerReady()) timer.arm(.running);
     // A woken thread asked for this CPU (`preemptForWoken`), and the CPU
     // goes back to a thread that was switched away from while it could
