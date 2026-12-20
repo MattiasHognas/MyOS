@@ -111,7 +111,10 @@ make_seed_archive() {
 # archive`): Debian's own InRelease and index of the seed's snapshot and
 # the packages of tools/archive/packages.list, byte for byte, unpacked
 # beside them in $1 as debian/, for the `apt` of the installed Debian
-# (`deb http://host/file/debian trixie main`); and debian-later/, the
+# (`deb http://host/file/debian trixie main`), with trixie-backports'
+# InRelease, index and Mesa beside them (tools/archive/backports.list:
+# `deb http://host/file/debian trixie-backports main`, the desktop
+# scenarios'); and debian-later/, the
 # same of a later snapshot with the newer versions of the seed's
 # packages (tools/archive/updates.list). And debian-changed/ with
 # that InRelease alone, one letter of it another: what `apt` must refuse.
