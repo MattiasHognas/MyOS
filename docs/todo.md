@@ -30,7 +30,7 @@ needed*.
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What other ordinary programs meet: a pipe as large as Linux's, more processes, threads under `/proc`, and three programs that wait for ever (IO-25, MEM-23, PROG-54, PROG-53, PROG-52)
 - Changes in myfs side by side (FS-106)
-- What the measurements showed: the walk and `stat` cheaper, the image answering `stat` from memory, a connection found without the stack's lock, the scheduler's lock under servers (FS-172, FS-173, NET-1, MEM-6)
+- What the measurements showed: the walk and `stat` cheaper, the image answering `stat` from memory, a connection found without the stack's lock, the scheduler's lock under servers, the storage set with several threads under the preempt window (FS-172, FS-173, NET-1, MEM-6, MEM-32)
 - A file is an object, not its path, for what it makes right, not for speed (FS-52, FS-150, FS-135, FS-136, FS-122, FS-113)
 - What a Debian userland makes dear: installs as fast as on ext4, and names and listings as fast (FS-57, FS-105)
 - The disks people have (HW-8)
@@ -1594,10 +1594,21 @@ Next free id: NET-40
 
 ## Memory and scheduling
 
-Next free id: MEM-32
+Next free id: MEM-33
 
 *Planned*
 
+- [ ] **MEM-32 The quiet storage set with several threads under the
+  preempt window**: one quiet run each (`tools/bench/run.sh
+  --myos-only --only "native_"`, another build beside them) showed
+  the window against the first-tick guard slower with 4 threads:
+  `native_create` +100%, `native_unlink` +57%, the cold sequential and
+  random reads +31% and +37%, `native_fsync_append` +13%, and
+  `native_seq_read` +15 to 21% with 1 to 4. Measured before the timer
+  was written only where set for later, which some of it may be.
+  - *Done when*: three runs each on an idle host, the window against
+    the first tick, and each benchmark more than 10% slower explained
+    or made good.
 - [ ] **MEM-6 The scheduler's lock under servers that wake threads**:
   one lock covers every CPU's ready queue
   ([decisions](decisions.md#a-ready-queue-for-each-cpu-under-one-scheduler-lock)).

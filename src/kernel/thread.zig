@@ -938,9 +938,21 @@ fn armPreemptWindow(c: *percpu.PerCpu) void {
     c.preempt_due = c.window_end;
     if (c != percpu.current()) {
         ipi.preempt(c);
-    } else if (apic.timerReady()) {
-        timer.arm(.running);
+    } else {
+        armWindowTimer(c);
     }
+}
+
+/// Set this CPU's timer for its preempt window's end (`preempt_due`),
+/// unless it is set for that or sooner already: that interrupt sets it
+/// again for what is due next (`timer.arm` after every one). Threads
+/// waking each other on one CPU, each wake within the window, then cost
+/// one interrupt a window, not a write of the timer each (under KVM, an
+/// exit to the host).
+fn armWindowTimer(c: *percpu.PerCpu) void {
+    if (!apic.timerReady()) return;
+    if (@atomicLoad(u64, &c.timer_deadline, .monotonic) <= c.preempt_due) return;
+    timer.arm(.running);
 }
 
 fn preemptible(c: *const percpu.PerCpu) bool {
@@ -1014,7 +1026,7 @@ pub fn preemptRequested() void {
         // window's end. Arm the window's interrupt so the woken thread
         // takes the CPU then, rather than now or at the tick.
         if (c.runs_threads and !ranWindow(c)) {
-            timer.arm(.running);
+            armWindowTimer(c);
             return; // the request stands for the window's end
         }
         c.preempt_requested = false;
@@ -1424,7 +1436,7 @@ fn switchToNext() bool {
     // it comes once and finds nothing asked (`tick`).
     if (asked) {
         c.preempt_due = c.window_end;
-        if (apic.timerReady()) timer.arm(.running);
+        armWindowTimer(c);
     } else c.preempt_due = std.math.maxInt(u64);
     switches += 1;
 

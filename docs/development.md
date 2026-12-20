@@ -1299,6 +1299,31 @@ the look takes 23 µs a request either way. The look costs the
 other programs at most 100 µs of a CPU each time the driver waits
 with requests out, and nothing with none.
 
+The kernel no longer waits for that first tick: a woken thread takes
+the CPU once the busy thread has run the preempt window
+([decisions](decisions.md#a-woken-thread-takes-the-cpu-after-a-short-preempt-window),
+2.25 ms on 4 CPUs). Under the same load, µs an operation with one
+thread, medians of three runs each, the two builds run in turn (the
+host was not idle: another build ran beside them, at a low priority);
+the window as it ships measured once more after the change below, in
+parentheses:
+
+| Benchmark | First tick | Preempt window |
+| --- | --- | --- |
+| `native_rand_read_cold` | 11,962 | 2,051 (1,681) |
+| `native_seq_read_cold` | 3,017 | 489 (773) |
+| `native_rand_write_cold` | 1,397 | 267 |
+| `native_fsync_append` | 66,025 | 11,771 (13,140) |
+| `native_seq_write` | 322 | 127 |
+| `native_tree_walk_cold` | 913 | 136 (137) |
+| `native_lookup_cold` | 16,823 | 1,679 (1,788) |
+
+A wake writes the CPU's timer for the window's end only where it is set
+for later: threads waking each other on one CPU (`futex_pingpong`) took
+5.25 to 5.33 µs a round when every wake wrote it (an exit to the host
+under KVM each), against 0.64 to 0.80 µs with the first tick, and take
+0.71 to 0.74 µs now.
+
 `BENCH_BLOCK_ZERO_COPY=1 tools/bench/run.sh --myos-only` maps every
 request for the device instead of copying the small ones; `--only`
 takes several names apart by `|`.
