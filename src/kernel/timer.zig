@@ -144,9 +144,10 @@ pub fn arm(mode: enum { running, idle }) void {
     } else c.tick_due = std.math.maxInt(u64);
     var set_for = c.tick_due;
     if (c.id == 0 and period == null) set_for = t + IDLE_MAX_NS;
-    // The end of the running thread's preempt window (`thread.switchToNext`
-    // set it): an interrupt then lets a thread woken within the window take
-    // the CPU over, rather than its waiting for the tick.
+    // The end of the running thread's preempt window (set when a
+    // preemption is asked for, `thread.preemptForWoken`): an interrupt
+    // then lets a thread woken within the window take the CPU over, rather
+    // than its waiting for the tick.
     set_for = @min(set_for, c.preempt_due);
     const b = &bases[c.id];
     {

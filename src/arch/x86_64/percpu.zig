@@ -77,8 +77,10 @@ pub const PerCpu = extern struct {
     on_cpu_at: u64 = 0,
     /// When this CPU's preempt window ends (`clock.nanos`): `timer.arm`
     /// brings the CPU's timer interrupt forward to it, so a thread woken
-    /// within the window takes the CPU then rather than at the tick
-    /// (`thread.switchToNext` sets it). The largest value for none due.
+    /// within the window takes the CPU then rather than at the tick. Set
+    /// when a preemption is asked for (`thread.preemptForWoken`, or
+    /// `thread.switchToNext` for one already waiting); the largest value
+    /// for none due.
     preempt_due: u64 = std.math.maxInt(u64),
     /// Whether this CPU takes threads from the ready queues. While it does
     /// not, it runs only the thread it started in (`idle_thread`), which
