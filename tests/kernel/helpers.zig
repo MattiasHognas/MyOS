@@ -1460,9 +1460,17 @@ pub fn heapKeptAhead() u32 {
     const mapped = heap.stats().bytes_mapped;
 
     // Under the mark: every new slab on the way came from the stock, and
-    // nothing was mapped for it under the allocation.
-    const low = driveHeapShort(&list) orelse return 2;
-    if (!low.short or !heap.isShort()) return 3;
+    // nothing was mapped for it under the allocation. (With interrupts
+    // off until it is looked at: the heap's thread, woken once the stock
+    // runs low, takes the CPU after the preempt window, which a slow
+    // emulator's allocations outlast.)
+    const low = blk: {
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        const got = driveHeapShort(&list) orelse return 2;
+        if (!got.short or !heap.isShort()) return 3;
+        break :blk got;
+    };
     if (low.grown_under != start.grown_under or low.grown_ahead != start.grown_ahead) return 4;
     if (heap.stats().bytes_mapped != mapped) return 5;
 
