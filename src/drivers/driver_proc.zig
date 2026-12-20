@@ -53,6 +53,7 @@ pub const uapi = @import("pcidev_uapi.zig");
 const SYS_READ = 0;
 const SYS_WRITE = 1;
 const SYS_OPEN = 2;
+const SYS_CLOSE = 3;
 const SYS_MMAP = 9;
 const SYS_IOCTL = 16;
 const SYS_NANOSLEEP = 35;
@@ -161,6 +162,41 @@ pub fn exit(code: u8) noreturn {
 /// function for (the IOMMU's faults, a word of configuration space).
 pub fn descriptor() u64 {
     return fd;
+}
+
+/// `size` bytes of DMA memory in one piece (`DMA_ALLOC`, then mapped):
+/// its bus address and where the process sees it. Null when the device
+/// has no more (`uapi.DMA_MAX`, `uapi.DMA_PAGES`). For drivers whose
+/// rings outgrow `alloc_page`'s pages.
+pub fn dmaAlloc(size: usize) ?struct { iova: u64, addr: usize } {
+    var req: uapi.DmaAlloc = .{ .size = size };
+    if (failed(syscall6(SYS_IOCTL, fd, uapi.DMA_ALLOC, @intFromPtr(&req), 0, 0, 0))) return null;
+    const len = (size + 4095) & ~@as(usize, 4095);
+    const addr = syscall6(SYS_MMAP, 0, len, 3, 1, fd, req.offset); // read, write; shared
+    if (failed(addr)) return null;
+    return .{ .iova = req.iova, .addr = @intCast(addr) };
+}
+
+/// The file at `path` read into `buf`: how many bytes, or null when it
+/// cannot be opened or does not fit. For a driver's firmware.
+pub fn readFile(path: [*:0]const u8, buf: []u8) ?usize {
+    const f = syscall6(SYS_OPEN, @intFromPtr(path), 0, 0, 0, 0, 0); // O_RDONLY
+    if (failed(f)) return null;
+    defer _ = syscall6(SYS_CLOSE, f, 0, 0, 0, 0, 0);
+    var n: usize = 0;
+    while (true) {
+        if (n == buf.len) return null;
+        const r = syscall6(SYS_READ, f, @intFromPtr(buf.ptr + n), buf.len - n, 0, 0, 0);
+        if (failed(r)) return null;
+        if (r == 0) return n;
+        n += @intCast(r);
+    }
+}
+
+/// Sleep at least `us` microseconds.
+pub fn sleepUs(us: u64) void {
+    const ts = [2]u64{ us / 1_000_000, (us % 1_000_000) * 1000 };
+    _ = syscall6(SYS_NANOSLEEP, @intFromPtr(&ts), 0, 0, 0, 0, 0);
 }
 
 /// The interface as a driver in a process receives it.

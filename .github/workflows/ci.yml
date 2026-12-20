@@ -68,7 +68,7 @@ jobs:
         id: cached
         uses: ./.github/actions/tools
         with:
-          tools: zig limine qemu mesa xorriso kcov sysroot fixtures debs seed archive niri
+          tools: zig limine qemu mesa xorriso kcov sysroot firmware fixtures debs seed archive niri
           lookup-only: "true"
 
       # What building QEMU, Mesa and kcov needs, only when one of them is
@@ -178,6 +178,17 @@ jobs:
         with:
           path: sysroot
           key: ${{ steps.cached.outputs.sysroot-key }}
+
+      - name: Fetch device firmware
+        if: steps.cached.outputs.firmware-hit != 'true'
+        run: scripts/fetch-firmware.sh
+
+      - name: Save device firmware
+        if: steps.cached.outputs.firmware-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: firmware
+          key: ${{ steps.cached.outputs.firmware-key }}
 
       # The test programs for Linux are built from tests/fixtures/src with
       # the toolchains below, here only: the build jobs take them as they
@@ -289,7 +300,7 @@ jobs:
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: zig debs
+          tools: zig debs firmware
 
       - name: Check tool versions
         run: scripts/check-tools.sh zig
@@ -341,7 +352,7 @@ jobs:
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: zig kcov debs
+          tools: zig kcov debs firmware
 
       # The cached kcov needs the shared libraries it was built against;
       # the packages of scripts/ci-debs.sh are meant to be all of them. If
@@ -701,7 +712,7 @@ jobs:
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: qemu debs zig limine xorriso sysroot fixtures seed
+          tools: qemu debs zig limine xorriso sysroot fixtures seed firmware
 
       # (Restored above; this only checks it, or says there is none.)
       - name: Fetch the seed
@@ -925,6 +936,19 @@ jobs:
       - name: Fetch console font
         if: steps.version.outputs.skip != 'true'
         run: scripts/fetch-font.sh
+
+      # The device firmware the release ships, with its licence: fetched
+      # here so a failure fails the release instead of leaving it out.
+      - name: Cache device firmware
+        if: steps.version.outputs.skip != 'true'
+        uses: actions/cache@v6
+        with:
+          path: firmware
+          key: firmware-${{ hashFiles('scripts/fetch-firmware.sh') }}
+
+      - name: Fetch device firmware
+        if: steps.version.outputs.skip != 'true'
+        run: scripts/fetch-firmware.sh
 
       # No Zig build cache in this job, on purpose: the published image is
       # built from nothing, which also checks that a clean build works.
