@@ -9,7 +9,9 @@
 # configuration files, as `remove` does; dpkg's database whole after
 # it. Then what session-userland-mark.txt does (Debian marked to be
 # removed), put in at the line #mark.
-#login root
+# Root's password is the one `chpasswd` gave it in the boot before
+# (session-userland-apt.txt), not the test image's.
+#login root root-word
 readlink /bin/sh
 dpkg --audit; echo restart-audit=$?
 echo restart-packages $(dpkg -l | grep -c '^ii')
