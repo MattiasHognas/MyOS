@@ -59,6 +59,7 @@
 # left the session too); the reader of the virtio keyboard user 0
 # started before the login is ended and says what it had; then seatd
 # and udevd ended.
+#login root
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'deb [check-valid-until=no] http://10.0.2.2:@PORT@/file/debian trixie-backports main' >>/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf

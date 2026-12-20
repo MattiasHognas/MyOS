@@ -3,6 +3,7 @@
 # volume's link names Debian's tree, which is laid over the root again
 # (the link itself is on the volume's root, not seen under the tree),
 # nothing is unpacked again, and Debian's programs run.
+#login root
 ls /var/lib/myos/userland
 readlink /bin/sh
 dpkg --version

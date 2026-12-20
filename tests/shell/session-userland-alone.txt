@@ -8,6 +8,7 @@
 # remove debian` from here would delete the tree and its link, and is
 # answered with n (`\x6e`, then Enter), so the boots after this one find
 # Debian as the install left it.
+#login root
 ls -l /var/lib/myos
 ls /usr/bin/dpkg
 ls /var/lib/myos/userlands/debian/usr/bin/dpkg

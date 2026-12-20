@@ -78,7 +78,8 @@ place when the command line names them (`root=`, `state=`:
 `src/kernel/fs/sysdisk.zig`), starts MyOS's `init` from
 `/usr/lib/myos/init` (`init_path` in `src/main.zig`: a path no package of
 Debian's has, so a tree laid over the image cannot change it; `/sbin/init`
-is a name for it), which starts the shell, and its boot thread retires
+is a name for it), which starts MyOS's `login` on the console, and its
+boot thread retires
 (`thread.retire`): there is no idle thread. `init`'s arguments are the
 words after `--` on the command line, as Linux gives init them.
 
@@ -106,7 +107,7 @@ tree: [development](development.md#the-seed-debians-first-tree)), the
 kernel offers it, after the disks, as the read-only block device
 `/dev/seed` (`src/kernel/block/seed.zig`). Only when its command line
 asks for it (`-- seed`: CI's image with the seed, which also names the
-userland, `userland=debian`) does `init`, before the first shell, run
+userland, `userland=debian`) does `init`, before the first login, run
 MyOS's `seed` (`/usr/lib/myos/seed`, `app/bin/seed.zig`, a static
 program that needs no C library); a release's image has no seed and no
 such word, and comes to MyOS's prompt. `seed` unpacks the archive onto
@@ -115,7 +116,10 @@ setuid, setgid and sticky bits too), hard and symbolic links and times
 (`app/untar.zig`: ustar, GNU's long names and pax's headers; nothing made
 through a symbolic link, no name with `..`, no device nodes, nothing
 below `/dev`, `/proc` and `/sys`, and a directory something is mounted on
-left as it is), syncs, and writes `/var/lib/myos/seeded` last. A boot that
+left as it is), carries MyOS's accounts into the tree's `/etc/passwd`,
+`/etc/shadow` and `/etc/group` (read before Debian's hide them:
+[decisions](decisions.md#a-login-on-the-console)), syncs, and writes
+`/var/lib/myos/seeded` last. A boot that
 finds that file unpacks nothing; one that ended before it was written
 unpacks it all again, over what is there. Either way `seed` then gives the
 module's memory back (`BLKFLSBUF` on `/dev/seed`, user 0 only, as Linux's
@@ -135,7 +139,8 @@ own `dpkg` installs and configures every package again inside the tree,
 as `debootstrap`'s second stage: `userland` mounts `/proc`, `/sys`,
 `/dev`, `/dev/pts` and `/dev/shm` in the tree, enters it with `chroot` for each run
 of `dpkg`, and takes the mounts away at the end. It writes the tree's
-`apt` sources, and last makes the volume's link `/var/lib/myos/userland`
+`apt` sources, carries MyOS's accounts into the tree's account files
+(root's password with them), and last makes the volume's link `/var/lib/myos/userland`
 -> `userlands/debian` (under another name, then renamed), which the
 kernel reads at the next boot: the tree is laid over the root from then
 on, and what runs now stays as it is
@@ -243,19 +248,19 @@ runtime (`tests/user/lib.zig`), which calls the kernel without a standard librar
 As on Linux, in files under `/etc` and in the home directory, which the
 state keeps:
 
-- `/etc/environment`, for everything `init` starts: `NAME=value` lines,
+- `/etc/environment`, for every session `login` starts: `NAME=value` lines,
   in the form Linux's `pam_env` reads (`#` comments, an optional
   `export `, a value in single or double quotes or none, nothing
-  expanded; `app/env_file.zig`). `init` reads it over its own defaults
-  (`PATH`, `HOME=/root`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `TERM`)
-  each time it starts the shell, so a change counts from the next shell
-  on. At most 16 KiB of it and 4 KiB a line are read.
+  expanded; `app/env_file.zig`). `login` reads it at each login, under
+  what it sets itself (`HOME`, `SHELL`, `USER`, `LOGNAME`, `PATH`,
+  `TERM` and the session's `XDG_` variables), so a change counts from
+  the next login on. At most 16 KiB of it and 4 KiB a line are read.
 - `/etc/profile`, then `$HOME/.profile` (`/root/.profile`), for the
-  shell: `init` starts it as a login shell (`-sh`), which runs them as
+  shell: `login` starts it as a login shell (`-sh`), which runs them as
   shell lines before its first prompt (`export NAME=value`). Debian's
   `sh` and `bash` read the same files themselves.
 
-A line that is wrong is said on the console (`init: /etc/environment:
+A line that is wrong is said on the console (`login: /etc/environment:
 line N: ...`, `sh: /root/.profile: line N: ...`) and passed over; a file
 that is not there is no file. Neither stops the shell from starting.
 
@@ -1169,7 +1174,10 @@ what the profile gives. Read: `src/kernel/profiles.zig`,
 
 **Sessions.** A person logs in through MyOS's `login`
 (`/usr/lib/myos/login`, `app/bin/login.zig`; `/usr/sbin/login`), run by
-user 0 on a terminal: it checks the password against `/etc/shadow`
+user 0 on a terminal (`init` starts it on the console at boot and after
+each session, `login -f root` where MyOS runs from memory; root with no
+password set chooses one there:
+[decisions](decisions.md#a-login-on-the-console)): it checks the password against `/etc/shadow`
 (yescrypt and SHA-512 crypt, `app/pwhash.zig`), marks itself with the
 person's login user and a new session (`/proc/self/loginuid`, which
 every process it starts inherits and a person cannot change), mounts
@@ -1216,7 +1224,8 @@ finds the layout it has.
 | `/etc` | Settings; the variables every program starts with in `/etc/environment`, the shell's in `/etc/profile` ([where a variable is put](#where-a-variable-is-put)) |
 | `/home`, `/root` | Users' files |
 | `/opt/<app>` | Self-contained applications, such as a `dotnet publish` folder |
-| `/var`, `/run` | State the system keeps (on the state partition, when the system boots from its disk); what is only there while it runs |
+| `/var` | State the system keeps (on the state partition, when the system boots from its disk) |
+| `/run` | What is only there while the system runs: a `tmpfs` `init` mounts at every boot, as on Linux |
 | `/run/user/<uid>` | A person's runtime directory (`XDG_RUNTIME_DIR`) while they are logged in: in memory, theirs alone, made by `login` |
 | `/tmp` | Temporary files, in memory (`fs/tmpfs.zig`) |
 | `/mnt`, `/media` | Other disks |

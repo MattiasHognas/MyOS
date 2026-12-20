@@ -4,6 +4,10 @@
 # the program that runs. "#wait N" waits N seconds: for a program to be
 # running before it is sent a key, or to have ended. Lines starting with
 # "# " are comments.
+# First the console's login: a wrong password refused, then root (the
+# test image's password, tests/image/passwords).
+#login root wrong
+#login root
 echo hello world
 profiles status
 ls /bin | wc -l
@@ -23,7 +27,7 @@ mkdir -p a/b && ls a && rm -r a && ls
 false || echo or-branch
 true && echo and-branch
 echo 'single $HOME' "double $HOME"
-echo user $USER $LOGNAME $SHELL $TMPDIR
+echo user $USER $LOGNAME $SHELL $HOME $PATH
 ps | head -n 1
 echo helx\x7flo editing
 garbage\x15echo after-kill
@@ -106,9 +110,14 @@ echo 'export FROM_ETC_TOO=yes' >> /etc/environment
 echo 'echo profile-sees $FROM_ETC' > /root/.profile
 echo 'echo "unclosed' >> /root/.profile
 echo 'export FROM_PROFILE=set-in-profile' >> /root/.profile
+# The test account's home, for the second boot's login as it.
+mkdir /home/test
+# Logged out: the console's login comes back, and root logs in again.
 exit 5
+#login root
 echo second shell
 echo second $FROM_ETC $FROM_ETC_TOO $FROM_PROFILE
+echo left > /run/left-by-the-first-boot
 env
 #wait 1
 \x04

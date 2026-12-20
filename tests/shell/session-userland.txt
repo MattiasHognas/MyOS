@@ -27,6 +27,7 @@
 # answers are typed a key at a time (`\x6e` is n, `\x79` y, `\x0d`
 # Enter): the question is no prompt of the shell's. As
 # tests/shell/session.txt.
+#login root
 userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list
 echo no-sha-status $?
 userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list --sha256 @WRONG_SHA@
@@ -75,4 +76,5 @@ userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2
 echo anew-status $?
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
 exit 0
+#login root
 exit 0

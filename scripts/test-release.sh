@@ -11,21 +11,25 @@
 #    kernel, Limine, the system's image (boot/system.erofs) and an initrd
 #    of only the drivers; no seed; a command line that names the image in
 #    memory as the root and no disk's partition, state or userland.
-# 2. That ISO booted with an empty disk: it comes to MyOS's prompt
-#    and says that it runs from memory; nothing of Debian's is there (no
+# 2. That ISO booted with an empty disk: it comes to MyOS's prompt (its
+#    console logs root in without a password) and says that it runs
+#    from memory; nothing of Debian's is there (no
 #    dpkg, no C library: a dynamically linked program put in the image
 #    for this, with MYOS_INITRD_EXTRA, cannot start, and the shell says
 #    so); `userland install debian` refuses, since nothing would be kept;
-#    `myos-install` installs MyOS onto the disk.
-# 3. The disk alone, without the ISO: the prompt again, the state laid
-#    over the image, a file written and read back, and no word of memory.
+#    `myos-install` installs MyOS onto the disk, with root's password
+#    from a file.
+# 3. The disk alone, without the ISO: root logs in at the console with
+#    that password, the state laid over the image, a file written and
+#    read back, and no word of memory.
 #
 # 4. The disk again, with the network: `userland install debian` at its
 #    prompt installs Debian with Debian's own dpkg, from the host (the
 #    seed's packages made into .deb files again and served, as the QEMU
 #    scenario `userland` has them: Debian's archive is not asked), and
 #    makes it the userland of the next boot.
-# 5. The disk once more: the shell is Debian's, dpkg has every package
+# 5. The disk once more: root logs in with the same password, carried
+#    into Debian's tree, and the shell is Debian's, dpkg has every package
 #    installed, the file from 3. is there, the dynamically linked program
 #    of 2. runs now, and `apt` installs a package by name from the host
 #    (a small one made here, with one it depends on), which runs.
@@ -106,13 +110,30 @@ wait_for_prompt() {
     return 0
 }
 
+# Wait (up to $4 seconds) until the serial log $1 ends with the text $3
+# (what `login` asks) and has grown past $2 bytes.
+wait_for_text() {
+    local raw="$1" typed_at="$2" text="$3" tries=$(($4 * 20))
+    while ((tries-- > 0)); do
+        if (($(stat -c %s "$raw" 2>/dev/null || echo 0) > typed_at)) &&
+            [[ "$(tail -c "${#text}" "$raw")" == "$text" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 0
+}
+
 # Boot the machine (from the ISO $1, or with `none` from the disk alone),
 # type the lines after $2 into the shell, each when it asks for one, and
 # log the serial line to $2. The last line typed is `poweroff`; QEMU is
 # ended after a while if the machine is not (the checks read the log).
+# Where `login` is set ("NAME PASSWORD"), the console's login is answered
+# with it first: the ISO's live system logs root in itself, the installed
+# disk asks.
 # The machine's memory is $run_mem, a line is waited for $line_wait
 # seconds, and the whole boot is ended after $run_limit.
-run_mem=256M run_limit=300 line_wait=120
+run_mem=256M run_limit=300 line_wait=120 login=""
 run() {
     local from="$1" log="$2" keys="$out/keys.fifo" pid typed_at line
     shift 2
@@ -133,7 +154,16 @@ run() {
         -display none -monitor none -serial stdio -no-reboot <"$keys" >"$log.raw" 2>&1 &
     pid=$!
     exec 3>"$keys"
-    wait_for_prompt "$log.raw" 0 "${MYOS_BOOT_WAIT:-60}"
+    typed_at=0
+    if [[ -n "$login" ]]; then
+        wait_for_text "$log.raw" 0 "login: " "${MYOS_BOOT_WAIT:-60}"
+        typed_at=$(stat -c %s "$log.raw")
+        printf '%s\r' "${login%% *}" >&3
+        wait_for_text "$log.raw" "$typed_at" "Password: " 60
+        typed_at=$(stat -c %s "$log.raw")
+        printf '%s\r' "${login#* }" >&3
+    fi
+    wait_for_prompt "$log.raw" "$typed_at" "${MYOS_BOOT_WAIT:-60}"
     for line in "$@" poweroff; do
         typed_at=$(stat -c %s "$log.raw")
         printf '%s\r' "$line" >&3
@@ -145,7 +175,9 @@ run() {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -f "$keys"
-    tr -d '\r' <"$log.raw" >"$log"
+    # (Without the terminal's escapes: bash, root's shell under Debian,
+    # sends some around each line, as `test-qemu.sh` takes them off.)
+    tr -d '\r' <"$log.raw" | sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
     if grep -q '^PANIC' "$log"; then fail "the kernel panicked ($log)"; fi
 }
 expect() {
@@ -161,10 +193,12 @@ run "$iso" "$log" \
     '/opt/hello from-release' \
     'userland install debian' \
     'echo status $?' \
-    'myos-install --disk nvme0n1 --yes-erase' \
+    'echo release-pw > /tmp/pw' \
+    'myos-install --disk nvme0n1 --yes-erase --root-password-file /tmp/pw' \
     'echo status $?'
 expect "$log" "MyOS $version"
 expect "$log" '^MyOS runs from memory: nothing written here is kept'
+expect "$log" ' login: root \(automatic login\)$'
 if grep -q '^argv\[1\]=from-release$' "$log"; then fail "a dynamically linked program ran from the ISO: it has a C library"; fi
 expect "$log" "^ls: cannot access '/usr/bin/dpkg': "
 expect "$log" "^ls: cannot access '/usr/lib/x86_64-linux-gnu': "
@@ -172,10 +206,12 @@ expect "$log" '^/opt/hello$' # the program is there; what it names is not
 expect "$log" '^sh: /opt/hello: '
 expect "$log" '^userland: MyOS runs from memory here '
 expect "$log" '^status 1$'
+expect "$log" "^  root's password: in the state's /etc/shadow\$"
 expect "$log" '^MyOS is installed on nvme0n1\. '
 expect "$log" '^status 0$'
 
-# 3. The disk alone.
+# 3. The disk alone: root logs in with the password the install set.
+login="root release-pw"
 log="$out/disk.log"
 run none "$log" \
     'cat /proc/mounts' \

@@ -25,7 +25,6 @@ needed*.
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-50, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
-- A login on the console at boot (DESK-45)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What other ordinary programs meet: a pipe as large as Linux's, more processes, threads under `/proc`, and three programs that wait for ever (IO-25, MEM-23, PROG-54, PROG-53, PROG-52)
@@ -2359,7 +2358,7 @@ Next free id: HARD-8
 
 ## Programs and compatibility
 
-Next free id: PROG-63
+Next free id: PROG-65
 
 *Planned*
 
@@ -2465,6 +2464,26 @@ Next free id: PROG-63
 
 *When needed*
 
+- [ ] **PROG-63 Accounts changed on MyOS after Debian is installed**:
+  MyOS's accounts are carried into Debian's `/etc/passwd`,
+  `/etc/shadow` and `/etc/group` once, when the tree is made
+  (`userland install debian`, `seed` at the first boot;
+  `app/accounts.zig`). An account made, or a password changed, on
+  MyOS's own userland later (at `userland=none`, say) is not seen
+  under Debian, and one changed under Debian is not seen on MyOS. When
+  a person is to keep one password across the two: carried again at
+  each boot that lays the tree, or one set of files for both.
+  - *Done when*: a password changed at MyOS's own prompt after
+    Debian is installed logs in under Debian at the next boot.
+- [ ] **PROG-64 A seed cut off while unpacking, and the accounts**:
+  `seed` reads MyOS's accounts from `/etc` before it unpacks; a boot
+  cut off after Debian's `/etc/passwd` was unpacked but before the
+  marker (`/var/lib/myos/seeded`) reads Debian's half-unpacked files
+  as MyOS's own on the rerun, so the image's accounts (root's
+  password with them) may not be carried. To read them from the image
+  alone (below the tree) instead of through the overlay.
+  - *Done when*: a seed boot stopped after `etc/passwd` is unpacked,
+    then booted again, logs root in with the image's password.
 - [ ] **PROG-61 Another process's CPU clock, and sleeping on a CPU
   clock without polling**: a timer or a `clock_nanosleep` on another
   process's CPU-time clock (`clock_getcpuclockid` of another pid) is
@@ -3207,25 +3226,13 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-51
+Next free id: DESK-53
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
 
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
-
-*The session and sound*
-
-- [ ] **DESK-45 A login on the console at boot**: today `init` gives
-  the console a root shell. It is to start MyOS's `login` there
-  instead, as Linux distributions start a getty, and start it again
-  when the session ends. The scenarios that type at the console log
-  in first, as a test account the image's tests make, or as root
-  where the test needs root.
-  - *Needs* nothing. *Done when*: a boot shows the login prompt; a
-    wrong password is refused and a right one gives a shell; logging
-    out brings the prompt back; every scenario passes through it.
 
 *The GPU*
 
@@ -3340,6 +3347,17 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-52 A `passwd` of MyOS's own**: on MyOS's own userland a
+  password is set only by `myos-install` and by the console's `login`
+  where root has none; nothing changes one later, or sets a person's
+  (under Debian, Debian's `passwd` and `chpasswd` do). A `passwd` in
+  Zig that writes `/etc/shadow` as `login` does (`app/accounts.zig`,
+  `pwhash.setPassword`): user 0 for anyone, a person for themselves
+  after their current password, which needs it set-user-ID or a
+  service user 0 runs.
+  - *Needs* nothing. *Done when*: a ring-3 test changes a person's
+    password with it, the old one is refused at `login` and the new
+    one let in, and a person cannot change another's.
 - [ ] **DESK-47 A `dma-buf`'s fences as a sync file, and back**:
   `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` and `DMA_BUF_IOCTL_IMPORT_SYNC_FILE`
   are not there (a `dma-buf` takes `DMA_BUF_IOCTL_SYNC` alone): the

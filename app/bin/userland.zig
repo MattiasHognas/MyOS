@@ -51,6 +51,13 @@
 //!    last lines.
 //! 4. The tree's `etc/apt/sources.list` (the list's archive, the snapshot
 //!    the packages were checked against), unless the tree has one.
+//!    And, for the tree at its own place, MyOS's accounts carried into
+//!    the tree's `etc` (`carryAccounts`): the accounts of MyOS's
+//!    `/etc/passwd`, `/etc/shadow` and `/etc/group` that Debian's lack,
+//!    and root's password where Debian's was never set (`root:*`), so the
+//!    password that logs in on MyOS logs in on Debian too, as Debian's
+//!    installer writes the one it was given. MyOS's own files are not
+//!    changed, and stay as they are when Debian is removed.
 //! 5. The volume's link `/var/lib/myos/userland` -> `userlands/debian`,
 //!    made under another name and renamed: the kernel lays the tree it
 //!    names over the root at the next boot (`src/kernel/fs/sysdisk.zig`).
@@ -158,6 +165,7 @@ const linux = std.os.linux;
 const u = @import("util");
 const untar = @import("untar");
 const deb = @import("deb");
+const accounts = @import("accounts");
 const http = @import("http_get");
 
 const USAGE =
@@ -360,6 +368,7 @@ fn install(args: Args) u8 {
         },
     }
     if (!aptSources(root, l.archive orelse archive)) return 1;
+    if (own_place and !carryAccounts(root)) return 1;
     linux.sync();
     if (!own_place) {
         if (aptClean(root, args.root)) |status| return status;
@@ -1566,6 +1575,21 @@ fn aptSources(root: i32, archive: []const u8) bool {
         return false;
     }
     u.print(1, "userland: apt fetches from {s} ({s})\n", .{ std.mem.trimEnd(u8, archive, "/"), SOURCES });
+    return true;
+}
+
+/// MyOS's accounts (`/etc`, as MyOS's own root has them) carried into
+/// the tree's `etc` (`accounts.carryInto`). Done again by a second run:
+/// what was carried before is there, and nothing changes.
+fn carryAccounts(root: i32) bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const mine = accounts.read(arena.allocator(), null, "/etc") catch {
+        u.print(2, "userland: /etc: MyOS's account files cannot be read\n", .{});
+        return false;
+    };
+    if (!accounts.carryInto("userland", arena.allocator(), mine, @as(usize, @intCast(root)), "etc")) return false;
+    u.print(1, "userland: MyOS's accounts carried into the tree (etc/passwd, etc/shadow, etc/group)\n", .{});
     return true;
 }
 

@@ -193,11 +193,14 @@ qemu-system-x86_64 -M q35 -m 2G -cdrom os.iso \
 
 Kernel output goes to both the serial port (your terminal) and the QEMU
 window. Keys come from the QEMU window (PS/2 keyboard) and from the serial
-line (your terminal). `init` starts the shell (`/bin/sh`): pipelines,
+line (your terminal). `init` starts MyOS's `login` on the console; the
+first login of a disk whose root has no password has one chosen, and
+then it asks for it. After it, the shell (`/bin/sh`): pipelines,
 redirection, `;`, `&&`, `||`, quotes and `$VARIABLES`; `cd`, `pwd`,
 `export` and `exit` built in, and `ls`, `cat`, `echo`, `mkdir`, `rm`,
 `ps`, `wc`, `head`, `nc`, `ping` and the rest in `/usr/bin` (`app/bin/`). When
-the shell ends, `init` starts a new one. Variables that last go in
+the shell ends, the session ends and `init` starts `login` again.
+Variables that last go in
 `/etc/environment` or `~/.profile`
 ([where a variable is put](architecture.md#where-a-variable-is-put)).
 Quit QEMU by closing the window,
@@ -210,8 +213,9 @@ without the ISO
 ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)).
 It is run from a release's ISO (`myos-<version>.iso`), or from
 `os-install.iso`, which a build makes in the same form. Started from
-either, MyOS runs from memory and says so before the first prompt:
-nothing written is kept until it is installed.
+either, MyOS runs from memory and says so before the first prompt, and
+its console logs root in without a password: nothing written is kept
+until it is installed.
 Try it on an image file, never a disk of your own machine:
 
 ```bash
@@ -226,9 +230,12 @@ qemu-system-x86_64 -M q35 -m 1G -enable-kvm -cpu host -serial stdio \
 
 At the prompt, `myos-install` lists the disks (size and model). It asks
 which one, shows what is on it, and installs only when its name is
-typed again. `myos-install --list` lists them and stops.
+typed again; then it asks for root's password on the installed system,
+typed twice (nothing typed: chosen at its first login).
+`myos-install --list` lists them and stops.
 `myos-install --disk nvme0n1 --yes-erase` asks nothing, which is for
-tests. It refuses a disk that is read-only, too small, or in use by the
+tests, and `--root-password-file FILE` gives root's password. It
+refuses a disk that is read-only, too small, or in use by the
 running system. Then restart without the ISO, under UEFI or with
 `-bios` left out for SeaBIOS:
 
@@ -1127,7 +1134,7 @@ that copies a link of the image up through the overlay into myfs
 | `src/vdso/` | The vDSO image every process maps |
 | `src/kernel/debug/` | Assertions, small-buffer panic formatting, backtraces, ELF symbol lookup, log formatting |
 | `src/assets/` | Console font (fetched, not committed) |
-| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing), `env_file.zig` (`/etc/environment` as `init` reads it), `untar.zig` (the tar archive `seed` unpacks), `deb.zig` (Debian's packages and the list of them `userland` fetches) and `http_get.zig` (its HTTP client), tested on the host; `userlands/debian.list`, that list |
+| `app/` | The system's programs, in Zig with the standard library: `bin/<name>.zig` (the shell, `init`, the commands), `util.zig` (system calls and helpers they share), `sh_words.zig` (the shell's parsing), `env_file.zig` (`/etc/environment` as `login` reads it), `pwhash.zig` (password hashes and the account files, as `login` reads and writes them), `accounts.zig` (those files read and written in a system's `etc`), `untar.zig` (the tar archive `seed` unpacks), `deb.zig` (Debian's packages and the list of them `userland` fetches) and `http_get.zig` (its HTTP client), tested on the host; `userlands/debian.list`, that list |
 | `tests/host/` | Host unit tests |
 | `tests/kernel/` | In-kernel test suite, its kernel-side helpers, the crash scenarios and the QEMU fw_cfg reader |
 | `tests/user/` | Ring 3 test programs, packaged as `/test/<name>` in the test initrd; their small runtime `lib.zig` (system calls, no standard library) and `linker.ld` |
@@ -1911,6 +1918,12 @@ What it does, in order:
    Debian's current archive, its updates and its security suite as
    comments below it and what to do to follow them. One that is there
    is kept.
+   Then MyOS's accounts are carried into the tree's `etc/passwd`,
+   `etc/shadow` and `etc/group` (`app/accounts.zig`, `pwhash.carry`):
+   the accounts and groups Debian's lack, and root's password where
+   Debian's `root:*` was never set, so root logs in on Debian with the
+   password it had on MyOS
+   ([decisions](decisions.md#a-login-on-the-console)).
 5. **Makes the link** `/var/lib/myos/userland` -> `userlands/debian` on
    the volume, as `userland.new` renamed, so it is never there
    half-made; the kernel reads it at the next boot

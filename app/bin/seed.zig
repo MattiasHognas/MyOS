@@ -11,7 +11,11 @@
 //! `/` goes to the userland tree the kernel laid over the root
 //! (`/var/lib/myos/userlands/debian` on the state volume, named by the
 //! image's command line, `userland=debian`: `src/kernel/fs/sysdisk.zig`),
-//! so the tree is Debian's alone. Once all of it is there and synced,
+//! so the tree is Debian's alone. MyOS's accounts (its `/etc/passwd`,
+//! `/etc/shadow` and `/etc/group`, read before Debian's files hide them)
+//! are then carried into the tree's (`accounts.carryInto`), root's
+//! password with them, as `userland install debian` carries them. Once
+//! all of it is there and synced,
 //! `/var/lib/myos/seeded` (in the tree) is written, synced too: a boot
 //! that finds it unpacks nothing, and a boot that ended halfway (no such
 //! file) unpacks it all again, over what is there. Either way the seed's
@@ -30,6 +34,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const u = @import("util");
 const untar = @import("untar");
+const accounts = @import("accounts");
 
 const DEVICE = "/dev/seed";
 /// Below the root: written last, once everything is on the disk.
@@ -114,6 +119,14 @@ fn unpackOnce(src: i32, size: u64, root_path: [*:0]const u8) u8 {
         u.print(1, "seed: Debian's tree is unpacked already; nothing to do\n", .{});
         return 0;
     }
+    // MyOS's own accounts, read before Debian's files are there to hide
+    // them, and carried into Debian's after (`accounts.carryInto`).
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const mine = accounts.read(arena.allocator(), null, "/etc") catch {
+        u.print(2, "seed: /etc: MyOS's account files cannot be read\n", .{});
+        return 1;
+    };
     u.print(1, "seed: unpacking Debian's tree ({d} MiB) onto {s}\n", .{ size >> 20, u.span(root_path) });
     const started = u.nowNs();
     unpacker = .{ .root = root, .src = src, .buf = &copy_buf, .options = .{ .owners = linux.geteuid() == 0 } };
@@ -134,6 +147,10 @@ fn unpackOnce(src: i32, size: u64, root_path: [*:0]const u8) u8 {
         u.print(1, "seed: not made: {d} device nodes and FIFOs, {d} members of other types, {d} below /dev, /proc and /sys; {d} extended attributes not kept; {d} directories with something mounted on them left as they are\n", .{ c.devices, c.unknown, c.kernel_dirs, c.xattrs, c.mount_points });
     if (c.problems != 0) {
         u.print(2, "seed: {d} things could not be unpacked; Debian's tree is not whole, and the next boot unpacks it again\n", .{c.problems});
+        return 1;
+    }
+    if (!accounts.carryInto("seed", arena.allocator(), mine, @as(usize, @intCast(root)), "etc")) {
+        u.print(2, "seed: MyOS's accounts are not in Debian's tree, and the next boot unpacks it again\n", .{});
         return 1;
     }
     linux.sync();

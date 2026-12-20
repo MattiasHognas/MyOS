@@ -4,6 +4,7 @@
 # volume names no userland yet, so it is MyOS's own prompt over the
 # image, and nothing is unpacked; Debian's tree is on the volume, where
 # userland trees are, and /root is the same as under Debian.
+#login root
 ls /usr/bin/dpkg
 echo dpkg-at-the-root $?
 ls /var/lib/myos/userlands

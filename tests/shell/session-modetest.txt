@@ -24,6 +24,7 @@
 # about the screen, 0x4D5A20, asked through Debian's `perl`, its 7: a
 # panic held until the host has its picture). Each line is typed when
 # the prompt is there.
+#login root
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf

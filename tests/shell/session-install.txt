@@ -2,7 +2,11 @@
 # the ISO MyOS is installed from, with an empty disk. The disks listed;
 # Debian is not installed where nothing is kept; a disk that is not
 # there, and a confirmation not typed, write nothing;
-# then the install, without a question. As tests/shell/session.txt.
+# then the install, without a question, with root's password for the
+# installed system from a file (the image's own, tests/image/passwords,
+# is another, so the next boots show that the installed one counts).
+# The live system logs root in itself: no login is typed. As
+# tests/shell/session.txt.
 cat /proc/mounts
 userland install debian
 echo userland status $?
@@ -10,6 +14,7 @@ myos-install --list
 echo nvme9n1 | myos-install
 echo nvme0n1 | myos-install
 echo status $?
-myos-install --disk nvme0n1 --yes-erase
+echo installed-pw > /tmp/pw
+myos-install --disk nvme0n1 --yes-erase --root-password-file /tmp/pw
 echo status $?
 exit

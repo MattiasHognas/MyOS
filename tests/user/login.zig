@@ -21,7 +21,15 @@
 //!   be changed, `/proc/self/loginuid` cannot be written; then it starts
 //!   processes that leave its process group and session and fork as fast
 //!   as they can, and ends. `login` ends its status; no process of the
-//!   session is left and the directory is gone.
+//!   session is left and the directory is gone. Its `PATH` is Debian's
+//!   `ENV_PATH`, and it has the variable `/etc/environment` sets.
+//! - `root`: user 0 logs in, as at the console `init` starts `login` on:
+//!   the wrong line of `/etc/environment` is said on the terminal, and the
+//!   shell has user 0's search path (`ENV_SUPATH`), the file's variable
+//!   and login user 0.
+//! - User 0 with no password set chooses one: typed twice, a second that
+//!   differs refused; it is written to `/etc/shadow` (yescrypt, mode
+//!   0600) and asked for at the next login. `login -f NAME` asks for none.
 //! - A wrong password, a locked account and a name nobody has are
 //!   refused, each after at least two and a half seconds, and the third
 //!   ends `login` with status 1.
@@ -217,14 +225,17 @@ fn copySelf(to: [*:0]const u8) void {
 fn setUp() void {
     expect(mountTmpfs("/etc") == 0, 23);
     writeFile("/etc/passwd",
-        \\root:x:0:0:root:/root:/bin/sh
+        \\root:x:0:0:root:/root:/tmp/lt/shell
         \\ana:x:1000:1000:Ana:/home/ana:/tmp/lt/shell
         \\bo:x:1001:1001:Bo:/home/bo:/tmp/lt/shell
         \\cy:x:1002:1002:Cy:/home/cy:/tmp/lt/shell
+        \\toor:x:0:0:toor:/root:/tmp/lt/shell
         \\
     , 0o644, 24);
-    writeFile("/etc/shadow", "root:*:20000:0:99999:7:::\nana:" ++ HASH ++ ":20000:0:99999:7:::\nbo:" ++ HASH ++ ":20000:0:99999:7:::\ncy:!" ++ HASH ++ ":20000:0:99999:7:::\n", 0o640, 24);
+    writeFile("/etc/shadow", "root:" ++ HASH ++ ":20000:0:99999:7:::\nana:" ++ HASH ++ ":20000:0:99999:7:::\nbo:" ++ HASH ++ ":20000:0:99999:7:::\ncy:!" ++ HASH ++ ":20000:0:99999:7:::\n", 0o640, 24);
     writeFile("/etc/group", "root:x:0:\nvideo:x:44:ana\nana:x:1000:\nbo:x:1001:\ncy:x:1002:\n", 0o644, 24);
+    // A variable for every session, and a wrong line, which `login` says.
+    writeFile("/etc/environment", "FROM_ETC=set\nnot a line\n", 0o644, 24);
     expect(mountTmpfs("/home") == 0, 25);
     // The test image's /run is read-only, as a booted system's is not.
     expect(mountTmpfs("/run") == 0, 25);
@@ -265,6 +276,11 @@ const Term = struct {
     len: usize = 0,
 
     fn start(check: u64) Term {
+        return startWith(check, &.{"login"});
+    }
+
+    /// `login` with the arguments `args` (its name first).
+    fn startWith(check: u64, args: []const [*:0]const u8) Term {
         const m = openFlags("/dev/ptmx", abi.O.RDWR | abi.O.NOCTTY, 0);
         expect(!lib.isError(m), check);
         var n: u32 = 0;
@@ -280,7 +296,8 @@ const Term = struct {
             if (lib.isError(s)) lib.exit(120);
             _ = ioctl(s, abi.TIOC.TIOCSCTTY, 0);
             for (0..3) |fd| _ = lib.syscall(Sys.dup2, s, fd, 0);
-            const argv = [_:null]?[*:0]const u8{"login"};
+            var argv: [4:null]?[*:0]const u8 = .{ null, null, null, null };
+            for (args, 0..) |a, i| argv[i] = a;
             const envp = [_:null]?[*:0]const u8{"TERM=vt100"};
             _ = lib.syscall(Sys.execve, @intFromPtr(LOGIN), @intFromPtr(&argv), @intFromPtr(&envp));
             lib.exit(121);
@@ -462,6 +479,73 @@ fn sessions() void {
     _ = lib.syscall(Sys.unlink, @intFromPtr("/tmp/lt-sid"), 0, 0);
 }
 
+/// User 0 logs in as `init` has a person do on the console: the wrong
+/// line of `/etc/environment` said on the terminal, and its shell given
+/// user 0's search path.
+fn rootSession() void {
+    var t = Term.start(150);
+    t.until("login: ", 151);
+    t.send("root\n");
+    t.until("Password: ", 151);
+    t.send(PASSWORD ++ "\n");
+    t.until("/etc/environment: line 2: ", 152);
+    t.until("role? ", 153);
+    t.send("root\n");
+    const code = t.end();
+    expect(code == 0, if (code >= 200) 154 else code);
+    expect(stat("/run/user/0") == null, 155);
+}
+
+/// User 0 with no password set (`toor`: `x`, and no line in
+/// `/etc/shadow`) chooses one at login: typed twice, a second that
+/// differs refused; then it is in `/etc/shadow` as yescrypt, mode 0600,
+/// and asked for at the next login. And `login -f NAME`, as `init` starts
+/// it where MyOS runs from memory: no password asked.
+fn chosenPassword() void {
+    var t = Term.start(170);
+    t.until("login: ", 171);
+    t.send("toor\n");
+    t.until("toor has no password yet", 172);
+    t.until("New password: ", 172);
+    t.send("one thing\n");
+    t.until("Retype new password: ", 172);
+    t.send("another\n");
+    t.until("Sorry, passwords do not match.", 173);
+    t.until("login: ", 174);
+    t.send("toor\n");
+    t.until("New password: ", 174);
+    t.send("chosen one\n");
+    t.until("Retype new password: ", 174);
+    t.send("chosen one\n");
+    t.until("password updated successfully", 175);
+    t.until("role? ", 175);
+    t.send("plain\n");
+    var code = t.end();
+    expect(code == 0, if (code >= 200) 176 else code);
+    var buf: [4096]u8 = undefined;
+    const shadow = readText("/etc/shadow", &buf) orelse lib.exit(177);
+    expect(std.mem.indexOf(u8, shadow, "\ntoor:$y$j9T$") != null, 177);
+    const st = stat("/etc/shadow") orelse lib.exit(178);
+    expect(st.mode & 0o7777 == 0o600 and st.uid == 0, 178);
+    // Now it is asked for.
+    var again = Term.start(179);
+    again.until("login: ", 179);
+    again.send("toor\n");
+    again.until("Password: ", 179);
+    again.send("chosen one\n");
+    again.until("role? ", 180);
+    again.send("plain\n");
+    code = again.end();
+    expect(code == 0, if (code >= 200) 181 else code);
+    // `-f`: in at once.
+    var f = Term.startWith(182, &.{ "login", "-f", "bo" });
+    f.until("bo (automatic login)", 183);
+    f.until("role? ", 183);
+    f.send("plain\n");
+    code = f.end();
+    expect(code == 0, if (code >= 200) 184 else code);
+}
+
 fn refusals() void {
     var t = Term.start(40);
     t.until("login: ", 41);
@@ -519,6 +603,8 @@ pub fn main() noreturn {
     for (0..20) |_| endOnce();
     setUp();
     sessions();
+    rootSession();
+    chosenPassword();
     refusals();
     twoPersons();
     tearDown();
@@ -556,6 +642,14 @@ fn shell() noreturn {
     var buf: [32]u8 = undefined;
     const role = readLine(&buf);
     if (std.mem.eql(u8, role, "session")) inSession();
+    if (std.mem.eql(u8, role, "plain")) lib.exit(0);
+    if (std.mem.eql(u8, role, "root")) {
+        expect(std.mem.eql(u8, env("PATH") orelse "", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"), 156);
+        expect(std.mem.eql(u8, env("USER") orelse "", "root"), 157);
+        expect(std.mem.eql(u8, env("FROM_ETC") orelse "", "set"), 158);
+        expect(loginOf("/proc/self/loginuid") == 0, 159);
+        lib.exit(0);
+    }
     if (std.mem.eql(u8, role, "hold")) {
         writeFile("/run/user/1000/held", "held", 0o600, 80);
         say("held\n");
@@ -586,6 +680,8 @@ fn inSession() noreturn {
     const dir = env("XDG_RUNTIME_DIR") orelse lib.exit(91);
     expect(std.mem.eql(u8, dir, "/run/user/1000"), 91);
     expect(std.mem.eql(u8, env("XDG_SESSION_TYPE") orelse "", "tty"), 92);
+    expect(std.mem.eql(u8, env("PATH") orelse "", "/usr/local/bin:/usr/bin:/bin:/usr/games"), 160);
+    expect(std.mem.eql(u8, env("FROM_ETC") orelse "", "set"), 161);
     expect(loginOf("/proc/self/loginuid") == 1000, 93);
     const sid = loginOf("/proc/self/sessionid") orelse lib.exit(94);
     expect(number(env("XDG_SESSION_ID")) == sid, 94);

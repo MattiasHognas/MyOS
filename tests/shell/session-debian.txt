@@ -5,6 +5,7 @@
 # and nothing half done; apt fetches the lists from the archive the tree's
 # sources name (a name looked up by DNS), and installs one more package,
 # which runs; `userland` says there is nothing to install here.
+#login root
 readlink /bin/sh
 df -m / | tail -1
 dpkg --audit; echo audit=$?

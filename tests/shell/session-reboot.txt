@@ -1,10 +1,21 @@
 # Typed in the "shell" scenario's second boot (scripts/test-qemu.sh), on
-# the disk the first boot left: the variables the first session put in
+# the disk the first boot left. First the test account logs in at the
+# console: its session is its own, in the home the first boot made, and
+# /etc is not its to write. It logs out, the console's login comes back,
+# and root logs in: the variables the first session put in
 # /etc/environment and /root/.profile are there after a restart of the
-# machine. As tests/shell/session.txt.
-echo rebooted $FROM_ETC $FROM_ETC_TOO $FROM_PROFILE
-env
+# machine, and what it put in /run is not (a `tmpfs` at every boot).
+# As tests/shell/session.txt.
+#login test
+echo person $USER $LOGNAME $HOME $XDG_RUNTIME_DIR $PATH
+pwd
+echo written > /etc/by-a-person
+echo person-write $?
 exit 5
-echo rebooted again $FROM_ETC $FROM_PROFILE
+#login root
+echo rebooted $FROM_ETC $FROM_ETC_TOO $FROM_PROFILE
+cat /proc/mounts
+cat /run/left-by-the-first-boot
+env
 #wait 1
 \x04
