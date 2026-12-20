@@ -175,7 +175,9 @@ run() {
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -f "$keys"
-    tr -d '\r' <"$log.raw" >"$log"
+    # (Without the terminal's escapes: bash, root's shell under Debian,
+    # sends some around each line, as `test-qemu.sh` takes them off.)
+    tr -d '\r' <"$log.raw" | sed -E 's/\x1b\[[0-9;?]*[a-zA-Z]//g' >"$log"
     if grep -q '^PANIC' "$log"; then fail "the kernel panicked ($log)"; fi
 }
 expect() {
