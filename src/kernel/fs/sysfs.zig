@@ -38,6 +38,7 @@ const core = @import("../procfs_core.zig");
 const procfs = @import("../procfs.zig");
 const evdev = @import("../input/evdev.zig");
 const drm = @import("../drm/drm.zig");
+const served = @import("../drm/served.zig");
 
 /// The device numbers `stat` gives everything of them, wherever they are
 /// mounted: the ones they always had here.
@@ -231,6 +232,8 @@ fn whatFull(i: *const Instance, full: []const u8, out: *vfs.What, target: []u8) 
         // devices', which name nothing else there.
         const card = drm.sysFind(full) catch return;
         if (card) |node| return cardWhat(i, node, full, out, target);
+        const node_of = served.sysFind(full) catch return;
+        if (node_of) |node| return servedWhat(i, node, full, out, target);
         const input = evdev.sysFind(full, &link) catch return;
         if (input) |node| return inputWhat(i, node, full, out, target);
     }
@@ -396,7 +399,8 @@ fn nextListed(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8
         if (nextInput(full, at, cookie, name_buf, added)) return true;
         if (nextBlock(i, full, at, cookie, name_buf, out)) return false;
     }
-    return nextCard(full, at, cookie, name_buf, added);
+    if (at < SERVED_COOKIE and nextCard(full, at, cookie, name_buf, added)) return true;
+    return nextServed(full, at, cookie, name_buf, added);
 }
 
 /// For `nextListed`: the next entry of `full` among the files `/sys`
@@ -480,4 +484,38 @@ fn same(a: []const u8, b: []const u8) bool {
 /// Whether `text` begins with `prefix` (`same`).
 fn begins(text: []const u8, prefix: []const u8) bool {
     return text.len >= prefix.len and same(text[0..prefix.len], prefix);
+}
+
+/// Where the DRM nodes' entries of a directory begin among a listing's
+/// cookies, past the card's (`nextFull`).
+const SERVED_COOKIE: u64 = 1 << 40;
+
+/// For `nextListed`: the next entry of `full` among the DRM nodes'
+/// drivers serve (`served.sysNext`), into `added`; false at the end, and
+/// for a name that does not fit.
+fn nextServed(full: []const u8, at: u64, cookie: *u64, name_buf: []u8, added: *Added) bool {
+    var served_at = at -| SERVED_COOKIE;
+    const e = served.sysNext(full, &served_at) orelse return false;
+    cookie.* = procfs.sys_tree.len + SERVED_COOKIE + served_at;
+    if (e.name.len > name_buf.len) return false;
+    @memcpy(name_buf[0..e.name.len], e.name);
+    added.* = .{ .name = name_buf[0..e.name.len], .kind = switch (e.kind) {
+        .directory => .directory,
+        .file => .file,
+        .link => .symlink,
+    } };
+    return true;
+}
+
+/// `what` of a path of a DRM node's (`drm/served.zig`), as `cardWhat`.
+fn servedWhat(i: *const Instance, node: served.SysNode, full: []const u8, out: *vfs.What, target: []u8) void {
+    switch (node) {
+        .directory => out.* = .{ .kind = .directory, .handle = core.fixedHandle(i.dir_kind, 0, 0, full) },
+        .file => |arg| out.* = .{ .kind = .file, .handle = core.fixedHandle(i.file_kind, @intCast(@backingInt(procfs.File.drm_served)), arg, full) },
+        .link => |t| {
+            const n = @min(t.len, target.len);
+            @memcpy(target[0..n], t[0..n]);
+            out.* = .{ .kind = .symlink, .handle = core.fixedHandle(i.dir_kind, 0, 0, full), .target_len = t.len };
+        },
+    }
 }

@@ -879,7 +879,38 @@ pub const NodeRequest = extern struct {
     n_ranges: u32 = 0,
     result: i64 = 0,
     ranges: [NODE_RANGES]NodeRange = @splat(.{}),
+    /// A DRM node's alone (below, "A DRM render node"), ignored on any
+    /// other. The driver's, in an answer: the caller's GEM handles it
+    /// wants named (`NODE_RETRY`), and the buffers it gives the caller
+    /// (`NODE_DONE`).
+    n_handles: u32 = 0,
+    n_gives: u32 = 0,
+    handles: [NODE_HANDLES]u32 = @splat(0),
+    /// The kernel's, in a request asked again: for each handle the last
+    /// answer named, the driver's id of the buffer it is a handle on, 0
+    /// where the caller has no such handle or it is on no buffer this
+    /// driver made.
+    ids: [NODE_HANDLES]u64 = @splat(0),
+    gives: [NODE_GIVES]NodeGive = @splat(.{}),
 };
+
+/// The most handles one answer has named (`NodeRequest.handles`), and
+/// the most buffers one gives.
+pub const NODE_HANDLES = 8;
+pub const NODE_GIVES = 4;
+
+/// A buffer the driver made (`DRM_BUFFER_NEW`) given to the caller: its
+/// handle on it (the one it has, or a new one) written as a `u32` at
+/// `handle_at` of the argument, and the offset its file maps it at
+/// (`mmap`) as a `u64` at `offset_at`; `NODE_NOWHERE` for either not
+/// written.
+pub const NodeGive = extern struct {
+    id: u64 = 0,
+    handle_at: u32 = NODE_NOWHERE,
+    offset_at: u32 = NODE_NOWHERE,
+};
+
+pub const NODE_NOWHERE: u32 = 0xFFFF_FFFF;
 
 /// What a request asks (`NodeRequest.op`).
 pub const NODE_OPEN: u32 = 1;
@@ -952,4 +983,151 @@ pub fn nodeLayout(arg_size: u64, ranges: []const NodeRange, at: []u64) ?u64 {
 pub fn nodeResult(result: i64) i64 {
     if (result >= 0) return if (result <= 0x7FFF_FFFF) result else -5;
     return if (result >= -4095) result else -5;
+}
+
+// A DRM render node whose driver is the process.
+//
+// A GPU's programs (Mesa's driver for it) open a DRM render node, make
+// DRM's own requests of it and the GPU's driver's (from
+// `DRM_COMMAND_BASE` on). The driver asks for one with `DRM_ATTACH`: a
+// node as above (the same shared memory, rings and requests, and the
+// same end when the driver ends), but the kernel's DRM device too,
+// `/dev/dri/renderD<n>` (`DRM_MINOR_BASE` and the device's number, of
+// major 226, root's 0600), its PCI device and the node in `/sys` as
+// Linux lays out a GPU's. DRM's own requests are the kernel's: `VERSION`
+// names the driver as its attach does, `GET_CAP`, `GEM_CLOSE` and PRIME
+// work on the kernel's GEM handles, the rest of a render node's are
+// refused as Linux refuses them. The driver's range is forwarded as any
+// node's `ioctl`, with what a GPU's requests need besides:
+//
+// - **Buffers.** `DRM_BUFFER_NEW` makes one: memory of the kernel's,
+//   all of it there at once, mapped in the device's IOMMU domain at a
+//   bus address the kernel gives out (`DrmBuffer.iova`) and by the
+//   driver at `DrmBuffer.offset`. The driver names it by an id of its
+//   own. An answer gives it to the caller (`NodeRequest.gives`): the
+//   caller's GEM handle on it and the offset its file maps it at are
+//   written into the argument where the driver says, before it is
+//   copied back. A handle in a caller's argument is named for the driver
+//   by its id (`NodeRequest.handles`, asked with `NODE_RETRY`; the ids in
+//   the request asked again). A handle is the kernel's, so PRIME exports
+//   and imports it as any DRM buffer, and its memory stays its holders'
+//   (handles, mappings, `dma-buf`s) after the driver ends.
+// - **A buffer let go of.** When the last GEM handle on a buffer is gone
+//   the kernel tells the driver in the ring of releases: an entry with
+//   `NODE_RELEASE_BUFFER` set and the buffer's id in the rest. The driver
+//   frees it with `DRM_BUFFER_FREE` (its bus addresses unmapped then).
+//   Its buffers not freed are freed when it ends.
+// - **Events.** `DRM_EVENT` puts a DRM event (`struct drm_event` and
+//   what follows it, `DRM_EVENT_MAX` bytes at most, of a type of the
+//   driver's own, from `DRM_EVENT_DRIVER` on) in an open file's queue,
+//   which `read` gives and `poll` waits for, as Linux's
+//   `drm_send_event`.
+
+/// The minor of the first DRM node a driver serves; the device's number
+/// is added (Linux's render nodes are minors 128 to 191).
+pub const DRM_MINOR_BASE: u32 = 129;
+/// The `mmap` offset of a buffer of the driver's: this and its bus
+/// address.
+pub const DRM_BUFFER_OFFSET: u64 = 14 << REGION_SHIFT;
+/// The bus addresses buffers are mapped at: 16 MiB of them, above every
+/// one `DMA_ALLOC` gives out and below 32 MiB (a test device's DMA
+/// reaches 28 bits). They are the most memory a driver's buffers have
+/// at once.
+pub const DRM_WINDOW_BASE: u64 = 16 << 20;
+pub const DRM_WINDOW_SIZE: u64 = 16 << 20;
+/// The most buffers a driver has at once.
+pub const DRM_BUFFERS: u32 = 1024;
+/// A release that is a buffer's, not a file's.
+pub const NODE_RELEASE_BUFFER: u64 = 1 << 63;
+/// The most bytes of an event, and the first of the types a driver may
+/// give one (Linux's driver-private events are from `0x80000000` on).
+pub const DRM_EVENT_MAX: u32 = 32;
+pub const DRM_EVENT_DRIVER: u32 = 0x8000_0000;
+
+/// `DRM_ATTACH`: the driver's name, what it is and its date, as
+/// `DRM_IOCTL_VERSION` gives them (each ended by a 0 byte; the name as a
+/// node's, `nodeName`; the others printable), and its version, in; the
+/// shared memory's size and `mmap` offset, and the node's minor, out.
+pub const DrmAttach = extern struct {
+    name: [32]u8,
+    desc: [64]u8 = @splat(0),
+    date: [16]u8 = @splat(0),
+    major: i32 = 0,
+    minor: i32 = 0,
+    patchlevel: i32 = 0,
+    node_minor: u32 = 0,
+    size: u64 = 0,
+    offset: u64 = 0,
+};
+
+/// `DRM_BUFFER_NEW`: the size (rounded up to pages) and the driver's id
+/// (not 0, below `NODE_RELEASE_BUFFER`, none it has), in; its bus address
+/// and its `mmap` offset, out.
+pub const DrmBuffer = extern struct {
+    size: u64,
+    id: u64,
+    iova: u64 = 0,
+    offset: u64 = 0,
+};
+
+/// `DRM_EVENT`: the open file (`NodeRequest.file`) and the event.
+pub const DrmEvent = extern struct {
+    file: u64,
+    event: [DRM_EVENT_MAX]u8 align(8) = @splat(0),
+};
+
+pub const DRM_ATTACH = ioc(R | W, 21, @sizeOf(DrmAttach));
+pub const DRM_BUFFER_NEW = ioc(R | W, 22, @sizeOf(DrmBuffer));
+/// The argument is the buffer's id (a `u64`).
+pub const DRM_BUFFER_FREE = ioc(W, 23, 8);
+pub const DRM_EVENT = ioc(W, 24, @sizeOf(DrmEvent));
+
+/// The texts of a `DrmAttach`, if the kernel takes them: the name as a
+/// node's (`nodeName`), the description and the date printable ASCII,
+/// each ended by a 0 byte.
+pub fn drmTexts(a: *const DrmAttach) ?struct { name: []const u8, desc: []const u8, date: []const u8 } {
+    var as_node: NodeAttach = .{ .name = a.name };
+    const name = nodeName(&as_node) orelse return null;
+    const desc = printable(&a.desc) orelse return null;
+    const date = printable(&a.date) orelse return null;
+    return .{ .name = a.name[0..name.len], .desc = a.desc[0..desc], .date = a.date[0..date] };
+}
+
+/// The length of the printable text in `bytes`, ended by a 0 byte;
+/// null for none such.
+fn printable(bytes: []const u8) ?usize {
+    const len = for (bytes, 0..) |c, i| {
+        if (c == 0) break i;
+        if (c < 0x20 or c > 0x7E) return null;
+    } else return null;
+    return len;
+}
+
+/// Whether a buffer may be made of `size` bytes and named `id`.
+pub fn drmBufferValid(size: u64, id: u64) bool {
+    return size != 0 and size <= DRM_WINDOW_SIZE and id != 0 and id < NODE_RELEASE_BUFFER;
+}
+
+/// The length of the event in `e`, as its header says, if the kernel
+/// takes it: 8 bytes (the header) to `DRM_EVENT_MAX`, a multiple of 8,
+/// of a type of the driver's own.
+pub fn drmEventLength(e: *const DrmEvent) ?u32 {
+    const kind = le32(e.event[0..4]);
+    const len = le32(e.event[4..8]);
+    if (kind < DRM_EVENT_DRIVER or len < 8 or len > DRM_EVENT_MAX or len % 8 != 0) return null;
+    return len;
+}
+
+/// Whether a give may write `bytes` bytes at `at` of an argument of
+/// `size` bytes whose direction is `dir` (`iocDir`): within it, aligned
+/// to what it writes, and given back to the caller. `NODE_NOWHERE`, for
+/// nothing written, always may.
+pub fn drmGiveAt(at: u32, bytes: u32, size: u32, dir: u32) bool {
+    if (at == NODE_NOWHERE) return true;
+    if (dir & NODE_IOC_READ == 0) return false;
+    return at % bytes == 0 and at <= size and bytes <= size - at;
+}
+
+fn le32(b: *const [4]u8) u32 {
+    return @as(u32, b[0]) | @as(u32, b[1]) << 8 | @as(u32, b[2]) << 16 | @as(u32, b[3]) << 24;
 }

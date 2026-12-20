@@ -148,6 +148,7 @@ pub const kernel = struct {
     pub const profiles = @import("kernel/profiles.zig");
     /// The display through Linux's DRM uAPI (`/dev/dri/card0`).
     pub const drm = @import("kernel/drm/drm.zig");
+    pub const drm_served = @import("kernel/drm/served.zig");
 
     /// Locks, wait queues and the timer queue.
     pub const sync = struct {

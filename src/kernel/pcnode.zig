@@ -50,6 +50,7 @@ const clock = @import("clock.zig");
 const cred = @import("cred.zig");
 const devtmpfs = @import("fs/devtmpfs.zig");
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
+const served = @import("drm/served.zig");
 
 const log = std.log.scoped(.pcnode);
 
@@ -121,6 +122,9 @@ pub const Node = struct {
     /// How long a driver may hold a request (tests make it shorter).
     hold_ns: u64 = HOLD_NS,
     stats: Stats = .{},
+    /// For a DRM node (`drm/served.zig`): its DRM device, the kernel's
+    /// from the first attach on, as the node is.
+    drm: ?*served.Dev = null,
 };
 
 /// An open file of a node.
@@ -164,17 +168,45 @@ fn ticksUntil(until: u64) u64 {
 /// `NODE_ATTACH`: the claim becomes the driver of its device's node,
 /// made now if this is the first.
 pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
-    const s = claim.slot;
     var req: uapi.NodeAttach = undefined;
     uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
     const name = uapi.nodeName(&req) orelse return err(.INVAL);
-    const minor = pcidev.indexOf(s);
+    const minor = pcidev.indexOf(claim.slot);
     if (minor >= nodes.len) return err(.NODEV);
+    _ = attachAs(claim, name, .plain, minor) catch |e| return err(attachErrno(e));
+    req.size = uapi.NODE_SIZE;
+    req.offset = uapi.NODE_OFFSET;
+    uaccess.copyToUser(arg, std.mem.asBytes(&req)) catch return err(.FAULT);
+    return 0;
+}
+
+pub const Kind = enum { plain, drm };
+
+pub const AttachError = error{ OutOfMemory, Busy, Invalid };
+
+/// The error number of an `attachAs` that failed.
+pub fn attachErrno(e: AttachError) E {
+    return switch (e) {
+        error.OutOfMemory => .NOMEM,
+        error.Busy => .BUSY,
+        error.Invalid => .INVAL,
+    };
+}
+
+/// The claim made the driver of its device's node of `kind` named `name`
+/// (the node made now, of minor `minor`, if this is the first): the
+/// memory the two share made, the node's attach counted. `INVAL` for a
+/// name that is not the node's, `BUSY` if the claim or the node has a
+/// driver already. A plain node is put in `/dev` when it is made; a DRM
+/// node is its DRM device's to show (`drm/served.zig`).
+pub fn attachAs(claim: *pcidev.Claim, name: []const u8, kind: Kind, minor: u32) AttachError!*Node {
+    const s = claim.slot;
+    const place = if (kind == .plain) &s.node else &s.drm_node;
     // Made before the lock (the heap is not used under it), dropped if
     // the node was there.
     var fresh: ?*Node = null;
-    if (s.node == null) {
-        const one = heap.allocator.create(Node) catch return err(.NOMEM);
+    if (place.* == null) {
+        const one = heap.allocator.create(Node) catch return error.OutOfMemory;
         one.* = .{ .slot = s, .minor = minor };
         @memcpy(one.name[0..name.len], name);
         one.name_len = name.len;
@@ -182,31 +214,32 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
     }
     const mem = memfd.createAnonymous(uapi.NODE_SIZE) catch {
         if (fresh) |one| heap.allocator.destroy(one);
-        return err(.NOMEM);
+        return error.OutOfMemory;
     };
     const pages = heap.allocator.alloc(u64, SHARED_PAGES) catch {
         memfd.release(mem);
         if (fresh) |one| heap.allocator.destroy(one);
-        return err(.NOMEM);
+        return error.OutOfMemory;
     };
     defer heap.allocator.free(pages);
     if (!memfd.makeAll(mem, pages)) {
         memfd.release(mem);
         if (fresh) |one| heap.allocator.destroy(one);
-        return err(.NOMEM);
+        return error.OutOfMemory;
     }
     var made = false;
     const failed: ?E = blk: {
         const held = s.lock.acquire();
         defer s.lock.release(held);
-        if (s.node == null) {
-            s.node = fresh;
+        if (place.* == null) {
+            place.* = fresh;
             made = true;
         }
-        const n = s.node.?;
+        const n = place.*.?;
         if (!std.mem.eql(u8, n.name[0..n.name_len], name)) break :blk .INVAL;
         if (claim.node_mem != null or n.claim != null) break :blk .BUSY;
         claim.node_mem = mem;
+        claim.served = n;
         memfd.retain(mem); // the node's own hold, given up at the driver's end
         n.mem = mem;
         @memcpy(&n.shared, pages);
@@ -220,8 +253,8 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
         break :blk null;
     };
     if (!made) if (fresh) |one| heap.allocator.destroy(one);
-    const n = s.node.?;
-    if (made) {
+    const n = place.*.?;
+    if (made and kind == .plain) {
         @atomicStore(?*Node, &nodes[minor], n, .release);
         devtmpfs.servedAdded(n.name[0..n.name_len], minor);
         log.info("/dev/{s}: a node of {s}, served by its driver", .{ name, s.nodeName() });
@@ -230,19 +263,16 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
         memfd.release(mem);
         count(&n.stats.refused);
         if (e == .INVAL) log.warn("{s}: a driver named its node {s}, not the node it has: refused", .{ s.nodeName(), name });
-        return err(e);
+        return if (e == .INVAL) error.Invalid else error.Busy;
     }
-    if (!made) log.info("/dev/{s}: driver attached again", .{name});
+    if (!made and kind == .plain) log.info("/dev/{s}: driver attached again", .{name});
     {
         // Anyone waiting for a driver.
         const held = s.lock.acquire();
         defer s.lock.release(held);
         _ = n.waiters.wakeAll();
     }
-    req.size = uapi.NODE_SIZE;
-    req.offset = uapi.NODE_OFFSET;
-    uaccess.copyToUser(arg, std.mem.asBytes(&req)) catch return err(.FAULT);
-    return 0;
+    return n;
 }
 
 /// `NODE_KICK`: every answer the driver put in taken in, each tag checked
@@ -254,7 +284,7 @@ pub fn kick(claim: *pcidev.Claim) u64 {
     {
         const held = s.lock.acquire();
         defer s.lock.release(held);
-        const n = s.node orelse return err(.NODEV);
+        const n = claim.served orelse return err(.NODEV);
         if (n.claim != claim) return err(.INVAL);
         n.stats.kicks += 1;
         const h = header(n);
@@ -288,10 +318,10 @@ pub fn kick(claim: *pcidev.Claim) u64 {
 /// requests it had end with `ENODEV`.
 pub fn detach(claim: *pcidev.Claim) void {
     const s = claim.slot;
+    const n = claim.served orelse return;
     const mem = blk: {
         const held = s.lock.acquire();
         defer s.lock.release(held);
-        const n = s.node orelse return;
         if (n.claim != claim) return;
         n.claim = null;
         for (&n.reqs) |*r| switch (r.state) {
@@ -309,7 +339,11 @@ pub fn detach(claim: *pcidev.Claim) void {
         break :blk m;
     };
     if (mem) |m| memfd.release(m);
-    log.warn("/dev/{s}: its driver ended: its calls ended, the node waits for the next", .{s.node.?.name[0..s.node.?.name_len]});
+    if (n.drm) |d| {
+        // Its buffers freed; their memory stays its holders'.
+        served.detach(d);
+        log.warn("{s}: the driver of its DRM node ended: its calls ended, the node waits for the next", .{s.nodeName()});
+    } else log.warn("/dev/{s}: its driver ended: its calls ended, the node waits for the next", .{n.name[0..n.name_len]});
 }
 
 // The node's calls, on the caller's thread.
@@ -361,6 +395,16 @@ const Taken = struct {
         return t.eachPiece(off, len, address, struct {
             fn f(a: u64, bytes: []u8, at: u64) bool {
                 uaccess.copyToUser(a + at, bytes) catch return false;
+                return true;
+            }
+        }.f);
+    }
+
+    /// `bytes` into the data at `off`.
+    fn put(t: *const Taken, off: u64, bytes: []const u8) void {
+        _ = t.eachPiece(off, bytes.len, bytes, struct {
+            fn f(src: []const u8, piece: []u8, at: u64) bool {
+                @memcpy(piece, src[@intCast(at)..][0..piece.len]);
                 return true;
             }
         }.f);
@@ -475,7 +519,11 @@ pub const OpenError = error{ NoDevice, Interrupted, OutOfMemory, Refused };
 /// told it, a new open file if it said yes (`Refused`, its error number
 /// in `refused`, if not).
 pub fn open(minor: u32, flags: u64, refused: *u64) OpenError!*File {
-    const n = byMinor(minor) orelse return error.NoDevice;
+    return openNode(byMinor(minor) orelse return error.NoDevice, flags, refused);
+}
+
+/// `open` of the node `n`, as `open`.
+pub fn openNode(n: *Node, flags: u64, refused: *u64) OpenError!*File {
     const f = heap.allocator.create(File) catch return error.OutOfMemory;
     errdefer heap.allocator.destroy(f);
     {
@@ -525,19 +573,7 @@ pub fn close(f: *File) void {
     {
         const held = n.slot.lock.acquire();
         defer n.slot.lock.release(held);
-        if (n.claim) |c| if (n.generation == f.generation) {
-            const h = header(n);
-            const tail = @atomicLoad(u32, &h.rel_tail, .acquire);
-            if (n.rel_head -% tail >= uapi.NODE_RELEASES) {
-                @atomicStore(u64, &h.rel_lost, @atomicLoad(u64, &h.rel_lost, .monotonic) + 1, .monotonic);
-            } else {
-                @atomicStore(u64, &h.rel[n.rel_head % uapi.NODE_RELEASES], f.id, .monotonic);
-                n.rel_head +%= 1;
-                @atomicStore(u32, &h.rel_head, n.rel_head, .release);
-                n.stats.releases += 1;
-                pcidev.eventLocked(c);
-            }
-        };
+        if (n.claim) |c| if (n.generation == f.generation) pushRelease(n, c, f.id);
     }
     heap.allocator.destroy(f);
 }
@@ -546,6 +582,27 @@ pub fn close(f: *File) void {
 /// argument and the ranges it asks for copied in, those it gives copied
 /// out (see the file's comment).
 pub fn ioctl(f: *File, request: u64, arg: u64) u64 {
+    return ioctlWith(f, request, arg, null);
+}
+
+/// What a DRM node's call asks of DRM's side (`drm/served.zig`), for the
+/// handles and buffers in its answers.
+pub const Buffers = struct {
+    ctx: *anyopaque,
+    /// The driver's id of the buffer the caller's handle `handle` is on,
+    /// 0 for none of this driver's.
+    resolve: *const fn (ctx: *anyopaque, handle: u32) u64,
+    /// The caller's handle on the buffer the driver names `id` (the one
+    /// it has, or a new one) and the offset its file maps it at; null if
+    /// the driver has no such buffer.
+    give: *const fn (ctx: *anyopaque, id: u64) ?Given,
+};
+
+pub const Given = struct { handle: u32, offset: u64 };
+
+/// `ioctl`, and for a DRM node the handles its answers name and the
+/// buffers they give (`buffers`).
+pub fn ioctlWith(f: *File, request: u64, arg: u64, buffers: ?*const Buffers) u64 {
     const n = f.node;
     const cmd: u32 = @truncate(request); // `cmd` is an `unsigned int`
     const size: u64 = uapi.iocSize(cmd);
@@ -563,6 +620,8 @@ pub fn ioctl(f: *File, request: u64, arg: u64) u64 {
     var ranges: [uapi.NODE_RANGES]uapi.NodeRange = undefined;
     var n_ranges: usize = 0;
     var at: [uapi.NODE_RANGES]u64 = undefined;
+    var handles: [uapi.NODE_HANDLES]u32 = undefined;
+    var n_handles: usize = 0;
     var round: u32 = 0;
     while (true) : (round += 1) {
         // The argument, and the ranges the last answer asked for.
@@ -575,6 +634,10 @@ pub fn ioctl(f: *File, request: u64, arg: u64) u64 {
         }
         q.* = .{ .tag = 0, .op = uapi.NODE_IOCTL, .file = f.id, .cmd = cmd, .flags = 0, .arg = arg, .in_len = @intCast(in_len), .round = round, .pid = 0, .uid = 0 };
         fillCaller(q);
+        // The handles it asked for, named.
+        if (buffers) |b| for (handles[0..n_handles], 0..) |h, k| {
+            @atomicStore(u64, &q.ids[k], b.resolve(b.ctx, h), .monotonic);
+        };
         switch (send(&t, f.generation)) {
             .answered => {},
             .no_device => {
@@ -595,6 +658,12 @@ pub fn ioctl(f: *File, request: u64, arg: u64) u64 {
         };
         if (answer == uapi.NODE_RETRY) {
             if (round + 1 >= uapi.NODE_ROUNDS) return bad(n);
+            if (buffers != null) {
+                const asked = @atomicLoad(u32, &q.n_handles, .monotonic);
+                if (asked > uapi.NODE_HANDLES) return bad(n);
+                n_handles = asked;
+                for (handles[0..n_handles], 0..) |*h, k| h.* = @atomicLoad(u32, &q.handles[k], .monotonic);
+            }
             count(&n.stats.retries);
             continue;
         }
@@ -604,6 +673,7 @@ pub fn ioctl(f: *File, request: u64, arg: u64) u64 {
         if (r < 0) return @bitCast(r);
         // What it gives back: the argument, then the ranges.
         _ = uapi.nodeLayout(size, ranges[0..n_ranges], &at) orelse return bad(n);
+        if (buffers) |b| if (!giveAll(&t, b, @intCast(size), dir)) return bad(n);
         if (dir & uapi.NODE_IOC_READ != 0 and !t.toCaller(0, arg, size)) return err(.FAULT);
         for (ranges[0..n_ranges], at[0..n_ranges]) |one, off| {
             if (!t.toCaller(off, one.address, one.len)) return err(.FAULT);
@@ -612,6 +682,74 @@ pub fn ioctl(f: *File, request: u64, arg: u64) u64 {
     }
 }
 
+/// The buffers a DRM node's last answer gives the caller: each read once
+/// and checked (`uapi.drmGiveAt`), its handle and offset written into the
+/// argument where it says. False for an answer that cannot be: too many,
+/// a place outside the argument, a buffer the driver has not.
+fn giveAll(t: *const Taken, b: *const Buffers, size: u32, dir: u32) bool {
+    const q = t.req();
+    const n_gives = @atomicLoad(u32, &q.n_gives, .monotonic);
+    if (n_gives > uapi.NODE_GIVES) return false;
+    var gives: [uapi.NODE_GIVES]uapi.NodeGive = undefined;
+    for (gives[0..n_gives], 0..) |*g, k| {
+        g.* = .{
+            .id = @atomicLoad(u64, &q.gives[k].id, .monotonic),
+            .handle_at = @atomicLoad(u32, &q.gives[k].handle_at, .monotonic),
+            .offset_at = @atomicLoad(u32, &q.gives[k].offset_at, .monotonic),
+        };
+        if (!uapi.drmGiveAt(g.handle_at, 4, size, dir) or !uapi.drmGiveAt(g.offset_at, 8, size, dir)) return false;
+    }
+    for (gives[0..n_gives]) |g| {
+        const given = b.give(b.ctx, g.id) orelse return false;
+        if (g.handle_at != uapi.NODE_NOWHERE) t.put(g.handle_at, std.mem.asBytes(&given.handle));
+        if (g.offset_at != uapi.NODE_NOWHERE) t.put(g.offset_at, std.mem.asBytes(&given.offset));
+    }
+    return true;
+}
+
+/// For a DRM node: the driver told that the last handle on its buffer
+/// `id`, made under its attach `generation`, is gone (an entry of the
+/// ring of releases, `uapi.NODE_RELEASE_BUFFER`); nothing if that driver
+/// has ended.
+pub fn bufferGone(n: *Node, generation: u32, id: u64) void {
+    const held = n.slot.lock.acquire();
+    defer n.slot.lock.release(held);
+    const c = n.claim orelse return;
+    if (n.generation != generation) return;
+    pushRelease(n, c, uapi.NODE_RELEASE_BUFFER | id);
+}
+
+/// An entry put in the ring of releases, the driver told; counted as
+/// lost if the ring is full. Under the slot's lock, with a driver.
+fn pushRelease(n: *Node, c: *pcidev.Claim, entry: u64) void {
+    const h = header(n);
+    const tail = @atomicLoad(u32, &h.rel_tail, .acquire);
+    if (n.rel_head -% tail >= uapi.NODE_RELEASES) {
+        @atomicStore(u64, &h.rel_lost, @atomicLoad(u64, &h.rel_lost, .monotonic) + 1, .monotonic);
+        return;
+    }
+    @atomicStore(u64, &h.rel[n.rel_head % uapi.NODE_RELEASES], entry, .monotonic);
+    n.rel_head +%= 1;
+    @atomicStore(u32, &h.rel_head, n.rel_head, .release);
+    n.stats.releases += 1;
+    pcidev.eventLocked(c);
+}
+
+/// Whether `f` is of the driver that serves its node now: false once
+/// that driver has ended.
+pub fn current(f: *const File) bool {
+    const n = f.node;
+    const held = n.slot.lock.acquire();
+    defer n.slot.lock.release(held);
+    return n.claim != null and n.generation == f.generation;
+}
+
+/// The attach the node is served under now, 0 for none.
+pub fn generationOf(n: *Node) u32 {
+    const held = n.slot.lock.acquire();
+    defer n.slot.lock.release(held);
+    return if (n.claim != null) n.generation else 0;
+}
 fn bad(n: *Node) u64 {
     count(&n.stats.bad);
     return err(.IO);

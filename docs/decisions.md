@@ -2168,9 +2168,60 @@ kernel, and care with the caller's other threads), and over forwarding
 DRM's driver-specific range on a DRM node now (what a real GPU's Mesa
 driver wants, with GEM's buffers shared between the kernel and the
 driver, which is designed with that driver, not before it). Not done
-yet: `mmap` and `poll` of such a node, and a DRM node whose driver's
-range of requests is forwarded
-([todo](todo.md)).
+yet: `mmap` and `poll` of a plain node; a DRM node whose driver's range
+is forwarded is
+[below](#a-gpus-driver-process-serves-a-drm-render-node-drms-core-stays-the-kernels).
+
+### A GPU's driver process serves a DRM render node, DRM's core stays the kernel's
+
+Decided 2026-12-20 (`kernel/drm/served.zig`, `kernel/pcnode.zig`,
+`drivers/pcidev_uapi.zig`). A real GPU's Mesa driver (NVK on a
+driver of MyOS's own with nouveau's uAPI) opens a DRM render node,
+checks its major (226) as libdrm does, finds its PCI device in `/sys`,
+and makes DRM's core requests besides its driver's own. So the driver
+asks for a DRM node (`DRM_ATTACH`), not a plain one.
+
+- **The node is a node of `pcnode.zig`**, with its rings, slots,
+  copies and end, and a DRM device on it:
+  `/dev/dri/renderD<n>`, `n` 129 and the device's number (Linux's
+  render minors run from 128; 128 is a virtio-gpu's here), its PCI
+  device in `/sys` with the node in its `drm`. A render node alone, no
+  primary node: a GPU driven by a process has no display on DRM's side
+  yet.
+- **DRM's core is the kernel's**: `VERSION` (named as the attach says),
+  `GET_CAP`, `GEM_CLOSE` and PRIME work on the kernel's GEM objects,
+  the same `drm.Gem` a dumb buffer is, so a buffer maps by its fake
+  offset and leaves and comes back as a `dma-buf` as any. Only the
+  driver's range (`DRM_COMMAND_BASE` on) is forwarded.
+- **Buffers are the kernel's memory.** The driver asks for one
+  (`DRM_BUFFER_NEW`): the kernel allocates it whole, maps it in the
+  device's IOMMU domain at a bus address of a window of its own (16 MiB
+  from 16 MiB, below a 28-bit device's reach), and maps it for the
+  driver too. The driver names it by an id of its own; it never sees a
+  caller's handle unnamed nor a caller's memory. An answer gives a
+  buffer to the caller: the kernel writes the caller's handle and the
+  offset its file maps it at into the argument, where the answer says
+  (checked to be inside an argument given back). A request with
+  handles in it is answered `NODE_RETRY` naming them, and asked again
+  with the driver's ids for them (0 for none of its own).
+- **Who holds what.** A GEM object holds the memory, not the driver's
+  buffer: the last handle gone, the driver is told in the ring of
+  releases (`NODE_RELEASE_BUFFER` and the id) and frees it, unmapping
+  it from the domain; a driver that ends has its buffers freed. Mappings
+  and `dma-buf`s keep the memory either way, so what a program holds
+  stays valid after its driver ends, while every request of a file of
+  that driver is `ENODEV`, as on a GPU unplugged in Linux.
+- **Events** the driver sends (`DRM_EVENT`, of its own types, from
+  `0x80000000` on, as Linux's driver-private events) go into the open
+  file's queue of DRM events, read and polled as any.
+
+Chosen over the driver making GEM handles in the caller's file itself
+(it would reach the kernel's handle tables) and over translating handles
+in a known table of the driver's requests (the kernel would hold the
+driver's uAPI). Not done yet ([todo](todo.md)): sync objects, which NVK
+needs; buffers in the device's own memory (a BAR), whose mappings must
+be taken back when the driver ends; a `dma-buf` of another device's made
+known to the driver; a larger window for a real GPU.
 
 ### One versioned interface is the only way a driver reaches the kernel
 

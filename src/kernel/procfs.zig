@@ -189,6 +189,9 @@ pub const File = enum {
     /// A file of the display card's in `/sys`: the argument says which
     /// (`kms.SysFile`, `drm.sysText`).
     drm_sys,
+    /// A file of a DRM node a driver that is a process serves, in `/sys`:
+    /// the argument says which (`drm/served.zig`, `served.sysText`).
+    drm_served,
 };
 
 /// The file kind of an input device's attributes of `group`
@@ -410,6 +413,10 @@ pub fn ueventDevice(file: File, arg: u8, buf: []u8) ?struct { devpath: []const u
         },
         .drm_sys => {
             const d = @import("drm/drm.zig").ueventDevice(arg) orelse return null;
+            return .{ .devpath = d.devpath, .subsystem = d.subsystem };
+        },
+        .drm_served => {
+            const d = @import("drm/served.zig").ueventDevice(arg) orelse return null;
             return .{ .devpath = d.devpath, .subsystem = d.subsystem };
         },
         else => return null,
@@ -761,6 +768,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .block_size, .block_model => blockText(file, arg),
         .input_a, .input_b, .input_c => inputText(file, arg),
         .drm_sys => @import("drm/drm.zig").sysText(arg),
+        .drm_served => @import("drm/served.zig").sysText(arg),
         .maps => user_memory.describe(p),
         .status => (try statusText(p, null)).?,
         .cpuinfo => cpuinfoText(),
@@ -811,7 +819,7 @@ noinline fn auditText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile, .mounts, .mountinfo, .loginuid, .sessionid => unreachable, // `generateArg`'s
+        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .drm_served, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile, .mounts, .mountinfo, .loginuid, .sessionid => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice

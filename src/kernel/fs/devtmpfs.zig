@@ -124,6 +124,7 @@ fn fill() void {
     if (@import("../drm/drm.zig").hasRenderNode()) devices.addRender(&fs) catch {};
     for (pcidev.all()) |*s| devices.addPci(&fs, s.nodeName(), pcidev_uapi.minorOf(s.dev.bus, s.dev.dev, s.dev.func)) catch {};
     pcnode.each(addServedLocked);
+    @import("../drm/served.zig").each(addDrmServedLocked);
     filled = true;
     registry.on_added = added;
     evdev.on_added = inputAdded;
@@ -175,6 +176,31 @@ pub fn renderAdded() void {
     const held = lock.acquire();
     defer lock.release(held);
     devices.addRender(&fs) catch {};
+}
+
+fn addDrmServedLocked(minor: u32) void {
+    devices.addRenderMinor(&fs, minor) catch {};
+}
+
+/// The render node of minor `minor` a driver that is a process has made
+/// for its device (`drm/served.zig`): told to every mount's cache of
+/// names, and so is the directory. Before the first mount, `fill` makes
+/// it then.
+pub fn drmServedAdded(minor: u32) void {
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        if (!filled) return;
+    }
+    var buf: [40]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/dri/renderD{d}", .{minor}) catch return;
+    const dir = others("/dri");
+    defer dir.end();
+    const c = others(path);
+    defer c.end();
+    const held = lock.acquire();
+    defer lock.release(held);
+    addDrmServedLocked(minor);
 }
 
 fn addServedLocked(name: []const u8, minor: u32) void {

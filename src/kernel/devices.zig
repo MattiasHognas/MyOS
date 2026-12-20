@@ -254,7 +254,15 @@ pub fn fill(fs: anytype, blocks: []const struct { []const u8, u32 }) !void {
 /// it: root's alone as Linux's devtmpfs makes it (udev gives it to
 /// group `render`, 0660, on Debian).
 pub fn addRender(fs: anytype) !void {
-    try fs.mkfifoWith("/dri/renderD128", Special.node(.{ .type = .char, .rdev = makedev(DRM_MAJOR, 128) }).word, 0o600, 0, 0);
+    try addRenderMinor(fs, 128);
+}
+
+/// The render node of minor `minor`, `dri/renderD<minor>`, in `fs` as
+/// `addRender` makes it (a GPU's whose driver is a process: `drm/served.zig`).
+pub fn addRenderMinor(fs: anytype, render_minor: u32) !void {
+    var buf: [32]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/dri/renderD{d}", .{render_minor}) catch return error.Invalid;
+    try fs.mkfifoWith(path, Special.node(.{ .type = .char, .rdev = makedev(DRM_MAJOR, render_minor) }).word, 0o600, 0, 0);
 }
 
 /// The node of the block device `name` of number `rdev`, in `fs` as

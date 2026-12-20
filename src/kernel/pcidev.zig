@@ -87,6 +87,7 @@ const pcinput = @import("pcinput.zig");
 const pcblock = @import("pcblock.zig");
 const pcgpu = @import("pcgpu.zig");
 const pcnode = @import("pcnode.zig");
+const served = @import("drm/served.zig");
 const clock = @import("clock.zig");
 const thread = @import("thread.zig");
 const stats = @import("stats.zig");
@@ -133,6 +134,9 @@ pub const Slot = struct {
     /// Its node, when its driver made one (`pcnode.zig`): the kernel's
     /// from then on, for every driver after it.
     node: ?*pcnode.Node = null,
+    /// Its DRM node, when its driver made one (`drm/served.zig`): the
+    /// kernel's from then on, as `node`.
+    drm_node: ?*pcnode.Node = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
@@ -194,6 +198,9 @@ pub const Claim = struct {
     block_mem: ?*memfd.Object = null,
     gpu_mem: ?*memfd.Object = null,
     node_mem: ?*memfd.Object = null,
+    /// For a node's driver (`pcnode.zig`): the node it serves, set at its
+    /// attach under the slot's lock.
+    served: ?*pcnode.Node = null,
     /// The times the driver was told of frames to send or requests since
     /// its last `read` (under the slot's lock).
     events: u64 = 0,
@@ -476,6 +483,12 @@ pub fn pathOf(ctx: u64) []const u8 {
 pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+    if (offset >= uapi.DRM_BUFFER_OFFSET) {
+        // A buffer of a DRM node's driver, by its bus address.
+        const mem, const at = served.bufferOf(c, offset - uapi.DRM_BUFFER_OFFSET, length) orelse return err(.INVAL);
+        defer memfd.release(mem);
+        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = at, .writable = writable });
+    }
     if (offset >= uapi.NODE_OFFSET) {
         // A node's rings and slots.
         if (offset != uapi.NODE_OFFSET or length > uapi.NODE_SIZE) return err(.INVAL);
@@ -619,6 +632,10 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.GPU_OUTPUTS => pcgpu.setOutputs(c, arg),
         uapi.NODE_ATTACH => pcnode.attach(c, arg),
         uapi.NODE_KICK => pcnode.kick(c),
+        uapi.DRM_ATTACH => served.attach(c, arg),
+        uapi.DRM_BUFFER_NEW => served.bufferNew(c, arg),
+        uapi.DRM_BUFFER_FREE => served.bufferFree(c, arg),
+        uapi.DRM_EVENT => served.event(c, arg),
         else => err(.NOTTY),
     };
 }

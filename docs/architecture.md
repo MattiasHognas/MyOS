@@ -727,6 +727,26 @@ its calls end with `ENODEV`, files opened under it stay `ENODEV`, and
 the next driver serves new opens. The test driver is `/test/nodedrv`,
 for the same `edu` device.
 
+A GPU's driver serves a DRM render node the same way
+(`src/kernel/drm/served.zig`): `DRM_ATTACH` makes the node,
+`/dev/dri/renderD<n>` (major 226), with its PCI device in `/sys` as
+Linux lays out a GPU's, and a DRM device of the kernel's on it. DRM's
+own requests stay the kernel's (`VERSION` with the driver's names,
+`GET_CAP`, `GEM_CLOSE`, PRIME), on GEM objects of `drm.zig` as any
+DRM buffer; the driver's range is forwarded through the node's slots.
+A buffer the driver makes (`DRM_BUFFER_NEW`) is memory of the kernel's
+mapped in the device's IOMMU domain, through a window of bus addresses
+of its own, and by the driver; an answer gives it to the caller, the
+kernel writing the caller's GEM handle and `mmap` offset into the
+argument, and names the caller's handles for the driver by its ids. So
+a buffer maps by its offset and leaves and comes back as a `dma-buf`
+as a dumb buffer does, and its memory stays its holders' when the
+driver ends. The last handle on one gone, the driver is told in the
+ring of releases and frees it. The driver's events (`DRM_EVENT`) go into
+an open file's queue of DRM events, which `read` and `poll` take. The
+test driver is `/test/drmdrv`, for the same `edu` device, whose DMA
+fills the buffers it makes.
+
 The network cards' drivers run this way, virtio-net's and the e1000e's:
 `/usr/lib/myos/drivers/virtio_net` and `/usr/lib/myos/drivers/e1000e`
 (`src/drivers/virtio_net_main.zig`, `src/drivers/e1000e_main.zig`), each
