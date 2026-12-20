@@ -27,7 +27,6 @@ needed*.
 - Wi-Fi: the card, with me at it (HW-3)
 - A login on the console at boot (DESK-45)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
-- What the desktops left: who may change the machine's network (VIEW-6)
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
 - What other ordinary programs meet: a pipe as large as Linux's, more processes, threads under `/proc`, and three programs that wait for ever (IO-25, MEM-23, PROG-54, PROG-53, PROG-52)
 - Changes in myfs side by side (FS-106)
@@ -1859,16 +1858,6 @@ more.
 
 *Planned* ([decisions](decisions.md#security-by-design-views-rights-and-the-network-grant))
 
-- [ ] **VIEW-6 Who may change the machine's network**: now Linux's effective user
-  0 on both the socket's opener and the sender, and the network grant's
-  `CONFIGURE` rule for a process that has a grant. Options: keep both
-  (Linux's rule for programs that check for root, the grant to confine);
-  the grant alone (the identity is the profile; a process with no grant
-  could then change everything); or a right of a profile apart from the
-  grant. And whether a confined process sees every interface and address
-  in the dumps, or only those its grant reaches.
-  - *Done when*: the rule chosen is written in
-    [decisions](decisions.md) and the network cases test it both ways.
 - [ ] **VIEW-8 Who may change the system**: the person at the desktop
   is not user 0, and installing changes the whole system. The rule is
   MyOS's own and is decided with where programs come from: what a

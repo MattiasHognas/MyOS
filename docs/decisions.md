@@ -447,10 +447,16 @@ here it is one grant, whoever holds copies of it.
   view, with its owner's mode and Linux's capabilities to refuse. The
   target is segments seen only in the view that made them, as abstract
   names are, with the first profile of a program that uses them.
-- Who may change the machine's network (2026-11-30): Linux's effective
-  user 0, and the network grant's `CONFIGURE` rule for a process that
-  has a grant (`netlink.zig`). The rule stands until the profiles,
-  which are to settle it.
+- Who may change the machine's network (2026-11-30; settled 2026-12-20,
+  confirmed now the profiles exist): both, as access control is two
+  layers. Linux's effective user 0, of the socket's opener and the
+  sender, is the ABI base, for programs that check for root; the network
+  grant's `CONFIGURE` rule is MyOS's outer layer that only refuses more,
+  confining a process with a grant to its rules (`netlink.zig`). The
+  grant is by address -- addresses and routes, Wi-Fi being the user 0
+  rule's. Reading needs nothing, as on Linux: a confined process sees
+  every interface in the dumps, the grant confining its actions, not its
+  view.
 
 ### Device nodes
 
