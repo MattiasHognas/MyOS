@@ -967,15 +967,19 @@ scheduler of the day.
 Decided 2026-12-19. A thread woken on a busy CPU takes that CPU from
 the thread running there once it has run the preempt window: Linux's
 EEVDF slice minimum (0.75 ms) times 1 + log2 of the CPUs (about
-2.25 ms on 4, 3 ms on 8; `thread.preemptWindowNs`). When a thread gets
-a CPU its timer is set for the window's end (`thread.switchToNext`,
-`timer.arm`), so a thread woken within the window takes the CPU then
-(`thread.preemptForWoken` leaves the request standing until then),
-rather than waiting for the tick (10 ms, `timer.HZ`): before the
-window's end the running thread keeps its CPU, so threads waking each
-other cannot starve a third. The guard used to be "it has had a tick
-since it got the CPU" (`PerCpu.fresh`), which made every wake wait a
-tick; the time on the CPU keeps the guard's purpose and does not.
+2.25 ms on 4, 3 ms on 8; `thread.preemptWindowNs`). A wake asks for
+the switch (`thread.preemptForWoken`): it sets the window's end for
+the CPU chosen and arms its timer there -- on this CPU at once, another
+by interrupting it to arm it as it takes the interrupt
+(`thread.armPreemptWindow`) -- so a thread woken within the window
+takes the CPU at the window's end rather than waiting for the tick
+(10 ms, `timer.HZ`). Arming only when a wake asks, not at every
+context switch, keeps the window from adding a timer interrupt to
+every switch. Before the window's end the running thread keeps its
+CPU, so threads waking each other cannot starve a third. The guard
+used to be "it has had a tick since it got the CPU" (`PerCpu.fresh`),
+which made every wake wait a tick; the time on the CPU keeps the
+guard's purpose and does not.
 
 ### One lock for the process tree
 
