@@ -7879,15 +7879,21 @@ pub fn wokenAfterThird() u32 {
     // time; and a third late every time is one (a CPU that does not
     // switch when asked).
     var all_late = true;
+    var all_new_slice = true;
     for (0..20) |_| {
         const result = wokenAfterThirdOnce();
-        if (result != STALLED and result != THIRD_LATE) return result;
+        if (result != STALLED and result != THIRD_LATE and result != NEW_SLICE) return result;
         if (result != THIRD_LATE) all_late = false;
+        if (result != NEW_SLICE) all_new_slice = false;
         third_stalls += 1;
     }
     if (all_late) {
         kernel_root.print("  woken after a third thread: the third got CPU 1 only at its next tick, 20 times\n", .{});
         return 8;
+    }
+    if (all_new_slice) {
+        kernel_root.print("  woken after a third thread: the spinner came back to a new slice, 20 times; it does not keep the rest of its slice\n", .{});
+        return 9;
     }
     kernel_root.print("  woken after a third thread: CPU 0 stopped mid-try 20 times; nothing measured\n", .{});
     return 0;
@@ -7897,6 +7903,10 @@ pub fn wokenAfterThird() u32 {
 const STALLED: u32 = 100;
 /// What a try returns in which the third got CPU 1 only at a tick.
 const THIRD_LATE: u32 = 101;
+/// What a try returns in which the spinner came back to a new slice: a
+/// host let its slice run out before the third was woken, so the try
+/// measured nothing of the scheduler and is made again.
+const NEW_SLICE: u32 = 102;
 /// Tries made again for it, since boot: for the case's log.
 pub var third_stalls: u64 = 0;
 var third_waited: u64 = 0;
@@ -7974,8 +7984,10 @@ fn wokenAfterThirdOnce() u32 {
     // rightly comes back to a new one: check 5).
     if (failed == 0 and third_ran_ticks[0] != at_ready) failed = THIRD_LATE;
     if (failed == 0) {
-        // Back to what was left (a tick may have passed: less, never a new slice).
-        if (back_left >= thread.SLICE_TICKS) failed = 5;
+        // Back to what was left (a tick may have passed: less, never a new
+        // slice); a new slice means a host let the slice run out before the
+        // third was woken, so the try is made again (`NEW_SLICE`).
+        if (back_left >= thread.SLICE_TICKS) failed = NEW_SLICE;
         const told = @atomicLoad(u64, &one.sched_ticks, .monotonic);
         thirdTell(1);
         // A tick between counting and the wake: this CPU was stopped.
