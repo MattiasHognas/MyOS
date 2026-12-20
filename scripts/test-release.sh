@@ -190,6 +190,8 @@ log="$out/iso.log"
 run "$iso" "$log" \
     'ls /usr/bin/dpkg /usr/lib/x86_64-linux-gnu' \
     'ls /opt/hello' \
+    'ls /usr/lib/firmware/rtw89/rtw8922a_fw-4.bin' \
+    'ls /usr/lib/firmware/rtw89/LICENCE.rtlwifi_firmware.txt' \
     '/opt/hello from-release' \
     'userland install debian' \
     'echo status $?' \
@@ -203,6 +205,9 @@ if grep -q '^argv\[1\]=from-release$' "$log"; then fail "a dynamically linked pr
 expect "$log" "^ls: cannot access '/usr/bin/dpkg': "
 expect "$log" "^ls: cannot access '/usr/lib/x86_64-linux-gnu': "
 expect "$log" '^/opt/hello$' # the program is there; what it names is not
+# The device firmware, upstream's, ships with its licence beside it.
+expect "$log" '^/usr/lib/firmware/rtw89/rtw8922a_fw-4\.bin$'
+expect "$log" '^/usr/lib/firmware/rtw89/LICENCE\.rtlwifi_firmware\.txt$'
 expect "$log" '^sh: /opt/hello: '
 expect "$log" '^userland: MyOS runs from memory here '
 expect "$log" '^status 1$'

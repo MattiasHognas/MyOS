@@ -130,6 +130,19 @@ for f in zig-out/bin/driver-*.elf; do
     name=$(basename "$f" .elf)
     cp "$f" "$initrd/usr/lib/myos/drivers/${name#driver-}"
 done
+# The firmware those drivers load (the RTL8922AE's), from upstream
+# linux-firmware at a pinned commit (scripts/fetch-firmware.sh), each with
+# its licence beside it. Without a network the image is built without it,
+# with a warning: only the driver that needs it fails. Not in the test
+# image, which has no use for it.
+if [[ "$mode" != --package-test ]]; then
+    if bash scripts/fetch-firmware.sh >/dev/null; then
+        mkdir -p "$initrd/usr/lib/firmware"
+        cp -r firmware/. "$initrd/usr/lib/firmware/"
+    else
+        echo "warning: could not fetch the device firmware (scripts/fetch-firmware.sh): the RTL8922AE's driver will not start" >&2
+    fi
+fi
 
 printf 'Welcome to MyOS!\n' > "$initrd/etc/motd"
 # The accounts: root, whose password is in /etc/shadow (`x`), which the

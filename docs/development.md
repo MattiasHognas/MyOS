@@ -96,6 +96,17 @@ them on has terms of its own). On a released MyOS the C library comes
 with Debian: `userland install debian`, at the prompt of the installed
 system ([below](#installing-myos-onto-a-disk)).
 
+`scripts/fetch-firmware.sh` downloads the device firmware MyOS's
+drivers load (now the RTL8922AE's, `rtw89/rtw8922a_fw-4.bin`) from
+upstream `linux-firmware` at a pinned commit, each file's checksum
+verified, with its licence, into `firmware/`, which is not in the
+repository. `scripts/build.sh` runs it and puts the files into
+`/usr/lib/firmware/` (not in the `--package-test` image); offline it
+builds without them, with a warning. The host tests that read the real
+firmware file run when `firmware/` has it and are skipped otherwise; CI
+fetches it once in its tools job (cached on the script), so they run
+there, and the release's ISO is checked to hold it with its licence.
+
 Then build and boot:
 
 ```bash
@@ -1555,8 +1566,9 @@ Nothing is tagged by hand.
   ISO is the one ISO there is: MyOS alone, in the form MyOS is
   installed from
   ([architecture](architecture.md#the-iso-myos-is-installed-from-and-the-installed-disk)),
-  about 24 MiB: the kernel 11 MiB, the system's image 9 MiB, Limine
-  and the drivers the rest. Nothing of
+  about 26 MiB: the kernel 11 MiB, the system's image 9 MiB, the device
+  firmware in it 1.8 MiB more (upstream `linux-firmware`'s, with its
+  licence), Limine and the drivers the rest. Nothing of
   Debian's is published: not on the ISO (no C library, no package, no
   seed), and not beside it. The seed and the archive are artifacts of the "Seed"
   workflow that only CI's jobs fetch, and the tests' C library

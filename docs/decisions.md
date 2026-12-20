@@ -2783,6 +2783,41 @@ its own: using it means saving and restoring a thread's around every
 use, as Linux's `kernel_fpu_begin` does, and measuring that; it comes
 when Wi-Fi's speed asks for it.
 
+### The RTL8922AE: its firmware from upstream, its efuse never written, run by hand until tried
+
+Decided 2026-12-20 (`drivers/rtw89_*.zig`, `scripts/fetch-firmware.sh`).
+The test machine's Wi-Fi card is driven as Linux's `rtw89` drives it, by
+a process through its node, and written before it ran on the card:
+
+- **Its firmware is upstream's, pinned.** `rtw89/rtw8922a_fw-4.bin`
+  comes from `linux-firmware` at a pinned commit, its SHA-256 checked,
+  with Realtek's licence (`LICENCE.rtlwifi_firmware.txt`) beside it
+  wherever it is shipped; the build puts both in `/usr/lib/firmware/rtw89/`.
+  Never from a distribution's packages: MyOS's image does not depend on
+  Debian's. The driver reads it from there itself, with its own system
+  calls (the driver interface has no file reading).
+- **The efuse is read, never written.** The card's efuse is one-time
+  memory: its MAC address, its calibration, which firmware key it
+  takes. A word programmed there stays. Every register write the driver
+  makes goes through one function (`rtw89_io.zig`), which refuses the
+  writes that could program it: the efuse controller's register with
+  its ready bit or a mode set (a read writes only an address), its data
+  register, any bit of its timing register but the two the reads use,
+  and any command to the analog die's efuse port. Linux's `rtw89` has no
+  efuse write either; the guard makes it a property of the code, which
+  a host test checks over the whole bring-up against a model of the card
+  with random contents.
+- **Not started on its own until it has run on the card.** The kernel
+  starts only the driver programs in its list
+  (`kernel/driver_programs.zig`), and the RTL8922AE's is not there yet:
+  it is run by hand, as root, on the card's node. Code that has only
+  met a model of the card does not run on a machine unasked.
+- **Config space stays the kernel's.** Linux writes two fields of the
+  card's PCIe config space while it brings it up (the completion
+  timeout, ASPM's L1); the node gives config space read only, so the
+  driver goes without them until a driver can be allowed a named,
+  kernel-checked set of fields ([roadmap](todo.md)).
+
 
 ## The display and the desktop
 

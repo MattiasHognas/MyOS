@@ -105,4 +105,5 @@ test {
     std.testing.refAllDecls(@import("nl80211_test.zig"));
     std.testing.refAllDecls(@import("regdom_test.zig"));
     std.testing.refAllDecls(@import("regdb_test.zig"));
+    std.testing.refAllDecls(@import("rtw89_test.zig"));
 }

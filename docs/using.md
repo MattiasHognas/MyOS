@@ -98,6 +98,13 @@ What it drives:
   `nvme1n1`, ... in the order their controllers are found.
 - **Network**: Intel e1000e and virtio-net cards, by cable, with an
   address from DHCP.
+- **Wi-Fi**: not yet. The RTL8922AE's driver is in the image
+  (`/usr/lib/myos/drivers/rtw89`, its firmware in
+  `/usr/lib/firmware/rtw89/`) but is not started: it has not yet run on
+  the card. It brings the card up to a running firmware and no further,
+  and is run by hand, as root, with the card's node as its argument
+  (`/dev/bus/pci/<address>`); it logs what it found and powers the card
+  off again.
 - **Keyboards and mice**: USB (through an xHCI controller) and PS/2.
 - **Display**: the firmware's framebuffer only; there is no driver for
   a real GPU yet. sway should run on it, drawing with the CPU, as it
@@ -439,7 +446,9 @@ The next boot from the first entry is then MyOS's own as well.
 - No driver for a real GPU: on a real machine the firmware's
   framebuffer only, drawn with the CPU.
 - Disks: NVMe only, and a kept install needs a whole disk.
-- Network: no Realtek cards, and no Wi-Fi card's driver.
+- Network: no Realtek cards, and no Wi-Fi network: the RTL8922AE's
+  driver reaches the card's firmware only, and waits for its first run
+  on the card.
 - At most 1024 open files per process.
 - No `passwd` of MyOS's own: root's password is set at the install or
   at the first login, and changed under Debian with Debian's `passwd`.

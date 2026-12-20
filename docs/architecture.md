@@ -790,6 +790,21 @@ without a driver and says to enable the IOMMU in the firmware. The PS/2
 keyboard and mouse stay in the kernel
 ([why](decisions.md#the-ps2-keyboard-and-mouse-stay-in-the-kernel)).
 
+The RTL8922AE Wi-Fi card's driver, `/usr/lib/myos/drivers/rtw89`
+(`src/drivers/rtw89_main.zig` and the `rtw89_*.zig` beside it, Linux's
+`rtw89` the reference), is not in the kernel's list and is run by hand:
+it has not yet run on the card. It reads its firmware from
+`/usr/lib/firmware/rtw89/` (upstream `linux-firmware`'s, pinned and
+fetched by `scripts/fetch-firmware.sh`), reads the chip's version and
+its efuse, powers the MAC on, sets up the DMAC, the PCIe side and the
+DMA rings, and downloads the WLAN CPU's and the BB MCU's firmware over
+the H2C channel until the firmware says it runs; then it powers the
+card off and ends. Every register access goes through one layer
+(`rtw89_io.zig`) over a bus that is the card's mapped BAR or, in the
+host tests, a model of the card (`tests/host/rtw89_model.zig`), and that
+layer refuses every write that could program the efuse
+([decisions](decisions.md#the-rtl8922ae-its-firmware-from-upstream-its-efuse-never-written-run-by-hand-until-tried)).
+
 The IOMMU also maps pages for one request at a time, for a device
 whose driver is a process to reach the kernel's own pages without a
 copy (what a disk's driver in a process is to be given: the page

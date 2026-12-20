@@ -2806,7 +2806,7 @@ Next free id: PROG-65
 
 ## Hardware and platform
 
-Next free id: HW-27
+Next free id: HW-28
 
 *Planned* (the first boot on a real machine)
 
@@ -2842,11 +2842,40 @@ Next free id: HW-27
   The driver never writes the card's efuse or any other memory that
   outlives a reset (it only reads the efuse, as Linux's `rtw89` does):
   a write there is for ever.
+  - *Written, against a model of the card* (`drivers/rtw89_*.zig`,
+    `tests/host/rtw89_test.zig`): the firmware pinned and shipped
+    (`scripts/fetch-firmware.sh`), the register layer with its efuse
+    guard, the chip's version, power on and off, the efuse's reads (its
+    chip version, thermal calibration, secure-boot key choice, RF block,
+    MAC address), the firmware file's parsing (its key pool, the BB
+    MCU's element), the DMAC and PCIe set-up, the rings and the H2C
+    channel, and both firmwares' download up to the firmware's start.
+    The program is run by hand, not by the kernel.
+  - *Still to write*: C2H and the RX ring, the MAC's own init after the
+    firmware (`sys_init`, `trx_init`), the kernel's side of a radio
+    driven by a process (a driver attached to the station layer),
+    scanning by the firmware; then the security CAM, channel switches,
+    the BB and RF tables from the firmware's elements, RF calibration,
+    data TX and RX, joining.
+  - *Waits for the card*: every register's behaviour, which so far
+    only a model of it has answered; the secure-boot key the card's
+    efuse chooses; the two config-space writes (HW-27); then the kernel
+    starting it on its own (`kernel/driver_programs.zig`).
   - *Needs* HW-2. *Done when*: the test machine joins a WPA2 and
     a WPA3 network with `wpa_supplicant` unmodified and `apt` works over
     it; in CI its code is built and its host tests (the registers'
     order against a model of the card) pass, and a host test shows the
     driver has no path that writes the efuse.
+- [ ] **HW-27 A driver process writes its device's named config-space
+  fields**: the device node gives config space read only, but the
+  RTL8922AE's bring-up writes two of its fields in Linux (the PCIe
+  completion timeout disabled, and its ASPM L1 settings). The node gets
+  a write of a named, kernel-checked set of fields (completion timeout,
+  ASPM control) and refuses every other register: the BARs, the command
+  register, MSI and the capability list stay the kernel's.
+  - *Needed by* HW-3's verification on the card. *Done when*: a host
+    test and an in-kernel case show the named fields written and every
+    other offset refused, and the RTL8922AE's driver uses it.
 - [ ] **HW-8 SATA disks (AHCI)** and USB storage (the xHCI driver's bulk
   transfers and the mass-storage class, SCSI's few commands over it):
   NVMe is the only storage driver. Both under the block interface NVMe

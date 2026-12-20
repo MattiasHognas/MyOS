@@ -271,6 +271,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(userProgram(b, "driver-virtio_input", "src/drivers/virtio_input_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-xhci", "src/drivers/xhci_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     b.installArtifact(userProgram(b, "driver-virtio_gpu", "src/drivers/virtio_gpu_main.zig", 0x40_0000, user_target, .ReleaseSafe));
+    // The RTL8922AE's, which the kernel does not start: run by hand.
+    b.installArtifact(userProgram(b, "driver-rtw89", "src/drivers/rtw89_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     // NVMe's, as it ships, and for the tests with the test kernel's
     // faults (`/test/nvmedrv`, which the test kernel starts instead).
     inline for (.{ .{ "driver-nvme", false }, .{ "test-nvmedrv", true } }) |v| {
@@ -862,6 +864,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "wifi", "src/net/wifi/wifi.zig" },
         .{ "nl80211", "src/kernel/net/nl80211.zig" },
         .{ "station", "src/kernel/net/station.zig" },
+        .{ "rtw89", "src/drivers/rtw89_driver.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),
