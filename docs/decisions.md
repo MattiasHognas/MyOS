@@ -981,7 +981,10 @@ by interrupting it to arm it as it takes the interrupt
 takes the CPU at the window's end rather than waiting for the tick
 (10 ms, `timer.HZ`). Arming only when a wake asks, not at every
 context switch, keeps the window from adding a timer interrupt to
-every switch. Before the window's end the running thread keeps its
+every switch. A wake writes the timer only where it is set for
+later than the window's end: that sooner interrupt sets it again
+(`thread.armWindowTimer`), so threads waking each other on one CPU
+cost an interrupt a window, not a write of the timer each. Before the window's end the running thread keeps its
 CPU, so threads waking each other cannot starve a third. The guard
 used to be "it has had a tick since it got the CPU" (`PerCpu.fresh`),
 which made every wake wait a tick; the time on the CPU keeps the
