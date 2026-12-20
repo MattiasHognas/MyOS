@@ -708,6 +708,20 @@ A driver written against the driver interface runs on it unchanged:
 `src/drivers/driver_proc.zig` is the interface with these calls behind
 it. The test driver is `/test/pcidev`, for QEMU's `edu` device.
 
+A device whose programs speak to it through `ioctl`s the kernel does
+not implement (a real GPU's own uAPI) is served through a node of its
+driver's: `NODE_ATTACH` on the claim names it, `/dev/<name>` (major
+241), and the kernel forwards that node's `open`s and `ioctl`s to the
+driver as Linux's CUSE does (`src/kernel/pcnode.zig`). Each call is a
+slot of memory the two share: the argument as the `ioctl` number says,
+and any ranges of the caller's memory the driver asks for in an answer
+(`NODE_RETRY`), copied in by the caller's own thread; the last answer's
+argument and ranges copied out by it too, so the driver never reaches
+the caller's memory. The node is the kernel's: when the driver ends,
+its calls end with `ENODEV`, files opened under it stay `ENODEV`, and
+the next driver serves new opens. The test driver is `/test/nodedrv`,
+for the same `edu` device.
+
 The network cards' drivers run this way, virtio-net's and the e1000e's:
 `/usr/lib/myos/drivers/virtio_net` and `/usr/lib/myos/drivers/e1000e`
 (`src/drivers/virtio_net_main.zig`, `src/drivers/e1000e_main.zig`), each

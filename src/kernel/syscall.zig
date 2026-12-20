@@ -62,6 +62,7 @@ const kpidfd = @import("pidfd.zig");
 const kdrm = @import("drm/drm.zig");
 const ksync_file = @import("sync_file.zig");
 const kpcidev = @import("pcidev.zig");
+const kpcnode = @import("pcnode.zig");
 const open_file = @import("open_file.zig");
 const krevoke = @import("revoke.zig");
 const procfs = @import("procfs.zig");
@@ -2984,7 +2985,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             .inotify => return err(.INVAL),
             .signalfd, .pidfd, .timerfd => return err(.INVAL),
             .drm => return err(.INVAL), // it has no `write`, as Linux's
-            .pcidev => return err(.INVAL),
+            .pcidev, .served => return err(.INVAL),
         }
     }
     return consoleWrite(ptr, count);
@@ -3226,6 +3227,10 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
     if (kind == .pcidev) {
         defer putFile(of);
         return kpcidev.ioctl(of.pcidev, request, arg);
+    }
+    if (kind == .served) {
+        defer putFile(of);
+        return kpcnode.ioctl(of.served, request, arg);
     }
     if (kind == .sync_file) {
         defer putFile(of);
@@ -4629,7 +4634,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
         },
         .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
         // (A directory is the caller's to open: `openObject`.)
-        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input, .drm, .pcidev, .sync_file, .path => return err(.NXIO),
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input, .drm, .pcidev, .served, .sync_file, .path => return err(.NXIO),
     }
     return null;
 }
@@ -5046,6 +5051,7 @@ fn openChar(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
         .input => return openInput(c.index, flags, opened),
         .drm => return openDrm(c.index, flags, opened),
         .pcidev => return openPcidev(c.index, flags, opened),
+        .served => return openServed(c.index, flags, opened),
     };
     return null;
 }
@@ -5077,6 +5083,25 @@ noinline fn openPcidev(minor: u32, flags: u64, opened: *OpenFile) ?u64 {
         error.OutOfMemory => err(.NOMEM),
     };
     opened.kind = .pcidev;
+    const access = flags & abi.O.ACCMODE;
+    opened.readable = access != abi.O.WRONLY;
+    opened.writable = access != abi.O.RDONLY;
+    return null;
+}
+
+/// `openNode` of a node a driver that is a process serves (`/dev/<name>`,
+/// `pcnode.zig`): the open told the driver, which may refuse it with an
+/// error of its own. `ENXIO` for a node no driver made, `ENODEV` when no
+/// driver came within 5 s or it ended meanwhile.
+noinline fn openServed(minor: u32, flags: u64, opened: *OpenFile) ?u64 {
+    var refused: u64 = 0;
+    opened.served = kpcnode.open(minor, flags, &refused) catch |e| return switch (e) {
+        error.NoDevice => if (kpcnode.byMinor(minor) == null) err(.NXIO) else err(.NODEV),
+        error.Interrupted => err(.INTR),
+        error.OutOfMemory => err(.NOMEM),
+        error.Refused => refused,
+    };
+    opened.kind = .served;
     const access = flags & abi.O.ACCMODE;
     opened.readable = access != abi.O.WRONLY;
     opened.writable = access != abi.O.RDONLY;
@@ -5546,7 +5571,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .inotify => return inotifyRead(of, ptr, count),
         .timerfd => return timerfdRead(of, ptr, count),
         .socket => return socketRecv(of, ptr, count, 0),
-        .epoll, .pidfd, .sync_file => return err(.INVAL),
+        .epoll, .pidfd, .sync_file, .served => return err(.INVAL),
         .drm => return kdrm.read(of.drm, ptr, count, nonblocking(of)),
         .pcidev => return kpcidev.read(of.pcidev, ptr, count, nonblocking(of)),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
@@ -7430,7 +7455,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .directory => return statHeldDir(of.dir.?, st),
         // No file of any kind: what Linux says of its anonymous files.
         .eventfd, .epoll, .signalfd, .inotify, .pidfd, .timerfd, .sync_file => st.mode = 0o600,
-        .drm, .pcidev => st.mode = abi.S.IFCHR | 0o600, // (opened by its node always: above)
+        .drm, .pcidev, .served => st.mode = abi.S.IFCHR | 0o600, // (opened by its node always: above)
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
         .pty_slave => st.* = ptsStat(of.pty.index, of.pty.uid, of.pty.gid, of.pty.mode),
@@ -7652,7 +7677,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
             const access: u64 = switch (of.kind) {
                 .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave, .pidfd, .timerfd => abi.O.RDWR,
                 .epoll, .signalfd, .inotify, .sync_file => abi.O.RDONLY,
-                .drm, .pcidev => if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY,
+                .drm, .pcidev, .served => if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
                 .pipe_read => abi.O.RDONLY,
@@ -8348,6 +8373,8 @@ fn pollState(of: *OpenFile, events: i16) i16 {
         .drm => return if (kdrm.readable(of.drm)) events & in_bits else 0,
         // Readable while an interrupt waits to be read.
         .pcidev => return if (kpcidev.readable(of.pcidev)) events & in_bits else 0,
+        // Never readable nor writable: it has no `read` or `write`.
+        .served => return 0,
         // (Never asked: `poll` does not find a descriptor of a name only.)
         .path => return abi.POLL.NVAL,
     }

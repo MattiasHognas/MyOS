@@ -41,6 +41,9 @@
 //! device's domain while they are the driver's.
 //! For a display (`pcgpu.zig`), likewise with DRM's card: rings of
 //! requests and their ends, and the outputs the driver tells of.
+//! For a device whose programs reach it through `ioctl`s of its own
+//! (`pcnode.zig`), a node in `/dev` whose `open`s and `ioctl`s the
+//! kernel forwards to the driver, through slots of memory the two share.
 //!
 //! **Taken back.** The device is stopped (MSI and MSI-X off, memory, I/O
 //! and bus mastering off), its domain taken down (its DMA stopped and
@@ -83,6 +86,7 @@ const pcinet = @import("pcinet.zig");
 const pcinput = @import("pcinput.zig");
 const pcblock = @import("pcblock.zig");
 const pcgpu = @import("pcgpu.zig");
+const pcnode = @import("pcnode.zig");
 const clock = @import("clock.zig");
 const thread = @import("thread.zig");
 const stats = @import("stats.zig");
@@ -126,6 +130,9 @@ pub const Slot = struct {
     disk: ?*pcblock.Disk = null,
     /// Its display, when it is one whose driver is a process (`pcgpu.zig`).
     gpu: ?*pcgpu.Gpu = null,
+    /// Its node, when its driver made one (`pcnode.zig`): the kernel's
+    /// from then on, for every driver after it.
+    node: ?*pcnode.Node = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
@@ -186,6 +193,7 @@ pub const Claim = struct {
     net_mem: ?*memfd.Object = null,
     block_mem: ?*memfd.Object = null,
     gpu_mem: ?*memfd.Object = null,
+    node_mem: ?*memfd.Object = null,
     /// The times the driver was told of frames to send or requests since
     /// its last `read` (under the slot's lock).
     events: u64 = 0,
@@ -283,6 +291,11 @@ fn holdsFramebuffer(d: pci.Device) bool {
 /// The devices that can be handed out, for their nodes.
 pub fn all() []Slot {
     return slots[0..n_slots];
+}
+
+/// The number of slot `s` among those that can be handed out.
+pub fn indexOf(s: *const Slot) u32 {
+    return @intCast((@intFromPtr(s) - @intFromPtr(&slots[0])) / @sizeOf(Slot));
 }
 
 fn slotOf(minor: u32) ?*Slot {
@@ -384,6 +397,8 @@ fn stop(c: *Claim) void {
     pcblock.detach(c);
     // A display's requests end; its resources are made again by the next.
     pcgpu.detach(c);
+    // A node's calls end; the node waits for the next driver.
+    pcnode.detach(c);
     msi.disableAll(d);
     pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
     iommu.detach(&c.domain, d);
@@ -393,6 +408,7 @@ fn stop(c: *Claim) void {
     if (c.net_mem) |m| memfd.release(m);
     if (c.block_mem) |m| memfd.release(m);
     if (c.gpu_mem) |m| memfd.release(m);
+    if (c.node_mem) |m| memfd.release(m);
     for (c.input_mem[0..c.n_inputs]) |m| if (m) |one| memfd.release(one);
 }
 
@@ -460,6 +476,19 @@ pub fn pathOf(ctx: u64) []const u8 {
 pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+    if (offset >= uapi.NODE_OFFSET) {
+        // A node's rings and slots.
+        if (offset != uapi.NODE_OFFSET or length > uapi.NODE_SIZE) return err(.INVAL);
+        const mem = blk: {
+            const held = c.slot.lock.acquire();
+            defer c.slot.lock.release(held);
+            const m = c.node_mem orelse return err(.INVAL);
+            memfd.retain(m);
+            break :blk m;
+        };
+        defer memfd.release(mem);
+        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+    }
     if (offset >= uapi.GPU_OFFSET) {
         // A display's rings.
         if (offset != uapi.GPU_OFFSET or length > uapi.GPU_SIZE) return err(.INVAL);
@@ -588,6 +617,8 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.GPU_ATTACH => pcgpu.attach(c, arg),
         uapi.GPU_KICK => pcgpu.kick(c),
         uapi.GPU_OUTPUTS => pcgpu.setOutputs(c, arg),
+        uapi.NODE_ATTACH => pcnode.attach(c, arg),
+        uapi.NODE_KICK => pcnode.kick(c),
         else => err(.NOTTY),
     };
 }

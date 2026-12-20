@@ -2,7 +2,8 @@
 //! display's driver in a process shares with the kernel (`src/drivers/pcidev_uapi.zig`):
 //! their layout, the counters a consumer takes from, and when a producer
 //! tells; an input device's description (`driver.zig`), and what a
-//! display's attach must say.
+//! display's attach must say; a device node's memory, its names, a
+//! request's data and a driver's result.
 
 const std = @import("std");
 const uapi = @import("pcidev_uapi");
@@ -172,4 +173,108 @@ test "a display's attach: what the kernel takes, and the same device found again
     b = a;
     b.capsets[0].max_version = 1;
     try expect(!uapi.gpuSameDevice(&a, &b));
+}
+
+test "a node's shared memory: a header page, then its slots, each a request and its data, page-aligned" {
+    try expect(@sizeOf(uapi.NodeHeader) <= 4096);
+    try expect(@sizeOf(uapi.NodeRequest) <= uapi.NODE_HEADER);
+    try expectEqual(@as(u64, 4096), uapi.nodeSlot(0));
+    try expectEqual(uapi.nodeSlot(0), uapi.nodeSlot(uapi.NODE_SLOTS)); // the tag's slot modulo the slots
+    try expectEqual(uapi.nodeSlot(0) + uapi.NODE_HEADER, uapi.nodeData(0));
+    try expectEqual(uapi.NODE_SIZE, uapi.nodeSlot(uapi.NODE_SLOTS - 1) + uapi.NODE_SLOT_SIZE);
+    var i: u32 = 0;
+    while (i < uapi.NODE_SLOTS) : (i += 1) try expectEqual(@as(u64, 0), uapi.nodeSlot(i) % 4096);
+    // The counters each on a cache line of their own.
+    const offsets = [_]usize{
+        @offsetOf(uapi.NodeHeader, "sq_head"),
+        @offsetOf(uapi.NodeHeader, "sq_tail"),
+        @offsetOf(uapi.NodeHeader, "cq_head"),
+        @offsetOf(uapi.NodeHeader, "cq_tail"),
+        @offsetOf(uapi.NodeHeader, "sq"),
+        @offsetOf(uapi.NodeHeader, "cq"),
+        @offsetOf(uapi.NodeHeader, "rel_head"),
+        @offsetOf(uapi.NodeHeader, "rel_tail"),
+        @offsetOf(uapi.NodeHeader, "rel_lost"),
+    };
+    for (offsets[0 .. offsets.len - 1], offsets[1..]) |a, b| try expect(b - a >= 64);
+    // No number of it is another's of the device's calls.
+    try expect(uapi.NODE_OFFSET > uapi.GPU_OFFSET + uapi.GPU_SIZE);
+    try expect(uapi.NODE_ATTACH != uapi.GPU_ATTACH and uapi.NODE_KICK != uapi.GPU_OUTPUTS);
+}
+
+fn attachNamed(name: []const u8) uapi.NodeAttach {
+    var a: uapi.NodeAttach = .{ .name = @splat(0) };
+    @memcpy(a.name[0..name.len], name);
+    return a;
+}
+
+test "a node's name: one name in /dev, of letters, digits, _ and -" {
+    var a = attachNamed("edunode");
+    try std.testing.expectEqualStrings("edunode", uapi.nodeName(&a).?);
+    a = attachNamed("nvidia0");
+    try expect(uapi.nodeName(&a) != null);
+    a = attachNamed("render_d-1");
+    try expect(uapi.nodeName(&a) != null);
+    for ([_][]const u8{ "", "a/b", "..", ".hidden", "-x", "Upper", "sp ace", "dri/card0" }) |bad| {
+        a = attachNamed(bad);
+        try expect(uapi.nodeName(&a) == null);
+    }
+    // 31 characters, and a 0 after them; 32 with none is no name.
+    a = attachNamed("");
+    @memset(a.name[0..31], 'a');
+    try expect(uapi.nodeName(&a) != null);
+    a.name = @splat('a');
+    try expect(uapi.nodeName(&a) == null);
+}
+
+test "an ioctl number's direction and size, as Linux's _IOC_DIR and _IOC_SIZE" {
+    // DRM_IOCTL_VERSION: _IOWR('d', 0x00, struct drm_version), 64 bytes.
+    try expectEqual(@as(u32, 3), uapi.iocDir(0xC0406400));
+    try expectEqual(@as(u32, 64), uapi.iocSize(0xC0406400));
+    // DRM_IOCTL_GEM_CLOSE: _IOW('d', 0x09, struct drm_gem_close), 8 bytes.
+    try expectEqual(uapi.NODE_IOC_WRITE, uapi.iocDir(0x40086409));
+    try expectEqual(@as(u32, 8), uapi.iocSize(0x40086409));
+    // TIOCGWINSZ: an old number, no direction, no size.
+    try expectEqual(@as(u32, 0), uapi.iocDir(0x5413));
+    try expectEqual(@as(u32, 0), uapi.iocSize(0x5413));
+    // The largest size there is is less than the data.
+    try expect(uapi.iocSize(0xFFFFFFFF) < uapi.NODE_DATA);
+}
+
+test "a request's data: the argument, then each range at the next multiple of 8, within the data" {
+    var at: [uapi.NODE_RANGES]u64 = undefined;
+    // No ranges: the argument alone.
+    try expectEqual(@as(?u64, 13), uapi.nodeLayout(13, &.{}, &at));
+    const two = [_]uapi.NodeRange{ .{ .address = 0x1000, .len = 5 }, .{ .address = 0x2000, .len = 3 } };
+    try expectEqual(@as(?u64, 27), uapi.nodeLayout(13, &two, &at));
+    try expectEqual(@as(u64, 16), at[0]);
+    try expectEqual(@as(u64, 24), at[1]);
+    // An empty range takes no room.
+    const empty = [_]uapi.NodeRange{ .{ .len = 0 }, .{ .len = 8 } };
+    try expectEqual(@as(?u64, 16), uapi.nodeLayout(8, &empty, &at));
+    try expectEqual(@as(u64, 8), at[0]);
+    try expectEqual(@as(u64, 8), at[1]);
+    // The data full to its last byte, and one byte more.
+    const full = [_]uapi.NodeRange{.{ .len = uapi.NODE_DATA - 8 }};
+    try expectEqual(@as(?u64, uapi.NODE_DATA), uapi.nodeLayout(8, &full, &at));
+    const over = [_]uapi.NodeRange{.{ .len = uapi.NODE_DATA - 7 }};
+    try expect(uapi.nodeLayout(8, &over, &at) == null);
+    // A length that would wrap, too many ranges, an argument too large.
+    const huge = [_]uapi.NodeRange{.{ .len = std.math.maxInt(u64) - 3 }};
+    try expect(uapi.nodeLayout(8, &huge, &at) == null);
+    const many: [uapi.NODE_RANGES + 1]uapi.NodeRange = @splat(.{ .len = 1 });
+    var at_many: [uapi.NODE_RANGES + 1]u64 = undefined;
+    try expect(uapi.nodeLayout(0, &many, &at_many) == null);
+    try expect(uapi.nodeLayout(uapi.NODE_DATA + 1, &.{}, &at) == null);
+}
+
+test "a driver's result: what an int holds and errors there are, the rest EIO's" {
+    try expectEqual(@as(i64, 0), uapi.nodeResult(0));
+    try expectEqual(@as(i64, 2000), uapi.nodeResult(2000));
+    try expectEqual(@as(i64, std.math.maxInt(i32)), uapi.nodeResult(std.math.maxInt(i32)));
+    try expectEqual(@as(i64, -5), uapi.nodeResult(@as(i64, std.math.maxInt(i32)) + 1));
+    try expectEqual(@as(i64, -25), uapi.nodeResult(-25));
+    try expectEqual(@as(i64, -4095), uapi.nodeResult(-4095));
+    try expectEqual(@as(i64, -5), uapi.nodeResult(-4096));
+    try expectEqual(@as(i64, -5), uapi.nodeResult(std.math.minInt(i64)));
 }

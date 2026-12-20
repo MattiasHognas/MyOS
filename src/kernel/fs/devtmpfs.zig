@@ -9,10 +9,12 @@
 //! partition of the block layer's registry, and for one it adds later
 //! (`added`), and the input devices' event devices in `input`
 //! (`inputAdded`), and the PCI devices that can be handed to a process
-//! in `bus/pci` (`pcidev.zig`). Everything in it is root's, with the modes Linux's
-//! devtmpfs gives. Programs change it as any filesystem in memory:
-//! `mknod`, `unlink`, `rename`, `mkdir`, `symlink`, `chmod`, `chown`;
-//! regular files can be made too (not mapped shared: `/dev/shm` is the
+//! in `bus/pci` (`pcidev.zig`), and the nodes drivers that are processes
+//! serve, made when the first driver of each asks (`servedAdded`).
+//! Everything in it is root's, with the modes Linux's devtmpfs gives.
+//! Programs change it as any filesystem in memory: `mknod`, `unlink`,
+//! `rename`, `mkdir`, `symlink`, `chmod`, `chown`; regular files can be
+//! made too (not mapped shared: `/dev/shm` is the
 //! `tmpfs` mounted over its `shm`, not part of it). What the kernel
 //! makes and what a program makes are alike: a node opens the device of
 //! its number, whatever its name (`devices.zig`).
@@ -39,6 +41,7 @@ const devnode = @import("../block/devnode.zig");
 const evdev = @import("../input/evdev.zig");
 const pcidev = @import("../pcidev.zig");
 const pcidev_uapi = @import("../../drivers/pcidev_uapi.zig");
+const pcnode = @import("../pcnode.zig");
 const blockfs = @import("blockfs.zig");
 
 /// The device number `stat` gives everything in it: the one `/dev` has
@@ -120,6 +123,7 @@ fn fill() void {
     for (0..evdev.deviceCount()) |i| devices.addInput(&fs, @intCast(i)) catch {};
     if (@import("../drm/drm.zig").hasRenderNode()) devices.addRender(&fs) catch {};
     for (pcidev.all()) |*s| devices.addPci(&fs, s.nodeName(), pcidev_uapi.minorOf(s.dev.bus, s.dev.dev, s.dev.func)) catch {};
+    pcnode.each(addServedLocked);
     filled = true;
     registry.on_added = added;
     evdev.on_added = inputAdded;
@@ -171,6 +175,28 @@ pub fn renderAdded() void {
     const held = lock.acquire();
     defer lock.release(held);
     devices.addRender(&fs) catch {};
+}
+
+fn addServedLocked(name: []const u8, minor: u32) void {
+    devices.addServed(&fs, name, minor) catch {};
+}
+
+/// The node `/<name>` a driver that is a process has made for its device
+/// (`pcnode.zig`), of minor `minor`: told to every mount's cache of names.
+/// Before the first mount, `fill` makes it then.
+pub fn servedAdded(name: []const u8, minor: u32) void {
+    {
+        const held = lock.acquire();
+        defer lock.release(held);
+        if (!filled) return;
+    }
+    var buf: [40]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "/{s}", .{name}) catch return;
+    const c = others(path);
+    defer c.end();
+    const held = lock.acquire();
+    defer lock.release(held);
+    addServedLocked(name, minor);
 }
 
 /// The places `mount` (the system call) put this filesystem or devpts
