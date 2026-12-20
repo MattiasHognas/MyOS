@@ -2077,6 +2077,49 @@ access control services against DMA from one device into another's
 registers, a reset of the function, and the disk the
 system starts from driven by a process.
 
+### A driver process serves a device node, its ioctls forwarded as CUSE's
+
+Decided 2026-12-20 (`kernel/pcnode.zig`, `drivers/pcidev_uapi.zig`).
+A real GPU's programs (Mesa's NVK, for one) speak to it through
+`ioctl`s of its driver's own, which the kernel does not implement and
+should not: that would put the driver's uAPI back in ring 0. So a
+driver that is a process can serve a node of its own, and the kernel
+forwards what programs ask of it, as Linux's CUSE forwards a character
+device's calls to a program.
+
+- **The node is the kernel's.** The driver names it at its attach
+  (`NODE_ATTACH`), one name in `/dev`, made then, root's 0600, of a
+  major Linux keeps for local use (241). It outlives the driver: the
+  next one must attach under the same name. A program opens it by its
+  permission bits and needs no right of the device's.
+- **`ioctl`s as CUSE has them.** The argument is copied as the `ioctl`
+  number says (`_IOC_SIZE`, `_IOC_DIR`). For pointers inside it, the
+  driver answers with the ranges of the caller's memory it wants
+  (`NODE_RETRY`, CUSE's `FUSE_IOCTL_RETRY`), and is asked again with
+  them; its last answer names the ranges to write back. Every copy is
+  done by the caller's own thread in its own address space, so the
+  driver never reaches the caller's memory, the kernel needs no copy
+  into another process's address space, and what the driver wrote is
+  read once into the kernel's memory and checked before it is used.
+  `open` is asked too (the driver may refuse it), and the last `close`
+  is told, never answered.
+- **When the driver ends**, its calls end with `ENODEV`, and every
+  call of a file opened before it does too, as on a device unplugged
+  in Linux: what the driver kept for the file is gone with it. An
+  `open` waits up to 5 s for the next. A driver that holds a call more
+  than 10 s is killed, and started again by whoever started it.
+
+Chosen over the driver reading and writing the caller's memory with a
+call of its own while a request is out (as Linux's `access_process_vm`:
+simpler for a driver, but it needs a copy across address spaces in the
+kernel, and care with the caller's other threads), and over forwarding
+DRM's driver-specific range on a DRM node now (what a real GPU's Mesa
+driver wants, with GEM's buffers shared between the kernel and the
+driver, which is designed with that driver, not before it). Not done
+yet: `mmap` and `poll` of such a node, and a DRM node whose driver's
+range of requests is forwarded
+([todo](todo.md)).
+
 ### One versioned interface is the only way a driver reaches the kernel
 
 Decided 2026-12-06 (`drivers/driver.zig`, `kernel/driver_impl.zig`):

@@ -301,7 +301,8 @@ pub fn build(b: *std.Build) void {
         "profiles",   "hrtimer",     "pdeathsig",    "uevent",         "seqpacket",
         "posixtimer", "drm_prime",   "utimes",       "pcidev",         "drm_virtio",
         "revoke",     "nl80211",     "packet",       "wifi_join",      "wifi_ap",
-        "drm_virgl",  "login",       "blockdrv",     "clock_watch",
+        "drm_virgl",  "login",       "blockdrv",     "clock_watch",    "nodedrv",
+        "nodeuse",
     }) |name| {
         @setEvalBranchQuota(4000);
         const exe = userProgram(b, "test-" ++ name, "tests/user/" ++ name ++ ".zig", 0x40_0000, user_target, optimize);
@@ -333,7 +334,7 @@ pub fn build(b: *std.Build) void {
         }));
         // A driver that runs as a process: the driver interface, with
         // system calls behind it, and the device's calls.
-        if (comptime std.mem.eql(u8, name, "pcidev") or std.mem.eql(u8, name, "blockdrv")) exe.root_module.addImport("driver_proc", b.createModule(.{
+        if (comptime std.mem.eql(u8, name, "pcidev") or std.mem.eql(u8, name, "blockdrv") or std.mem.startsWith(u8, name, "node")) exe.root_module.addImport("driver_proc", b.createModule(.{
             .root_source_file = b.path("src/drivers/driver_proc.zig"),
             .target = user_target,
             .optimize = optimize,

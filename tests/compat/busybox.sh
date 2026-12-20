@@ -192,8 +192,10 @@ check sh-read "b a" sh -c 'echo "a b" | { read x y; echo $y $x; }'
 
 # Processes, signals, time.
 check sleep "ok" sh -c 'sleep 1 && echo ok'
-check kill "Terminated
-143" sh -c 'sleep 10 & p=$!; kill $p; wait $p; echo $?'
+# Whether ash says "Terminated" for a job taken by `wait` depends on when
+# its SIGCHLD handler reaped it (on Linux as well): only the status is
+# compared.
+check kill "143" sh -c 'exec 2>/dev/null; sleep 10 & p=$!; kill $p; wait $p; echo $?'
 check kill-0 "alive" sh -c 'kill -0 $$ && echo alive'
 check kill-l "TERM" kill -l 15
 check timeout "Terminated

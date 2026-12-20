@@ -33,7 +33,9 @@
 #          behind Intel's IOMMU (`-device intel-iommu,intremap=on`, which
 #          wants `kernel-irqchip=split`), driven by /test/pcidev from ring
 #          3: its interrupt, its DMA, DMA outside its memory stopped by
-#          the IOMMU, the driver killed and the device taken back
+#          the IOMMU, the driver killed and the device taken back; and a
+#          node of its driver's own (/test/nodedrv), whose ioctls the
+#          kernel forwards to it, used by /test/nodeuse
 #   userdriver_amd  the same behind AMD's IOMMU (as `e1000e_amd`)
 #   nvme_proc  a second NVMe controller, with a copy of the test disk,
 #          driven by its own driver process (/test/nvmedrv, behind
@@ -2473,9 +2475,13 @@ run_scenario() {
                 expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] writing 0x'
                 expect_line '^warning\(iommu\): DMA fault: [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] reading 0xf000000: '
             fi
+            # The node its driver serves, made once, and served again by the
+            # next driver after a kill.
+            expect_line '^info\(pcnode\): /dev/edunode: a node of 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7], served by its driver$'
+            expect_line '^info\(pcnode\): /dev/edunode: driver attached again$'
             expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] taken back$'
             expect_line '^MYOS_TEST_PASS$'
-            expect_line '^MYOS_TEST_SUMMARY passed=4 failed=0$'
+            expect_line '^MYOS_TEST_SUMMARY passed=5 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             if grep -q '  skipped: no edu device' "$log"; then fail "the edu device was not offered"; fi
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'

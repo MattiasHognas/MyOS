@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-50, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
 - A login on the console at boot (DESK-45)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -3207,7 +3207,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-49
+Next free id: DESK-51
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3266,16 +3266,21 @@ them, and a graphical terminal runs.
     that is signalled later and sees the framebuffer shown only then,
     reads a commit's out-fence, and gets `EBUSY` for a commit made
     while one waits.
-- [ ] **DESK-17 Devices served by processes**: a process given a device's MMIO
-  and interrupts, its DMA confined by the IOMMU (VT-d first, which QEMU
-  emulates; AMD-Vi), and the ioctls on its device node forwarded to it,
-  so programs still see Linux's uAPI. The way a process drives a device
-  is there ([decisions](decisions.md#a-device-is-handed-to-a-process-through-its-node));
-  this is the device node on top of it, for real GPUs.
-  - *Done when*: a driver for one of QEMU's
-    devices runs as a process under QEMU's VT-d, programs use its
-    device node as before, a write of its DMA outside what it was
-    given is stopped, and killing it leaves the kernel whole.
+- [ ] **DESK-50 A DRM node whose driver's requests a process serves**: a
+  real GPU's Mesa driver (NVK on Nova's uAPI) opens a DRM node (major
+  226, as libdrm checks) and makes DRM's core requests (`VERSION`,
+  `GET_CAP`, `GEM_CLOSE`, PRIME, sync objects) and its driver's own
+  (`DRM_COMMAND_BASE` on). The core stays DRM's in the kernel; the
+  driver's range is forwarded to the GPU's driver process the way a
+  node it serves is ([decisions](decisions.md#a-driver-process-serves-a-device-node-its-ioctls-forwarded-as-cuses)),
+  with GEM handles the kernel gives out for buffers the driver makes,
+  so PRIME and the compositor's imports work on them. With it, `mmap`
+  of a buffer (its pages, or the device's memory the driver says) and
+  `poll` of the node for the driver's events.
+  - *Needs* nothing. *Done when*: a test driver on QEMU's `edu` device
+    serves a DRM render node: libdrm's `drmGetVersion` names it, a
+    buffer it makes is mapped by a program, exported as a `dma-buf`
+    and imported by another program, and its event wakes a `poll`.
 - [ ] **DESK-18 NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
@@ -3291,7 +3296,7 @@ them, and a graphical terminal runs.
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
-  - *Needs* DESK-17, HW-2. *Done when*: on that machine the
+  - *Needs* DESK-50, HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
 - [ ] **DESK-19 GPU memory charged to the process** that made it, and a GPU hang

@@ -29,6 +29,9 @@
 //! - `ioctl(GPU_ATTACH)`, `ioctl(GPU_KICK)`, `ioctl(GPU_OUTPUTS)`: for a
 //!   display, DRM's card on the other side of memory the two share (below,
 //!   "A display");
+//! - `ioctl(NODE_ATTACH)`, `ioctl(NODE_KICK)`: a device node of the
+//!   driver's own, whose `open`s and `ioctl`s the kernel forwards to it
+//!   through memory the two share (below, "A device node");
 //! - `ioctl(BUS_MASTER)`: the device may answer to memory and do DMA;
 //! - `ioctl(CONFIG_READ)`: a word of its configuration space;
 //! - `ioctl(FAULTS)`: the IOMMU's faults for it since it was claimed;
@@ -731,4 +734,217 @@ pub fn gpuAttachValid(a: *const GpuAttach) bool {
         if (c.max_size == 0 or c.max_size > GPU_MAX_CAPSET_SIZE) return false;
     }
     return true;
+}
+
+// A device node whose driver is the process.
+//
+// For a device whose programs speak to it through `ioctl`s the kernel
+// does not implement itself (a GPU's own uAPI), the driver asks for a
+// character device node of its own with `NODE_ATTACH`, whose argument
+// names it (`NodeAttach.name`: `/dev/<name>`). The node is the kernel's
+// from the first attach on, for as long as the kernel runs, major
+// `NODE_MAJOR`, root's 0600; a later attach, by the driver started again,
+// must name it the same (`EINVAL`). The kernel opens and closes it and
+// forwards what programs ask of it, as Linux's CUSE does:
+//
+// - `open` is a request (`NODE_OPEN`) the driver answers: 0, or an error
+//   that the `open` fails with;
+// - `ioctl` is a request (`NODE_IOCTL`): the argument as its number says
+//   (`_IOC_SIZE` bytes, read from the caller if `_IOC_WRITE` is in its
+//   direction, zeroes if not) at the start of the request's data. The
+//   driver answers `NODE_RETRY` with the ranges of the caller's memory it
+//   wants to read too (pointers in the argument), which the kernel reads
+//   into the data after the argument, one after the other, each at a
+//   multiple of 8 (`nodeLayout`), and asks again; or `NODE_DONE` with the
+//   result and, for a result that is no error, the argument to give back
+//   (if `_IOC_READ` is in its direction) at the start of the data and
+//   the ranges of the caller's memory to write, their bytes after it as
+//   above;
+// - the last `close` of a file opened is told in the ring of releases,
+//   by the file's number, never answered.
+//
+// The caller's own thread does every copy: the driver sees only what the
+// argument and the ranges it named hold, and reaches nothing else of the
+// caller's.
+//
+// The attach makes memory the two share, `mmap` at `NODE_OFFSET`
+// (`NODE_SIZE` bytes): a header (`NodeHeader`, the first page) of the
+// rings, and `NODE_SLOTS` slots of `NODE_SLOT_SIZE` bytes, each a
+// request (`NodeRequest`, the first `NODE_HEADER` bytes) and its data.
+// The submission ring holds the tags of the requests the kernel put in
+// their slots, the completion ring the tags of those the driver answered
+// (its answer in the slot); one producer and one consumer each, counters
+// free-running. The events: the kernel tells the driver of requests and
+// releases by ending its `read`; the driver tells the kernel of answers
+// with `NODE_KICK`.
+//
+// A driver that ends: the requests it had end with `ENODEV`, and so does
+// every call on a file opened before it ended, as on a device unplugged
+// in Linux; an `open` waits up to 5 s for the next driver. A driver that
+// holds a request more than 10 s is killed.
+
+/// The nodes' major: another of Linux's for local use.
+pub const NODE_MAJOR: u32 = 241;
+
+/// The `mmap` offset of the shared memory.
+pub const NODE_OFFSET: u64 = 13 << REGION_SHIFT;
+/// Requests the kernel may have at once.
+pub const NODE_SLOTS: u32 = 16;
+/// The bytes of a slot: its request and its data.
+pub const NODE_SLOT_SIZE: u64 = 64 << 10;
+/// The bytes of a slot before its data.
+pub const NODE_HEADER: u64 = 512;
+/// The bytes of a request's data: the argument and the ranges.
+pub const NODE_DATA: u64 = NODE_SLOT_SIZE - NODE_HEADER;
+/// The most ranges of the caller's memory an answer names.
+pub const NODE_RANGES = 16;
+/// The most times a request is asked again (`NODE_RETRY`).
+pub const NODE_ROUNDS = 8;
+/// The entries of the ring of releases.
+pub const NODE_RELEASES: u32 = 256;
+/// The shared memory's size: the header's page and the slots.
+pub const NODE_SIZE: u64 = 4096 + NODE_SLOTS * NODE_SLOT_SIZE;
+
+/// Where the request of slot `i` is in the shared memory.
+pub fn nodeSlot(i: u32) u64 {
+    return 4096 + @as(u64, i % NODE_SLOTS) * NODE_SLOT_SIZE;
+}
+
+/// Where the data of slot `i` is in the shared memory.
+pub fn nodeData(i: u32) u64 {
+    return nodeSlot(i) + NODE_HEADER;
+}
+
+/// The first page of the shared memory. Each counter has a cache line of
+/// its own.
+pub const NodeHeader = extern struct {
+    /// Requests the kernel has put in (the kernel's).
+    sq_head: u32 align(64),
+    /// Requests the driver has taken (the driver's).
+    sq_tail: u32 align(64),
+    /// Answers the driver has put in (the driver's).
+    cq_head: u32 align(64),
+    /// Answers the kernel has taken in (the kernel's).
+    cq_tail: u32 align(64),
+    sq: [NODE_SLOTS]u32 align(64),
+    cq: [NODE_SLOTS]u32 align(64),
+    /// Releases the kernel has put in (the kernel's), and those the
+    /// driver has taken (the driver's).
+    rel_head: u32 align(64),
+    rel_tail: u32 align(64),
+    /// Releases not told because the ring was full (the kernel's).
+    rel_lost: u64 align(64),
+    rel: [NODE_RELEASES]u64 align(64),
+};
+
+comptime {
+    if (@sizeOf(NodeHeader) > 4096) @compileError("the node's header is one page");
+    if (@sizeOf(NodeRequest) > NODE_HEADER) @compileError("a node's request is in its slot's header");
+}
+
+/// A range of the caller's memory: where, and how many bytes.
+pub const NodeRange = extern struct {
+    address: u64 = 0,
+    len: u64 = 0,
+};
+
+/// A request in its slot: what the kernel asks, then what the driver
+/// answers.
+pub const NodeRequest = extern struct {
+    /// The request's tag, as in the rings.
+    tag: u32,
+    op: u32,
+    /// The open file's number, the kernel's, never used twice.
+    file: u64,
+    /// The `ioctl`'s number; the `open`'s flags.
+    cmd: u32,
+    flags: u32,
+    /// The `ioctl`'s argument as the caller gave it.
+    arg: u64,
+    /// The bytes of the data the kernel filled, and how many times the
+    /// request was asked before (`NODE_RETRY`).
+    in_len: u32,
+    round: u32,
+    /// Who asked: the process and its effective user.
+    pid: u32,
+    uid: u32,
+    /// The driver's: `NODE_DONE` or `NODE_RETRY`, the ranges, and the
+    /// result (a negative error number, or what the call returns).
+    answer: u32 = 0,
+    n_ranges: u32 = 0,
+    result: i64 = 0,
+    ranges: [NODE_RANGES]NodeRange = @splat(.{}),
+};
+
+/// What a request asks (`NodeRequest.op`).
+pub const NODE_OPEN: u32 = 1;
+pub const NODE_IOCTL: u32 = 2;
+
+/// How the driver answers (`NodeRequest.answer`).
+pub const NODE_DONE: u32 = 0;
+pub const NODE_RETRY: u32 = 1;
+
+/// `NODE_ATTACH`: the node's name (`/dev/<name>`, ended by a 0 byte), in;
+/// the shared memory's size and `mmap` offset, out.
+pub const NodeAttach = extern struct {
+    name: [32]u8,
+    size: u64 = 0,
+    offset: u64 = 0,
+};
+
+pub const NODE_ATTACH = ioc(R | W, 19, @sizeOf(NodeAttach));
+pub const NODE_KICK = ioc(0, 20, 0);
+
+/// The name a `NodeAttach` gives, if the kernel takes it: 1 to 31 of
+/// `a-z`, `0-9`, `_` and `-`, not beginning with `-`. One name in `/dev`
+/// itself, so no directory of another's is reached.
+pub fn nodeName(a: *const NodeAttach) ?[]const u8 {
+    var len: usize = 0;
+    while (len < a.name.len and a.name[len] != 0) len += 1;
+    if (len == a.name.len) return null;
+    if (len == 0 or a.name[0] == '-') return null;
+    for (a.name[0..len]) |c| switch (c) {
+        'a'...'z', '0'...'9', '_', '-' => {},
+        else => return null,
+    };
+    return a.name[0..len];
+}
+
+/// The direction of an `ioctl` number, as Linux's `_IOC_DIR`
+/// (`NODE_IOC_WRITE`: the caller's argument read; `NODE_IOC_READ`: given
+/// back).
+pub fn iocDir(cmd: u32) u32 {
+    return cmd >> 30;
+}
+
+/// The argument's size an `ioctl` number says, as Linux's `_IOC_SIZE`.
+pub fn iocSize(cmd: u32) u32 {
+    return (cmd >> 16) & 0x3FFF;
+}
+
+pub const NODE_IOC_WRITE: u32 = 1;
+pub const NODE_IOC_READ: u32 = 2;
+
+/// Where each of `ranges` is in a request's data whose argument has
+/// `arg_size` bytes (`at`, as many as `ranges`): the first at the multiple
+/// of 8 after the argument, each other at the multiple of 8 after the one
+/// before. The data's bytes in all; null if they are more than
+/// `NODE_DATA`, or there are more than `NODE_RANGES`.
+pub fn nodeLayout(arg_size: u64, ranges: []const NodeRange, at: []u64) ?u64 {
+    if (ranges.len > NODE_RANGES or at.len < ranges.len or arg_size > NODE_DATA) return null;
+    var end: u64 = arg_size;
+    for (ranges, 0..) |r, i| {
+        const start = (end + 7) & ~@as(u64, 7);
+        if (r.len > NODE_DATA or start > NODE_DATA - r.len) return null;
+        at[i] = start;
+        end = start + r.len;
+    }
+    return end;
+}
+
+/// The result a driver gave, as the call returns it: a result that no
+/// `int` holds, or an error number that is none, is `EIO`'s.
+pub fn nodeResult(result: i64) i64 {
+    if (result >= 0) return if (result <= 0x7FFF_FFFF) result else -5;
+    return if (result >= -4095) result else -5;
 }

@@ -121,6 +121,9 @@ pub const Driver = enum {
     /// A PCI device handed to a process, by its bus, device and function
     /// (`Char.index`): `/dev/bus/pci/<address>` (`pcidev.zig`).
     pcidev,
+    /// A node a driver that is a process made for its device, by the
+    /// device's number (`Char.index`): `/dev/<name>` (`pcnode.zig`).
+    served,
 };
 
 /// The major of the pseudo-terminals' slave ends (`UNIX98_PTY_SLAVE_MAJOR`):
@@ -146,6 +149,11 @@ pub const DRM_MAJOR = 226;
 /// keeps for local use (`devices.txt`, 240-254), so no number of Linux's
 /// means something else here. The minor is the bus, device and function.
 pub const PCIDEV_MAJOR = 240;
+
+/// The major of the nodes drivers that are processes serve (`pcnode.zig`,
+/// `pcidev_uapi.NODE_MAJOR`): another Linux keeps for local use. The
+/// minor is the device's number among those that can be handed out.
+pub const SERVED_MAJOR = 241;
 
 /// A character device the kernel has, with its node in `/dev` as Linux's
 /// devtmpfs makes it: name, number, permission bits, owned by root.
@@ -202,6 +210,7 @@ pub fn charOf(rdev: u32) ?Char {
     }
     if (major(rdev) == DRM_MAJOR) return .{ .driver = .drm, .index = minor(rdev) };
     if (major(rdev) == PCIDEV_MAJOR) return .{ .driver = .pcidev, .index = minor(rdev) };
+    if (major(rdev) == SERVED_MAJOR) return .{ .driver = .served, .index = minor(rdev) };
     for (standard) |s| {
         if (s.rdev() == rdev) return .{ .driver = s.driver };
     }
@@ -266,6 +275,15 @@ pub fn addPci(fs: anytype, name: []const u8, index: u32) !void {
     var buf: [48]u8 = undefined;
     const path = std.fmt.bufPrint(&buf, "/bus/pci/{s}", .{name}) catch return error.Invalid;
     try fs.mkfifoWith(path, Special.node(.{ .type = .char, .rdev = makedev(PCIDEV_MAJOR, index) }).word, 0o600, 0, 0);
+}
+
+/// The node `/<name>` a driver that is a process serves, of minor
+/// `index`, in `fs` as `fill` makes it, root's 0600.
+pub fn addServed(fs: anytype, name: []const u8, index: u32) !void {
+    var buf: [64]u8 = undefined;
+    if (name.len + 1 > buf.len) return error.Invalid;
+    const path = pathOf(&buf, name);
+    try fs.mkfifoWith(path, Special.node(.{ .type = .char, .rdev = makedev(SERVED_MAJOR, index) }).word, 0o600, 0, 0);
 }
 
 /// The node of the event device `index` (`/input/event<index>`), in `fs`

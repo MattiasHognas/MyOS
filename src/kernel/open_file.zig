@@ -116,6 +116,8 @@ pub const OpenFile = struct {
     /// The claim of a PCI device handed to a process, for `pcidev`
     /// (`pcidev.zig`).
     pcidev: *@import("pcidev.zig").Claim = undefined,
+    /// The open file of a node a driver serves, for `served` (`pcnode.zig`).
+    served: *@import("pcnode.zig").File = undefined,
     /// The fences, for a sync file (`sync_file.zig`).
     sync_file: *@import("sync_file.zig").SyncFile = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
@@ -271,6 +273,9 @@ pub const Kind = enum {
     /// `/dev/bus/pci/<address>`: a PCI device claimed by the open file,
     /// readable when an interrupt came (`pcidev.zig`).
     pcidev,
+    /// `/dev/<name>` of a device whose driver is a process: its `open`s
+    /// and `ioctl`s forwarded to the driver (`pcnode.zig`).
+    served,
     /// A sync file: fences of a device's work, readable once all of
     /// them are signalled (`sync_file.zig`).
     sync_file,
@@ -329,6 +334,7 @@ pub fn destroy(of: *OpenFile) void {
         .timerfd => @import("timerfd.zig").destroy(of.timerfd),
         .drm => @import("drm/drm.zig").close(of.drm),
         .pcidev => @import("pcidev.zig").close(of.pcidev),
+        .served => @import("pcnode.zig").close(of.served),
         .sync_file => @import("sync_file.zig").destroy(of.sync_file),
         .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd, .path => {},
     }

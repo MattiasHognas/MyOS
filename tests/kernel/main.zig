@@ -33,6 +33,7 @@ const wifi_cases = @import("wifi_cases.zig");
 const link_cases = @import("link_cases.zig");
 const iommu_cases = @import("iommu_cases.zig");
 const pcblock_cases = @import("pcblock_cases.zig");
+const pcnode_cases = @import("pcnode_cases.zig");
 const nvme_proc_cases = @import("nvme_proc_cases.zig");
 
 const log = std.log.scoped(.tests);
@@ -3085,6 +3086,21 @@ fn processDisk() TestError!void {
         return;
     };
     try expectChecks("disk of a driver process", failed);
+    try check(root.drivers.iommu.domainsInUse() == domains_before);
+}
+
+/// The `userdriver` scenarios' too: a node whose `ioctl`s the kernel
+/// forwards to the edu device's driver process (`pcnode_cases.zig`).
+/// Skipped where there is no such device.
+fn processNode() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const domains_before = root.drivers.iommu.domainsInUse();
+    const failed = pcnode_cases.run() orelse {
+        root.print("  skipped: no edu device behind an IOMMU\n", .{});
+        return;
+    };
+    try expectChecks("node of a driver process", failed);
     try check(root.drivers.iommu.domainsInUse() == domains_before);
 }
 
@@ -6889,6 +6905,7 @@ fn runCases() noreturn {
         .{ .name = "driver processes: the edu device driven from ring 3, its interrupt, DMA, IOMMU faults, a killed driver (ring 3)", .func = userDriver },
         .{ .name = "driver processes: pages mapped for a request and unmapped, out of the edu device's reach at once, held while mapped; the time it takes", .func = iommuZeroCopy },
         .{ .name = "driver processes: a disk whose driver is a process (ring 3): read and written through its rings and the IOMMU, stray DMA stopped, another geometry and bad tags refused, a killed driver's requests ended once by the next, 256 in flight, a stuck driver killed, no driver: NoDevice", .func = processDisk },
+        .{ .name = "driver processes: a device node the driver serves (ring 3): its opens and ioctls forwarded, pointers in an argument read and written for it, its DMA outside its memory stopped, a killed driver's call ENODEV and the node served by the next", .func = processNode },
         .{ .name = "NVMe driver process: writes read back: sizes past a request's largest, page offsets, FUA, the ends of the disk and partitions, flush, completions by interrupt", .func = onProcessDisk(nvmeWrites) },
         .{ .name = "NVMe driver process: several threads at once, own blocks, own patterns, several commands in flight", .func = onProcessDisk(nvmeParallel) },
         .{ .name = "NVMe driver process: a status that allows it is sent again; Do Not Retry, or too many tries, is one error", .func = onProcessDisk(nvmeStatusRetry) },
