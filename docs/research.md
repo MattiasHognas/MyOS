@@ -879,7 +879,9 @@ target for real hardware (none is built): the kernel gives a driver process a
 device's MMIO and interrupts, confines its DMA with the IOMMU (VT-d or
 AMD-Vi; QEMU emulates both), and forwards the device node's ioctls to it,
 so Mesa still sees Linux's DRM uAPI (Linux's CUSE is the nearest thing).
-The first GPU family: NVIDIA's, since Turing.
+The first GPU family: NVIDIA's, since Turing; how large its driver
+would be, against the AMD GPU of the same machine, is
+[below](#a-real-gpu-nvidias-over-its-firmware-or-amds).
 
 ### Explicit synchronization (`linux-drm-syncobj-v1`)
 
@@ -1293,6 +1295,232 @@ virtual radio pair under it, against which Debian's `wpa_supplicant`
 runs unmodified. What is still to do is the card's driver as a process,
 with me at the machine.
 
+## A real GPU: NVIDIA's over its firmware, or AMD's
+
+Read before writing a driver for a real GPU. The test machine has two:
+an NVIDIA GeForce RTX 5070 Ti (GB203, Blackwell, `10de:2c05`) in the
+slot, and the Radeon 610M built into its Ryzen (Granite Ridge,
+`1002:13c0`; RDNA2: GC 10.3.6, SDMA 5.2.6, PSP and SMU 13.0.5, DCN
+3.1.5, VCN 3.1.2, as Linux's IP discovery reports them), which drives
+the motherboard's outputs. Sources: Linux's tree (nova-core, nova-drm,
+nouveau, amdgpu, xe, i915), Mesa's (NVK, RADV), linux-firmware, NVIDIA's
+open kernel module and the Haiku port of it; lines counted with `wc -l`
+on Linux's master of December 2026 (7.4-rc8) and Mesa's main (27.0
+in development).
+
+### Where Nova is
+
+*Claims:* Nova is two drivers. nova-core binds the PCI device, boots the
+GSP and gives other drivers an interface to it; nova-drm is to be the
+DRM driver above it. nova-core knows every chip from Turing to Blackwell
+(TU10x, GA10x, GH100, AD10x, GB10x, GB20x with GB203 among them) and
+boots GSP-RM on each: on Turing to Ada through SEC2's Booter and the
+VBIOS's FWSEC, on Hopper and Blackwell through the FSP (below). It has
+the GSP's command queue and RPCs, the interrupt tree, the framebuffer's
+sizes, the MMU's page tables (version 2 and version 3), BAR1 mappings
+and a test of them run at probe. It has no channels, no graphics or copy
+engine, no display: the task list in its documentation still has FIFO,
+GR and CE open. nova-core is 19,223 lines of Rust; nova-drm is 327 and
+offers an information ioctl, GEM objects and their sizes, under a uAPI
+its header calls "not a stable uAPI ... only for testing". A boot option
+queued for 7.5 lets nouveau leave GSP-capable cards to Nova, for
+comparing the two. NVIDIA's people say Nova is meant to become what
+NVIDIA's own driver stands on. The Blackwell series was tested on a GB202
+(RTX PRO 6000) and a Turing card.
+
+*For MyOS:* **watch**. Nova is a reference for the boot, not something
+NVK runs on: Mesa has no backend for it, and no stable uAPI exists to
+write one against. It is GPL-2.0, so it is read for how the hardware is
+driven, not translated.
+
+### Where NVK and nouveau are
+
+*Claims:* NVK is a conformant Vulkan 1.4 driver from Kepler to Ada and
+on consumer Blackwell (since Mesa 25.2), with OpenGL 4.6 through Zink;
+for Turing and later Zink on NVK is Mesa's only OpenGL. It runs on
+nouveau, Linux's C driver, which drives Blackwell GB20x through GSP-RM
+570.144, the display included (since the 570 series merged in 2025;
+HDMI and vblank fixes for GB20x in 7.3). NVK's kernel interface is a
+backend of its own (`nvkmd`), with one implementation, nouveau's, which
+uses about fifteen ioctls: `GETPARAM` (seven parameters), `CHANNEL_ALLOC`
+and `_FREE`, `GEM_NEW`, `GEM_INFO`, `GEM_CPU_PREP`, `VM_INIT`, `VM_BIND`
+(map, unmap, sparse, asynchronous), `EXEC`, `GET_ZCULL_INFO`, syncobjs
+and timeline syncobjs, and `NVIF` for three things only: the device
+object, its information, and the list of classes. The winsys and the
+backend are 2,642 lines. Mesa has a drm-shim for nouveau, so NVK's
+compiler and setup run with no kernel driver behind them.
+
+*For MyOS:* **adopt**: NVIDIA's is the first real GPU, and its driver offers
+nouveau's uAPI, this subset of it, so Debian's Mesa runs unchanged.
+nouveau is MIT-licensed, as MyOS is.
+
+### What the GSP does and what stays with the host
+
+*Claims:* GSP-RM is NVIDIA's resource manager running on a RISC-V core
+on the card: one image per family (`gsp-570.144.bin`, 63.6 MB, the same
+file for Ampere to Blackwell), loaded from system memory through a
+three-level page table of its pages. The host talks to it through two
+rings in shared memory (commands and status) carrying RPCs: allocate an
+object of a class, free it, a control call on it, and events back. On
+Hopper and Blackwell the boot is shorter than on Turing to Ada: no SEC2,
+no Booter, no FWSEC, no VBIOS parsing. The host waits for the FSP (the
+card's root of trust, booting from ROM) to finish its secure boot, sends
+it one Chain of Trust message over the FSP's message queue (an MCTP and
+an NVDM header, then the FMC image's address, its SHA-384 hash, RSA-3K
+key and signature, the FRTS region and the GSP's boot arguments), and
+waits for the FMC (`fmc-570.144.bin`) to load GSP-RM and release its
+lockdown; nova-core's FSP path is about 1,300 lines. Through the GSP
+come: power, clocks and reclocking, the engines' secure parts, the
+graphics context's golden image, channel allocation and scheduling.
+What the host keeps: the VRAM allocator, the GPU's page tables (mirrored
+for BAR2 to the GSP), BAR1, the interrupt tree (GIN: 16 leaves of 32 on
+Hopper and later, MSI-X by subtree), doorbells, the push buffers, and
+the display's methods: nouveau writes the core and window channels'
+methods itself, and asks GSP-RM (`NV0073` controls) to assign SORs,
+train DisplayPort links, read EDIDs and set up HDMI. nouveau's GSP code
+is 16,717 lines (r535's common part 10,179, the 570 differences 3,431),
+its FSP 439, its GSP-era display glue 1,769, the generic display engine
+11,468 and the KMS side 13,082, every generation counted.
+
+The FSP also offers Product Reconfiguration Control: settings ("knobs")
+with a value for this boot and a persistent one kept in the card's
+InfoROM. nova-core reads one (the vGPU mode).
+
+*For MyOS:* the GSP takes most of what made Nouveau large; what is left
+is a protocol with the firmware, memory management and the display's
+channel. The persistent knobs are a path that writes memory outliving a
+reset: the driver never sends a PRC write, and its host test shows it.
+
+### Firmware: versions and churn
+
+*Claims:* linux-firmware carries GSP-RM 535.113.01 and 570.144 only;
+GB20x has 570.144 only (`nvidia/gb202/gsp/`, with `gb203` a link to it:
+bootloader, FMC, and the GSP image shared with GA102). The RPC
+structures and their meanings change from one release to the next, and
+nouveau and nova-core each support one pinned version; NVIDIA's own
+driver is at 621.73 while both still use 570.144. nova-core asks for
+files in a new TLV container (`gsp.tlv`, `fmc.tlv`; magic `NVFW`, then
+four-letter tags) that are not in linux-firmware yet. The licence is
+NVIDIA's redistributable one.
+
+*For MyOS:* one pinned version, 570.144, its structures written once in
+Zig with their sizes and offsets checked at compile time against
+nouveau's headers. A move to a later version is a port of what changed,
+done only when a fix needs it.
+
+### How large a driver of MyOS's own for the GB203 would be
+
+*For MyOS (an estimate, not a count):* GB20x only, 570.144 only, one
+process under the IOMMU, nouveau's uAPI subset to NVK, display through
+MyOS's own KMS objects already in the kernel:
+
+| Part | Lines of Zig |
+|---|---|
+| PCI, BARs, chip identity, waiting for the firmware's boot, framebuffer sizes | ~1,000 |
+| Firmware files, FSP's queue, the Chain of Trust, FMC and GSP-RM boot, LibOS and log buffers | 2,000–3,000 |
+| The GSP's rings, RPCs, objects and controls, events | 2,000–3,000 |
+| The firmware's structures for 570.144 | 2,000–4,000 |
+| VRAM allocator, MMU v3 page tables, BAR1 and BAR2, TLB invalidation | 3,000–4,000 |
+| Interrupt tree, MSI-X, doorbells | ~1,000 |
+| Channels, graphics and copy contexts, semaphores and fences | 2,000–3,000 |
+| nouveau's uAPI for NVK, syncobjs | 2,000–3,000 |
+| Display: core and window channels, heads, SOR and DP through GSP-RM, EDID, hot plug | 5,000–8,000 |
+| **Total** | **20,000–30,000** |
+
+That is the order of the Wi-Fi card's driver. What a host test can cover
+without the card: the firmware files (ELF, TLV, the page table of the
+image), the FSP's message framing, the GSP's rings against a fake GSP in
+memory, the structures' layout, page table encodings, the interrupt
+tree's decoding, the display's method streams, the uAPI against a
+device that answers in memory, and that no path sends a persistent
+write. What only the card shows: the boot itself, its timeouts (5 s for
+the FSP on GB20x, 30 s for the firmware's boot on one Blackwell part),
+and every answer of GSP-RM. QEMU has no NVIDIA device; the card is given
+to a guest with VFIO while the 610M holds the host's screen. The risks:
+the FSP path is the newest and least run of nova-core's (its series
+went to twelve versions before it was taken); a GSP-RM that crashes
+needs a reset of the card; and NVK on Blackwell is newer than on Ada.
+
+### Haiku: NVIDIA's open kernel module ported
+
+*Claims:* X512's driver for Haiku ports NVIDIA's open kernel module
+(NVRM: its RM in C, which talks to the same GSP-RM; the repository is
+about 110 MB of C, much of it generated headers) and runs NVK and Zink
+on it; versions 0.0.1 and 0.0.2 in 2026, with GSP firmware for Turing
+and Ampere only, no RTX 40 or 50, outside Haiku's tree.
+
+*For MyOS:* **not for us**: it is the opposite of thin, and it does not
+yet run on the card I have. NVIDIA's open module (MIT and GPL) is a
+reference for the RM's classes and controls, next to nouveau.
+
+### The other way: the Radeon 610M (RDNA2) and amdgpu
+
+*Claims:* amdgpu drives RDNA2 with no general firmware layer like the
+GSP: the host programs each IP block itself, and firmware sits inside
+the blocks. For this APU: the PSP (13.0.5) is the security processor
+that loads every other microcode (`psp_13_0_5_toc.bin`, `_ta.bin`), so
+the driver loads the graphics engine's (`gc_10_3_6_ce`, `pfp`, `me`,
+`mec`, `mec2`, `rlc`), SDMA's (`sdma_5_2_6`) and the display
+microcontroller's (`dcn_3_1_5_dmcub`, which does panel self-refresh,
+backlight, locks and USB4 tunnelling) through the PSP's ring. The SMU's
+firmware comes with the machine's BIOS on an APU; the driver talks to it
+by mailbox (`smu_v13_0_5_ppt.c`, 1,154 lines). The parts that drive this
+chip: `gfx_v10_0.c` 10,245 lines (every RDNA1 and RDNA2 part),
+`amdgpu_psp.c` 5,610, `amdgpu_vm.c` with `_vm_pt.c` 4,339,
+`amdgpu_device.c` 6,970, `amdgpu_discovery.c` 4,171, `sdma_v5_2.c`
+2,008, `gmc_v10_0.c` 1,128; the whole `amdgpu/` directory is 399,548
+lines. The display (DC) is 710,061 lines for every generation, its
+DCN 3.1 to 3.1.5 parts and DML about 90,000 of them; DC trains links,
+computes bandwidth and watermarks and programs each pipe stage itself.
+amdgpu is MIT-licensed. Documentation: register headers (MIT, generated,
+5.2 million lines), the RDNA2 instruction set; no manual for the PSP,
+the SMU or the display beyond the code. RADV and radeonsi are mature,
+and amdgpu's uAPI as RADV uses it is about a dozen ioctls of its own
+(more through libdrm_amdgpu) with over forty `AMDGPU_INFO` queries.
+QEMU has no AMD GPU either, and an APU's GPU given to a guest with VFIO
+is known to be harder than a card in a slot (no reset of its own, the
+VBIOS from an ACPI table; *unverified*, from memory).
+
+*For MyOS (an estimate, not a count):* a driver for this one APU: PCI and
+IP discovery, the PSP's bootstrap and loading, the SMU's mailbox, the
+memory hubs, GART and page tables, the interrupt ring, the graphics
+engine (RLC, the gfx ring, compute queues with their descriptors, the
+golden registers), SDMA, fences, contexts and amdgpu's uAPI: 20,000 to
+30,000 lines of Zig without the display. The display on DCN 3.1.5 with
+DisplayPort and HDMI, no DSC, no self-refresh and no variable refresh,
+would be 15,000 to 30,000 more. Without it the firmware's framebuffer is
+the screen (MyOS's simpledrm already shows it), in the APU's own memory
+and so in reach of its copy engine, but at the mode the firmware chose.
+On its side: the documentation is no better than NVIDIA's in practice,
+but no firmware ABI churns under the driver (newer microcode files load
+into the same code), and the card is always in the machine. Against
+it: about as large without a display and much larger with one, a GPU of
+two compute units, and a harder path into QEMU.
+
+### Intel, briefly
+
+*Claims:* Intel publishes programmer's reference manuals for its GPUs,
+the most complete documentation of the three. Its current driver, xe,
+is 152,225 lines, and the display code shared with i915 208,381; xe
+needs the GuC firmware for scheduling, as NVIDIA's needs the GSP. There
+is no Intel GPU in the test machine: one would be an Arc card in place
+of the NVIDIA one (the machine's only full-length slot).
+
+*For MyOS:* **not for us** for now: a card swap for documentation, with
+a display code larger than NVIDIA's path.
+
+### What this comes to
+
+*For MyOS:* the choice is mine to make, and the roadmap's NVIDIA task
+waits on it. Without a display, both drivers are of the same size, about
+20,000 to 30,000 lines. The display tips it: under GSP-RM NVIDIA's
+display is method streams plus firmware calls, while AMD's is DC's work
+done by MyOS itself. NVIDIA's costs are one pinned firmware, a boot
+path younger than the rest of Nova, and the need to show that no
+persistent knob is written. AMD's are DC, the weaker GPU and the harder
+way into a guest. Nova is not an alternative in either case: NVK does
+not run on it.
+
 ## Not looked at
 
 - EuroSys 2026: the list of accepted papers could not be loaded.
@@ -1337,6 +1565,16 @@ Wi-Fi:
 - hostapd's test vectors ([w1.fi](https://w1.fi/cgit/hostap/): `wlantest/test_vectors.c`, `src/crypto/crypto_module_tests.c`, `src/common/common_module_tests.c`) and its `src/common/sae.c`, `ccmp.c`, `gcmp.c` for the details of SAE's and the ciphers' encodings
 - IEEE Std 802.11-2020: clauses 9 (frames), 12.4 (SAE), 12.5 (CCMP, GCMP), 12.7 (keys and the handshakes), Annex J (test vectors), as quoted by the sources above; RFC 3394 (AES key wrap)
 - FreeBSD's LinuxKPI 802.11 support, from memory (*unverified*)
+
+A real GPU:
+
+- Linux's tree: [nova-core](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/gpu/nova-core) (`gpu.rs`, `fsp.rs`, `gsp/`, `mm/`, `irq/`, `firmware.rs`, `gsp/hal.rs`), [nova-drm](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/gpu/drm/nova) and [nova_drm.h](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/drm/nova_drm.h), nova-core's documentation ([FSP and secure boot](https://docs.kernel.org/gpu/nova/core/fsp.html), [task list](https://docs.kernel.org/gpu/nova/core/todo.html), `interrupts.rst`, `tlv.rst`), [nouveau](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/gpu/drm/nouveau) (`nvkm/subdev/gsp/rm/`, `nvkm/subdev/fsp/`, `nvkm/engine/device/base.c`, `dispnv50/`) and [nouveau_drm.h](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/uapi/drm/nouveau_drm.h), [amdgpu](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/gpu/drm/amd) (`amdgpu/`, `display/`, `pm/swsmu/smu13/`), [xe](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/gpu/drm/xe), [i915](https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/gpu/drm/i915)
+- The Hopper and Blackwell series for nova-core: [v9 on LWN](https://lwn.net/Articles/1064784/), [v12](https://patchew.org/linux/20260602032111.224790-1-jhubbard@nvidia.com/); nouveau's GB20x support: [the patch](https://lists.freedesktop.org/archives/nouveau/2025-May/047485.html)
+- Mesa's tree: [NVK](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/nouveau) (`vulkan/nvkmd/`, `winsys/`, `drm-shim/`), [RADV](https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/amd/vulkan); [NVK's documentation](https://docs.mesa3d.org/drivers/nvk.html), [Mesa 25.2 and Blackwell](https://collabora.com/news-and-blog/news-and-events/mesa-25.2-brings-new-hardware-support-for-nouveau-users.html)
+- [linux-firmware](https://gitlab.com/kernel-firmware/linux-firmware) (`WHENCE`, `nvidia/`, `amdgpu/`)
+- [NVIDIA's open kernel module](https://github.com/NVIDIA/open-gpu-kernel-modules), [Haiku's port of it](https://github.com/X547/nvidia-haiku), [its thread](https://discuss.haiku-os.org/t/haiku-nvidia-porting-nvidia-driver-for-turing-gpus/16520)
+- Phoronix on Nova in 7.4 and 7.5 and at LPC 2026, from search results (the pages refused to load)
+- The test machine's `lspci -nnk`, its amdgpu IP discovery in sysfs and its kernel log
 
 Drivers as processes:
 
