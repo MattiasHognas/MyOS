@@ -581,7 +581,7 @@ The words:
 | `net none` | no network (also what `use` gave) |
 | `net connect TARGET...`, `net listen TARGET...` | connect to, or bind and listen at, `any`, `ADDR[/BITS][:PORT[-PORT]]` or `:PORT[-PORT]` |
 | `names PREFIX...` | the abstract socket names it may bind and reach |
-| `limit files N`, `limit memory N[K\|M\|G]`, `limit processes N` | ceilings on open files, memory and the processes it starts |
+| `limit files N`, `limit memory N[K\|M\|G]`, `limit processes N`, `limit gpu N[K\|M\|G]` | ceilings on open files, memory, the processes it starts and the GPU's memory its buffers hold |
 
 A path is absolute and plain (no `.`, `..` or `//`), or `~` and one
 below it: the home of the user who runs the program, from
@@ -2971,6 +2971,60 @@ read them.
 - **Not there yet**, compared to Linux: sync objects, blobs shared
   across devices (`CROSS_DEVICE`, resource UUIDs), and a 2D-only
   `RESOURCE_CREATE` on a device without a 3D side.
+
+### The GPU's memory charged to its maker, and a hung context reset alone
+
+Decided 2026-12-20 (`kernel/drm/gpu_account.zig`, `kernel/gpu_watch.zig`,
+`kernel/pcgpu.zig`, `kernel/drm/drm.zig`). Linux has neither for
+virtio-gpu: its buffers are limited by memory alone (the `dmem` cgroup
+is for drivers with memory of their own), and its fences wait for ever.
+
+- **Every buffer is charged to the process that made it**, by its
+  size: dumb buffers, 3D resources, and blobs of the guest's memory or
+  the host's alike. The charge lasts as long as the buffer, also when
+  the buffer lives on in another process through a `dma-buf` after its
+  maker has ended (a compositor holding a client's frame); a buffer
+  taken in through a `dma-buf` is not charged again. Accounts go by
+  process ID, which is never given twice.
+- **A process may hold half of the machine's memory in buffers**, as
+  `tmpfs` takes by default, and less where its profile says
+  `limit gpu N[K|M|G]` (the smaller of the two; inherited, and only
+  ever narrowed, as the other limits). Its mapped blobs of the host's
+  may hold half of the device's host-visible region, which is the
+  device's own scarce memory (the VRAM of a real GPU). Past either the
+  call is `ENOMEM`, as a GEM allocation Linux cannot make, before the
+  host makes anything; a region full for everyone stays `ENOSPC`.
+  Chosen over counting buffers into `RLIMIT_DATA`, which Linux never
+  does: a program's heap and its GPU memory would then compete, and a
+  charge outliving its process does not fit a count of its pages.
+- **A context whose stream goes unanswered for 10 s is reset**, the
+  time Linux gives amdgpu's graphics rings (`lockup_timeout`). A
+  stream is waited for from when it was sent, or from when the device
+  answered the stream of its context before it (the host runs a
+  context's streams in order). Of several contexts past the time, the
+  one waited for longest is blamed, and every other's streams get
+  their whole time again, as a hung context may have held them up.
+  The kernel's thread watches while streams are out and sleeps
+  otherwise.
+- **The reset is the context's alone**: its streams are given up on,
+  their fences signalled with `ETIME` (amdgpu's error for a guilty
+  job, `SYNC_IOC_FILE_INFO` shows it), the context destroyed on the
+  host, and the file's 3D calls `ECANCELED` until it is closed (as
+  amdgpu's guilty context, and as after a driver that ended). Other
+  programs draw on. Chosen over a reset of the whole device for any
+  hang, which would cost every program its context.
+- **What the device was given stays the device's** until it answers
+  it: virtio-gpu cannot take a stream back, so a given-up stream's
+  slot and its pages in the pool are freed only then. If such streams
+  come to hold a quarter of the slots or of the pool, the driver is
+  started again, which resets the whole device and ends them.
+- **A hang is made by the driver for the tests.** A device cannot be
+  made to hang one context on purpose (llvmpipe stops every loop, and
+  a host context busy for hours could stop QEMU), so in the test
+  kernel alone the streams of a context made by a thread named
+  `virgl-hang` are kept from the device by the driver
+  (`GPU_FLAG_HOLD`) until the context is destroyed. No other kernel
+  has the switch.
 
 ### A desktop session is started from Debian's side
 

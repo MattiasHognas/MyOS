@@ -24,6 +24,9 @@
 //!   interpreter's.
 //! - A profile changed and loaded again: a program running keeps the old
 //!   one, one started after gets the new.
+//! - A profile's `limit gpu`: its program is refused a dumb buffer past
+//!   it (`ENOMEM`) and given one within it, and the test itself, with no
+//!   profile, is given the larger buffer after. Skipped without a card.
 //! - Only user 0 loads a table (`EPERM`); a table that is not one is
 //!   refused whole (`EINVAL`) and the one loaded stays; the loader
 //!   (`/usr/lib/myos/profiles`) leaves out a wrong file, says so (status
@@ -46,6 +49,7 @@ comptime {
 const abi = lib.abi;
 const Sys = lib.Sys;
 const table = @import("profile_table");
+const drm_uapi = @import("drm_uapi");
 
 const SYS_PROFILES: u64 = 1031;
 const LOOPBACK = [4]u8{ 127, 0, 0, 1 };
@@ -355,7 +359,7 @@ pub fn main() noreturn {
             .{ "person", asPerson },        .{ "unconfined", unconfined }, .{ "net-files", netFiles },
             .{ "no-net", noNet },           .{ "hold-old", holdOld },      .{ "hold-new", holdNew },
             .{ "good", good },              .{ "free", free },             .{ "exec", execRest },
-            .{ "ready-setup", readySetup }, .{ "ready-done", readyDone },
+            .{ "ready-setup", readySetup }, .{ "ready-done", readyDone },  .{ "gpu-limited", gpuLimited },
         };
         inline for (modes) |m| if (std.mem.eql(u8, mode, m[0])) m[1]();
         if (std.mem.eql(u8, mode, "keys-refused")) keys(true);
@@ -369,6 +373,7 @@ pub fn main() noreturn {
     keysSentOut();
     scripts();
     reloaded();
+    gpuLimit();
     whoLoads();
     tearDown();
     lib.exit(0);
@@ -394,7 +399,7 @@ fn setUp() void {
     expect(lib.syscall(Sys.chmod, @intFromPtr("/usr/lib/myos/boot"), 0o777, 0) == 0, 4);
     expect(mkdir("/tmp/prof", 0o755, 0) == 0 and mkdir("/tmp/prof-out", 0o777, 0) == 0, 5);
     const self = lib.argv()[0];
-    for ([_][*:0]const u8{ "/tmp/prof/net", "/tmp/prof/keys", "/tmp/prof/interp", "/tmp/prof/hold", "/tmp/prof/good", "/tmp/prof/bad" }) |to| copy(self, to, 6);
+    for ([_][*:0]const u8{ "/tmp/prof/net", "/tmp/prof/keys", "/tmp/prof/interp", "/tmp/prof/hold", "/tmp/prof/good", "/tmp/prof/bad", "/tmp/prof/gpu" }) |to| copy(self, to, 6);
     writeFile("/tmp/prof/script-own", "#!/tmp/prof/interp\n", 0o755, 7);
     writeFile("/tmp/prof/script-other", "#!/tmp/prof/interp\n", 0o755, 7);
 }
@@ -405,7 +410,7 @@ fn tearDown() void {
     if (torn) return;
     torn = true;
     loadEmpty();
-    for ([_][*:0]const u8{ "/tmp/prof/net", "/tmp/prof/keys", "/tmp/prof/interp", "/tmp/prof/hold", "/tmp/prof/good", "/tmp/prof/bad", "/tmp/prof/script-own", "/tmp/prof/script-other", "/tmp/prof-out/made", "/tmp/prof-alice" }) |p| _ = lib.syscall(Sys.unlink, @intFromPtr(p), 0, 0);
+    for ([_][*:0]const u8{ "/tmp/prof/net", "/tmp/prof/keys", "/tmp/prof/interp", "/tmp/prof/hold", "/tmp/prof/good", "/tmp/prof/bad", "/tmp/prof/gpu", "/tmp/prof/script-own", "/tmp/prof/script-other", "/tmp/prof-out/made", "/tmp/prof-alice" }) |p| _ = lib.syscall(Sys.unlink, @intFromPtr(p), 0, 0);
     _ = lib.syscall(Sys.rmdir, @intFromPtr("/tmp/prof"), 0, 0);
     _ = lib.syscall(Sys.rmdir, @intFromPtr("/tmp/prof-out"), 0, 0);
     umount("/home");
@@ -503,6 +508,51 @@ fn reloaded() void {
     expect(wait(pid) == 0, 78);
     for ([_]i32{ ready[0], ready[1], go[0], go[1] }) |fd| _ = lib.close(@intCast(fd));
     expect(runAs(0, "/tmp/prof/hold", &.{"hold-new"}) == 0, 79);
+}
+
+/// A dumb buffer of `width` by `height` pixels on the card `fd`: 0, or
+/// the error.
+fn dumb(fd: u64, width: u32, height: u32) u64 {
+    var c: drm_uapi.CreateDumb = .{ .width = width, .height = height, .bpp = 32 };
+    const r = lib.syscall(Sys.ioctl, fd, drm_uapi.IOCTL.MODE_CREATE_DUMB, @intFromPtr(&c));
+    return if (lib.isError(r)) r else 0;
+}
+
+fn openCard() u64 {
+    return openFlags("/dev/dri/card0", abi.O.RDWR);
+}
+
+fn gpuLimit() void {
+    const fd = openCard();
+    if (lib.isError(fd)) {
+        lib.print("  skipped: no card for the GPU's limit\n", .{});
+        return;
+    }
+    _ = lib.close(fd);
+    var w = table.Writer.init(&table_buf);
+    w.program("/tmp/prof/gpu", &.{"/dev"}, &.{}, &.{}, &.{}, .{ .gpu = 1 << 20 }) catch lib.exit(190);
+    expect(load(w.bytes()) == 1, 85);
+    expect(runAs(0, "/tmp/prof/gpu", &.{"gpu-limited"}) == 0, 86);
+    // Its limit is its own: the test, with no profile, is given the
+    // buffer it was refused.
+    const mine = openCard();
+    expect(!lib.isError(mine), 87);
+    expect(dumb(mine, 512, 1024) == 0, 88);
+    _ = lib.close(mine);
+    loadEmpty();
+}
+
+/// Under a profile of `limit gpu 1M`.
+fn gpuLimited() noreturn {
+    const fd = openCard();
+    expect(!lib.isError(fd), 1);
+    // 2 MiB: past it, refused; 256 KiB twice: within it.
+    expect(dumb(fd, 512, 1024) == lib.err(.NOMEM), 2);
+    expect(dumb(fd, 256, 256) == 0, 3);
+    expect(dumb(fd, 256, 256) == 0, 4);
+    // 512 KiB held: another 768 KiB is past it.
+    expect(dumb(fd, 256, 768) == lib.err(.NOMEM), 5);
+    lib.exit(0);
 }
 
 fn whoLoads() void {

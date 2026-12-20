@@ -1386,6 +1386,29 @@ times and take the `MYOS_DRM_COMMIT_US` lines; `MYOS_VENUS_REQUIRED=1
 scripts/test-qemu.sh desktop_virgl` for glmark2's score and vkcube's
 time.
 
+GPU memory charged to the process that made it, and the streams
+watched for a context that hangs
+([decisions](decisions.md#the-gpus-memory-charged-to-its-maker-and-a-hung-context-reset-alone)),
+cost a frame no wake-up and no scan: a stream sent and answered each
+write one time, the kernel's thread looks at the streams once a
+`hangNs` while they come and go, and a DRM call reads a count of resets
+with no lock. `desktop_virgl` as above (test kernel, KVM, two CPUs, the
+host's GPU), seven runs each, the two kernels in turn (the first of
+each pair alternating in the last two), medians with the range. The
+host was busy with other work (load average 9 to 18) and the spread is
+larger than the difference:
+
+| | glmark2 score | `build` fps | `texture` fps | vkcube, 600 frames |
+| --- | --- | --- | --- | --- |
+| Before | 2534 (2107 to 2657) | 2830 (2125 to 2919) | 2255 (1905 to 2397) | 218 ms (197 to 260) |
+| Charged and watched | 2306 (1567 to 2458) | 2569 (970 to 2938) | 1992 (1648 to 2206) | 240 ms (197 to 259) |
+
+The same kernel with the watch turned off (its thread never looking)
+ran no closer: 2407 (2059 to 2586) against 2621 (1622 to 2682) before,
+three runs each. Waking the thread at every stream sent with none
+out (once a frame) and taking the resources' lock at every DRM call
+cost more than the spread: 1044 to 1666 against 1696 to 2534.
+
 ### The clock where the TSC is not invariant
 
 Where the CPU does not say its TSC is invariant, the TSC is the clock

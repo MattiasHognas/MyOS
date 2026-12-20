@@ -2880,6 +2880,8 @@ run_scenario() {
             expect_line '^render-without-group=[12]$'
             expect_line '^useradd=0$'
             expect_line '^chpasswd=0$'
+            expect_line '^glmark2-profile=0$'
+            expect_line '^profiles: 1 programs loaded$'
             expect_line '^profiles=0$'
             expect_line '^seatd=0$'
             # sway as a person logged in on the console, in groups video

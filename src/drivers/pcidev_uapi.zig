@@ -698,6 +698,11 @@ pub const GPU_OP_LAST: u32 = 16;
 pub const GPU_FLAG_DETACH: u32 = 1;
 pub const GPU_FLAG_TO_HOST: u32 = 2;
 pub const GPU_FLAG_RING: u32 = 4;
+/// A stream the driver keeps from the device until its context is
+/// destroyed, then ends as refused: a context that hangs the GPU, as the
+/// kernel's own tests ask for one (a device cannot be made to hang on
+/// purpose). Set by the kernel only while such a test runs.
+pub const GPU_FLAG_HOLD: u32 = 8;
 
 /// How a request ended (`GpuCqe.status`).
 pub const GPU_OK: u32 = 0;

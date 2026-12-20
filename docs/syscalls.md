@@ -679,7 +679,16 @@ Every other number returns `ENOSYS`.
   process: when it ends and the next starts, what the host's renderer
   held is lost, and a file whose context was made before gets
   `ECANCELED` from every `virtgpu` call that needs it until it is
-  closed (Linux has no such case: its driver is in the kernel). Without a 3D side `GETPARAM` says
+  closed (Linux has no such case: its driver is in the kernel). A
+  context whose stream goes 10 s unanswered is reset alone: the fences
+  of its streams are signalled with `ETIME` (as `SYNC_IOC_FILE_INFO`
+  shows), and its file gets `ECANCELED` the same way. Every buffer
+  (`CREATE_DUMB`, `RESOURCE_CREATE`, `RESOURCE_CREATE_BLOB`) is charged
+  to the process that made it until it goes: past half of the
+  machine's memory, or the profile's `limit gpu`, or for mapped blobs
+  of the host's past half of the host-visible region, the call is
+  `ENOMEM` ([decisions](decisions.md#the-gpus-memory-charged-to-its-maker-and-a-hung-context-reset-alone)).
+  Without a 3D side `GETPARAM` says
   so and the rest is `ENOSYS`; on the firmware's screen they are
   `EINVAL`.
   The card's render node (`/dev/dri/renderD128`, 226:128, mode 0600,

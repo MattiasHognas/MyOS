@@ -20,6 +20,15 @@
 //! of its own that names that resource leaves it as it was, while the
 //! same commands on a resource of its own do what they say.
 //!
+//! And that the device's memory is shared out: one process's mapped
+//! blobs are refused past half of the host-visible region (`ENOMEM`),
+//! while another's are not.
+//!
+//! And that a context that hangs the GPU is reset alone: another
+//! process's stream is kept from the device (the test kernel's
+//! `pcgpu.hang_test`), its fence signalled with `ETIME` after the time,
+//! its calls `ECANCELED`, while this one draws on through it all.
+//!
 //! And that a file's context is lost with the device's driver, a
 //! process: its calls `ECANCELED` once the next has started, and a file
 //! opened after drawn by the next.
@@ -280,6 +289,8 @@ pub fn main() noreturn {
     expect(move(fd, a.handle, false) == 0, 40);
     expect(all(a.pixels, RED), 41);
     blobAfter(fd, host_blob);
+    if (visible == 1) regionShare();
+    hang(fd, a);
 
     // Its handle closed, the resource goes (the test kernel counts them).
     expect(ioctl(fd, uapi.IOCTL.GEM_CLOSE, &uapi.GemClose{ .handle = a.handle }) == 0, 42);
@@ -478,9 +489,14 @@ const BLOB_SIZE = 4096;
 /// `BLOB_SIZE` bytes under `blob_id`, mappable (persistent and coherent)
 /// if `mappable`, as Mesa's virgl makes a blob of the host's.
 fn pipeBuffer(blob_id: u32, mappable: bool) [12]u32 {
+    return pipeBufferOf(blob_id, mappable, BLOB_SIZE);
+}
+
+/// As `pipeBuffer`, of `size` bytes.
+fn pipeBufferOf(blob_id: u32, mappable: bool, size: u32) [12]u32 {
     return .{
         cmd0(CCMD_PIPE_RESOURCE_CREATE, 0, 11), PIPE_BUFFER, VIRGL_FORMAT_R8_UNORM,                                                                      VIRGL_BIND_VERTEX_BUFFER,
-        BLOB_SIZE,                              1,           1,                                                                                          1,
+        size,                                   1,           1,                                                                                          1,
         0,                                      0,           if (mappable) VIRGL_RESOURCE_FLAG_MAP_PERSISTENT | VIRGL_RESOURCE_FLAG_MAP_COHERENT else 0, blob_id,
     };
 }
@@ -719,4 +735,117 @@ fn fenceOrder(fd: u64) void {
         expect(b.seqno != a.seqno, 185);
         expect(b.at >= a.at, 186);
     }
+}
+
+// The host-visible region shared out: one process's mapped blobs may
+// hold half of it.
+
+const BIG: u32 = 32 << 20;
+
+/// A mapped blob of the host's of `BIG` bytes, under `blob_id`, on `fd`:
+/// its handle, or the error.
+fn bigBlob(fd: u64, blob_id: u32) union(enum) { handle: u32, err: u64 } {
+    const words = pipeBufferOf(blob_id, true, BIG);
+    var b: uapi.VirtgpuResourceCreateBlob = .{ .blob_mem = uapi.VIRTGPU_BLOB_MEM.HOST3D, .blob_flags = uapi.VIRTGPU_BLOB_FLAG.USE_MAPPABLE, .size = BIG, .blob_id = blob_id, .cmd = @intFromPtr(&words), .cmd_size = @sizeOf(@TypeOf(words)) };
+    const r = createBlob(fd, &b);
+    return if (r == 0) .{ .handle = b.bo_handle } else .{ .err = r };
+}
+
+/// Blobs made until this process is refused (`ENOMEM`, its share of the
+/// region, before the region is full); another process is still given
+/// one meanwhile; once this one lets go of them, it is given one again.
+fn regionShare() void {
+    const fd = openRender();
+    expect(!lib.isError(fd), 180);
+    var handles: [64]u32 = undefined;
+    var n: usize = 0;
+    const refused: u64 = while (n < handles.len) : (n += 1) {
+        switch (bigBlob(fd, @intCast(10 + n))) {
+            .handle => |h| handles[n] = h,
+            .err => |e| break e,
+        }
+    } else 0;
+    expect(refused == lib.err(.NOMEM) and n >= 1, 181);
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 182);
+    if (child == 0) {
+        const cfd = openRender();
+        expect(!lib.isError(cfd), 185);
+        expect(bigBlob(cfd, 10) == .handle, 186);
+        lib.exit(0);
+    }
+    expect(waitCode(child) == 0, 183);
+    for (handles[0..n]) |h| expect(ioctl(fd, uapi.IOCTL.GEM_CLOSE, &uapi.GemClose{ .handle = h }) == 0, 184);
+    expect(bigBlob(fd, 100) == .handle, 187);
+    _ = lib.close(fd);
+}
+
+/// The exit code of child `pid`, waited for (199 for one killed).
+fn waitCode(pid: u64) u64 {
+    var status: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, 0, 0, 0);
+    return if (status & 0x7f == 0) @intCast((status >> 8) & 0xff) else 199;
+}
+
+// A context that hangs the GPU: the test kernel has the driver keep the
+// streams of a context made by a thread named `virgl-hang` from the
+// device (`pcgpu.hang_test`), and gives a stream 2 s.
+
+const PR_SET_NAME = 15;
+
+/// Another process's context hangs while this one draws on: every
+/// stream of this one done and its picture read back, before, during
+/// and after the reset.
+fn hang(fd: u64, a: Resource) void {
+    const child = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(child), 190);
+    if (child == 0) hangs();
+    var frames: u32 = 0;
+    var status: i32 = -1;
+    while (true) : (frames += 1) {
+        const color = if (frames % 2 == 0) GREEN else RED;
+        expect(clear(fd, a.handle, a.res, 100 + frames, color) == 0, 191);
+        var w: uapi.VirtgpuWait = .{ .handle = a.handle };
+        expect(ioctl(fd, V.WAIT, &w) == 0, 192);
+        expect(move(fd, a.handle, false) == 0 and all(a.pixels, color), 193);
+        // (`WNOHANG`.)
+        if (lib.syscall6(Sys.wait4, child, @intFromPtr(&status), 1, 0, 0, 0) == child) break;
+        expect(frames < 1_000_000, 194);
+    }
+    const code: u64 = if (status & 0x7f == 0) @intCast((status >> 8) & 0xff) else 199;
+    if (code != 0) lib.exit(code);
+    // Drawn on through the 2 s of the hang.
+    expect(frames >= 10, 195);
+    // Red again, as the checks after it want it.
+    expect(clear(fd, a.handle, a.res, 99, RED) == 0, 196);
+    var w: uapi.VirtgpuWait = .{ .handle = a.handle };
+    expect(ioctl(fd, V.WAIT, &w) == 0, 197);
+}
+
+/// The process whose context hangs: its stream's fence signalled with
+/// `ETIME` once the time is up, its calls `ECANCELED` from then on, and
+/// a file opened after (by a thread of another name) drawn again.
+fn hangs() noreturn {
+    expect(lib.syscall6(Sys.prctl, PR_SET_NAME, @intFromPtr("virgl-hang"), 0, 0, 0, 0) == 0, 200);
+    const fd = openRender();
+    expect(!lib.isError(fd), 201);
+    const r = create(fd, 202);
+    const x = fencedClear(fd, r, 1, -1);
+    expect(x.fence_fd >= 0, 205);
+    expect(pollIn(x.fence_fd, 20000), 206);
+    var fi: uapi.SyncFenceInfo = .{};
+    var info: uapi.SyncFileInfo = .{ .num_fences = 1, .sync_fence_info = @intFromPtr(&fi) };
+    const etime = -@as(i32, @backingInt(abi.E.TIME));
+    expect(ioctl(@intCast(x.fence_fd), uapi.SYNC_IOC.FILE_INFO, &info) == 0 and fi.status == etime and info.status == etime and fi.timestamp_ns != 0, 207);
+    expect(clear(fd, r.handle, r.res, 2, RED) == lib.err(.CANCELED), 208);
+    expect(move(fd, r.handle, false) == lib.err(.CANCELED), 209);
+    expect(lib.syscall6(Sys.prctl, PR_SET_NAME, @intFromPtr("drm_virgl"), 0, 0, 0, 0) == 0, 210);
+    const again = openRender();
+    expect(!lib.isError(again), 211);
+    const c = create(again, 212);
+    expect(clear(again, c.handle, c.res, 1, RED) == 0, 215);
+    var w: uapi.VirtgpuWait = .{ .handle = c.handle };
+    expect(ioctl(again, V.WAIT, &w) == 0, 216);
+    expect(move(again, c.handle, false) == 0 and all(c.pixels, RED), 217);
+    lib.exit(0);
 }

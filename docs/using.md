@@ -353,6 +353,25 @@ With the plain virtio-gpu, or on a real machine's framebuffer,
 `WLR_RENDERER=pixman` in place of `gles2`. `foot` is sway's terminal
 (`Super+Enter`).
 
+One program may hold up to half of the machine's memory in GPU
+buffers, and up to half of the GPU's host-visible region in mapped
+blobs. Past that, its next buffer is refused and the others' are not.
+A profile can narrow it with `limit gpu`, for example in
+`/etc/myos/profiles/usr/bin/glmark2-es2-wayland`:
+
+```
+use graphical-app
+read /dev/dri
+limit gpu 256M
+```
+
+followed by `profiles load`. `graphical-app` gives no devices, so the
+render node is named; a device node a profile lets a program read it
+may also open for writing, as on Linux's read-only mounts. A program
+whose GPU work goes 10 s without an answer loses its context: its
+fences end with an error, its GPU calls fail with `ECANCELED` from
+then on, and the other programs keep drawing.
+
 **niri** is in no Debian release. It is built from its pinned source
 on the host, in a container (podman):
 

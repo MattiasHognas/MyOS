@@ -92,6 +92,8 @@ test {
     std.testing.refAllDecls(@import("usb_hid_test.zig"));
     std.testing.refAllDecls(@import("drm_test.zig"));
     std.testing.refAllDecls(@import("edid_test.zig"));
+    std.testing.refAllDecls(@import("gpu_account_test.zig"));
+    std.testing.refAllDecls(@import("gpu_watch_test.zig"));
     std.testing.refAllDecls(@import("virtio_gpu_test.zig"));
     std.testing.refAllDecls(@import("wifi_frame_test.zig"));
     std.testing.refAllDecls(@import("wifi_keys_test.zig"));

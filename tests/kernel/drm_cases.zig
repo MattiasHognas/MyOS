@@ -220,6 +220,13 @@ pub fn virgl() u32 {
     const s = &gpu.?.stats;
     setScreenCall(true);
     defer setScreenCall(false);
+    // Its context that hangs: held back by the driver, reset after 2 s.
+    pcgpu.hang_test.on = true;
+    pcgpu.hang_test.ns = 2 * std.time.ns_per_s;
+    defer {
+        pcgpu.hang_test.on = false;
+        pcgpu.hang_test.ns = pcgpu.gpu_watch.TIMEOUT_NS;
+    }
     const code = helpers.runProgram("/test/drm_virgl") orelse return 1;
     if (code != 0) return @intCast(100 + code);
     const c = drm.counts();
@@ -239,5 +246,11 @@ pub fn virgl() u32 {
     // Its driver was killed and the next served it.
     if (s.attaches < 2) return 11;
     if (kernel_root.kernel.sync_file.live.load(.acquire) != 0) return 7;
+    // One context was reset for hanging the GPU, the driver ended its
+    // streams as it destroyed it, and nothing else was reset.
+    if (s.resets != 1 or s.reset_kills != 0) return 12;
+    if (gpu.?.abandoned != 0 or gpu.?.abandoned_pages != 0 or gpu.?.watched != 0) return 13;
+    // What was charged to each process is let go of with its buffers.
+    if (drm.accountsLive() != 0) return 14;
     return 0;
 }
