@@ -23,7 +23,9 @@
 //! driver in the kernel: a machine without an IOMMU has no NVMe disk.
 //! A virtio-gpu gets the kernel's display before the first start
 //! (`pcgpu.zig`), made DRM's card when its driver first attaches, and
-//! made again as it was at each attach after.
+//! made again as it was at each attach after. A Wi-Fi card is made a
+//! radio (`pcradio.zig`) and its driver is not started: it is run by
+//! hand until it has been tried on the card.
 //!
 //! Starting again: a moment after the end, longer each time one ends
 //! soon after it started (a driver that cannot bring its device up must
@@ -55,6 +57,7 @@ const thread = @import("thread.zig");
 const timer = @import("timer.zig");
 const pcblock = @import("pcblock.zig");
 const pcgpu = @import("pcgpu.zig");
+const pcradio = @import("pcradio.zig");
 const build_options = @import("build_options");
 
 const log = std.log.scoped(.drivers);
@@ -64,8 +67,10 @@ const log = std.log.scoped(.drivers);
 /// which its drivers make (`pcinput.zig`), or a disk, which the kernel
 /// makes before the first start and registers at its first attach
 /// (`pcblock.zig`), or a display, which the kernel makes before the first
-/// start and makes DRM's card at its first attach (`pcgpu.zig`).
-const Kind = enum { net, input, disk, display };
+/// start and makes DRM's card at its first attach (`pcgpu.zig`), or a
+/// Wi-Fi radio, which the kernel makes and whose driver it does not start
+/// (`pcradio.zig`: run by hand until it is tried on its card).
+const Kind = enum { net, input, disk, display, radio };
 
 /// The driver programs there are, by name.
 const Program = struct { name: []const u8, kind: Kind };
@@ -76,6 +81,7 @@ const programs = [_]Program{
     .{ .name = "xhci", .kind = .input },
     .{ .name = "nvme", .kind = .disk },
     .{ .name = "virtio_gpu", .kind = .display },
+    .{ .name = "rtw89", .kind = .radio },
 };
 /// Where they are in the initrd (without the leading slash, as the
 /// archive names them).
@@ -179,6 +185,8 @@ noinline fn makeDevice(program: Program, s: *pcidev.Slot, r: *Running, cards: *u
             log.warn("{s}: no input for it", .{s.nodeName()});
             return false;
         },
+        // Made in `find`, never watched over.
+        .radio => return false,
     }
     return true;
 }
@@ -201,6 +209,11 @@ pub fn find(tar: []const u8) void {
             continue;
         };
         for (pcidev.all()) |*s| {
+            // A radio: made, its driver not started (run by hand).
+            if (program.kind == .radio) {
+                if (matches(&desc, s.dev) and pcradio.make(s) == null) log.warn("{s}: no radio for it", .{s.nodeName()});
+                continue;
+            }
             if (!matches(&desc, s.dev) or n_running == MAX_RUNNING) continue;
             const r = &running[n_running];
             r.* = .{ .name = name, .image = image, .slot = s, .card = null };

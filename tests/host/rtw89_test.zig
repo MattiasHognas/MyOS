@@ -538,3 +538,269 @@ test "rtw89: the real firmware downloads to the model, with and without secure b
     try std.testing.expectEqual(@as(u8, 80), fx.driver.report.fw_version.sub);
     try std.testing.expectEqual(@as(usize, 2), fx.model.headers.items.len);
 }
+
+const init = rtw.mac_init;
+const mr = rtw.regs_mac;
+
+test "rtw89: the MAC's init after the firmware keeps every order rule and sets Linux's quotas" {
+    const file = try buildFile();
+    defer gpa.free(file);
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    fillEfuse(fx.model);
+    try fx.driver.bringUp(file);
+    const r = try init.macInit(&fx.driver.io, regs.CHIP_CBV);
+    try pci.postInit(&fx.driver.io);
+    try expectNoViolations(fx.model);
+    try std.testing.expectEqual(@as(u32, 0), fx.driver.io.refused);
+    try std.testing.expect(!r.mlo_timeout);
+    const m = fx.model;
+    // The packet memories in their normal sizes and quotas.
+    try std.testing.expectEqual(@as(u32, 2688), regs.get(regs.FREE_PAGE_NUM_MASK, m.read32(regs.PLE_PKTBUF_CFG)));
+    try std.testing.expectEqual(@as(u32, 3328), regs.get(regs.FREE_PAGE_NUM_MASK, m.read32(regs.WDE_PKTBUF_CFG)));
+    try std.testing.expectEqual(@as(u32, 3302), regs.get(regs.QTA_MIN_MASK, m.read32(regs.WDE_QTA0_CFG)));
+    try std.testing.expectEqual(@as(u32, 1595), regs.get(regs.QTA_MAX_MASK, m.read32(regs.PLE_QTA0_CFG + 4 * 6)));
+    // The flow control on, its channels and groups as Linux's table.
+    const fc = m.read32(regs.HCI_FC_CTRL);
+    try std.testing.expect(fc & regs.HCI_FC_EN != 0 and fc & regs.HCI_FC_CH12_EN != 0);
+    try std.testing.expectEqual(@as(u32, 2 | 1641 << 16), m.read32(mr.CH0_PAGE_CTRL));
+    try std.testing.expectEqual(@as(u32, 2 | 1641 << 16 | 1 << 31), m.read32(mr.CH0_PAGE_CTRL + 4 * 4));
+    try std.testing.expectEqual(@as(u32, 1651 | 1651 << 16), m.read32(mr.PUB_PAGE_CTRL1));
+    // Every frame to the host, the longest 23 units of 512 bytes.
+    try std.testing.expectEqual(mr.RX_FLTR_FRAME_ACCEPT_BE, m.read32(mr.MGNT_FLTR));
+    try std.testing.expectEqual(@as(u32, 23), regs.get(mr.RX_MPDU_MAX_LEN_MASK, m.read32(mr.RX_FLTR_OPT)));
+    try std.testing.expectEqual(@as(u32, 23), init.rxMaxLen(&init.DLE_SCC));
+    // The CMAC on, the interrupt masks set, the data channels open.
+    try std.testing.expect(m.read32(regs.FEN_RST_ENABLE) & regs.CMAC0_FEN != 0);
+    try std.testing.expectEqual(mr.CMAC0_ERR_IMR_EN, m.read32(mr.CMAC_ERR_IMR));
+    for (init.IMR_DMAC) |e| try std.testing.expectEqual(e.set, m.read32(e.reg) & (e.clr | e.set));
+    const stop = m.read32(regs.HAXI_DMA_STOP1);
+    try std.testing.expectEqual(@as(u32, 0), stop & (regs.genmask(12, 0) | regs.STOP_WPDMA));
+    try std.testing.expect(stop & regs.stopCh(13) != 0);
+}
+
+test "rtw89: the MAC's init stops at a flow control that does not count its pages" {
+    const file = try buildFile();
+    defer gpa.free(file);
+    const fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.driver.bringUp(file);
+    fx.model.hfc_lies = true;
+    try std.testing.expectError(error.FlowControl, init.macInit(&fx.driver.io, regs.CHIP_CBV));
+}
+
+test "rtw89: the download's DLE table is Linux's, the normal one the generated quotas" {
+    try std.testing.expectEqual(@as(u32, 2928), init.DLE_DLFW.ple_lnk);
+    try std.testing.expectEqual(@as(u32, 256), init.DLE_DLFW.ple_min[3]);
+    // The constants of the first part agree with the ones generated from
+    // Linux's register file.
+    try std.testing.expectEqual(@as(u32, 0x400001ff), regs.CK_EN_SET);
+    try std.testing.expectEqual(@as(u32, 0xf00001ff), regs.CMAC_FUNC_EN_SET);
+    try std.testing.expectEqual(@as(u32, 0xB704), regs.CH_PAGE_CTRL);
+}
+
+const scan = rtw.scan;
+const rxd = rtw.rx;
+
+/// What the driver hands on: frames heard and scans ended.
+const Sink = struct {
+    frames: u32 = 0,
+    last_freq: u32 = 0,
+    last_signal: i8 = 0,
+    last: [64]u8 = undefined,
+    last_len: usize = 0,
+    done: u32 = 0,
+    aborted: bool = false,
+
+    pub fn frame(s: *Sink, f: []const u8, freq: u32, signal: i8) void {
+        s.frames += 1;
+        s.last_freq = freq;
+        s.last_signal = signal;
+        s.last_len = @min(f.len, s.last.len);
+        @memcpy(s.last[0..s.last_len], f[0..s.last_len]);
+    }
+    pub fn scanDone(s: *Sink, aborted: bool) void {
+        s.done += 1;
+        s.aborted = aborted;
+    }
+};
+
+fn started() !struct { fx: *Fixture, file: []u8 } {
+    const file = try buildFile();
+    errdefer gpa.free(file);
+    const fx = try Fixture.init();
+    errdefer fx.deinit();
+    fillEfuse(fx.model);
+    try fx.driver.start(file);
+    return .{ .fx = fx, .file = file };
+}
+
+/// A beacon from 02:00:00:00:01:00 for "net".
+const BEACON = [_]u8{ 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 0 } ++ @as([12]u8, @splat(0)) ++ [_]u8{ 0, 3, 'n', 'e', 't' };
+
+test "rtw89: frames and C2H messages are read from the RX queue, the buffers given back" {
+    const s0 = try started();
+    defer gpa.free(s0.file);
+    defer s0.fx.deinit();
+    const fx = s0.fx;
+    try std.testing.expect(fx.driver.features != null);
+    var sink: Sink = .{};
+    // More packets than the ring holds: the card waits for buffers.
+    for (0..pci.RX_LEN * 2 + 5) |i| fx.model.frame(&BEACON, @intCast(2 * (110 - 40) + (i & 1)));
+    var polls: u32 = 0;
+    while (sink.frames < pci.RX_LEN * 2 + 5 and polls < 10) : (polls += 1) _ = fx.driver.poll(&sink);
+    try std.testing.expectEqual(@as(u32, pci.RX_LEN * 2 + 5), sink.frames);
+    try std.testing.expectEqual(@as(i8, -40), sink.last_signal);
+    try std.testing.expectEqualSlices(u8, &BEACON, sink.last[0..sink.last_len]);
+    try std.testing.expectEqual(@as(u32, 0), fx.driver.rings.rx_dropped);
+    // A C2H log: counted, nothing handed on.
+    fx.model.c2hLog();
+    _ = fx.driver.poll(&sink);
+    try std.testing.expectEqual(@as(u32, 1), fx.driver.stats.c2h);
+    try expectNoViolations(fx.model);
+}
+
+test "rtw89: a scan runs on the firmware, its frames on the channel it reported" {
+    const s0 = try started();
+    defer gpa.free(s0.file);
+    defer s0.fx.deinit();
+    const fx = s0.fx;
+    fx.model.ap_ch = 36;
+    fx.model.ap_frame = &BEACON;
+    fx.model.ap_rssi_raw = 2 * (110 - 55);
+    var sink: Sink = .{};
+    const ssids = [_][]const u8{ "net", "" };
+    const req: Driver.ScanRequest = .{ .freqs = &.{ 2412, 2437, 5180, 5260 }, .passive = 0b1000, .ssids = &ssids, .ie = &.{ 0xdd, 1, 0 }, .sa = .{ 2, 0, 0, 0, 2, 0 } };
+    try fx.driver.scanStart(&req, &sink);
+    var polls: u32 = 0;
+    while (sink.done == 0 and polls < 100) : (polls += 1) _ = fx.driver.poll(&sink);
+    try std.testing.expectEqual(@as(u32, 1), sink.done);
+    try std.testing.expect(!sink.aborted);
+    try std.testing.expectEqual(@as(u32, 1), sink.frames);
+    try std.testing.expectEqual(@as(u32, 5180), sink.last_freq);
+    try std.testing.expectEqual(@as(i8, -55), sink.last_signal);
+    try std.testing.expectEqual(@as(u32, 4), fx.driver.stats.scan_channels);
+    // Six probes given (a wildcard and two SSIDs' per band), all taken
+    // back after.
+    var adds: u32 = 0;
+    for (fx.model.cmds.items) |c| {
+        if (c.func == scan.H2C_FUNC_PACKET_OFLD) adds += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 12), adds);
+    for (fx.model.pkts) |p| try std.testing.expect(p == null);
+    try std.testing.expect(!fx.driver.scanning);
+    try expectNoViolations(fx.model);
+}
+
+test "rtw89: a scan of more channels than one list goes on in lists" {
+    const s0 = try started();
+    defer gpa.free(s0.file);
+    defer s0.fx.deinit();
+    const fx = s0.fx;
+    var freqs: [64]u32 = undefined;
+    for (0..13) |i| freqs[i] = 2412 + 5 * @as(u32, @intCast(i));
+    var n: usize = 13;
+    var ch: u32 = 36;
+    while (n < 64 and ch <= 177) : (ch += 2) {
+        freqs[n] = 5000 + 5 * ch;
+        n += 1;
+    }
+    var sink: Sink = .{};
+    const req: Driver.ScanRequest = .{ .freqs = freqs[0..n], .passive = 0, .ssids = &.{}, .ie = &.{}, .sa = .{ 2, 0, 0, 0, 2, 0 } };
+    try fx.driver.scanStart(&req, &sink);
+    var polls: u32 = 0;
+    while (sink.done == 0 and polls < 100) : (polls += 1) _ = fx.driver.poll(&sink);
+    try std.testing.expectEqual(@as(u32, 1), sink.done);
+    try std.testing.expectEqual(@as(u32, @intCast(n)), fx.driver.stats.scan_channels);
+    var lists: u32 = 0;
+    for (fx.model.cmds.items) |c| {
+        if (c.func == scan.H2C_FUNC_ADD_SCANOFLD_CH) lists += 1;
+    }
+    try std.testing.expectEqual(@as(u32, 2), lists);
+    try expectNoViolations(fx.model);
+}
+
+test "rtw89: a scan stopped ends as aborted; one the firmware does not answer fails cleanly" {
+    const s0 = try started();
+    defer gpa.free(s0.file);
+    defer s0.fx.deinit();
+    const fx = s0.fx;
+    var sink: Sink = .{};
+    const req: Driver.ScanRequest = .{ .freqs = &.{ 2412, 2462 }, .passive = 0, .ssids = &.{""}, .ie = &.{}, .sa = .{ 2, 0, 0, 0, 2, 0 } };
+    fx.model.scan_hold = true;
+    try fx.driver.scanStart(&req, &sink);
+    try std.testing.expectError(error.ScanBusy, fx.driver.scanStart(&req, &sink));
+    fx.driver.scanAbort(&sink);
+    try std.testing.expectEqual(@as(u32, 1), sink.done);
+    try std.testing.expect(sink.aborted);
+    for (fx.model.pkts) |p| try std.testing.expect(p == null);
+    try expectNoViolations(fx.model);
+
+    fx.model.mute = true;
+    try std.testing.expectError(error.NoAnswer, fx.driver.scanStart(&req, &sink));
+    try std.testing.expect(!fx.driver.scanning);
+    try std.testing.expectEqual(@as(u32, 2), sink.done);
+}
+
+test "rtw89: which scan layouts a firmware takes, and their bytes" {
+    const v = struct {
+        fn of(minor: u8, sub: u8, idx: u8) fw.Version {
+            return .{ .major = 0, .minor = minor, .sub = sub, .idx = idx, .cmd_ver = 0, .hdr_ver = 1 };
+        }
+    }.of;
+    try std.testing.expectEqual(scan.Features{ .chinfo_v1 = true, .scan_ver = 1 }, scan.features(v(35, 80, 3)).?);
+    try std.testing.expectEqual(scan.Features{ .chinfo_v1 = false, .scan_ver = 0 }, scan.features(v(35, 12, 0)).?);
+    try std.testing.expectEqual(scan.Features{ .chinfo_v1 = true, .scan_ver = 2 }, scan.features(v(35, 109, 1)).?);
+    try std.testing.expect(scan.features(v(35, 113, 2)) == null);
+    try std.testing.expect(scan.features(v(34, 30, 0)) == null);
+
+    var buf: [4 + 2 * 32]u8 = undefined;
+    const probes = [2][]const u8{ &.{ 3, 4 }, &.{5} };
+    const chans = [_]scan.Channel{ .{ .ch = 6, .band = scan.BAND_2G, .passive = false }, .{ .ch = 52, .band = scan.BAND_5G, .passive = true } };
+    const l1 = scan.chanList(&buf, &chans, &probes, 1, .{ .chinfo_v1 = true, .scan_ver = 1 }).?;
+    try std.testing.expectEqual(@as(usize, 68), l1.len);
+    try std.testing.expectEqual(@as(u8, 2), l1[0]);
+    try std.testing.expectEqual(@as(u8, 8), l1[1]);
+    // The 2.4 GHz channel: 6, active, its two probes, 45 ms in word 7.
+    try std.testing.expectEqual(@as(u32, 6 << 24 | 6 << 16), std.mem.readInt(u32, l1[4..8], .little));
+    try std.testing.expectEqualSlices(u8, &.{ 3, 4, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF }, l1[16..24]);
+    try std.testing.expectEqual(@as(u32, 45), std.mem.readInt(u32, l1[32..36], .little));
+    // The 5 GHz one: DFS, 20 ms before probing, 105 ms.
+    const w1 = std.mem.readInt(u32, l1[36 + 4 ..][0..4], .little);
+    try std.testing.expect(w1 & regs.bit(5) != 0 and regs.get(regs.genmask(4, 3), w1) == 1);
+    try std.testing.expectEqual(@as(u32, 52 << 24 | 52 << 16 | 20 << 8), std.mem.readInt(u32, l1[36..40], .little));
+    try std.testing.expectEqual(@as(u32, 105), std.mem.readInt(u32, l1[36 + 28 ..][0..4], .little));
+    const l0 = scan.chanList(&buf, &chans, &probes, 1, .{ .chinfo_v1 = false, .scan_ver = 0 }).?;
+    try std.testing.expectEqual(@as(u32, 45 | 6 << 24 | 6 << 16), std.mem.readInt(u32, l0[4..8], .little));
+
+    var cmd: [48]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 40), scan.scanCmd(&cmd, true, .{ 1, 2 }, .{ .chinfo_v1 = true, .scan_ver = 1 }).?.len);
+    try std.testing.expectEqual(@as(u32, 10 | 1 << 8 | 5 << 16), std.mem.readInt(u32, cmd[36..40], .little));
+    try std.testing.expectEqual(@as(u32, 1 << 24), std.mem.readInt(u32, cmd[12..16], .little));
+    try std.testing.expectEqual(@as(usize, 36), scan.scanCmd(&cmd, false, .{ 1, 2 }, .{ .chinfo_v1 = false, .scan_ver = 0 }).?.len);
+    try std.testing.expectEqual(@as(u32, 0xC0), std.mem.readInt(u32, cmd[0..4], .little));
+
+    var pr: [64]u8 = undefined;
+    const p = scan.probeRequest(&pr, .{ 2, 0, 0, 0, 2, 0 }, "net", scan.BAND_5G, &.{ 0xdd, 0 }).?;
+    try std.testing.expectEqual(@as(usize, 24 + 5 + 10 + 2), p.len);
+    try std.testing.expectEqual(@as(u8, 0x40), p[0]);
+    try std.testing.expectEqual(@as(u8, 0x8c), p[24 + 5 + 2]);
+    try std.testing.expect(scan.probeRequest(&pr, .{ 2, 0, 0, 0, 2, 0 }, &@as([33]u8, @splat('a')), scan.BAND_2G, &.{}) == null);
+    try std.testing.expectEqual(@as(u32, 5180), scan.freqOf(scan.channelOf(5180).?.ch, scan.BAND_5G));
+    try std.testing.expectEqual(@as(u32, 2484), scan.freqOf(scan.channelOf(2484).?.ch, scan.BAND_2G));
+    try std.testing.expect(scan.channelOf(5955) == null);
+}
+
+test "rtw89: an RX descriptor or C2H message that does not fit is refused, never read past" {
+    var prng = std.Random.DefaultPrng.init(7);
+    var b: [64]u8 = undefined;
+    for (0..2000) |_| {
+        prng.random().bytes(&b);
+        const n = prng.random().uintAtMost(usize, b.len);
+        if (rxd.parse(b[0..n])) |d| {
+            try std.testing.expect(@intFromPtr(d.payload.ptr) + d.payload.len <= @intFromPtr(&b) + n);
+        }
+        if (rxd.parseC2h(b[0..n])) |c| try std.testing.expect(c.msg.len <= n);
+    }
+    try std.testing.expect(rxd.parse(&@as([23]u8, @splat(0))) == null);
+}

@@ -1,5 +1,5 @@
-//! Host tests for the rings a network card's, an input device's or a
-//! display's driver in a process shares with the kernel (`src/drivers/pcidev_uapi.zig`):
+//! Host tests for the rings a network card's, an input device's, a display's or a
+//! radio's driver in a process shares with the kernel (`src/drivers/pcidev_uapi.zig`):
 //! their layout, the counters a consumer takes from, and when a producer
 //! tells; an input device's description (`driver.zig`), and what a
 //! display's attach must say; a device node's memory, its names, a
@@ -380,4 +380,66 @@ test "a DRM node's request fits in its slot's header; its calls' numbers are no 
     try expect(uapi.NODE_HANDLES >= 1 and uapi.NODE_GIVES >= 1);
     const numbers = [_]u32{ uapi.NODE_ATTACH, uapi.NODE_KICK, uapi.DRM_ATTACH, uapi.DRM_BUFFER_NEW, uapi.DRM_BUFFER_FREE, uapi.DRM_EVENT, uapi.GPU_ATTACH, uapi.GPU_KICK, uapi.GPU_OUTPUTS };
     for (numbers, 0..) |a, i| for (numbers[i + 1 ..]) |b| try expect(a & 0xFF != b & 0xFF);
+}
+
+test "pcidev_uapi: a radio's attach, ring counters and scan are checked before use" {
+    var a: uapi.WifiAttach = .{ .mac = .{ 2, 0, 0, 0, 2, 0 }, .flags = uapi.WIFI_F_SCAN, .bands = uapi.WIFI_BAND_2GHZ | uapi.WIFI_BAND_5GHZ };
+    try std.testing.expect(uapi.wifiAttachValid(&a));
+    a.mac[0] = 1; // group address
+    try std.testing.expect(!uapi.wifiAttachValid(&a));
+    a.mac = @splat(0);
+    try std.testing.expect(!uapi.wifiAttachValid(&a));
+    a.mac = .{ 2, 0, 0, 0, 2, 0 };
+    a.flags = 2;
+    try std.testing.expect(!uapi.wifiAttachValid(&a));
+    a.flags = 0;
+    a.bands = 4;
+    try std.testing.expect(!uapi.wifiAttachValid(&a));
+    a.bands = 0;
+    try std.testing.expect(!uapi.wifiAttachValid(&a));
+
+    try std.testing.expectEqual(@as(?u32, 3), uapi.wifiFilled(1, 0xFFFF_FFFE));
+    try std.testing.expectEqual(@as(?u32, uapi.WIFI_SLOTS), uapi.wifiFilled(uapi.WIFI_SLOTS, 0));
+    try std.testing.expectEqual(@as(?u32, null), uapi.wifiFilled(uapi.WIFI_SLOTS + 1, 0));
+    try std.testing.expectEqual(@as(?u32, null), uapi.wifiFilled(0, 1));
+
+    var s: uapi.WifiScan = .{ .n_freqs = 2, .n_ssids = 1 };
+    s.ssid_len[0] = 3;
+    @memcpy(s.ssids[0][0..3], "net");
+    s.passive = 0b10;
+    try std.testing.expect(s.valid());
+    try std.testing.expectEqualSlices(u8, "net", s.ssid(0));
+    try std.testing.expect(!s.isPassive(0) and s.isPassive(1));
+    s.ssid_len[0] = 33;
+    try std.testing.expect(!s.valid());
+    s.ssid_len[0] = 3;
+    s.n_freqs = 0;
+    try std.testing.expect(!s.valid());
+    s.n_freqs = uapi.WIFI_SCAN_FREQS + 1;
+    try std.testing.expect(!s.valid());
+    s.n_freqs = 1;
+    s.ie_len = uapi.WIFI_SCAN_IE + 1;
+    try std.testing.expect(!s.valid());
+    s.ie_len = 0;
+    s.n_ssids = 0;
+    try std.testing.expect(s.isPassive(0));
+}
+
+test "every call of the device's has a number of its own, every region an offset of its own" {
+    const numbers = [_]u32{
+        uapi.INFO,        uapi.DMA_ALLOC,    uapi.IRQ_ENABLE,     uapi.BUS_MASTER,
+        uapi.CONFIG_READ, uapi.FAULTS,       uapi.PORT,           uapi.NET_ATTACH,
+        uapi.NET_KICK,    uapi.NET_LINK,     uapi.INPUT_ATTACH,   uapi.INPUT_KICK,
+        uapi.INPUT_READY, uapi.BLOCK_ATTACH, uapi.BLOCK_KICK,     uapi.BLOCK_READY,
+        uapi.GPU_ATTACH,  uapi.GPU_KICK,     uapi.GPU_OUTPUTS,    uapi.NODE_ATTACH,
+        uapi.NODE_KICK,   uapi.DRM_ATTACH,   uapi.DRM_BUFFER_NEW, uapi.DRM_BUFFER_FREE,
+        uapi.DRM_EVENT,   uapi.WIFI_ATTACH,  uapi.WIFI_KICK,
+    };
+    for (numbers, 0..) |a, i| for (numbers[i + 1 ..]) |b| try expect(a & 0xFF != b & 0xFF);
+    // Each region below the next one's offset, as mmap tests them highest
+    // first: a buffer's bus address within its region, the radio's rings
+    // the highest.
+    try expect(uapi.NODE_OFFSET + uapi.NODE_SIZE <= uapi.DRM_BUFFER_OFFSET);
+    try expect(uapi.DRM_BUFFER_OFFSET + uapi.DRM_WINDOW_BASE + uapi.DRM_WINDOW_SIZE <= uapi.WIFI_OFFSET);
+    try expect(uapi.WIFI_SIZE < @as(u64, 1) << uapi.REGION_SHIFT);
 }

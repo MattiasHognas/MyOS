@@ -3,16 +3,19 @@
 //! are, with what the kernel gives it: a mutex, the radio's frames
 //! (heard on the radio's thread), `nl80211` above it (`wireless.zig`,
 //! the joining commands as `radio.Mlme`), a scan done in software
-//! (probes on each channel, what answers reported), the deadlines of a
-//! join, and its network device (`net/links.zig`: packet sockets send
-//! through it and take what it receives).
+//! (probes on each channel, what answers reported) or by the radio
+//! itself, the deadlines of a join, and its network device
+//! (`net/links.zig`: packet sockets send through it and take what it
+//! receives).
 //!
-//! The radio is the virtual pair's first (`net/hwsim.zig`); a card's
-//! driver would give the same calls. What the station layer has to tell
-//! `nl80211` is queued and told by a thread of its own, never from a
-//! call `nl80211` made with its mutex held. Lock order: `nl80211`'s mutex,
-//! then the station's; the station's is never held while `nl80211` is
-//! called.
+//! The radio is the virtual pair's first (`net/hwsim.zig`,
+//! `plugVirtual`) or a card whose driver is a process (`pcradio.zig`,
+//! `plug`): either gives its `Backend`, and hands what it hears to
+//! `receive`. There is one station at a time. What the station layer has
+//! to tell `nl80211` is queued and told by a thread of its own, never
+//! from a call `nl80211` made with its mutex held. Lock order:
+//! `nl80211`'s mutex, then the station's; the station's is never held
+//! while `nl80211` is called.
 
 const std = @import("std");
 const heap = @import("heap.zig");
@@ -30,8 +33,37 @@ const radio = wireless.radio;
 const nl80211 = wireless.nl80211;
 
 pub const Addr = [6]u8;
+pub const BAND_2GHZ = radio.BAND_2GHZ;
+pub const BAND_5GHZ = radio.BAND_5GHZ;
 
-/// The virtual radio's address and what it is: 2.4 and 5 GHz, the
+/// What the station asks of its radio. Each is called with no spinlock
+/// held, perhaps with the station's mutex or `nl80211`'s, and never waits.
+pub const Backend = struct {
+    ctx: *anyopaque,
+    /// Send a frame as it is on the channel the radio is on: whether it
+    /// was taken (one not taken is lost, as on the air).
+    send: *const fn (ctx: *anyopaque, frame: []const u8) bool,
+    /// Go to channel `freq`.
+    set_channel: *const fn (ctx: *anyopaque, freq: u32) void,
+    /// For a radio that scans by itself: scan as asked (whether it was
+    /// taken), what it hears meanwhile handed to `receive`, its end to
+    /// `scanEnded`; and stop it.
+    scan: ?*const fn (ctx: *anyopaque, req: *const OffloadScan) bool = null,
+    abort_scan: ?*const fn (ctx: *anyopaque) void = null,
+};
+
+/// A scan handed to a radio that scans by itself: the channels the rules
+/// allow, those where it may only listen (a bit per channel), the SSIDs
+/// to probe for, the elements to add to its probes.
+pub const OffloadScan = struct {
+    freqs: []const u32,
+    passive: u64,
+    ssids: []const [32]u8,
+    ssid_lens: []const u8,
+    ie: []const u8,
+};
+
+/// The virtual radio's address and what a radio is: 2.4 and 5 GHz, the
 /// ciphers of WPA2 and WPA3 in software, SAE, the control port over
 /// `nl80211`.
 pub const ADDR: Addr = .{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -69,7 +101,11 @@ const Wlan = struct {
     mutex: Mutex = .{},
     st: station.Station,
     out: station.Out = .{},
-    hw: u1,
+    be: Backend,
+    /// What the radio is: the template with its address and bands.
+    desc: radio.Description,
+    /// The virtual pair's radio it is on, when it is (`plugVirtual`).
+    hw: ?u1 = null,
     wiphy: u32 = 0,
     ifindex: u32 = 0,
     /// The interface is up, and its port open (as last told to `links`).
@@ -115,6 +151,8 @@ pub const ScanStats = struct {
     late: u32 = 0,
     heard: u32 = 0,
     last_flags: u32 = 0,
+    /// Scans handed to a radio that scans by itself.
+    offloaded: u32 = 0,
 };
 
 /// The one station there is (the threads it starts find it here).
@@ -233,7 +271,7 @@ fn told() bool {
 /// device and queue its events. With the mutex held. Whether the link's
 /// state changed (to be told once the mutex is let go).
 fn finish(w: *Wlan) bool {
-    if (w.out.tx) |f| _ = hwsim.send(w.hw, f);
+    if (w.out.tx) |f| _ = w.be.send(w.be.ctx, f);
     if (w.out.deliver) |e| links.deliver(w.ifindex, e);
     postEvents(w);
     w.out.reset();
@@ -273,6 +311,15 @@ fn ticker() void {
         tellLink(w, changed);
         if (!more) return;
     }
+}
+
+/// A frame the radio of `Backend.ctx` `ctx` heard, from its driver (on
+/// the driver's thread, with no spinlock held). Nothing if the station
+/// there is is not on that radio.
+pub fn receive(ctx: *anyopaque, f: []const u8, freq: u32, signal_dbm: i8) void {
+    const w = the orelse return;
+    if (w.be.ctx != ctx) return;
+    heard(w, f, freq, signal_dbm);
 }
 
 /// A frame heard on the radio (the air's thread).
@@ -349,16 +396,25 @@ fn scan(ctx: *anyopaque, req: *const radio.ScanRequest) radio.Error!void {
 }
 
 fn abortScan(ctx: *anyopaque) void {
-    ctxOf(ctx).abort.store(true, .release);
+    const w = ctxOf(ctx);
+    w.abort.store(true, .release);
+    // A scan the radio runs by itself: it is told, and its end follows.
+    if (w.be.abort_scan) |f| if (w.scanning.load(.acquire)) f(w.be.ctx);
 }
 
 /// A scan in software: on each channel, a probe for each SSID asked for
 /// (none where the rules forbid sending, or when none was asked: then it
-/// only listens), then a while to hear the answers.
+/// only listens), then a while to hear the answers. On a radio that scans
+/// by itself the channels the rules allow are handed to it, each marked
+/// passive or not, and its end comes from it (`scanEnded`).
 fn scanner() void {
     const w = the.?;
     defer _ = w.threads.fetchSub(1, .acq_rel);
     var buf: [700]u8 = undefined;
+    const offload = w.be.scan != null;
+    var list: [MAX_SCAN_FREQS]u32 = undefined;
+    var n_list: usize = 0;
+    var passive: u64 = 0;
     w.scans.scans += 1;
     for (w.scan_freqs[0..w.n_freqs]) |freq| {
         if (w.abort.load(.acquire)) break;
@@ -371,33 +427,65 @@ fn scanner() void {
             w.scans.skipped += 1;
             continue;
         }
-        hwsim.setChannel(w.hw, freq);
         const active = w.n_ssids != 0 and ch.flags & radio.Channel.NO_IR == 0;
         w.scans.channels += 1;
         if (active) w.scans.active += 1 else w.scans.passive += 1;
+        if (offload) {
+            if (!active) passive |= @as(u64, 1) << @intCast(n_list);
+            list[n_list] = freq;
+            n_list += 1;
+            continue;
+        }
+        w.be.set_channel(w.be.ctx, freq);
         if (active) for (0..w.n_ssids) |k| {
             w.scan_seq +%= 1;
             const rates: []const u8 = if (freq < 3000) &.{ 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 } else &.{ 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
             if (station.probeRequest(&buf, w.st.own, w.scan_seq, w.scan_ssids[k][0..w.scan_ssid_lens[k]], rates, w.scan_ie[0..w.scan_ie_len])) |p| {
-                if (hwsim.send(w.hw, p)) w.scans.probes += 1;
+                if (w.be.send(w.be.ctx, p)) w.scans.probes += 1;
             }
         };
         timer.sleepMs(if (active) DWELL_ACTIVE_MS else DWELL_PASSIVE_MS);
     }
+    if (offload and n_list != 0 and !w.abort.load(.acquire)) {
+        const req: OffloadScan = .{
+            .freqs = list[0..n_list],
+            .passive = passive,
+            .ssids = w.scan_ssids[0..w.n_ssids],
+            .ssid_lens = w.scan_ssid_lens[0..w.n_ssids],
+            .ie = w.scan_ie[0..w.scan_ie_len],
+        };
+        if (w.be.scan.?(w.be.ctx, &req)) {
+            w.scans.offloaded += 1;
+            return;
+        }
+        // Not taken (the radio's driver gone, or its ring full): ended.
+        w.abort.store(true, .release);
+    }
     // Back to the BSS's channel.
-    w.mutex.lock();
-    if (w.st.state != .idle) hwsim.setChannel(w.hw, w.st.freq);
-    w.mutex.unlock();
+    if (!offload) {
+        w.mutex.lock();
+        if (w.st.state != .idle) w.be.set_channel(w.be.ctx, w.st.freq);
+        w.mutex.unlock();
+    }
     const aborted = w.abort.load(.acquire);
     w.scanning.store(false, .release);
     wireless.scanDone(w.wiphy, aborted);
+}
+
+/// The scan a radio that scans by itself said has ended (on its driver's
+/// thread): told to `nl80211` once, and only if one was running.
+pub fn scanEnded(ctx: *anyopaque, aborted: bool) void {
+    const w = the orelse return;
+    if (w.be.ctx != ctx or w.be.scan == null) return;
+    if (!w.scanning.swap(false, .acq_rel)) return;
+    wireless.scanDone(w.wiphy, aborted or w.abort.load(.acquire));
 }
 
 fn auth(ctx: *anyopaque, req: *const radio.AuthRequest) radio.Error!void {
     const w = ctxOf(ctx);
     w.mutex.lock();
     defer w.mutex.unlock();
-    hwsim.setChannel(w.hw, req.freq);
+    w.be.set_channel(w.be.ctx, req.freq);
     w.st.authenticate(req.bssid, req.freq, req.ssid, req.auth_type, req.ie, req.auth_data, clock.nanos(), &w.out) catch |e| return stationError(e);
     _ = finish(w);
     watchDeadline(w);
@@ -535,36 +623,82 @@ fn linkSetUp(ctx: *anyopaque, up: bool) bool {
 
 // Coming and going.
 
-/// The station on the virtual pair's first radio, as `wlan0`, its
-/// interface down: its wiphy's number, or null (no memory, or one is
-/// there already).
-pub fn plugVirtual() ?u32 {
+/// Held while a station comes or goes.
+var plugging: Mutex = .{};
+
+/// The hwsim radio's calls (its first radio's).
+fn hwsimSend(_: *anyopaque, f: []const u8) bool {
+    return hwsim.send(0, f);
+}
+fn hwsimSetChannel(_: *anyopaque, freq: u32) void {
+    hwsim.setChannel(0, freq);
+}
+
+/// A station made for radio `be` with address `addr` and the bands in
+/// `bands` (a bit per `radio.BAND_*`), not yet anywhere, or null.
+fn make(be: Backend, addr: Addr, bands: u32) ?*Wlan {
     if (the != null) return null;
     if (!teller_started) {
         _ = thread.spawn(teller, null) catch return null;
         teller_started = true;
     }
     const w = heap.allocator.create(Wlan) catch return null;
-    w.* = .{ .st = .{ .own = ADDR }, .hw = 0 };
+    w.* = .{ .st = .{ .own = addr }, .be = be, .desc = desc };
+    w.desc.perm_addr = addr;
+    for (0..radio.NUM_BANDS) |b| {
+        if (bands & (@as(u32, 1) << @intCast(b)) == 0) w.desc.bands[b] = null;
+    }
+    return w;
+}
+
+/// `w` made `nl80211`'s radio with its interface `wlan0`, down, and the
+/// stack's link: its wiphy's number, or null.
+fn register(w: *Wlan) ?u32 {
+    const idx = wireless.addRadio(.{ .ctx = w, .ops = &ops, .desc = &w.desc }, "wlan0") orelse return null;
+    w.wiphy = idx;
+    w.ifindex = wireless.firstInterface(idx);
+    var l: links.Link = .{ .index = w.ifindex, .mac = w.st.own, .ctx = w, .send = linkSend, .set_up = linkSetUp, .dhcp = true };
+    @memcpy(l.name[0..5], "wlan0");
+    l.name_len = 5;
+    _ = links.add(l);
+    return idx;
+}
+
+/// The station on the virtual pair's first radio, as `wlan0`, its
+/// interface down: its wiphy's number, or null (no memory, or one is
+/// there already).
+pub fn plugVirtual() ?u32 {
+    plugging.lock();
+    defer plugging.unlock();
+    const w = make(.{ .ctx = @ptrCast(&hwsim.stats), .send = hwsimSend, .set_channel = hwsimSetChannel }, ADDR, 1 << radio.BAND_2GHZ | 1 << radio.BAND_5GHZ) orelse return null;
+    w.hw = 0;
     the = w;
     if (!hwsim.attach(0, heard, w)) {
         the = null;
         heap.allocator.destroy(w);
         return null;
     }
-    const idx = wireless.addRadio(.{ .ctx = w, .ops = &ops, .desc = &desc }, "wlan0") orelse {
+    return register(w) orelse {
         hwsim.detach(0);
         the = null;
         heap.allocator.destroy(w);
         return null;
     };
-    w.wiphy = idx;
-    w.ifindex = wireless.firstInterface(idx);
-    var l: links.Link = .{ .index = w.ifindex, .mac = ADDR, .ctx = w, .send = linkSend, .set_up = linkSetUp, .dhcp = true };
-    @memcpy(l.name[0..5], "wlan0");
-    l.name_len = 5;
-    _ = links.add(l);
-    return idx;
+}
+
+/// The station on a card's radio (`pcradio.zig`), as `wlan0`, its
+/// interface down: its wiphy's number, or null (no memory, or a station
+/// is there already). What the radio hears comes to `receive`.
+pub fn plug(be: Backend, addr: Addr, bands: u32) ?u32 {
+    plugging.lock();
+    defer plugging.unlock();
+    const w = make(be, addr, bands) orelse return null;
+    the = w;
+    return register(w) orelse {
+        the = null;
+        heap.allocator.destroy(w);
+        return null;
+    };
 }
 
 /// Bring `wlan0` up or down, as `SIOCSIFFLAGS` would.
@@ -576,11 +710,27 @@ pub fn setUp(up: bool) bool {
 /// The station goes, once its threads are done and what it had to tell
 /// is told (within a few seconds): whether they were.
 pub fn unplug() bool {
+    plugging.lock();
+    defer plugging.unlock();
+    return unplugLocked();
+}
+
+/// The station on the radio of `Backend.ctx` `ctx` goes, as `unplug`;
+/// false if the station there is is on another (or none is there).
+pub fn unplugRadio(ctx: *anyopaque) bool {
+    plugging.lock();
+    defer plugging.unlock();
+    const w = the orelse return false;
+    if (w.be.ctx != ctx) return false;
+    return unplugLocked();
+}
+
+fn unplugLocked() bool {
     const w = the orelse return false;
     links.remove(w.ifindex);
     w.abort.store(true, .release);
     wireless.removeRadio(w.wiphy);
-    hwsim.detach(w.hw);
+    if (w.hw) |hw| hwsim.detach(hw);
     var waited: usize = 0;
     while (w.threads.load(.acquire) != 0 or !told()) : (waited += 1) {
         if (waited == 3000) return false;
@@ -600,7 +750,8 @@ pub fn scanStats() ?ScanStats {
 /// Whether the radio hears through the station there is (for the tests).
 pub fn listening() bool {
     const w = the orelse return false;
-    return hwsim.listener(w.hw) == @as(*anyopaque, w);
+    const hw = w.hw orelse return false;
+    return hwsim.listener(hw) == @as(*anyopaque, w);
 }
 
 /// What the station has counted (for the tests).

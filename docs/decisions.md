@@ -2808,15 +2808,44 @@ a process through its node, and written before it ran on the card:
   a host test checks over the whole bring-up against a model of the card
   with random contents.
 - **Not started on its own until it has run on the card.** The kernel
-  starts only the driver programs in its list
-  (`kernel/driver_programs.zig`), and the RTL8922AE's is not there yet:
-  it is run by hand, as root, on the card's node. Code that has only
+  makes the card a radio driven by a process
+  (`kernel/driver_programs.zig`) but does not start its driver: it is
+  run by hand, as root, on the card's node. Code that has only
   met a model of the card does not run on a machine unasked.
 - **Config space stays the kernel's.** Linux writes two fields of the
   card's PCIe config space while it brings it up (the completion
   timeout, ASPM's L1); the node gives config space read only, so the
   driver goes without them until a driver can be allowed a named,
   kernel-checked set of fields ([roadmap](todo.md)).
+
+### A card's radio driven by a process: the station stays in the kernel, a scan is handed whole
+
+Decided 2026-12-20 (`kernel/pcradio.zig`, `wlan.zig`). A Wi-Fi card's
+driver process is a radio below the kernel's station layer, as
+mac80211's drivers are below it on Linux:
+
+- **The process moves frames, the kernel is the station.** It attaches
+  to its device's slot (`WIFI_ATTACH`: its address, its bands, whether
+  its firmware scans); the station, `wlan0` and the wiphy are made then
+  and taken away when the process lets go of the device (dies, ends,
+  is revoked), on a thread of their own, as the station's threads take
+  time to stop. The next driver waits for that before it is a radio.
+  Nothing of 802.11's state (keys, the join, the control port) is in
+  the process.
+- **Rings in shared memory, as a network card's.** Frames to send, the
+  channel and scans one way, frames heard and a scan's end the other;
+  counters running free, each side told only when it put something into
+  a ring the other had emptied. The kernel takes nothing from the
+  process on trust: a kind it does not know, a frame too short or too
+  long and a counter that cannot be are refused and counted.
+- **A scan a firmware runs is handed to it whole.** The station layer
+  keeps the rules: it filters the channels by the regulatory domain,
+  marks those where sending first is forbidden as passive, and gives
+  the radio the list, the SSIDs and the elements; the radio says when
+  the scan ended. Linux's `rtw89` does the same through mac80211's
+  hardware scan. A radio without that visits the channels itself.
+- **One station at a time**: the first radio there (the virtual pair
+  in the test kernel, else a card) has it.
 
 
 ## The display and the desktop

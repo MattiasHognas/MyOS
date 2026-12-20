@@ -35,6 +35,7 @@ const iommu_cases = @import("iommu_cases.zig");
 const pcblock_cases = @import("pcblock_cases.zig");
 const pcnode_cases = @import("pcnode_cases.zig");
 const drmnode_cases = @import("drmnode_cases.zig");
+const pcradio_cases = @import("pcradio_cases.zig");
 const nvme_proc_cases = @import("nvme_proc_cases.zig");
 
 const log = std.log.scoped(.tests);
@@ -3117,6 +3118,23 @@ fn processDrmNode() TestError!void {
         return;
     };
     try expectChecks("DRM node of a driver process", failed);
+    try check(root.drivers.iommu.domainsInUse() == domains_before);
+}
+
+/// The `userdriver` scenarios' too: a Wi-Fi radio whose driver is a
+/// process, `/test/wifi_radio` on the edu device (`pcradio_cases.zig`),
+/// joined by `/test/wifi_join radio`. Skipped where there is no such
+/// device.
+fn processRadio() TestError!void {
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const domains_before = root.drivers.iommu.domainsInUse();
+    const failed = pcradio_cases.run() orelse {
+        root.print("  skipped: no edu device behind an IOMMU\n", .{});
+        return;
+    };
+    if (pcradio_cases.join_failed != 0) report("/test/wifi_join radio failed check", pcradio_cases.join_failed);
+    try expectChecks("radio of a driver process", failed);
     try check(root.drivers.iommu.domainsInUse() == domains_before);
 }
 
@@ -6923,6 +6941,7 @@ fn runCases() noreturn {
         .{ .name = "driver processes: a disk whose driver is a process (ring 3): read and written through its rings and the IOMMU, stray DMA stopped, another geometry and bad tags refused, a killed driver's requests ended once by the next, 256 in flight, a stuck driver killed, no driver: NoDevice", .func = processDisk },
         .{ .name = "driver processes: a device node the driver serves (ring 3): its opens and ioctls forwarded, pointers in an argument read and written for it, its DMA outside its memory stopped, a killed driver's call ENODEV and the node served by the next", .func = processNode },
         .{ .name = "driver processes: a DRM render node the driver serves (ring 3): drmGetVersion names it, its PCI device in /sys, a buffer it makes mapped, exported as a dma-buf and imported by another program, freed at its last handle, its event wakes a poll, a killed driver's call ENODEV, the buffers still the programs', the node served by the next", .func = processDrmNode },
+        .{ .name = "driver processes: a Wi-Fi radio whose driver is a process (ring 3): the station with its attach, a scan by the radio, a WPA2 join and data through it, gone with the driver and back with the next, bad entries refused", .func = processRadio },
         .{ .name = "NVMe driver process: writes read back: sizes past a request's largest, page offsets, FUA, the ends of the disk and partitions, flush, completions by interrupt", .func = onProcessDisk(nvmeWrites) },
         .{ .name = "NVMe driver process: several threads at once, own blocks, own patterns, several commands in flight", .func = onProcessDisk(nvmeParallel) },
         .{ .name = "NVMe driver process: a status that allows it is sent again; Do Not Retry, or too many tries, is one error", .func = onProcessDisk(nvmeStatusRetry) },
