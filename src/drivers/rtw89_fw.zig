@@ -419,6 +419,8 @@ pub const NEEDED_ELEMENTS: u32 = blk: {
 pub const Element = struct {
     id: u32,
     ver: [4]u8,
+    /// The chip id the element is for (0: any), as the XTAL SI names it.
+    aid: u16,
     priv: [8]u8,
     body: []const u8,
 };
@@ -441,6 +443,7 @@ pub const Elements = struct {
         const el: Element = .{
             .id = le32(e.file, e.at),
             .ver = e.file[e.at + 8 ..][0..4].*,
+            .aid = std.mem.readInt(u16, e.file[e.at + 12 ..][0..2], .little),
             .priv = e.file[e.at + 24 ..][0..8].*,
             .body = e.file[e.at + ELEMENT_HDR_SIZE ..][0..size],
         };

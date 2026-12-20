@@ -51,7 +51,7 @@ pub const Features = struct {
     scan_ver: u8,
 };
 
-fn atLeast(v: fw.Version, minor: u8, sub: u8, idx: u8) bool {
+pub fn atLeast(v: fw.Version, minor: u8, sub: u8, idx: u8) bool {
     if (v.major != 0) return v.major > 0;
     if (v.minor != minor) return v.minor > minor;
     if (v.sub != sub) return v.sub > sub;

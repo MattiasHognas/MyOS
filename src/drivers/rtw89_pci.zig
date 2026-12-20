@@ -215,6 +215,34 @@ pub const Rings = struct {
         io.w16(regs.rxbdIdx(@intCast(ch)), @intCast(r.rx_wp[ch]));
     }
 
+    /// The descriptors of TX channel `ch` the card has taken since the
+    /// last look (`rtw89_pci_txbd_recalc`).
+    pub fn reclaimTx(r: *Rings, io: anytype, ch: usize) u32 {
+        const idx = io.r32(regs.txbdIdx(@intCast(ch)));
+        const hw: u32 = regs.get(regs.TXBD_HW_IDX_MASK, idx) % TX_LEN;
+        const rp = r.tx_rp[ch];
+        r.tx_rp[ch] = hw;
+        return if (hw >= rp) hw - rp else TX_LEN - (rp - hw);
+    }
+
+    /// The descriptors of TX channel `ch` free (`rtw89_pci_get_avail_txbd_num`:
+    /// one is always left empty).
+    pub fn txAvail(r: *const Rings, ch: usize) u32 {
+        const wp = r.tx_wp[ch];
+        const rp = r.tx_rp[ch];
+        const used = if (wp >= rp) wp - rp else TX_LEN - (rp - wp);
+        return TX_LEN - 1 - used;
+    }
+
+    /// One WD page put on TX channel `ch` (`rtw89_pci_txbd_submit`): its
+    /// descriptor, the host index moved on (`rtw89_pci_tx_kick_off`).
+    pub fn submitTx(r: *Rings, io: anytype, ch: usize, iova: u64, len: u16) void {
+        const wp = r.tx_wp[ch];
+        r.writeBd(txRingOffset(ch) + wp * BD_SIZE, len, TXBD_OPT_LS | optHi(iova), @truncate(iova));
+        r.tx_wp[ch] = (wp + 1) % TX_LEN;
+        io.w16(regs.txbdIdx(@intCast(ch)), @intCast(r.tx_wp[ch]));
+    }
+
     fn h2cInFlight(r: *const Rings) u32 {
         const wp = r.tx_wp[CH_H2C];
         const rp = r.tx_rp[CH_H2C];

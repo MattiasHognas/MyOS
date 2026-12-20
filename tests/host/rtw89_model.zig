@@ -11,12 +11,23 @@
 //! packet memories set up only with the DMAC on, the rings given to the
 //! card only while its DMA is off, H2C commands only once the CPU's path
 //! for them is ready, download data only once the header was taken, the
-//! efuse read only with its power cut released.
+//! efuse read only with its power cut released; a band's CMAC written
+//! only once it is powered and on (the second band's at its own
+//! registers, `band1_offset` above the first's), the packet memories'
+//! quotas changed only while they are off, the firmware told of the
+//! second band only once its CMAC and BB are on, a station's join and
+//! CAM entries only for a role made, and an address CAM entry pointing
+//! only at security CAM entries the firmware was given.
+//!
+//! Its interrupt: the status bits of `rtw89_intr.zig` under their masks
+//! raise it, each rise counted as one MSI (`irqs`).
 
 const std = @import("std");
 const rtw = @import("rtw89");
 const regs = rtw.regs;
 const mr = rtw.regs_mac;
+const intr = rtw.intr;
+const radio_model = @import("rtw89_radio_model.zig");
 
 pub const Write = struct { off: u32, width: u8, value: u32 };
 
@@ -72,6 +83,48 @@ pub const Model = struct {
     ap_rssi_raw: u16 = 0,
     /// Answer no command (the firmware hung).
     mute: bool = false,
+    /// The RF registers and the calibrations (`rtw89_radio_model.zig`).
+    radio: radio_model.Radio = .{},
+
+    /// The second band and the station as the firmware was told of them.
+    dbcc_on: bool = false,
+    /// The quotas PLE counted its available pages of, in order.
+    aval_updates: std.ArrayList(u8) = .empty,
+    /// A band's sender busy (to test its idle poll).
+    ptcl_busy: bool = false,
+    roles: [128]bool = @splat(false),
+    joins: u32 = 0,
+    /// The address CAM entries: valid, their MAC ID, security entries in
+    /// use and each's security CAM entry.
+    acam: [128]AddrCam = @splat(.{}),
+    /// The security CAM's entries the firmware was given, with their key
+    /// words.
+    scam: [32]?[4]u32 = @splat(null),
+    dctls: u32 = 0,
+    /// The address CAM command's length this firmware takes.
+    addr_cam_len: usize = 60,
+    /// Refuse (done acknowledgement with an error) commands of this class.
+    refuse_class: ?u8 = null,
+    /// MSIs raised, and whether the interrupt is up now.
+    irqs: u32 = 0,
+    irq_up: bool = false,
+
+    /// Frames sent on the data and management channels, as the card took
+    /// them; the status their release reports give; reports held back
+    /// (to fill the slots); the release reports queue's packets.
+    tx_rp: [13]u32 = @splat(0),
+    sent: std.ArrayList(TxFrame) = .empty,
+    tx_status: u8 = 0,
+    hold_rpp: bool = false,
+    held: std.ArrayList(u32) = .empty,
+    rpq_pending: std.ArrayList([]u8) = .empty,
+    rpq_hw: u32 = 0,
+    rpq_tag: u32 = 1,
+    /// The third word of the next frame's RX descriptor (its decryption
+    /// and aggregation flags).
+    next_d3: u32 = 0,
+    /// Default CMAC tables taken.
+    cctls: u32 = 0,
 
     pub fn init(gpa: std.mem.Allocator) !*Model {
         const m = try gpa.create(Model);
@@ -87,7 +140,15 @@ pub const Model = struct {
         m.data[1].deinit(m.gpa);
         for (m.pending.items) |p| m.gpa.free(p);
         m.pending.deinit(m.gpa);
+        for (m.cmds.items) |c| m.gpa.free(c.body);
         m.cmds.deinit(m.gpa);
+        m.aval_updates.deinit(m.gpa);
+        for (m.sent.items) |s| m.gpa.free(s.frame);
+        m.sent.deinit(m.gpa);
+        m.held.deinit(m.gpa);
+        for (m.rpq_pending.items) |p| m.gpa.free(p);
+        m.rpq_pending.deinit(m.gpa);
+        m.radio.deinit(m.gpa);
         m.writes.deinit(m.gpa);
         m.violations.deinit(m.gpa);
         m.gpa.free(m.reg);
@@ -137,6 +198,8 @@ pub const Model = struct {
             regs.SYS_WL_EFUSE_CTRL & ~@as(u32, 3) => m.get(off) | (regs.AUTOLOAD_SUS << 16),
             regs.EFUSE_MAC_ADDR_PCIE => @as(u32, m.mac_addr[0]) | @as(u32, m.mac_addr[1]) << 8 | @as(u32, m.mac_addr[2]) << 16 | @as(u32, m.mac_addr[3]) << 24,
             regs.EFUSE_MAC_ADDR_PCIE + 4 => (m.get(off) & 0xFFFF_0000) | @as(u32, m.mac_addr[4]) | @as(u32, m.mac_addr[5]) << 8,
+            PTCL_TX_CTN_SEL => (m.get(off) & ~@as(u32, 0x80)) | @as(u32, if (m.ptcl_busy) 0x80 else 0),
+            intr.PCIE_HISR => m.indicators(),
             else => m.get(off),
         };
     }
@@ -169,6 +232,40 @@ pub const Model = struct {
         const new = m.get(base);
         m.check(base, old, new, off);
         m.behave(base, old, new, off, width);
+        m.updateIrq();
+    }
+
+    const PTCL_TX_CTN_SEL: u32 = 0x108EC;
+
+    // The interrupt.
+
+    /// `PCIE_HISR` as the card shows it: a group's bit while it has a
+    /// status bit under its mask.
+    fn indicators(m: *Model) u32 {
+        var v: u32 = 0;
+        if (m.get(intr.HISR0) & m.get(intr.HIMR0) != 0) v |= intr.HS0_IND_INT;
+        if (m.get(intr.HAXI_HISR00) & m.get(intr.HAXI_HIMR00) != 0) v |= intr.HCI_AXIDMA_INT;
+        return v;
+    }
+
+    /// The interrupt up while an indicator under `PCIE_HIMR0` or a queue's
+    /// status under its mask is set; each rise an MSI.
+    fn updateIrq(m: *Model) void {
+        const up = m.indicators() & m.get(intr.PCIE_HIMR0) != 0 or
+            m.get(intr.PCIE_DMA_ISR) & m.get(intr.PCIE_DMA_IMR_0_V1) != 0;
+        if (up and !m.irq_up) m.irqs += 1;
+        m.irq_up = up;
+    }
+
+    /// A status bit set by the card.
+    fn raiseStatus(m: *Model, reg: u32, bits: u32) void {
+        m.raw(reg, m.get(reg) | bits);
+        m.updateIrq();
+    }
+
+    /// The firmware halted with an error to report.
+    pub fn halt(m: *Model) void {
+        m.raiseStatus(intr.HISR0, intr.HALT_C2H_INT);
     }
 
     /// The order rules (see the file's head).
@@ -206,17 +303,23 @@ pub const Model = struct {
         if (base >= regs.BBMCU_ADDR_OFFSET + 0x6800 and base < regs.BBMCU_ADDR_OFFSET + 0x7000 and
             m.get(regs.DMAC_SYS_CR32B) & 0xFFFF != 0x7FF9)
             m.violate("BB MCU written before its preinit");
-        if (base >= 0x10000 and base < 0x18000 and base != regs.CMAC_FUNC_EN and base != regs.CK_EN) {
-            const on = m.get(regs.FEN_RST_ENABLE) & regs.CMAC0_FEN != 0 and
-                m.get(regs.CMAC_FUNC_EN) & regs.CMAC_FUNC_EN_SET == regs.CMAC_FUNC_EN_SET;
-            if (!on) m.violate("CMAC register written before its power and functions");
+        if (base >= 0x10000 and base < 0x18000) {
+            const band: u32 = if (base >= 0x10000 + regs.CMAC1_OFFSET) 1 else 0;
+            const at = band * regs.CMAC1_OFFSET;
+            if (base != regs.CMAC_FUNC_EN + at and base != regs.CK_EN + at) {
+                const fen = if (band == 0) regs.CMAC0_FEN else regs.CMAC1_FEN;
+                const on = m.get(regs.FEN_RST_ENABLE) & fen != 0 and
+                    m.get(regs.CMAC_FUNC_EN + at) & regs.CMAC_FUNC_EN_SET == regs.CMAC_FUNC_EN_SET;
+                if (!on) m.violate(if (band == 0) "CMAC register written before its power and functions" else "second CMAC's register written before its power and functions");
+            }
         }
         const hfc = (base >= mr.CH0_PAGE_CTRL and base < mr.CH0_PAGE_CTRL + 48) or base == mr.PUB_PAGE_CTRL1 or
             base == mr.PUB_PAGE_CTRL2 or base == mr.WP_PAGE_CTRL1 or base == mr.WP_PAGE_CTRL2;
         if (hfc and m.get(regs.HCI_FC_CTRL) & regs.HCI_FC_EN != 0) m.violate("flow control set while it runs");
         const quota = (base >= regs.WDE_QTA0_CFG and base < regs.WDE_QTA0_CFG + 20) or
             (base >= regs.PLE_QTA0_CFG and base < regs.PLE_QTA0_CFG + 52);
-        if (quota and m.get(regs.DMAC_FUNC_EN) & (regs.DLE_WDE_EN | regs.DLE_PLE_EN) != 0) m.violate("DLE quota set while it runs");
+        // (Given again unchanged while they run is the quota change's way.)
+        if (quota and old != new and m.get(regs.DMAC_FUNC_EN) & (regs.DLE_WDE_EN | regs.DLE_PLE_EN) != 0) m.violate("DLE quota changed while it runs");
         if (base >= 0x8000 and base < regs.BBMCU_ADDR_OFFSET and m.mac_state != regs.MAC_ON)
             m.violate("MAC register written with the MAC off");
     }
@@ -273,9 +376,14 @@ pub const Model = struct {
                 m.raw(regs.PLE_INI_STATUS, rdy);
             },
             regs.HAXI_INIT_CFG1 => m.raw(base, new & ~regs.SET_BDRAM_BOUND),
+            regs.TXBD_RWPTR_CLR1 => for (m.tx_rp[0..rtw.pci.CH_H2C]) |*p| {
+                p.* = 0;
+            },
             regs.RXBD_RWPTR_CLR1 => {
                 m.rx_hw = 0;
                 m.rx_tag = 1;
+                m.rpq_hw = 0;
+                m.rpq_tag = 1;
                 m.raw(regs.rxbdIdx(rtw.pci.RXQ), 0);
                 m.raw(regs.rxbdIdx(rtw.pci.RPQ), 0);
             },
@@ -284,7 +392,14 @@ pub const Model = struct {
             mr.MLO_INIT_CTL => if (old & mr.MLO_TABLE_REINIT != 0 and new & mr.MLO_TABLE_REINIT == 0) {
                 m.raw(base, new | mr.MLO_TABLE_INIT_DONE);
             },
-            mr.ADDR_CAM_CTRL => m.raw(base, new & ~mr.ADDR_CAM_CLR),
+            mr.ADDR_CAM_CTRL, mr.ADDR_CAM_CTRL + regs.CMAC1_OFFSET => m.raw(base, new & ~mr.ADDR_CAM_CLR),
+            rtw.dbcc.PLE_BUFMGN_CTL => if (new & rtw.dbcc.PLE_AVAL_UPD_REQ != 0) {
+                m.aval_updates.append(m.gpa, @intCast(regs.get(rtw.dbcc.PLE_AVAL_UPD_QTAID_MASK, new))) catch {};
+                m.raw(base, new & ~rtw.dbcc.PLE_AVAL_UPD_REQ);
+            },
+            // Status bits cleared by writing them.
+            intr.HISR0, intr.HAXI_HISR00, intr.PCIE_DMA_ISR => m.raw(base, old & ~new),
+            intr.PCIE_HISR => m.raw(base, 0),
             mr.RESPBA_CAM_CTRL => m.raw(base, (new & ~mr.BACAM_RST_MASK) | regs.field(mr.BACAM_RST_MASK, mr.BACAM_RST_DONE)),
             regs.HCI_FC_CTRL => if (new & regs.HCI_FC_EN != 0) {
                 m.raw(mr.PUB_PAGE_INFO1, 0);
@@ -303,8 +418,11 @@ pub const Model = struct {
             },
             else => {},
         }
+        m.radio.wrote(m.gpa, m.reg, base, old, m.get(base));
         if (base == regs.txbdIdx(rtw.pci.CH_H2C) and off == base and width == 2) m.kick(@truncate(new));
         if (base == regs.rxbdIdx(rtw.pci.RXQ) and off == base and width == 2) m.deliver();
+        if (base == regs.rxbdIdx(rtw.pci.RPQ) and off == base and width == 2) m.deliverRpq();
+        if (base >= regs.txbdIdx(0) and base < regs.txbdIdx(rtw.pci.CH_H2C) and off == base and width == 2) m.txKick((base - regs.txbdIdx(0)) / 4, @truncate(new));
     }
 
     /// The H2C ring's new host index: the card takes each packet.
@@ -398,7 +516,9 @@ pub const Model = struct {
 
     // The firmware at work.
 
-    pub const Cmd = struct { class: u8, func: u8, seq: u8, len: u32 };
+    /// A command as the firmware took it; `at`: the writes made before it.
+    pub const Cmd = struct { class: u8, func: u8, seq: u8, len: u32, rack: bool, dack: bool, body: []u8, at: usize };
+    pub const AddrCam = struct { valid: bool = false, mac_id: u8 = 0, sec_map: u8 = 0, sec_ent: [7]u8 = @splat(0) };
     pub const ScanChan = struct { ch: u8, band: u8, dfs: bool, pkt_ids: [8]u8, period: u32, w1: u32 };
 
     /// An H2C command to the running firmware: recorded, and answered as
@@ -412,9 +532,16 @@ pub const Model = struct {
         const class: u8 = @intCast(regs.get(regs.genmask(7, 2), h0));
         const func: u8 = @intCast(regs.get(regs.genmask(15, 8), h0));
         const seq: u8 = @intCast(h0 >> 24);
-        m.cmds.append(m.gpa, .{ .class = class, .func = func, .seq = seq, .len = @intCast(body.len - 8) }) catch {};
-        if (m.mute or cat != 1 or class != rtw.scan.H2C_CL_MAC_FW_OFLD) return;
+        if (cat == 2) return m.radio.command(m, class, func, body[8..]);
         const b = body[8..];
+        const copy = m.gpa.dupe(u8, b) catch return;
+        m.cmds.append(m.gpa, .{ .class = class, .func = func, .seq = seq, .len = @intCast(b.len), .rack = h1 & regs.bit(14) != 0, .dack = h1 & regs.bit(15) != 0, .body = copy, .at = m.writes.items.len }) catch m.gpa.free(copy);
+        if (m.mute or cat != 1) return;
+        if (class != rtw.scan.H2C_CL_MAC_FW_OFLD) {
+            const ok = m.station(class, func, b);
+            if (h1 & regs.bit(15) != 0) m.doneAckOf(class, func, seq, if (ok and m.refuse_class != class) 0 else 1);
+            return;
+        }
         switch (func) {
             rtw.scan.H2C_FUNC_PACKET_OFLD => {
                 const w = std.mem.readInt(u32, b[0..4], .little);
@@ -477,7 +604,89 @@ pub const Model = struct {
     }
 
     fn doneAck(m: *Model, func: u8, seq: u8, ret: u8) void {
-        m.c2h(0, 1, .{ 1 | @as(u32, rtw.scan.H2C_CL_MAC_FW_OFLD) << 2 | @as(u32, func) << 8 | @as(u32, ret) << 16 | @as(u32, seq) << 24, 0 });
+        m.doneAckOf(rtw.scan.H2C_CL_MAC_FW_OFLD, func, seq, ret);
+    }
+
+    fn doneAckOf(m: *Model, class: u8, func: u8, seq: u8, ret: u8) void {
+        m.c2h(0, 1, .{ 1 | @as(u32, class) << 2 | @as(u32, func) << 8 | @as(u32, ret) << 16 | @as(u32, seq) << 24, 0 });
+    }
+
+    fn word(b: []const u8, i: usize) u32 {
+        return std.mem.readInt(u32, b[4 * i ..][0..4], .little);
+    }
+
+    /// The commands for the second band, the station and its keys: their
+    /// sizes, and their order (see the file's head). Whether it was taken.
+    fn station(m: *Model, class: u8, func: u8, b: []const u8) bool {
+        switch (class) {
+            rtw.dbcc.H2C_CL_MAC_MEDIA_RPT => switch (func) {
+                rtw.dbcc.H2C_FUNC_NOTIFY_DBCC => {
+                    if (b.len != 4) return m.bad("DBCC notice's size wrong");
+                    const bb1 = rtw.dbcc.FEN_BB1PLAT_RSTB | rtw.dbcc.FEN_BB1_IP_RSTN;
+                    const fen = m.get(regs.FEN_RST_ENABLE);
+                    if (word(b, 0) & 1 != 0 and (fen & regs.CMAC1_FEN == 0 or fen & bb1 != bb1))
+                        return m.bad("firmware told of the second band before its CMAC and BB");
+                    m.dbcc_on = word(b, 0) & 1 != 0;
+                },
+                rtw.role.H2C_FUNC_MAC_FWROLE_MAINTAIN => {
+                    if (b.len != 4) return m.bad("role command's size wrong");
+                    const id = word(b, 0) & 0x7F;
+                    const mode = regs.get(regs.genmask(12, 10), word(b, 0));
+                    if (mode == rtw.role.ROLE_CREATE) {
+                        if (m.roles[id]) return m.bad("a role made twice");
+                        m.roles[id] = true;
+                    } else if (mode == rtw.role.ROLE_REMOVE) {
+                        if (!m.roles[id]) return m.bad("a role removed that was not made");
+                        m.roles[id] = false;
+                    }
+                },
+                rtw.role.H2C_FUNC_MAC_JOININFO => {
+                    if (b.len != 12) return m.bad("join information not in its BE form");
+                    if (!m.roles[word(b, 0) & 0x7F]) return m.bad("join information for a role not made");
+                    m.joins += 1;
+                },
+                else => {},
+            },
+            rtw.role.H2C_CL_MAC_ADDR_CAM_UPDATE => {
+                if (b.len != m.addr_cam_len) return m.bad("address CAM command not this firmware's size");
+                const idx = word(b, 1) & 0xFF;
+                const valid = word(b, 2) & 1 != 0;
+                const id: u8 = @truncate(word(b, 8));
+                if (valid and !m.roles[id]) return m.bad("address CAM entry for a role not made");
+                const map: u8 = @truncate(word(b, 10));
+                var ent: [7]u8 = undefined;
+                ent[0] = @truncate(word(b, 10) >> 8);
+                ent[1] = @truncate(word(b, 10) >> 16);
+                ent[2] = @truncate(word(b, 10) >> 24);
+                for (0..4) |i| ent[3 + i] = @truncate(word(b, 11) >> @intCast(8 * i));
+                for (0..7) |i| {
+                    if (map >> @intCast(i) & 1 != 0 and (ent[i] >= 32 or m.scam[ent[i]] == null))
+                        return m.bad("address CAM entry points at a security entry not given");
+                }
+                m.acam[idx] = .{ .valid = valid, .mac_id = id, .sec_map = map, .sec_ent = ent };
+            },
+            rtw.cam.H2C_CL_MAC_SEC_CAM => {
+                if (b.len != 24) return m.bad("security CAM command's size wrong");
+                const idx = word(b, 0) & 0xFF;
+                if (idx >= 32) return m.bad("security CAM entry out of range");
+                m.scam[idx] = .{ word(b, 2), word(b, 3), word(b, 4), word(b, 5) };
+            },
+            rtw.cam.H2C_CL_MAC_FR_EXCHG => {
+                if (func == rtw.cam.H2C_FUNC_MAC_DCTLINFO_UD_V2 and b.len != rtw.cam.DCTL_V2_LEN) return m.bad("DMAC table command's size wrong");
+                if (!m.roles[word(b, 0) & 0x7F]) return m.bad("a MAC ID's table before its role");
+                if (func == rtw.port.H2C_FUNC_MAC_CCTLINFO_UD_G7) {
+                    if (b.len != rtw.port.CCTL_G7_LEN) return m.bad("CMAC table command's size wrong");
+                    m.cctls += 1;
+                } else m.dctls += 1;
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn bad(m: *Model, what: []const u8) bool {
+        m.violate(what);
+        return false;
     }
 
     fn scanRsp(m: *Model, ch: u8, reason: u32, status: u32) void {
@@ -522,8 +731,17 @@ pub const Model = struct {
         @memset(buf, 0);
         const d0 = @as(u32, @intCast(pkt.len)) | kind << 24 | @as(u32, if (phy != 0) 1 else 0) << 22;
         std.mem.writeInt(u32, buf[0..4], d0, .little);
+        std.mem.writeInt(u32, buf[12..16], m.next_d3, .little);
+        m.next_d3 = 0;
         if (rssi_raw) |r| std.mem.writeInt(u32, buf[24..28], r, .little);
         @memcpy(buf[24 + phy ..], pkt);
+        m.pending.append(m.gpa, buf) catch return m.gpa.free(buf);
+        m.deliver();
+    }
+
+    /// A whole RX buffer for the RX queue: descriptor and packet.
+    pub fn queueRaw(m: *Model, bytes: []const u8) void {
+        const buf = m.gpa.dupe(u8, bytes) catch return;
         m.pending.append(m.gpa, buf) catch return m.gpa.free(buf);
         m.deliver();
     }
@@ -553,6 +771,7 @@ pub const Model = struct {
             m.rx_tag = m.rx_tag % 0x1FFF + 1;
             m.rx_hw = (m.rx_hw + 1) % rtw.pci.RX_LEN;
             m.raw(idx_reg, (m.get(idx_reg) & 0xFFFF) | m.rx_hw << 16);
+            m.raiseStatus(intr.PCIE_DMA_ISR, intr.RX_RX0P2);
         }
     }
 
@@ -564,5 +783,119 @@ pub const Model = struct {
             }
         }
         return null;
+    }
+
+    // Frames sent.
+
+    /// A frame as the card took it: its channel, its WD (body and info),
+    /// its page's sequence number, its bytes gathered from its address
+    /// entries.
+    pub const TxFrame = struct { ch: u32, wd: [64]u8, seq: u16, frame: []u8 };
+
+    /// A TX channel's new host index: each WD page taken, its frame
+    /// gathered, a release report for it queued (or held back).
+    fn txKick(m: *Model, ch: u32, wp: u16) void {
+        const hci = m.get(regs.HCI_FUNC_EN) & regs.HCI_TXDMA_EN != 0;
+        const dma = m.get(regs.HAXI_INIT_CFG1) & regs.TXDMA_EN != 0;
+        const open = m.get(regs.HAXI_DMA_STOP1) & regs.stopCh(@intCast(ch)) == 0;
+        if (!hci or !dma or !open) return m.violate("TX kicked with its DMA off or its channel stopped");
+        const ring = @as(u64, m.get(regs.txbdDesaL(ch) + 4)) << 32 | m.get(regs.txbdDesaL(ch));
+        while (m.tx_rp[ch] != wp) {
+            const bd = m.dmaSlice(ring + m.tx_rp[ch] * 8, 8) orelse return m.violate("TX ring not in DMA memory");
+            const len = std.mem.readInt(u16, bd[0..2], .little);
+            const opt = std.mem.readInt(u16, bd[2..4], .little);
+            const lo = std.mem.readInt(u32, bd[4..8], .little);
+            const hi: u64 = regs.get(regs.genmask(13, 6), opt);
+            m.tx_rp[ch] = (m.tx_rp[ch] + 1) % rtw.pci.TX_LEN;
+            const page = m.dmaSlice(hi << 32 | lo, len) orelse return m.violate("WD page not in DMA memory");
+            m.takeWd(ch, page);
+        }
+        const idx = regs.txbdIdx(ch);
+        m.raw(idx, (m.get(idx) & ~regs.TXBD_HW_IDX_MASK) | regs.field(regs.TXBD_HW_IDX_MASK, m.tx_rp[ch]));
+    }
+
+    fn takeWd(m: *Model, ch: u32, page: []const u8) void {
+        if (page.len < 64 + 8 + 6) return m.violate("WD page shorter than its parts");
+        const w0 = word(page, 0);
+        if (regs.get(regs.genmask(19, 16), w0) != ch) m.violate("WD's channel not the ring's");
+        if (w0 & regs.bit(22) == 0 or w0 & regs.bit(7) == 0) m.violate("WD without its info or page bit");
+        const n = regs.get(regs.genmask(31, 26), word(page, 1));
+        if (64 + 8 + n * 6 != page.len) return m.violate("WD page's length not its parts'");
+        const seq0 = std.mem.readInt(u16, page[64..66], .little);
+        if (seq0 & 0x8000 == 0) m.violate("WD page's sequence not valid");
+        var bytes: std.ArrayList(u8) = .empty;
+        for (0..n) |i| {
+            const e = page[72 + 6 * i ..][0..6];
+            const lo = std.mem.readInt(u16, e[0..2], .little);
+            const dma = @as(u64, (lo >> 11) & 0xF) << 32 | @as(u64, std.mem.readInt(u16, e[4..6], .little)) << 16 | std.mem.readInt(u16, e[2..4], .little);
+            const piece = m.dmaSlice(dma, lo & 0x7FF) orelse {
+                bytes.deinit(m.gpa);
+                return m.violate("frame not in DMA memory");
+            };
+            bytes.appendSlice(m.gpa, piece) catch return;
+            if ((lo & 0x8000 != 0) != (i + 1 == n)) m.violate("address entry's last bit wrong");
+        }
+        const size = regs.get(regs.genmask(13, 0), word(page, 2));
+        if (size != bytes.items.len) m.violate("WD's packet size not its frame's");
+        var tf: TxFrame = .{ .ch = ch, .wd = undefined, .seq = seq0 & 0x7FFF, .frame = bytes.toOwnedSlice(m.gpa) catch return };
+        @memcpy(&tf.wd, page[0..64]);
+        m.sent.append(m.gpa, tf) catch return m.gpa.free(tf.frame);
+        const qsel = regs.get(regs.genmask(22, 17), word(page, 2));
+        const macid = regs.get(regs.genmask(31, 24), word(page, 2));
+        const rpp = @as(u32, tf.seq) << 16 | @as(u32, m.tx_status) << 13 | qsel << 8 | macid;
+        if (m.hold_rpp) {
+            m.held.append(m.gpa, rpp) catch {};
+        } else m.releaseReports(&.{rpp});
+    }
+
+    /// Release reports sent, in one buffer of the release reports' queue.
+    pub fn releaseReports(m: *Model, rpps: []const u32) void {
+        const buf = m.gpa.alloc(u8, 24 + 4 * rpps.len) catch return;
+        @memset(buf, 0);
+        std.mem.writeInt(u32, buf[0..4], @as(u32, @intCast(4 * rpps.len)) | 2 << 24, .little);
+        for (rpps, 0..) |r, i| std.mem.writeInt(u32, buf[24 + 4 * i ..][0..4], r, .little);
+        m.rpq_pending.append(m.gpa, buf) catch return m.gpa.free(buf);
+        m.deliverRpq();
+    }
+
+    /// The held reports let go, in one buffer.
+    pub fn releaseHeld(m: *Model) void {
+        m.hold_rpp = false;
+        m.releaseReports(m.held.items);
+        m.held.clearRetainingCapacity();
+    }
+
+    /// The release reports' packets put in the buffers given back.
+    fn deliverRpq(m: *Model) void {
+        const idx_reg = regs.rxbdIdx(rtw.pci.RPQ);
+        const ring = @as(u64, m.get(regs.rxbdDesaL(rtw.pci.RPQ) + 4)) << 32 | m.get(regs.rxbdDesaL(rtw.pci.RPQ));
+        while (m.rpq_pending.items.len > 0) {
+            const host = m.get(idx_reg) & 0xFFF;
+            if (m.rpq_hw == host) return;
+            const bd = m.dmaSlice(ring + m.rpq_hw * 8, 8) orelse return m.violate("RP ring not in DMA memory");
+            const opt = std.mem.readInt(u16, bd[2..4], .little);
+            const lo = std.mem.readInt(u32, bd[4..8], .little);
+            const hi: u64 = regs.get(regs.genmask(13, 6), opt);
+            const p = m.rpq_pending.orderedRemove(0);
+            defer m.gpa.free(p);
+            const dst = m.dmaMut(hi << 32 | lo, p.len + 4) orelse return m.violate("RP buffer not in DMA memory");
+            @memcpy(dst[4..], p);
+            std.mem.writeInt(u32, dst[0..4], @as(u32, @intCast(p.len)) | regs.bit(14) | m.rpq_tag << 16, .little);
+            m.rpq_tag = m.rpq_tag % 0x1FFF + 1;
+            m.rpq_hw = (m.rpq_hw + 1) % rtw.pci.RX_LEN;
+            m.raw(idx_reg, (m.get(idx_reg) & 0xFFFF) | m.rpq_hw << 16);
+            m.raiseStatus(intr.PCIE_DMA_ISR, intr.RX_RPQ0);
+        }
+    }
+
+    /// The firmware halted with error code `err`, or its watchdog ran
+    /// out.
+    pub fn haltWith(m: *Model, err: u32) void {
+        m.raw(regs.HALT_C2H, err);
+        m.raw(regs.HALT_C2H_CTRL, 1);
+        m.raiseStatus(intr.HISR0, intr.HALT_C2H_INT);
+    }
+    pub fn watchdog(m: *Model) void {
+        m.raiseStatus(intr.HISR0, intr.WDT_TIMEOUT_INT);
     }
 };

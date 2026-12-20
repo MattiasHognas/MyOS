@@ -13,7 +13,8 @@
 //! which may not be done where the claim ends), and the next attach waits
 //! for that.
 //!
-//! What the station asks (frames to send, a channel, a scan) is copied
+//! What the station asks (frames to send, a channel, a scan, and what its
+//! network is now) is copied
 //! into the next slot of the kernel's ring under the slot's lock, and the
 //! process told if it had emptied the ring. What the process tells comes
 //! in on `WIFI_KICK`, on its thread: each entry copied out of its slot
@@ -211,6 +212,20 @@ fn abortScan(ctx: *anyopaque) void {
     _ = put(ctxOf(ctx), uapi.WIFI_TX_SCAN_ABORT, 0, 0, {}, fillNothing);
 }
 
+fn fillLink(l: *const wlan.Link, dst: []u8) void {
+    const out: *align(1) uapi.WifiLink = @ptrCast(dst.ptr);
+    out.* = linkOf(l);
+}
+
+/// What the kernel's ring carries for the station's network `l`.
+pub fn linkOf(l: *const wlan.Link) uapi.WifiLink {
+    return .{ .bssid = l.bssid, .assoc = @intFromBool(l.assoc), .aid = if (l.assoc) l.aid else 0, .freq = l.freq };
+}
+
+fn linkChanged(ctx: *anyopaque, l: *const wlan.Link) void {
+    _ = put(ctxOf(ctx), uapi.WIFI_TX_LINK, l.freq, @sizeOf(uapi.WifiLink), l, fillLink);
+}
+
 // The driver's calls.
 
 /// `WIFI_ATTACH`: the claim becomes the radio's driver, and the station
@@ -257,6 +272,7 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
         .set_channel = setChannel,
         .scan = if (scans) scan else null,
         .abort_scan = if (scans) abortScan else null,
+        .link = linkChanged,
     };
     r.plugged.store(true, .release);
     r.wiphy = wlan.plug(be, req.mac, bands) orelse {

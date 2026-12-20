@@ -6,16 +6,18 @@
 //! In order: the system's functions (the first CMAC powered and its
 //! functions on: the DMAC's and the shared CMAC's are on from the power-on
 //! on this chip); the DMAC: the packet memories (DLE) in their normal
-//! sizes and quotas for one band (`RTW89_QTA_SCC`), the preload of frames
+//! sizes and quotas (`RTW89_QTA_DBCC`, the mode a BE chip runs in, whose
+//! table is the one band's, `RTW89_QTA_SCC`), the preload of frames
 //! to send, the host's flow control (HFC) over all its channels, the
 //! station scheduler, the MPDU processor, the security engine, the table
 //! of MPDU information, the MLO tables; the first CMAC: its scheduler,
 //! the address CAM cleared, what frames are taken (all, to the host), the
 //! NAV, spatial reuse off, the TX and RX protocol's timings, the BA CAM
 //! cleared, the longest frame taken, the CSI's pages, the sub-bands, the
-//! protocol's thresholds, the queue of reports; then the interrupt masks
-//! of both, their error interrupts, and where the release reports of
-//! sent frames go.
+//! protocol's thresholds, the queue of reports; then the second band
+//! (`rtw89_dbcc.zig`), which takes the same CMAC steps at its own
+//! registers; then the interrupt masks, the error interrupts, and where
+//! the release reports of sent frames go.
 //!
 //! Each step writes only the MAC's registers, through the one write path
 //! (`rtw89_io.zig`): none reaches the efuse, none outlives a reset.
@@ -23,6 +25,7 @@
 const regs = @import("rtw89_regs.zig");
 const m = @import("rtw89_regs_mac.zig");
 const mac = @import("rtw89_mac.zig");
+const dbcc = @import("rtw89_dbcc.zig");
 
 pub const Error = mac.Error || error{
     /// The host's flow control does not count its pages as set.
@@ -41,10 +44,20 @@ fn checkDmac(io: anytype) mac.Error!void {
     if (v == 0xFFFF_FFFF or v & want != want) return error.MacNotEnabled;
 }
 
-/// The first CMAC powered and its functions on (`RTW89_CMAC_SEL`).
-fn checkCmac(io: anytype) Error!void {
-    if (io.r32(regs.FEN_RST_ENABLE) & regs.CMAC0_FEN == 0) return error.MacNotEnabled;
-    if (io.r32(regs.CMAC_FUNC_EN) & regs.CMAC_FUNC_EN_SET != regs.CMAC_FUNC_EN_SET) return error.MacNotEnabled;
+/// A band's CMAC: 0, or 1 for the second (DBCC, `rtw89_dbcc.zig`).
+pub const Band = u1;
+
+/// A CMAC register of `band` (`rtw89_mac_reg_by_idx`: the second band's
+/// are `band1_offset` above the first's).
+pub fn bandReg(off: u32, band: Band) u32 {
+    return off + @as(u32, band) * regs.CMAC1_OFFSET;
+}
+
+/// A band's CMAC powered and its functions on (`RTW89_CMAC_SEL`).
+pub fn checkCmac(io: anytype, band: Band) Error!void {
+    const fen = if (band == 0) regs.CMAC0_FEN else regs.CMAC1_FEN;
+    if (io.r32(regs.FEN_RST_ENABLE) & fen == 0) return error.MacNotEnabled;
+    if (io.r32(bandReg(regs.CMAC_FUNC_EN, band)) & regs.CMAC_FUNC_EN_SET != regs.CMAC_FUNC_EN_SET) return error.MacNotEnabled;
 }
 
 // The system's functions.
@@ -132,29 +145,47 @@ pub fn dleInit(io: anytype, cfg: *const DleConfig) mac.Error!void {
     v = replace(v, regs.START_BOUND_MASK, cfg.ple_start / regs.DLE_BOUND_UNIT);
     v = replace(v, regs.FREE_PAGE_NUM_MASK, cfg.ple_lnk);
     io.w32(regs.PLE_PKTBUF_CFG, v);
+    quotaCfg(io, cfg);
+    io.set32(regs.DMAC_FUNC_EN, regs.DLE_WDE_EN | regs.DLE_PLE_EN);
+    _ = try io.poll32(regs.WDE_INI_STATUS, regs.DLE_MGN_INI_RDY, regs.DLE_MGN_INI_RDY, 1, 2000);
+    _ = try io.poll32(regs.PLE_INI_STATUS, regs.DLE_MGN_INI_RDY, regs.DLE_MGN_INI_RDY, 1, 2000);
+}
+
+/// Each queue's least and most pages (`dle_quota_cfg`: `wde_quota_cfg_be`,
+/// `ple_quota_cfg_be`).
+pub fn quotaCfg(io: anytype, cfg: *const DleConfig) void {
     for (cfg.wde_min, cfg.wde_max, 0..) |lo, hi, i| {
         io.w32(regs.WDE_QTA0_CFG + 4 * @as(u32, @intCast(i)), regs.field(regs.QTA_MIN_MASK, lo) | regs.field(regs.QTA_MAX_MASK, hi));
     }
     for (cfg.ple_min, cfg.ple_max, 0..) |lo, hi, i| {
         io.w32(regs.PLE_QTA0_CFG + 4 * @as(u32, @intCast(i)), regs.field(regs.QTA_MIN_MASK, lo) | regs.field(regs.QTA_MAX_MASK, hi));
     }
-    io.set32(regs.DMAC_FUNC_EN, regs.DLE_WDE_EN | regs.DLE_PLE_EN);
-    _ = try io.poll32(regs.WDE_INI_STATUS, regs.DLE_MGN_INI_RDY, regs.DLE_MGN_INI_RDY, 1, 2000);
-    _ = try io.poll32(regs.PLE_INI_STATUS, regs.DLE_MGN_INI_RDY, regs.DLE_MGN_INI_RDY, 1, 2000);
 }
 
-/// `preload_init_be` for the first band: room for the frames the MAC
-/// loads ahead of their turn.
-fn preloadInit(io: anytype) void {
-    var v = io.r32(m.TXPKTCTL_B0_PRELD_CFG1);
+/// The second band's preload registers and sizes (`R_BE_TXPKTCTL_B1_*`,
+/// `PRELD_B1_*`): its own registers, not the first's moved by the band
+/// offset.
+const TXPKTCTL_B1_PRELD_CFG0: u32 = 0x9F88;
+const TXPKTCTL_B1_PRELD_CFG1: u32 = 0x9F8C;
+const PRELD_B1_ENT_NUM: u32 = 4;
+const PRELD_B1_ACQ_ENT_NUM_8922A: u32 = 2;
+
+/// `preload_init_be` for a band: room for the frames the MAC loads ahead
+/// of their turn.
+pub fn preloadInit(io: anytype, band: Band) void {
+    const cfg1 = if (band == 0) m.TXPKTCTL_B0_PRELD_CFG1 else TXPKTCTL_B1_PRELD_CFG1;
+    const cfg0 = if (band == 0) m.TXPKTCTL_B0_PRELD_CFG0 else TXPKTCTL_B1_PRELD_CFG0;
+    const ent: u32 = if (band == 0) m.PRELD_B0_ENT_NUM else PRELD_B1_ENT_NUM;
+    const acq: u32 = if (band == 0) m.PRELD_B0_ACQ_ENT_NUM_8922A else PRELD_B1_ACQ_ENT_NUM_8922A;
+    var v = io.r32(cfg1);
     v = replace(v, m.B0_PRELD_NXT_TXENDWIN_MASK, m.PRELD_NEXT_WND);
     v = replace(v, m.B0_PRELD_NXT_RSVMINSZ_MASK, m.PRELD_NEXT_MIN_SIZE);
-    io.w32(m.TXPKTCTL_B0_PRELD_CFG1, v);
-    v = io.r32(m.TXPKTCTL_B0_PRELD_CFG0);
-    v = replace(v, m.B0_PRELD_CAM_G0ENTNUM_MASK, m.PRELD_B0_ACQ_ENT_NUM_8922A);
+    io.w32(cfg1, v);
+    v = io.r32(cfg0);
+    v = replace(v, m.B0_PRELD_CAM_G0ENTNUM_MASK, acq);
     v = replace(v, m.B0_PRELD_CAM_G1ENTNUM_MASK, m.PRELD_MISCQ_ENT_NUM_8922A);
-    v = replace(v, m.B0_PRELD_USEMAXSZ_MASK, m.PRELD_B0_ENT_NUM * m.PRELD_AMSDU_SIZE);
-    io.w32(m.TXPKTCTL_B0_PRELD_CFG0, v | m.B0_PRELD_FEN);
+    v = replace(v, m.B0_PRELD_USEMAXSZ_MASK, ent * m.PRELD_AMSDU_SIZE);
+    io.w32(cfg0, v | m.B0_PRELD_FEN);
 }
 
 /// The host's flow control for PCIe (`rtw8922a_hfc_param_ini_pcie`): each
@@ -278,7 +309,7 @@ fn mloInit(io: anytype) bool {
 /// `dmac_init_be`.
 fn dmacInit(io: anytype, r: *Report) Error!void {
     try dleInit(io, &DLE_SCC);
-    preloadInit(io);
+    preloadInit(io, 0);
     try hfcInit(io);
     try checkDmac(io);
     try staSchInit(io);
@@ -288,91 +319,94 @@ fn dmacInit(io: anytype, r: *Report) Error!void {
     r.mlo_timeout = !mloInit(io);
 }
 
-// The first CMAC.
+// A band's CMAC: every register through `bandReg`.
 
 /// `scheduler_init_be`: when it may send (CCA, EDCCA, NAV), its
 /// pre-backoff, the beacon queue's EDCA.
-fn schedulerInit(io: anytype) void {
-    io.set32(m.MISC_1, m.EN_TX_FINISH_PRD_RESP);
-    io.w32(m.HE_CTN_CHK_CCA_NAV, m.HE_CTN_CHK_CCA_P20 | m.HE_CTN_CHK_EDCCA_P20 |
+fn schedulerInit(io: anytype, b: Band) void {
+    io.set32(bandReg(m.MISC_1, b), m.EN_TX_FINISH_PRD_RESP);
+    io.w32(bandReg(m.HE_CTN_CHK_CCA_NAV, b), m.HE_CTN_CHK_CCA_P20 | m.HE_CTN_CHK_EDCCA_P20 |
         m.HE_CTN_CHK_CCA_BITMAP | m.HE_CTN_CHK_EDCCA_BITMAP | m.HE_CTN_CHK_NO_GNT_WL |
         m.HE_CTN_CHK_BASIC_NAV | m.HE_CTN_CHK_INTRA_NAV | m.HE_CTN_CHK_TX_NAV);
-    io.w32(m.HE_SIFS_CHK_CCA_NAV, m.HE_SIFS_CHK_EDCCA_P20 | m.HE_SIFS_CHK_EDCCA_BITMAP | m.HE_SIFS_CHK_NO_GNT_WL);
-    io.w32(m.TB_CHK_CCA_NAV, m.TB_CHK_EDCCA_BITMAP | m.TB_CHK_NO_GNT_WL | m.TB_CHK_BASIC_NAV);
-    io.clr32(m.CCA_CFG_0, m.NO_GNT_WL_EN);
-    io.mask32(m.PREBKF_CFG_0, m.PREBKF_TIME_MASK, m.SCH_PREBKF_24US);
-    io.mask32(m.CTN_CFG_0, m.PREBKF_TIME_NONAC_MASK, m.SCH_PREBKF_24US);
-    io.mask32(m.EDCA_BCNQ_PARAM, m.BCNQ_CW_MASK, 0x32);
-    io.mask32(m.EDCA_BCNQ_PARAM, m.BCNQ_AIFS_MASK, m.BCN_IFS_25US);
+    io.w32(bandReg(m.HE_SIFS_CHK_CCA_NAV, b), m.HE_SIFS_CHK_EDCCA_P20 | m.HE_SIFS_CHK_EDCCA_BITMAP | m.HE_SIFS_CHK_NO_GNT_WL);
+    io.w32(bandReg(m.TB_CHK_CCA_NAV, b), m.TB_CHK_EDCCA_BITMAP | m.TB_CHK_NO_GNT_WL | m.TB_CHK_BASIC_NAV);
+    io.clr32(bandReg(m.CCA_CFG_0, b), m.NO_GNT_WL_EN);
+    io.mask32(bandReg(m.PREBKF_CFG_0, b), m.PREBKF_TIME_MASK, m.SCH_PREBKF_24US);
+    io.mask32(bandReg(m.CTN_CFG_0, b), m.PREBKF_TIME_NONAC_MASK, m.SCH_PREBKF_24US);
+    io.mask32(bandReg(m.EDCA_BCNQ_PARAM, b), m.BCNQ_CW_MASK, 0x32);
+    io.mask32(bandReg(m.EDCA_BCNQ_PARAM, b), m.BCNQ_AIFS_MASK, m.BCN_IFS_25US);
 }
 
-/// `addr_cam_init_be`: the address CAM on over its range and cleared.
-fn addrCamInit(io: anytype) Error!void {
-    var v = io.r32(m.ADDR_CAM_CTRL);
-    v = replace(v, m.ADDR_CAM_RANGE_MASK, m.ADDR_CAM_SERCH_RANGE);
-    io.w32(m.ADDR_CAM_CTRL, v | m.ADDR_CAM_EN | m.ADDR_CAM_CLR);
-    _ = try io.poll32(m.ADDR_CAM_CTRL, m.ADDR_CAM_CLR, 0, 1, m.TRXCFG_WAIT_CNT);
+/// `addr_cam_init_be`: the address CAM on over its range; the first
+/// band's clears it (the CAM is the two bands').
+fn addrCamInit(io: anytype, b: Band) Error!void {
+    const r = bandReg(m.ADDR_CAM_CTRL, b);
+    var v = io.r32(r);
+    v = replace(v, m.ADDR_CAM_RANGE_MASK, m.ADDR_CAM_SERCH_RANGE) | m.ADDR_CAM_EN;
+    if (b == 0) v |= m.ADDR_CAM_CLR;
+    io.w32(r, v);
+    _ = try io.poll32(r, m.ADDR_CAM_CLR, 0, 1, m.TRXCFG_WAIT_CNT);
 }
 
 /// `rx_fltr_init_be`: every management, control and data frame to the
 /// host, the default filter, the PLCP's checks.
-fn rxFilterInit(io: anytype) void {
-    io.w32(m.MGNT_FLTR, m.RX_FLTR_FRAME_ACCEPT_BE);
-    io.w32(m.CTRL_FLTR, m.RX_FLTR_FRAME_ACCEPT_BE);
-    io.w32(m.DATA_FLTR, m.RX_FLTR_FRAME_ACCEPT_BE);
-    io.w32(m.RX_FLTR_OPT, m.DEFAULT_BE_RX_FLTR);
-    io.w16(m.PLCP_HDR_FLTR, @intCast(m.HE_SIGB_CRC_CHK | m.VHT_MU_SIGB_CRC_CHK | m.VHT_SU_SIGB_CRC_CHK |
+fn rxFilterInit(io: anytype, b: Band) void {
+    io.w32(bandReg(m.MGNT_FLTR, b), m.RX_FLTR_FRAME_ACCEPT_BE);
+    io.w32(bandReg(m.CTRL_FLTR, b), m.RX_FLTR_FRAME_ACCEPT_BE);
+    io.w32(bandReg(m.DATA_FLTR, b), m.RX_FLTR_FRAME_ACCEPT_BE);
+    io.w32(bandReg(m.RX_FLTR_OPT, b), m.DEFAULT_BE_RX_FLTR);
+    io.w16(bandReg(m.PLCP_HDR_FLTR, b), @intCast(m.HE_SIGB_CRC_CHK | m.VHT_MU_SIGB_CRC_CHK | m.VHT_SU_SIGB_CRC_CHK |
         m.SIGA_CRC_CHK | m.LSIG_PARITY_CHK_EN | m.CCK_SIG_CHK | m.CCK_CRC_CHK));
 }
 
 /// `nav_ctrl_init_be`: the NAV from trigger frames, its upper bound 25 ms.
-fn navInit(io: anytype) void {
-    var v = io.r32(m.WMAC_NAV_CTL);
+fn navInit(io: anytype, b: Band) void {
+    var v = io.r32(bandReg(m.WMAC_NAV_CTL, b));
     v &= ~m.WMAC_PLCP_UP_NAV_EN;
     v |= m.WMAC_TF_UP_NAV_EN | m.WMAC_NAV_UPPER_EN;
-    io.w32(m.WMAC_NAV_CTL, replace(v, m.WMAC_NAV_UPPER_MASK, m.NAV_25MS));
-    io.clr32(m.SPECIAL_TX_SETTING, m.BMC_NAV_PROTECT);
-    io.set32(m.TRXPTCL_RESP_0, m.WMAC_MBA_DUR_FORCE);
+    io.w32(bandReg(m.WMAC_NAV_CTL, b), replace(v, m.WMAC_NAV_UPPER_MASK, m.NAV_25MS));
+    io.clr32(bandReg(m.SPECIAL_TX_SETTING, b), m.BMC_NAV_PROTECT);
+    io.set32(bandReg(m.TRXPTCL_RESP_0, b), m.WMAC_MBA_DUR_FORCE);
 }
 
 /// `spatial_reuse_init_be`: off.
-fn spatialReuseInit(io: anytype) void {
-    io.clr8(m.RX_SR_CTRL, m.SR_EN | m.SR_CTRL_PLCP_EN);
-    io.set8(m.BSSID_SRC_CTRL, m.PLCP_SRC_EN);
+fn spatialReuseInit(io: anytype, b: Band) void {
+    io.clr8(bandReg(m.RX_SR_CTRL, b), m.SR_EN | m.SR_CTRL_PLCP_EN);
+    io.set8(bandReg(m.BSSID_SRC_CTRL, b), m.PLCP_SRC_EN);
 }
 
 /// `tmac_init_be`.
-fn tmacInit(io: anytype) void {
-    io.clr32(m.TB_PPDU_CTRL, m.QOSNULL_UPD_MUEDCA_EN);
-    io.mask32(m.WMTX_TCR_BE_4, m.EHT_HE_PPDU_4XLTF_ZLD_USTIMER_MASK, 0x12);
-    io.mask32(m.WMTX_TCR_BE_4, m.EHT_HE_PPDU_2XLTF_ZLD_USTIMER_MASK, 0xe);
+fn tmacInit(io: anytype, b: Band) void {
+    io.clr32(bandReg(m.TB_PPDU_CTRL, b), m.QOSNULL_UPD_MUEDCA_EN);
+    io.mask32(bandReg(m.WMTX_TCR_BE_4, b), m.EHT_HE_PPDU_4XLTF_ZLD_USTIMER_MASK, 0x12);
+    io.mask32(bandReg(m.WMTX_TCR_BE_4, b), m.EHT_HE_PPDU_2XLTF_ZLD_USTIMER_MASK, 0xe);
 }
 
 /// `trxptcl_init_be`: no loopback, the PHY interface on, SIFS, the
 /// responses' checks, the response rates as the card had them.
-fn trxPtclInit(io: anytype, cv: u8) void {
-    var v = io.r32(m.MAC_LOOPBACK);
+fn trxPtclInit(io: anytype, cv: u8, b: Band) void {
+    var v = io.r32(bandReg(m.MAC_LOOPBACK, b));
     v = replace(v, m.MACLBK_PLCP_DLY_MASK, m.MACLBK_PLCP_DLY_DEF);
-    io.w32(m.MAC_LOOPBACK, v & ~m.MACLBK_EN);
-    io.set32(regs.CMAC_FUNC_EN, regs.PHYINTF_EN);
-    v = io.r32(m.TRXPTCL_RESP_0);
+    io.w32(bandReg(m.MAC_LOOPBACK, b), v & ~m.MACLBK_EN);
+    io.set32(bandReg(regs.CMAC_FUNC_EN, b), regs.PHYINTF_EN);
+    v = io.r32(bandReg(m.TRXPTCL_RESP_0, b));
     v = replace(v, m.WMAC_SPEC_SIFS_CCK_MASK, m.WMAC_SPEC_SIFS_CCK);
     v = replace(v, m.WMAC_SPEC_SIFS_OFDM_MASK, m.WMAC_SPEC_SIFS_OFDM_1115E);
-    io.w32(m.TRXPTCL_RESP_0, v);
-    io.clr32(m.WMAC_ACK_BA_RESP_LEGACY, m.ACK_BA_RESP_LEGACY_CHK_EDCCA);
-    io.clr32(m.WMAC_ACK_BA_RESP_HE, m.ACK_BA_RESP_HE_CHK_EDCCA);
-    io.clr32(m.WMAC_ACK_BA_RESP_EHT_LEG_PUNC, m.ACK_BA_EHT_LEG_PUNC_CHK_EDCCA);
-    io.set32(m.RXTRIG_TEST_USER_2, m.RXTRIG_FCSCHK_EN);
-    v = io.r32(m.TRXPTCL_RESP_1);
+    io.w32(bandReg(m.TRXPTCL_RESP_0, b), v);
+    io.clr32(bandReg(m.WMAC_ACK_BA_RESP_LEGACY, b), m.ACK_BA_RESP_LEGACY_CHK_EDCCA);
+    io.clr32(bandReg(m.WMAC_ACK_BA_RESP_HE, b), m.ACK_BA_RESP_HE_CHK_EDCCA);
+    io.clr32(bandReg(m.WMAC_ACK_BA_RESP_EHT_LEG_PUNC, b), m.ACK_BA_EHT_LEG_PUNC_CHK_EDCCA);
+    io.set32(bandReg(m.RXTRIG_TEST_USER_2, b), m.RXTRIG_FCSCHK_EN);
+    v = io.r32(bandReg(m.TRXPTCL_RESP_1, b));
     v &= m.FTM_RRSR_RATE_EN_MASK | m.WMAC_RESP_DOPPLEB_BE_EN | m.WMAC_RESP_DCM_EN | m.WMAC_RESP_REF_RATE_MASK;
-    io.w32(m.TRXPTCL_RESP_1, v);
+    io.w32(bandReg(m.TRXPTCL_RESP_1, b), v);
     // (`rtw8922a_rrsr_cfgs.ref_rate`.)
-    io.mask32(m.TRXPTCL_RESP_1, m.WMAC_RESP_REF_RATE_SEL, 0);
-    v = io.r32(m.PTCL_RRSR1);
-    io.w32(m.PTCL_RRSR1, v & (m.RRSR_RATE_EN_MASK | m.RRSR_CCK_MASK | m.RSC_MASK));
-    v = io.r32(m.PTCL_RRSR0);
-    io.w32(m.PTCL_RRSR0, v & (m.RRSR_OFDM_MASK | m.RRSR_HT_MASK | m.RRSR_VHT_MASK | m.RRSR_HE_MASK));
-    if (cv == CHIP_CAV) io.mask32(m.PTCL_RRSR1, m.RSC_MASK, 1);
+    io.mask32(bandReg(m.TRXPTCL_RESP_1, b), m.WMAC_RESP_REF_RATE_SEL, 0);
+    v = io.r32(bandReg(m.PTCL_RRSR1, b));
+    io.w32(bandReg(m.PTCL_RRSR1, b), v & (m.RRSR_RATE_EN_MASK | m.RRSR_CCK_MASK | m.RSC_MASK));
+    v = io.r32(bandReg(m.PTCL_RRSR0, b));
+    io.w32(bandReg(m.PTCL_RRSR0, b), v & (m.RRSR_OFDM_MASK | m.RRSR_HT_MASK | m.RRSR_VHT_MASK | m.RRSR_HE_MASK));
+    if (cv == CHIP_CAV) io.mask32(bandReg(m.PTCL_RRSR1, b), m.RSC_MASK, 1);
 }
 
 /// The first cut of the chip (`CHIP_CAV`).
@@ -384,90 +418,116 @@ fn resetBaCam(io: anytype) Error!void {
     _ = try io.poll32(m.RESPBA_CAM_CTRL, m.BACAM_RST_MASK, regs.field(m.BACAM_RST_MASK, m.BACAM_RST_DONE), 1, 1000);
 }
 
-/// The longest frame taken, in units of 512 bytes: the pages PLE gives a
-/// band's received frames (its `cma0_dma` quota), at most 127, at most
-/// 11454 bytes and a unit (`rmac_init_be`).
-pub fn rxMaxLen(cfg: *const DleConfig) u32 {
-    const pages: u32 = @min(cfg.ple_min[6], 127);
+/// The longest frame a band takes, in units of 512 bytes: the pages PLE
+/// gives its received frames (its `cma0_dma` or `cma1_dma` quota), at
+/// most 127, at most 11454 bytes and a unit (`rmac_init_be`).
+pub fn rxMaxLen(cfg: *const DleConfig, b: Band) u32 {
+    const pages: u32 = @min(cfg.ple_min[if (b == 0) 6 else 7], 127);
     return @min(pages * PLE_PAGE_SIZE, 11454 + 512) / 512;
 }
 
-/// `rmac_init_be`: the BA CAM cleared, the receive deadlock's watch, the
-/// longest frame taken, the PLCP's checks.
-fn rmacInit(io: anytype) Error!void {
-    try resetBaCam(io);
-    var v: u32 = io.r16(m.DLK_PROTECT_CTL);
+/// `rmac_init_be`: the BA CAM cleared (by the first band), the receive
+/// deadlock's watch, the longest frame taken, the PLCP's checks.
+fn rmacInit(io: anytype, b: Band) Error!void {
+    if (b == 0) try resetBaCam(io);
+    var v: u32 = io.r16(bandReg(m.DLK_PROTECT_CTL, b));
     v = replace(v, m.RX_DLK_DATA_TIME_MASK, m.TRXCFG_RMAC_DATA_TO);
     v = replace(v, m.RX_DLK_CCA_TIME_MASK, m.TRXCFG_RMAC_CCA_TO);
-    io.w16(m.DLK_PROTECT_CTL, @truncate(v | m.RX_DLK_RST_EN));
-    io.mask32(m.RX_FLTR_OPT, m.RX_MPDU_MAX_LEN_MASK, rxMaxLen(&DLE_SCC));
-    io.clr8(m.PLCP_HDR_FLTR, m.VHT_SU_SIGB_CRC_CHK);
-    io.set16(m.RCR, m.BUSY_CHKSN);
-    io.set16(m.RX_PLCP_EXT_OPTION_1, m.PLCP_SU_PSDU_LEN_SRC);
+    io.w16(bandReg(m.DLK_PROTECT_CTL, b), @truncate(v | m.RX_DLK_RST_EN));
+    io.mask32(bandReg(m.RX_FLTR_OPT, b), m.RX_MPDU_MAX_LEN_MASK, rxMaxLen(&DLE_SCC, b));
+    io.clr8(bandReg(m.PLCP_HDR_FLTR, b), m.VHT_SU_SIGB_CRC_CHK);
+    io.set16(bandReg(m.RCR, b), m.BUSY_CHKSN);
+    io.set16(bandReg(m.RX_PLCP_EXT_OPTION_1, b), m.PLCP_SU_PSDU_LEN_SRC);
 }
 
-/// `resp_pktctl_init_be`: the CSI's reserved pages, after the MPDU
-/// information's, one page more than its quota.
-fn respPktCtlInit(io: anytype, cfg: *const DleConfig) void {
-    io.mask32(m.RESP_CSI_RESERVED_PAGE, m.CSI_RESERVED_START_PAGE_MASK, cfg.ple_lnk + PLE_RSVD_MPDU_INFO);
-    io.mask32(m.RESP_CSI_RESERVED_PAGE, m.CSI_RESERVED_PAGE_NUM_MASK, PLE_RSVD_B0_CSI + 1);
+/// `resp_pktctl_init_be`: a band's CSI reserved pages, after the MPDU
+/// information's (and the first band's), one page more than its quota
+/// (`rtw89_mac_get_dle_rsvd_qt_cfg`).
+pub fn csiPages(cfg: *const DleConfig, b: Band) struct { start: u32, num: u32 } {
+    return if (b == 0)
+        .{ .start = cfg.ple_lnk + PLE_RSVD_MPDU_INFO, .num = PLE_RSVD_B0_CSI + 1 }
+    else
+        .{ .start = cfg.ple_lnk + PLE_RSVD_MPDU_INFO + PLE_RSVD_B0_CSI, .num = PLE_RSVD_B1_CSI + 1 };
 }
 
-/// PLE's reserved pages (`ple_rsvd_qt0`): the MPDU information's, the
-/// first band's CSI's.
+fn respPktCtlInit(io: anytype, cfg: *const DleConfig, b: Band) void {
+    const p = csiPages(cfg, b);
+    io.mask32(bandReg(m.RESP_CSI_RESERVED_PAGE, b), m.CSI_RESERVED_START_PAGE_MASK, p.start);
+    io.mask32(bandReg(m.RESP_CSI_RESERVED_PAGE, b), m.CSI_RESERVED_PAGE_NUM_MASK, p.num);
+}
+
+/// PLE's reserved pages (`ple_rsvd_qt0`): the MPDU information's, each
+/// band's CSI's.
 const PLE_RSVD_MPDU_INFO = 2;
 const PLE_RSVD_B0_CSI = 107;
+const PLE_RSVD_B1_CSI = 107;
+
+/// The second band's sub-band register and values (`R_BE_TX_SUB_BAND_VALUE_C1`,
+/// `S_BE_TXSB_*`): a register of its own, not the first's moved.
+const TX_SUB_BAND_VALUE_C1: u32 = 0x14088;
+const TXSB_20M_2: u32 = 2;
+const TXSB_40M_1: u32 = 1;
+const TXSB_80M_0: u32 = 0;
+const TXSB_160M_0: u32 = 0;
 
 /// `cmac_com_init_be`: the sub-bands of each width.
-fn cmacComInit(io: anytype) void {
-    var v = io.r32(m.TX_SUB_BAND_VALUE);
-    v = replace(v, m.TXSB_20M_MASK, m.TXSB_20M_8);
-    v = replace(v, m.TXSB_40M_MASK, m.TXSB_40M_4);
-    v = replace(v, m.TXSB_80M_MASK, m.TXSB_80M_2);
-    v = replace(v, m.TXSB_160M_MASK, m.TXSB_160M_1);
-    io.w32(m.TX_SUB_BAND_VALUE, v);
+fn cmacComInit(io: anytype, b: Band) void {
+    const r = if (b == 0) m.TX_SUB_BAND_VALUE else TX_SUB_BAND_VALUE_C1;
+    var v = io.r32(r);
+    if (b == 0) {
+        v = replace(v, m.TXSB_20M_MASK, m.TXSB_20M_8);
+        v = replace(v, m.TXSB_40M_MASK, m.TXSB_40M_4);
+        v = replace(v, m.TXSB_80M_MASK, m.TXSB_80M_2);
+        v = replace(v, m.TXSB_160M_MASK, m.TXSB_160M_1);
+    } else {
+        v = replace(v, m.TXSB_20M_MASK, TXSB_20M_2);
+        v = replace(v, m.TXSB_40M_MASK, TXSB_40M_1);
+        v = replace(v, m.TXSB_80M_MASK, TXSB_80M_0);
+        v = replace(v, m.TXSB_160M_MASK, TXSB_160M_0);
+    }
+    io.w32(r, v);
 }
 
 /// `ptcl_init_be`: CTS-to-self above 1 KiB, the TX arbiter's timeout, the
 /// TX modes, the longest A-MPDU.
-fn ptclInit(io: anytype) void {
-    var v = io.r32(m.SIFS_SETTING);
+fn ptclInit(io: anytype, b: Band) void {
+    var v = io.r32(bandReg(m.SIFS_SETTING, b));
     v = replace(v, m.HW_CTS2SELF_PKT_LEN_TH_MASK, m.CTS2S_TH_1K);
     v = replace(v, m.HW_CTS2SELF_PKT_LEN_TH_TWW_MASK, m.CTS2S_TH_SEC_256B);
-    io.w32(m.SIFS_SETTING, v | m.HW_CTS2SELF_EN);
-    v = io.r32(m.PTCL_FSM_MON);
+    io.w32(bandReg(m.SIFS_SETTING, b), v | m.HW_CTS2SELF_EN);
+    v = io.r32(bandReg(m.PTCL_FSM_MON, b));
     v = replace(v, m.PTCL_TX_ARB_TO_THR_MASK, m.PTCL_TO_2MS);
-    io.w32(m.PTCL_FSM_MON, v & ~m.PTCL_TX_ARB_TO_MODE);
-    var b: u32 = io.r8(m.PTCL_COMMON_SETTING_0);
-    b |= m.CMAC_TX_MODE_0 | m.CMAC_TX_MODE_1;
-    b &= ~(m.PTCL_TRIGGER_SS_EN_0 | m.PTCL_TRIGGER_SS_EN_1 | m.PTCL_TRIGGER_SS_EN_UL);
-    io.w8(m.PTCL_COMMON_SETTING_0, @truncate(b));
-    io.mask32(m.AMPDU_AGG_LIMIT, m.AMPDU_MAX_TIME_MASK, m.AMPDU_MAX_TIME);
+    io.w32(bandReg(m.PTCL_FSM_MON, b), v & ~m.PTCL_TX_ARB_TO_MODE);
+    var c: u32 = io.r8(bandReg(m.PTCL_COMMON_SETTING_0, b));
+    c |= m.CMAC_TX_MODE_0 | m.CMAC_TX_MODE_1;
+    c &= ~(m.PTCL_TRIGGER_SS_EN_0 | m.PTCL_TRIGGER_SS_EN_1 | m.PTCL_TRIGGER_SS_EN_UL);
+    io.w8(bandReg(m.PTCL_COMMON_SETTING_0, b), @truncate(c));
+    io.mask32(bandReg(m.AMPDU_AGG_LIMIT, b), m.AMPDU_MAX_TIME_MASK, m.AMPDU_MAX_TIME);
 }
 
 /// `cmac_dma_init_be`: the queue the WLAN CPU's reports go to.
-fn cmacDmaInit(io: anytype) void {
-    var v = io.r32(m.RX_CTRL_1);
+fn cmacDmaInit(io: anytype, b: Band) void {
+    var v = io.r32(bandReg(m.RX_CTRL_1, b));
     v = replace(v, m.RXDMA_TXRPT_QUEUE_ID_SW_MASK, m.WLCPU_RXCH2_QID);
     v = replace(v, m.RXDMA_F2PCMDRPT_QUEUE_ID_SW_MASK, m.WLCPU_RXCH2_QID);
-    io.w32(m.RX_CTRL_1, v);
+    io.w32(bandReg(m.RX_CTRL_1, b), v);
 }
 
-/// `cmac_init_be` for the first CMAC.
-fn cmacInit(io: anytype, cv: u8) Error!void {
-    try checkCmac(io);
-    schedulerInit(io);
-    try addrCamInit(io);
-    rxFilterInit(io);
-    navInit(io);
-    spatialReuseInit(io);
-    tmacInit(io);
-    trxPtclInit(io, cv);
-    try rmacInit(io);
-    respPktCtlInit(io, &DLE_SCC);
-    cmacComInit(io);
-    ptclInit(io);
-    cmacDmaInit(io);
+/// `cmac_init_be` for a band.
+pub fn cmacInit(io: anytype, cv: u8, b: Band) Error!void {
+    try checkCmac(io, b);
+    schedulerInit(io, b);
+    try addrCamInit(io, b);
+    rxFilterInit(io, b);
+    navInit(io, b);
+    spatialReuseInit(io, b);
+    tmacInit(io, b);
+    trxPtclInit(io, cv, b);
+    try rmacInit(io, b);
+    respPktCtlInit(io, &DLE_SCC, b);
+    cmacComInit(io, b);
+    ptclInit(io, b);
+    cmacDmaInit(io, b);
 }
 
 // The interrupt masks.
@@ -520,15 +580,24 @@ pub const IMR_CMAC = [_]Imr{
     .{ .reg = m.PHYINFO_ERR_IMR_V1, .clr = m.PHYINFO_ERR_IMR_V1_CLR, .set = m.PHYINFO_ERR_IMR_V1_SET },
 };
 
-fn enableImr(io: anytype, table: []const Imr) void {
-    for (table) |e| io.w32(e.reg, (io.r32(e.reg) & ~e.clr) | e.set);
+/// `enable_imr_be`: a table's masks, at a band's registers.
+pub fn enableImr(io: anytype, table: []const Imr, b: Band) void {
+    for (table) |e| {
+        const r = bandReg(e.reg, b);
+        io.w32(r, (io.r32(r) & ~e.clr) | e.set);
+    }
 }
 
+/// The second band's error interrupt mask (`R_BE_CMAC_ERR_IMR_C1`).
+pub const CMAC_ERR_IMR_C1: u32 = 0x14160;
+const CMAC1_ERR_IMR_EN: u32 = 0xFFFF_FFFF;
+
 /// `err_imr_ctrl_be(true)`: every error interrupt of the DMAC (but its
-/// no-TX one) and of the first CMAC.
-fn errImrEnable(io: anytype) void {
+/// no-TX one) and of the first CMAC, and of the second with DBCC on.
+fn errImrEnable(io: anytype, band1: bool) void {
     io.w32(m.DMAC_ERR_IMR, m.DMAC_ERR_IMR_EN & ~m.DMAC_NOTX_ERR_INT_EN);
     io.w32(m.CMAC_ERR_IMR, m.CMAC0_ERR_IMR_EN);
+    if (band1) io.w32(CMAC_ERR_IMR_C1, CMAC1_ERR_IMR_EN);
 }
 
 /// `set_host_rpr_be`: the release reports of frames sent, in the
@@ -552,16 +621,19 @@ pub const Report = struct {
     mlo_timeout: bool = false,
 };
 
-/// `trx_init_be` for one band on PCIe: the DMAC, the first CMAC, their
-/// interrupt masks and error interrupts, the release reports, and the
-/// RTS check of the serving bandwidth off.
-pub fn trxInit(io: anytype, cv: u8) Error!Report {
+/// `trx_init_be` on PCIe: the DMAC, the first CMAC, the second band as
+/// Linux enables it on a BE chip (`rtw89_dbcc.zig`; `fw.notifyDbcc`
+/// tells the firmware), the interrupt masks and error interrupts, the
+/// release reports, and the RTS check of the serving bandwidth off.
+pub fn trxInit(io: anytype, cv: u8, fw: anytype) !Report {
     var r: Report = .{};
     try dmacInit(io, &r);
-    try cmacInit(io, cv);
-    enableImr(io, &IMR_DMAC);
-    enableImr(io, &IMR_CMAC);
-    errImrEnable(io);
+    try cmacInit(io, cv, 0);
+    try dbcc.band1Enable(io, cv);
+    try fw.notifyDbcc(true);
+    enableImr(io, &IMR_DMAC, 0);
+    enableImr(io, &IMR_CMAC, 0);
+    errImrEnable(io, true);
     hostRprInit(io);
     io.clr32(m.RSP_CHK_SIG, m.RSP_STATIC_RTS_CHK_SERV_BW_EN);
     return r;
@@ -574,9 +646,10 @@ pub fn enableBbRf(io: anytype) void {
 }
 
 /// `rtw89_mac_init`'s part after the download: the BB and RF enabled,
-/// the system's functions, then the paths of frames.
-pub fn macInit(io: anytype, cv: u8) Error!Report {
+/// the system's functions, then the paths of frames. `fw` sends the
+/// firmware the commands the init has for it (`notifyDbcc`).
+pub fn macInit(io: anytype, cv: u8, fw: anytype) !Report {
     enableBbRf(io);
     try sysInit(io);
-    return trxInit(io, cv);
+    return trxInit(io, cv, fw);
 }

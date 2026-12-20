@@ -9,8 +9,15 @@
 //! `/usr/lib/firmware/rtw89/rtw8922a_fw-4.bin`, and brings the card up to
 //! a running firmware and its MAC ready (`rtw89_driver.zig`). It logs what
 //! it found and attaches to the kernel's station layer as its radio
-//! (`WIFI_ATTACH`): scans run by the firmware, frames heard handed on.
-//! Sending frames, and so joining a network, is still to come.
+//! (`WIFI_ATTACH`), makes its station on the firmware, and serves it on
+//! the card's interrupt (MSI, asked for before the bring-up as Linux
+//! asks for it at probe): scans run by the firmware, frames heard handed
+//! on, frames sent, the radio put on the channel the station layer asks
+//! for, the station's network followed as the kernel tells it. A
+//! firmware that halts with an error it cannot recover from alone, or
+//! whose watchdog runs out, ends the program with the card powered off
+//! (Linux restarts the card there): the kernel then takes the radio's
+//! station away, and starting the driver again is the restart.
 
 const std = @import("std");
 const proc = @import("driver_proc.zig");
@@ -118,7 +125,15 @@ fn probe(api: *const driver.Api, dev: driver.Device, _: driver.Boot) void {
         .rx_bufs = region(pci.RX_BUFS_SIZE) orelse return log(.err, "no DMA memory", .{}),
         .h2c = region(pci.H2C_SIZE) orelse return log(.err, "no DMA memory", .{}),
         .efuse_map = &efuse_buf,
+        .tx_bufs = region(rtw.tx.SIZE) orelse return log(.err, "no DMA memory", .{}),
     };
+    // Without its interrupt the card is not driven (Linux's probe fails
+    // the same way): there is nothing to poll in its place.
+    if (!proc.irqEnable()) {
+        log(.err, "cannot enable the card's interrupt", .{});
+        unusable = true;
+        return;
+    }
     var bus: Mmio = .{ .base = base };
     var d = Drv.init(&bus, mem);
     const res = d.start(fw_buf[0..n]);
@@ -136,6 +151,11 @@ fn probe(api: *const driver.Api, dev: driver.Device, _: driver.Boot) void {
         r.download_tries,   r.rf.rfe_type,      r.mac_addr[0],    r.mac_addr[1],
         r.mac_addr[2],      r.mac_addr[3],      r.mac_addr[4],    r.mac_addr[5],
     });
+    const rd = &d.radio;
+    log(.info, "radio: country {c}{c}, table faults {d}, RF faults {d}; calibrations: notice {s}, DACK {s}, RX DCK {s}", .{
+        rd.tx.regd.alpha2[0],                                               rd.tx.regd.alpha2[1],                                           rd.phy.table_faults,                                              rd.phy.rf_faults,
+        @tagName(rd.rfk.results[@backingInt(rtw.radio.rfk.Kind.pre_ntfy)]), @tagName(rd.rfk.results[@backingInt(rtw.radio.rfk.Kind.dack)]), @tagName(rd.rfk.results[@backingInt(rtw.radio.rfk.Kind.rx_dck)]),
+    });
     const flags: u16 = if (d.features != null) uapi.WIFI_F_SCAN else 0;
     if (d.features == null) log(.warn, "no scan layout for this firmware: scans in software", .{});
     var radio = proc.Radio.attach(r.mac_addr, flags, uapi.WIFI_BAND_2GHZ | uapi.WIFI_BAND_5GHZ) orelse {
@@ -143,6 +163,13 @@ fn probe(api: *const driver.Api, dev: driver.Device, _: driver.Boot) void {
         d.powerOff();
         return;
     };
+    d.addStation(r.mac_addr) catch |e| {
+        log(.err, "the firmware did not take the station: {s}", .{@errorName(e)});
+        d.powerOff();
+        return;
+    };
+    if (d.txq.mem == null) log(.warn, "no DMA memory the descriptors reach: frames are not sent", .{});
+    d.enableInterrupts();
     up = true;
     log(.info, "radio attached, wiphy {d}", .{radio.wiphy});
     serveRadio(&d, &radio);
@@ -163,30 +190,79 @@ const Sink = struct {
     }
 };
 
-/// The radio served: the kernel's requests (a scan, its stop, the
-/// channel), the RX queue read. The card's interrupts are not set up
-/// yet: the queue is looked at every 2 ms. Frames to send are not sent
-/// yet (the TX descriptors of data come with joining).
+/// The radio served: the kernel's requests (a frame to send, the channel,
+/// a scan, its stop, the station's network), then the card's interrupt
+/// taken (the RX queue and the release reports read), the counters put
+/// where the kernel reads them, then a wait for either. A halt the card
+/// must stop for ends the program.
 fn serveRadio(d: *Drv, radio: *proc.Radio) noreturn {
     var sink: Sink = .{ .radio = radio };
-    var not_sent: u32 = 0;
+    var bad: u32 = 0;
     while (true) {
         while (radio.next()) |req| {
             switch (req.kind) {
-                uapi.WIFI_TX_FRAME => not_sent += 1,
+                // (A frame not taken is lost, as on the air; counted.)
+                uapi.WIFI_TX_FRAME => d.send(req.data) catch {},
                 uapi.WIFI_TX_CHANNEL => {
-                    d.home_freq = req.freq;
-                    if (!d.scanning) d.freq = req.freq;
+                    // The radio put on it; while the firmware scans (or
+                    // for a frequency of no channel) only noted.
+                    if (!d.setChannelFreq(req.freq, &sink)) {
+                        d.home_freq = req.freq;
+                        if (!d.scanning) d.freq = req.freq;
+                    }
                 },
                 uapi.WIFI_TX_SCAN => startScan(d, req.data, &sink),
                 uapi.WIFI_TX_SCAN_ABORT => d.scanAbort(&sink),
-                else => {},
+                uapi.WIFI_TX_LINK => setLink(d, req.data, &sink) catch |e| {
+                    bad += 1;
+                    log(.warn, "network change not taken: {s}", .{@errorName(e)});
+                },
+                else => bad += 1,
             }
             radio.done();
         }
-        _ = d.poll(&sink);
-        _ = radio.wait(2_000_000);
+        // Taken whether the wait ended for it or for the kernel: a status
+        // left set raises no new MSI until it is cleared.
+        _ = d.serviceInterrupt(&sink);
+        if (d.halt) |h| {
+            log(.err, "firmware halted: error 0x{x} ({s}); the card is powered off", .{ h.err, @tagName(h.level) });
+            d.stopAfterHalt();
+            proc.exit(1);
+        }
+        putCounters(d, radio, sink.lost, bad);
+        _ = radio.wait(0);
     }
+}
+
+/// The driver's counters in the shared memory's header (`counters`),
+/// for the kernel's tests and its log.
+pub const C_SENT = 0;
+pub const C_TX_FULL = 1;
+pub const C_TX_DONE = 2;
+pub const C_TX_RETRY = 3;
+pub const C_TX_DROPPED = 4;
+pub const C_FRAMES = 5;
+pub const C_RX_ERRORS = 6;
+pub const C_LOST = 7;
+pub const C_BAD = 8;
+pub const C_ASSOCS = 9;
+pub const C_FW_L0 = 10;
+
+fn putCounters(d: *Drv, radio: *proc.Radio, lost: u32, bad: u32) void {
+    const c = &radio.header().counters;
+    const t = &d.txq.stats;
+    const vals = [_]u64{ t.sent, t.full + t.bad, t.done, t.retry_limit, t.life_time + t.dropped, d.stats.frames, d.stats.rx_errors + d.stats.rx_decrypted, lost, bad + t.bad_rpp, d.stats_join.assocs, d.stats.fw_l0 };
+    for (vals, 0..) |v, i| @atomicStore(u64, &c[i], v, .monotonic);
+}
+
+/// The station's network as the kernel's `WIFI_TX_LINK` says it, copied
+/// out of the slot and checked, then followed.
+fn setLink(d: *Drv, data: []const u8, sink: *Sink) !void {
+    var l: uapi.WifiLink = undefined;
+    if (data.len != @sizeOf(uapi.WifiLink)) return error.BadLink;
+    @memcpy(std.mem.asBytes(&l), data);
+    if (!l.valid()) return error.BadLink;
+    try d.setLink(.{ .bssid = l.bssid, .aid = l.aid, .assoc = l.assoc == 1, .freq = l.freq }, sink);
 }
 
 /// A scan the kernel asked for, handed to the firmware; one it refuses

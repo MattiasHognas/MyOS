@@ -2806,7 +2806,7 @@ Next free id: PROG-65
 
 ## Hardware and platform
 
-Next free id: HW-28
+Next free id: HW-29
 
 *Planned* (the first boot on a real machine)
 
@@ -2843,25 +2843,74 @@ Next free id: HW-28
   outlives a reset (it only reads the efuse, as Linux's `rtw89` does):
   a write there is for ever.
   - *Written, against a model of the card* (`drivers/rtw89_*.zig`,
-    `tests/host/rtw89_test.zig`): the firmware pinned and shipped
+    `tests/host/rtw89_*test.zig`): the firmware pinned and shipped
     (`scripts/fetch-firmware.sh`), the register layer with its efuse
     guard, the chip's version, power on and off, the efuse's reads (its
     chip version, thermal calibration, secure-boot key choice, RF block,
     MAC address), the firmware file's parsing (its key pool, the BB
     MCU's element), the DMAC and PCIe set-up, the rings and the H2C
     channel, both firmwares' download up to the firmware's start, the
-    MAC's own init after it for the first band (`sys_init`, `trx_init`)
-    and the PCIe side's, the RX queue and the firmware's C2H messages,
-    scanning by the firmware (for its version's layouts), and the
-    kernel's side of a radio driven by a process (`kernel/pcradio.zig`,
-    tried in QEMU with a fake radio process). The program is run by
-    hand, not by the kernel.
-  - *Still to write*: the second band as Linux enables it on a BE chip
-    (DBCC: the second CMAC and BB, the firmware told); the role and
-    MAC ID the firmware scans and joins for; the card's interrupts (the
-    RX queue is polled now); the security CAM, channel switches, the BB
-    and RF tables from the firmware's elements, RF calibration, a
-    frame's signal from the PPDU status, data TX and RX, joining.
+    MAC's own init after it (`sys_init`, `trx_init`) with the second
+    band as Linux enables it on a BE chip (DBCC: the quotas changed,
+    the second CMAC and BB, the firmware told) and the PCIe side's, the
+    RX queue and the firmware's C2H messages, scanning by the firmware
+    (for its version's layouts), the station on the firmware (its MAC
+    ID, role, join information and address CAM entry, for its version's
+    layouts), the security CAM (keys set and taken off), the card's
+    interrupt (MSI; the program waits for it, no polling), the
+    station's port and its default CMAC and DMAC tables, frames sent
+    (the WD pages on the access categories' and management channels,
+    their release reports giving them back, their statuses counted) and
+    received (protected frames handed on as they are: the card holds no
+    keys), the station's join followed as the kernel's station layer
+    tells it (`WIFI_TX_LINK`: the channel set and calibrated and the
+    BSSID to the address CAM before the first frame, then the join
+    information, the CAM with the AID and the port linked; leaving
+    undoes it), the firmware's halt and watchdog (an L0 error counted;
+    any other powers the card off and ends the program, so the kernel
+    takes the station away), and the kernel's side of a radio driven
+    by a process (`kernel/pcradio.zig`, tried in QEMU with a fake radio
+    process). The security CAM's key commands are written but not
+    used: the kernel's station layer keeps the keys and encrypts in
+    software (HW-28 is the card doing it). The program is run by hand,
+    not by the kernel.
+  - *Written, the radio side* (`drivers/rtw89_radio.zig`, `_phy`,
+    `_chan`, `_txpwr`, `_rfk`, `_ppdu`; `tests/host/rtw89_radio_test.zig`
+    with the model's RF and calibration side in
+    `rtw89_radio_model.zig`): the BB, BB gain, RF and NCTL tables of
+    the firmware file applied for the board and cut, on both basebands
+    as the second band is on, a channel set on 2.4, 5 and 6 GHz at 20
+    to 160 MHz (the MAC's, the baseband's and the RF's part, the
+    receive gains, the transmit power by rate and its limits for the
+    efuse's country), the calibrations the firmware runs with Linux's
+    waits (at start, and for a channel when a network is joined on it,
+    in its version's layouts), and the signal from the PPDU status and
+    from a frame's descriptor.
+  - *Still to write*: at an association, the CMAC table of the
+    association (`rtw89_fw_h2c_assoc_cmac_tbl_g7`) and the firmware's
+    rate adaptation (`rtw89_phy_ra_assoc`), which need the AP's rates
+    and capabilities handed to the radio (data goes at the default
+    table's rate until then); a frame's TX status handed to the kernel
+    (counted in the driver's counters only); the beacon interval and
+    DTIM period of the BSS in the port (Linux's defaults now); an L1
+    error recovered as Linux does with the firmware (TX and RX paused,
+    the rings reset) instead of ending the program.
+  - *Still to write, the radio side*: both RF paths given to band 0
+    once the station's one link takes its channel (Linux's
+    `rtw89_entity_recalc_mlo_dbcc_mode` moves from 1+1 to 2+0 through
+    `rtw8922a_ctrl_mlo`; the driver stays at 1+1, path A alone); a channel wider than 20 MHz from
+    the station layer (the radio's request carries one frequency); the
+    home channel set again after a scan by the firmware, and a channel
+    asked for during one; the chip's own thermal and PA bias trims
+    (`rtw8922a_power_trim`); the mechanisms that follow the air (gain
+    by signal, frequency offset, energy detection, the environment
+    monitor, antenna diversity, the thermal tracking of the power
+    detector); a frame's signal from its PPDU status where its
+    descriptor has none (frames held until the status comes); the
+    station's mean signal handed to the station layer for nl80211, and
+    the station layer's country to the radio (`setCountry`); the
+    antenna gain, SAR and 6 GHz power-type limits and 320 MHz; the
+    calibrations' log messages; Bluetooth coexistence.
   - *Waits for the card*: every register's behaviour, which so far
     only a model of it has answered; the secure-boot key the card's
     efuse chooses; the two config-space writes (HW-27); then the kernel
@@ -2912,6 +2961,24 @@ Next free id: HW-28
     space that is in use.
 
 *When needed*
+
+- [ ] **HW-28 The RTL8922AE's ciphers on the card**: the kernel's
+  station layer encrypts and decrypts every frame in software (CCMP,
+  GCMP, BIP), and the card sends and takes frames as they are. The card
+  can do it itself from its security CAM, whose commands the driver
+  has (`drivers/rtw89_cam.zig`, unused): the keys would go from the
+  station layer down the radio's ring (a ring entry kind of their own,
+  checked by the kernel), the station layer would leave a radio that
+  offloads its ciphers alone (no encryption, the card's decrypted
+  frames taken as such), and key material would be in the driver
+  process. That changes the decision
+  [a card's radio driven by a process](decisions.md#a-cards-radio-driven-by-a-process-the-station-stays-in-the-kernel-a-scan-is-handed-whole)
+  ("nothing of 802.11's state is in the process").
+  For when software ciphers are measured as too slow on the card.
+  - *Needs* HW-3 on the card. *Done when*: the cost of the software
+    ciphers on the card is measured, the decision changed with a yes,
+    and a WPA2 and a WPA3 join pass with the card's ciphers, the keys
+    in a host test and the in-kernel radio cases.
 
 - [ ] **HW-25 Devices on a machine without an IOMMU**: a driver process is
   given a device only under VT-d or AMD-Vi, so a machine whose IOMMU is

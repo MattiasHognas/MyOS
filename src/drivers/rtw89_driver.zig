@@ -10,8 +10,14 @@
 //! the host tests' model of the card. After the firmware's start
 //! (`start`): the MAC's own init and the PCIe side's after it, then the
 //! RX queue read as the card fills it (frames, the firmware's C2H
-//! messages) and scans run by the firmware. Joining a network (the
-//! address CAM, the channel, the BB and RF) is not here yet.
+//! messages) and scans run by the firmware; the second band as Linux
+//! enables it on this chip; the baseband and RF made ready, a channel set
+//! and its calibrations (`rtw89_radio.zig`); the station on the firmware
+//! with its CAM entries, its port and tables, and the card's interrupts;
+//! frames sent and their release reports, the station's joining as the
+//! kernel's station layer says, and the firmware's halt. The security
+//! CAM's keys are there but not used: the kernel's station layer
+//! encrypts.
 
 const std = @import("std");
 pub const regs = @import("rtw89_regs.zig");
@@ -24,8 +30,18 @@ pub const mac_init = @import("rtw89_init.zig");
 pub const rx = @import("rtw89_rx.zig");
 pub const scan = @import("rtw89_scan.zig");
 pub const regs_mac = @import("rtw89_regs_mac.zig");
+pub const dbcc = @import("rtw89_dbcc.zig");
+pub const role = @import("rtw89_role.zig");
+pub const cam = @import("rtw89_cam.zig");
+pub const intr = @import("rtw89_intr.zig");
+pub const port = @import("rtw89_port.zig");
+pub const tx = @import("rtw89_tx.zig");
+pub const join = @import("rtw89_join.zig");
+pub const ser = @import("rtw89_ser.zig");
+pub const rxdata = @import("rtw89_rxdata.zig");
+pub const radio = @import("rtw89_radio.zig");
 
-pub const Error = mac_init.Error || efuse.Error || fw.Error || pci.Error || error{
+pub const Error = mac_init.Error || efuse.Error || fw.Error || pci.Error || cam.Error || tx.Error || error{
     /// The firmware did not answer a command in time, or refused it.
     NoAnswer,
     /// This firmware's scan commands have a layout the driver lacks.
@@ -41,6 +57,8 @@ pub const Memory = struct {
     rx_bufs: pci.Region,
     h2c: pci.Region,
     efuse_map: []u8,
+    /// The frames sent and their WD pages (`tx.SIZE`); none: nothing sent.
+    tx_bufs: ?pci.Region = null,
 };
 
 /// What the bring-up found, for the log and for what comes after.
@@ -92,9 +110,26 @@ pub fn Driver(comptime Bus: type) type {
         scan_end: bool = false,
         waiting: bool = false,
         scan_state: ScanState = .{},
+        /// The station's layouts for this firmware, the station itself,
+        /// and the security CAM's entries.
+        role_features: role.Features = .{ .addr_cam_v0 = true, .macid_pause_sleep = true },
+        link: role.Link = .{},
+        cams: cam.State = .{},
+        /// The interrupts let through; whether they are on.
+        irq_mask: intr.Mask = intr.DEFAULT,
+        irq_on: bool = false,
+        /// Frames in flight, what joining did, and the firmware's halt that
+        /// stops the card (null while it runs).
+        txq: tx.Tx = .{},
+        stats_join: join.Stats = .{},
+        halt: ?ser.Halt = null,
+        /// The baseband and RF (`rtw89_radio.zig`); its `phy.cfg` holds
+        /// Linux's `dbcc_en` and `mlo_dbcc_mode`, the second band on as
+        /// the MAC's init leaves it on this chip.
+        radio: radio.Radio = .{},
 
         pub fn init(bus: *Bus, mem: Memory) Self {
-            return .{ .io = Io.init(bus), .mem = mem };
+            return .{ .io = Io.init(bus), .mem = mem, .txq = tx.Tx.init(mem.tx_bufs) };
         }
 
         /// The whole bring-up, to the firmware's start. On an error the
@@ -266,23 +301,167 @@ pub fn Driver(comptime Bus: type) type {
                 self.powerOff();
                 return e;
             };
+            var none: NoSink = .{};
+            radio.init(self, file, &none) catch |e| {
+                self.powerOff();
+                return e;
+            };
             try self.guardClean();
         }
 
         fn afterFirmware(self: *Self) Error!void {
             const io = &self.io;
-            self.report.init = try mac_init.macInit(io, self.report.chip.cv);
+            self.role_features = role.features(self.report.fw_version);
+            self.report.init = try mac_init.macInit(io, self.report.chip.cv, self);
+            self.radio.phy.cfg = .{ .dbcc_en = true, .mlo_dbcc_mode = .m1_plus_1_1rf };
             try pci.postInit(io);
             self.features = scan.features(self.report.fw_version);
+        }
+
+        /// The firmware told the second band is on or off
+        /// (`rtw89_fw_h2c_notify_dbcc`).
+        pub fn notifyDbcc(self: *Self, en: bool) Error!void {
+            const b = dbcc.notifyBody(en);
+            try self.sendH2c(dbcc.H2C_CL_MAC_MEDIA_RPT, dbcc.H2C_FUNC_NOTIFY_DBCC, &b, false, true);
         }
 
         /// One H2C command to the firmware (`rtw89_h2c_pkt_set_hdr`,
         /// `rtw89_h2c_tx`), asking for its done acknowledgement.
         pub fn sendCmd(self: *Self, class: u32, func: u32, body: []const u8) Error!void {
-            const h = fw.h2cHeader(fw.H2C_CAT_MAC, class, func, self.h2c_seq, @intCast(body.len), true, true);
+            try self.sendH2c(class, func, body, true, true);
+        }
+
+        /// One H2C command with the acknowledgements Linux asks for it:
+        /// its receipt (`rack`), its end (`dack`).
+        pub fn sendH2c(self: *Self, class: u32, func: u32, body: []const u8, rack: bool, dack: bool) Error!void {
+            const h = fw.h2cHeader(fw.H2C_CAT_MAC, class, func, self.h2c_seq, @intCast(body.len), rack, dack);
             self.h2c_seq +%= 1;
             try self.rings.sendH2c(&self.io, &h, body, false, H2C_TIMEOUT_US);
             self.stats.h2c += 1;
+        }
+
+        // The station on the firmware and its keys (`rtw89_role.zig`,
+        // `rtw89_cam.zig`).
+
+        /// The station made with address `addr`.
+        pub fn addStation(self: *Self, addr: [6]u8) Error!void {
+            try role.add(self, &self.link, addr);
+        }
+
+        /// A key set on the card; the entry it took.
+        pub fn setKey(self: *Self, k: cam.Key) Error!u8 {
+            return cam.install(self, &self.cams, &self.link, k);
+        }
+
+        /// The key in entry `idx` taken off.
+        pub fn delKey(self: *Self, idx: u8) Error!void {
+            return cam.remove(self, &self.cams, &self.link, idx, true);
+        }
+
+        // Sending, joining and the firmware's halt (`rtw89_tx.zig`,
+        // `rtw89_join.zig`, `rtw89_ser.zig`).
+
+        /// A frame sent as it is, on the channel the radio is on.
+        pub fn send(self: *Self, frame: []const u8) Error!void {
+            const d = tx.descOf(frame, self.link.mac_id, self.link.band, self.home_freq) orelse return error.BadFrame;
+            try self.txq.send(&self.rings, &self.io, frame, d);
+        }
+
+        /// The station's network as the kernel says it is; `sink` is
+        /// `poll`'s, for what is heard while the channel is set.
+        pub fn setLink(self: *Self, want: join.LinkInfo, sink: anytype) Error!void {
+            try join.apply(self, want, sink);
+        }
+
+        /// The card stopped after a halt: frames in flight dropped, its
+        /// interrupts off, it powered off.
+        pub fn stopAfterHalt(self: *Self) void {
+            self.disableInterrupts();
+            self.txq.dropAll();
+            self.powerOff();
+        }
+
+        // The card's interrupts (`rtw89_intr.zig`).
+
+        /// The interrupts on, as Linux's start turns them on
+        /// (`rtw89_pci_ops_start`).
+        pub fn enableInterrupts(self: *Self) void {
+            self.irq_mask = intr.DEFAULT;
+            intr.enable(&self.io, &self.irq_mask);
+            self.irq_on = true;
+        }
+
+        pub fn disableInterrupts(self: *Self) void {
+            intr.disable(&self.io);
+            self.irq_on = false;
+        }
+
+        /// An interrupt taken: masked, its cause read and acknowledged
+        /// (the firmware's halt and watchdog and a full RX ring counted),
+        /// the queues' status cleared and the queues read (`poll`), and
+        /// the masks set again (`rtw89_pci_interrupt_handler`,
+        /// `rtw89_pci_interrupt_threadfn`, `rtw89_pci_napi_poll`). What
+        /// `poll` took.
+        pub fn serviceInterrupt(self: *Self, sink: anytype) u32 {
+            const io = &self.io;
+            intr.disable(io);
+            const s = intr.recognize(io, &self.irq_mask);
+            if (s.isrs0 & (intr.RDU_CH0 | intr.RDU_CH1) != 0) self.stats.rx_unavail += 1;
+            const halted = s.halt_c2h & intr.HALT_C2H_INT != 0;
+            const wdt = s.halt_c2h & intr.WDT_TIMEOUT_INT != 0;
+            if (halted) self.stats.fw_halts += 1;
+            if (wdt) self.stats.watchdogs += 1;
+            if (ser.onInterrupt(io, halted, wdt)) |h| {
+                if (h.fatal()) self.halt = self.halt orelse h else self.stats.fw_l0 += 1;
+            }
+            intr.clearRpq(io);
+            intr.clearRxq(io);
+            const n = self.poll(sink);
+            if (self.irq_on) intr.enable(io, &self.irq_mask);
+            return n;
+        }
+
+        // The radio (`rtw89_radio.zig`).
+
+        /// One command to the firmware's radio side (category OUTSRC), which
+        /// asks for no acknowledgement (`rtw89_h2c_pkt_set_hdr` with neither).
+        pub fn sendOutsrc(self: *Self, class: u32, func: u32, body: []const u8) Error!void {
+            const h = fw.h2cHeader(radio.phy.H2C_CAT_OUTSRC, class, func, self.h2c_seq, @intCast(body.len), false, false);
+            self.h2c_seq +%= 1;
+            try self.rings.sendH2c(&self.io, &h, body, false, H2C_TIMEOUT_US);
+            self.stats.h2c += 1;
+        }
+
+        /// A sink for where nothing is to be heard: before the radio is
+        /// attached.
+        pub const NoSink = struct {
+            pub fn frame(_: *NoSink, _: []const u8, _: u32, _: i8) void {}
+            pub fn scanDone(_: *NoSink, _: bool) void {}
+        };
+
+        /// A channel set (`rtw89_set_channel`), frames heard on it from
+        /// now.
+        pub fn setChannel(self: *Self, chan: radio.Chan, sink: anytype) void {
+            self.home_freq = chan.primary_freq;
+            self.freq = chan.primary_freq;
+            radio.setChannel(self, chan, sink);
+        }
+
+        /// A 20 MHz channel set by its frequency. False: not a channel of
+        /// the card's bands, or a scan by the firmware runs (which sets
+        /// the channels itself; the frequency is kept for after it).
+        pub fn setChannelFreq(self: *Self, freq: u32, sink: anytype) bool {
+            const chan = radio.ch.fromFreqs(freq, freq, 20) orelse return false;
+            self.home_freq = freq;
+            if (self.scanning) return false;
+            self.setChannel(chan, sink);
+            return true;
+        }
+
+        /// The set channel's calibrations, before joining a network on it
+        /// (`rtw89_chip_rfk_channel`). False: no channel is set.
+        pub fn calibrate(self: *Self, sink: anytype) bool {
+            return radio.calibrate(self, sink);
         }
 
         /// The RX queues read (`rtw89_pci_poll_rxq_dma`, and the release
@@ -306,11 +485,21 @@ pub fn Driver(comptime Bus: type) type {
                             self.stats.rx_errors += 1;
                             continue;
                         }
+                        if (rxdata.flags(buf)) |fl| if (fl.decrypted()) {
+                            self.stats.rx_decrypted += 1;
+                            continue;
+                        };
                         self.stats.frames += 1;
                         sink.frame(d.payload, self.freq, d.rssi_dbm orelse UNKNOWN_SIGNAL);
                     },
                     rx.TYPE_C2H => if (rx.parseC2h(d.payload)) |c| self.c2h(c) else {
                         self.stats.bad_desc += 1;
+                    },
+                    rx.TYPE_PPDU_STAT => {
+                        self.stats.reports += 1;
+                        if (radio.onPpdu(&self.radio, d.payload, .{ .to_self = d.addr1_match, .data_rate = d.data_rate, .mac_id = d.mac_id, .phy_idx = @intFromBool(d.bb_sel) })) |p| {
+                            if (p.to_self and @hasDecl(SinkOf(@TypeOf(sink)), "signal")) sink.signal(p.mac_id, p.avgDbm());
+                        }
                     },
                     else => self.stats.reports += 1,
                 }
@@ -322,26 +511,45 @@ pub fn Driver(comptime Bus: type) type {
                 self.scan_end = false;
                 self.scanListEnded(sink);
             }
+            // The release reports, after each buffer's descriptor.
             var r = self.rings.rxPending(io, pci.RPQ);
             if (r > 0) {
-                while (r > 0) : (r -= 1) _ = self.rings.rxNext(io, pci.RPQ);
+                while (r > 0) : (r -= 1) {
+                    const buf = self.rings.rxNext(io, pci.RPQ) orelse continue;
+                    const d = rx.parse(buf) orelse {
+                        self.stats.bad_desc += 1;
+                        continue;
+                    };
+                    self.txq.releaseBuffer(buf[@intFromPtr(d.payload.ptr) - @intFromPtr(buf.ptr) ..]);
+                }
                 self.rings.rxDone(io, pci.RPQ);
             }
             return taken;
         }
 
-        /// A frame's signal when its descriptor carries no PHY report (the
-        /// PPDU's status, which has it, is not read yet): weak.
+        /// A frame's signal when its descriptor carries no PHY report:
+        /// weak.
         pub const UNKNOWN_SIGNAL: i8 = -90;
 
         /// A C2H message (`rtw89_fw_c2h_cmd_handle`): the answers commands
         /// wait for, and a scan's reports.
         fn c2h(self: *Self, c: rx.C2h) void {
             self.stats.c2h += 1;
+            if (c.cat == radio.rfk.C2H_CAT_OUTSRC) {
+                // A calibration's report (`rtw89_phy_c2h_rfk_report_state`).
+                if (c.class == radio.rfk.C2H_CLASS_RFK_REPORT and c.func == radio.rfk.C2H_FUNC_RFK_REPORT_STATE)
+                    radio.rfk.onReport(&self.radio.rfk, c.msg[rx.C2H_HDR_LEN..]);
+                return;
+            }
             if (c.cat != rx.C2H_CAT_MAC) return;
             if (c.class == rx.C2H_CLASS_INFO and c.func == rx.C2H_FUNC_DONE_ACK) {
                 const a = rx.doneAck(c) orelse return;
-                if (a.cat != fw.H2C_CAT_MAC or a.class != scan.H2C_CL_MAC_FW_OFLD) return;
+                if (a.cat != fw.H2C_CAT_MAC) return;
+                if (a.class != scan.H2C_CL_MAC_FW_OFLD) {
+                    // Commands no one waits for: a refusal counted.
+                    if (a.ret != 0) self.stats.h2c_refused += 1;
+                    return;
+                }
                 // (A scan's return is in its low 6 bits.)
                 const ret = if (a.func == scan.H2C_FUNC_ADD_SCANOFLD_CH or a.func == scan.H2C_FUNC_SCANOFLD_BE) a.ret & 0x3F else a.ret;
                 self.answer = .{ .func = a.func, .id = 0, .ok = ret == 0 };
@@ -557,4 +765,23 @@ pub const Stats = struct {
     bad_desc: u32 = 0,
     scans: u32 = 0,
     scan_channels: u32 = 0,
+    /// Commands the firmware refused that no one waited for.
+    h2c_refused: u32 = 0,
+    /// Interrupts: the RX ring out of buffers, the firmware halted, its
+    /// watchdog.
+    rx_unavail: u32 = 0,
+    fw_halts: u32 = 0,
+    watchdogs: u32 = 0,
+    /// Errors the firmware recovered from alone (L0), and frames the
+    /// card said it decrypted (it holds no keys: dropped).
+    fw_l0: u32 = 0,
+    rx_decrypted: u32 = 0,
 };
+
+/// The type a sink's methods are of, the sink given by pointer or not.
+fn SinkOf(comptime T: type) type {
+    return switch (@typeInfo(T)) {
+        .pointer => |p| p.child,
+        else => T,
+    };
+}
