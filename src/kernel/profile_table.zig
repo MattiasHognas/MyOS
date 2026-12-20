@@ -11,7 +11,8 @@
 //! - `PROGRAM`: a program's profile. The program's path (`u16` length and
 //!   the bytes), the counts of its read paths, write paths, abstract names
 //!   and network rules (`u16` each), its limits (`u64` each: descriptors,
-//!   memory in bytes, processes; 0: as they are), then the paths and the
+//!   memory in bytes, processes, the GPU's memory in bytes; 0: as they
+//!   are), then the paths and the
 //!   names (`u16` length and the bytes each) and the rules (16 bytes
 //!   each, as `myos_net` takes them).
 //! - `HOME`: a person's home: the user ID (`u32`) and the path.
@@ -27,7 +28,7 @@
 const std = @import("std");
 
 pub const MAGIC: u32 = 0x4650_594d; // "MYPF"
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 pub const PROGRAM: u32 = 1;
 pub const HOME: u32 = 2;
@@ -68,6 +69,8 @@ pub const Limits = struct {
     files: u64 = 0,
     memory: u64 = 0,
     processes: u64 = 0,
+    /// Bytes of the GPU's memory its buffers may hold.
+    gpu: u64 = 0,
 };
 
 pub const Error = error{Invalid};
@@ -287,6 +290,7 @@ noinline fn headOf(c: *Cursor, p: *Program) Error![4]u16 {
     p.limits.files = try c.int(u64);
     p.limits.memory = try c.int(u64);
     p.limits.processes = try c.int(u64);
+    p.limits.gpu = try c.int(u64);
     return counts;
 }
 
@@ -401,6 +405,7 @@ pub const Writer = struct {
         try w.putInt(u64, limits.files);
         try w.putInt(u64, limits.memory);
         try w.putInt(u64, limits.processes);
+        try w.putInt(u64, limits.gpu);
         for (reads) |s| try w.putString(s);
         for (writes) |s| try w.putString(s);
         for (names) |s| try w.putString(s);

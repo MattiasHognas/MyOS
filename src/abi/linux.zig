@@ -565,6 +565,8 @@ pub const E = enum(u16) {
     NOTEMPTY = 39,
     /// No data available: nobody at the other end (`SO_PEERGROUPS`).
     NODATA = 61,
+    /// Timer expired: a GPU's work given up on as hung (a fence's error).
+    TIME = 62,
     /// Too many symbolic links.
     LOOP = 40,
     /// Address family not supported.

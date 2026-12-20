@@ -46,6 +46,13 @@
 //! DRM ends a file's 3D calls with `ECANCELED` until it closes
 //! (`generation`). A place of the host-visible region a mapping still
 //! holds stays held until the mapping goes.
+//!
+//! **A context that hangs.** The kernel's thread watches the streams
+//! out (`gpu_watch`): a context whose stream goes unanswered too long is
+//! reset alone (`watchStreams`): its streams' fences signalled with
+//! `ETIME`, the context destroyed on the host and forgotten here (DRM's
+//! calls on it `ECANCELED`, `ctxLost`). Its streams stay the device's
+//! until it answers them; too many such, and the driver is killed.
 
 const std = @import("std");
 
@@ -73,6 +80,8 @@ const thread = @import("thread.zig");
 const timer = @import("timer.zig");
 const clock = @import("clock.zig");
 const sync_file = @import("sync_file.zig");
+pub const gpu_watch = @import("gpu_watch.zig");
+const build_options = @import("build_options");
 const WaitQueue = @import("sync/wait_queue.zig").WaitQueue;
 const Mutex = @import("sync/mutex.zig").Mutex;
 const SpinLock = @import("sync/spinlock.zig").SpinLock;
@@ -105,6 +114,28 @@ pub const MAX_STREAM_PAGES = 126;
 pub const WAIT_NS: u64 = 5 * std.time.ns_per_s;
 pub const HOLD_NS: u64 = 10 * std.time.ns_per_s;
 
+/// The test kernel's switches for a context that hangs: while `on`,
+/// the streams of a context made by a thread named `name` are kept
+/// from the device by the driver (`GPU_FLAG_HOLD`), and a stream is
+/// given `ns` before its context is reset. Not in any other kernel:
+/// there no context is held back, whatever its thread is named.
+pub const hang_test = if (build_options.is_test) struct {
+    pub var on: bool = false;
+    pub var ns: u64 = gpu_watch.TIMEOUT_NS;
+    pub const name = "virgl-hang";
+} else struct {};
+
+/// How long a context's stream may go unanswered before the context is
+/// reset as hung (`gpu_watch`).
+fn hangNs() u64 {
+    return if (comptime build_options.is_test) hang_test.ns else gpu_watch.TIMEOUT_NS;
+}
+/// Streams of reset contexts the device may keep unanswered, in pages of
+/// the pool or in slots, before the driver is started again (which
+/// resets the whole device, and ends them): a quarter of either.
+const ABANDONED_MAX_PAGES = POOL_PAGES / 4;
+const ABANDONED_MAX = SLOTS / 4;
+
 const SHARED_PAGES: usize = @intCast(uapi.GPU_SIZE / 4096);
 
 /// What a request's end does: wakes the one who waits for it, ends it
@@ -126,6 +157,8 @@ const Req = struct {
     pooled: u64 = 0,
     pool_pages: u32 = 0,
     sent_at: u64 = 0,
+    /// A stream's context (`gpu_watch`).
+    ctx: u32 = 0,
 };
 
 /// A resource, as the kernel notes it.
@@ -196,6 +229,16 @@ pub const Gpu = struct {
     work_waiters: WaitQueue = .{},
     work_attach: bool = false,
     work_outputs: bool = false,
+    /// A stream went out while the kernel's thread slept with no time
+    /// to look again: the streams to watch.
+    work_watch: bool = false,
+    /// The kernel's thread sleeps with no time to look again: it saw no
+    /// stream out, and none sent, for a whole `hangNs`. Only then does a
+    /// stream sent wake it; while streams come and go it looks once a
+    /// `hangNs` on its own, and a frame costs no wake-up.
+    watch_asleep: bool = false,
+    /// Streams sent when the kernel's thread last looked.
+    watch_seen: u64 = 0,
     to_unmap: ?*drm.HostMap = null,
     /// The outputs the driver said last.
     outputs: *driver.GpuOutputs = undefined,
@@ -210,6 +253,20 @@ pub const Gpu = struct {
     host_visible: bool = false,
     /// The fences of a driver that ended (`detach`).
     dead_fences: [SLOTS]?*sync_file.Fence = @splat(null),
+    /// Under the slot's lock: the streams out and watched, and those
+    /// of reset contexts the device has not answered (still the
+    /// device's, their pool pages with them).
+    watched: u32 = 0,
+    abandoned: u32 = 0,
+    abandoned_pages: u32 = 0,
+    /// When each context's stream was last answered, and the last reset.
+    answered: gpu_watch.Answered = .{},
+    /// The fences of a reset context's streams (the kernel's thread's).
+    hung_fences: [SLOTS]?*sync_file.Fence = @splat(null),
+    /// The context whose streams the driver is to keep from the device
+    /// (`GPU_FLAG_HOLD`; 0: none), in the test kernel alone (`hang_test`).
+    /// Under `res_lock`.
+    hold_ctx: u32 = 0,
     stats: Stats = .{},
 };
 
@@ -234,6 +291,10 @@ pub const Stats = struct {
     bad: u64 = 0,
     /// Drivers killed for a request they held too long.
     kills: u64 = 0,
+    /// Contexts reset for hanging the GPU, and drivers killed for the
+    /// streams of reset contexts the device never answered.
+    resets: u64 = 0,
+    reset_kills: u64 = 0,
 };
 
 /// The one display (a machine's virtio-gpu): the drivers' calls name it
@@ -555,6 +616,13 @@ fn endLocked(g: *Gpu, i: u16, status: u32, value: u64) ?*sync_file.Fence {
     r.value = value;
     if (status == uapi.GPU_NO_DEVICE) g.stats.no_device += 1;
     if (r.abandoned) {
+        // A stream of a reset context: its pages are the pool's again
+        // only now that the device is done with them.
+        if (r.kind == .fenced) {
+            g.abandoned -= 1;
+            g.abandoned_pages -= r.pool_pages;
+            freePooled(g, r);
+        }
         g.tags.put(i);
         return null;
     }
@@ -570,14 +638,29 @@ fn endLocked(g: *Gpu, i: u16, status: u32, value: u64) ?*sync_file.Fence {
         },
         .fenced => {
             if (status != uapi.GPU_OK and status != uapi.GPU_NO_DEVICE) g.stats.errors += 1;
-            if (r.pooled != 0) _ = g.pool_ids.free(r.pooled, r.pool_pages);
-            r.pooled = 0;
+            freePooled(g, r);
+            g.watched -= 1;
+            // The host runs a context's streams in order: the next of
+            // this one is waited for from now.
+            g.answered.answered(r.ctx, clock.nanos());
             const f = r.fence;
             r.fence = null;
             g.tags.put(i);
             return f;
         },
     }
+}
+
+fn freePooled(g: *Gpu, r: *Req) void {
+    if (r.pooled != 0) _ = g.pool_ids.free(r.pooled, r.pool_pages);
+    r.pooled = 0;
+}
+
+/// Slot `r` as `gpu_watch` sees it: a stream out and watched (not one of
+/// a reset context), or not. Under the slot's lock.
+fn watchedStream(r: *const Req) ?gpu_watch.Stream {
+    if (r.kind != .fenced or r.abandoned or r.fence == null) return null;
+    return .{ .ctx = r.ctx, .sent = r.sent_at };
 }
 
 /// `GPU_OUTPUTS`: what the outputs are, given to DRM by the kernel's
@@ -673,10 +756,24 @@ fn worker() void {
         var do_attach = false;
         var do_outputs = false;
         var unmap: ?*drm.HostMap = null;
+        // When to look at the streams again.
+        const next = nextWatch(g);
         {
             const held = g.work_lock.acquire();
             defer g.work_lock.release(held);
-            while (!g.work_attach and !g.work_outputs and g.to_unmap == null) g.work_waiters.wait(&g.work_lock);
+            while (!g.work_attach and !g.work_outputs and g.to_unmap == null and !g.work_watch) {
+                if (next == std.math.maxInt(u64)) {
+                    // A whole `hangNs` with no stream: until one is sent.
+                    g.watch_asleep = true;
+                    g.work_waiters.wait(&g.work_lock);
+                    g.watch_asleep = false;
+                    continue;
+                }
+                const now = clock.nanos();
+                if (now >= next) break;
+                _ = g.work_waiters.waitTimeout(&g.work_lock, @max(1, (next - now) / (std.time.ns_per_s / timer.HZ)));
+            }
+            g.work_watch = false;
             do_attach = g.work_attach;
             g.work_attach = false;
             unmap = g.to_unmap;
@@ -688,6 +785,101 @@ fn worker() void {
         if (do_attach) attached(g);
         if (do_outputs) giveOutputs(g);
         if (unmap) |list| unmapDropped(g, list);
+        watchStreams(g);
+    }
+}
+
+/// The kernel's thread told a stream went out with none out before;
+/// woken only if it sleeps with no time to look again (`watch_asleep`).
+fn wakeWorker(g: *Gpu) void {
+    const held = g.work_lock.acquire();
+    defer g.work_lock.release(held);
+    // Seen at its next look if it is not asleep: no wake-up for a frame.
+    g.work_watch = true;
+    if (g.watch_asleep) _ = g.work_waiters.wakeAll();
+}
+
+/// When to look at the streams again: when a stream out could first be
+/// found to hang; with none out, a `hangNs` from now if streams were
+/// sent since the last look (they may come again), else never
+/// (`maxInt`: until a stream is sent).
+fn nextWatch(g: *Gpu) u64 {
+    const held = g.slot.lock.acquire();
+    defer g.slot.lock.release(held);
+    const sent = g.stats.submitted;
+    defer g.watch_seen = sent;
+    if (g.watched != 0) return gpu_watch.nextCheck(Req, g.reqs, watchedStream, &g.answered, hangNs()) orelse clock.nanos();
+    if (sent == g.watch_seen) return std.math.maxInt(u64);
+    return clock.nanos() +| hangNs();
+}
+
+/// A context whose stream has gone unanswered for `hangNs` is reset
+/// (`gpu_watch` says which): its streams given up on, their fences
+/// signalled with `ETIME` (Linux's error for the work of a context that
+/// hung), the context destroyed on the host, and DRM's calls on it
+/// `ECANCELED` from then on (`ctxLost`). Every other context's streams
+/// are given their whole time again. The device keeps the streams it was
+/// given until it answers them; if it keeps too many, its driver is
+/// started again, which resets it whole.
+noinline fn watchStreams(g: *Gpu) void {
+    var kill: u64 = 0;
+    var ctx: u32 = 0;
+    var n: usize = 0;
+    {
+        // Looked at first without the resources' lock, which a call
+        // waiting for the driver may hold for seconds.
+        const held = g.slot.lock.acquire();
+        defer g.slot.lock.release(held);
+        if (g.watched == 0) return;
+        if (gpu_watch.guilty(Req, g.reqs, watchedStream, &g.answered, clock.nanos(), hangNs()) == null) return;
+    }
+    {
+        g.res_lock.lock();
+        defer g.res_lock.unlock();
+        const fences = &g.hung_fences;
+        {
+            const held = g.slot.lock.acquire();
+            defer g.slot.lock.release(held);
+            if (g.watched == 0) return;
+            const now = clock.nanos();
+            ctx = gpu_watch.guilty(Req, g.reqs, watchedStream, &g.answered, now, hangNs()) orelse return;
+            for (g.reqs) |*r| {
+                const s = watchedStream(r) orelse continue;
+                if (s.ctx != ctx) continue;
+                fences[n] = r.fence;
+                n += 1;
+                r.fence = null;
+                r.abandoned = true;
+                g.watched -= 1;
+                g.abandoned += 1;
+                g.abandoned_pages += r.pool_pages;
+            }
+            if (g.abandoned > ABANDONED_MAX or g.abandoned_pages > ABANDONED_MAX_PAGES) {
+                kill = g.pid;
+                g.stats.reset_kills += 1;
+            }
+            _ = @atomicRmw(u64, &g.stats.resets, .Add, 1, .release);
+            // Every other context's streams get their whole time again.
+            g.answered.reset = now;
+        }
+        for (fences[0..n]) |*f| {
+            const one = f.* orelse continue;
+            f.* = null;
+            sync_file.signalError(one, -@as(i32, @backingInt(E.TIME)));
+            sync_file.release(one);
+        }
+        if (std.mem.indexOfScalar(u32, g.contexts.items, ctx)) |at| {
+            _ = g.contexts.swapRemove(at);
+            g.stats.contexts -= 1;
+        }
+        // The driver ends what it kept of the context as it destroys it.
+        if (kill == 0 and isServing(g)) _ = call(g, .{ .op = uapi.GPU_CTX_DESTROY, .ctx = ctx }, false, &.{});
+        if (g.hold_ctx == ctx) g.hold_ctx = 0;
+    }
+    log.warn("context {d} hung the GPU: reset, {d} stream(s) given up on", .{ ctx, n });
+    if (kill != 0) {
+        log.warn("the device keeps too many streams of reset contexts: its driver (process {d}) killed", .{kill});
+        _ = process.signalPid(kill, 9);
     }
 }
 
@@ -764,6 +956,7 @@ noinline fn replay(g: *Gpu) void {
     const gen = generationNow(g);
     g.contexts.clearRetainingCapacity();
     g.stats.contexts = 0;
+    g.hold_ctx = 0;
     var made: u64 = 0;
     for (g.resources.items) |*r| {
         if (r.kind != .two_d) continue;
@@ -969,6 +1162,8 @@ const virgl_ops: drm.Virgl = .{
     .getCapset = getCapset,
     .ctxCreate = ctxCreate,
     .ctxDestroy = ctxDestroy,
+    .ctxLost = ctxLost,
+    .resets = resetsNow,
     .ctxAttach = ctxAttach,
     .create3d = create3d,
     .transfer3d = transfer3d,
@@ -976,6 +1171,7 @@ const virgl_ops: drm.Virgl = .{
     .maxSubmitPages = maxSubmitPages,
     .resource_blob = &gpu_store.resource_blob,
     .host_visible = &gpu_store.host_visible,
+    .host_visible_size = &gpu_store.space.size,
     .createBlob = createBlob,
     .mapBlob = mapBlob,
     .destroyBlob = destroyBlob,
@@ -1067,6 +1263,20 @@ fn hasContext(g: *Gpu, ctx: u32) bool {
     return std.mem.indexOfScalar(u32, g.contexts.items, ctx) != null;
 }
 
+/// DRM's `ctxLost`: context `ctx`, made and not destroyed by DRM, is
+/// no longer the device's: reset for hanging it, or lost with a driver
+/// that ended.
+fn resetsNow() u64 {
+    return @atomicLoad(u64, &the.?.stats.resets, .acquire);
+}
+
+fn ctxLost(ctx: u32) bool {
+    const g = the.?;
+    g.res_lock.lock();
+    defer g.res_lock.unlock();
+    return !hasContext(g, ctx);
+}
+
 fn ctxCreate(ctx: u32, capset: u32, name: []const u8) bool {
     const g = the.?;
     if (!waitServing(g)) return false;
@@ -1080,6 +1290,9 @@ fn ctxCreate(ctx: u32, capset: u32, name: []const u8) bool {
     if (!ok(call(g, r, false, &.{}))) return false;
     g.contexts.appendAssumeCapacity(ctx);
     g.stats.contexts += 1;
+    if (comptime build_options.is_test) {
+        if (hang_test.on and std.mem.eql(u8, name, hang_test.name)) g.hold_ctx = ctx;
+    }
     return true;
 }
 
@@ -1090,6 +1303,7 @@ fn ctxDestroy(ctx: u32) void {
     const at = std.mem.indexOfScalar(u32, g.contexts.items, ctx) orelse return;
     _ = g.contexts.swapRemove(at);
     g.stats.contexts -= 1;
+    if (g.hold_ctx == ctx) g.hold_ctx = 0;
     if (isServing(g)) _ = call(g, .{ .op = uapi.GPU_CTX_DESTROY, .ctx = ctx }, false, &.{});
 }
 
@@ -1168,6 +1382,16 @@ fn submit(ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.
     g.res_lock.lock();
     defer g.res_lock.unlock();
     if (!hasContext(g, ctx)) return false;
+    const first_out = submitLocked(g, ctx, ring, pages, size, fence) orelse return false;
+    for (pages) |p| pmm.free(p);
+    // The kernel's thread watches the streams while there are some.
+    if (first_out) wakeWorker(g);
+    return true;
+}
+
+/// `submit` under the slot's lock: whether the stream is the only one
+/// out now, null if it could not be sent.
+fn submitLocked(g: *Gpu, ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.Fence) ?bool {
     const held = g.slot.lock.acquire();
     defer g.slot.lock.release(held);
     const until = clock.nanos() + WAIT_NS;
@@ -1179,7 +1403,7 @@ fn submit(ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.
             }
         }
         const now = clock.nanos();
-        if (now >= until) return false;
+        if (now >= until) return null;
         _ = g.waiters.waitTimeout(&g.slot.lock, @max(1, (until - now) * timer.HZ / std.time.ns_per_s));
     };
     const first: usize = @intCast((block - POOL_BASE) / 4096);
@@ -1192,17 +1416,22 @@ fn submit(ctx: u32, ring: ?u8, pages: []const u64, size: u32, fence: *sync_file.
         r.flags = uapi.GPU_FLAG_RING;
         r.ring = x;
     }
+    if (comptime build_options.is_test) {
+        if (ctx == g.hold_ctx) r.flags |= uapi.GPU_FLAG_HOLD;
+    }
     sync_file.retain(fence);
     // Numbered under the lock it is queued with: the numbers of a
     // timeline in the order the device takes its streams.
     fence.seqno = drm.nextFenceSeqno();
     sendLocked(g, i, &r, .fenced);
-    g.reqs[i].fence = fence;
-    g.reqs[i].pooled = block;
-    g.reqs[i].pool_pages = @intCast(pages.len);
+    const q = &g.reqs[i];
+    q.fence = fence;
+    q.pooled = block;
+    q.pool_pages = @intCast(pages.len);
+    q.ctx = ctx;
+    g.watched += 1;
     g.stats.submitted += 1;
-    for (pages) |p| pmm.free(p);
-    return true;
+    return g.watched == 1;
 }
 
 fn maxSubmitPages() usize {

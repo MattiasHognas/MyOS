@@ -137,6 +137,7 @@ const limine = @import("../../boot/limine.zig");
 const pmm = @import("../pmm.zig");
 const uevent = @import("../uevent.zig");
 const sync_file = @import("../sync_file.zig");
+pub const gpu_account = @import("gpu_account.zig");
 const vfs = @import("../vfs.zig");
 
 const log = std.log.scoped(.drm);
@@ -182,6 +183,9 @@ pub const Gem = struct {
     /// The fence of the last command stream that named it, held: what
     /// `VIRTGPU_WAIT` waits for (Linux's reservation of the buffer).
     fence: ?*sync_file.Fence = null,
+    /// The process it is charged to (`gpu_account.zig`), by its size:
+    /// the one that made it. Null for one made around a `dma-buf`.
+    account: ?*gpu_account.Account = null,
 };
 
 const Handle = struct { id: u32, gem: *Gem };
@@ -222,8 +226,13 @@ pub const File = struct {
     ctx_capset: u32 = 0,
     ctx_rings: u32 = 0,
     /// The device's generation its context was made in (`Virgl.generation`):
-    /// in a later one it is lost, and the file's 3D calls `ECANCELED`.
+    /// in a later one it is lost, and the file's 3D calls `ECANCELED`, as
+    /// they are once the context is reset for hanging the GPU (`ctxLost`).
     ctx_gen: u32 = 0,
+    /// The contexts the device had reset (`Virgl.resets`) when this one
+    /// was last known to be the device's: looked at again only once
+    /// that changes.
+    ctx_resets: u64 = 0,
     /// The first of the fence timelines of its rings (one for each), as
     /// `CONTEXT_INIT` made them (0: none).
     fence_ctx: u64 = 0,
@@ -374,6 +383,12 @@ pub const Virgl = struct {
     getCapset: *const fn (id: u32, version: u32, out: []u8) bool,
     ctxCreate: *const fn (ctx: u32, capset: u32, name: []const u8) bool,
     ctxDestroy: *const fn (ctx: u32) void,
+    /// Whether context `ctx`, made and not destroyed, is no longer the
+    /// device's: reset for hanging the GPU, or lost with its driver.
+    ctxLost: *const fn (ctx: u32) bool,
+    /// How many contexts the device has reset for hanging it, read with
+    /// no lock.
+    resets: *const fn () u64,
     ctxAttach: *const fn (ctx: u32, id: u32, attach: bool) void,
     /// A 3D resource with the pages at `pages` its memory; its number,
     /// or 0 if the host refused it.
@@ -391,6 +406,8 @@ pub const Virgl = struct {
     /// region to show the host's memory of one in.
     resource_blob: *const bool,
     host_visible: *const bool,
+    /// The size of the host-visible region, in bytes.
+    host_visible_size: *const u64,
     /// A blob resource as `b` says, in context `ctx`, the pages at
     /// `pages` its memory (none for a blob of the host's alone); its
     /// number, or 0 if the host refused it.
@@ -433,13 +450,19 @@ pub const HostMap = struct {
     cache: u64,
     /// For the driver's list of those to unmap.
     next: ?*HostMap = null,
+    /// The process its place is charged to (`gpu_account.zig`).
+    account: ?*gpu_account.Account = null,
 
     fn retain(m: *HostMap) void {
         _ = m.refs.fetchAdd(1, .monotonic);
     }
 
     fn put(m: *HostMap) void {
-        if (m.refs.fetchSub(1, .acq_rel) == 1) virgl.?.dropMapped(m);
+        if (m.refs.fetchSub(1, .acq_rel) == 1) {
+            if (m.account) |a| gpu_account.uncharge(a, .visible, m.size);
+            m.account = null;
+            virgl.?.dropMapped(m);
+        }
     }
 };
 
@@ -776,6 +799,8 @@ pub fn close(f: *File) void {
     }
     for (f.handles.items) |h| putGem(h.gem);
     f.handles.deinit(heap.allocator);
+    // The accounts its buffers let go of, if they hold nothing more.
+    accounts.prune(heap.allocator);
     _ = master.closed(&f.opener);
     if (std.mem.indexOfScalar(*File, files.items, f)) |at| _ = files.orderedRemove(at);
     updateScreen();
@@ -1134,11 +1159,19 @@ fn attachToHolders(g: *const Gem) void {
 /// would not make it.
 fn ensureContext(f: *File) ?E {
     const v = virgl orelse return .NODEV;
-    if (f.ctx_id != 0) return if (f.ctx_gen == v.generation()) null else .CANCELED;
+    if (f.ctx_id != 0) {
+        if (f.ctx_gen != v.generation()) return .CANCELED;
+        const resets = v.resets();
+        if (resets == f.ctx_resets) return null;
+        if (v.ctxLost(f.ctx_id)) return .CANCELED;
+        f.ctx_resets = resets;
+        return null;
+    }
     var id: u32 = 1;
     while (for (files.items) |o| {
         if (o.ctx_id == id) break true;
     } else false) id += 1;
+    f.ctx_resets = v.resets();
     const t = thread.current();
     if (!v.ctxCreate(id, f.ctx_capset, t.comm[0..t.comm_len])) return .NOMEM;
     f.ctx_id = id;
@@ -1153,10 +1186,54 @@ fn ensureContext(f: *File) ?E {
     return null;
 }
 
+/// What each process holds of the GPU's memory. Charged under `lock`.
+var accounts: gpu_account.Table = .{};
+
+/// The process a buffer made now is charged to: the caller's (0 for a
+/// kernel thread).
+fn callerPid() u64 {
+    return if (thread.current().process) |p| p.pid else 0;
+}
+
+/// The most bytes of buffers the caller may hold: half of the machine's
+/// memory, as `tmpfs` takes by default, so one program cannot take every
+/// page the others draw with; less where its profile says less
+/// (`limit gpu`).
+pub fn memoryLimit() u64 {
+    const half = pmm.totalPages() / 2 * pmm.PAGE_SIZE;
+    const p = thread.current().process orelse return half;
+    return @min(half, p.limits.max_gpu_bytes);
+}
+
+/// The most of the host-visible region one process's mapped blobs may
+/// hold: half of it, so one program cannot take every place the others
+/// map theirs in.
+pub fn visibleLimit(v: *const Virgl) u64 {
+    return v.host_visible_size.* / 2;
+}
+
+/// Buffer `g`, being made, charged to the caller by its size. `ENOMEM`
+/// past the caller's limit (as Linux's GEM gives for memory it cannot
+/// have), with nothing charged.
+fn chargeGem(g: *Gem) ?E {
+    g.account = accounts.charge(heap.allocator, callerPid(), .memory, g.size, memoryLimit()) catch return .NOMEM;
+    return null;
+}
+
+/// How many processes hold some of the GPU's memory (tests: none once
+/// their programs and buffers have gone).
+pub fn accountsLive() usize {
+    lock.lock();
+    defer lock.unlock();
+    return accounts.live();
+}
+
 fn putGem(g: *Gem) void {
     g.refs -= 1;
     if (g.refs != 0) return;
     if (std.mem.indexOfScalar(*Gem, gems.items, g)) |at| _ = gems.orderedRemove(at);
+    if (g.account) |a| gpu_account.uncharge(a, .memory, g.size);
+    g.account = null;
     if (g.fence) |fence| sync_file.release(fence);
     dropResource(g);
     memfd.release(g.mem);
@@ -1835,6 +1912,10 @@ fn resourceCreate(f: *File, v: *const Virgl, rc: *uapi.VirtgpuResourceCreate) ?E
         return .NOMEM;
     };
     g.* = .{ .mem = mem, .size = size, .offset = next_offset, .refs = 1, .host_picture = true };
+    if (chargeGem(g)) |e| {
+        putGem(g);
+        return e;
+    }
     const pages = heap.allocator.alloc(u64, @intCast(size / 4096)) catch {
         putGem(g);
         return .NOMEM;
@@ -1913,6 +1994,9 @@ fn resourceCreateBlob(f: *File, v: *const Virgl, rc: *uapi.VirtgpuResourceCreate
     const mapped = rc.blob_mem == M.HOST3D and rc.blob_flags & F.USE_MAPPABLE != 0;
     if (mapped and (!v.host_visible.* or size > MAX_MAPPED)) return .INVAL;
     if (ensureContext(f)) |e| return e;
+    // Refused before the host makes anything, past the caller's limits.
+    if (!accounts.fits(callerPid(), .memory, size, memoryLimit())) return .NOMEM;
+    if (mapped and !accounts.fits(callerPid(), .visible, size, visibleLimit(v))) return .NOMEM;
     if (rc.cmd_size != 0) {
         // The commands that make the host's object, sent as `EXECBUFFER`
         // sends a stream (copied first), on the device's timeline.
@@ -1927,6 +2011,10 @@ fn resourceCreateBlob(f: *File, v: *const Virgl, rc: *uapi.VirtgpuResourceCreate
         return .NOMEM;
     };
     g.* = .{ .mem = mem, .size = size, .offset = next_offset, .refs = 1, .host_picture = host3d, .blob_mem = rc.blob_mem, .blob_flags = rc.blob_flags };
+    if (chargeGem(g)) |e| {
+        putGem(g);
+        return e;
+    }
     var pages: []u64 = &.{};
     if (guest) {
         pages = heap.allocator.alloc(u64, @intCast(size / 4096)) catch {
@@ -1951,10 +2039,17 @@ fn resourceCreateBlob(f: *File, v: *const Virgl, rc: *uapi.VirtgpuResourceCreate
     g.resource = id;
     g.pinned = pages;
     if (mapped) {
-        g.host = v.mapBlob(id, size) orelse {
+        const a = accounts.charge(heap.allocator, callerPid(), .visible, size, visibleLimit(v)) catch {
+            putGem(g);
+            return .NOMEM;
+        };
+        const m = v.mapBlob(id, size) orelse {
+            gpu_account.uncharge(a, .visible, size);
             putGem(g);
             return .NOSPC;
         };
+        m.account = a;
+        g.host = m;
     }
     gems.append(heap.allocator, g) catch {
         putGem(g);
@@ -2591,17 +2686,21 @@ fn createDumb(f: *File, v: *uapi.CreateDumb) ?E {
         return .NOMEM;
     };
     g.* = .{ .mem = mem, .size = d.size, .offset = next_offset, .refs = 0 };
+    if (chargeGem(g)) |e| {
+        memfd.release(mem);
+        heap.allocator.destroy(g);
+        return e;
+    }
     // On a virtio-gpu each dumb buffer is a resource of the device's, as
     // Linux's `virtio_gpu_mode_dumb_create` makes it.
     if (backend == .virtio and !makeResource(g, v.width, v.height)) {
-        memfd.release(mem);
-        heap.allocator.destroy(g);
+        g.refs = 1;
+        putGem(g);
         return .NOMEM;
     }
     gems.append(heap.allocator, g) catch {
-        dropResource(g);
-        memfd.release(mem);
-        heap.allocator.destroy(g);
+        g.refs = 1;
+        putGem(g);
         return .NOMEM;
     };
     const handle = addHandle(f, g) catch {

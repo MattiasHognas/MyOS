@@ -41,6 +41,9 @@ pub const Fence = struct {
     signalled: std.atomic.Value(bool) = .init(false),
     /// When it was signalled (`clock.nanos`).
     timestamp: u64 = 0,
+    /// The error it was signalled with (a negative errno, as Linux's
+    /// `dma_fence_set_error`), 0 for none: its work was not done.
+    err: i32 = 0,
     /// Who made it and its timeline's name (`FILE_INFO`).
     driver: []const u8,
     timeline: []const u8,
@@ -81,6 +84,15 @@ pub fn signal(f: *Fence) void {
     if (f.signalled.swap(true, .acq_rel)) return;
     _ = version.fetchAdd(1, .release);
     source.changed();
+}
+
+/// `f` signalled with error `e` (negative): its work will not be done,
+/// as a device reset gives up on it (Linux's `dma_fence_set_error`
+/// before `dma_fence_signal`). Nothing if it was signalled already.
+pub fn signalError(f: *Fence, e: i32) void {
+    if (f.signalled.load(.acquire)) return;
+    @atomicStore(i32, &f.err, e, .release);
+    signal(f);
 }
 
 pub fn isSignalled(f: *const Fence) bool {
@@ -220,9 +232,12 @@ fn merge(s: *SyncFile, arg: u64, fds: Descriptors) u64 {
     return 0;
 }
 
-/// 1 for a fence signalled, 0 for one that is not.
+/// 1 for a fence signalled, 0 for one that is not, its error for one
+/// signalled with one (`dma_fence_get_status`).
 fn statusOf(f: *const Fence) i32 {
-    return @intFromBool(isSignalled(f));
+    if (!isSignalled(f)) return 0;
+    const e = @atomicLoad(i32, &f.err, .acquire);
+    return if (e != 0) e else 1;
 }
 
 /// `SYNC_IOC_FILE_INFO` (`sync_file_ioctl_fence_info`): the file's name
@@ -244,7 +259,7 @@ fn fileInfo(s: *SyncFile, arg: u64) u64 {
                 copyName(&fi.obj_name, f.timeline);
                 copyName(&fi.driver_name, f.driver);
                 fi.status = statusOf(f);
-                if (fi.status == 1) fi.timestamp_ns = f.timestamp;
+                if (fi.status != 0) fi.timestamp_ns = f.timestamp;
             } else {
                 copyName(&fi.obj_name, "unbound");
                 copyName(&fi.driver_name, "dma_fence_stub");
@@ -254,6 +269,10 @@ fn fileInfo(s: *SyncFile, arg: u64) u64 {
     }
     info.num_fences = count;
     info.status = @intFromBool(readable(s));
+    if (info.status == 1) for (s.fences) |f| {
+        const e = statusOf(f);
+        if (e < 0) info.status = e;
+    };
     info.name = s.name;
     if (info.name[0] == 0 and s.fences.len != 0) {
         const f = s.fences[0];

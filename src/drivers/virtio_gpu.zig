@@ -157,6 +157,10 @@ const Req = struct {
     /// A resource made whose memory could not be attached: let go of when
     /// its request ends.
     unref: u32 = 0,
+    /// A stream kept from the device (`GPU_FLAG_HOLD`), and its context:
+    /// ended as refused when the context is destroyed.
+    held: bool = false,
+    ctx: u32 = 0,
 };
 var reqs: [NCMD]Req = @splat(.{});
 
@@ -637,6 +641,11 @@ fn commandsOf(req: *const driver.GpuRequest) u8 {
 /// The kernel's request handed to the driver: its commands put on the
 /// queue. False when there is no room for them now (it is handed again).
 fn submit(req: *const driver.GpuRequest) callconv(.c) bool {
+    if (req.op == uapi.GPU_SUBMIT and req.flags & uapi.GPU_FLAG_HOLD != 0) {
+        const ri = takeReq() orelse return false;
+        reqs[ri] = .{ .busy = true, .tag = req.tag, .op = req.op, .left = 1, .held = true, .ctx = req.ctx };
+        return true;
+    }
     const n = commandsOf(req);
     if (n_free < 3 * @as(u16, n)) return false;
     var free_cmds: usize = 0;
@@ -700,7 +709,10 @@ fn submit(req: *const driver.GpuRequest) callconv(.c) bool {
             c.nlen = len;
             send(one, c);
         },
-        uapi.GPU_CTX_DESTROY => send(one, cmd.CtxDestroy{ .hdr = .{ .type = cmd.CMD3D.CTX_DESTROY, .ctx_id = req.ctx } }),
+        uapi.GPU_CTX_DESTROY => {
+            endHeld(req.ctx);
+            send(one, cmd.CtxDestroy{ .hdr = .{ .type = cmd.CMD3D.CTX_DESTROY, .ctx_id = req.ctx } });
+        },
         uapi.GPU_CTX_ATTACH, uapi.GPU_CTX_DETACH => {
             const t = if (req.op == uapi.GPU_CTX_ATTACH) cmd.CMD3D.CTX_ATTACH_RESOURCE else cmd.CMD3D.CTX_DETACH_RESOURCE;
             send(one, cmd.CtxResource{ .hdr = .{ .type = t, .ctx_id = req.ctx }, .resource_id = req.resource });
@@ -752,6 +764,17 @@ fn submit(req: *const driver.GpuRequest) callconv(.c) bool {
         },
     }
     return true;
+}
+
+/// The streams of context `ctx` kept from the device ended as refused:
+/// the context is destroyed, and they will never be done.
+fn endHeld(ctx: u32) void {
+    for (&reqs) |*r| {
+        if (!r.busy or !r.held or r.ctx != ctx) continue;
+        r.busy = false;
+        r.held = false;
+        api.gpu_complete(display, r.tag, uapi.GPU_REFUSED, 0);
+    }
 }
 
 /// A resource's memory attached (`ATTACH_BACKING`): one entry, the run

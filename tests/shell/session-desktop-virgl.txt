@@ -16,7 +16,8 @@
 # sway, started by them, renders with OpenGL ES (WLR_RENDERER=gles2)
 # through Mesa's virgl on the render node, in their runtime directory; a
 # foot window, then glmark2 in a window of its own, which says it renders
-# through virgl; then, with Venus, vkcube timed: run for 60 frames and
+# through virgl, under a profile of its own with a GPU limit (as in
+# docs/using.md); then, with Venus, vkcube timed: run for 60 frames and
 # for 660, the difference the time of 600 (`vkcube-exit` its two exit
 # statuses), then in a window, its device Venus (the wait for its
 # window ends early if it ends, and its log is shown then).
@@ -47,6 +48,7 @@ echo render-after $(stat -c '%a %U %G' /dev/dri/renderD128)
 setpriv --reuid=1000 --regid=1000 --clear-groups sh -c 'exec 3<>/dev/dri/renderD128' 2>/dev/null; echo render-without-group=$?
 useradd -m -s /bin/bash -G video,render ana; echo useradd=$?
 echo 'ana:correct horse' | chpasswd; echo chpasswd=$?
+mkdir -p /etc/myos/profiles/usr/bin && { echo 'use graphical-app'; echo 'read /dev/dri'; echo 'limit gpu 256M'; } >/etc/myos/profiles/usr/bin/glmark2-es2-wayland; echo glmark2-profile=$?
 profiles load; echo profiles=$?
 SEATD_VTBOUND=0 seatd -g video >/tmp/seatd.log 2>&1 & seatd_pid=$!; w 300 '[ -S /run/seatd.sock ]'; echo seatd=$?
 login

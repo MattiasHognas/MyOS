@@ -36,6 +36,7 @@ test "the words of a profile" {
         \\limit files 64
         \\limit memory 64M
         \\limit processes 8
+        \\limit gpu 256M
     );
     try expectEqualStrings("command", p.use.?);
     try expectEqual(@as(usize, 2), p.nreads);
@@ -46,6 +47,7 @@ test "the words of a profile" {
     try expectEqual(@as(u64, 64), p.limits.files);
     try expectEqual(@as(u64, 64 << 20), p.limits.memory);
     try expectEqual(@as(u64, 8), p.limits.processes);
+    try expectEqual(@as(u64, 256 << 20), p.limits.gpu);
     try expect(!p.no_net);
 }
 
@@ -88,13 +90,14 @@ test "a wrong line refuses the file, and says which" {
 }
 
 test "a profile built on a ready one: both, and net none takes the network away" {
-    const base = try ok("read /usr /etc\nwrite ~ /tmp\nnet connect any\nlimit files 100");
+    const base = try ok("read /usr /etc\nwrite ~ /tmp\nnet connect any\nlimit files 100\nlimit gpu 64M");
     const own = try ok("use base\nread /srv\nwrite /tmp\nlimit files 50");
     const m = text.merge(&base, &own).?;
     try expectEqual(@as(usize, 3), m.nreads);
     try expectEqual(@as(usize, 2), m.nwrites); // /tmp once
     try expectEqual(@as(usize, 1), m.nrules);
     try expectEqual(@as(u64, 50), m.limits.files);
+    try expectEqual(@as(u64, 64 << 20), m.limits.gpu); // the base's, which own left as it was
     const off = try ok("use base\nnet none");
     const m2 = text.merge(&base, &off).?;
     try expectEqual(@as(usize, 0), m2.nrules);
@@ -114,7 +117,7 @@ test "where a profile file is says whose it is" {
 test "a table made and read back, checked whole" {
     var buf: [4096]u8 = undefined;
     var w = table.Writer.init(&buf);
-    try w.program("/usr/bin/curl", &.{ "/usr", "~/.config" }, &.{"/tmp"}, &.{"x"}, &.{table.rule(1, .{ 0, 0, 0, 0 }, 0, 80, 443)}, .{ .files = 10 });
+    try w.program("/usr/bin/curl", &.{ "/usr", "~/.config" }, &.{"/tmp"}, &.{"x"}, &.{table.rule(1, .{ 0, 0, 0, 0 }, 0, 80, 443)}, .{ .files = 10, .gpu = 1 << 30 });
     try w.home(1000, "/home/alice");
     try w.system("/usr");
     const counts = try table.validate(w.bytes());
@@ -131,6 +134,7 @@ test "a table made and read back, checked whole" {
     try expect(it.next() == null);
     try expectEqual(@as(usize, 1), p.ruleCount());
     try expectEqual(@as(u64, 10), p.limits.files);
+    try expectEqual(@as(u64, 1 << 30), p.limits.gpu);
     try expectEqualStrings("/home/alice", table.homeOf(w.bytes(), 1000).?);
     try expect(table.homeOf(w.bytes(), 1001) == null);
 
@@ -150,7 +154,7 @@ test "a table made and read back, checked whole" {
     var w3 = table.Writer.init(&bad);
     try w3.system("relative");
     try std.testing.expectError(error.Invalid, table.validate(w3.bytes()));
-    try std.testing.expectError(error.Invalid, table.validate("MYPF\x02\x00\x00\x00"));
+    try std.testing.expectError(error.Invalid, table.validate("MYPF\x03\x00\x00\x00"));
 }
 
 test "what a profile gives is what it lists and the process had, both" {

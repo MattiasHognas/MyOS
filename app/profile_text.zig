@@ -188,6 +188,8 @@ fn parseLine(p: *Profile, line: []const u8) ?Problem {
         if (words.next() != null) return .bad_limit;
         if (eql(what, "memory")) {
             p.limits.memory = bytes(value) orelse return .bad_limit;
+        } else if (eql(what, "gpu")) {
+            p.limits.gpu = bytes(value) orelse return .bad_limit;
         } else {
             const n = std.fmt.parseInt(u64, value, 10) catch return .bad_limit;
             if (n == 0) return .bad_limit;
@@ -298,6 +300,7 @@ pub fn merge(base: *const Profile, own: *const Profile) ?Profile {
     if (out.limits.files == 0) out.limits.files = base.limits.files;
     if (out.limits.memory == 0) out.limits.memory = base.limits.memory;
     if (out.limits.processes == 0) out.limits.processes = base.limits.processes;
+    if (out.limits.gpu == 0) out.limits.gpu = base.limits.gpu;
     return out;
 }
 

@@ -352,7 +352,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }));
         // The DRM uAPI the kernel has, its structures and numbers.
-        if (comptime std.mem.startsWith(u8, name, "drm") or std.mem.eql(u8, name, "revoke")) exe.root_module.addImport("drm_uapi", b.createModule(.{
+        if (comptime std.mem.startsWith(u8, name, "drm") or std.mem.eql(u8, name, "revoke") or std.mem.eql(u8, name, "profiles")) exe.root_module.addImport("drm_uapi", b.createModule(.{
             .root_source_file = b.path("src/kernel/drm/uapi.zig"),
             .target = user_target,
             .optimize = optimize,
@@ -856,6 +856,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "console_keys", "src/kernel/input/console_keys.zig" },
         .{ "hid", "src/drivers/hid.zig" },
         .{ "drm_kms", "src/kernel/drm/kms.zig" },
+        .{ "gpu_account", "src/kernel/drm/gpu_account.zig" },
+        .{ "gpu_watch", "src/kernel/gpu_watch.zig" },
         .{ "virtio_gpu_cmd", "src/drivers/virtio_gpu_cmd.zig" },
         .{ "wifi", "src/net/wifi/wifi.zig" },
         .{ "nl80211", "src/kernel/net/nl80211.zig" },

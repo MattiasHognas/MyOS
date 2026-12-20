@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-50, DESK-18, DESK-19)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-50, DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3306,11 +3306,6 @@ them, and a graphical terminal runs.
   - *Needs* DESK-50, HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
-- [ ] **DESK-19 GPU memory charged to the process** that made it, and a GPU hang
-  reset for the context that caused it.
-  - *Needs* nothing. *Done when*: a program that takes GPU memory
-    past its limit is refused and no other is, and one that hangs the
-    GPU loses its context while the others go on drawing.
 
 *MyOS's own compositor*
 
@@ -3367,6 +3362,17 @@ them, and a graphical terminal runs.
     buffer a command stream is writing, sees it signalled when the
     stream is done, and a fence it imports is waited for by the next
     reader.
+- [ ] **DESK-51 What a process holds of the GPU, shown, and each ring
+  watched by itself**: the bytes charged to a process are not in
+  `/proc/<pid>/fdinfo` (Linux's `drm-total-memory`, which `nvtop` and
+  `gputop` read), and a context's streams are watched for a hang in
+  one order for all its rings, where the host runs each ring by itself
+  (Venus's queues), so a long stream on one ring delays the clock of
+  another's.
+  - *Needs* nothing. *Done when*: `fdinfo` of a render node file lists
+    its process's buffers' bytes as Linux's keys, and a test kernel's
+    case blames the right ring's context when two rings of one context
+    run streams of different lengths.
 - [ ] **DESK-12 Sound**: a sound device behind ALSA's uAPI (`/dev/snd`, the PCM
   and control calls PipeWire uses), virtio-snd first, then Intel HDA and
   USB audio for a real machine; PipeWire and WirePlumber unmodified on

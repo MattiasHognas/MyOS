@@ -194,6 +194,10 @@ pub const Limits = struct {
     /// included; at most `MAX_FILES`. `RLIMIT_NOFILE`.
     max_files: u32 = MAX_FILES,
     max_files_hard: u32 = MAX_FILES,
+    /// Most bytes of the GPU's memory the buffers it makes may hold, at
+    /// most (`drm.memoryLimit`); a profile's `limit gpu`. Not one of
+    /// Linux's limits: no `getrlimit` reports it.
+    max_gpu_bytes: u64 = UNLIMITED,
 
     pub const UNLIMITED = std.math.maxInt(u64);
 
@@ -4522,6 +4526,7 @@ fn limitedBy(l: Limits, by: profile_table.Limits) Limits {
         out.max_descendants = @min(out.max_descendants, by.processes);
         out.max_descendants_hard = @min(out.max_descendants_hard, by.processes);
     }
+    if (by.gpu != 0) out.max_gpu_bytes = @min(out.max_gpu_bytes, by.gpu);
     return out;
 }
 
