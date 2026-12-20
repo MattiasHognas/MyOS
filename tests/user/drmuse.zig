@@ -14,7 +14,8 @@
 //!   by the driver from its handle; exported as a `dma-buf`, which
 //!   another program (this one, `import`) imports and maps; its last
 //!   handle closed, the driver told and freeing it; an event of the
-//!   driver's waking a `poll`, read.
+//!   driver's waking a `poll`, read; sync objects signalled by the
+//!   driver's submits (`syncobjs`).
 //! - `import <minor> <fd> <id> <sum>`: the `dma-buf` `fd` imported as a
 //!   handle, the same buffer to the driver (`id`, the sum of its bytes),
 //!   mapped through the node and as the `dma-buf`, the bytes the first
@@ -23,6 +24,12 @@
 //!   driver never answers, ended with `ENODEV` when the driver is killed,
 //!   and so is every request of the file after; the buffer's memory still
 //!   there through the mapping and the `dma-buf`; the node opened again,
+//!   which waits for the next driver, and used. Before the call, a submit
+//!   whose fence the driver never signals, its point waited for by
+//!   another process and exported as a sync file: the wait ends when the
+//!   driver is killed, its fence signalled with `ENODEV`.
+//! - `syncfile <minor> <fd>`: the sync file `fd` (a point of a timeline
+//!   the first program exported) waited for with `poll`, signalled.
 //!   which waits for the next driver, and used.
 //!
 //! Exits with 0, or with the number of the first failing check.
@@ -44,10 +51,9 @@ const ENOENT = 2;
 const ENODEV = 19;
 const EINVAL = 22;
 const EACCES = 13;
-const EOPNOTSUPP = 95;
 
-/// `DRM_IOCTL_SYNCOBJ_CREATE`: `_IOWR('d', 0xBF, struct drm_syncobj_create)`.
-const SYNCOBJ_CREATE: u32 = 0xC00864BF;
+const EIO = 5;
+const SY = uapi.SYNCOBJ;
 
 fn expect(ok: bool, n: u64) void {
     if (!ok) {
@@ -144,6 +150,7 @@ pub fn main() noreturn {
     const mode = std.mem.span(args[1]);
     const minor: u32 = @intCast(number(args[2]));
     if (std.mem.eql(u8, mode, "pending")) pending(minor);
+    if (std.mem.eql(u8, mode, "syncfile") and args.len >= 4) syncFile(number(args[3]));
     if (std.mem.eql(u8, mode, "import") and args.len >= 6) import(minor, number(args[3]), number(args[4]), number(args[5]));
     if (!std.mem.eql(u8, mode, "use") or args.len < 4) lib.exit(101);
     use(minor, std.mem.span(args[3]));
@@ -204,8 +211,8 @@ fn use(minor: u32, address: []const u8) noreturn {
     cap = .{ .capability = uapi.CAP.DUMB_BUFFER };
     expect(isErr(ioctl(fd, R.GET_CAP, &cap), EINVAL), 41);
     expect(isErr(lib.syscall(Sys.ioctl, fd, R.SET_MASTER, 0), EACCES), 42);
-    var syncobj: [8]u8 = @splat(0);
-    expect(isErr(ioctl(fd, SYNCOBJ_CREATE, &syncobj), EOPNOTSUPP), 43);
+    cap = .{ .capability = uapi.CAP.SYNCOBJ_TIMELINE };
+    expect(ioctl(fd, R.GET_CAP, &cap) == 0 and cap.value == 1, 43);
     var gc: uapi.GemClose = .{ .handle = 77 };
     expect(isErr(ioctl(fd, R.GEM_CLOSE, &gc), EINVAL), 44);
 
@@ -271,6 +278,8 @@ fn use(minor: u32, address: []const u8) noreturn {
     expect(got.type == drv.EVENT_TYPE and got.length == @sizeOf(drv.EventMsg) and got.value == 77, 85);
     expect(pollIn(fd, 0) == 0, 86);
 
+    syncobjs(fd, minor);
+
     // The driver's opens and releases: this file's open, the other
     // program's open and release.
     expect(ioctl(fd, drv.STATS, &s1) == 0, 90);
@@ -315,8 +324,32 @@ fn pending(minor: u32) noreturn {
     expect(!lib.isError(at), 142);
     var ph: uapi.PrimeHandle = .{ .handle = g.handle, .flags = uapi.PRIME_FLAG.RDWR };
     expect(ioctl(fd, R.PRIME_HANDLE_TO_FD, &ph) == 0, 143);
+    // A submit whose fence the driver never signals: its point out as a
+    // sync file, and waited for by another process.
+    const tl = newSyncobj(fd, 200);
+    var sub: drv.Submit = .{ .syncobj = tl, .point = 1, .flags = drv.SUBMIT_HANG };
+    expect(ioctl(fd, drv.SUBMIT, &sub) == 0, 201);
+    const sf = exportPoint(fd, tl, 1);
+    expect(sf >= 0 and syncStatus(sf) == 0, 202);
+    const waiter = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(waiter), 203);
+    if (waiter == 0) {
+        // Woken when the driver is killed: the fence signalled with
+        // `ENODEV`, and every call of the file's on sync objects
+        // `ENODEV` from then on.
+        expect(waitPoint(fd, tl, 1, 60_000) == 0, 204);
+        expect(syncStatus(sf) == -ENODEV, 205);
+        expect(isErr(query(fd, tl), ENODEV), 206);
+        lib.exit(0);
+    }
     // Never answered: ended when the driver is killed.
     expect(isErr(lib.syscall(Sys.ioctl, fd, drv.HOLD, 0), ENODEV), 144);
+    var status: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, waiter, @intFromPtr(&status), 0, 0, 0, 0);
+    const wcode: u64 = if (status & 0x7f == 0) @intCast((status >> 8) & 0xff) else 199;
+    expect(wcode == 0, if (wcode != 0) wcode else 207);
+    expect(syncStatus(sf) == -ENODEV, 208);
+    _ = lib.close(@intCast(sf));
     // Every request of the file after, DRM's own too.
     var v: uapi.Version = .{};
     expect(isErr(ioctl(fd, R.VERSION, &v), ENODEV), 145);
@@ -338,5 +371,133 @@ fn pending(minor: u32) noreturn {
     const m2 = mapShared(again, 4096, g.offset);
     expect(!lib.isError(m2) and @as([*]const u8, @ptrFromInt(m2))[5] == filled(0x30, 5), 153);
     expect(lib.close(again) == 0, 154);
+    lib.exit(0);
+}
+
+fn monotonicNs() i64 {
+    var ts: [2]i64 = .{ 0, 0 };
+    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&ts), 0);
+    return ts[0] * std.time.ns_per_s + ts[1];
+}
+
+fn newSyncobj(fd: u64, n: u64) u32 {
+    var c: uapi.SyncobjCreate = .{};
+    expect(ioctl(fd, R.SYNCOBJ_CREATE, &c) == 0 and c.handle != 0, n);
+    return c.handle;
+}
+
+fn waitPoint(fd: u64, handle: u32, point: u64, timeout_ms: i64) u64 {
+    var h = handle;
+    var p = point;
+    var w: uapi.SyncobjTimelineWait = .{ .handles = @intFromPtr(&h), .points = @intFromPtr(&p), .count_handles = 1, .timeout_nsec = monotonicNs() + timeout_ms * std.time.ns_per_ms };
+    return ioctl(fd, R.SYNCOBJ_TIMELINE_WAIT, &w);
+}
+
+fn query(fd: u64, handle: u32) u64 {
+    var h = handle;
+    var p: u64 = 99;
+    var q: uapi.SyncobjTimelineArray = .{ .handles = @intFromPtr(&h), .points = @intFromPtr(&p), .count_handles = 1 };
+    const r = ioctl(fd, R.SYNCOBJ_QUERY, &q);
+    return if (r != 0) r else p;
+}
+
+/// Point `point` of `handle` out as a sync file.
+fn exportPoint(fd: u64, handle: u32, point: u64) i32 {
+    var h: uapi.SyncobjHandle = .{ .handle = handle, .flags = SY.HANDLE_TO_FD_EXPORT_SYNC_FILE | SY.HANDLE_TO_FD_TIMELINE, .point = point };
+    if (ioctl(fd, R.SYNCOBJ_HANDLE_TO_FD, &h) != 0) return -1;
+    return h.fd;
+}
+
+fn syncStatus(sf: i32) i32 {
+    var info: uapi.SyncFileInfo = .{};
+    if (ioctl(@intCast(sf), uapi.SYNC_IOC.FILE_INFO, &info) != 0) return 99;
+    return info.status;
+}
+
+/// Sync objects signalled by the driver's submits: a point of a timeline
+/// a wait wakes for, one out as a sync file another program waits for, a
+/// fence signalled with an error, a binary object; what is refused.
+fn syncobjs(fd: u64, minor: u32) void {
+    var s0: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s0) == 0, 160);
+    const tl = newSyncobj(fd, 161);
+    expect(query(fd, tl) == 0, 162);
+
+    // Point 1, signalled a while after the submit: the wait wakes then.
+    var sub: drv.Submit = .{ .syncobj = tl, .point = 1, .delay_ms = 200 };
+    expect(ioctl(fd, drv.SUBMIT, &sub) == 0, 163);
+    expect(query(fd, tl) == 0, 164);
+    expect(waitPoint(fd, tl, 1, 5000) == 0, 165);
+    expect(query(fd, tl) == 1, 166);
+
+    // Point 2, out as a sync file not yet signalled, which another
+    // program waits for with `poll` (closed by `execve` as Linux makes it:
+    // left open for the program).
+    sub = .{ .syncobj = tl, .point = 2, .delay_ms = 400 };
+    expect(ioctl(fd, drv.SUBMIT, &sub) == 0, 167);
+    const sf = exportPoint(fd, tl, 2);
+    expect(sf >= 0, 168);
+    expect(lib.syscall(Sys.fcntl, @intCast(sf), 1, 0) == 1, 169); // FD_CLOEXEC
+    expect(pollIn(@intCast(sf), 0) == 0 and syncStatus(sf) == 0, 170);
+    expect(lib.syscall(Sys.fcntl, @intCast(sf), 2, 0) == 0, 171); // F_SETFD 0
+    var a: [2][24]u8 = undefined;
+    const argv = [_:null]?[*:0]const u8{
+        "/test/drmuse",
+        "syncfile",
+        (std.fmt.bufPrintSentinel(&a[0], "{d}", .{minor}, 0) catch unreachable).ptr,
+        (std.fmt.bufPrintSentinel(&a[1], "{d}", .{sf}, 0) catch unreachable).ptr,
+    };
+    const code = lib.runArgs("/test/drmuse", &argv, null);
+    if (code != 0) lib.print("drmuse: syncfile failed check {d}\n", .{code});
+    expect(code == 0, 172);
+    expect(syncStatus(sf) == 1 and query(fd, tl) == 2, 173);
+    _ = lib.close(@intCast(sf));
+
+    // Point 3, its work not done: the wait ends, the sync file says the
+    // error, and a submit that waits for it is told it by the kernel.
+    sub = .{ .syncobj = tl, .point = 3, .delay_ms = 50, .flags = drv.SUBMIT_FAIL };
+    expect(ioctl(fd, drv.SUBMIT, &sub) == 0, 174);
+    expect(waitPoint(fd, tl, 3, 5000) == 0, 175);
+    const failed = exportPoint(fd, tl, 3);
+    expect(failed >= 0 and syncStatus(failed) == -EIO, 176);
+    _ = lib.close(@intCast(failed));
+    sub = .{ .syncobj = tl, .point = 4, .wait_syncobj = tl, .wait_point = 3 };
+    expect(isErr(ioctl(fd, drv.SUBMIT, &sub), EIO), 177);
+    // A submit that waits for point 2, reached, goes on.
+    sub = .{ .syncobj = tl, .point = 4, .wait_syncobj = tl, .wait_point = 2 };
+    expect(ioctl(fd, drv.SUBMIT, &sub) == 0, 178);
+    expect(waitPoint(fd, tl, 4, 5000) == 0 and query(fd, tl) == 4, 179);
+
+    // A binary object: its fence replaced by the submit's.
+    const bin = newSyncobj(fd, 180);
+    sub = .{ .syncobj = bin, .delay_ms = 10 };
+    expect(ioctl(fd, drv.SUBMIT, &sub) == 0, 181);
+    var h = bin;
+    var w: uapi.SyncobjWait = .{ .handles = @intFromPtr(&h), .count_handles = 1, .timeout_nsec = monotonicNs() + 5 * std.time.ns_per_s };
+    expect(ioctl(fd, R.SYNCOBJ_WAIT, &w) == 0, 182);
+
+    // Refused: a submit to wait for a handle the file has not (the
+    // driver told `ENOENT`), or a point not there (`EINVAL`); one to
+    // signal a handle the file has not (`ENOENT` from the kernel, the
+    // fence put nowhere, the driver's signal of it refused).
+    sub = .{ .syncobj = tl, .point = 5, .wait_syncobj = 999 };
+    expect(isErr(ioctl(fd, drv.SUBMIT, &sub), ENOENT), 183);
+    sub = .{ .syncobj = tl, .point = 5, .wait_syncobj = tl, .wait_point = 50 };
+    expect(isErr(ioctl(fd, drv.SUBMIT, &sub), EINVAL), 184);
+    sub = .{ .syncobj = 999 };
+    expect(isErr(ioctl(fd, drv.SUBMIT, &sub), ENOENT), 185);
+
+    var s1: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s1) == 0, 186);
+    expect(s1.submits == s0.submits + 6 and s1.signalled == s0.signalled + 5 and s1.refused == s0.refused + 1, 187);
+    for ([_]u32{ tl, bin }) |one| {
+        var d: uapi.SyncobjDestroy = .{ .handle = one };
+        expect(ioctl(fd, R.SYNCOBJ_DESTROY, &d) == 0, 188);
+    }
+}
+
+fn syncFile(sf: u64) noreturn {
+    expect(pollIn(sf, 5000) & abi.POLL.IN != 0, 190);
+    expect(syncStatus(@intCast(sf)) == 1, 191);
     lib.exit(0);
 }

@@ -503,7 +503,11 @@ Every other number returns `ENOSYS`.
   left to whoever holds it; `ENOENT` for none) and `DRM_EVENT` (a DRM
   event of up to 32 bytes, of a type from `0x80000000` on, put in an
   open file's queue; `EINVAL` for one that is none, `ENOENT` for no
-  such file of the driver's, `ENOMEM` when its queue is full);
+  such file of the driver's, `ENOMEM` when its queue is full),
+  `DRM_FENCE_SIGNAL` (the driver's fence of that id, made when an
+  answer named it, signalled, with its error if it gives one, and gone;
+  `EINVAL` for an id of 0, padding or an error not 0 nor -1 to -4095,
+  `ENOENT` for no such fence of the driver's);
   `ENOTTY` for any other. `read` of 8 bytes: how many interrupts came
   since the last read (of 16 or more, each entry's count apart), waiting while none has and, for a card's
   driver, no frame to send was put in an emptied ring (for a disk's or a display's, no request) (`EAGAIN` with
@@ -546,14 +550,17 @@ Every other number returns `ENOSYS`.
   DRM's own requests are the kernel's, as a render node has them:
   `VERSION` (the driver's names and version), `GET_CAP`
   (`TIMESTAMP_MONOTONIC` 1, `PRIME` import and export, `SYNCOBJ` and
-  `SYNCOBJ_TIMELINE` 0; `EINVAL` for any other), `GEM_CLOSE`,
+  `SYNCOBJ_TIMELINE` 1; `EINVAL` for any other), `GEM_CLOSE`,
   `PRIME_HANDLE_TO_FD` and `PRIME_FD_TO_HANDLE` on the kernel's GEM
-  handles; the sync objects' requests `EOPNOTSUPP`; the rest as a render
-  node refuses them. The driver's range (`DRM_COMMAND_BASE` to
+  handles, the sync objects' requests (as below, DRM's sync objects);
+  the rest as a render node refuses them. The driver's range (`DRM_COMMAND_BASE` to
   `DRM_COMMAND_END`) is forwarded as a node's `ioctl`, and the
-  driver's answers may name the caller's handles (up to 8 a round) and
-  give it buffers (up to 4 a call), whose handle and `mmap` offset the
-  kernel writes into the argument. `mmap` of a buffer by that offset,
+  driver's answers may name the caller's handles (up to 8 a round),
+  points of its sync objects to wait for (up to 8 a round, waited for
+  before the request is asked again with each one's status) and to put
+  the driver's fences in (up to 8, `ENOENT` for a handle it has not),
+  and give it buffers (up to 4 a call), whose handle and `mmap` offset
+  the kernel writes into the argument. `mmap` of a buffer by that offset,
   shared, as a dumb buffer's; its memory stays the mapping's and its
   `dma-buf`s' after the last handle and after the driver. `read` and
   `poll`: the driver's events, as DRM's. Every request of a file
@@ -693,8 +700,14 @@ Every other number returns `ENOSYS`.
   the timeline the stream goes on, which the host keeps in order;
   `ENOENT` for a buffer handle the file has not, `EINVAL` for an
   unknown flag, a ring not there, a `fence_fd` that is no sync file,
-  sync objects, which are not there, or a stream past what the
-  device's queue takes at once, about 500 KiB; `EINTR` for a signal
+  or a stream past what the device's queue takes at once, about 500
+  KiB; sync objects in, `in_syncobjs`, each point's fence waited for
+  first but one of the stream's own timeline, and reset after with
+  `VIRTGPU_EXECBUF_SYNCOBJ_RESET`, `ENOENT` for a handle the file has
+  not, `EINVAL` for a flag unknown or no fence at the point; sync
+  objects out, `out_syncobjs`, the stream's fence put in each at its
+  point or in place of its fence, `EINVAL` for a flag or a handle the
+  file has not; entries of `syncobj_stride` bytes; `EINTR` for a signal
   while it waits) and `WAIT` (for the fence of the last stream that
   named the buffer, up to 15 seconds, `EBUSY` then or at once with
   `VIRTGPU_WAIT_NOWAIT`) and `RESOURCE_CREATE_BLOB` (a blob of the
@@ -734,8 +747,8 @@ Every other number returns `ENOSYS`.
   root's, as Linux's devtmpfs makes it), there where the virtio-gpu has
   a 3D side: a file of it is never master and needs no
   authentication, and makes the render calls alone (Linux's
-  `DRM_RENDER_ALLOW`: `VERSION`, `GET_CAP`, `GEM_CLOSE`, PRIME and the
-  `virtgpu` calls); every other DRM call is `EACCES`. In `/sys` it is
+  `DRM_RENDER_ALLOW`: `VERSION`, `GET_CAP`, `GEM_CLOSE`, PRIME, the sync
+  objects' and the `virtgpu` calls); every other DRM call is `EACCES`. In `/sys` it is
   `renderD128` beside `card0` in the virtio device's `drm`, with
   `/sys/class/drm/renderD128` and `/sys/dev/char/226:128` leading to it.
   A sync file (`sync_file.zig`, Linux's `sync_file.h`): readable
@@ -747,6 +760,40 @@ Every other number returns `ENOSYS`.
   one's driver, timeline, state and time signalled; `EINVAL` for flags
   or too little room); `read` is `EINVAL`, `write` `EBADF`, other
   requests `ENOTTY`.
+  DRM's sync objects (`drm/syncobj.zig`, Linux's `drm_syncobj.c`), on a
+  virtio-gpu's card and render node and on a node a driver process
+  serves (`DRM_CAP_SYNCOBJ` and `DRM_CAP_SYNCOBJ_TIMELINE` 1; on the
+  firmware's framebuffer 0 and every call `EOPNOTSUPP`), any file's,
+  no authentication: `SYNCOBJ_CREATE` (`CREATE_SIGNALED`; `EINVAL` for
+  another flag), `SYNCOBJ_DESTROY` (`EINVAL` for a handle it has not or
+  padding), `SYNCOBJ_HANDLE_TO_FD` (the object as a descriptor, or with
+  `EXPORT_SYNC_FILE` its fence, at `point` with `TIMELINE`, as a sync
+  file; both closed by `execve`; `EINVAL` for a point without a sync
+  file, a flag unknown, padding or no fence at the point, `ENOENT` for
+  no such handle), `SYNCOBJ_FD_TO_HANDLE` (a sync object's descriptor
+  as a new handle on it, or with `IMPORT_SYNC_FILE` a sync file's
+  fences put in the object, at `point` with `TIMELINE`; `EINVAL` for a
+  descriptor of anything else), `SYNCOBJ_WAIT` and
+  `SYNCOBJ_TIMELINE_WAIT` (for all with `WAIT_ALL` or any, the first
+  signalled in `first_signaled`, until the absolute `timeout_nsec` of
+  `CLOCK_MONOTONIC`, a look for one past; `WAIT_FOR_SUBMIT` waits for
+  a fence to be put in, `WAIT_AVAILABLE` of the timeline wait only for
+  it to be there, `WAIT_DEADLINE` taken; `EINVAL` for a flag unknown, a
+  handle with no fence without `WAIT_FOR_SUBMIT`, `ENOENT` for a handle
+  it has not, `ETIME` when the time comes, `EINTR` for a signal; none
+  named is 0), `SYNCOBJ_RESET`, `SYNCOBJ_SIGNAL` and
+  `SYNCOBJ_TIMELINE_SIGNAL` (each object's fence taken out, replaced by
+  one signalled, or a point added signalled), `SYNCOBJ_QUERY` (each
+  timeline's last point signalled, or with `QUERY_LAST_SUBMITTED` the
+  last added; 0 for a binary object), `SYNCOBJ_TRANSFER` (a point's
+  fence put at a point of another, or in place of its fence for point
+  0) and `SYNCOBJ_EVENTFD` (the eventfd written 1 once the point is
+  signalled, or there with `WAIT_AVAILABLE`; `EBADF` or `EINVAL` for a
+  descriptor that is none or no eventfd); `EINVAL` for none named or
+  more than 1 << 20 handles, padding or a flag unknown, `EFAULT` for
+  memory that is not there. A sync object's descriptor: `read`
+  `EINVAL`, `write` `EBADF` (it is opened read-only, as Linux's), `poll`
+  readable and writable, other requests `ENOTTY`.
 - **Route netlink** (`socket(AF_NETLINK, SOCK_RAW or SOCK_DGRAM,
   NETLINK_ROUTE)`, `netlink.zig`, `net/rtnetlink.zig`) tells what
   `getifaddrs`, `if_nameindex`, Go's `net.Interfaces`, .NET's

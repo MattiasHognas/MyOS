@@ -433,7 +433,7 @@ test "every call of the device's has a number of its own, every region an offset
         uapi.INPUT_READY, uapi.BLOCK_ATTACH, uapi.BLOCK_KICK,     uapi.BLOCK_READY,
         uapi.GPU_ATTACH,  uapi.GPU_KICK,     uapi.GPU_OUTPUTS,    uapi.NODE_ATTACH,
         uapi.NODE_KICK,   uapi.DRM_ATTACH,   uapi.DRM_BUFFER_NEW, uapi.DRM_BUFFER_FREE,
-        uapi.DRM_EVENT,   uapi.WIFI_ATTACH,  uapi.WIFI_KICK,
+        uapi.DRM_EVENT,   uapi.WIFI_ATTACH,  uapi.WIFI_KICK,      uapi.DRM_FENCE_SIGNAL,
     };
     for (numbers, 0..) |a, i| for (numbers[i + 1 ..]) |b| try expect(a & 0xFF != b & 0xFF);
     // Each region below the next one's offset, as mmap tests them highest
@@ -442,4 +442,20 @@ test "every call of the device's has a number of its own, every region an offset
     try expect(uapi.NODE_OFFSET + uapi.NODE_SIZE <= uapi.DRM_BUFFER_OFFSET);
     try expect(uapi.DRM_BUFFER_OFFSET + uapi.DRM_WINDOW_BASE + uapi.DRM_WINDOW_SIZE <= uapi.WIFI_OFFSET);
     try expect(uapi.WIFI_SIZE < @as(u64, 1) << uapi.REGION_SHIFT);
+}
+
+test "a driver's fence signal, waits and signals are checked" {
+    try expect(uapi.drmFenceValid(&.{ .id = 1 }));
+    try expect(uapi.drmFenceValid(&.{ .id = 1, .err = -19 }));
+    try expect(uapi.drmFenceValid(&.{ .id = 1, .err = -4095 }));
+    try expect(!uapi.drmFenceValid(&.{ .id = 0 }));
+    try expect(!uapi.drmFenceValid(&.{ .id = 1, .err = 1 }));
+    try expect(!uapi.drmFenceValid(&.{ .id = 1, .err = -4096 }));
+    try expect(!uapi.drmFenceValid(&.{ .id = 1, .pad = 1 }));
+    try expect(uapi.nodeWaitValid(&.{ .handle = 1, .flags = uapi.NODE_WAIT_EXISTS }));
+    try expect(!uapi.nodeWaitValid(&.{ .handle = 1, .flags = 2 }));
+    try expect(uapi.nodeSignalValid(&.{ .handle = 1, .fence = 5 }));
+    try expect(!uapi.nodeSignalValid(&.{ .handle = 1, .fence = 0 }));
+    try expect(!uapi.nodeSignalValid(&.{ .handle = 1, .fence = 5, .flags = 1 }));
+    try expectEqual(@as(u32, 27), (uapi.DRM_FENCE_SIGNAL >> 0) & 0xFF);
 }

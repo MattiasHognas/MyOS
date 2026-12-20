@@ -19,6 +19,14 @@
 //!   `ENOENT` for a handle on none of its buffers.
 //! - `EVENT` (an `Event`): answered at once; after `delay_ms` an event
 //!   (`EventMsg`, of type `EVENT_TYPE`) sent to the caller's file.
+//! - `SUBMIT` (a `Submit`): work of the device's, as a GPU's submit: if it
+//!   names a sync object to wait for, the kernel asked to wait for its
+//!   point first (`NODE_RETRY` with the wait), and the point's status
+//!   given back as the result if it is an error; then answered at once,
+//!   a fence of the driver's put in the caller's sync object (at
+//!   `point`, or in place of its fence for 0); after `delay_ms` and a DMA
+//!   of the device's, the fence signalled (`DRM_FENCE_SIGNAL`), with `EIO`
+//!   for `SUBMIT_FAIL`, never for `SUBMIT_HANG`.
 //! - `STATS` (a `Stats`): what it was told and did.
 //! - `HOLD`: taken and never answered.
 //! - any other: `ENOTTY`.
@@ -51,12 +59,16 @@ fn ioc(dir: u32, nr: u32, size: u32) u32 {
 pub const GemNew = extern struct { size: u64, fill: u32, handle: u32 = 0, offset: u64 = 0, id: u64 = 0 };
 pub const GemInfo = extern struct { handle: u32, _pad: u32 = 0, id: u64 = 0, offset: u64 = 0, sum: u64 = 0 };
 pub const Event = extern struct { value: u64, delay_ms: u64 };
-pub const Stats = extern struct { opens: u64 = 0, releases: u64 = 0, gone: u64 = 0, freed: u64 = 0, buffers: u64 = 0 };
+pub const Stats = extern struct { opens: u64 = 0, releases: u64 = 0, gone: u64 = 0, freed: u64 = 0, buffers: u64 = 0, submits: u64 = 0, signalled: u64 = 0, refused: u64 = 0 };
+pub const Submit = extern struct { syncobj: u32, flags: u32 = 0, point: u64 = 0, delay_ms: u64 = 0, wait_syncobj: u32 = 0, _pad: u32 = 0, wait_point: u64 = 0 };
+pub const SUBMIT_HANG: u32 = 1;
+pub const SUBMIT_FAIL: u32 = 2;
 pub const GEM_NEW = ioc(3, 0, @sizeOf(GemNew));
 pub const GEM_INFO = ioc(3, 1, @sizeOf(GemInfo));
 pub const EVENT = ioc(1, 2, @sizeOf(Event));
 pub const STATS = ioc(2, 3, @sizeOf(Stats));
 pub const HOLD = ioc(0, 4, 0);
+pub const SUBMIT = ioc(1, 5, @sizeOf(Submit));
 
 /// The event `EVENT` sends: a DRM event of the driver's own type.
 pub const EVENT_TYPE: u32 = 0x8000_0001;
@@ -97,6 +109,8 @@ var stats: Stats = .{};
 const Buffer = struct { id: u64 = 0, iova: u64 = 0, addr: u64 = 0, size: u64 = 0 };
 var buffers: [64]Buffer = @splat(.{});
 var next_id: u64 = 1;
+/// The id of the next fence a submit's answer names.
+var next_fence: u64 = 1;
 
 fn reg(off: usize) *volatile u32 {
     return &regs[off / 4];
@@ -278,9 +292,44 @@ fn handle(tag: u32) void {
             @memcpy(d[0..@sizeOf(Stats)], std.mem.asBytes(&stats));
             answer(tag, uapi.NODE_DONE, 0);
         },
+        SUBMIT => submit(tag, q, std.mem.bytesAsValue(Submit, d[0..@sizeOf(Submit)]).*),
         HOLD => {}, // never answered
         else => answer(tag, uapi.NODE_DONE, errno(ENOTTY)),
     }
+}
+
+fn sleepMs(ms: u64) void {
+    const ts = [2]u64{ ms / 1000, (ms % 1000) * 1_000_000 };
+    _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
+}
+
+fn submit(tag: u32, q: *uapi.NodeRequest, s: Submit) void {
+    if (s.wait_syncobj != 0) {
+        if (q.round == 0) {
+            q.waits[0] = .{ .handle = s.wait_syncobj, .point = s.wait_point };
+            q.n_waits = 1;
+            return answer(tag, uapi.NODE_RETRY, 0);
+        }
+        if (q.n_waits != 1 or q.waits[0].handle != s.wait_syncobj) return answer(tag, uapi.NODE_DONE, errno(EIO));
+        if (q.waits[0].status != 0) return answer(tag, uapi.NODE_DONE, q.waits[0].status);
+    }
+    const id = next_fence;
+    next_fence += 1;
+    q.signals[0] = .{ .handle = s.syncobj, .point = s.point, .fence = id };
+    q.n_signals = 1;
+    answer(tag, uapi.NODE_DONE, 0);
+    stats.submits += 1;
+    if (s.flags & SUBMIT_HANG != 0) return;
+    sleepMs(s.delay_ms);
+    dma(staging, EDU_BUFFER, 4096, false);
+    var f: uapi.DrmFence = .{ .id = id, .err = if (s.flags & SUBMIT_FAIL != 0) errno32(EIO) else 0 };
+    // Refused (`ENOENT`) where the kernel put the fence in no object:
+    // the call named a handle the caller has not.
+    if (ioctl(uapi.DRM_FENCE_SIGNAL, @intFromPtr(&f)) == 0) stats.signalled += 1 else stats.refused += 1;
+}
+
+fn errno32(e: u64) i32 {
+    return @intCast(errno(e));
 }
 
 fn attachAs(name: []const u8) uapi.DrmAttach {
@@ -352,6 +401,14 @@ pub fn main() noreturn {
     de = .{ .file = 1 << 40 };
     @memcpy(de.event[0..16], std.mem.asBytes(&msg));
     check(isErr(ioctl(uapi.DRM_EVENT, @intFromPtr(&de)), ENOENT), 29);
+    // A fence signalled that it has not, of id 0, or with no error
+    // number.
+    var df: uapi.DrmFence = .{ .id = 77 };
+    check(isErr(ioctl(uapi.DRM_FENCE_SIGNAL, @intFromPtr(&df)), ENOENT), 30);
+    df = .{ .id = 0 };
+    check(isErr(ioctl(uapi.DRM_FENCE_SIGNAL, @intFromPtr(&df)), EINVAL), 31);
+    df = .{ .id = 77, .err = 5 };
+    check(isErr(ioctl(uapi.DRM_FENCE_SIGNAL, @intFromPtr(&df)), EINVAL), 32);
 
     while (true) {
         api.wait_while(&hasWork, null);

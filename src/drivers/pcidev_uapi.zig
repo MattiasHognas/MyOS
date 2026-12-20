@@ -801,7 +801,7 @@ pub const NODE_SLOTS: u32 = 16;
 /// The bytes of a slot: its request and its data.
 pub const NODE_SLOT_SIZE: u64 = 64 << 10;
 /// The bytes of a slot before its data.
-pub const NODE_HEADER: u64 = 512;
+pub const NODE_HEADER: u64 = 1024;
 /// The bytes of a request's data: the argument and the ranges.
 pub const NODE_DATA: u64 = NODE_SLOT_SIZE - NODE_HEADER;
 /// The most ranges of the caller's memory an answer names.
@@ -895,12 +895,50 @@ pub const NodeRequest = extern struct {
     /// driver made.
     ids: [NODE_HANDLES]u64 = @splat(0),
     gives: [NODE_GIVES]NodeGive = @splat(.{}),
+    /// A DRM node's alone: the points of the caller's sync objects the
+    /// driver waits for (in an answer `NODE_RETRY`; in the request asked
+    /// again, each with its `status`), and those its fences are to be put
+    /// in (in an answer `NODE_DONE`).
+    n_waits: u32 = 0,
+    n_signals: u32 = 0,
+    waits: [NODE_SYNCS]NodeWait = @splat(.{}),
+    signals: [NODE_SYNCS]NodeSignal = @splat(.{}),
 };
 
 /// The most handles one answer has named (`NodeRequest.handles`), and
 /// the most buffers one gives.
 pub const NODE_HANDLES = 8;
 pub const NODE_GIVES = 4;
+/// The most sync objects one answer names to wait for, and to signal.
+pub const NODE_SYNCS = 8;
+
+/// A point of a caller's sync object the driver waits for: its handle,
+/// `NODE_WAIT_EXISTS` to ask only whether the handle is one, and the
+/// point (0 for a binary object's fence). In the request asked again,
+/// the kernel's: the same, and `status`: 0 once the point is reached
+/// (or the handle is one, for `NODE_WAIT_EXISTS`), `-ENOENT` for no such
+/// handle, `-EINVAL` for no fence at that point, or the error the
+/// point's fence was signalled with.
+pub const NodeWait = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    point: u64 = 0,
+    status: i32 = 0,
+    pad: u32 = 0,
+};
+
+pub const NODE_WAIT_EXISTS: u32 = 1;
+
+/// A fence of the driver's (`fence`, an id of its own, not 0) put in a
+/// caller's sync object: as point `point` of its timeline, or (0) in
+/// place of its fence. The kernel makes the fence when an answer first
+/// names it; the driver signals it with `DRM_FENCE_SIGNAL`.
+pub const NodeSignal = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    point: u64 = 0,
+    fence: u64 = 0,
+};
 
 /// A buffer the driver made (`DRM_BUFFER_NEW`) given to the caller: its
 /// handle on it (the one it has, or a new one) written as a `u32` at
@@ -1025,6 +1063,21 @@ pub fn nodeResult(result: i64) i64 {
 //   driver's own, from `DRM_EVENT_DRIVER` on) in an open file's queue,
 //   which `read` gives and `poll` waits for, as Linux's
 //   `drm_send_event`.
+// - **Sync objects.** DRM's sync objects are the kernel's, as on Linux:
+//   a caller makes, waits for and shares them with DRM's own requests.
+//   A request that names some (a submit's waits and signals, in the
+//   driver's own layout) is told them as buffers are: an answer
+//   `NODE_RETRY` names points to wait for (`NodeRequest.waits`), which
+//   the kernel waits for on the caller's thread before it asks again,
+//   each with its status; the last answer names, for a result that is
+//   no error, a fence of the driver's for each object to signal
+//   (`NodeRequest.signals`): the kernel makes the fence when an answer
+//   first names its id, and puts it in the object, at a point or in
+//   place of its fence (`ENOENT` for the call, and none put in, if a
+//   handle is none of the caller's). The driver signals the fence when
+//   its device's work is done (`DRM_FENCE_SIGNAL`), with an error if
+//   the work was not; the fences of a driver that ends are signalled
+//   with `ENODEV`.
 
 /// The minor of the first DRM node a driver serves; the device's number
 /// is added (Linux's render nodes are minors 128 to 191).
@@ -1046,6 +1099,8 @@ pub const NODE_RELEASE_BUFFER: u64 = 1 << 63;
 /// give one (Linux's driver-private events are from `0x80000000` on).
 pub const DRM_EVENT_MAX: u32 = 32;
 pub const DRM_EVENT_DRIVER: u32 = 0x8000_0000;
+/// The most fences a driver has made and not signalled at once.
+pub const DRM_FENCES: u32 = 1024;
 
 /// `DRM_ATTACH`: the driver's name, what it is and its date, as
 /// `DRM_IOCTL_VERSION` gives them (each ended by a 0 byte; the name as a
@@ -1073,6 +1128,14 @@ pub const DrmBuffer = extern struct {
     offset: u64 = 0,
 };
 
+/// `DRM_FENCE_SIGNAL`: the driver's fence `id` signalled, with error `err`
+/// (0 for none, or a negative error number: its work was not done).
+pub const DrmFence = extern struct {
+    id: u64,
+    err: i32 = 0,
+    pad: u32 = 0,
+};
+
 /// `DRM_EVENT`: the open file (`NodeRequest.file`) and the event.
 pub const DrmEvent = extern struct {
     file: u64,
@@ -1084,6 +1147,7 @@ pub const DRM_BUFFER_NEW = ioc(R | W, 22, @sizeOf(DrmBuffer));
 /// The argument is the buffer's id (a `u64`).
 pub const DRM_BUFFER_FREE = ioc(W, 23, 8);
 pub const DRM_EVENT = ioc(W, 24, @sizeOf(DrmEvent));
+pub const DRM_FENCE_SIGNAL = ioc(W, 27, @sizeOf(DrmFence));
 
 /// The texts of a `DrmAttach`, if the kernel takes them: the name as a
 /// node's (`nodeName`), the description and the date printable ASCII,
@@ -1104,6 +1168,22 @@ fn printable(bytes: []const u8) ?usize {
         if (c < 0x20 or c > 0x7E) return null;
     } else return null;
     return len;
+}
+
+/// Whether a fence's signal may be as `f` says: an id that is one (not 0),
+/// no padding, and an error of none or an error number.
+pub fn drmFenceValid(f: *const DrmFence) bool {
+    return f.id != 0 and f.pad == 0 and f.err <= 0 and f.err >= -4095;
+}
+
+/// Whether an answer's wait may be as `w` says: a flag known.
+pub fn nodeWaitValid(w: *const NodeWait) bool {
+    return w.flags & ~NODE_WAIT_EXISTS == 0;
+}
+
+/// Whether an answer's signal may be as `s` says: a fence named, no flag.
+pub fn nodeSignalValid(s: *const NodeSignal) bool {
+    return s.fence != 0 and s.flags == 0;
 }
 
 /// Whether a buffer may be made of `size` bytes and named `id`.

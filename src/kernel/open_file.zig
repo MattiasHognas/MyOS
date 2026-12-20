@@ -120,6 +120,8 @@ pub const OpenFile = struct {
     served: *@import("pcnode.zig").File = undefined,
     /// The fences, for a sync file (`sync_file.zig`).
     sync_file: *@import("sync_file.zig").SyncFile = undefined,
+    /// The object, for a DRM sync object's descriptor (`drm/syncobj.zig`).
+    syncobj: *@import("drm/syncobj.zig").Syncobj = undefined,
     /// The signals a signalfd is for; changed by `signalfd` on it, so read
     /// and written atomically.
     signal_mask: u64 = 0,
@@ -279,6 +281,9 @@ pub const Kind = enum {
     /// A sync file: fences of a device's work, readable once all of
     /// them are signalled (`sync_file.zig`).
     sync_file,
+    /// A DRM sync object as a descriptor (`SYNCOBJ_HANDLE_TO_FD`), which a
+    /// DRM file takes back as a handle; nothing else (`drm/syncobj.zig`).
+    syncobj,
     /// A name and nothing opened (`O_PATH` of what is neither a directory
     /// nor a file of a filesystem: a symbolic link itself, a device's
     /// node, a FIFO, a socket's name, a text the kernel makes): the path
@@ -336,6 +341,7 @@ pub fn destroy(of: *OpenFile) void {
         .pcidev => @import("pcidev.zig").close(of.pcidev),
         .served => @import("pcnode.zig").close(of.served),
         .sync_file => @import("sync_file.zig").destroy(of.sync_file),
+        .syncobj => @import("drm/syncobj.zig").release(of.syncobj),
         .console, .null_device, .zero_device, .random_device, .full_device, .directory, .signalfd, .path => {},
     }
     freeContents(of);

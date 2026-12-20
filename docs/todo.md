@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-54, DESK-55, DESK-57, DESK-18)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-55, DESK-57, DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3260,7 +3260,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-58
+Next free id: DESK-59
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3307,21 +3307,22 @@ them, and a graphical terminal runs.
     that is signalled later and sees the framebuffer shown only then,
     reads a commit's out-fence, and gets `EBUSY` for a commit made
     while one waits.
-- [ ] **DESK-54 Sync objects on a DRM node a process serves**: DRM's
-  sync objects (`SYNCOBJ_CREATE` and the rest, timelines included) are
-  not there; on a render node a driver process serves (`drm/served.zig`)
-  their requests are `EOPNOTSUPP` and `GET_CAP` says 0 for `SYNCOBJ` and
-  `SYNCOBJ_TIMELINE`. NVK needs them, timelines included, so DESK-18
-  does. The objects are the kernel's, as DRM's core; what is new is
-  how the driver signals a point of one from its device's work (a
-  request of its own, or a fence it is given), and how a request of the
-  driver's range that names sync objects is told them, as it is told
-  buffers.
-  - *Needs* nothing. *Done when*: a test driver on QEMU's `edu`
-    device signals a timeline point when its device's DMA is done; a
-    program waits for it (`SYNCOBJ_TIMELINE_WAIT`), exports it as a
-    sync file and has another program wait on that; a driver killed
-    mid-wait ends the wait.
+- [ ] **DESK-58 A served node's submits queued behind their fences,
+  not waited for by the caller**: a request of a driver process's that
+  names points of the caller's sync objects to wait for has the kernel
+  wait for them on the caller's thread before the driver sees the
+  request again (`pcnode.zig`, `drm/served.zig`), so a submit blocks
+  its caller until its in-fences are signalled. Linux's GPU drivers
+  queue a submit behind its fences instead (`drm_sched`) and return at
+  once, and Vulkan's queues expect that of a submit with waits. The
+  driver told of the fences (an id for each it can wait on, or the
+  kernel holding the request back until they are signalled while the
+  caller goes on), so a submit returns at once.
+  - *Needs* DESK-18 showing it matters (NVK submits from its own
+    thread when a wait is not yet there). *Done when*: a test driver
+    on QEMU's `edu` device gets a submit whose in-fence is signalled
+    a second later; the caller's call returns at once, and the
+    driver's device work starts only after the fence.
 - [ ] **DESK-55 Buffers in a GPU's own memory on a node a process
   serves**: a buffer a driver process makes (`DRM_BUFFER_NEW`) is the
   kernel's memory; a GPU's VRAM, seen through a BAR, cannot be one.
@@ -3361,7 +3362,7 @@ them, and a graphical terminal runs.
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
-  - *Needs* DESK-54, DESK-55, DESK-57, HW-2. *Done when*: on that machine the
+  - *Needs* DESK-55, DESK-57, HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
 

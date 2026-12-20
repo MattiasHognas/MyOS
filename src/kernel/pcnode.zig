@@ -116,6 +116,9 @@ pub const Node = struct {
     cq_tail: u32 = 0,
     rel_head: u32 = 0,
     reqs: [SLOTS]Req = @splat(.{}),
+    /// For each slot, the points the last answer to its request named to
+    /// wait for, with their statuses: the holder's, as the slot is.
+    waits: [SLOTS]Waits = @splat(.{}),
     next_file: u64 = 1,
     /// Threads waiting for an answer, a free slot or a driver.
     waiters: WaitQueue = .{},
@@ -596,6 +599,13 @@ pub const Buffers = struct {
     /// it has, or a new one) and the offset its file maps it at; null if
     /// the driver has no such buffer.
     give: *const fn (ctx: *anyopaque, id: u64) ?Given,
+    /// The points of the caller's sync objects an answer `NODE_RETRY`
+    /// named, waited for: each one's status in `status`; `EINTR` for a
+    /// signal, which ends the call.
+    wait: *const fn (ctx: *anyopaque, waits: []const uapi.NodeWait, status: []i32) ?E,
+    /// The driver's fences the last answer named put in the caller's
+    /// sync objects; an error ends the call with it (none put in then).
+    signal: *const fn (ctx: *anyopaque, signals: []const uapi.NodeSignal) ?E,
 };
 
 pub const Given = struct { handle: u32, offset: u64 };
@@ -622,6 +632,8 @@ pub fn ioctlWith(f: *File, request: u64, arg: u64, buffers: ?*const Buffers) u64
     var at: [uapi.NODE_RANGES]u64 = undefined;
     var handles: [uapi.NODE_HANDLES]u32 = undefined;
     var n_handles: usize = 0;
+    const waits = &n.waits[t.i];
+    waits.n = 0;
     var round: u32 = 0;
     while (true) : (round += 1) {
         // The argument, and the ranges the last answer asked for.
@@ -632,12 +644,7 @@ pub fn ioctlWith(f: *File, request: u64, arg: u64, buffers: ?*const Buffers) u64
         for (ranges[0..n_ranges], at[0..n_ranges]) |r, off| {
             if (!t.fromCaller(off, r.address, r.len)) return err(.FAULT);
         }
-        q.* = .{ .tag = 0, .op = uapi.NODE_IOCTL, .file = f.id, .cmd = cmd, .flags = 0, .arg = arg, .in_len = @intCast(in_len), .round = round, .pid = 0, .uid = 0 };
-        fillCaller(q);
-        // The handles it asked for, named.
-        if (buffers) |b| for (handles[0..n_handles], 0..) |h, k| {
-            @atomicStore(u64, &q.ids[k], b.resolve(b.ctx, h), .monotonic);
-        };
+        startRound(q, f.id, cmd, arg, @intCast(in_len), round, buffers, handles[0..n_handles], waits);
         switch (send(&t, f.generation)) {
             .answered => {},
             .no_device => {
@@ -658,12 +665,7 @@ pub fn ioctlWith(f: *File, request: u64, arg: u64, buffers: ?*const Buffers) u64
         };
         if (answer == uapi.NODE_RETRY) {
             if (round + 1 >= uapi.NODE_ROUNDS) return bad(n);
-            if (buffers != null) {
-                const asked = @atomicLoad(u32, &q.n_handles, .monotonic);
-                if (asked > uapi.NODE_HANDLES) return bad(n);
-                n_handles = asked;
-                for (handles[0..n_handles], 0..) |*h, k| h.* = @atomicLoad(u32, &q.handles[k], .monotonic);
-            }
+            if (buffers) |b| if (retryNames(n, q, b, &handles, &n_handles, waits)) |end| return end;
             count(&n.stats.retries);
             continue;
         }
@@ -673,13 +675,103 @@ pub fn ioctlWith(f: *File, request: u64, arg: u64, buffers: ?*const Buffers) u64
         if (r < 0) return @bitCast(r);
         // What it gives back: the argument, then the ranges.
         _ = uapi.nodeLayout(size, ranges[0..n_ranges], &at) orelse return bad(n);
-        if (buffers) |b| if (!giveAll(&t, b, @intCast(size), dir)) return bad(n);
+        if (buffers) |b| if (signalAndGive(n, &t, q, b, @intCast(size), dir)) |end| return end;
         if (dir & uapi.NODE_IOC_READ != 0 and !t.toCaller(0, arg, size)) return err(.FAULT);
         for (ranges[0..n_ranges], at[0..n_ranges]) |one, off| {
             if (!t.toCaller(off, one.address, one.len)) return err(.FAULT);
         }
         return @bitCast(r);
     }
+}
+
+/// A round's request written: its header, the caller's ids, the driver's
+/// ids for the handles the last answer asked for, and the points it
+/// waited for with their statuses. Apart from `ioctlWith`, whose frame
+/// it would grow.
+noinline fn startRound(q: *uapi.NodeRequest, file: u64, cmd: u32, arg: u64, in_len: u32, round: u32, buffers: ?*const Buffers, handles: []const u32, waits: *const Waits) void {
+    q.* = .{ .tag = 0, .op = uapi.NODE_IOCTL, .file = file, .cmd = cmd, .flags = 0, .arg = arg, .in_len = in_len, .round = round, .pid = 0, .uid = 0 };
+    fillCaller(q);
+    if (buffers) |b| for (handles, 0..) |h, k| {
+        @atomicStore(u64, &q.ids[k], b.resolve(b.ctx, h), .monotonic);
+    };
+    for (waits.list[0..waits.n], 0..) |one, k| q.waits[k] = one;
+    q.n_waits = @intCast(waits.n);
+}
+
+/// An answer `NODE_RETRY`'s names: the handles it asks the driver's ids
+/// for, read once into `handles`, and the points it waits for, waited
+/// for (`waitAll`). Null, or what the call returns. Apart from
+/// `ioctlWith`, whose frame it would grow.
+noinline fn retryNames(n: *Node, q: *uapi.NodeRequest, b: *const Buffers, handles: *[uapi.NODE_HANDLES]u32, n_handles: *usize, waits: *Waits) ?u64 {
+    const asked = @atomicLoad(u32, &q.n_handles, .monotonic);
+    if (asked > uapi.NODE_HANDLES) return bad(n);
+    n_handles.* = asked;
+    for (handles[0..asked], 0..) |*h, k| h.* = @atomicLoad(u32, &q.handles[k], .monotonic);
+    return waitAll(n, q, b, waits);
+}
+
+/// The last answer's fences put in the caller's sync objects
+/// (`signalAll`), then its buffers given (`giveAll`). Null, or what the
+/// call returns. Apart from `ioctlWith`, whose frame it would grow.
+noinline fn signalAndGive(n: *Node, t: *const Taken, q: *uapi.NodeRequest, b: *const Buffers, size: u32, dir: u32) ?u64 {
+    if (signalAll(n, q, b)) |end| return end;
+    if (!giveAll(t, b, size, dir)) return bad(n);
+    return null;
+}
+
+/// The points an answer named to wait for, with their statuses.
+const Waits = struct { list: [uapi.NODE_SYNCS]uapi.NodeWait = undefined, n: usize = 0 };
+
+/// An answer `NODE_RETRY`'s points to wait for, taken (`takeWaits`) and
+/// waited for, each one's status put in `w` for the request asked again.
+/// Null, or what the call returns: an error, or the driver's answer bad.
+fn waitAll(n: *Node, q: *uapi.NodeRequest, b: *const Buffers, w: *Waits) ?u64 {
+    if (!takeWaits(q, &w.list, &w.n)) return bad(n);
+    if (w.n == 0) return null;
+    var status: [uapi.NODE_SYNCS]i32 = @splat(0);
+    if (b.wait(b.ctx, w.list[0..w.n], status[0..w.n])) |e| return err(e);
+    for (w.list[0..w.n], status[0..w.n]) |*one, s| one.status = s;
+    return null;
+}
+
+/// The last answer's fences put in the caller's sync objects: read once,
+/// checked, then given to `Buffers.signal`. Null, or what the call returns.
+fn signalAll(n: *Node, q: *uapi.NodeRequest, b: *const Buffers) ?u64 {
+    var signals: [uapi.NODE_SYNCS]uapi.NodeSignal = undefined;
+    const said = @atomicLoad(u32, &q.n_signals, .monotonic);
+    if (said > uapi.NODE_SYNCS) return bad(n);
+    for (signals[0..said], 0..) |*s, k| {
+        s.* = readOnce(uapi.NodeSignal, &q.signals[k]);
+        if (!uapi.nodeSignalValid(s)) return bad(n);
+    }
+    if (said != 0) if (b.signal(b.ctx, signals[0..said])) |e| return err(e);
+    return null;
+}
+
+/// The points an answer `NODE_RETRY` names to wait for, read once into
+/// `waits` and checked: false for more than `NODE_SYNCS` or a flag unknown.
+fn takeWaits(q: *uapi.NodeRequest, waits: *[uapi.NODE_SYNCS]uapi.NodeWait, n_waits: *usize) bool {
+    const said = @atomicLoad(u32, &q.n_waits, .monotonic);
+    if (said > uapi.NODE_SYNCS) return false;
+    for (waits[0..said], 0..) |*w, k| {
+        w.* = readOnce(uapi.NodeWait, &q.waits[k]);
+        w.status = 0;
+        w.pad = 0;
+        if (!uapi.nodeWaitValid(w)) return false;
+    }
+    n_waits.* = said;
+    return true;
+}
+
+/// A structure of the shared memory read once, field by field, into the
+/// kernel's.
+fn readOnce(comptime T: type, p: *const T) T {
+    var v: T = undefined;
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, ty| {
+        @field(v, name) = @atomicLoad(ty, &@field(p, name), .monotonic);
+    }
+    return v;
 }
 
 /// The buffers a DRM node's last answer gives the caller: each read once

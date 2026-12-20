@@ -2982,7 +2982,7 @@ fn sysWrite(fd: u64, ptr: u64, count: u64) u64 {
             },
             .eventfd => return eventFdWrite(of, ptr, count),
             .socket => return socketSend(of, ptr, count, 0),
-            .pipe_read, .directory, .epoll, .path, .sync_file => return err(.BADF),
+            .pipe_read, .directory, .epoll, .path, .sync_file, .syncobj => return err(.BADF),
             .inotify => return err(.INVAL),
             .signalfd, .pidfd, .timerfd => return err(.INVAL),
             .drm => return err(.INVAL), // it has no `write`, as Linux's
@@ -3072,7 +3072,64 @@ fn sysWritev(fd: u64, iov: u64, count: u64) u64 {
 }
 
 /// The caller's descriptors as the DRM device's PRIME calls need them.
-const drm_descriptors: kdrm.Descriptors = .{ .dmabuf = drmDmabufOf, .install = drmInstallDmabuf, .sync = sync_descriptors };
+const drm_descriptors: kdrm.Descriptors = .{ .dmabuf = drmDmabufOf, .install = drmInstallDmabuf, .sync = sync_descriptors, .syncobj = syncobj_descriptors };
+
+/// The caller's descriptors as DRM's sync objects need them.
+const syncobj_descriptors: kdrm.syncobj.Descriptors = .{ .object = syncobjOf, .install = installSyncobj, .eventfd = eventfdOf, .sync = sync_descriptors };
+
+/// The sync object descriptor `fd` is, held; null for no descriptor or
+/// one of anything else.
+fn syncobjOf(fd: i32) ?*kdrm.syncobj.Syncobj {
+    if (fd < 0) return null;
+    const of = getFile(@intCast(fd)) orelse return null;
+    defer putFile(of);
+    if (of.kind != .syncobj) return null;
+    kdrm.syncobj.retain(of.syncobj);
+    return of.syncobj;
+}
+
+/// A new descriptor of the sync object `o`, taking its hold: closed by
+/// `execve`, as Linux's `drm_syncobj_get_fd` makes each.
+fn installSyncobj(o: *kdrm.syncobj.Syncobj) kdrm.syncobj.Descriptors.Installed {
+    const p = thread.current().process orelse {
+        kdrm.syncobj.release(o);
+        return .{ .err = .BADF };
+    };
+    const of = heap.allocator.create(OpenFile) catch {
+        kdrm.syncobj.release(o);
+        return .{ .err = .NOMEM };
+    };
+    of.* = .{ .kind = .syncobj, .syncobj = o };
+    const fd = installFileFlags(p, of, 0, true) orelse {
+        open_file.destroy(of);
+        return .{ .err = .MFILE };
+    };
+    return .{ .fd = @intCast(fd) };
+}
+
+/// The eventfd descriptor `fd` is, held (Linux's `eventfd_ctx_fdget`:
+/// `EBADF` for no descriptor, `EINVAL` for one of anything else).
+fn eventfdOf(fd: i32) kdrm.syncobj.Descriptors.GotEventfd {
+    if (fd < 0) return .{ .err = .BADF };
+    const of = getFile(@intCast(fd)) orelse return .{ .err = .BADF };
+    if (of.kind != .eventfd) {
+        putFile(of);
+        return .{ .err = .INVAL };
+    }
+    // Held as the open file, not as a call on it: it may wait long.
+    open_file.retain(of);
+    putFile(of);
+    return .{ .ok = .{ .ctx = of, .signal = signalEventfd, .release = releaseEventfd } };
+}
+
+fn signalEventfd(ctx: *anyopaque) void {
+    const of: *OpenFile = @ptrCast(@alignCast(ctx));
+    _ = kepoll.eventWrite(of.eventfd, 1, true);
+}
+
+fn releaseEventfd(ctx: *anyopaque) void {
+    open_file.unref(@ptrCast(@alignCast(ctx)));
+}
 
 /// The memory of the `dma-buf` descriptor `fd` is, held (`EBADF` for no
 /// descriptor, `EINVAL` for one of anything else).
@@ -4635,7 +4692,7 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
         },
         .null_device, .zero_device, .random_device, .full_device => opened.kind = of.kind,
         // (A directory is the caller's to open: `openObject`.)
-        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input, .drm, .pcidev, .served, .sync_file, .path => return err(.NXIO),
+        .directory, .socket, .eventfd, .epoll, .signalfd, .inotify, .pty_master, .pidfd, .timerfd, .input, .drm, .pcidev, .served, .sync_file, .syncobj, .path => return err(.NXIO),
     }
     return null;
 }
@@ -5583,7 +5640,7 @@ fn sysRead(fd: u64, ptr: u64, count: u64) u64 {
         .inotify => return inotifyRead(of, ptr, count),
         .timerfd => return timerfdRead(of, ptr, count),
         .socket => return socketRecv(of, ptr, count, 0),
-        .epoll, .pidfd, .sync_file, .served => return err(.INVAL),
+        .epoll, .pidfd, .sync_file, .syncobj, .served => return err(.INVAL),
         .drm => return kdrm.read(of.drm, ptr, count, nonblocking(of)),
         .pcidev => return kpcidev.read(of.pcidev, ptr, count, nonblocking(of)),
         .console => return consoleRead(of, ptr, @min(count, abi.MAX_RW_COUNT)),
@@ -7466,7 +7523,7 @@ fn statOpen(of: *OpenFile, st: *abi.Stat) ?u64 {
         .null_device, .zero_device, .random_device, .full_device => st.mode = abi.S.IFCHR | 0o666,
         .directory => return statHeldDir(of.dir.?, st),
         // No file of any kind: what Linux says of its anonymous files.
-        .eventfd, .epoll, .signalfd, .inotify, .pidfd, .timerfd, .sync_file => st.mode = 0o600,
+        .eventfd, .epoll, .signalfd, .inotify, .pidfd, .timerfd, .sync_file, .syncobj => st.mode = 0o600,
         .drm, .pcidev, .served => st.mode = abi.S.IFCHR | 0o600, // (opened by its node always: above)
         .socket => st.mode = abi.S.IFSOCK | 0o777,
         .pty_master => st.* = ptmxStat(),
@@ -7688,7 +7745,7 @@ fn sysFcntl(fd: u64, command: u64, arg: u64) u64 {
             if (of.path_flags != 0) return of.path_flags;
             const access: u64 = switch (of.kind) {
                 .console, .null_device, .zero_device, .random_device, .full_device, .eventfd, .socket, .pty_master, .pty_slave, .pidfd, .timerfd => abi.O.RDWR,
-                .epoll, .signalfd, .inotify, .sync_file => abi.O.RDONLY,
+                .epoll, .signalfd, .inotify, .sync_file, .syncobj => abi.O.RDONLY,
                 .drm, .pcidev, .served => if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY,
                 .file => (if (!of.readable) @as(u64, abi.O.WRONLY) else if (of.writable) @as(u64, abi.O.RDWR) else abi.O.RDONLY) |
                     (if (of.append) @as(u64, abi.O.APPEND) else 0),
@@ -8358,6 +8415,8 @@ fn pollState(of: *OpenFile, events: i16) i16 {
         .inotify => return if (kinotify.state(of.inotify).readable) events & abi.POLL.IN else 0,
         .timerfd => return if (ktimerfd.readable(of.timerfd)) events & abi.POLL.IN else 0,
         .sync_file => return if (ksync_file.readable(of.sync_file)) events & abi.POLL.IN else 0,
+        // A sync object's descriptor has no `poll`: Linux's default mask.
+        .syncobj => return events & (abi.POLL.IN | abi.POLL.OUT | abi.POLL.RDNORM | abi.POLL.WRNORM),
         .socket => {
             const st = ksocket.ready(of.socket);
             var r: i16 = 0;

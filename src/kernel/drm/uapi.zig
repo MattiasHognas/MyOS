@@ -475,7 +475,19 @@ pub const IOCTL = struct {
     pub const MODE_ATOMIC = iowr(0xBC, Atomic);
     pub const MODE_CREATEPROPBLOB = iowr(0xBD, CreateBlob);
     pub const MODE_DESTROYPROPBLOB = iowr(0xBE, DestroyBlob);
+    pub const SYNCOBJ_CREATE = iowr(0xBF, SyncobjCreate);
+    pub const SYNCOBJ_DESTROY = iowr(0xC0, SyncobjDestroy);
+    pub const SYNCOBJ_HANDLE_TO_FD = iowr(0xC1, SyncobjHandle);
+    pub const SYNCOBJ_FD_TO_HANDLE = iowr(0xC2, SyncobjHandle);
+    pub const SYNCOBJ_WAIT = iowr(0xC3, SyncobjWait);
+    pub const SYNCOBJ_RESET = iowr(0xC4, SyncobjArray);
+    pub const SYNCOBJ_SIGNAL = iowr(0xC5, SyncobjArray);
+    pub const SYNCOBJ_TIMELINE_WAIT = iowr(0xCA, SyncobjTimelineWait);
+    pub const SYNCOBJ_QUERY = iowr(0xCB, SyncobjTimelineArray);
+    pub const SYNCOBJ_TRANSFER = iowr(0xCC, SyncobjTransfer);
+    pub const SYNCOBJ_TIMELINE_SIGNAL = iowr(0xCD, SyncobjTimelineArray);
     pub const MODE_GETFB2 = iowr(0xCE, FbCmd2);
+    pub const SYNCOBJ_EVENTFD = iowr(0xCF, SyncobjEventfd);
 };
 
 /// The numbers (`_IOC_NR`) of the ioctls Linux 6.1 has on a primary node
@@ -855,3 +867,100 @@ pub const SYNC_IOC = struct {
 };
 
 const READ_WRITE: u32 = READ | WRITE;
+
+// DRM's sync objects (`include/uapi/drm/drm.h`): a fence a file holds by
+// a handle, binary or a timeline of points.
+
+pub const SyncobjCreate = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+};
+
+pub const SyncobjDestroy = extern struct {
+    handle: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const SyncobjHandle = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    fd: i32 = -1,
+    pad: u32 = 0,
+    point: u64 = 0,
+};
+
+pub const SyncobjTransfer = extern struct {
+    src_handle: u32 = 0,
+    dst_handle: u32 = 0,
+    src_point: u64 = 0,
+    dst_point: u64 = 0,
+    flags: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const SyncobjWait = extern struct {
+    handles: u64 = 0,
+    /// Absolute, of `CLOCK_MONOTONIC`; 0 to look without waiting.
+    timeout_nsec: i64 = 0,
+    count_handles: u32 = 0,
+    flags: u32 = 0,
+    first_signaled: u32 = 0,
+    pad: u32 = 0,
+    deadline_nsec: u64 = 0,
+};
+
+pub const SyncobjTimelineWait = extern struct {
+    handles: u64 = 0,
+    points: u64 = 0,
+    timeout_nsec: i64 = 0,
+    count_handles: u32 = 0,
+    flags: u32 = 0,
+    first_signaled: u32 = 0,
+    pad: u32 = 0,
+    deadline_nsec: u64 = 0,
+};
+
+pub const SyncobjEventfd = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    point: u64 = 0,
+    fd: i32 = -1,
+    pad: u32 = 0,
+};
+
+pub const SyncobjArray = extern struct {
+    handles: u64 = 0,
+    count_handles: u32 = 0,
+    pad: u32 = 0,
+};
+
+pub const SyncobjTimelineArray = extern struct {
+    handles: u64 = 0,
+    points: u64 = 0,
+    count_handles: u32 = 0,
+    flags: u32 = 0,
+};
+
+pub const SYNCOBJ = struct {
+    pub const CREATE_SIGNALED: u32 = 1 << 0;
+    pub const FD_TO_HANDLE_IMPORT_SYNC_FILE: u32 = 1 << 0;
+    pub const FD_TO_HANDLE_TIMELINE: u32 = 1 << 1;
+    pub const HANDLE_TO_FD_EXPORT_SYNC_FILE: u32 = 1 << 0;
+    pub const HANDLE_TO_FD_TIMELINE: u32 = 1 << 1;
+    pub const WAIT_ALL: u32 = 1 << 0;
+    pub const WAIT_FOR_SUBMIT: u32 = 1 << 1;
+    pub const WAIT_AVAILABLE: u32 = 1 << 2;
+    pub const WAIT_DEADLINE: u32 = 1 << 3;
+    pub const QUERY_LAST_SUBMITTED: u32 = 1 << 0;
+};
+
+/// virtio-gpu's `EXECBUFFER` names sync objects so: a handle, its flags
+/// (`VIRTGPU_EXECBUF_SYNCOBJ_RESET` for one waited for: reset after) and
+/// a point.
+pub const VirtgpuExecbufferSyncobj = extern struct {
+    handle: u32 = 0,
+    flags: u32 = 0,
+    point: u64 = 0,
+};
+
+pub const VIRTGPU_EXECBUF_SYNCOBJ_RESET: u32 = 0x01;

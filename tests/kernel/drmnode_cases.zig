@@ -8,9 +8,12 @@
 //! it, the node in `/sys`, a buffer the driver makes (filled by its
 //! device through the IOMMU) mapped by a program, exported as a `dma-buf`
 //! and imported by another, its last handle closed and the driver freeing
-//! it, an event of the driver's waking a `poll`; a call the driver never
-//! answers ended with `ENODEV` when the driver is killed, the buffers of
-//! the program still its own, the node then served by the next driver;
+//! it, an event of the driver's waking a `poll`, sync objects signalled by
+//! the driver's submits; a call the driver never answers ended with
+//! `ENODEV` when the driver is killed, and a submit's fence it never
+//! signalled signalled with `ENODEV` for the process that waits for it,
+//! the buffers of the program still its own, the node then served by the
+//! next driver;
 //! the device given back after the last, no buffer of the driver's left.
 //! Returns 0, or the number of the first failing check; null where there
 //! is no edu device.
@@ -72,8 +75,11 @@ fn unserved(n: *pcnode.Node) bool {
 /// one that makes its buffer: out, and counted.
 const Held = struct { n: *pcnode.Node, calls: u64 };
 
+/// And its submit's fence, which the driver never signals, out, and its
+/// other process waiting for it.
 fn heldOut(h: Held) bool {
-    return @atomicLoad(u64, &h.n.stats.calls, .monotonic) >= h.calls + 2 and pcnode.outstanding(h.n) == 1;
+    return @atomicLoad(u64, &h.n.stats.calls, .monotonic) >= h.calls + 2 and pcnode.outstanding(h.n) == 1 and
+        served.fencesOf(h.n.drm.?) == 1 and drm.syncobj.waiting.load(.acquire) >= 1;
 }
 
 fn noClaim(_: void) bool {
@@ -115,6 +121,8 @@ fn steps() u32 {
     // maker and to the importer with their offsets), freed; the event
     // sent.
     if (s.buffers < 1 or s.given < 3 or s.freed < 1 or s.events < 1) return 23;
+    // The submits' fences made, each signalled by the driver.
+    if (s.fences < 5 or s.signalled != s.fences or served.fencesOf(d) != 0) return 26;
     if (bufs != 0) return 24;
     if (drm.counts().gems != gems_before or drm.counts().files != files_before) return 25;
 
@@ -131,6 +139,8 @@ fn steps() u32 {
     if (kill(p) != KILLED) return 32;
     if (!waitFor(5_000, unserved, n)) return 33;
     if (served.statsOf(d)[1] != 0) return 34;
+    // Its fence never signalled was signalled at its end.
+    if (served.fencesOf(d) != 0 or served.statsOf(d)[0].orphaned != 1) return 38;
     p = start() orelse return 35;
     const pending = helpers.waitUntilGone(user);
     if (pending != 0) {
@@ -147,5 +157,6 @@ fn steps() u32 {
     if (pcnode.isServed(n)) return 42;
     if (served.statsOf(d)[1] != 0) return 43;
     if (drm.counts().gems != gems_before or drm.counts().files != files_before) return 44;
+    if (drm.syncobj.live.load(.acquire) != 0) return 45;
     return 0;
 }

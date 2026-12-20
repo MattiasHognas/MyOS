@@ -246,6 +246,9 @@ pub fn virgl() u32 {
     // Its driver was killed and the next served it.
     if (s.attaches < 2) return 11;
     if (kernel_root.kernel.sync_file.live.load(.acquire) != 0) return 7;
+    // And every sync object is gone with the files that held it, and no
+    // eventfd is still told of one.
+    if (drm.syncobj.live.load(.acquire) != 0 or drm.syncobj.eventfdsWaiting() != 0) return 15;
     // One context was reset for hanging the GPU, the driver ended its
     // streams as it destroyed it, and nothing else was reset.
     if (s.resets != 1 or s.reset_kills != 0) return 12;

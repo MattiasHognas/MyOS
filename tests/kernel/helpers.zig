@@ -9219,16 +9219,23 @@ fn hashChainCases(listener: *kernel_root.kernel.net.stack.Listener, port: u16, l
     // Local ports whose clients' ends all fall in one bucket: below the
     // range listeners' ports are chosen from, so never the listener's own
     // (a connection from it would open onto itself; see `timeWaitCases`).
+    // The key is chosen at boot, so a bucket can have fewer than CHAIN
+    // of these ports (about one boot in 700 for the first port's): then
+    // the next port's bucket is taken.
     var ports: [CHAIN]u16 = undefined;
     const server: kernel_root.kernel.net.packet.tcp.Endpoint = .{ .addr = loopback, .port = port };
-    ports[0] = 20_000;
-    const want = stack.tcpBucket(.{ .addr = loopback, .port = ports[0] }, server);
-    var found: usize = 1;
-    var p: u16 = 20_001;
-    while (found < CHAIN and p < kernel_root.kernel.net.packet.tcp.PORT_FIRST) : (p += 1) {
-        if (stack.tcpBucket(.{ .addr = loopback, .port = p }, server) == want) {
-            ports[found] = p;
-            found += 1;
+    var found: usize = 0;
+    var first: u16 = 20_000;
+    while (found < CHAIN and first < 20_064) : (first += 1) {
+        ports[0] = first;
+        const want = stack.tcpBucket(.{ .addr = loopback, .port = first }, server);
+        found = 1;
+        var p: u16 = first + 1;
+        while (found < CHAIN and p < kernel_root.kernel.net.packet.tcp.PORT_FIRST) : (p += 1) {
+            if (stack.tcpBucket(.{ .addr = loopback, .port = p }, server) == want) {
+                ports[found] = p;
+                found += 1;
+            }
         }
     }
     if (found < CHAIN) return 10;

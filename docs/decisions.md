@@ -2214,12 +2214,40 @@ asks for a DRM node (`DRM_ATTACH`), not a plain one.
 - **Events** the driver sends (`DRM_EVENT`, of its own types, from
   `0x80000000` on, as Linux's driver-private events) go into the open
   file's queue of DRM events, read and polled as any.
+- **Sync objects are the kernel's**, as on any DRM device of MyOS's
+  ([below](#drms-sync-objects-are-the-kernels-on-every-device-that-has-them)):
+  a caller makes, waits for, exports and imports them with DRM's own
+  requests, never forwarded. A request of the driver's that names some
+  (a submit's waits and signals, in its own layout) is told them as
+  handles are. An answer `NODE_RETRY` names points of the caller's
+  objects to wait for (`NodeRequest.waits`, 8 at most); the kernel
+  waits for them on the caller's thread (a signal ends the call
+  `EINTR`) and asks again with a status for each: 0, `ENOENT` for a
+  handle the caller has not, `EINVAL` for a point not there, or the
+  error its fence was signalled with. The last answer names, for a
+  result that is no error, the objects to signal
+  (`NodeRequest.signals`, 8 at most), each with a point (0: in place
+  of its fence) and a fence id of the driver's own. The kernel makes
+  the fence when an answer first names the id and keeps it in the
+  driver's table (1024 at most, as a Linux driver's fences in flight
+  are bounded by its rings), every handle looked up first: one the
+  caller has not ends the call `ENOENT` with none put in. The driver signals
+  the fence when its device's work is done (`DRM_FENCE_SIGNAL`, with
+  0 or a negative error number for work not done, as Linux's
+  `dma_fence_set_error`). A driver that ends has every fence it made
+  and has not signalled signalled with `ENODEV`, so no waiter waits for
+  a driver that is gone; its files' calls on sync objects are `ENODEV`
+  from then on, as every call of theirs.
 
 Chosen over the driver making GEM handles in the caller's file itself
 (it would reach the kernel's handle tables) and over translating handles
 in a known table of the driver's requests (the kernel would hold the
-driver's uAPI). Not done yet ([todo](todo.md)): sync objects, which NVK
-needs; buffers in the device's own memory (a BAR), whose mappings must
+driver's uAPI). A submit's waits are the caller's, as Linux's virtio-gpu
+waits in its `EXECBUFFER`, rather than the driver queuing the submit
+behind them as a driver with Linux's scheduler (`drm_sched`) does: a
+wait in the kernel needs no new interface. Not done yet
+([todo](todo.md)): a submit queued behind its fences, returning at
+once; buffers in the device's own memory (a BAR), whose mappings must
 be taken back when the driver ends; a `dma-buf` of another device's made
 known to the driver; a larger window for a real GPU.
 
@@ -3063,10 +3091,17 @@ read them.
   Compared to Linux: a mapping of a blob of the host's is not kept by
   `fork`'s child (Linux's is), and a `dma-buf` of one, mapped, gives
   pages of nothing rather than the host's memory.
-- **No sync objects.** Mesa's virgl and Venus (whose sync objects are
-  its own, made of sync files, by default) do not use them, and
-  `DRM_CAP_SYNCOBJ` says 0, so a compositor does without explicit sync
-  objects. `EXECBUFFER` with sync objects is `EINVAL`.
+- **Sync objects as Linux's `virtio_gpu` has them** (`DRIVER_SYNCOBJ`,
+  `DRIVER_SYNCOBJ_TIMELINE`, since 6.5; `virtgpu_submit.c`): both
+  capabilities say 1, and `EXECBUFFER` takes sync objects in (each
+  point's fence waited for before the stream is sent, but one of the
+  stream's own timeline, which the host keeps in order; reset after
+  with `VIRTGPU_EXECBUF_SYNCOBJ_RESET`) and out (the stream's fence
+  put in each, at a point or in place of its fence). A handle to wait
+  for that is not there is `ENOENT`, one to signal `EINVAL`, a flag
+  unknown `EINVAL`, as Linux checks them. Mesa's virgl and Venus do
+  not use them by default; a compositor (wlroots'
+  `linux-drm-syncobj-v1`) does.
 - **The render node is root's, 0600, as Linux's devtmpfs makes it; the
   rules of the system installed open it.** `/dev/dri/renderD128` is
   there where the virtio-gpu has a 3D side (without one it has nothing
@@ -3083,9 +3118,55 @@ read them.
   another user is refused it before any rule has run, and the
   `desktop_virgl` scenario that one outside group `render` is refused
   it after.
-- **Not there yet**, compared to Linux: sync objects, blobs shared
+- **Not there yet**, compared to Linux: blobs shared
   across devices (`CROSS_DEVICE`, resource UUIDs), and a 2D-only
   `RESOURCE_CREATE` on a device without a 3D side.
+
+### DRM's sync objects are the kernel's, on every device that has them
+
+Decided 2026-12-20 (`kernel/drm/syncobj.zig`, `kernel/drm/syncobj_core.zig`,
+`kernel/drm/fence.zig`, `kernel/sync_file.zig`). A compositor's explicit
+sync (wlroots' `linux-drm-syncobj-v1`) and a Vulkan driver (NVK, Venus)
+wait and signal through DRM's sync objects. They are as Linux's
+`drm_syncobj.c` has them, on a virtio-gpu's card and render node and on
+a node a driver process serves. The firmware's framebuffer has none,
+as `simpledrm` has none: its capabilities say 0 and the calls are
+`EOPNOTSUPP`.
+
+- **All of Linux's calls**, its checks in its order: `CREATE` (made
+  signalled or not), `DESTROY`, `HANDLE_TO_FD` and `FD_TO_HANDLE` (the
+  object as a descriptor, or a point of it as a sync file and back,
+  `TIMELINE` flags included), `WAIT` and `TIMELINE_WAIT` (all or any,
+  an absolute time of `CLOCK_MONOTONIC`, `WAIT_FOR_SUBMIT` and
+  `WAIT_AVAILABLE`), `RESET`, `SIGNAL`, `TIMELINE_SIGNAL`, `QUERY`,
+  `TRANSFER` and `EVENTFD`. A lookup with `WAIT_FOR_SUBMIT` waits 5
+  seconds for a fence to be put in, as Linux's. Every call is a render
+  node's (`DRM_RENDER_ALLOW`) and needs no authentication.
+- **The fences are the sync files' fences**, and a timeline is a chain
+  of nodes as Linux's `dma_fence_chain`. A point added holds its fence
+  and the node before it, on the timeline's context if added in order
+  (a new one otherwise). Each walk along a chain takes out the nodes
+  whose fence is signalled, so a timeline of hours of frames is a few
+  nodes. A sync file of several fences holds them as one, as
+  `dma_fence_array`, and what goes into a chain is flattened first, so
+  letting go of a fence never recurses deeper than one level.
+- **One lock and one source.** The chains' links and every object's
+  fence change under one spinlock (rank `fence`, inside the poll and
+  epoll locks, since a poll asks whether a fence is signalled). Nothing
+  is allocated or freed under it. Every signal and every change of an
+  object changes the sync files' one source, and each waiter looks at
+  its own fences again, as the sync files already did.
+- **An `EVENTFD` is watched by one kernel thread**, started at the
+  first, which looks at every eventfd waiting at each change and writes
+  1 to those whose point is reached (or there, with `WAIT_AVAILABLE`).
+  An object let go of drops its eventfds.
+- **No limit beyond Linux's**: a call names at most
+  `DRM_SYNCOBJ_MAX_HANDLES` (1 << 20) handles; the objects are the
+  caller's memory as Linux's are.
+
+Chosen over Linux's per-fence callback lists: fences and waiters are
+few here, and one source keeps the fence a plain object that a host test
+runs (`tests/host/syncobj_test.zig`).
 
 ### The GPU's memory charged to its maker, and a hung context reset alone
 
