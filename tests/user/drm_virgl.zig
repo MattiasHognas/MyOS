@@ -259,6 +259,7 @@ pub fn main() noreturn {
     expect(all(a.pixels, RED), 33);
 
     fences(fd, a);
+    syncobjs(fd, a);
     fenceOrder(fd);
 
     // What is refused.
@@ -460,13 +461,10 @@ fn fences(fd: u64, r: Resource) void {
     expect(pollIn(m.fence, 0), 69);
     const merged = m.fence;
     // What is refused: a merge with a descriptor that is no sync file
-    // (`ENOENT`), a fence in that is none (`EINVAL`), sync objects.
+    // (`ENOENT`), a fence in that is none (`EINVAL`).
     m = .{ .fd2 = @intCast(fd) };
     expect(ioctl(sf, uapi.SYNC_IOC.MERGE, &m) == lib.err(.NOENT), 72);
     expect(fencedClear(fd, r, 12, @intCast(fd)).fence_fd == -100, 73);
-    const s = clearStream(r.res, 13, RED);
-    var x: uapi.VirtgpuExecbuffer = .{ .size = @sizeOf(@TypeOf(s)), .command = @intFromPtr(&s), .num_in_syncobjs = 1 };
-    expect(ioctl(fd, V.EXECBUFFER, &x) == lib.err(.INVAL), 74);
     // The buffer's fence is the last stream's, signalled: no wait.
     var w: uapi.VirtgpuWait = .{ .handle = r.handle, .flags = uapi.VIRTGPU_WAIT_NOWAIT };
     expect(ioctl(fd, V.WAIT, &w) == 0, 75);
@@ -848,4 +846,175 @@ fn hangs() noreturn {
     expect(ioctl(again, V.WAIT, &w) == 0, 216);
     expect(move(again, c.handle, false) == 0 and all(c.pixels, RED), 217);
     lib.exit(0);
+}
+
+// DRM's sync objects (`SYNCOBJ_*`), as Mesa and a compositor use them:
+// binary and timelines, signalled by the streams that name them, shared
+// as descriptors and as sync files, waited for with a time and through an
+// eventfd.
+
+const SY = uapi.SYNCOBJ;
+
+fn monotonicNs() i64 {
+    var ts: [2]i64 = .{ 0, 0 };
+    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&ts), 0);
+    return ts[0] * std.time.ns_per_s + ts[1];
+}
+
+fn newSyncobj(fd: u64, flags: u32) u32 {
+    var c: uapi.SyncobjCreate = .{ .flags = flags };
+    expect(ioctl(fd, uapi.IOCTL.SYNCOBJ_CREATE, &c) == 0 and c.handle != 0, 220);
+    return c.handle;
+}
+
+/// A wait for `handle` at `point` (0: its fence) with `flags`, giving up
+/// at `timeout` (absolute, 0: a look).
+fn waitPoint(fd: u64, handle: u32, point: u64, flags: u32, timeout: i64) u64 {
+    var h = handle;
+    var p = point;
+    var w: uapi.SyncobjTimelineWait = .{ .handles = @intFromPtr(&h), .points = @intFromPtr(&p), .count_handles = 1, .flags = flags, .timeout_nsec = timeout };
+    return ioctl(fd, uapi.IOCTL.SYNCOBJ_TIMELINE_WAIT, &w);
+}
+
+fn query(fd: u64, handle: u32) u64 {
+    var h = handle;
+    var p: u64 = 99;
+    var q: uapi.SyncobjTimelineArray = .{ .handles = @intFromPtr(&h), .points = @intFromPtr(&p), .count_handles = 1 };
+    if (ioctl(fd, uapi.IOCTL.SYNCOBJ_QUERY, &q) != 0) return 999;
+    return p;
+}
+
+/// Clear resource `r` red with sync objects in and out.
+fn syncedClear(fd: u64, r: Resource, ins: []const uapi.VirtgpuExecbufferSyncobj, outs: []const uapi.VirtgpuExecbufferSyncobj) u64 {
+    const s = clearStream(r.res, 14, RED);
+    const handles = [_]u32{r.handle};
+    var x: uapi.VirtgpuExecbuffer = .{
+        .size = @sizeOf(@TypeOf(s)),
+        .command = @intFromPtr(&s),
+        .bo_handles = @intFromPtr(&handles),
+        .num_bo_handles = 1,
+        .num_in_syncobjs = @intCast(ins.len),
+        .num_out_syncobjs = @intCast(outs.len),
+        .in_syncobjs = @intFromPtr(ins.ptr),
+        .out_syncobjs = @intFromPtr(outs.ptr),
+        .syncobj_stride = @sizeOf(uapi.VirtgpuExecbufferSyncobj),
+    };
+    return ioctl(fd, V.EXECBUFFER, &x);
+}
+
+fn syncobjs(fd: u64, r: Resource) void {
+    const R = uapi.IOCTL;
+    // Both capabilities there, on the render node as on the card.
+    var cap: uapi.GetCap = .{ .capability = uapi.CAP.SYNCOBJ };
+    expect(ioctl(fd, R.GET_CAP, &cap) == 0 and cap.value == 1, 221);
+    cap = .{ .capability = uapi.CAP.SYNCOBJ_TIMELINE };
+    expect(ioctl(fd, R.GET_CAP, &cap) == 0 and cap.value == 1, 221);
+    var bad_create: uapi.SyncobjCreate = .{ .flags = 2 };
+    expect(ioctl(fd, R.SYNCOBJ_CREATE, &bad_create) == lib.err(.INVAL), 222);
+
+    // One made signalled is reached; one with no fence is `EINVAL` to
+    // wait for, and with `WAIT_FOR_SUBMIT` waits until the time.
+    const done = newSyncobj(fd, SY.CREATE_SIGNALED);
+    const bin = newSyncobj(fd, 0);
+    const tl = newSyncobj(fd, 0);
+    expect(waitPoint(fd, done, 0, 0, 0) == 0, 223);
+    expect(waitPoint(fd, bin, 0, 0, 0) == lib.err(.INVAL), 224);
+    const t0 = monotonicNs();
+    expect(waitPoint(fd, tl, 1, SY.WAIT_FOR_SUBMIT, t0 + 50 * std.time.ns_per_ms) == lib.err(.TIME), 225);
+    expect(monotonicNs() - t0 >= 40 * std.time.ns_per_ms, 225);
+    expect(query(fd, tl) == 0, 226);
+
+    // A stream signals a binary object and point 1 of a timeline.
+    const outs = [_]uapi.VirtgpuExecbufferSyncobj{ .{ .handle = bin }, .{ .handle = tl, .point = 1 } };
+    expect(syncedClear(fd, r, &.{}, &outs) == 0, 227);
+    expect(waitPoint(fd, tl, 1, 0, monotonicNs() + 5 * std.time.ns_per_s) == 0, 228);
+    expect(waitPoint(fd, bin, 0, 0, monotonicNs() + 5 * std.time.ns_per_s) == 0, 228);
+    expect(query(fd, tl) == 1, 229);
+    // What `EXECBUFFER` refuses of them: a flag on one to signal or an
+    // unknown one there (`EINVAL`), one to wait for that is not
+    // (`ENOENT`), or has no fence at its point (`EINVAL`).
+    expect(syncedClear(fd, r, &.{}, &.{.{ .handle = bin, .flags = 1 }}) == lib.err(.INVAL), 230);
+    expect(syncedClear(fd, r, &.{}, &.{.{ .handle = 999 }}) == lib.err(.INVAL), 230);
+    expect(syncedClear(fd, r, &.{.{ .handle = 999 }}, &.{}) == lib.err(.NOENT), 231);
+    expect(syncedClear(fd, r, &.{.{ .handle = tl, .point = 7 }}, &.{}) == lib.err(.INVAL), 231);
+    expect(syncedClear(fd, r, &.{.{ .handle = tl, .flags = 2 }}, &.{}) == lib.err(.INVAL), 231);
+    // Waited for in, and reset after.
+    const ins = [_]uapi.VirtgpuExecbufferSyncobj{ .{ .handle = tl, .point = 1 }, .{ .handle = bin, .flags = uapi.VIRTGPU_EXECBUF_SYNCOBJ_RESET } };
+    expect(syncedClear(fd, r, &ins, &.{.{ .handle = tl, .point = 2 }}) == 0, 232);
+    expect(waitPoint(fd, bin, 0, 0, 0) == lib.err(.INVAL), 233);
+    expect(waitPoint(fd, tl, 2, 0, monotonicNs() + 5 * std.time.ns_per_s) == 0, 234);
+    expect(query(fd, tl) == 2, 234);
+
+    // A point out as a sync file, readable; and taken in at a point of
+    // another timeline.
+    var h: uapi.SyncobjHandle = .{ .handle = tl, .flags = SY.HANDLE_TO_FD_EXPORT_SYNC_FILE | SY.HANDLE_TO_FD_TIMELINE, .point = 2 };
+    expect(ioctl(fd, R.SYNCOBJ_HANDLE_TO_FD, &h) == 0 and h.fd >= 0, 235);
+    expect(pollIn(h.fd, 1000), 236);
+    expect(lib.syscall(Sys.fcntl, @intCast(h.fd), 1, 0) == 1, 236); // FD_CLOEXEC
+    const sf = h.fd;
+    const tl2 = newSyncobj(fd, 0);
+    h = .{ .handle = tl2, .flags = SY.FD_TO_HANDLE_IMPORT_SYNC_FILE | SY.FD_TO_HANDLE_TIMELINE, .fd = sf, .point = 5 };
+    expect(ioctl(fd, R.SYNCOBJ_FD_TO_HANDLE, &h) == 0, 237);
+    expect(query(fd, tl2) == 5, 237);
+    _ = lib.close(@intCast(sf));
+    // A point not there is `EINVAL` to export; a point without the sync
+    // file's flag too.
+    h = .{ .handle = tl, .flags = SY.HANDLE_TO_FD_EXPORT_SYNC_FILE | SY.HANDLE_TO_FD_TIMELINE, .point = 9 };
+    expect(ioctl(fd, R.SYNCOBJ_HANDLE_TO_FD, &h) == lib.err(.INVAL), 238);
+    h = .{ .handle = tl, .point = 1 };
+    expect(ioctl(fd, R.SYNCOBJ_HANDLE_TO_FD, &h) == lib.err(.INVAL), 238);
+
+    // The object itself as a descriptor, and back as a second handle on
+    // it: reset through one, it has no fence through the other.
+    h = .{ .handle = done };
+    expect(ioctl(fd, R.SYNCOBJ_HANDLE_TO_FD, &h) == 0 and h.fd >= 0, 239);
+    const objfd = h.fd;
+    h = .{ .fd = objfd };
+    expect(ioctl(fd, R.SYNCOBJ_FD_TO_HANDLE, &h) == 0 and h.handle != done, 240);
+    const again = h.handle;
+    var one = [_]u32{done};
+    var arr: uapi.SyncobjArray = .{ .handles = @intFromPtr(&one), .count_handles = 1 };
+    expect(ioctl(fd, R.SYNCOBJ_RESET, &arr) == 0, 241);
+    expect(waitPoint(fd, again, 0, 0, 0) == lib.err(.INVAL), 241);
+    expect(ioctl(fd, R.SYNCOBJ_SIGNAL, &arr) == 0, 242);
+    expect(waitPoint(fd, again, 0, 0, 0) == 0, 242);
+    arr.count_handles = 0;
+    expect(ioctl(fd, R.SYNCOBJ_SIGNAL, &arr) == lib.err(.INVAL), 243);
+    // A descriptor that is none is `EINVAL` to take in.
+    h = .{ .fd = @intCast(fd) };
+    expect(ioctl(fd, R.SYNCOBJ_FD_TO_HANDLE, &h) == lib.err(.INVAL), 243);
+    _ = lib.close(@intCast(objfd));
+
+    // A point moved to a binary object, a point signalled from here.
+    var tr: uapi.SyncobjTransfer = .{ .src_handle = tl, .src_point = 2, .dst_handle = bin };
+    expect(ioctl(fd, R.SYNCOBJ_TRANSFER, &tr) == 0, 244);
+    expect(waitPoint(fd, bin, 0, 0, 0) == 0, 244);
+    var p10: u64 = 10;
+    var ht = [_]u32{tl};
+    var ts: uapi.SyncobjTimelineArray = .{ .handles = @intFromPtr(&ht), .points = @intFromPtr(&p10), .count_handles = 1 };
+    expect(ioctl(fd, R.SYNCOBJ_TIMELINE_SIGNAL, &ts) == 0 and query(fd, tl) == 10, 245);
+
+    // An eventfd told of a point when it is reached.
+    const efd = lib.syscall(Sys.eventfd2, 0, abi.O.NONBLOCK, 0);
+    expect(!lib.isError(efd), 246);
+    var ev: uapi.SyncobjEventfd = .{ .handle = tl, .point = 12, .fd = @intCast(efd) };
+    expect(ioctl(fd, R.SYNCOBJ_EVENTFD, &ev) == 0, 247);
+    var count: u64 = 0;
+    expect(lib.syscall(Sys.read, efd, @intFromPtr(&count), 8) == lib.err(.AGAIN), 247);
+    p10 = 12;
+    expect(ioctl(fd, R.SYNCOBJ_TIMELINE_SIGNAL, &ts) == 0, 248);
+    expect(pollIn(@intCast(efd), 2000), 248);
+    expect(lib.syscall(Sys.read, efd, @intFromPtr(&count), 8) == 8 and count == 1, 248);
+    ev.flags = 1 << 1;
+    expect(ioctl(fd, R.SYNCOBJ_EVENTFD, &ev) == lib.err(.INVAL), 249);
+    ev = .{ .handle = 999, .fd = @intCast(efd) };
+    expect(ioctl(fd, R.SYNCOBJ_EVENTFD, &ev) == lib.err(.NOENT), 249);
+    _ = lib.close(efd);
+
+    // Gone with `DESTROY`, once.
+    for ([_]u32{ done, bin, tl, tl2, again }) |handle| {
+        var d: uapi.SyncobjDestroy = .{ .handle = handle };
+        expect(ioctl(fd, R.SYNCOBJ_DESTROY, &d) == 0, 250);
+        expect(ioctl(fd, R.SYNCOBJ_DESTROY, &d) == lib.err(.INVAL), 250);
+    }
 }

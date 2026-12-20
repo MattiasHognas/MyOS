@@ -40,6 +40,9 @@
 
 const std = @import("std");
 pub const uapi = @import("uapi.zig");
+/// The sync objects' rules, which share `uapi.zig` (here for the host
+/// tests, which take the two as one module).
+pub const syncobj_core = @import("syncobj_core.zig");
 pub const edid = @import("edid.zig");
 const E = @import("abi").E;
 
@@ -402,6 +405,9 @@ pub fn need(nr: u8) ?Need {
         n(R.VERSION), n(R.GET_UNIQUE), n(R.GET_MAGIC), n(R.GET_CAP), n(R.SET_CLIENT_CAP), n(R.SET_MASTER), n(R.DROP_MASTER), n(R.GEM_CLOSE), n(R.WAIT_VBLANK) => .anyone,
         n(R.MODE_GETRESOURCES), n(R.MODE_GETCRTC), n(R.MODE_GETGAMMA), n(R.MODE_GETENCODER), n(R.MODE_GETCONNECTOR), n(R.MODE_GETPROPERTY), n(R.MODE_GETPROPBLOB), n(R.MODE_GETFB), n(R.MODE_ADDFB), n(R.MODE_ADDFB2), n(R.MODE_RMFB), n(R.MODE_CREATE_DUMB), n(R.MODE_MAP_DUMB), n(R.MODE_DESTROY_DUMB), n(R.MODE_GETPLANERESOURCES), n(R.MODE_GETPLANE), n(R.MODE_OBJ_GETPROPERTIES), n(R.MODE_CREATEPROPBLOB), n(R.MODE_DESTROYPROPBLOB), n(R.MODE_GETFB2) => .anyone,
         n(R.PRIME_HANDLE_TO_FD), n(R.PRIME_FD_TO_HANDLE) => .authenticated,
+        // The sync objects', for any file (`DRM_RENDER_ALLOW`, no `DRM_AUTH`);
+        // `drm.zig` answers them only on a device that has them.
+        n(R.SYNCOBJ_CREATE), n(R.SYNCOBJ_DESTROY), n(R.SYNCOBJ_HANDLE_TO_FD), n(R.SYNCOBJ_FD_TO_HANDLE), n(R.SYNCOBJ_WAIT), n(R.SYNCOBJ_RESET), n(R.SYNCOBJ_SIGNAL), n(R.SYNCOBJ_TIMELINE_WAIT), n(R.SYNCOBJ_QUERY), n(R.SYNCOBJ_TRANSFER), n(R.SYNCOBJ_TIMELINE_SIGNAL), n(R.SYNCOBJ_EVENTFD) => .anyone,
         n(R.SET_VERSION), n(R.AUTH_MAGIC), n(R.MODE_SETCRTC), n(R.MODE_CURSOR), n(R.MODE_SETGAMMA), n(R.MODE_SETPROPERTY), n(R.MODE_PAGE_FLIP), n(R.MODE_DIRTYFB), n(R.MODE_SETPLANE), n(R.MODE_OBJ_SETPROPERTY), n(R.MODE_CURSOR2), n(R.MODE_ATOMIC) => .master,
         // virtio-gpu's own, for any file, as Linux's (`DRM_RENDER_ALLOW`, no
         // `DRM_AUTH`); `drm.zig` answers them only on a virtio-gpu.
@@ -412,13 +418,14 @@ pub fn need(nr: u8) ?Need {
 
 /// Whether a render node's file may make the ioctl numbered `nr`
 /// (Linux's `DRM_RENDER_ALLOW`): the version, the capabilities, closing
-/// a handle, PRIME, and virtio-gpu's own calls; nothing of mode setting,
-/// master or authentication.
+/// a handle, PRIME, the sync objects' calls and virtio-gpu's own;
+/// nothing of mode setting, master or authentication.
 pub fn renderAllowed(nr: u8) bool {
     const R = uapi.IOCTL;
     const n = uapi.nrOf;
     return switch (nr) {
         n(R.VERSION), n(R.GET_CAP), n(R.GEM_CLOSE), n(R.PRIME_HANDLE_TO_FD), n(R.PRIME_FD_TO_HANDLE) => true,
+        0xBF...0xC5, 0xCA...0xCD, 0xCF => true,
         else => nr >= uapi.COMMAND_BASE and nr < uapi.COMMAND_END and need(nr) != null,
     };
 }
@@ -749,6 +756,7 @@ pub fn capability(cap: u64) ?u64 {
         uapi.CAP.TIMESTAMP_MONOTONIC => 1,
         // A dumb buffer leaves as a `dma-buf` and comes back as a handle.
         uapi.CAP.PRIME => uapi.PRIME_CAP.IMPORT | uapi.PRIME_CAP.EXPORT,
+        // `simpledrm` has no sync objects (`drm.zig` answers a virtio-gpu's).
         uapi.CAP.SYNCOBJ, uapi.CAP.SYNCOBJ_TIMELINE => 0,
         uapi.CAP.DUMB_BUFFER => 1,
         uapi.CAP.VBLANK_HIGH_CRTC => 1,

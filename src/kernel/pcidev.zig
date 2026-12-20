@@ -657,6 +657,7 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.DRM_EVENT => served.event(c, arg),
         uapi.WIFI_ATTACH => pcradio.attach(c, arg),
         uapi.WIFI_KICK => pcradio.kick(c),
+        uapi.DRM_FENCE_SIGNAL => served.fenceSignal(c, arg),
         else => err(.NOTTY),
     };
 }

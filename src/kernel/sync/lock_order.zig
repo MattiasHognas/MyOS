@@ -81,6 +81,12 @@ pub const Rank = enum(u8) {
     /// An epoll instance's ready list, which a watched object's change
     /// puts a watch on holding the object's `readiness` lock.
     epoll_ready,
+    /// The links of the fences' chains and the sync objects' fences
+    /// (`drm/fence.zig`): held for one step of a walk along a chain, or
+    /// to change a link or a sync object's fence; nothing is taken,
+    /// allocated or freed under it. Innermost of what a fence's state is
+    /// looked at under, a poller's lock and an epoll instance's among them.
+    fence,
     /// The table of block devices (`block/registry.zig`): held only to
     /// add a device or look one up, taking nothing inside.
     block_registry,

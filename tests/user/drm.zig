@@ -197,6 +197,11 @@ pub fn main() noreturn {
     expect(ioctl(fd, R.GET_CAP, &cap) == 0 and cap.value == 1, 8);
     cap = .{ .capability = 0x99 };
     expect(ioctl(fd, R.GET_CAP, &cap) == lib.err(.INVAL), 9);
+    // No sync objects on the firmware's framebuffer, as `simpledrm`.
+    cap = .{ .capability = uapi.CAP.SYNCOBJ_TIMELINE };
+    expect(ioctl(fd, R.GET_CAP, &cap) == 0 and cap.value == 0, 262);
+    var sc: uapi.SyncobjCreate = .{};
+    expect(ioctl(fd, R.SYNCOBJ_CREATE, &sc) == lib.err(.OPNOTSUPP), 263);
     // Atomic commits are there to ask for (`/test/drm_atomic` does); this
     // program stays a client that has not, and sees the device as one.
     var cc: uapi.SetClientCap = .{ .capability = uapi.CLIENT_CAP.ATOMIC, .value = 3 };

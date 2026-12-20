@@ -151,6 +151,7 @@ What follows from them:
 | A condition's lock | `condition` | A condition some thread waits for, together with the wait queue for it: the keyboard's modifier state, a mutex's owner and its waiters (and a reader-writer lock's, `sync/rwlock.zig`), a futex bucket and its waiters (256 buckets, a lock each; `requeue` takes a second one as `condition_nested`, the one at the lower address first), a pipe's buffer with its readers and writers (one lock per pipe), the terminal's input with its readers, the myfs committer's wake-up (and its rounds, which a writer short of room waits for, and the renames waiting for a commit's write-back), the page cache's syncers' queue of objects to write back with the syncers waiting for one (and each asker waiting for its own, woken alone), every netlink socket's queue of answers and the list of their ports (one lock for all; never held while the network stack is asked), a pseudo-terminal's buffers and the table of them, the Unix-domain sockets, a timerfd, an epoll instance's watches, a DRM file's events, a PCI device handed to a process with its claim (its interrupts, readers and faults, and for a card whose driver is a process the ring of frames to send: its transmit queue; for a disk whose driver is a process, its requests' slots and queue, both rings' counters of the kernel's, the threads waiting for a slot or for a request of theirs to end, and the mapping and unmapping of the requests' pages, under which the IOMMU's and its window's locks are taken; a request is ended with no lock held). The default rank of a `SpinLock` | `ps2_keyboard.zig`, `sync/mutex.zig`, `sync/rwlock.zig`, `futex.zig`, `pipe.zig`, `tty.zig`, `pty.zig`, `unix.zig`, `timerfd.zig`, `epoll.zig`, `drm/drm.zig`, `pcidev.zig`, `pcblock.zig`, `fs/myfsfs.zig`, `pagecache.zig`, `netlink.zig` |
 | An object's pollers' lock | `readiness` | The hooks of the threads asleep in `poll` and `epoll_wait` on one object (a pipe, the terminal, an eventfd, an inotify instance, a process's signals, an epoll instance), woken when it reports a change; taken by the object holding its own condition lock. An epoll instance watched by `poll` or another instance is told of a change below it after the lock of the object that changed is let go (`readiness.Later`), so two of these locks are never held together | `readiness.zig` |
 | An epoll instance's ready-list lock | `epoll_ready` | The watches of the instance that have something to report; a watched object's change puts a watch on it holding the object's pollers' lock | `epoll.zig` |
+| The fences' lock | `fence` | The links of the fences' chains and every DRM sync object's fence: one step of a walk along a chain, or one change; nothing is taken, allocated or freed under it | `drm/fence.zig`, `sync_file.zig`, `drm/syncobj.zig` |
 | Block-device table lock | `block_registry` | Which block devices there are, by name; held to add or find one, never across I/O | `block/registry.zig` |
 | Scheduler lock (one, global) | `scheduler` | Every CPU's ready queue, every thread's `state`, `link`, `on_cpu` and wake-up permit, the idle CPUs, the zombie list | `thread.zig` |
 | Timer lock | `timer` | A CPU's timer queue (one lock for each CPU's; never two held); taken under the scheduler lock, which arms a CPU's timer when a thread gets it | `timer.zig` |
@@ -206,16 +207,17 @@ above it or of its own rank.
 18. `condition_nested`: a second futex bucket's lock, taken by `requeue` while it holds the first, the one at the lower address first; the IOMMU's lock (`drivers/vtd.zig`, `drivers/amdvi.zig`), taken while a handed-out device's is held; an IOMMU window's lock (`drivers/iommu.zig`, its bus-address bitmap), held alone, never with the IOMMU's
 19. `readiness`: an object's pollers' lock (`readiness.zig`)
 20. `epoll_ready`: an epoll instance's ready-list lock, taken when a watched object changes, holding the object's pollers' lock
-21. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
-22. `timer`: a CPU's timer lock
-23. `scheduler`: the scheduler lock
-24. `heap_cache`: a CPU's heap-cache lock (never two of them)
-25. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
-26. `page_cache`: a CPU's cache of free pages' lock (never two of them)
-27. `page_allocator`: the page-allocator lock
-28. `random`: the random-generator lock
-29. `pci_config`: the PCI configuration lock
-30. `console`: the console lock
+21. `fence`: the fences' lock (`drm/fence.zig`): a chain's links and the sync objects' fences, taken holding a poller's or an epoll instance's lock
+22. `block_registry`: the block-device table's lock (`block/registry.zig`), held only to add or find a device
+23. `timer`: a CPU's timer lock
+24. `scheduler`: the scheduler lock
+25. `heap_cache`: a CPU's heap-cache lock (never two of them)
+26. `kernel_region`: the heap lock, the kernel-stack lock or the device-window lock (never two of them)
+27. `page_cache`: a CPU's cache of free pages' lock (never two of them)
+28. `page_allocator`: the page-allocator lock
+29. `random`: the random-generator lock
+30. `pci_config`: the PCI configuration lock
+31. `console`: the console lock
 
 `tests/host/lock_order_test.zig` holds the ranks to this order.
 

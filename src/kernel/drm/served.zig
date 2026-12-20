@@ -62,6 +62,8 @@ const pcnode = @import("../pcnode.zig");
 const thread = @import("../thread.zig");
 const uevent = @import("../uevent.zig");
 const devtmpfs = @import("../fs/devtmpfs.zig");
+const sync_file = @import("../sync_file.zig");
+const syncobj = @import("syncobj.zig");
 
 const log = std.log.scoped(.drm);
 
@@ -80,6 +82,10 @@ const WINDOW_PAGES: u64 = uapi.DRM_WINDOW_SIZE / 4096;
 /// memory, its bus address and pages.
 const Buf = struct { id: u64 = 0, mem: ?*memfd.Object = null, iova: u64 = 0, pages: u64 = 0 };
 
+/// A fence the kernel made for the driver: its id (0: a free entry) and the
+/// fence, held by the table until the driver signals it or ends.
+const DriverFence = struct { id: u64 = 0, fence: ?*sync_file.Fence = null };
+
 /// What the kernel's side did, counted (tests).
 pub const Stats = struct {
     buffers: u64 = 0,
@@ -87,6 +93,11 @@ pub const Stats = struct {
     /// Buffers given in answers (`give`), to a handle there was or a new one.
     given: u64 = 0,
     events: u64 = 0,
+    /// Fences made for the driver, signalled by it, and signalled with
+    /// `ENODEV` at its end.
+    fences: u64 = 0,
+    signalled: u64 = 0,
+    orphaned: u64 = 0,
 };
 
 /// A DRM node's device.
@@ -111,6 +122,10 @@ pub const Dev = struct {
     n_bufs: u32 = 0,
     window: iommu.Window = undefined,
     window_on: bool = false,
+    /// Under the slot's lock: the fences made for the driver it has not
+    /// signalled, and how many.
+    fences: []DriverFence,
+    n_fences: u32 = 0,
     stats: Stats = .{},
     /// Its texts in `/sys`, made once: the PCI device's address, the
     /// node's name and number, and the paths and link targets.
@@ -175,7 +190,13 @@ fn isDriver(d: *const Dev, claim: *const pcidev.Claim) bool {
 fn makeDev(s: *pcidev.Slot, index: u32) ?*Dev {
     const bufs = heap.allocator.alloc(Buf, uapi.DRM_BUFFERS) catch return null;
     @memset(bufs, .{});
+    const fences = heap.allocator.alloc(DriverFence, uapi.DRM_FENCES) catch {
+        heap.allocator.free(bufs);
+        return null;
+    };
+    @memset(fences, .{});
     const d = heap.allocator.create(Dev) catch {
+        heap.allocator.free(fences);
         heap.allocator.free(bufs);
         return null;
     };
@@ -185,6 +206,7 @@ fn makeDev(s: *pcidev.Slot, index: u32) ?*Dev {
         .index = index,
         .minor = uapi.DRM_MINOR_BASE + index,
         .bufs = bufs,
+        .fences = fences,
         .ids = .{
             .vendor = pci.read16(p, 0x00),
             .device = pci.read16(p, 0x02),
@@ -207,6 +229,7 @@ fn makeDev(s: *pcidev.Slot, index: u32) ?*Dev {
 }
 
 fn freeDev(d: *Dev) void {
+    heap.allocator.free(d.fences);
     heap.allocator.free(d.bufs);
     heap.allocator.destroy(d);
 }
@@ -272,8 +295,9 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
 }
 
 /// The driver ended (`pcnode.detach`, its node's calls already ended):
-/// its buffers freed, their memory left to those that hold it, and its
-/// window gone. Their bus addresses are let go of with the domain, which
+/// the fences made for it signalled with `ENODEV` (their work will not be
+/// done), its buffers freed, their memory left to those that hold it, and
+/// its window gone. Their bus addresses are let go of with the domain, which
 /// `pcidev.stop` takes down next.
 pub fn detach(d: *Dev) void {
     const s = d.node.slot;
@@ -282,6 +306,21 @@ pub fn detach(d: *Dev) void {
         defer s.lock.release(held);
         if (!d.window_on) return;
         d.window_on = false;
+    }
+    for (d.fences) |*slot| {
+        const f = blk: {
+            const held = s.lock.acquire();
+            defer s.lock.release(held);
+            const f = slot.fence orelse break :blk null;
+            slot.* = .{};
+            d.n_fences -= 1;
+            d.stats.orphaned += 1;
+            break :blk f;
+        };
+        if (f) |one| {
+            sync_file.signalError(one, -@as(i32, @backingInt(E.NODEV)));
+            sync_file.release(one);
+        }
     }
     for (d.bufs) |*b| {
         const mem = blk: {
@@ -461,7 +500,7 @@ pub fn open(minor: u32, flags: u64, refused: *u64) OpenError!*drm.File {
 
 /// A request of the driver's range on `f`, forwarded (`pcnode.ioctlWith`).
 pub fn forward(f: *drm.File, pf: *pcnode.File, request: u64, arg: u64) u64 {
-    const buffers: pcnode.Buffers = .{ .ctx = f, .resolve = resolve, .give = give };
+    const buffers: pcnode.Buffers = .{ .ctx = f, .resolve = resolve, .give = give, .wait = waitSyncs, .signal = signalSyncs };
     return pcnode.ioctlWith(pf, request, arg, &buffers);
 }
 
@@ -546,6 +585,150 @@ fn give(ctx: *anyopaque, id: u64) ?pcnode.Given {
     return .{ .handle = handle, .offset = g.offset };
 }
 
+/// For a forwarded request's answer `NODE_RETRY`: the points of the
+/// caller's sync objects it names, waited for on the caller's thread
+/// (as Linux's virtio-gpu waits for a submit's), each one's status
+/// (`uapi.NodeWait`); `EINTR` for a signal.
+fn waitSyncs(ctx: *anyopaque, waits: []const uapi.NodeWait, status: []i32) ?E {
+    const f: *drm.File = @ptrCast(@alignCast(ctx));
+    var fences: [uapi.NODE_SYNCS]?*sync_file.Fence = @splat(null);
+    defer for (fences) |one| if (one) |x| sync_file.release(x);
+    for (waits, status, 0..) |w, *st, i| {
+        const o = syncobj.find(&f.syncobjs, w.handle) orelse {
+            st.* = -@as(i32, @backingInt(E.NOENT));
+            continue;
+        };
+        defer syncobj.release(o);
+        if (w.flags & uapi.NODE_WAIT_EXISTS != 0) continue;
+        fences[i] = switch (syncobj.findFence(o, w.point, 0)) {
+            .fence => |x| x,
+            .err => |e| {
+                st.* = -@as(i32, @backingInt(e));
+                continue;
+            },
+        };
+    }
+    var list: [uapi.NODE_SYNCS]*sync_file.Fence = undefined;
+    var n: usize = 0;
+    for (fences[0..waits.len]) |one| if (one) |x| {
+        list[n] = x;
+        n += 1;
+    };
+    switch (sync_file.wait(list[0..n], null)) {
+        .changed => {},
+        .timed_out, .interrupted => return .INTR,
+    }
+    for (fences[0..waits.len], status) |one, *st| if (one) |x| {
+        const s = sync_file.F.status(x);
+        st.* = if (s < 0) s else 0;
+    };
+    return null;
+}
+
+/// For a forwarded request's last answer: the driver's fences it names
+/// put in the caller's sync objects (made now if the driver has none of
+/// that id), at a point or in place of the fence. `ENOENT`, and none put
+/// in, for a handle the caller has not; `ENOMEM` past `DRM_FENCES`;
+/// `ENODEV` if the driver has ended.
+fn signalSyncs(ctx: *anyopaque, signals: []const uapi.NodeSignal) ?E {
+    const f: *drm.File = @ptrCast(@alignCast(ctx));
+    const pf = f.served.?;
+    var objs: [uapi.NODE_SYNCS]*syncobj.Syncobj = undefined;
+    for (signals, 0..) |s, i| {
+        objs[i] = syncobj.find(&f.syncobjs, s.handle) orelse {
+            for (objs[0..i]) |o| syncobj.release(o);
+            return .NOENT;
+        };
+    }
+    defer for (objs[0..signals.len]) |o| syncobj.release(o);
+    for (signals, objs[0..signals.len]) |s, o| {
+        const fence = switch (fenceFor(pf.node.drm.?, pf.generation, s.fence)) {
+            .fence => |x| x,
+            .err => |e| return e,
+        };
+        defer sync_file.release(fence);
+        if (s.point != 0) {
+            syncobj.addPoint(o, fence, s.point) catch return .NOMEM;
+        } else syncobj.replace(o, fence);
+    }
+    return null;
+}
+
+/// The driver's fence `id`, held: the one in its table, or one made now
+/// and put there. `ENOMEM` for no memory or a table full, `ENODEV` if the
+/// driver of attach `generation` has ended.
+const Got = union(enum) { fence: *sync_file.Fence, err: E };
+
+fn fenceFor(d: *Dev, generation: u32, id: u64) Got {
+    const n = d.node;
+    if (lookupFence(d, generation, id)) |got| return got;
+    // Made before the lock (no heap under it), dropped if it was made
+    // meanwhile.
+    const made = sync_file.create(0, id, d.render_name.get(), "driver") catch return .{ .err = .NOMEM };
+    const out: Got = blk: {
+        const held = n.slot.lock.acquire();
+        defer n.slot.lock.release(held);
+        if (n.claim == null or n.generation != generation) break :blk .{ .err = .NODEV };
+        var free: ?*DriverFence = null;
+        for (d.fences) |*e| {
+            if (e.id == id) {
+                sync_file.retain(e.fence.?);
+                break :blk .{ .fence = e.fence.? };
+            }
+            if (e.id == 0 and free == null) free = e;
+        }
+        const e = free orelse break :blk .{ .err = .NOMEM };
+        e.* = .{ .id = id, .fence = made };
+        d.n_fences += 1;
+        d.stats.fences += 1;
+        sync_file.retain(made);
+        return .{ .fence = made };
+    };
+    sync_file.release(made);
+    return out;
+}
+
+fn lookupFence(d: *Dev, generation: u32, id: u64) ?Got {
+    const n = d.node;
+    const held = n.slot.lock.acquire();
+    defer n.slot.lock.release(held);
+    if (n.claim == null or n.generation != generation) return .{ .err = .NODEV };
+    for (d.fences) |e| {
+        if (e.id != id) continue;
+        sync_file.retain(e.fence.?);
+        return .{ .fence = e.fence.? };
+    }
+    return null;
+}
+
+/// `DRM_FENCE_SIGNAL`: the driver's fence signalled (with its error, if
+/// it gives one), its waiters woken, and gone from its table. `EINVAL`
+/// for a signal that cannot be (`uapi.drmFenceValid`), `ENOENT` for a
+/// fence it has not.
+pub fn fenceSignal(claim: *pcidev.Claim, arg: u64) u64 {
+    var req: uapi.DrmFence = undefined;
+    uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
+    if (!uapi.drmFenceValid(&req)) return err(.INVAL);
+    const d = devOf(claim) orelse return err(.INVAL);
+    const f = blk: {
+        const held = claim.slot.lock.acquire();
+        defer claim.slot.lock.release(held);
+        if (!isDriver(d, claim)) return err(.INVAL);
+        for (d.fences) |*e| {
+            if (e.id != req.id) continue;
+            const f = e.fence.?;
+            e.* = .{};
+            d.n_fences -= 1;
+            d.stats.signalled += 1;
+            break :blk f;
+        }
+        return err(.NOENT);
+    };
+    if (req.err != 0) sync_file.signalError(f, req.err) else sync_file.signal(f);
+    sync_file.release(f);
+    return 0;
+}
+
 /// `VERSION` of the node: the driver's names and version, as its last
 /// attach gave them.
 pub fn version(n: *pcnode.Node, v: *duapi.Version) ?E {
@@ -570,24 +753,14 @@ pub fn version(n: *pcnode.Node, v: *duapi.Version) ?E {
 }
 
 /// `GET_CAP` on the node, as Linux's `drm_getcap` answers a render node:
-/// the monotonic clock, PRIME both ways, and no sync objects (yet);
-/// every other capability `EINVAL`.
+/// the monotonic clock, PRIME both ways, sync objects and their
+/// timelines; every other capability `EINVAL`.
 pub fn capability(cap: u64) ?u64 {
     return switch (cap) {
         duapi.CAP.TIMESTAMP_MONOTONIC => 1,
         duapi.CAP.PRIME => duapi.PRIME_CAP.IMPORT | duapi.PRIME_CAP.EXPORT,
-        duapi.CAP.SYNCOBJ, duapi.CAP.SYNCOBJ_TIMELINE => 0,
+        duapi.CAP.SYNCOBJ, duapi.CAP.SYNCOBJ_TIMELINE => 1,
         else => null,
-    };
-}
-
-/// Whether `nr` is one of DRM's sync objects' requests, which the node
-/// does not have yet: `EOPNOTSUPP`, as Linux answers them for a driver
-/// without `DRIVER_SYNCOBJ`.
-pub fn isSyncobj(nr: u8) bool {
-    return switch (nr) {
-        0xBF...0xC5, 0xCA...0xCD, 0xCF => true,
-        else => false,
     };
 }
 
@@ -597,6 +770,13 @@ pub fn statsOf(d: *Dev) struct { Stats, u32 } {
     const held = d.node.slot.lock.acquire();
     defer d.node.slot.lock.release(held);
     return .{ d.stats, d.n_bufs };
+}
+
+/// For the tests: the fences the driver has made and not signalled.
+pub fn fencesOf(d: *Dev) u32 {
+    const held = d.node.slot.lock.acquire();
+    defer d.node.slot.lock.release(held);
+    return d.n_fences;
 }
 
 // The node in `/sys`.

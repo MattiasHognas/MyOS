@@ -743,7 +743,12 @@ a buffer maps by its offset and leaves and comes back as a `dma-buf`
 as a dumb buffer does, and its memory stays its holders' when the
 driver ends. The last handle on one gone, the driver is told in the
 ring of releases and frees it. The driver's events (`DRM_EVENT`) go into
-an open file's queue of DRM events, which `read` and `poll` take. The
+an open file's queue of DRM events, which `read` and `poll` take. DRM's
+sync objects stay the kernel's too: an answer names points of the
+caller's objects for the kernel to wait for before it asks again, and
+objects to put fences of the driver's in, which the driver signals
+with `DRM_FENCE_SIGNAL` once its device is done; its end signals what
+is left with `ENODEV`. The
 test driver is `/test/drmdrv`, for the same `edu` device, whose DMA
 fills the buffers it makes.
 
@@ -1015,11 +1020,16 @@ compositor is told). The console stays on the firmware's screen. Where the virti
 Linux's `virtgpu` ioctls: each open file gets a context of the host's
 renderer that can name only the buffers the file holds, 3D resources,
 and command streams sent to it as they are, each with a fence that
-comes out as a sync file, and blob resources, whose memory of the
+comes out as a sync file or goes into DRM sync objects, and blob resources, whose memory of the
 host's is mapped into a program from the device's host-visible region
 (a place of it for each blob, given once); the render node `/dev/dri/renderD128` makes
 these calls alone
-([decisions](decisions.md#virtio-gpus-3d-side-a-context-of-the-hosts-renderer-for-each-file)). A desktop is Debian's, started from Debian's side: as
+([decisions](decisions.md#virtio-gpus-3d-side-a-context-of-the-hosts-renderer-for-each-file)). DRM's
+sync objects (`src/kernel/drm/syncobj.zig`), binary and timelines
+made of chains of the sync files' fences, are the kernel's on a
+virtio-gpu and on a node a driver process serves
+([decisions](decisions.md#drms-sync-objects-are-the-kernels-on-every-device-that-has-them)).
+A desktop is Debian's, started from Debian's side: as
 user 0, `systemd-udevd` and `udevadm trigger` give the input devices
 and the card their properties and `seatd` (with no virtual terminal,
 `SEATD_VTBOUND=0`) opens them for the compositor; a person logged in

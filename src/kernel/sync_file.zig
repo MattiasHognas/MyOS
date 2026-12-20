@@ -5,6 +5,9 @@
 //! makes a fence for each command stream it sends (`drm/drm.zig`,
 //! `EXECBUFFER`) and signals it when the device says the work is done;
 //! a program gets it out as a sync file and gives sync files back in.
+//! What a fence is, its chains (a timeline's points) and arrays, and the
+//! slots DRM's sync objects keep theirs in, is `drm/fence.zig`, on the
+//! kernel's heap and lock here.
 //!
 //! What a sync file answers is Linux's: `SYNC_IOC_MERGE` (a new sync
 //! file of the fences of two, those already signalled left out, and of
@@ -16,10 +19,12 @@
 //!
 //! A waiter (`poll`, `epoll`, the kernel's own `wait`) hooks the one
 //! source of all sync files (`source`), which is changed whenever any
-//! fence is signalled, and looks at its own fences again. Fences are few
-//! and short-lived, and so are the waiters on them: one source spares a
-//! fence its list of the sync files that hold it, and a merged sync file
-//! a fence made of others.
+//! fence is signalled, and whenever a sync object's fence changes, and
+//! looks at its own fences again. Fences are few and short-lived, and so
+//! are the waiters on them: one source spares a fence its list of the
+//! sync files that hold it, a merged sync file a fence made of others,
+//! and a chain node a callback on the fence it holds: whether a chain is
+//! reached is worked out when it is looked at.
 
 const std = @import("std");
 
@@ -30,73 +35,70 @@ const readiness = @import("readiness.zig");
 const clock = @import("clock.zig");
 const uaccess = @import("uaccess.zig");
 const uapi = @import("drm/uapi.zig");
+const SpinLock = @import("sync/spinlock.zig").SpinLock;
+pub const fence = @import("drm/fence.zig");
 
-/// A point in a device's work, reached once.
-pub const Fence = struct {
-    refs: std.atomic.Value(u32) = .init(1),
-    /// The timeline it is on, in which the device reaches its fences in
-    /// order (0: one of its own).
-    context: u64,
-    seqno: u64,
-    signalled: std.atomic.Value(bool) = .init(false),
-    /// When it was signalled (`clock.nanos`).
-    timestamp: u64 = 0,
-    /// The error it was signalled with (a negative errno, as Linux's
-    /// `dma_fence_set_error`), 0 for none: its work was not done.
-    err: i32 = 0,
-    /// Who made it and its timeline's name (`FILE_INFO`).
-    driver: []const u8,
-    timeline: []const u8,
+/// The fences on the kernel's heap, their chains under one lock.
+const Env = struct {
+    var l: SpinLock = .{ .rank = .fence };
+    pub const Held = SpinLock.Held;
+
+    pub fn allocator() std.mem.Allocator {
+        return heap.allocator;
+    }
+
+    pub fn lock() Held {
+        return l.acquire();
+    }
+
+    pub fn unlock(h: Held) void {
+        l.release(h);
+    }
 };
 
-/// Changed whenever a fence is signalled: what every waiter on a sync
-/// file hooks.
+pub const F = fence.Fences(Env);
+
+/// A point in a device's work, reached once (`drm/fence.zig`).
+pub const Fence = fence.Fence;
+pub const Slot = fence.Slot;
+
+/// Changed whenever a fence is signalled or a sync object's fence
+/// changes: what every waiter on a sync file or a sync object hooks.
 pub var source: readiness.Source = .{};
 /// Moves on with each fence signalled (an edge for `epoll`).
 pub var version: std.atomic.Value(u64) = .init(0);
 
 /// Fences there are now (tests: none are left once their programs end).
-pub var live: std.atomic.Value(u64) = .init(0);
+pub const live = &F.live;
 
 /// A new fence, not signalled, held once by the caller.
 pub fn create(context: u64, seqno: u64, driver: []const u8, timeline: []const u8) error{OutOfMemory}!*Fence {
-    const f = try heap.allocator.create(Fence);
-    f.* = .{ .context = context, .seqno = seqno, .driver = driver, .timeline = timeline };
-    _ = live.fetchAdd(1, .monotonic);
-    return f;
+    return F.create(context, seqno, driver, timeline);
 }
 
-pub fn retain(f: *Fence) void {
-    _ = f.refs.fetchAdd(1, .monotonic);
-}
-
-pub fn release(f: *Fence) void {
-    if (f.refs.fetchSub(1, .acq_rel) != 1) return;
-    _ = live.fetchSub(1, .monotonic);
-    heap.allocator.destroy(f);
-}
+pub const retain = F.retain;
+pub const release = F.release;
+pub const isSignalled = F.isSignalled;
+pub const newContexts = F.newContexts;
 
 /// The work `f` stands for is done: its waiters woken. Once; again is
 /// nothing.
 pub fn signal(f: *Fence) void {
-    if (f.signalled.load(.acquire)) return;
-    f.timestamp = clock.nanos();
-    if (f.signalled.swap(true, .acq_rel)) return;
-    _ = version.fetchAdd(1, .release);
-    source.changed();
+    if (F.markSignalled(f, clock.nanos(), 0)) changed();
 }
 
 /// `f` signalled with error `e` (negative): its work will not be done,
 /// as a device reset gives up on it (Linux's `dma_fence_set_error`
 /// before `dma_fence_signal`). Nothing if it was signalled already.
 pub fn signalError(f: *Fence, e: i32) void {
-    if (f.signalled.load(.acquire)) return;
-    @atomicStore(i32, &f.err, e, .release);
-    signal(f);
+    if (F.markSignalled(f, clock.nanos(), e)) changed();
 }
 
-pub fn isSignalled(f: *const Fence) bool {
-    return f.signalled.load(.acquire);
+/// Something a waiter looks at changed: a fence signalled, or a sync
+/// object's fence.
+pub fn changed() void {
+    _ = version.fetchAdd(1, .release);
+    source.changed();
 }
 
 /// Whether every fence of `fences` is signalled.
@@ -108,14 +110,25 @@ pub fn allSignalled(fences: []const *Fence) bool {
 /// Wait until every fence of `fences` is signalled, the clock reaches
 /// `deadline` (null: for ever) or a signal comes.
 pub fn wait(fences: []const *Fence, deadline: ?u64) readiness.Outcome {
-    if (allSignalled(fences)) return .changed;
+    return waitUntil(fences, struct {
+        fn f(list: []const *Fence) bool {
+            return allSignalled(list);
+        }
+    }.f, deadline);
+}
+
+/// Wait until `done(ctx)`, looked at again at each change of a fence or
+/// a sync object, the clock reaches `deadline` (null: for ever) or a
+/// signal comes.
+pub fn waitUntil(ctx: anytype, comptime done: fn (@TypeOf(ctx)) bool, deadline: ?u64) readiness.Outcome {
+    if (done(ctx)) return .changed;
     var waiter = readiness.Waiter.init();
     var hook: readiness.Hook = .{};
     readiness.watch(&hook, &source, &waiter);
     defer readiness.unwatch(&hook);
     while (true) {
         waiter.arm(); // before looking: a signal after it ends the wait
-        if (allSignalled(fences)) return .changed;
+        if (done(ctx)) return .changed;
         switch (readiness.wait(&waiter, deadline)) {
             .changed => {},
             else => |o| return o,
@@ -132,25 +145,27 @@ pub const SyncFile = struct {
 
 /// A sync file of `fences` (each held anew), as Linux's
 /// `dma_fence_unwrap_merge` makes one: those signalled left out, and of
-/// two on one timeline the later alone.
+/// two on one timeline the later alone; chain nodes and arrays
+/// opened up into the fences they hold.
 pub fn fromFences(fences: []const *Fence) error{OutOfMemory}!*SyncFile {
-    const list = try heap.allocator.alloc(*Fence, fences.len);
-    errdefer heap.allocator.free(list);
-    var n: usize = 0;
-    outer: for (fences) |f| {
-        if (isSignalled(f)) continue;
-        if (f.context != 0) for (list[0..n]) |*kept| {
-            if (kept.*.context != f.context) continue;
-            if (f.seqno > kept.*.seqno) kept.* = f;
-            continue :outer;
-        };
-        list[n] = f;
-        n += 1;
+    const list = try F.leaves(fences);
+    errdefer {
+        for (list) |f| release(f);
+        heap.allocator.free(list);
     }
     const s = try heap.allocator.create(SyncFile);
-    s.* = .{ .fences = heap.allocator.realloc(list, n) catch list[0..n] };
-    for (s.fences) |f| retain(f);
+    s.* = .{ .fences = list };
     return s;
+}
+
+/// The one fence the sync file stands for, held (Linux's
+/// `sync_file_get_fence`): its fence, or what its fences merge to.
+pub fn fenceOf(s: *const SyncFile) error{OutOfMemory}!*Fence {
+    if (s.fences.len == 1) {
+        retain(s.fences[0]);
+        return s.fences[0];
+    }
+    return F.merge(s.fences);
 }
 
 /// A sync file of the one fence `f` (held anew), signalled or not, as
@@ -232,13 +247,7 @@ fn merge(s: *SyncFile, arg: u64, fds: Descriptors) u64 {
     return 0;
 }
 
-/// 1 for a fence signalled, 0 for one that is not, its error for one
-/// signalled with one (`dma_fence_get_status`).
-fn statusOf(f: *const Fence) i32 {
-    if (!isSignalled(f)) return 0;
-    const e = @atomicLoad(i32, &f.err, .acquire);
-    return if (e != 0) e else 1;
-}
+const statusOf = F.status;
 
 /// `SYNC_IOC_FILE_INFO` (`sync_file_ioctl_fence_info`): the file's name
 /// and state, how many fences it has, and with room for them (as many as
@@ -298,11 +307,4 @@ pub fn fencesOf(s: *const SyncFile) error{OutOfMemory}![]*Fence {
 pub fn releaseAll(list: []*Fence) void {
     for (list) |f| release(f);
     heap.allocator.free(list);
-}
-
-var next_context: std.atomic.Value(u64) = .init(1);
-
-/// `n` new timelines, numbered from the one returned (never 0).
-pub fn newContexts(n: u64) u64 {
-    return next_context.fetchAdd(n, .monotonic);
 }

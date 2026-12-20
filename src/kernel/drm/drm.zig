@@ -141,6 +141,8 @@ pub const gpu_account = @import("gpu_account.zig");
 const vfs = @import("../vfs.zig");
 const pcnode = @import("../pcnode.zig");
 const served = @import("served.zig");
+pub const syncobj = @import("syncobj.zig");
+const syncobj_core = @import("syncobj_core.zig");
 
 const log = std.log.scoped(.drm);
 
@@ -248,6 +250,9 @@ pub const File = struct {
     /// Of a DRM node a driver that is a process serves (`served.zig`):
     /// its open file of the node, whose requests are forwarded.
     served: ?*pcnode.File = null,
+    /// Its handles on sync objects (`syncobj.zig`), on a device that has
+    /// them.
+    syncobjs: syncobj.Table = .{},
     version: u64 = 0,
     source: readiness.Source = .{},
 };
@@ -816,6 +821,7 @@ pub fn close(f: *File) void {
     if (std.mem.indexOfScalar(*File, files.items, f)) |at| _ = files.orderedRemove(at);
     updateScreen();
     lock.unlock();
+    syncobj.closeTable(&f.syncobjs);
     if (f.served) |pf| pcnode.close(pf);
     f.source.retire(freeFile);
 }
@@ -1410,6 +1416,8 @@ pub const Descriptors = struct {
     /// The sync files' calls on the caller's descriptors: the fences of
     /// one, and a new descriptor of one.
     sync: sync_file.Descriptors,
+    /// The sync objects' calls on them.
+    syncobj: syncobj.Descriptors,
 
     pub const Dmabuf = union(enum) { mem: *memfd.Object, err: E };
     pub const Installed = union(enum) { fd: i32, err: E };
@@ -1427,7 +1435,6 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
         // A DRM node a driver serves: its range forwarded to the driver,
         // DRM's own requests here, all `ENODEV` once that driver ended.
         if (nr >= uapi.COMMAND_BASE and nr < uapi.COMMAND_END) return served.forward(f, pf, request, arg);
-        if (served.isSyncobj(nr)) return err(.OPNOTSUPP);
         if (!pcnode.current(pf)) return err(.NODEV);
     }
     const what = kms.need(nr) orelse return err(.INVAL);
@@ -1442,6 +1449,16 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
     };
     @memset(k, 0);
     uaccess.copyFromUser(k[0..sz.in], arg) catch return err(.FAULT);
+    if (syncobj_core.isSyncobj(nr)) {
+        // The sync objects' calls, with no lock held (a wait sleeps):
+        // `EOPNOTSUPP` on a device without them, as Linux answers for a
+        // driver without `DRIVER_SYNCOBJ` (`simpledrm`). (On a node whose
+        // driver has ended they are `ENODEV`, above, as every call on a
+        // device unplugged; waits already made end as its fences do.)
+        const e: ?E = if (!hasSyncobjs(f)) .OPNOTSUPP else syncobj.ioctl(&f.syncobjs, nr, k.ptr, fds.syncobj);
+        uaccess.copyToUser(arg, k[0..sz.out]) catch return err(.FAULT);
+        return if (e) |x| err(x) else 0;
+    }
     var result: u64 = 0;
     // What crosses the lock: the descriptor a buffer or a fence comes in
     // by is looked up before it (and a fence that comes in waited for),
@@ -1449,6 +1466,9 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
     // fence done after it.
     var prime: Prime = .{};
     defer prime.release();
+    // The sync objects an `EXECBUFFER` names, held across the lock.
+    var deps: Deps = .{};
+    defer deps.finish();
     var looked_up: ?E = null;
     if (f.render and !kms.renderAllowed(nr)) {
         // `drm_ioctl_permit`: a render node's file makes the render
@@ -1458,7 +1478,9 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
         .mem => |m| prime.in = m,
         .err => |e| looked_up = e,
     } else if (nr == uapi.nrOf(uapi.VIRTGPU.EXECBUFFER) and backend == .virtio) {
-        looked_up = fenceIn(f, as(uapi.VirtgpuExecbuffer, k.ptr), fds);
+        const x = as(uapi.VirtgpuExecbuffer, k.ptr);
+        looked_up = syncobjsIn(f, x, &deps);
+        if (looked_up == null) looked_up = fenceIn(f, x, fds);
     }
     if (looked_up == null) {
         lock.lock();
@@ -1487,11 +1509,20 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
             .err => |e| result = err(e),
         } else |_| result = err(.NOMEM);
     };
+    if (result == 0) if (prime.fence_post) |fence| deps.post(fence);
     if (result == 0) if (prime.wait) |fence| {
         result = waitBuffer(fence, prime.nowait);
     };
     uaccess.copyToUser(arg, k[0..sz.out]) catch return err(.FAULT);
     return result;
+}
+
+/// Whether `f`'s device has sync objects: a virtio-gpu's card and render
+/// node (Linux's `virtio_gpu` has `DRIVER_SYNCOBJ` and
+/// `DRIVER_SYNCOBJ_TIMELINE`), and a node a driver serves; not the
+/// firmware's framebuffer, as `simpledrm` has none.
+fn hasSyncobjs(f: *const File) bool {
+    return f.served != null or backend == .virtio;
 }
 
 /// What a call takes in and gives out across the lock, each held: the
@@ -1502,6 +1533,8 @@ const Prime = struct {
     in: ?*memfd.Object = null,
     out: ?*memfd.Object = null,
     fence_out: ?*sync_file.Fence = null,
+    /// The fence `EXECBUFFER` puts in the sync objects it names.
+    fence_post: ?*sync_file.Fence = null,
     wait: ?*sync_file.Fence = null,
     nowait: bool = false,
 
@@ -1509,6 +1542,7 @@ const Prime = struct {
         if (p.in) |m| memfd.release(m);
         if (p.out) |m| memfd.release(m);
         if (p.fence_out) |x| sync_file.release(x);
+        if (p.fence_post) |x| sync_file.release(x);
         if (p.wait) |x| sync_file.release(x);
     }
 };
@@ -1541,13 +1575,124 @@ fn fenceIn(f: *File, x: *const uapi.VirtgpuExecbuffer, fds: Descriptors) ?E {
         .err => return .INVAL,
     };
     defer sync_file.releaseAll(list);
-    const timeline = timelineOf(f, x);
-    var foreign: std.ArrayListUnmanaged(*sync_file.Fence) = .empty;
-    defer foreign.deinit(heap.allocator);
-    for (list) |fence| {
-        if (fence.context != timeline) foreign.append(heap.allocator, fence) catch return .NOMEM;
+    return waitForeign(list, timelineOf(f, x));
+}
+
+/// The sync objects an `EXECBUFFER` names (`virtgpu_submit.c`), held
+/// across the lock: those to put its fence in (`post`, a point of each or
+/// its fence replaced), and those waited for that it resets after
+/// (`VIRTGPU_EXECBUF_SYNCOBJ_RESET`), which `finish` resets whether the
+/// stream was sent or not, as Linux's cleanup does.
+const Deps = struct {
+    outs: []Out = &.{},
+    resets: []?*syncobj.Syncobj = &.{},
+
+    const Out = struct { obj: *syncobj.Syncobj, point: u64 };
+
+    /// The stream's fence put in each object to put it in.
+    fn post(d: *Deps, fence: *sync_file.Fence) void {
+        for (d.outs) |o| {
+            if (o.point != 0) {
+                syncobj.addPoint(o.obj, fence, o.point) catch {};
+            } else syncobj.replace(o.obj, fence);
+        }
     }
-    return switch (sync_file.wait(foreign.items, null)) {
+
+    fn finish(d: *Deps) void {
+        for (d.outs) |o| syncobj.release(o.obj);
+        if (d.outs.len != 0) heap.allocator.free(d.outs);
+        for (d.resets) |r| if (r) |o| {
+            syncobj.replace(o, null);
+            syncobj.release(o);
+        };
+        if (d.resets.len != 0) heap.allocator.free(d.resets);
+    }
+};
+
+/// One entry of `EXECBUFFER`'s sync objects: as much of it as the
+/// caller's stride says, zeroes after (Linux's `min(stride, size)`).
+fn syncobjEntry(base: u64, stride: u32, i: usize) ?uapi.VirtgpuExecbufferSyncobj {
+    var e: uapi.VirtgpuExecbufferSyncobj = .{};
+    const n = @min(stride, @sizeOf(uapi.VirtgpuExecbufferSyncobj));
+    uaccess.copyFromUser(std.mem.asBytes(&e)[0..n], base + i * stride) catch return null;
+    return e;
+}
+
+/// `EXECBUFFER`'s sync objects, before the lock (Linux's
+/// `virtio_gpu_parse_post_deps` and `_parse_deps`): those to signal
+/// looked up (`EINVAL` for a flag or a handle there is not), then each
+/// one to wait for, its point's fence waited for unless it is of the
+/// timeline the stream goes on (`ENOENT` for no such handle, `EINVAL`
+/// for a flag unknown or no fence, `EINTR` for a signal). A stream with
+/// a flag unknown is left to `execbuffer`'s `EINVAL`.
+fn syncobjsIn(f: *File, x: *const uapi.VirtgpuExecbuffer, d: *Deps) ?E {
+    if (x.flags & ~uapi.EXECBUF.FLAGS != 0) return null;
+    if (x.num_out_syncobjs > syncobj_core.MAX_HANDLES or x.num_in_syncobjs > syncobj_core.MAX_HANDLES) return .INVAL;
+    if (x.num_out_syncobjs != 0) {
+        const outs = heap.allocator.alloc(Deps.Out, x.num_out_syncobjs) catch return .NOMEM;
+        for (0..outs.len) |i| {
+            const fail: ?E = blk: {
+                const e = syncobjEntry(x.out_syncobjs, x.syncobj_stride, i) orelse break :blk .FAULT;
+                if (e.flags != 0) break :blk .INVAL;
+                const o = syncobj.find(&f.syncobjs, e.handle) orelse break :blk .INVAL;
+                outs[i] = .{ .obj = o, .point = e.point };
+                break :blk null;
+            };
+            if (fail) |e| {
+                for (outs[0..i]) |o| syncobj.release(o.obj);
+                heap.allocator.free(outs);
+                return e;
+            }
+        }
+        d.outs = outs;
+    }
+    if (x.num_in_syncobjs == 0) return null;
+    const resets = heap.allocator.alloc(?*syncobj.Syncobj, x.num_in_syncobjs) catch return .NOMEM;
+    @memset(resets, null);
+    const timeline = timelineOf(f, x);
+    for (0..resets.len) |i| {
+        const fail: ?E = blk: {
+            const e = syncobjEntry(x.in_syncobjs, x.syncobj_stride, i) orelse break :blk .FAULT;
+            if (e.flags & ~uapi.VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0) break :blk .INVAL;
+            const o = syncobj.find(&f.syncobjs, e.handle) orelse break :blk .NOENT;
+            defer syncobj.release(o);
+            const fence = switch (syncobj.findFence(o, e.point, 0)) {
+                .fence => |one| one,
+                .err => |x2| break :blk x2,
+            };
+            defer sync_file.release(fence);
+            if (waitForeign(&.{fence}, timeline)) |x2| break :blk x2;
+            if (e.flags & uapi.VIRTGPU_EXECBUF_SYNCOBJ_RESET != 0) {
+                syncobj.retain(o);
+                resets[i] = o;
+            }
+            break :blk null;
+        };
+        if (fail) |e| {
+            for (resets[0..i]) |r| if (r) |o| syncobj.release(o);
+            heap.allocator.free(resets);
+            return e;
+        }
+    }
+    d.resets = resets;
+    return null;
+}
+
+/// Wait for the fences under `fences` but those on `timeline`, which the
+/// host keeps in order itself (Linux's `virtio_gpu_dma_fence_wait`):
+/// `EINTR` for a signal.
+fn waitForeign(fences: []const *sync_file.Fence, timeline: u64) ?E {
+    const leaves = sync_file.F.leaves(fences) catch return .NOMEM;
+    defer sync_file.releaseAll(leaves);
+    const foreign = heap.allocator.alloc(*sync_file.Fence, leaves.len) catch return .NOMEM;
+    defer heap.allocator.free(foreign);
+    var n: usize = 0;
+    for (leaves) |one| {
+        if (one.context == timeline) continue;
+        foreign[n] = one;
+        n += 1;
+    }
+    return switch (sync_file.wait(foreign[0..n], null)) {
         .changed => null,
         .timed_out, .interrupted => .INTR,
     };
@@ -1593,6 +1738,7 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
         n(R.GET_CAP) => blk: {
             const v = as(uapi.GetCap, k);
             v.value = (if (f.served != null) served.capability(v.capability) else kms.capability(v.capability)) orelse break :blk .INVAL;
+            if (f.served == null and backend == .virtio and (v.capability == uapi.CAP.SYNCOBJ or v.capability == uapi.CAP.SYNCOBJ_TIMELINE)) v.value = 1;
             break :blk null;
         },
         n(R.SET_CLIENT_CAP) => blk: {
@@ -2122,14 +2268,13 @@ fn transfer(f: *File, v: *const Virgl, t: *uapi.VirtgpuTransfer, to_host: bool) 
 /// transfer back, another stream) sees what it did. Each buffer it
 /// names must be one of the file's handles (`ENOENT`), and holds its
 /// fence from then on, for `WAIT`. With `FENCE_FD_OUT` the fence goes
-/// out as a sync file (`fence_fd`, made after the lock). `EINVAL` for a
-/// flag unknown, a ring that is not there, a stream larger than the
-/// device's queue takes at once, and for sync objects, which are not
-/// there (Mesa's virgl and Venus do without them).
+/// out as a sync file (`fence_fd`, made after the lock), and it is put in
+/// the sync objects the call names to signal (`syncobjsIn`, after the
+/// lock). `EINVAL` for a flag unknown, a ring that is not there, a
+/// stream larger than the device's queue takes at once.
 fn execbuffer(f: *File, v: *const Virgl, x: *uapi.VirtgpuExecbuffer, prime: *Prime) ?E {
     const B = uapi.EXECBUF;
     if (x.flags & ~B.FLAGS != 0) return .INVAL;
-    if (x.num_in_syncobjs != 0 or x.num_out_syncobjs != 0) return .INVAL;
     if (x.flags & B.RING_IDX != 0 and x.ring_idx >= f.ctx_rings) return .INVAL;
     const named = heap.allocator.alloc(*Gem, x.num_bo_handles) catch return .NOMEM;
     defer heap.allocator.free(named);
@@ -2153,6 +2298,10 @@ fn execbuffer(f: *File, v: *const Virgl, x: *uapi.VirtgpuExecbuffer, prime: *Pri
     if (x.flags & B.FENCE_FD_OUT != 0) {
         sync_file.retain(fence);
         prime.fence_out = fence;
+    }
+    if (x.num_out_syncobjs != 0) {
+        sync_file.retain(fence);
+        prime.fence_post = fence;
     }
     return null;
 }

@@ -858,6 +858,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "console_keys", "src/kernel/input/console_keys.zig" },
         .{ "hid", "src/drivers/hid.zig" },
         .{ "drm_kms", "src/kernel/drm/kms.zig" },
+        .{ "drm_fence", "src/kernel/drm/fence.zig" },
         .{ "gpu_account", "src/kernel/drm/gpu_account.zig" },
         .{ "gpu_watch", "src/kernel/gpu_watch.zig" },
         .{ "virtio_gpu_cmd", "src/drivers/virtio_gpu_cmd.zig" },
