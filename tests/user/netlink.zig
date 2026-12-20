@@ -491,12 +491,18 @@ pub fn main() noreturn {
     expect(wait(child) == 0, 90);
     const confined = lib.syscall(Sys.fork, 0, 0, 0);
     if (confined == 0) {
-        const anything = Rule{ .actions = Rule.CONNECT | Rule.BIND, .addr = .{ 0, 0, 0, 0 }, .prefix = 0, .port_min = 0, .port_max = 65535 };
-        expect(grant(&.{anything}) == 0, 91);
+        // A grant that reaches neither of the machine's addresses: one
+        // remote subnet, one port.
+        const remote = Rule{ .actions = Rule.CONNECT, .addr = .{ 192, 168, 7, 0 }, .prefix = 24, .port_min = 80, .port_max = 80 };
+        expect(grant(&.{remote}) == 0, 91);
         // Reading needs nothing, even with a grant: the dumps show every
-        // interface, the grant confining its actions, not its view.
+        // interface and every address, those the grant does not reach
+        // too, the grant confining its actions, not its view.
         expect(ask(fd, RTM_GETLINK, F_DUMP, 31, &.{0}) == 17, 107);
         expect(readDump(fd, RTM_NEWLINK, 31, port, 16, 4, 1, IFLA_IFNAME).count == 2, 108);
+        expect(ask(fd, RTM_GETADDR, F_DUMP, 32, &.{abi.AF.INET}) == 17, 130);
+        const seen = readDump(fd, RTM_NEWADDR, 32, port, 8, 4, 2, IFA_LOCAL);
+        expect(!seen.bad and seen.count == 2 and seen.found_len == 4 and std.mem.readInt(u32, seen.found[0..4], .big) == HERE, 131);
         expect(change(fd, RTM_DELROUTE, 0, defaultRouteBody(&body, 0), port) == @backingInt(abi.E.ACCES), 92);
         expect(change(fd, RTM_NEWADDR, F_CREATE | F_REPLACE, addrBody(&body, 2, HERE, 24), port) == @backingInt(abi.E.ACCES), 93);
         lib.exit(0);
