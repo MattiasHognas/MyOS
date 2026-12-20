@@ -1,0 +1,18 @@
+# Packages of the archive's at a newer version from trixie-backports,
+# which the desktop scenarios install by name with `/trixie-backports`:
+# Mesa 26.1, the guest's Mesa, in place of trixie's 25.0.7, for the
+# fixes to its Venus driver that came after 25.0. The five binary
+# packages of Mesa the desktops install; what they need is in the
+# archive already, at versions that satisfy them (libllvm19, libdrm,
+# libvulkan1, libdisplay-info2, libpng16-16t64 and the X and Wayland
+# client libraries). From trixie-backports at the snapshot
+# 20261217T000000Z, with its own signed InRelease and index
+# (tools/archive/make.sh). Backports' Release has a Valid-Until a week
+# after it was made, so the scenarios' sources line has
+# `check-valid-until=no`. tools/archive/backports.list is made from
+# these by tools/userland-list from that index.
+mesa-libgallium 26.1.6-1~bpo13+1
+libgbm1 26.1.6-1~bpo13+1
+libegl-mesa0 26.1.6-1~bpo13+1
+libgl1-mesa-dri 26.1.6-1~bpo13+1
+mesa-vulkan-drivers 26.1.6-1~bpo13+1

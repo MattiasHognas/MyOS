@@ -29,6 +29,15 @@
 # `apt` upgrades to (tools/archive/updates.txt). A snapshot of trixie
 # itself, as the seed's is: its InRelease has no Valid-Until.
 #
+# And below debian/ also dists/trixie-backports/: the same of
+# trixie-backports at a snapshot of its own (the `archive` line of
+# tools/archive/backports.list), with the packages of that list in the
+# one pool, as Debian's archive has backports beside trixie: Mesa at a
+# newer version (tools/archive/backports.txt), which the desktop
+# scenarios install from there by name. Its InRelease has a Valid-Until
+# a week after its date, which `apt` is told not to hold it to
+# (`check-valid-until=no` in the scenarios' sources line).
+#
 # Only CI runs this (the "Seed" workflow, .github/workflows/seed.yml),
 # which keeps the archive as its run's artifact; every other build
 # fetches that (`scripts/fetch-seed.sh archive`), by the checksum in
@@ -50,14 +59,14 @@ dir="${1:?Usage: $0 <dir>}"
 here="$(cd "$(dirname "$0")" && pwd)"
 list="$here/packages.list"
 
-# Each part: the directory it is in, its list (whose `archive` line
-# names its snapshot), and the SHA-256 of trixie's InRelease at that
-# snapshot.
+# Each part: the directory it is in, its suite, its list (whose
+# `archive` line names its snapshot), and the SHA-256 of the suite's
+# InRelease at that snapshot.
 PARTS=(
-    "debian $list 0584fba32e13e0ab8285fb16c27adea1ec03a73669c18702821094fd6ca86675"
-    "debian-later $here/updates.list bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870"
+    "debian trixie $list 0584fba32e13e0ab8285fb16c27adea1ec03a73669c18702821094fd6ca86675"
+    "debian-later trixie $here/updates.list bfacad4ca61899ce20d4a0d439f29339f66541561b67506364efb88e27dee870"
+    "debian trixie-backports $here/backports.list e93e9a7833665221e0fd90d3d28e9e01895e9066771dddb48634c3d7587752ee"
 )
-suite=trixie
 index=main/binary-amd64/Packages.xz
 
 # The snapshot a list names, or this ends.
@@ -97,19 +106,19 @@ index_bytes=0
 packages=0
 bytes=0
 for p in "${PARTS[@]}"; do
-    read -r part part_list inrelease_sum <<<"$p"
+    read -r part suite part_list inrelease_sum <<<"$p"
     mirror="$(snapshot "$part_list")"
     dists="$tree/$part/dists/$suite"
     mkdir -p "$dists/$(dirname "$index")/by-hash/SHA256"
     fetch "$mirror" "dists/$suite/InRelease" "$dists/InRelease"
-    check "$part's InRelease" "$dists/InRelease" "$(stat -c %s "$dists/InRelease")" "$inrelease_sum"
+    check "$part $suite's InRelease" "$dists/InRelease" "$(stat -c %s "$dists/InRelease")" "$inrelease_sum"
     # The index's line among InRelease's SHA-256 ones (64 digits; the MD5
     # lines before them have 32).
     index_sum="" index_size=""
     read -r index_sum index_size _ < <(awk -v f="$index" '$3 == f && length($1) == 64' "$dists/InRelease")
-    [[ -n "${index_sum:-}" ]] || { echo "archive: $part's InRelease has no SHA-256 for $index" >&2; exit 1; }
+    [[ -n "${index_sum:-}" ]] || { echo "archive: $part $suite's InRelease has no SHA-256 for $index" >&2; exit 1; }
     fetch "$mirror" "dists/$suite/$index" "$dists/$index"
-    check "$part's $index" "$dists/$index" "$index_size" "$index_sum"
+    check "$part $suite's $index" "$dists/$index" "$index_size" "$index_sum"
     ln "$dists/$index" "$dists/$(dirname "$index")/by-hash/SHA256/$index_sum"
     index_bytes=$((index_bytes + index_size))
     while read -r name version size sum path; do

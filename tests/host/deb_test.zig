@@ -534,6 +534,56 @@ test "the archive's newer versions: each a package of the seed's, at another ver
     try expect(std.mem.order(u8, later_at, seed_at) == .gt);
 }
 
+test "the archive's backports: every Mesa package it has, once more at one newer version from trixie-backports" {
+    // tools/archive/backports.list, made from the index of
+    // trixie-backports at a snapshot later than the seed's by
+    // `userland-list` with the names and versions of
+    // tools/archive/backports.txt: the same packages in the same order,
+    // all of one version, a backport to trixie (`~bpo13+`), each one
+    // the archive has for apt at another version and none of them the
+    // seed's. And every package of Mesa's in the archive is among them:
+    // Mesa's packages depend on each other at exactly their own
+    // version, so one left at trixie's could not be installed beside
+    // the others.
+    var l = deb.List.init(@embedFile("archive_backports"));
+    var names = std.mem.splitScalar(u8, @embedFile("archive_backports_names"), '\n');
+    const image = @embedFile("debian_list");
+    const archive = @embedFile("archive_list");
+    var n: usize = 0;
+    var mesa_version: []const u8 = "";
+    while (names.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const name = words.next().?;
+        const version = words.next().?;
+        const p = (try l.next()) orelse return error.TestExpectedEqual;
+        try expectEqualStrings(name, p.name);
+        try expectEqualStrings(version, p.version);
+        try expect(std.mem.startsWith(u8, p.path, "pool/main/m/mesa/"));
+        try expect(std.mem.endsWith(u8, p.fileName(), "_amd64.deb"));
+        try expect(std.mem.indexOf(u8, p.version, "~bpo13+") != null);
+        if (n == 0) mesa_version = p.version;
+        try expectEqualStrings(mesa_version, p.version);
+        const in_archive = deb.find(archive, name) orelse return error.TestExpectedEqual;
+        try expect(!std.mem.eql(u8, in_archive.version, p.version));
+        try expectEqual(@as(?deb.Package, null), deb.find(image, name));
+        n += 1;
+    }
+    try expectEqual(@as(?deb.Package, null), try l.next());
+    try expect(n != 0);
+    var all = deb.List.init(archive);
+    while (try all.next()) |p| {
+        if (!std.mem.startsWith(u8, p.path, "pool/main/m/mesa/")) continue;
+        try expect(deb.find(@embedFile("archive_backports"), p.name) != null);
+    }
+    const snapshots = "http://snapshot.debian.org/archive/debian/";
+    const backports_at = l.archive.?;
+    try expect(std.mem.startsWith(u8, backports_at, snapshots));
+    try expectEqual(all.archive.?.len, backports_at.len);
+    try expect(std.mem.order(u8, backports_at, all.archive.?) == .gt);
+}
+
 test "the list in the image: the pinned seed's packages, each at its version, in its order" {
     var names = std.mem.splitScalar(u8, @embedFile("seed_packages"), '\n');
     var l = deb.List.init(@embedFile("debian_list"));

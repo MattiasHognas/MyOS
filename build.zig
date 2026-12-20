@@ -865,6 +865,9 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // And the newer versions of the seed's packages it has.
     tests.root_module.addAnonymousImport("archive_updates", .{ .root_source_file = b.path("tools/archive/updates.list") });
     tests.root_module.addAnonymousImport("archive_updates_names", .{ .root_source_file = b.path("tools/archive/updates.txt") });
+    // And the newer Mesa it has from trixie-backports.
+    tests.root_module.addAnonymousImport("archive_backports", .{ .root_source_file = b.path("tools/archive/backports.list") });
+    tests.root_module.addAnonymousImport("archive_backports_names", .{ .root_source_file = b.path("tools/archive/backports.txt") });
     // The parser of wireless-regdb's db.txt, and the tree's db.txt.
     tests.root_module.addImport("regdb_parse", b.createModule(.{
         .root_source_file = b.path("tools/regdb/parse.zig"),

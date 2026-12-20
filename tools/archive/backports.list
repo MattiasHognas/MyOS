@@ -1,0 +1,10 @@
+# The packages of the archive CI's apt is served that are newer versions of the
+# archive's Mesa, from trixie-backports (tools/archive/make.sh):
+# tools/archive/backports.txt, from the Packages index of trixie-backports at the
+# snapshot below. Made by tools/userland-list; not edited by hand.
+archive http://snapshot.debian.org/archive/debian/20261217T000000Z/
+mesa-libgallium 26.1.6-1~bpo13+1 11073632 059b19b15ed2fc684e9c03449a4821de0470fe791b947c5d10d4605da1804ac1 pool/main/m/mesa/mesa-libgallium_26.1.6-1~bpo13+1_amd64.deb
+libgbm1 26.1.6-1~bpo13+1 61528 cfe9a2d49fe55618f921e7ca02e41241376ba843d598f209bfbb65e6058c49a8 pool/main/m/mesa/libgbm1_26.1.6-1~bpo13+1_amd64.deb
+libegl-mesa0 26.1.6-1~bpo13+1 139132 0d175df6a4fac09eeedfaa9326da1c05c0e8a1911aa413281eb3e3a64ec09b28 pool/main/m/mesa/libegl-mesa0_26.1.6-1~bpo13+1_amd64.deb
+libgl1-mesa-dri 26.1.6-1~bpo13+1 51404 489f584bab1b3dcf09928a6e918e84c33296340f778286efde6d47357de800c1 pool/main/m/mesa/libgl1-mesa-dri_26.1.6-1~bpo13+1_amd64.deb
+mesa-vulkan-drivers 26.1.6-1~bpo13+1 19718352 e2d4a843b8c55ed17c1e8856805f67b553b013b6ce5f15faeec4db7d4d38ff90 pool/main/m/mesa/mesa-vulkan-drivers_26.1.6-1~bpo13+1_amd64.deb
