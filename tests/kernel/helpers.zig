@@ -7518,7 +7518,13 @@ pub fn idleChecks() u32 {
 
     retired_started = false;
     const retired = thread.spawn(retiredWorker, null) catch return 1;
-    thread.yield(); // let it run up to its `block`
+    // Let it run up to its `block`: here, or on an idle CPU it was given
+    // to, which may still be on its way there when this one looks again.
+    const until = clock.nanos() + 5 * std.time.ns_per_s;
+    while (@atomicLoad(thread.State, &retired.state, .seq_cst) != .blocked and clock.nanos() < until) {
+        thread.yield();
+        std.atomic.spinLoopHint();
+    }
     if (!retired_started or retired.state != .blocked or retired.link != .none) return 2;
     alive_at_start += 1; // it stays: `quiesce` is not to wait for it
 

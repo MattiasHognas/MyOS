@@ -1626,8 +1626,9 @@ unpacks nothing, whatever the boot loader brought.
 
   Only the "Seed" workflow (`.github/workflows/seed.yml`) runs it: on a
   pull request that changes `tools/seed/make.sh`,
-  `tools/archive/make.sh`, `tools/archive/packages.list` or
-  `tools/archive/updates.list`, and when started by hand. It is not
+  `tools/archive/make.sh`, `tools/archive/packages.list`,
+  `tools/archive/updates.list` or `tools/archive/backports.list`, and
+  when started by hand. It is not
   published: the workflow keeps what it made as its run's artifact
   `seed-<the first 12 digits of its SHA-256>` (`seed.tar.zst`,
   `packages.txt` and `SHA256SUMS`) for 90 days, and its summary shows
@@ -1691,7 +1692,12 @@ package
   Below `debian-later/`, the same of trixie at a later snapshot,
   20261121T093758Z, with the `.deb` files of
   `tools/archive/updates.list`: the newer `libc6` and `libc-bin` the
-  scenario upgrades to. The seed's own 69 packages are not in it: the
+  scenario upgrades to. And below `debian/` beside `dists/trixie/`,
+  `dists/trixie-backports/`, the same of trixie-backports at the
+  snapshot 20261217T000000Z, its `.deb` files those of
+  `tools/archive/backports.list` in the one `pool/`, as Debian's own
+  archive has it: Mesa 26.1, which the desktop scenarios install.
+  The seed's own 69 packages are not in it: the
   scenario installs those from `.deb` files `tools/seed-debs` makes
   again ([below](#debian-from-the-prompt)).
 - **The whole index, not a part of it.** `InRelease` is signed and
@@ -1755,6 +1761,32 @@ package
   snapshot to `apt`'s sources only after it has installed the rest, and
   upgrades the two by name (`--only-upgrade`): the snapshot has newer
   versions of other packages too, which are not in the archive.
+- **Mesa from trixie-backports.** `tools/archive/backports.txt` names,
+  with their version, Mesa's five packages the desktops install
+  (`mesa-libgallium`, `libgbm1`, `libegl-mesa0`, `libgl1-mesa-dri`,
+  `mesa-vulkan-drivers`, 26.1.6-1~bpo13+1, 31.0 MB against 24.0 MB of
+  trixie's 25.0.7), and `tools/archive/backports.list` is made from it,
+  never edited, from trixie-backports' index (its `InRelease` checked
+  against the checksum in `tools/archive/make.sh`, and its signature
+  with `gpgv` and the seed's `debian-archive-keyring`):
+
+  ```bash
+  bpo=http://snapshot.debian.org/archive/debian/20261217T000000Z
+  curl -fsSLO "$bpo/dists/trixie-backports/main/binary-amd64/Packages.xz"
+  zig-out/bin/userland-list --comment "..." "$bpo" Packages.xz tools/archive/backports.txt \
+      >tools/archive/backports.list
+  ```
+
+  What they need is in `packages.list` already, at versions that
+  satisfy them: they are built against trixie's `libllvm19` and
+  `libdrm`. All five move together: Mesa's packages depend on each
+  other at exactly their own version (a host test holds every Mesa
+  package of `packages.list` to having its backport). Backports'
+  `Release` has a Valid-Until a week after its date and is marked
+  `NotAutomatic`: the desktop sessions add it to `apt`'s sources with
+  `check-valid-until=no` and ask for each of the five by name with
+  `/trixie-backports`. The `userland` scenario does not add it, and
+  installs trixie's 25.0.7 with the rest of `names.txt`.
 - **Made** by `tools/archive/make.sh [OUTDIR]`: each snapshot's
   `InRelease` fetched and held to the checksum the script has for it,
   its index to the checksum `InRelease` has for it, each package to its
@@ -1779,10 +1811,10 @@ package
   seed's absence asks for. `MYOS_ARCHIVE=<tar>` names another, and
   `tools/archive/make.sh zig-out/archive` makes the real one on any
   host.
-- **Its size** (as `tools/archive/make.sh` makes it from the list of
-  2026-12-15): `archive.tar` is 150.1 MiB (157,440,000 bytes), 201
-  packages (199 of `packages.list` and the 2 of `updates.list`) and two
-  indexes.
+- **Its size** (as `tools/archive/make.sh` makes it from the lists):
+  `archive.tar` is 180.1 MiB (188,876,800 bytes), 206 packages (199 of
+  `packages.list`, the 2 of `updates.list` and the 5 of
+  `backports.list`) and three indexes.
 
 ### niri, the second desktop's compositor
 

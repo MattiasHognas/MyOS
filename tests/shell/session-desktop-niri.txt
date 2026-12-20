@@ -1,8 +1,12 @@
 # Typed in the "desktop_niri" scenario's boot (scripts/test-qemu.sh), on
 # the desktop_virgl scenario's machine: a virtio-gpu with its 3D side
 # (virglrenderer on the host). apt installs passwd, udev, seatd, foot,
-# grim, Mesa's OpenGL and the libraries niri is linked with from the
-# archive the host serves (@PORT@); niri itself, which is in no Debian
+# grim, Mesa's OpenGL and the libraries niri is linked with (and
+# libwayland-server0, which it loads at run time: Mesa 25's libgbm1
+# brought it, 26's does not) from the
+# archive the host serves (@PORT@), Mesa's own packages from
+# trixie-backports (26.1, as the desktop scenarios have it, its versions
+# said: `mesa`); niri itself, which is in no Debian
 # release, is built from its source (tools/niri/build.sh) and fetched
 # from the same server by apt's own helper, checked against its SHA-256
 # (@NIRI_SHA@). A person is made in groups video and render and logs in
@@ -26,10 +30,12 @@
 # 0.2 s apart). At the end niri is asked to quit, the person logs out
 # and their runtime directory is gone.
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
+echo 'deb [check-valid-until=no] http://10.0.2.2:@PORT@/file/debian trixie-backports main' >>/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-apt-get install -y -qq --no-install-recommends passwd udev foot seatd grim libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 libgbm1 libseat1 libinput10 libpixman-1-0 libxkbcommon0 >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
+apt-get install -y -qq --no-install-recommends passwd udev foot seatd grim mesa-libgallium/trixie-backports libgbm1/trixie-backports libgl1-mesa-dri/trixie-backports libegl-mesa0/trixie-backports libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 libseat1 libinput10 libpixman-1-0 libxkbcommon0 libwayland-server0 >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
+echo mesa $(dpkg-query -W -f='${Version} ' mesa-libgallium libgbm1 libegl-mesa0 libgl1-mesa-dri)
 /usr/lib/apt/apt-helper download-file http://10.0.2.2:@PORT@/file/niri /usr/local/bin/niri SHA256:@NIRI_SHA@ >/tmp/fetch.log 2>&1; s=$?; [ $s = 0 ] || tail -5 /tmp/fetch.log; chmod 755 /usr/local/bin/niri; echo niri-fetched=$s
 echo niri-libs-missing=$(ldd /usr/local/bin/niri | grep -c 'not found')
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }

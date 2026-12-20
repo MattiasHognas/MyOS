@@ -188,7 +188,10 @@
 #          KVM where /dev/kvm can be used (MYOS_USERLAND_CPU=max: the
 #          emulator)
 #   desktop  the first desktop: as modetest, apt installs sway, foot,
-#          seatd, udev, evtest, wayland-utils, wlr-randr and grim; then
+#          seatd, udev, evtest, wayland-utils, wlr-randr and grim, and
+#          Mesa from trixie-backports (its versions those of
+#          tools/archive/backports.list, as in the other desktops that
+#          draw with it, desktop_virgl and desktop_niri); then
 #          udevd, evtest on the keys and the move QEMU injects (QMP),
 #          seatd without a virtual terminal, a person made with useradd
 #          and chpasswd who logs in on the console through MyOS's
@@ -899,6 +902,20 @@ fail() {
 # Require an extended regex to match some line of the log.
 expect_line() {
     grep -Eq -- "$1" "$log" || fail "missing output matching: $1"
+}
+
+# Mesa as the desktop sessions installed it, from trixie-backports: the
+# `mesa` line names the versions of its four GL packages, and with
+# `vulkan` the `mesa-vulkan` line that of its Vulkan drivers, each the
+# one tools/archive/backports.list has.
+expect_mesa() {
+    local v
+    v=$(awk '$1 == "mesa-libgallium" {print $2}' tools/archive/backports.list)
+    [[ -n "$v" ]] || { fail "tools/archive/backports.list has no mesa-libgallium"; return; }
+    v=${v//./\\.}
+    v=${v//+/\\+}
+    expect_line "^mesa $v $v $v $v\$"
+    if [[ "${1:-}" == vulkan ]]; then expect_line "^mesa-vulkan $v\$"; fi
 }
 
 # The IOMMU the scenario has found, and no other: AMD's for the
@@ -1767,12 +1784,13 @@ boot_scenario() {
             gl_options
             echo "$gl_venus" >"$d/venus"
             echo "$gl_why" >"$d/venus-why"
-            # With Venus, its packages are in the main install (@VPKGS@), and
-            # @V@ lines are kept.
+            # With Venus, its packages are in the main install (@VPKGS@), Mesa's
+            # Vulkan drivers from trixie-backports (the slash escaped for sed),
+            # and @V@ lines are kept.
             local venus_lines="/^@V@/d"
             local venus_pkgs=""
             ((gl_venus)) && venus_lines="s/^@V@//"
-            ((gl_venus)) && venus_pkgs=" mesa-vulkan-drivers libvulkan1 vulkan-tools"
+            ((gl_venus)) && venus_pkgs=" mesa-vulkan-drivers\/trixie-backports libvulkan1 vulkan-tools"
             sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "$venus_lines" -e "s/@VPKGS@/$venus_pkgs/" tests/shell/session-desktop-virgl.txt >"$d/session.txt"
             screen_qmp_port=$(usb_find_port) || screen_qmp_port=49784
             screen_dir="$d"
@@ -2643,6 +2661,7 @@ run_scenario() {
             expect_line "^seed: Debian's tree is unpacked: "
             expect_line '^desktop-update=0$'
             expect_line '^desktop-install=0$'
+            expect_mesa vulkan
             expect_line '^shm=1777$'
             expect_line '^udevd=0$'
             expect_line '^settle=0$'
@@ -2801,6 +2820,7 @@ run_scenario() {
             expect_status 1
             expect_line '^desktop-update=0$'
             expect_line '^desktop-install=0$'
+            expect_mesa
             # The render node: root's until udev's rule gives it to group
             # render; user 1000 without that group is refused it.
             expect_line '^render-before 600 root root$'
@@ -2866,6 +2886,7 @@ run_scenario() {
                 fi
             else
                 expect_line '^venus-install=0$'
+                expect_mesa vulkan
                 expect_line '^vulkaninfo deviceName = Virtio-GPU Venus '
                 expect_line '^vulkaninfo driverID = DRIVER_ID_MESA_VENUS$'
                 if grep -a -q '^vkcube-ended=' "$log"; then
@@ -2889,6 +2910,7 @@ run_scenario() {
             expect_status 1
             expect_line '^desktop-update=0$'
             expect_line '^desktop-install=0$'
+            expect_mesa
             expect_line '^niri-fetched=0$'
             expect_line '^niri-libs-missing=0$'
             expect_line '^udevd=0$'

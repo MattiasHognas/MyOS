@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- Mesa 26 in the guest, and which of Venus's races it was (DESK-48)
+- Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-17, DESK-18, DESK-19)
 - Wi-Fi: the card, with me at it (HW-3)
 - A login on the console at boot (DESK-45)
@@ -3229,41 +3229,28 @@ them, and a graphical terminal runs.
 
 *The GPU*
 
-- [ ] **DESK-44 Venus's ring left asleep with work in it, worked around
-  in `desktop_virgl`**: under host load, with QEMU without KVM, vkcube
-  on Venus at times stops drawing and its window does not close after
-  `swaymsg kill`. Its one thread polls a fence for ever (its log: "stuck
-  in fence wait"), while the host's ring thread (virglrenderer's
-  `vkr_ring_thread`) sleeps until it is woken (`vkNotifyRingMESA`).
+- [ ] **DESK-44 Which of Venus's two races left its ring asleep**:
+  under host load, with QEMU without KVM, vkcube on Venus at times
+  stopped drawing and its window did not close after `swaymsg kill`.
+  Its one thread polled a fence for ever (its log: "stuck in fence
+  wait"), while the host's ring thread (virglrenderer's
+  `vkr_ring_thread`) slept until it was woken (`vkNotifyRingMESA`).
   Mesa's Venus driver, which wakes it (`vn_ring_submit_internal` in
   `src/virtio/vulkan/vn_ring.c`), can leave it asleep in two ways. In
-  Debian's 25.0.7, the guest's, the tail is stored with release order
-  before the idle flag is loaded, and the two may pass each other (Mesa
-  fixed that in 26.0). In every version, including Mesa's main, the
-  driver sends a wake-up at most once a millisecond, timed after it has
-  read the flag, and can skip one that is needed. Which of the two
-  happens here is not known. Under the emulator `clock_gettime` read
-  the emulated HPET through a system call until the TSC was made the
-  clock there, which widened the second one's window. The session runs vkcube with
-  `VN_PERF=no_fence_feedback`: a fence is then asked through the ring,
-  and those calls wake it again. Without it, about 1 run of CI's gpu
-  job in 5 hung; with it, none has. When Debian's
-  `mesa-vulkan-drivers` has the fixes, the variable goes from
-  `tests/shell/session-desktop-virgl.txt`.
-  - *Done when*: a Mesa with both fixed is the guest's, and vkcube runs
-    in `desktop_virgl` without `VN_PERF`.
-- [ ] **DESK-48 Mesa 26 in the guest, from trixie-backports**: Debian's
-  trixie-backports has Mesa 26.1, which has the ordering fix DESK-44
-  names. The pinned archive takes `mesa-vulkan-drivers` and the GL
-  packages the desktops install from trixie-backports, with what they
-  need from there (the list approved before the pin changes). Then
-  vkcube runs in `desktop_virgl` without `VN_PERF` in CI's gpu job
-  enough times to tell which of DESK-44's two ways it was: if it no
-  longer hangs, the variable goes and DESK-44 with it; if it does, a
-  report to Mesa of the notify throttle, with the evidence.
-  - *Needs* nothing. *Done when*: the guest's Mesa is 26.1 from
-    trixie-backports, the desktops pass on it, and DESK-44 is either
-    done or reported to Mesa with the run that shows it.
+  Debian's 25.0.7, the tail is stored with release order before the
+  idle flag is loaded, and the two may pass each other (Mesa fixed
+  that in 26.0). In every version, including Mesa's main, the driver
+  sends a wake-up at most once a millisecond, timed after it has read
+  the flag, and can skip one that is needed. With 25.0.7, about 1 run
+  of CI's gpu job in 5 hung without `VN_PERF=no_fence_feedback`, and
+  none with it. The guest's Mesa is now 26.1 from trixie-backports,
+  which has the first fix, and `desktop_virgl` runs vkcube without
+  `VN_PERF`: the gpu job's runs on 26.1 tell which of the two it was.
+  - *Done when*: the gpu job has passed 10 runs on 26.1 without
+    `VN_PERF` (the ordering was the cause, and nothing is left to do);
+    or, if vkcube hangs there, the notify throttle is reported to Mesa
+    with the run that shows it, and `VN_PERF=no_fence_feedback` is
+    back in `tests/shell/session-desktop-virgl.txt` until Mesa fixes it.
 - [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
   takes no fence today. The plane's `IN_FENCE_FD` is there and takes
   only -1 (`EINVAL` for a descriptor, as Linux answers one that is no

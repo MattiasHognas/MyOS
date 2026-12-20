@@ -2,7 +2,10 @@
 # Debian's shell, once the seed is unpacked onto the empty state volume,
 # with the network up and the archive the host serves (@PORT@): apt
 # installs the first desktop's packages and Mesa's CPU renderers, vkcube
-# and glmark2 from it. The machine has a
+# and glmark2 from it, Mesa's own packages from trixie-backports (26.1,
+# served beside trixie from the same archive; its Release is held to no
+# Valid-Until), each asked for by name with `/trixie-backports`, and
+# their versions said (`mesa`, `mesa-vulkan`). The machine has a
 # virtio keyboard and tablet bound to its display (what QMP addresses to
 # the display reaches them) and a USB keyboard and mouse (what it
 # addresses to none).
@@ -57,10 +60,13 @@
 # started before the login is ended and says what it had; then seatd
 # and udevd ended.
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
+echo 'deb [check-valid-until=no] http://10.0.2.2:@PORT@/file/debian trixie-backports main' >>/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-ti=$(date +%s); apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd wayland-utils wlr-randr grim evtest libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 mesa-vulkan-drivers libvulkan1 glmark2-es2-wayland vulkan-tools >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s; echo desktop-install-took $(( $(date +%s) - ti )) s
+ti=$(date +%s); apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd wayland-utils wlr-randr grim evtest mesa-libgallium/trixie-backports libgbm1/trixie-backports libgl1-mesa-dri/trixie-backports libegl-mesa0/trixie-backports libegl1 libgles2 mesa-vulkan-drivers/trixie-backports libvulkan1 glmark2-es2-wayland vulkan-tools >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s; echo desktop-install-took $(( $(date +%s) - ti )) s
+echo mesa $(dpkg-query -W -f='${Version} ' mesa-libgallium libgbm1 libegl-mesa0 libgl1-mesa-dri)
+echo mesa-vulkan $(dpkg-query -W -f='${Version}' mesa-vulkan-drivers)
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
 echo shm=$(stat -c %a /dev/shm)
 /usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
