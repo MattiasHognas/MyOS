@@ -148,6 +148,14 @@ fn header() *uapi.NodeHeader {
     return @ptrCast(@alignCast(shared));
 }
 
+/// The releases the kernel has told, counted.
+fn takeReleases(h: *uapi.NodeHeader) void {
+    while (@atomicLoad(u32, &h.rel_head, .acquire) != h.rel_tail) {
+        stats.releases += 1;
+        @atomicStore(u32, &h.rel_tail, h.rel_tail +% 1, .release);
+    }
+}
+
 fn request(i: u32) *uapi.NodeRequest {
     return @ptrCast(@alignCast(shared + uapi.nodeSlot(i)));
 }
@@ -272,13 +280,12 @@ pub fn main() noreturn {
     while (true) {
         api.wait_while(&hasWork, null);
         const h = header();
-        // Releases first: a release told before a request is counted
-        // before the request is answered.
-        while (@atomicLoad(u32, &h.rel_head, .acquire) != h.rel_tail) {
-            stats.releases += 1;
-            @atomicStore(u32, &h.rel_tail, h.rel_tail +% 1, .release);
-        }
+        takeReleases(h);
         while (@atomicLoad(u32, &h.sq_head, .acquire) != h.sq_tail) {
+            // Releases first, before each request: one told before a
+            // request is counted before the request is answered, also
+            // when it came while this loop ran.
+            takeReleases(h);
             const tag = h.sq[h.sq_tail % uapi.NODE_SLOTS];
             @atomicStore(u32, &h.sq_tail, h.sq_tail +% 1, .release);
             handle(tag);
