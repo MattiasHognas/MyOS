@@ -805,16 +805,37 @@ fetched by `scripts/fetch-firmware.sh`), reads the chip's version and
 its efuse, powers the MAC on, sets up the DMAC, the PCIe side and the
 DMA rings, and downloads the WLAN CPU's and the BB MCU's firmware over
 the H2C channel until the firmware says it runs. Then the MAC's own
-init, as Linux's for one band (`rtw89_init.zig`: the packet memories'
-and the host's flow control's quotas, the first CMAC, the interrupt
-masks), and the PCIe side's after it; the RX queue is read as the card
+init, as Linux's (`rtw89_init.zig`: the packet memories' and the
+host's flow control's quotas, the first CMAC, the interrupt masks; the
+second band, which Linux enables on this chip, in `rtw89_dbcc.zig`),
+and the PCIe side's after it; the RX queue is read as the card
 fills it (`rtw89_rx.zig`: frames, the firmware's C2H messages). It
 attaches to the station layer as its radio, and a scan runs on the
 firmware (`rtw89_scan.zig`: the probe requests given to it once, the
 channels in lists, the start; frames heard on the channel it reports).
-It sends no frame yet, so it cannot join. Every register access goes
+The radio is made ready after the MAC (`rtw89_radio.zig`, in Linux's
+order): the baseband's, the RF's and the calibration engine's tables,
+which are elements of the firmware file, are applied for the board and
+the chip's cut (`rtw89_phy.zig`), and the firmware calibrates the DACs
+and the receivers' DC offset. A channel the station layer asks for is
+set on the MAC, the baseband and the RF with transmission held, with
+the transmit power by rate and its limits for the efuse's country from
+the file's tables (`rtw89_txpwr.zig`); a channel's calibrations are
+commands to the firmware, each waited for as long as Linux waits and
+no longer (`rtw89_rfk.zig`), in the layouts the firmware's version
+takes. The signal of what is heard is read from a frame's descriptor
+and from the PPDU's status (`rtw89_ppdu.zig`).
+It sends frames (`rtw89_tx.zig`: a WD page per frame on the channel of
+its access category or of management, given back by the card's release
+report) and follows the station's join as the kernel tells it
+(`rtw89_join.zig`; the station's port and its tables in
+`rtw89_port.zig`); the keys stay in the kernel, which encrypts and
+decrypts in software, so protected frames go and come as they are. A
+firmware halt it cannot leave to the firmware, or its watchdog,
+powers the card off and ends the program (`rtw89_ser.zig`). Every register access goes
 through one layer (`rtw89_io.zig`) over a bus that is the card's mapped BAR or, in the
-host tests, a model of the card (`tests/host/rtw89_model.zig`), and that
+host tests, a model of the card (`tests/host/rtw89_model.zig`, its RF
+registers and calibrations in `rtw89_radio_model.zig`), and that
 layer refuses every write that could program the efuse
 ([decisions](decisions.md#the-rtl8922ae-its-firmware-from-upstream-its-efuse-never-written-run-by-hand-until-tried)).
 
@@ -1197,8 +1218,10 @@ card whose driver is a process (`pcradio.zig`): the kernel makes its
 device's slot a radio, the process attaches with `WIFI_ATTACH` (its
 address, its bands, whether its firmware scans), and the station,
 `wlan0` and its wiphy come with it and go when the process lets go
-of the device. Frames to send, the channel to listen on and scans go
-to the process through a ring in shared memory, frames heard and a
+of the device. Frames to send, the channel to listen on, scans and
+the station's network (its BSSID once it authenticates, its AID once
+associated, told before the frame of that step) go to the process
+through a ring in shared memory, frames heard and a
 scan's end come back through another, each side told only when it
 emptied the ring before (as a network card's driver's, `pcinet.zig`).
 A radio whose firmware scans is handed the whole scan (its channels,

@@ -5,7 +5,7 @@
 //! on the other end of its air. In order: the station and `wlan0` come
 //! with the attach; `/test/wifi_join radio` scans (by the radio, as a
 //! card's firmware does), joins with WPA2 and sends and takes data
-//! through it; the driver killed, the station and its wiphy gone with
+//! through it, the radio told of the network it joins; the driver killed, the station and its wiphy gone with
 //! it; a driver started again attaches again; entries that cannot be,
 //! and a counter that cannot be, refused. Returns 0, or the number of the
 //! first failing check; null where there is no edu device.
@@ -29,6 +29,8 @@ const C_LOST = 1;
 const C_HEARD = 2;
 const C_SCANS = 3;
 const C_BAD = 6;
+const C_LINKS = 7;
+const C_ASSOCS = 8;
 
 /// The check `/test/wifi_join radio` failed, when it did.
 pub var join_failed: u64 = 0;
@@ -104,6 +106,8 @@ fn steps() u32 {
     const c = pcradio.counters(radio) orelse return 24;
     if (c[C_SCANS] == 0 or c[C_SENT] == 0 or c[C_HEARD] == 0 or c[C_BAD] != 0) return 25;
     if (s.bad_entries != 0 or s.bad_counters != 0 or s.full != 0) return 26;
+    // The BSSID told before the join's first frame, the association after.
+    if (c[C_LINKS] < 2 or c[C_ASSOCS] == 0) return 27;
     _ = c[C_LOST];
 
     // Killed: the station and its wiphy go with the claim.

@@ -50,6 +50,23 @@ pub const Backend = struct {
     /// `scanEnded`; and stop it.
     scan: ?*const fn (ctx: *anyopaque, req: *const OffloadScan) bool = null,
     abort_scan: ?*const fn (ctx: *anyopaque) void = null,
+    /// For a radio whose firmware keeps the BSS: the station's network
+    /// changed (told before the frame of the step that changed it).
+    link: ?*const fn (ctx: *anyopaque, l: *const Link) void = null,
+};
+
+/// The station's network as a radio is told it: the BSSID while it joins
+/// or is joined (zero: none), its association ID while associated, the
+/// BSS's channel.
+pub const Link = struct {
+    bssid: Addr = @splat(0),
+    assoc: bool = false,
+    aid: u16 = 0,
+    freq: u32 = 0,
+
+    fn eql(a: *const Link, b: *const Link) bool {
+        return std.mem.eql(u8, &a.bssid, &b.bssid) and a.assoc == b.assoc and a.aid == b.aid and a.freq == b.freq;
+    }
 };
 
 /// A scan handed to a radio that scans by itself: the channels the rules
@@ -111,6 +128,8 @@ const Wlan = struct {
     /// The interface is up, and its port open (as last told to `links`).
     up: bool = false,
     carrier: bool = false,
+    /// The network the radio was last told of (`Backend.link`).
+    told_link: Link = .{},
     /// The channel and signal of the frame being taken.
     rx_freq: u32 = 0,
     rx_signal: i8 = 0,
@@ -271,6 +290,7 @@ fn told() bool {
 /// device and queue its events. With the mutex held. Whether the link's
 /// state changed (to be told once the mutex is let go).
 fn finish(w: *Wlan) bool {
+    tellRadioLink(w);
     if (w.out.tx) |f| _ = w.be.send(w.be.ctx, f);
     if (w.out.deliver) |e| links.deliver(w.ifindex, e);
     postEvents(w);
@@ -279,6 +299,25 @@ fn finish(w: *Wlan) bool {
     if (carrier == w.carrier) return false;
     w.carrier = carrier;
     return true;
+}
+
+/// The station's network as it is after a step, told to a radio that
+/// keeps the BSS if it changed. With the mutex held.
+fn tellRadioLink(w: *Wlan) void {
+    const tell = w.be.link orelse return;
+    const s = &w.st;
+    var now: Link = .{};
+    if (s.state != .idle) {
+        now.bssid = s.bssid;
+        now.freq = s.freq;
+    }
+    if (s.state == .associated) {
+        now.assoc = true;
+        now.aid = s.aid;
+    }
+    if (now.eql(&w.told_link)) return;
+    w.told_link = now;
+    tell(w.be.ctx, &now);
 }
 
 fn tellLink(w: *Wlan, changed: bool) void {

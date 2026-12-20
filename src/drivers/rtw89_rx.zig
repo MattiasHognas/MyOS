@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const regs = @import("rtw89_regs.zig");
+const ppdu = @import("rtw89_ppdu.zig");
 
 /// The packet kinds (`enum rtw89_core_rx_type`).
 pub const TYPE_WIFI: u8 = 0;
@@ -29,6 +30,8 @@ const CRC32_ERR = regs.bit(6);
 const ICV_ERR = regs.bit(7);
 const A1_MATCH = regs.bit(10);
 const PHY_RSSI = regs.genmask(11, 0);
+const MAC_ID = regs.genmask(7, 0);
+const RX_DATARATE = regs.genmask(31, 20);
 
 /// One RX descriptor, read.
 pub const Desc = struct {
@@ -40,6 +43,10 @@ pub const Desc = struct {
     crc_err: bool,
     icv_err: bool,
     addr1_match: bool,
+    /// The station the MAC took the frame to be of, and its rate
+    /// (`enum rtw89_hw_rate`).
+    mac_id: u8,
+    data_rate: u16,
     /// The signal in dBm from the PHY's report the descriptor carries,
     /// when it carries one.
     rssi_dbm: ?i8,
@@ -66,10 +73,8 @@ pub fn parse(buf: []const u8) ?Desc {
     if (start > buf.len or size > buf.len - start) return null;
     var rssi: ?i8 = null;
     if (phy == PHY_RPT_SIZE and rxd_len + PHY_RPT_SIZE <= buf.len) {
-        const raw = regs.get(PHY_RSSI, std.mem.readInt(u32, buf[rxd_len..][0..4], .little));
-        // `RTW89_RSSI_RAW_TO_DBM`: half-dB steps above -110.
-        const v: i32 = @as(i8, @bitCast(@as(u8, @truncate(raw >> 1))));
-        rssi = @intCast(std.math.clamp(v - 110, -128, 127));
+        // `rtw8922a_phy_rpt_to_rssi`: quarter dB steps above -110.
+        rssi = ppdu.phyRptToDbm(regs.get(PHY_RSSI, std.mem.readInt(u32, buf[rxd_len..][0..4], .little)));
     }
     return .{
         .kind = @intCast(regs.get(RPKT_TYPE, d0)),
@@ -78,6 +83,8 @@ pub fn parse(buf: []const u8) ?Desc {
         .crc_err = d3 & CRC32_ERR != 0,
         .icv_err = d3 & ICV_ERR != 0,
         .addr1_match = d3 & A1_MATCH != 0,
+        .mac_id = @intCast(regs.get(MAC_ID, word(buf, 2))),
+        .data_rate = @intCast(regs.get(RX_DATARATE, word(buf, 4))),
         .rssi_dbm = rssi,
     };
 }

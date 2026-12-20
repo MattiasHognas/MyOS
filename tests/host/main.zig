@@ -107,4 +107,8 @@ test {
     std.testing.refAllDecls(@import("regdom_test.zig"));
     std.testing.refAllDecls(@import("regdb_test.zig"));
     std.testing.refAllDecls(@import("rtw89_test.zig"));
+    std.testing.refAllDecls(@import("rtw89_station_test.zig"));
+    std.testing.refAllDecls(@import("rtw89_tx_test.zig"));
+    std.testing.refAllDecls(@import("rtw89_join_test.zig"));
+    std.testing.refAllDecls(@import("rtw89_radio_test.zig"));
 }

@@ -2845,6 +2845,23 @@ a process through its node, and written before it ran on the card:
   timeout, ASPM's L1); the node gives config space read only, so the
   driver goes without them until a driver can be allowed a named,
   kernel-checked set of fields ([roadmap](todo.md)).
+- **The radio's tables are the firmware file's, used in place.** The
+  register tables and the transmit power tables are elements of the
+  file; the driver keeps the file and reads them where they are. A
+  power limit is looked up by going through the band's entries (a few
+  thousand, once per field of a channel set) instead of filling
+  Linux's arrays of every width, rate, country and channel first: less
+  memory, the same values, which a host test compares over the real
+  file. A board type the tables have no variant for gets none of them,
+  as in Linux, and the driver says so.
+- **A calibration that does not answer is not waited for longer than
+  Linux waits.** Each has its time (5 to 128 ms); when it runs out, or
+  the firmware reports a failure, the result is kept and the next
+  runs, as Linux warns and goes on. The same for an RF register whose
+  serial interface stays busy.
+- **The efuse's country stands.** The power limits are those of the
+  country the efuse names; only a card whose efuse names none takes
+  another, as Linux's `rtw89` does.
 
 ### A card's radio driven by a process: the station stays in the kernel, a scan is handed whole
 

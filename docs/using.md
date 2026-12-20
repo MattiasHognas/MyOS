@@ -100,11 +100,24 @@ What it drives:
   address from DHCP.
 - **Wi-Fi**: not yet. The RTL8922AE's driver is in the image
   (`/usr/lib/myos/drivers/rtw89`, its firmware in
-  `/usr/lib/firmware/rtw89/`) but is not started: it has not yet run on
-  the card. It brings the card up to a running firmware and no further,
-  and is run by hand, as root, with the card's node as its argument
-  (`/dev/bus/pci/<address>`); it logs what it found and powers the card
-  off again.
+  `/usr/lib/firmware/rtw89/`) but is not started on its own, and it
+  has not yet run on the card: everything it does has met only a model
+  of the card in the host tests. It is run by hand, as root, with the
+  card's node as its argument (the card's address is among
+  `ls /dev/bus/pci`):
+
+  ```
+  /usr/lib/myos/drivers/rtw89 /dev/bus/pci/<address> &
+  ```
+
+  It brings the card up to its firmware, tunes and calibrates it,
+  attaches it to the kernel's station layer as `wlan0`, and then scans
+  by the firmware, sends and receives frames, and follows the join the
+  station layer makes (WPA2 and WPA3 are the kernel's, in software; the
+  card holds no keys). It logs to the kernel's log what it found. A
+  firmware that halts with an error it cannot recover from alone ends
+  the driver with the card powered off, and `wlan0` goes with it; start
+  it again to start over.
 - **Keyboards and mice**: USB (through an xHCI controller) and PS/2.
 - **Display**: the firmware's framebuffer only; there is no driver for
   a real GPU yet. sway should run on it, drawing with the CPU, as it
@@ -447,8 +460,7 @@ The next boot from the first entry is then MyOS's own as well.
   framebuffer only, drawn with the CPU.
 - Disks: NVMe only, and a kept install needs a whole disk.
 - Network: no Realtek cards, and no Wi-Fi network: the RTL8922AE's
-  driver reaches the card's firmware only, and waits for its first run
-  on the card.
+  driver waits for its first run on the card, and is started by hand.
 - At most 1024 open files per process.
 - No `passwd` of MyOS's own: root's password is set at the install or
   at the first login, and changed under Debian with Debian's `passwd`.

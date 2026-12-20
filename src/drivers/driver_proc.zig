@@ -177,6 +177,13 @@ pub fn dmaAlloc(size: usize) ?struct { iova: u64, addr: usize } {
     return .{ .iova = req.iova, .addr = @intCast(addr) };
 }
 
+/// The device's MSI on (`IRQ_ENABLE` with 0; MSI-X entry 0 where it has
+/// only that), for a driver that waits for it itself (`Radio.wait`):
+/// whether it is on.
+pub fn irqEnable() bool {
+    return !failed(syscall6(SYS_IOCTL, fd, uapi.IRQ_ENABLE, 0, 0, 0, 0));
+}
+
 /// The file at `path` read into `buf`: how many bytes, or null when it
 /// cannot be opened or does not fit. For a driver's firmware.
 pub fn readFile(path: [*:0]const u8, buf: []u8) ?usize {

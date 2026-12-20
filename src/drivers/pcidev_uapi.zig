@@ -1249,11 +1249,14 @@ pub const WIFI_SIZE: u64 = 4096 + 2 * @as(u64, WIFI_SLOTS) * WIFI_BUF;
 /// What an entry from the kernel asks (`WifiEntry.kind`): send the frame
 /// in its page on the channel the radio is on; go to channel `freq`; scan
 /// as the `WifiScan` in its page says (a radio that scans by itself);
-/// stop the scan.
+/// stop the scan; the station's network is now as the `WifiLink` in its
+/// page says (for a radio whose firmware keeps the BSS: its BSSID, and
+/// whether it is associated).
 pub const WIFI_TX_FRAME: u16 = 1;
 pub const WIFI_TX_CHANNEL: u16 = 2;
 pub const WIFI_TX_SCAN: u16 = 3;
 pub const WIFI_TX_SCAN_ABORT: u16 = 4;
+pub const WIFI_TX_LINK: u16 = 5;
 /// What an entry from the process tells: a frame heard on `freq` with
 /// `signal` dBm, the frame in its page; the scan ended (`flags` has
 /// `WIFI_SCAN_ABORTED` when it was stopped). The radio goes back to the
@@ -1375,6 +1378,28 @@ pub const WifiScan = extern struct {
 comptime {
     if (@sizeOf(WifiScan) > WIFI_BUF) @compileError("a scan is one slot");
 }
+
+/// The station's network (`WIFI_TX_LINK`'s page): its BSSID (zero while
+/// it has none: not joining, or left), whether it is associated (1) and
+/// its association ID then, the BSS's channel. Told on each change, the
+/// BSSID before the first frame to it.
+pub const WifiLink = extern struct {
+    bssid: [6]u8 = @splat(0),
+    aid: u16 = 0,
+    assoc: u8 = 0,
+    _pad: [3]u8 = @splat(0),
+    freq: u32 = 0,
+
+    /// What a station's network can be: associated only with a BSSID, an
+    /// AID as 802.11 has them (1 to 2007) only while associated.
+    pub fn valid(l: *const WifiLink) bool {
+        var zero = true;
+        for (l.bssid) |b| zero = zero and b == 0;
+        if (l.assoc > 1) return false;
+        if (l.assoc == 1) return !zero and l.aid >= 1 and l.aid <= 2007;
+        return l.aid == 0;
+    }
+};
 
 pub const WIFI_ATTACH = ioc(R | W, 25, @sizeOf(WifiAttach));
 pub const WIFI_KICK = ioc(0, 26, 0);

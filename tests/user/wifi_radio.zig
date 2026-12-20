@@ -11,12 +11,15 @@
 //! what the AP sends is heard when the radio is there; a scan visits each
 //! channel asked for, listening there a little longer than a beacon's
 //! interval, and ends with its end told; a scan stopped ends at once,
-//! told as stopped. An entry from the kernel that cannot be (a scan that
-//! is not one, a kind there is not) is counted.
+//! told as stopped; the station's network, as the kernel tells it, is
+//! checked and counted. An entry from the kernel that cannot be (a scan
+//! or a network that is not one, a kind there is not) is counted.
 //!
 //! Its counters, in the header the kernel reads (`counters`): frames
 //! sent to the AP, frames sent on another channel (lost), frames heard,
-//! scans, scans stopped, channels gone to, entries that cannot be.
+//! scans, scans stopped, channels gone to, entries that cannot be, the
+//! station's network told (a BSSID set or cleared, an association), and
+//! associations told.
 //!
 //! With `bad`, it puts in entries that cannot be instead (`badEntries`).
 
@@ -49,6 +52,8 @@ pub const C_SCANS = 3;
 pub const C_ABORTED = 4;
 pub const C_CHANNELS = 5;
 pub const C_BAD = 6;
+pub const C_LINKS = 7;
+pub const C_ASSOCS = 8;
 
 fn fail(code: u8) noreturn {
     lib.print("wifi_radio: check {d} failed\n", .{code});
@@ -121,6 +126,21 @@ fn requests() void {
                 }
             },
             uapi.WIFI_TX_SCAN_ABORT => if (scan != null) scanEnd(true),
+            uapi.WIFI_TX_LINK => {
+                // Copied out of the kernel's slot, then checked.
+                var l: uapi.WifiLink = undefined;
+                if (rq.data.len != @sizeOf(uapi.WifiLink)) {
+                    counter(C_BAD).* += 1;
+                } else {
+                    @memcpy(std.mem.asBytes(&l), rq.data);
+                    if (!l.valid() or (l.assoc == 1 and l.freq != AP_FREQ)) {
+                        counter(C_BAD).* += 1;
+                    } else {
+                        counter(C_LINKS).* += 1;
+                        if (l.assoc == 1) counter(C_ASSOCS).* += 1;
+                    }
+                }
+            },
             else => counter(C_BAD).* += 1,
         }
         radio.done();

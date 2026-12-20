@@ -459,3 +459,34 @@ test "a driver's fence signal, waits and signals are checked" {
     try expect(!uapi.nodeSignalValid(&.{ .handle = 1, .fence = 5, .flags = 1 }));
     try expectEqual(@as(u32, 27), (uapi.DRM_FENCE_SIGNAL >> 0) & 0xFF);
 }
+
+test "pcidev_uapi: the station's network a radio is told is checked before use" {
+    try expect(@sizeOf(uapi.WifiLink) == 16 and @sizeOf(uapi.WifiLink) <= uapi.WIFI_BUF);
+    // None, a BSSID while joining, associated with an AID.
+    var l: uapi.WifiLink = .{};
+    try expect(l.valid());
+    l.bssid = .{ 2, 0, 0, 0, 1, 0 };
+    l.freq = 2412;
+    try expect(l.valid());
+    l.assoc = 1;
+    l.aid = 1;
+    try expect(l.valid());
+    l.aid = 2007;
+    try expect(l.valid());
+    // An AID that cannot be, one while not associated, associated with
+    // no BSSID, a flag that is not one.
+    l.aid = 2008;
+    try expect(!l.valid());
+    l.aid = 0;
+    try expect(!l.valid());
+    l.assoc = 0;
+    l.aid = 5;
+    try expect(!l.valid());
+    l.aid = 1;
+    l.assoc = 1;
+    l.bssid = @splat(0);
+    try expect(!l.valid());
+    l.bssid[0] = 2;
+    l.assoc = 2;
+    try expect(!l.valid());
+}

@@ -93,7 +93,7 @@ fn appendPool(list: *std.ArrayList(u8)) !void {
     try list.appendNTimes(gpa, 0xB2, KEY_LEN);
 }
 
-fn buildFile() ![]u8 {
+pub fn buildFile() ![]u8 {
     var normal: std.ArrayList(u8) = .empty;
     defer normal.deinit(gpa);
     try buildImage(&normal, true, &.{ .{ 0, CODE_LEN, 1 }, .{ 9, SIG_LEN, 0 } }, true);
@@ -123,7 +123,9 @@ fn buildFile() ![]u8 {
     while (id < 32) : (id += 1) {
         if (fw.NEEDED_ELEMENTS & (@as(u32, 1) << @intCast(id)) == 0) continue;
         while (f.items.len % 16 != 0) try f.append(gpa, 0);
-        const body: []const u8 = if (id == 0) bbmcu.items else &[_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+        // (The others one line each: as a register table a 1 us delay,
+        // as a power table nothing.)
+        const body: []const u8 = if (id == 0) bbmcu.items else &[_]u8{ 0xf9, 0, 0, 0, 0, 0, 0, 0 };
         const at = f.items.len;
         try f.appendNTimes(gpa, 0, fw.ELEMENT_HDR_SIZE);
         put32(f.items[at..], 0, id);
@@ -137,16 +139,17 @@ fn buildFile() ![]u8 {
 
 // The card and the driver's memory.
 
-const Fixture = struct {
+pub const Fixture = struct {
     model: *Model,
     rings: []u8,
     rx: []u8,
     h2c: []u8,
     map: []u8,
-    regions: [3]pci.Region,
+    txb: []u8,
+    regions: [4]pci.Region,
     driver: Driver,
 
-    fn init() !*Fixture {
+    pub fn init() !*Fixture {
         const fx = try gpa.create(Fixture);
         errdefer gpa.destroy(fx);
         fx.model = try Model.init(gpa);
@@ -154,28 +157,31 @@ const Fixture = struct {
         fx.rx = try gpa.alloc(u8, pci.RX_BUFS_SIZE);
         fx.h2c = try gpa.alloc(u8, pci.H2C_SIZE);
         fx.map = try gpa.alloc(u8, regs.EFUSE_PHYSICAL_SIZE + efuse.BLOCK_RF.size);
+        fx.txb = try gpa.alloc(u8, rtw.tx.SIZE);
         // Bus addresses above 4 GiB, so the descriptors' high bits count.
         fx.regions = .{
             .{ .iova = 0x1_0010_0000, .mem = fx.rings },
             .{ .iova = 0x1_0040_0000, .mem = fx.rx },
             .{ .iova = 0x1_0300_0000, .mem = fx.h2c },
+            .{ .iova = 0x1_0400_0000, .mem = fx.txb },
         };
         fx.model.dma = &fx.regions;
-        fx.driver = Driver.init(fx.model, .{ .rings = fx.regions[0], .rx_bufs = fx.regions[1], .h2c = fx.regions[2], .efuse_map = fx.map });
+        fx.driver = Driver.init(fx.model, .{ .rings = fx.regions[0], .rx_bufs = fx.regions[1], .h2c = fx.regions[2], .efuse_map = fx.map, .tx_bufs = fx.regions[3] });
         return fx;
     }
 
-    fn deinit(fx: *Fixture) void {
+    pub fn deinit(fx: *Fixture) void {
         fx.model.deinit();
         gpa.free(fx.rings);
         gpa.free(fx.rx);
         gpa.free(fx.h2c);
         gpa.free(fx.map);
+        gpa.free(fx.txb);
         gpa.destroy(fx);
     }
 };
 
-fn expectNoViolations(m: *Model) !void {
+pub fn expectNoViolations(m: *Model) !void {
     for (m.violations.items) |v| std.debug.print("violation: {s}\n", .{v});
     try std.testing.expectEqual(@as(usize, 0), m.violations.items.len);
     try std.testing.expectEqual(@as(u32, 0), m.efuse_programs);
@@ -183,7 +189,7 @@ fn expectNoViolations(m: *Model) !void {
 
 /// An efuse with an RF block (board type 3, crystal 0x2A, country "SE")
 /// and a thermal calibration.
-fn fillEfuse(m: *Model) void {
+pub fn fillEfuse(m: *Model) void {
     // Entry: page 1, block 0x19 (logical 0xC8..0xCF), words 1 present
     // (0xCA, 0xCB).
     const hdr: u32 = 0xF << 20 | 1 << 17 | 0x19 << 4 | 0b1101;
@@ -549,7 +555,7 @@ test "rtw89: the MAC's init after the firmware keeps every order rule and sets L
     defer fx.deinit();
     fillEfuse(fx.model);
     try fx.driver.bringUp(file);
-    const r = try init.macInit(&fx.driver.io, regs.CHIP_CBV);
+    const r = try init.macInit(&fx.driver.io, regs.CHIP_CBV, &fx.driver);
     try pci.postInit(&fx.driver.io);
     try expectNoViolations(fx.model);
     try std.testing.expectEqual(@as(u32, 0), fx.driver.io.refused);
@@ -569,7 +575,7 @@ test "rtw89: the MAC's init after the firmware keeps every order rule and sets L
     // Every frame to the host, the longest 23 units of 512 bytes.
     try std.testing.expectEqual(mr.RX_FLTR_FRAME_ACCEPT_BE, m.read32(mr.MGNT_FLTR));
     try std.testing.expectEqual(@as(u32, 23), regs.get(mr.RX_MPDU_MAX_LEN_MASK, m.read32(mr.RX_FLTR_OPT)));
-    try std.testing.expectEqual(@as(u32, 23), init.rxMaxLen(&init.DLE_SCC));
+    try std.testing.expectEqual(@as(u32, 23), init.rxMaxLen(&init.DLE_SCC, 0));
     // The CMAC on, the interrupt masks set, the data channels open.
     try std.testing.expect(m.read32(regs.FEN_RST_ENABLE) & regs.CMAC0_FEN != 0);
     try std.testing.expectEqual(mr.CMAC0_ERR_IMR_EN, m.read32(mr.CMAC_ERR_IMR));
@@ -586,7 +592,7 @@ test "rtw89: the MAC's init stops at a flow control that does not count its page
     defer fx.deinit();
     try fx.driver.bringUp(file);
     fx.model.hfc_lies = true;
-    try std.testing.expectError(error.FlowControl, init.macInit(&fx.driver.io, regs.CHIP_CBV));
+    try std.testing.expectError(error.FlowControl, init.macInit(&fx.driver.io, regs.CHIP_CBV, &fx.driver));
 }
 
 test "rtw89: the download's DLE table is Linux's, the normal one the generated quotas" {
@@ -603,7 +609,7 @@ const scan = rtw.scan;
 const rxd = rtw.rx;
 
 /// What the driver hands on: frames heard and scans ended.
-const Sink = struct {
+pub const Sink = struct {
     frames: u32 = 0,
     last_freq: u32 = 0,
     last_signal: i8 = 0,
@@ -625,7 +631,7 @@ const Sink = struct {
     }
 };
 
-fn started() !struct { fx: *Fixture, file: []u8 } {
+pub fn started() !struct { fx: *Fixture, file: []u8 } {
     const file = try buildFile();
     errdefer gpa.free(file);
     const fx = try Fixture.init();
@@ -636,7 +642,7 @@ fn started() !struct { fx: *Fixture, file: []u8 } {
 }
 
 /// A beacon from 02:00:00:00:01:00 for "net".
-const BEACON = [_]u8{ 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 0 } ++ @as([12]u8, @splat(0)) ++ [_]u8{ 0, 3, 'n', 'e', 't' };
+pub const BEACON = [_]u8{ 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 0 } ++ @as([12]u8, @splat(0)) ++ [_]u8{ 0, 3, 'n', 'e', 't' };
 
 test "rtw89: frames and C2H messages are read from the RX queue, the buffers given back" {
     const s0 = try started();
@@ -646,17 +652,19 @@ test "rtw89: frames and C2H messages are read from the RX queue, the buffers giv
     try std.testing.expect(fx.driver.features != null);
     var sink: Sink = .{};
     // More packets than the ring holds: the card waits for buffers.
-    for (0..pci.RX_LEN * 2 + 5) |i| fx.model.frame(&BEACON, @intCast(2 * (110 - 40) + (i & 1)));
+    for (0..pci.RX_LEN * 2 + 5) |i| fx.model.frame(&BEACON, @intCast(4 * (110 - 40) + (i & 1)));
     var polls: u32 = 0;
     while (sink.frames < pci.RX_LEN * 2 + 5 and polls < 10) : (polls += 1) _ = fx.driver.poll(&sink);
     try std.testing.expectEqual(@as(u32, pci.RX_LEN * 2 + 5), sink.frames);
     try std.testing.expectEqual(@as(i8, -40), sink.last_signal);
     try std.testing.expectEqualSlices(u8, &BEACON, sink.last[0..sink.last_len]);
     try std.testing.expectEqual(@as(u32, 0), fx.driver.rings.rx_dropped);
-    // A C2H log: counted, nothing handed on.
+    // A C2H log: counted (after the start's calibration reports), nothing
+    // handed on.
+    const c2h_before = fx.driver.stats.c2h;
     fx.model.c2hLog();
     _ = fx.driver.poll(&sink);
-    try std.testing.expectEqual(@as(u32, 1), fx.driver.stats.c2h);
+    try std.testing.expectEqual(c2h_before + 1, fx.driver.stats.c2h);
     try expectNoViolations(fx.model);
 }
 
@@ -667,7 +675,7 @@ test "rtw89: a scan runs on the firmware, its frames on the channel it reported"
     const fx = s0.fx;
     fx.model.ap_ch = 36;
     fx.model.ap_frame = &BEACON;
-    fx.model.ap_rssi_raw = 2 * (110 - 55);
+    fx.model.ap_rssi_raw = 4 * (110 - 55);
     var sink: Sink = .{};
     const ssids = [_][]const u8{ "net", "" };
     const req: Driver.ScanRequest = .{ .freqs = &.{ 2412, 2437, 5180, 5260 }, .passive = 0b1000, .ssids = &ssids, .ie = &.{ 0xdd, 1, 0 }, .sa = .{ 2, 0, 0, 0, 2, 0 } };
