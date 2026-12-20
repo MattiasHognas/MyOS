@@ -138,6 +138,7 @@ const pmm = @import("../pmm.zig");
 const uevent = @import("../uevent.zig");
 const sync_file = @import("../sync_file.zig");
 pub const gpu_account = @import("gpu_account.zig");
+const bar_mem = @import("bar_mem.zig");
 const vfs = @import("../vfs.zig");
 const pcnode = @import("../pcnode.zig");
 const served = @import("served.zig");
@@ -197,6 +198,9 @@ pub const Gem = struct {
     node: ?*pcnode.Node = null,
     driver_id: u64 = 0,
     generation: u32 = 0,
+    /// Such a buffer in the device's own memory, held: what `mmap` maps
+    /// (`mem` only stands for it), until the driver takes it back.
+    bar: ?*bar_mem.BarMem = null,
 };
 
 const Handle = struct { id: u32, gem: *Gem };
@@ -1138,7 +1142,7 @@ pub fn addHandle(f: *File, g: *Gem) error{OutOfMemory}!u32 {
 }
 
 /// `GEM_CLOSE`, `DESTROY_DUMB`: the handle goes (`EINVAL` for none).
-fn deleteHandle(f: *File, handle: u32) ?E {
+pub fn deleteHandle(f: *File, handle: u32) ?E {
     for (f.handles.items, 0..) |h, i| {
         if (h.id != handle) continue;
         _ = f.handles.orderedRemove(i);
@@ -1257,6 +1261,7 @@ pub fn putGem(g: *Gem) void {
     g.account = null;
     if (g.fence) |fence| sync_file.release(fence);
     dropResource(g);
+    if (g.bar) |m| bar_mem.put(m);
     memfd.release(g.mem);
     heap.allocator.destroy(g);
 }
@@ -1893,6 +1898,8 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
 fn primeExport(f: *File, v: *uapi.PrimeHandle, prime: *Prime) ?E {
     if (v.flags & ~(uapi.PRIME_FLAG.CLOEXEC | uapi.PRIME_FLAG.RDWR) != 0) return .INVAL;
     const g = gemOf(f, v.handle) orelse return .NOENT;
+    // In a device's own memory: no `dma-buf` of it yet.
+    if (g.bar != null) return .INVAL;
     memfd.markDmabuf(g.mem);
     memfd.retain(g.mem);
     prime.out = g.mem;
@@ -2974,7 +2981,7 @@ pub fn versionOf(f: *File) u64 {
 /// buffer.
 pub fn mmap(p: *@import("../process.zig").Process, f: *File, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0) return err(.INVAL);
-    const mem, const host, const at = blk: {
+    const mem, const host, const bar, const at = blk: {
         lock.lock();
         defer lock.unlock();
         const g = for (gems.items) |g| {
@@ -2987,15 +2994,25 @@ pub fn mmap(p: *@import("../process.zig").Process, f: *File, hint: u64, length: 
         if (!mine) return err(.ACCES);
         if (g.host) |m| {
             m.retain();
-            break :blk .{ null, m, offset - g.offset };
+            break :blk .{ null, m, null, offset - g.offset };
+        }
+        if (g.bar) |m| {
+            bar_mem.retain(m);
+            break :blk .{ null, null, m, offset - g.offset };
         }
         // A blob of the host's alone that is not shown in the
         // host-visible region has no memory here to map (Linux's
         // `virtio_gpu_vram_mmap`).
         if (g.blob_mem == uapi.VIRTGPU_BLOB_MEM.HOST3D) return err(.INVAL);
         memfd.retain(g.mem);
-        break :blk .{ g.mem, null, offset - g.offset };
+        break :blk .{ g.mem, null, null, offset - g.offset };
     };
+    if (bar) |m| {
+        // A driver's buffer in its device's BAR: its pages faulted from
+        // there, until the driver takes them back.
+        defer bar_mem.put(m);
+        return bar_mem.map(p, m, hint, length, prot, flags, at, writable);
+    }
     if (host) |m| {
         // The host's memory in the device's region, as a device's: its
         // pages never the process's, of the memory type the host asked

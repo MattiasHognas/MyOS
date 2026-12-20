@@ -10,12 +10,16 @@
 //! and imported by another, its last handle closed and the driver freeing
 //! it, an event of the driver's waking a `poll`, sync objects signalled by
 //! the driver's submits; under a profile's `limit gpu 1M` a 2 MiB buffer
-//! the driver makes refused and smaller ones given; a call the driver
-//! never answers ended with `ENODEV` when the driver is killed, and a
-//! submit's fence it never signalled signalled with `ENODEV` for the
-//! process that waits for it, the buffers of the program still its own,
-//! the node then served by the next driver; the device given back after
-//! the last, no buffer of the driver's left.
+//! the driver makes refused and smaller ones given; a buffer in the
+//! device's BAR mapped by a program and freed by the driver, the
+//! program's next touch `SIGBUS`; a call the driver never answers ended
+//! with `ENODEV` when the driver is killed, and a submit's fence it never
+//! signalled signalled with `ENODEV` for the process that waits for it,
+//! the buffers of the program still its own, the node then served by the
+//! next driver; a buffer in the BAR mapped while the driver is killed,
+//! the mapping taken back before the device is claimed again and the
+//! program's touch after `SIGBUS`; the device given back after the last,
+//! no buffer of the driver's left.
 //! Returns 0, or the number of the first failing check; null where there
 //! is no edu device.
 
@@ -35,6 +39,9 @@ const helpers = @import("helpers.zig");
 const DRIVER = "/test/drmdrv";
 const USER = "/test/drmuse";
 const KILLED: u64 = 128 + 9;
+/// What `faultedBy` gives for a program killed for its fault on a page
+/// no longer there (`SIGBUS`).
+const SIGBUSED: u64 = 1000 + 7;
 
 var slot: *pcidev.Slot = undefined;
 var path_buf: [32]u8 = undefined;
@@ -104,6 +111,30 @@ fn limited(minor: []const u8) ?u32 {
     return null;
 }
 
+/// The call `drmuse bar` makes that the driver never answers, after the
+/// one that gives its buffer: out.
+fn barHeld(h: Held) bool {
+    return @atomicLoad(u64, &h.n.stats.calls, .monotonic) >= h.calls + 2 and pcnode.outstanding(h.n) == 1;
+}
+
+/// How `p` ended: its exit status, or 1000 and the signal it was killed
+/// with for a fault of its program.
+fn faultedBy(p: *process.Process) u64 {
+    process.retain(p);
+    defer process.release(p);
+    const code = helpers.waitUntilGone(p);
+    const sig = p.term_signal.load(.acquire);
+    return if (code == 255 and sig != 0) 1000 + @as(u64, sig) else code;
+}
+
+fn zappedPast(a: struct { *served.Dev, u64 }) bool {
+    return served.statsOf(a[0])[0].zapped > a[1];
+}
+
+fn noZaps(_: void) bool {
+    return slot.zaps.load(.seq_cst) == 0;
+}
+
 fn noBuffers(d: *served.Dev) bool {
     return served.statsOf(d)[1] == 0;
 }
@@ -164,6 +195,24 @@ fn steps() u32 {
         return 27;
     }
 
+    // A buffer in the device's BAR, mapped by a program, then freed by
+    // the driver: the program's next touch of it faults.
+    const zapped_before = served.statsOf(d)[0].zapped;
+    const freed = faultedBy(process.spawnPath(USER, .{ .argv = &.{ USER, "barfree", minor } }) catch return 60);
+    if (freed != SIGBUSED) {
+        kernel_root.print("  /test/drmuse barfree ended with {d}\n", .{freed});
+        _ = kill(p);
+        return 61;
+    }
+    if (served.statsOf(d)[0].zapped != zapped_before + 1 or served.statsOf(d)[0].bar_buffers < 2) {
+        _ = kill(p);
+        return 62;
+    }
+    if (!waitFor(5_000, noBuffers, d) or drm.counts().gems != gems_before or drm.accountsLive() != 0) {
+        _ = kill(p);
+        return 63;
+    }
+
     // A call the driver never answers: ended by its kill; the buffer the
     // program made stays its own; the node opened again waits for the
     // next driver.
@@ -187,6 +236,32 @@ fn steps() u32 {
         return 36;
     }
     if (slot.drm_node != n or n.drm != d or n.generation < 2) return 37;
+
+    // A buffer in the BAR mapped by a program while the driver is killed:
+    // the mapping taken back before the device is claimed again, so the
+    // next driver has the BAR; the program's touch after faults.
+    const zapped = served.statsOf(d)[0].zapped;
+    const bar_calls = @atomicLoad(u64, &n.stats.calls, .monotonic);
+    const holder = process.spawnPath(USER, .{ .argv = &.{ USER, "bar", minor } }) catch return 70;
+    if (!waitFor(10_000, barHeld, Held{ .n = n, .calls = bar_calls })) {
+        _ = kill(holder);
+        _ = kill(p);
+        return 71;
+    }
+    if (kill(p) != KILLED) return 72;
+    if (!waitFor(5_000, zappedPast, .{ d, zapped })) return 73;
+    if (!waitFor(5_000, noZaps, {})) return 74;
+    p = start() orelse return 75;
+    const touched = faultedBy(holder);
+    if (touched != SIGBUSED) {
+        kernel_root.print("  /test/drmuse bar ended with {d}\n", .{touched});
+        _ = kill(p);
+        return 76;
+    }
+    if (!waitFor(10_000, drmServed, {}) or n.generation < 3) {
+        _ = kill(p);
+        return 77;
+    }
 
     // The last driver killed: the device given back, no buffer of it left
     // and none of the programs'.

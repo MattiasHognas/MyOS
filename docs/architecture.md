@@ -744,6 +744,13 @@ as a dumb buffer does, and its memory stays its holders' when the
 driver ends. A buffer is charged to the program the driver first gives
 it to, against its profile's `limit gpu`
 ([decisions](decisions.md#a-gpus-driver-process-serves-a-drm-render-node-drms-core-stays-the-kernels)).
+A buffer may also be pages of one of the device's memory BARs (a
+GPU's VRAM, `DRM_BUFFER_BAR`, `src/kernel/drm/bar_mem.zig`), which
+programs map as device memory; when the driver frees it or ends, the
+kernel takes back every program's mapping of it, so a touch after is
+`SIGBUS`, and the device is not claimed again before that is done.
+The window of bus addresses is as large as the device's DMA reach lets
+it be, up to half of the machine's memory.
 The last handle on one gone, the driver is told in the ring of
 releases and frees it. The driver's events (`DRM_EVENT`) go into
 an open file's queue of DRM events, which `read` and `poll` take. DRM's

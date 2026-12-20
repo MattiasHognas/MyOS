@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-55, DESK-18)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-60, DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3327,7 +3327,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-59
+Next free id: DESK-61
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3390,21 +3390,20 @@ them, and a graphical terminal runs.
     on QEMU's `edu` device gets a submit whose in-fence is signalled
     a second later; the caller's call returns at once, and the
     driver's device work starts only after the fence.
-- [ ] **DESK-55 Buffers in a GPU's own memory on a node a process
-  serves**: a buffer a driver process makes (`DRM_BUFFER_NEW`) is the
-  kernel's memory; a GPU's VRAM, seen through a BAR, cannot be one.
-  Mapping a buffer there into a program needs its mappings taken back
-  when the driver ends or moves it (Linux's `drm_vma_node_unmap`), so
-  the program faults rather than reaching what the BAR holds next.
-  NVK on a discrete card places most buffers in VRAM, so DESK-18 needs
-  it.
-  With it, the bus-address window a node's buffers are mapped in sized
-  for a real GPU (16 MiB now, enough for the test driver), and the
-  per-buffer and total limits with it.
+- [ ] **DESK-60 A buffer in a GPU's own memory shared as a `dma-buf`**:
+  a buffer a driver process makes in its device's BAR
+  (`DRM_BUFFER_BAR`) is refused by `PRIME_HANDLE_TO_FD` (`EINVAL`), as
+  its GEM object's memory only stands for it (`drm/served.zig`,
+  `drm/bar_mem.zig`). A compositor on NVK imports its clients' buffers,
+  which NVK places in VRAM, so DESK-18 needs it. Exported as a
+  `dma-buf` that maps the BAR's pages and is taken back with the
+  buffer's other mappings, and imported on the same node as the same
+  buffer (Linux's drivers move such a buffer to system memory to share
+  it with another device; within one, they hand it on as it is).
   - *Needs* nothing. *Done when*: a test driver on QEMU's `edu` device
-    gives a buffer in its BAR; a program maps and writes it, and after
-    the driver is killed its next access faults and the BAR is the
-    next driver's.
+    gives a buffer in its BAR; a program exports it, another imports and
+    maps it and sees the device's answers through it, and after the
+    driver is killed both mappings fault.
 - [ ] **DESK-18 NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
@@ -3420,7 +3419,7 @@ them, and a graphical terminal runs.
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
-  - *Needs* DESK-55, HW-2. *Done when*: on that machine the
+  - *Needs* DESK-60, HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
 

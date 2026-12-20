@@ -431,7 +431,9 @@ Every other number returns `ENOSYS`.
   only for a device no driver in the kernel took, that is no bridge or
   display, and that an IOMMU covers (`ENXIO` for any other number).
   Opening needs `CAP_SYS_RAWIO` (`EPERM`) and claims the device for the
-  open file (`EBUSY` while one has it). `mmap` (shared only, never
+  open file (`EBUSY` while one has it, and while programs' mappings of
+  buffers in its BARs a DRM node's driver that ended gave them are
+  taken back). `mmap` (shared only, never
   executable) at `barOffset(i)` maps BAR `i`, uncached (`EPERM` over
   the MSI-X table's pages; `mremap` of it is `EINVAL`, making it
   writable again with `mprotect` `EACCES`; a child of `fork` does not
@@ -491,16 +493,24 @@ Every other number returns `ENOSYS`.
   one has a tag of no request out, or the counter cannot be); for a
   driver that serves a DRM render node (`drm/served.zig`): `DRM_ATTACH`
   (its name as a node's, its description and date printable, its
-  version, as `DRM_IOCTL_VERSION` gives them, `EINVAL` otherwise; the
+  version, as `DRM_IOCTL_VERSION` gives them, and the bits of bus
+  address the device's DMA reaches, 25 to 64, `EINVAL` otherwise; the
   node made at the first, the shared memory made as `NODE_ATTACH`'s,
-  the node's minor out; `EBUSY` when the node or the claim has a
-  driver), `DRM_BUFFER_NEW` (a buffer of up to 16 MiB of the kernel's
-  memory, all of it made, mapped in the device's domain at a bus
-  address from 16 MiB on and by the driver at its `mmap` offset, under
-  the driver's id; `EINVAL` for a size or id that cannot be, `EEXIST`
-  for an id it has, `ENOMEM` past 1024 buffers or 16 MiB in all),
+  the node's minor and the size of its window of bus addresses out:
+  from 16 MiB, 16 MiB below a 32-bit reach, else half of the machine's
+  memory below 2^39; `EBUSY` when the node or the claim has a
+  driver), `DRM_BUFFER_NEW` (a buffer of up to the window's size of the
+  kernel's memory, all of it made, mapped in the device's domain at a
+  bus address of the window and by the driver at its `mmap` offset,
+  under the driver's id; `EINVAL` for a size or id that cannot be,
+  `EEXIST` for an id it has, `ENOMEM` past 1024 buffers or the window),
+  `DRM_BUFFER_BAR` (a buffer of whole pages of one of the device's
+  memory BARs, under the driver's id; `EINVAL` for pages outside a
+  memory BAR, of its MSI-X table, or an id that cannot be, `EEXIST`
+  for an id it has, `ENOMEM` past 1024 buffers),
   `DRM_BUFFER_FREE` (the buffer's bus addresses unmapped, its memory
-  left to whoever holds it; `ENOENT` for none) and `DRM_EVENT` (a DRM
+  left to whoever holds it; for one in a BAR, every program's mapping
+  of it taken back before it returns; `ENOENT` for none) and `DRM_EVENT` (a DRM
   event of up to 32 bytes, of a type from `0x80000000` on, put in an
   open file's queue; `EINVAL` for one that is none, `ENOENT` for no
   such file of the driver's, `ENOMEM` when its queue is full),
@@ -563,9 +573,15 @@ Every other number returns `ENOSYS`.
   the kernel writes into the argument. A buffer given the first time is
   charged to the caller, as a dumb buffer is to its maker: past half of
   the machine's memory or the profile's `limit gpu` the call is
-  `ENOMEM`, and the driver told the buffer is gone. `mmap` of a buffer by that offset,
+  `ENOMEM`, and the driver told the buffer is gone. An answer
+  one of whose buffers cannot be given gives none: the handles its
+  earlier gives made are taken back. `mmap` of a buffer by that offset,
   shared, as a dumb buffer's; its memory stays the mapping's and its
-  `dma-buf`s' after the last handle and after the driver. `read` and
+  `dma-buf`s' after the last handle and after the driver. A buffer in
+  the device's BAR maps its pages, write-combining; when the driver
+  frees it or ends, every mapping of it is taken back, a touch after is
+  `SIGBUS` and a new `mmap` `ENODEV`; `PRIME_HANDLE_TO_FD` of it is
+  `EINVAL`. `read` and
   `poll`: the driver's events, as DRM's. Every request of a file
   opened under a driver that has ended is `ENODEV`.
 - **The display, through DRM** (`/dev/dri/card0`, 226:0, mode 0600;

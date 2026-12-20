@@ -601,6 +601,9 @@ pub const Buffers = struct {
     /// `OutOfMemory` for no memory or past the caller's limit (the call
     /// ends with `ENOMEM`).
     give: *const fn (ctx: *anyopaque, id: u64) GiveError!Given,
+    /// A handle `give` made (`Given.fresh`) taken back: a later give of
+    /// the same answer failed, and the call gives the caller none.
+    take_back: *const fn (ctx: *anyopaque, handle: u32) void,
     /// The points of the caller's sync objects an answer `NODE_RETRY`
     /// named, waited for: each one's status in `status`; `EINTR` for a
     /// signal, which ends the call.
@@ -610,7 +613,9 @@ pub const Buffers = struct {
     signal: *const fn (ctx: *anyopaque, signals: []const uapi.NodeSignal) ?E,
 };
 
-pub const Given = struct { handle: u32, offset: u64 };
+/// What `Buffers.give` gave: the handle, whether it made it now, and the
+/// offset.
+pub const Given = struct { handle: u32, offset: u64, fresh: bool = false };
 pub const GiveError = error{ NoBuffer, OutOfMemory };
 
 /// `ioctl`, and for a DRM node the handles its answers name and the
@@ -781,7 +786,8 @@ fn readOnce(comptime T: type, p: *const T) T {
 /// argument where it says. Null, or what the call returns: `EIO` for an
 /// answer that cannot be (too many, a place outside the argument, a
 /// buffer the driver has not), `ENOMEM` for a buffer the caller may not
-/// hold (`Buffers.give`).
+/// hold (`Buffers.give`). A failed answer gives the caller no handle:
+/// those its earlier gives made are taken back.
 fn giveAll(n: *Node, t: *const Taken, b: *const Buffers, size: u32, dir: u32) ?u64 {
     const q = t.req();
     const n_gives = @atomicLoad(u32, &q.n_gives, .monotonic);
@@ -795,11 +801,20 @@ fn giveAll(n: *Node, t: *const Taken, b: *const Buffers, size: u32, dir: u32) ?u
         };
         if (!uapi.drmGiveAt(g.handle_at, 4, size, dir) or !uapi.drmGiveAt(g.offset_at, 8, size, dir)) return bad(n);
     }
+    var made: [uapi.NODE_GIVES]u32 = undefined;
+    var n_made: usize = 0;
     for (gives[0..n_gives]) |g| {
-        const given = b.give(b.ctx, g.id) catch |e| return switch (e) {
-            error.NoBuffer => bad(n),
-            error.OutOfMemory => err(.NOMEM),
+        const given = b.give(b.ctx, g.id) catch |e| {
+            for (made[0..n_made]) |h| b.take_back(b.ctx, h);
+            return switch (e) {
+                error.NoBuffer => bad(n),
+                error.OutOfMemory => err(.NOMEM),
+            };
         };
+        if (given.fresh) {
+            made[n_made] = given.handle;
+            n_made += 1;
+        }
         if (g.handle_at != uapi.NODE_NOWHERE) t.put(g.handle_at, std.mem.asBytes(&given.handle));
         if (g.offset_at != uapi.NODE_NOWHERE) t.put(g.offset_at, std.mem.asBytes(&given.offset));
     }

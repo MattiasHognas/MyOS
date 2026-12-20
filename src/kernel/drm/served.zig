@@ -41,6 +41,15 @@
 //! driver is told when the last handle on one of its buffers is gone
 //! (`pcnode.bufferGone`, from `drm.putGem`).
 //!
+//! **Buffers in a BAR.** A driver's buffer may instead be pages of its
+//! device's memory BAR (`bufferBar`, `bar_mem.zig`): its GEM object maps
+//! them, and the kernel takes every program's mapping of them back when
+//! the driver frees the buffer (at once) or ends (on a thread of the
+//! kernel's, `zapGone`, the device unclaimed until then: `Slot.zaps`).
+//!
+//! **The window** of bus addresses is as large as the device's DMA reach
+//! lets it be (`uapi.drmWindow`), up to half of the machine's memory.
+//!
 //! **Events** a driver sends (`event`) go into the open file's queue of
 //! DRM events, which `read` and `poll` take as any DRM file's.
 //!
@@ -67,6 +76,8 @@ const uevent = @import("../uevent.zig");
 const devtmpfs = @import("../fs/devtmpfs.zig");
 const sync_file = @import("../sync_file.zig");
 const syncobj = @import("syncobj.zig");
+const bar_mem = @import("bar_mem.zig");
+const pmm = @import("../pmm.zig");
 
 const log = std.log.scoped(.drm);
 
@@ -79,11 +90,13 @@ pub const MAX_DEVS = 8;
 /// The first render node's minor.
 pub const FIRST_MINOR = uapi.DRM_MINOR_BASE;
 
-const WINDOW_PAGES: u64 = uapi.DRM_WINDOW_SIZE / 4096;
-
 /// A buffer of the driver's, in its table: its id (0: a free entry), its
-/// memory, its bus address and pages.
-const Buf = struct { id: u64 = 0, mem: ?*memfd.Object = null, iova: u64 = 0, pages: u64 = 0 };
+/// memory, its bus address and pages. One in the device's own memory
+/// (`bar`) has no bus address of the window: its memory stands for it (a
+/// GEM object and its handles go by it) and is never mapped. An entry
+/// with no id and a buffer of a BAR is one whose mappings are being
+/// taken back after the driver's end (`zapGone`).
+const Buf = struct { id: u64 = 0, mem: ?*memfd.Object = null, iova: u64 = 0, pages: u64 = 0, bar: ?*bar_mem.BarMem = null };
 
 /// A fence the kernel made for the driver: its id (0: a free entry) and the
 /// fence, held by the table until the driver signals it or ends.
@@ -101,6 +114,10 @@ pub const Stats = struct {
     fences: u64 = 0,
     signalled: u64 = 0,
     orphaned: u64 = 0,
+    /// Buffers made in a BAR, and those whose programs' mappings were
+    /// taken back.
+    bar_buffers: u64 = 0,
+    zapped: u64 = 0,
 };
 
 /// A DRM node's device.
@@ -125,6 +142,9 @@ pub const Dev = struct {
     n_bufs: u32 = 0,
     window: iommu.Window = undefined,
     window_on: bool = false,
+    window_size: u64 = 0,
+    /// Its buffers in a BAR, of a driver that ended, wait for `zapGone`.
+    zap_pending: std.atomic.Value(bool) = .init(false),
     /// Under the slot's lock: the fences made for the driver it has not
     /// signalled, and how many.
     fences: []DriverFence,
@@ -243,6 +263,8 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
     var req: uapi.DrmAttach = undefined;
     uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
     const texts = uapi.drmTexts(&req) orelse return err(.INVAL);
+    if (req.pad != 0) return err(.INVAL);
+    const span = uapi.drmWindow(req.dma_bits, @as(u64, pmm.totalPages()) * pmm.PAGE_SIZE) orelse return err(.INVAL);
     const s = claim.slot;
     const index = pcidev.indexOf(s);
     if (index >= MAX_DEVS) return err(.NODEV);
@@ -251,7 +273,7 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
     var fresh: ?*Dev = null;
     if (devAt(index) == null) fresh = makeDev(s, index) orelse return err(.NOMEM);
     var window: iommu.Window = undefined;
-    window.init(&claim.domain, uapi.DRM_WINDOW_BASE, WINDOW_PAGES) catch {
+    window.init(&claim.domain, span.base, span.size / 4096) catch {
         if (fresh) |d| freeDev(d);
         return err(.NOMEM);
     };
@@ -279,6 +301,7 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
         d.version = .{ req.major, req.minor, req.patchlevel };
         d.window = window;
         d.window_on = true;
+        d.window_size = span.size;
         break :blk d;
     };
     if (!made) if (fresh) |one| freeDev(one);
@@ -293,6 +316,7 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
     req.size = uapi.NODE_SIZE;
     req.offset = uapi.NODE_OFFSET;
     req.node_minor = minor;
+    req.window = span.size;
     uaccess.copyToUser(arg, std.mem.asBytes(&req)) catch return err(.FAULT);
     return 0;
 }
@@ -325,18 +349,64 @@ pub fn detach(d: *Dev) void {
             sync_file.release(one);
         }
     }
+    var in_bars = false;
     for (d.bufs) |*b| {
         const mem = blk: {
             const held = s.lock.acquire();
             defer s.lock.release(held);
             const m = b.mem;
-            if (m != null) d.n_bufs -= 1;
+            if (m == null) break :blk null;
+            d.n_bufs -= 1;
+            if (b.bar) |bar| {
+                // Its programs' mappings taken back by `zapGone`, which
+                // frees it then.
+                bar_mem.revoke(bar);
+                b.id = 0;
+                in_bars = true;
+                break :blk null;
+            }
             b.* = .{};
             break :blk m;
         };
         if (mem) |m| memfd.release(m);
     }
     d.window.deinit();
+    if (!in_bars) return;
+    // (Here a mapping's last hold may be going, under its process's
+    // address-space lock: the mappings are taken back on a thread of the
+    // kernel's, and the device is not claimed again until then.)
+    _ = s.zaps.fetchAdd(1, .seq_cst);
+    d.zap_pending.store(true, .seq_cst);
+    _ = thread.spawn(zapGone, null) catch {
+        log.err("/dev/dri/{s}: no thread to take its buffers' mappings back: its device stays unclaimed", .{d.render_name.get()});
+    };
+}
+
+/// Each node whose driver ended with buffers in a BAR: every program's
+/// mapping of them taken back (`bar_mem.zap`), then the buffers freed,
+/// and the device free to be claimed again.
+fn zapGone() void {
+    for (0..MAX_DEVS) |i| {
+        const d = devAt(i) orelse continue;
+        if (!d.zap_pending.swap(false, .seq_cst)) continue;
+        const s = d.node.slot;
+        for (d.bufs) |*b| {
+            const one = blk: {
+                const held = s.lock.acquire();
+                defer s.lock.release(held);
+                if (b.id != 0 or b.bar == null) break :blk null;
+                const one = b.*;
+                b.* = .{};
+                break :blk one;
+            };
+            const gone = one orelse continue;
+            bar_mem.zap(gone.bar.?);
+            bar_mem.put(gone.bar.?);
+            memfd.release(gone.mem.?);
+            _ = @atomicRmw(u64, &d.stats.zapped, .Add, 1, .monotonic);
+        }
+        _ = s.zaps.fetchSub(1, .seq_cst);
+    }
 }
 
 /// `DRM_BUFFER_NEW`: a buffer of `size` bytes named `id`, its memory made
@@ -346,8 +416,8 @@ pub fn detach(d: *Dev) void {
 pub fn bufferNew(claim: *pcidev.Claim, arg: u64) u64 {
     var req: uapi.DrmBuffer = undefined;
     uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
-    if (!uapi.drmBufferValid(req.size, req.id)) return err(.INVAL);
     const d = devOf(claim) orelse return err(.INVAL);
+    if (!uapi.drmBufferValid(req.size, req.id, @atomicLoad(u64, &d.window_size, .monotonic))) return err(.INVAL);
     const s = claim.slot;
     const len = std.mem.alignForward(u64, req.size, 4096);
     const count = len / 4096;
@@ -378,7 +448,7 @@ pub fn bufferNew(claim: *pcidev.Claim, arg: u64) u64 {
         var free: ?*Buf = null;
         for (d.bufs) |*b| {
             if (b.id == req.id) break :blk .EXIST;
-            if (b.id == 0 and free == null) free = b;
+            if (b.id == 0 and b.mem == null and free == null) free = b;
         }
         const b = free orelse break :blk .NOMEM;
         b.* = .{ .id = req.id, .mem = mem, .iova = iova, .pages = count };
@@ -397,8 +467,57 @@ pub fn bufferNew(claim: *pcidev.Claim, arg: u64) u64 {
     return 0;
 }
 
+/// `DRM_BUFFER_BAR`: a buffer of the device's own memory, `size` bytes at
+/// `at` of its BAR `bar`, named `id` (`bar_mem.zig`). `EINVAL` for one
+/// that cannot be (`uapi.drmBarValid`; a BAR of I/O ports, none, or the
+/// pages of its MSI-X table, which are the kernel's), `EEXIST` for an id
+/// the driver has, `ENOMEM` past `uapi.DRM_BUFFERS`.
+pub fn bufferBar(claim: *pcidev.Claim, arg: u64) u64 {
+    var req: uapi.DrmBarBuffer = undefined;
+    uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
+    const d = devOf(claim) orelse return err(.INVAL);
+    if (req.bar >= 6) return err(.INVAL);
+    const bar = claim.bars[req.bar];
+    if (bar.io or !uapi.drmBarValid(&req, bar.size)) return err(.INVAL);
+    if (pcidev.msixTableIn(claim.slot.dev, @intCast(req.bar), req.at, req.size)) return err(.INVAL);
+    var path: [32]u8 = undefined;
+    const name = std.fmt.bufPrint(&path, "/dev/dri/{s}", .{d.render_name.get()}) catch unreachable;
+    // Its memory stands for it (no page of it is made: it is never
+    // mapped).
+    const mem = memfd.createAnonymous(req.size) catch return err(.NOMEM);
+    const m = bar_mem.create(bar.phys + req.at, req.size, name) catch {
+        memfd.release(mem);
+        return err(.NOMEM);
+    };
+    const s = claim.slot;
+    const failed: ?E = blk: {
+        const held = s.lock.acquire();
+        defer s.lock.release(held);
+        if (!isDriver(d, claim) or !d.window_on) break :blk .INVAL;
+        var free: ?*Buf = null;
+        for (d.bufs) |*b| {
+            if (b.id == req.id) break :blk .EXIST;
+            if (b.id == 0 and b.mem == null and free == null) free = b;
+        }
+        const b = free orelse break :blk .NOMEM;
+        b.* = .{ .id = req.id, .mem = mem, .pages = req.size / 4096, .bar = m };
+        d.n_bufs += 1;
+        d.stats.buffers += 1;
+        d.stats.bar_buffers += 1;
+        break :blk null;
+    };
+    if (failed) |e| {
+        bar_mem.put(m);
+        memfd.release(mem);
+        return err(e);
+    }
+    return 0;
+}
+
 /// `DRM_BUFFER_FREE`: the driver's buffer `id` gone from its table, its
-/// bus addresses unmapped; its memory stays its holders'. `ENOENT` for
+/// bus addresses unmapped; its memory stays its holders'. One in a BAR
+/// has every program's mapping of it taken back first (`bar_mem.zap`):
+/// once this returns, its pages are the driver's again. `ENOENT` for
 /// none.
 pub fn bufferFree(claim: *pcidev.Claim, arg: u64) u64 {
     var id: u64 = 0;
@@ -420,7 +539,12 @@ pub fn bufferFree(claim: *pcidev.Claim, arg: u64) u64 {
         }
         return err(.NOENT);
     };
-    d.window.unmap(&.{.{ .iova = b.iova, .pages = b.pages }});
+    if (b.bar) |m| {
+        bar_mem.revoke(m);
+        bar_mem.zap(m);
+        bar_mem.put(m);
+        _ = @atomicRmw(u64, &d.stats.zapped, .Add, 1, .monotonic);
+    } else d.window.unmap(&.{.{ .iova = b.iova, .pages = b.pages }});
     memfd.release(b.mem.?);
     return 0;
 }
@@ -435,6 +559,7 @@ pub fn bufferOf(claim: *pcidev.Claim, iova: u64, length: u64) ?struct { *memfd.O
     if (!isDriver(d, claim)) return null;
     for (d.bufs) |b| {
         const m = b.mem orelse continue;
+        if (b.bar != null) continue; // (the driver maps its BAR itself)
         const size = b.pages * 4096;
         if (iova < b.iova or iova - b.iova >= size) continue;
         if (length > size - (iova - b.iova)) return null;
@@ -503,7 +628,7 @@ pub fn open(minor: u32, flags: u64, refused: *u64) OpenError!*drm.File {
 
 /// A request of the driver's range on `f`, forwarded (`pcnode.ioctlWith`).
 pub fn forward(f: *drm.File, pf: *pcnode.File, request: u64, arg: u64) u64 {
-    const buffers: pcnode.Buffers = .{ .ctx = f, .resolve = resolve, .give = give, .wait = waitSyncs, .signal = signalSyncs };
+    const buffers: pcnode.Buffers = .{ .ctx = f, .resolve = resolve, .give = give, .take_back = takeBack, .wait = waitSyncs, .signal = signalSyncs };
     return pcnode.ioctlWith(pf, request, arg, &buffers);
 }
 
@@ -541,18 +666,20 @@ fn give(ctx: *anyopaque, id: u64) pcnode.GiveError!pcnode.Given {
     const d = n.drm.?;
     drm.lock.lock();
     defer drm.lock.unlock();
-    const mem = blk: {
+    const mem, const bar = blk: {
         const held = n.slot.lock.acquire();
         defer n.slot.lock.release(held);
         if (n.claim == null or n.generation != pf.generation or id == 0) return error.NoBuffer;
         for (d.bufs) |b| {
             if (b.id != id) continue;
             memfd.retain(b.mem.?);
-            break :blk b.mem.?;
+            if (b.bar) |m| bar_mem.retain(m);
+            break :blk .{ b.mem.?, b.bar };
         }
         return error.NoBuffer;
     };
     defer memfd.release(mem);
+    defer if (bar) |m| bar_mem.put(m);
     // Its GEM object: the one there is (a `dma-buf` of it imported again
     // makes none, and it is charged to whom it was given first), or one
     // made now.
@@ -563,7 +690,8 @@ fn give(ctx: *anyopaque, id: u64) pcnode.GiveError!pcnode.Given {
         const size = memfd.sizeOf(mem);
         const g = heap.allocator.create(drm.Gem) catch return error.OutOfMemory;
         memfd.retain(mem);
-        g.* = .{ .mem = mem, .size = size, .offset = drm.next_offset, .node = n, .driver_id = id, .generation = pf.generation };
+        g.* = .{ .mem = mem, .size = size, .offset = drm.next_offset, .node = n, .driver_id = id, .generation = pf.generation, .bar = bar };
+        if (bar) |m| bar_mem.retain(m);
         if (drm.chargeGem(g) != null) {
             drm.putGem(g);
             return error.OutOfMemory;
@@ -582,17 +710,30 @@ fn give(ctx: *anyopaque, id: u64) pcnode.GiveError!pcnode.Given {
         g.driver_id = id;
         g.generation = pf.generation;
     }
+    var fresh = false;
     const handle = for (f.handles.items) |h| {
         if (h.gem == g) break h.id;
-    } else drm.addHandle(f, g) catch {
-        if (made) {
-            g.refs = 1;
-            drm.putGem(g);
-        }
-        return error.OutOfMemory;
+    } else fresh: {
+        fresh = true;
+        break :fresh drm.addHandle(f, g) catch {
+            if (made) {
+                g.refs = 1;
+                drm.putGem(g);
+            }
+            return error.OutOfMemory;
+        };
     };
     _ = @atomicRmw(u64, &d.stats.given, .Add, 1, .monotonic);
-    return .{ .handle = handle, .offset = g.offset };
+    return .{ .handle = handle, .offset = g.offset, .fresh = fresh };
+}
+
+/// For a forwarded request's failed answer: a handle `give` made taken
+/// back, as `GEM_CLOSE` would.
+fn takeBack(ctx: *anyopaque, handle: u32) void {
+    const f: *drm.File = @ptrCast(@alignCast(ctx));
+    drm.lock.lock();
+    defer drm.lock.unlock();
+    _ = drm.deleteHandle(f, handle);
 }
 
 /// For a forwarded request's answer `NODE_RETRY`: the points of the

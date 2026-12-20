@@ -32,7 +32,17 @@
 //!   a profile of `limit gpu 1M`: a 2 MiB buffer the driver makes for it
 //!   refused (`ENOMEM`), the driver told it is gone and freeing it; a
 //!   256 KiB one given, mapped and written; another 1 MiB past what it
-//!   holds refused, and 768 KiB given once the first is closed.
+//!   holds refused, and 768 KiB given once the first is closed. Before
+//!   them, two buffers asked for in one call, the second past the limit:
+//!   neither given, the first's handle taken back.
+//! - `barfree <minor>`: a buffer in the device's BAR (its registers)
+//!   mapped, the device's answers read through it, its `dma-buf`
+//!   refused; freed by the driver: its handle maps it no more and a
+//!   touch of the mapping ends the program with `SIGBUS`.
+//! - `bar <minor>`: the same buffer mapped while the driver is killed: a
+//!   call it never answers ended with `ENODEV`, the node opened again
+//!   (of the next driver, which has the device only once the mapping is
+//!   taken back), then a touch of the mapping ends it with `SIGBUS`.
 //! - `syncfile <minor> <fd>`: the sync file `fd` (a point of a timeline
 //!   the first program exported) waited for with `poll`, signalled.
 //!   which waits for the next driver, and used.
@@ -157,6 +167,8 @@ pub fn main() noreturn {
     const minor: u32 = @intCast(number(args[2]));
     if (std.mem.eql(u8, mode, "pending")) pending(minor);
     if (std.mem.eql(u8, mode, "limited")) limited(minor);
+    if (std.mem.eql(u8, mode, "bar")) bar(minor);
+    if (std.mem.eql(u8, mode, "barfree")) barFree(minor);
     if (std.mem.eql(u8, mode, "exec-limited")) {
         // Run again by `execve`, where a profile is applied.
         const list = [_:null]?[*:0]const u8{ args[0], "limited", args[2] };
@@ -522,6 +534,19 @@ fn limited(minor: u32) noreturn {
     expect(!lib.isError(fd), 1);
     var s0: drv.Stats = .{};
     expect(ioctl(fd, drv.STATS, &s0) == 0, 2);
+    // Two buffers in one answer, the second past it: neither given, the
+    // first's handle taken back, the driver told both are gone; then all
+    // of the limit is there for one buffer.
+    var pair: drv.GemPair = .{ .size = .{ 256 << 10, 2 << 20 } };
+    expect(isErr(ioctl(fd, drv.GEM_PAIR, &pair), ENOMEM), 15);
+    var sp: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &sp) == 0, 16);
+    expect(sp.buffers == s0.buffers + 2 and sp.gone == s0.gone + 2 and sp.freed == s0.freed + 2, 17);
+    var whole: drv.GemNew = .{ .size = 1 << 20, .fill = drv.NO_FILL };
+    expect(ioctl(fd, drv.GEM_NEW, &whole) == 0, 18);
+    var wc: uapi.GemClose = .{ .handle = whole.handle };
+    expect(ioctl(fd, R.GEM_CLOSE, &wc) == 0, 19);
+    expect(ioctl(fd, drv.STATS, &s0) == 0, 2);
     // 2 MiB: past it, refused; the driver's buffer gone with it.
     var big: drv.GemNew = .{ .size = 2 << 20, .fill = drv.NO_FILL };
     expect(isErr(ioctl(fd, drv.GEM_NEW, &big), ENOMEM), 3);
@@ -548,4 +573,70 @@ fn limited(minor: u32) noreturn {
     expect(ioctl(fd, drv.GEM_NEW, &back) == 0, 13);
     expect(lib.close(fd) == 0, 14);
     lib.exit(0);
+}
+
+/// The edu device's registers, as a buffer in its BAR gives them: its
+/// identification, and a word it gives back inverted.
+const EDU_IDENT: u32 = 0x010000ED;
+const R_LIVENESS = 4;
+
+/// A buffer the driver makes in its device's BAR, mapped: written, and
+/// what the device answers read back. Its handle and mapping.
+fn barBuffer(fd: u64) struct { handle: u32, id: u64, at: u64, offset: u64 } {
+    var g: drv.GemBar = .{ .at = 0, .size = 4096 };
+    expect(ioctl(fd, drv.GEM_BAR, &g) == 0, 220);
+    expect(g.handle != 0 and g.id != 0, 221);
+    const at = mapShared(fd, 4096, g.offset);
+    expect(!lib.isError(at), 222);
+    const regs: [*]volatile u32 = @ptrFromInt(at);
+    expect(regs[0] == EDU_IDENT, 223);
+    regs[R_LIVENESS / 4] = 0x1234_5678;
+    asm volatile ("mfence" ::: .{ .memory = true });
+    expect(regs[R_LIVENESS / 4] == ~@as(u32, 0x1234_5678), 224);
+    // In the device's own memory: no `dma-buf` of it.
+    var ph: uapi.PrimeHandle = .{ .handle = g.handle, .flags = uapi.PRIME_FLAG.RDWR };
+    expect(isErr(ioctl(fd, R.PRIME_HANDLE_TO_FD, &ph), EINVAL), 225);
+    return .{ .handle = g.handle, .id = g.id, .at = at, .offset = g.offset };
+}
+
+/// A touch of the buffer's mapping that must fault (`SIGBUS`): the
+/// program ends here, or with `check` if it does not.
+fn touchGone(at: u64, check: u64) noreturn {
+    const regs: [*]volatile u32 = @ptrFromInt(at);
+    regs[R_LIVENESS / 4] = 0x5555_aaaa;
+    _ = regs[0];
+    lib.exit(check);
+}
+
+/// `bar <minor>`: a buffer in the device's BAR, mapped and used; a call
+/// the driver never answers, ended with `ENODEV` when it is killed; the
+/// node opened again, which waits for the next driver (the device is not
+/// claimed again before the mapping is taken back); then a touch of the
+/// mapping, which must end the program with `SIGBUS`.
+fn bar(minor: u32) noreturn {
+    const fd = openNode(minor);
+    expect(!lib.isError(fd), 230);
+    const b = barBuffer(fd);
+    expect(isErr(lib.syscall(Sys.ioctl, fd, drv.HOLD, 0), ENODEV), 231);
+    const again = openNode(minor);
+    expect(!lib.isError(again), 232);
+    // Its handle maps it no more.
+    expect(isErr(mapShared(fd, 4096, b.offset), ENODEV), 233);
+    touchGone(b.at, 234);
+}
+
+/// `barfree <minor>`: a buffer in the device's BAR, mapped and used, then
+/// freed by the driver (asked with `BAR_FREE`): a touch of the mapping
+/// after must end the program with `SIGBUS`.
+fn barFree(minor: u32) noreturn {
+    const fd = openNode(minor);
+    expect(!lib.isError(fd), 240);
+    const b = barBuffer(fd);
+    var id = b.id;
+    expect(ioctl(fd, drv.BAR_FREE, &id) == 0, 241);
+    // Its handle stays the file's, and maps no more.
+    var info: drv.GemInfo = .{ .handle = b.handle };
+    expect(isErr(ioctl(fd, drv.GEM_INFO, &info), ENOENT), 242);
+    expect(isErr(mapShared(fd, 4096, b.offset), ENODEV), 244);
+    touchGone(b.at, 243);
 }
