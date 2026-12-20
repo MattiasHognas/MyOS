@@ -1393,15 +1393,16 @@ cost a frame no wake-up and no scan: a stream sent and answered each
 write one time, the kernel's thread looks at the streams once a
 `hangNs` while they come and go, and a DRM call reads a count of resets
 with no lock. `desktop_virgl` as above (test kernel, KVM, two CPUs, the
-host's GPU), seven runs each, the two kernels in turn (the first of
-each pair alternating in the last two), medians with the range. The
-host was busy with other work (load average 9 to 18) and the spread is
-larger than the difference:
+host's GPU, Mesa 26.1 in the guest), five runs each, the two kernels in
+turn with the first of each pair alternating, medians with the range.
+The host was busy with other work (load average 8 to 19) and the spread
+is larger than the difference; in the two quietest pairs (load 8 to
+11) the charged kernel scored the higher:
 
-| | glmark2 score | `build` fps | `texture` fps | vkcube, 600 frames |
-| --- | --- | --- | --- | --- |
-| Before | 2534 (2107 to 2657) | 2830 (2125 to 2919) | 2255 (1905 to 2397) | 218 ms (197 to 260) |
-| Charged and watched | 2306 (1567 to 2458) | 2569 (970 to 2938) | 1992 (1648 to 2206) | 240 ms (197 to 259) |
+| | glmark2 score | vkcube, 600 frames |
+| --- | --- | --- |
+| Before | 2643 (1712 to 2950) | 176 ms (151 to 256) |
+| Charged and watched | 1741 (1273 to 3037) | 165 ms (114 to 236) |
 
 The same kernel with the watch turned off (its thread never looking)
 ran no closer: 2407 (2059 to 2586) against 2621 (1622 to 2682) before,
