@@ -177,6 +177,10 @@ const Ap = struct {
     rejected_len: usize = 0,
     /// The transaction id of the AP's own SA Query request.
     query_id: [2]u8 = .{ 0x5a, 0x51 },
+    /// Sent and not answered yet.
+    query_out: bool = false,
+    /// When a held "b" is done though the query is still out (µs).
+    end_by: ?u64 = null,
     seq: u12 = 0,
     buf: [2400]u8 = undefined,
     buf2: [2400]u8 = undefined,
@@ -220,6 +224,7 @@ pub fn run(sock: u64, stop: u64, ready: u64, mode: Mode, ssid: []const u8, passp
     while (true) {
         const now = nowUs();
         if (leave_by) |end| if (ap.stage == .none or now >= end) return ap.counters;
+        if (ap.end_by) |end| if (!ap.query_out or now >= end) endUnderBip();
         if (now >= next_beacon) {
             beacon_seq +%= 1;
             const f = frame.buildBeacon(&buf, frame.Mgmt.beacon, frame.broadcast, BSSID, beacon_seq, now, 100, CAPABILITY, ap.ies[0..ap.ies_len]) catch unreachable;
@@ -320,7 +325,10 @@ fn action(h: *const frame.Header, f: []const u8) void {
     if (q.action == frame.SaQuery.request) {
         ap.counters.sa_query_requests += 1;
         sendProtectedMgmt(frame.buildSaQuery(&ap.buf, frame.SaQuery.response, BSSID, ap.sta, BSSID, ap.nextSeq(), q.id) catch return);
-    } else if (std.mem.eql(u8, &q.id, &ap.query_id)) ap.counters.sa_query_answers += 1;
+    } else if (std.mem.eql(u8, &q.id, &ap.query_id)) {
+        ap.counters.sa_query_answers += 1;
+        ap.query_out = false;
+    }
 }
 
 /// A management frame to the station under the pairwise key.
@@ -351,15 +359,14 @@ fn control(word: u8) bool {
             send(frame.buildLeave(&ap.buf, frame.Mgmt.deauth, BSSID, ap.sta, BSSID, ap.nextSeq(), frame.Reason.class3_from_nonassoc) catch return true);
             ap.counters.forged_sent += 3;
             sendProtectedMgmt(frame.buildSaQuery(&ap.buf, frame.SaQuery.request, BSSID, ap.sta, BSSID, ap.nextSeq(), ap.query_id) catch return true);
+            ap.query_out = true;
             return true;
         },
+        // Held while the AP's own SA Query is out: the test asks for the
+        // end once it has its own answer, which may come before the
+        // station's answer to the AP is heard.
         'b' => {
-            var plain: [64]u8 = undefined;
-            const all = frame.buildLeave(&plain, frame.Mgmt.deauth, BSSID, frame.broadcast, BSSID, ap.nextSeq(), frame.Reason.deauth_leaving) catch return true;
-            ap.ipn += 1;
-            send(wifi.bip.protect(.cmac128, ap.igtk.bytes(), ap.igtk.id, ap.ipn, all, &ap.buf) catch return true);
-            ap.counters.bip_sent += 1;
-            forget('b');
+            if (ap.query_out) ap.end_by = nowUs() + END_WAIT_US else endUnderBip();
             return true;
         },
         else => return false,
@@ -419,6 +426,20 @@ fn mgmt(h: *const frame.Header, f: []const u8) void {
 fn dropped() void {
     ap.counters.rx_dropped += 1;
 }
+
+/// The broadcast deauthentication under BIP that ends the connection.
+fn endUnderBip() void {
+    ap.end_by = null;
+    var plain: [64]u8 = undefined;
+    const all = frame.buildLeave(&plain, frame.Mgmt.deauth, BSSID, frame.broadcast, BSSID, ap.nextSeq(), frame.Reason.deauth_leaving) catch return;
+    ap.ipn += 1;
+    send(wifi.bip.protect(.cmac128, ap.igtk.bytes(), ap.igtk.id, ap.ipn, all, &ap.buf) catch return);
+    ap.counters.bip_sent += 1;
+    forget('b');
+}
+
+/// How long a held "b" waits for the answer to the AP's SA Query.
+const END_WAIT_US = 5 * 1_000_000;
 
 fn forget(why: u8) void {
     ap.counters.forgets += 1;
