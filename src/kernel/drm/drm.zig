@@ -188,7 +188,8 @@ pub const Gem = struct {
     /// `VIRTGPU_WAIT` waits for (Linux's reservation of the buffer).
     fence: ?*sync_file.Fence = null,
     /// The process it is charged to (`gpu_account.zig`), by its size:
-    /// the one that made it. Null for one made around a `dma-buf`.
+    /// the one that made it, or that a driver process first gave it to
+    /// (`served.zig`). Null for one made around a `dma-buf`.
     account: ?*gpu_account.Account = null,
     /// A buffer a driver that is a process made (`served.zig`): the DRM
     /// node it is of, the driver's id for it and the attach it was made
@@ -1233,7 +1234,7 @@ pub fn visibleLimit(v: *const Virgl) u64 {
 /// Buffer `g`, being made, charged to the caller by its size. `ENOMEM`
 /// past the caller's limit (as Linux's GEM gives for memory it cannot
 /// have), with nothing charged.
-fn chargeGem(g: *Gem) ?E {
+pub fn chargeGem(g: *Gem) ?E {
     g.account = accounts.charge(heap.allocator, callerPid(), .memory, g.size, memoryLimit()) catch return .NOMEM;
     return null;
 }

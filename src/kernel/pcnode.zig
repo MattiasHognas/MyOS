@@ -596,9 +596,11 @@ pub const Buffers = struct {
     /// 0 for none of this driver's.
     resolve: *const fn (ctx: *anyopaque, handle: u32) u64,
     /// The caller's handle on the buffer the driver names `id` (the one
-    /// it has, or a new one) and the offset its file maps it at; null if
-    /// the driver has no such buffer.
-    give: *const fn (ctx: *anyopaque, id: u64) ?Given,
+    /// it has, or a new one) and the offset its file maps it at.
+    /// `NoBuffer` if the driver has no such buffer (its answer is bad),
+    /// `OutOfMemory` for no memory or past the caller's limit (the call
+    /// ends with `ENOMEM`).
+    give: *const fn (ctx: *anyopaque, id: u64) GiveError!Given,
     /// The points of the caller's sync objects an answer `NODE_RETRY`
     /// named, waited for: each one's status in `status`; `EINTR` for a
     /// signal, which ends the call.
@@ -609,6 +611,7 @@ pub const Buffers = struct {
 };
 
 pub const Given = struct { handle: u32, offset: u64 };
+pub const GiveError = error{ NoBuffer, OutOfMemory };
 
 /// `ioctl`, and for a DRM node the handles its answers name and the
 /// buffers they give (`buffers`).
@@ -715,8 +718,7 @@ noinline fn retryNames(n: *Node, q: *uapi.NodeRequest, b: *const Buffers, handle
 /// call returns. Apart from `ioctlWith`, whose frame it would grow.
 noinline fn signalAndGive(n: *Node, t: *const Taken, q: *uapi.NodeRequest, b: *const Buffers, size: u32, dir: u32) ?u64 {
     if (signalAll(n, q, b)) |end| return end;
-    if (!giveAll(t, b, size, dir)) return bad(n);
-    return null;
+    return giveAll(n, t, b, size, dir);
 }
 
 /// The points an answer named to wait for, with their statuses.
@@ -776,12 +778,14 @@ fn readOnce(comptime T: type, p: *const T) T {
 
 /// The buffers a DRM node's last answer gives the caller: each read once
 /// and checked (`uapi.drmGiveAt`), its handle and offset written into the
-/// argument where it says. False for an answer that cannot be: too many,
-/// a place outside the argument, a buffer the driver has not.
-fn giveAll(t: *const Taken, b: *const Buffers, size: u32, dir: u32) bool {
+/// argument where it says. Null, or what the call returns: `EIO` for an
+/// answer that cannot be (too many, a place outside the argument, a
+/// buffer the driver has not), `ENOMEM` for a buffer the caller may not
+/// hold (`Buffers.give`).
+fn giveAll(n: *Node, t: *const Taken, b: *const Buffers, size: u32, dir: u32) ?u64 {
     const q = t.req();
     const n_gives = @atomicLoad(u32, &q.n_gives, .monotonic);
-    if (n_gives > uapi.NODE_GIVES) return false;
+    if (n_gives > uapi.NODE_GIVES) return bad(n);
     var gives: [uapi.NODE_GIVES]uapi.NodeGive = undefined;
     for (gives[0..n_gives], 0..) |*g, k| {
         g.* = .{
@@ -789,14 +793,17 @@ fn giveAll(t: *const Taken, b: *const Buffers, size: u32, dir: u32) bool {
             .handle_at = @atomicLoad(u32, &q.gives[k].handle_at, .monotonic),
             .offset_at = @atomicLoad(u32, &q.gives[k].offset_at, .monotonic),
         };
-        if (!uapi.drmGiveAt(g.handle_at, 4, size, dir) or !uapi.drmGiveAt(g.offset_at, 8, size, dir)) return false;
+        if (!uapi.drmGiveAt(g.handle_at, 4, size, dir) or !uapi.drmGiveAt(g.offset_at, 8, size, dir)) return bad(n);
     }
     for (gives[0..n_gives]) |g| {
-        const given = b.give(b.ctx, g.id) orelse return false;
+        const given = b.give(b.ctx, g.id) catch |e| return switch (e) {
+            error.NoBuffer => bad(n),
+            error.OutOfMemory => err(.NOMEM),
+        };
         if (g.handle_at != uapi.NODE_NOWHERE) t.put(g.handle_at, std.mem.asBytes(&given.handle));
         if (g.offset_at != uapi.NODE_NOWHERE) t.put(g.offset_at, std.mem.asBytes(&given.offset));
     }
-    return true;
+    return null;
 }
 
 /// For a DRM node: the driver told that the last handle on its buffer

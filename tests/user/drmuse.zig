@@ -28,6 +28,11 @@
 //!   whose fence the driver never signals, its point waited for by
 //!   another process and exported as a sync file: the wait ends when the
 //!   driver is killed, its fence signalled with `ENODEV`.
+//! - `limited <minor>` (`exec-limited <minor>` runs it by `execve`), under
+//!   a profile of `limit gpu 1M`: a 2 MiB buffer the driver makes for it
+//!   refused (`ENOMEM`), the driver told it is gone and freeing it; a
+//!   256 KiB one given, mapped and written; another 1 MiB past what it
+//!   holds refused, and 768 KiB given once the first is closed.
 //! - `syncfile <minor> <fd>`: the sync file `fd` (a point of a timeline
 //!   the first program exported) waited for with `poll`, signalled.
 //!   which waits for the next driver, and used.
@@ -53,6 +58,7 @@ const EINVAL = 22;
 const EACCES = 13;
 
 const EIO = 5;
+const ENOMEM = 12;
 const SY = uapi.SYNCOBJ;
 
 fn expect(ok: bool, n: u64) void {
@@ -150,6 +156,13 @@ pub fn main() noreturn {
     const mode = std.mem.span(args[1]);
     const minor: u32 = @intCast(number(args[2]));
     if (std.mem.eql(u8, mode, "pending")) pending(minor);
+    if (std.mem.eql(u8, mode, "limited")) limited(minor);
+    if (std.mem.eql(u8, mode, "exec-limited")) {
+        // Run again by `execve`, where a profile is applied.
+        const list = [_:null]?[*:0]const u8{ args[0], "limited", args[2] };
+        _ = lib.syscall(Sys.execve, @intFromPtr(args[0]), @intFromPtr(&list), @intFromPtr(lib.environPointers()));
+        lib.exit(103);
+    }
     if (std.mem.eql(u8, mode, "syncfile") and args.len >= 4) syncFile(number(args[3]));
     if (std.mem.eql(u8, mode, "import") and args.len >= 6) import(minor, number(args[3]), number(args[4]), number(args[5]));
     if (!std.mem.eql(u8, mode, "use") or args.len < 4) lib.exit(101);
@@ -499,5 +512,40 @@ fn syncobjs(fd: u64, minor: u32) void {
 fn syncFile(sf: u64) noreturn {
     expect(pollIn(sf, 5000) & abi.POLL.IN != 0, 190);
     expect(syncStatus(@intCast(sf)) == 1, 191);
+    lib.exit(0);
+}
+
+/// Under a profile of `limit gpu 1M`: the buffers the driver makes for it
+/// charged to it.
+fn limited(minor: u32) noreturn {
+    const fd = openNode(minor);
+    expect(!lib.isError(fd), 1);
+    var s0: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s0) == 0, 2);
+    // 2 MiB: past it, refused; the driver's buffer gone with it.
+    var big: drv.GemNew = .{ .size = 2 << 20, .fill = drv.NO_FILL };
+    expect(isErr(ioctl(fd, drv.GEM_NEW, &big), ENOMEM), 3);
+    var s1: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s1) == 0, 4);
+    expect(s1.buffers == s0.buffers + 1 and s1.gone == s0.gone + 1 and s1.freed == s0.freed + 1, 5);
+    // 256 KiB: within it, given, mapped and written.
+    var small: drv.GemNew = .{ .size = 256 << 10, .fill = drv.NO_FILL };
+    expect(ioctl(fd, drv.GEM_NEW, &small) == 0, 6);
+    expect(small.handle != 0, 7);
+    const at = mapShared(fd, small.size, small.offset);
+    expect(!lib.isError(at), 8);
+    const bytes: [*]u8 = @ptrFromInt(at);
+    expect(bytes[0] == 0 and bytes[small.size - 1] == 0, 9);
+    bytes[small.size - 1] = 0x5A;
+    // 256 KiB held: another 1 MiB is past it.
+    var more: drv.GemNew = .{ .size = 1 << 20, .fill = drv.NO_FILL };
+    expect(isErr(ioctl(fd, drv.GEM_NEW, &more), ENOMEM), 10);
+    // Its handle closed: the charge let go of, and 768 KiB given.
+    expect(lib.munmap(at, small.size) == 0, 11);
+    var gc: uapi.GemClose = .{ .handle = small.handle };
+    expect(ioctl(fd, R.GEM_CLOSE, &gc) == 0, 12);
+    var back: drv.GemNew = .{ .size = 768 << 10, .fill = drv.NO_FILL };
+    expect(ioctl(fd, drv.GEM_NEW, &back) == 0, 13);
+    expect(lib.close(fd) == 0, 14);
     lib.exit(0);
 }

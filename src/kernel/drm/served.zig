@@ -33,9 +33,12 @@
 //! driver's table (`Dev.bufs`) until the driver frees it or ends. Given
 //! to a caller it is a `drm.Gem` around the same memory, which DRM's
 //! calls treat as any: mapped by its offset, exported and imported as a
-//! `dma-buf`. A GEM object holds the memory, not the driver's buffer, so
-//! what a program holds stays valid when the driver ends; the driver is
-//! told when the last handle on one of its buffers is gone
+//! `dma-buf`. The GEM object is charged to the caller it is first given
+//! to, against its profile's `limit gpu` as a buffer of virtio-gpu's is
+//! (`drm.chargeGem`); past it the call is `ENOMEM` and the driver told
+//! the buffer is gone. A GEM object holds the memory, not the driver's
+//! buffer, so what a program holds stays valid when the driver ends; the
+//! driver is told when the last handle on one of its buffers is gone
 //! (`pcnode.bufferGone`, from `drm.putGem`).
 //!
 //! **Events** a driver sends (`event`) go into the open file's queue of
@@ -526,9 +529,12 @@ fn resolve(ctx: *anyopaque, handle: u32) u64 {
 
 /// For a forwarded request's answer: the caller's handle on the driver's
 /// buffer `id` (the one it has, or a new one on the buffer's GEM object,
-/// made now if it has none), and the offset its file maps it at. Null if
-/// the driver has no such buffer.
-fn give(ctx: *anyopaque, id: u64) ?pcnode.Given {
+/// made now if it has none), and the offset its file maps it at.
+/// `NoBuffer` if the driver has no such buffer. A GEM object made now is
+/// charged to the caller (`drm.chargeGem`): `OutOfMemory` past its
+/// limit or for no memory, and the driver told the buffer is gone, as
+/// when the last handle on it goes, so it frees it.
+fn give(ctx: *anyopaque, id: u64) pcnode.GiveError!pcnode.Given {
     const f: *drm.File = @ptrCast(@alignCast(ctx));
     const pf = f.served.?;
     const n = pf.node;
@@ -538,29 +544,35 @@ fn give(ctx: *anyopaque, id: u64) ?pcnode.Given {
     const mem = blk: {
         const held = n.slot.lock.acquire();
         defer n.slot.lock.release(held);
-        if (n.claim == null or n.generation != pf.generation or id == 0) return null;
+        if (n.claim == null or n.generation != pf.generation or id == 0) return error.NoBuffer;
         for (d.bufs) |b| {
             if (b.id != id) continue;
             memfd.retain(b.mem.?);
             break :blk b.mem.?;
         }
-        return null;
+        return error.NoBuffer;
     };
     defer memfd.release(mem);
     // Its GEM object: the one there is (a `dma-buf` of it imported again
-    // makes none), or one made now.
+    // makes none, and it is charged to whom it was given first), or one
+    // made now.
     var made = false;
     const g = for (drm.gems.items) |g| {
         if (g.mem == mem) break g;
     } else blk: {
         const size = memfd.sizeOf(mem);
-        const g = heap.allocator.create(drm.Gem) catch return null;
-        g.* = .{ .mem = mem, .size = size, .offset = drm.next_offset, .refs = 0 };
-        drm.gems.append(heap.allocator, g) catch {
-            heap.allocator.destroy(g);
-            return null;
-        };
+        const g = heap.allocator.create(drm.Gem) catch return error.OutOfMemory;
         memfd.retain(mem);
+        g.* = .{ .mem = mem, .size = size, .offset = drm.next_offset, .node = n, .driver_id = id, .generation = pf.generation };
+        if (drm.chargeGem(g) != null) {
+            drm.putGem(g);
+            return error.OutOfMemory;
+        }
+        drm.gems.append(heap.allocator, g) catch {
+            drm.putGem(g);
+            return error.OutOfMemory;
+        };
+        g.refs = 0;
         drm.next_offset += size;
         made = true;
         break :blk g;
@@ -574,12 +586,10 @@ fn give(ctx: *anyopaque, id: u64) ?pcnode.Given {
         if (h.gem == g) break h.id;
     } else drm.addHandle(f, g) catch {
         if (made) {
-            // Never given: the driver is not told of it.
-            g.node = null;
             g.refs = 1;
             drm.putGem(g);
         }
-        return null;
+        return error.OutOfMemory;
     };
     _ = @atomicRmw(u64, &d.stats.given, .Add, 1, .monotonic);
     return .{ .handle = handle, .offset = g.offset };

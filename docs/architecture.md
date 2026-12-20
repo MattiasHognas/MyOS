@@ -741,8 +741,11 @@ kernel writing the caller's GEM handle and `mmap` offset into the
 argument, and names the caller's handles for the driver by its ids. So
 a buffer maps by its offset and leaves and comes back as a `dma-buf`
 as a dumb buffer does, and its memory stays its holders' when the
-driver ends. The last handle on one gone, the driver is told in the
-ring of releases and frees it. The driver's events (`DRM_EVENT`) go into
+driver ends. A buffer is charged to the program the driver first gives
+it to, against its profile's `limit gpu`
+([decisions](decisions.md#a-gpus-driver-process-serves-a-drm-render-node-drms-core-stays-the-kernels)).
+The last handle on one gone, the driver is told in the ring of
+releases and frees it. The driver's events (`DRM_EVENT`) go into
 an open file's queue of DRM events, which `read` and `poll` take. DRM's
 sync objects stay the kernel's too: an answer names points of the
 caller's objects for the kernel to wait for before it asks again, and

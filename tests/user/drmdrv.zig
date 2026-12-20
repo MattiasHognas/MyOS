@@ -10,9 +10,10 @@
 //!
 //! - `GEM_NEW` (a `GemNew`): a buffer of `size` bytes made
 //!   (`DRM_BUFFER_NEW`), filled by the device's DMA, each page with
-//!   `fill` and its offset in the page; given to the caller, its handle
-//!   and offset written into the argument by the kernel, the driver's id
-//!   for it by the driver.
+//!   `fill` and its offset in the page (left zeros for `NO_FILL`); given
+//!   to the caller, its handle and offset written into the argument by
+//!   the kernel (or the call `ENOMEM` past the caller's `limit gpu`), the
+//!   driver's id for it by the driver.
 //! - `GEM_INFO` (a `GemInfo`): the buffer of the caller's handle, named
 //!   for the driver by the kernel (`NODE_RETRY` with the handle): its id,
 //!   the offset the caller's file maps it at, and the sum of its bytes;
@@ -75,7 +76,10 @@ pub const EVENT_TYPE: u32 = 0x8000_0001;
 pub const EventMsg = extern struct { type: u32, length: u32, value: u64 };
 
 /// The largest buffer `GEM_NEW` makes.
-pub const MAX_SIZE: u64 = 64 << 10;
+pub const MAX_SIZE: u64 = 4 << 20;
+/// A `GemNew.fill` for a buffer left as it is made, zeros, not filled by
+/// the device (a DMA of a page takes it a tenth of a second).
+pub const NO_FILL: u32 = 0xFFFF_FFFF;
 
 const ENOENT = 2;
 const EIO = 5;
@@ -228,12 +232,13 @@ fn newBuffer(size: u64, fill: u32) union(enum) { b: *Buffer, err: u64 } {
     const m = lib.syscall6(Sys.mmap, 0, len, 3, 1, proc.descriptor(), nb.offset);
     if (lib.isError(m)) return .{ .err = EIO };
     free.* = .{ .id = nb.id, .iova = nb.iova, .addr = m, .size = len };
+    stats.buffers += 1;
+    if (fill == NO_FILL) return .{ .b = free };
     for (0..4096) |j| staging_mem[j] = @truncate(fill +% @as(u32, @intCast(j)));
     // Into the device's buffer, and from there into each page of it.
     dma(staging, EDU_BUFFER, 4096, false);
     var at: u64 = 0;
     while (at < len) : (at += 4096) dma(EDU_BUFFER, nb.iova + at, 4096, true);
-    stats.buffers += 1;
     return .{ .b = free };
 }
 

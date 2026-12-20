@@ -2211,6 +2211,14 @@ asks for a DRM node (`DRM_ATTACH`), not a plain one.
   and `dma-buf`s keep the memory either way, so what a program holds
   stays valid after its driver ends, while every request of a file of
   that driver is `ENODEV`, as on a GPU unplugged in Linux.
+- **A buffer is charged to the program it is made for**: the caller
+  whose request the driver first answers with it, against its
+  profile's `limit gpu` as a buffer of virtio-gpu's is
+  ([below](#the-gpus-memory-charged-to-its-maker-and-a-hung-context-reset-alone)).
+  Past it the call is `ENOMEM` and the driver is told in the ring of
+  releases that the buffer is gone, as at its last handle, so it frees
+  it. Given again (named back, or to another file) it is not charged
+  again, as a buffer taken in through a `dma-buf` is not.
 - **Events** the driver sends (`DRM_EVENT`, of its own types, from
   `0x80000000` on, as Linux's driver-private events) go into the open
   file's queue of DRM events, read and polled as any.
@@ -3194,7 +3202,8 @@ is for drivers with memory of their own), and its fences wait for ever.
 
 - **Every buffer is charged to the process that made it**, by its
   size: dumb buffers, 3D resources, and blobs of the guest's memory or
-  the host's alike. The charge lasts as long as the buffer, also when
+  the host's alike, and a buffer a driver process makes, to the
+  program it is first given to. The charge lasts as long as the buffer, also when
   the buffer lives on in another process through a `dma-buf` after its
   maker has ended (a compositor holding a client's frame); a buffer
   taken in through a `dma-buf` is not charged again. Accounts go by

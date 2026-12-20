@@ -560,7 +560,10 @@ Every other number returns `ENOSYS`.
   before the request is asked again with each one's status) and to put
   the driver's fences in (up to 8, `ENOENT` for a handle it has not),
   and give it buffers (up to 4 a call), whose handle and `mmap` offset
-  the kernel writes into the argument. `mmap` of a buffer by that offset,
+  the kernel writes into the argument. A buffer given the first time is
+  charged to the caller, as a dumb buffer is to its maker: past half of
+  the machine's memory or the profile's `limit gpu` the call is
+  `ENOMEM`, and the driver told the buffer is gone. `mmap` of a buffer by that offset,
   shared, as a dumb buffer's; its memory stays the mapping's and its
   `dma-buf`s' after the last handle and after the driver. `read` and
   `poll`: the driver's events, as DRM's. Every request of a file

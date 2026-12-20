@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-55, DESK-57, DESK-18)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-55, DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3405,15 +3405,6 @@ them, and a graphical terminal runs.
     gives a buffer in its BAR; a program maps and writes it, and after
     the driver is killed its next access faults and the BAR is the
     next driver's.
-- [ ] **DESK-57 A node's buffers charged to the program they are made
-  for**: a buffer a driver process makes (`DRM_BUFFER_NEW`) is charged
-  to no process, so a program's profile's `limit gpu` does not hold it
-  on a real GPU served by a process, as it does on virtio-gpu. Charged
-  to the caller whose request the driver answers with it, and refused
-  past its limit as `drm.chargeGem` refuses.
-  - *Needs* nothing. *Done when*: a program under `limit gpu 1M` is
-    refused a 2 MiB buffer the test driver on QEMU's `edu` device makes
-    for it, and given a smaller one.
 - [ ] **DESK-18 NVIDIA's GPUs from Turing (RTX 20) on**, as such a process: a thin
   driver over the GSP firmware (as Linux's Nova; Haiku's port of NVIDIA's
   open kernel module is the other reference), Mesa's NVK on top. Needs a
@@ -3429,7 +3420,7 @@ them, and a graphical terminal runs.
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
-  - *Needs* DESK-55, DESK-57, HW-2. *Done when*: on that machine the
+  - *Needs* DESK-55, HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
 
