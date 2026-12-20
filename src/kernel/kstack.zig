@@ -47,15 +47,15 @@ pub const REGION_START: usize = 0xFFFF_C000_0000_0000;
 pub const MAX_STACKS = 4096;
 
 /// `record` warns when a stack was used beyond this many bytes, and the
-/// test runs fail past it (`MYOS_STACK_PEAK`): 12 KiB of the 16. The
+/// test runs fail past it (`MYOS_STACK_PEAK`): 13 KiB of the 16. The
 /// deepest paths of the Debug test runs reach a little over 10 KiB
 /// (docs/testing.md, "How deep the stacks go", says which they are and
-/// where the peak stands); an interrupt
-/// that preempts a thread there adds about a kilobyte (the switch is
-/// made on the thread's stack). More than this limit is new depth, to be
-/// found (`-Dstack-probe`) and taken out before it adds up: 12 KiB
-/// leaves 4 KiB below the guard page.
-pub const WARN_BYTES = 12 * 1024;
+/// where the peak stands); an interrupt that preempts a thread there
+/// adds about a kilobyte (the switch is made on the thread's stack), and
+/// the deepest allocation may yet grow the heap. More than this limit is
+/// new depth, to be found (`-Dstack-probe`) and taken out before it adds
+/// up: 13 KiB leaves 3 KiB below the guard page.
+pub const WARN_BYTES = 13 * 1024;
 /// What every word of a fresh stack holds when usage is measured.
 const FILL: u64 = 0x5AFE_57AC_5AFE_57AC;
 

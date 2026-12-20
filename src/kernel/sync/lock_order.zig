@@ -84,10 +84,12 @@ pub const Rank = enum(u8) {
     /// The table of block devices (`block/registry.zig`): held only to
     /// add a device or look one up, taking nothing inside.
     block_registry,
+    /// The ready queue and every thread's scheduling state. A CPU's timer
+    /// is armed under it when a thread gets the CPU (`thread.switchToNext`),
+    /// so the timer lock is taken here, below it.
+    scheduler,
     /// The timer queue and the tick count.
     timer,
-    /// The ready queue and every thread's scheduling state.
-    scheduler,
     /// One CPU's cache of free heap blocks (`heap.zig`). Never two at once.
     heap_cache,
     /// A region of kernel address space and its page tables: the heap, the

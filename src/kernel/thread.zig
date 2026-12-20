@@ -2,7 +2,10 @@
 //!
 //! Ready threads wait in queues, one per CPU, first in first out. `yield` switches to the next one,
 //! loading its address space and kernel stack, and the timer calls `tick` to
-//! preempt a thread once its time slice runs out. Exited threads are parked on
+//! preempt a thread once its time slice runs out. A thread woken on a busy
+//! CPU takes it once the thread running there has run the preempt window
+//! (`preemptWindowNs`), far shorter than a slice; the timer is set for the
+//! window's end. Exited threads are parked on
 //! a zombie list and freed by the next thread that runs, since a thread cannot
 //! free the stack it is still running on.
 //!
@@ -886,17 +889,18 @@ fn kickIdleCpu(t: *const Thread) bool {
 }
 
 /// A woken thread `t` is in the queue of `c`, which is busy, and no CPU
-/// is idle to take it: have a CPU switch now, so the woken one does not
-/// wait for a slice to end (up to `SLICE_TICKS`). `c` if its thread has
-/// run a tick at least; else, of the CPUs `t` may run on, the one whose
-/// thread has used most of its slice (it takes `t` over from `c`'s queue,
-/// `dequeue`). A thread that has had no tick since it got its CPU
-/// (`PerCpu.fresh`) is left alone, so threads waking each other cannot
-/// keep a third from running; if every CPU's is such a one, `c` switches
-/// at the first tick after its thread's first. On this CPU the switch
-/// happens at the next tick (at once, if it is a timer that woke the
-/// thread: the tick comes right after); another is interrupted. The
-/// scheduler lock must be held.
+/// is idle to take it: have a CPU switch, so the woken one does not wait
+/// for a slice to end (up to `SLICE_TICKS`). `c` if its thread has run
+/// the preempt window (`preemptWindowNs`) at least -- it is interrupted
+/// and switches at once; else, of the CPUs `t` may run on, the one whose
+/// thread has used most of its slice (it takes `t` over from `c`'s
+/// queue, `dequeue`). A thread that has not run the window since it got
+/// the CPU is left alone, so threads waking each other cannot keep a
+/// third from running; if every CPU's is such a one, `c` switches at the
+/// window's end. Either way `armPreemptWindow` sets the window's end for
+/// the CPU chosen: on this CPU the timer is armed at once, another is
+/// interrupted and arms it as it takes the interrupt (`preemptRequested`).
+/// The scheduler lock must be held.
 fn preemptForWoken(t: *const Thread, c: *percpu.PerCpu) void {
     const best = if (preemptible(c)) c else blk: {
         var found: ?*percpu.PerCpu = null;
@@ -907,25 +911,63 @@ fn preemptForWoken(t: *const Thread, c: *percpu.PerCpu) void {
         }
         break :blk found orelse {
             // Every thread it could take a CPU from has only just got
-            // its own. `c`, in whose queue `t` waits, switches at its next
-            // tick: its thread has run until then, and `t` does not wait
-            // for a slice to end (five ticks, when the thread there had
-            // just come back from a third one that took the CPU for a
-            // moment: the network card's thread, for a frame).
-            if (c.runs_threads and !c.idle and c.thread != c.idle_thread) c.preempt_requested = true;
+            // its own. `c`, in whose queue `t` waits, switches at the
+            // end of its thread's preempt window: its thread has run
+            // until then, and `t` does not wait for a slice to end (five
+            // ticks, when the thread there had just come back from a
+            // third one that took the CPU for a moment: the network
+            // card's thread, for a frame).
+            if (c.runs_threads and !c.idle and c.thread != c.idle_thread) {
+                c.preempt_requested = true;
+                armPreemptWindow(c);
+            }
             return;
         };
     };
     best.preempt_requested = true;
-    // (This CPU: at its next tick, `tick`. Its slice is left as it is,
-    // for the thread to come back to, `switchToNext`.)
-    if (best != percpu.current()) ipi.preempt(best);
+    armPreemptWindow(best);
+}
+
+/// Arm the preempt window's end for `c`'s running thread: an interrupt
+/// then lets a thread woken within the window take the CPU over at the
+/// window's end (`preemptForWoken` leaves the request standing until
+/// then), rather than at the tick. On this CPU the window is armed at
+/// once; another CPU is asked to switch, and arms it as it takes that
+/// interrupt (`preemptRequested`).
+fn armPreemptWindow(c: *percpu.PerCpu) void {
+    c.preempt_due = c.window_end;
+    if (c != percpu.current()) {
+        ipi.preempt(c);
+    } else if (apic.timerReady()) {
+        timer.arm(.running);
+    }
 }
 
 fn preemptible(c: *const percpu.PerCpu) bool {
     if (!c.runs_threads or c.idle or c.preempt_requested) return false;
     if (c.thread == c.idle_thread) return false; // halting in its own thread
-    return !c.fresh; // it has had a tick since it got the CPU
+    return ranWindow(c); // it has run the preempt window since it got the CPU
+}
+
+/// The preempt window (`preemptible`): how long the thread running on a
+/// CPU must run before a woken thread takes the CPU from it. Linux's
+/// EEVDF slice minimum (0.75 ms) times 1 plus log2 of the CPUs (about
+/// 2.25 ms on 4, 3 ms on 8). The guard keeps threads waking each other
+/// from keeping a third from running; the window is far shorter than a
+/// tick (`timer.NS_PER_TICK`), so a wake does not wait one.
+pub fn preemptWindowNs() u64 {
+    var cpus: u64 = @max(percpu.count(), 1);
+    var scale: u64 = 1; // 1 plus log2 of the CPUs
+    while (cpus > 1) : (cpus >>= 1) scale += 1;
+    return 750_000 * scale;
+}
+
+/// Whether the thread running on `c` has run the preempt window since it
+/// got the CPU (`switchToNext` sets `window_end`). False where no thread
+/// runs on it yet. On the monotonic clock, whatever the clock's source is.
+pub fn ranWindow(c: *const percpu.PerCpu) bool {
+    if (c.window_end == 0) return false;
+    return clock.nanos() >= c.window_end;
 }
 
 /// For tests: leave a request to switch threads standing on this CPU, as
@@ -968,6 +1010,13 @@ pub fn preemptRequested() void {
         const held = lock.acquire();
         defer lock.release(held);
         if (!c.preempt_requested) return;
+        // Within the window: the running thread keeps the CPU until the
+        // window's end. Arm the window's interrupt so the woken thread
+        // takes the CPU then, rather than now or at the tick.
+        if (c.runs_threads and !ranWindow(c)) {
+            timer.arm(.running);
+            return; // the request stands for the window's end
+        }
         c.preempt_requested = false;
     }
     if (c.runs_threads) yield();
@@ -1349,6 +1398,15 @@ fn switchToNext() bool {
     next.cpu = c;
     c.thread = next;
     c.slice_left = if (next.slice_rest != 0) next.slice_rest else SLICE_TICKS;
+    // The preempt window of the thread that now runs: it is taken from
+    // for a woken thread once it has run the window (`preemptible`). The
+    // window's end is armed when a thread is woken within it
+    // (`preemptForWoken`), or here if one is already waiting to take the
+    // CPU, so a switch with nothing waiting costs no extra interrupt.
+    const now_ns = clock.nanos();
+    c.window_end = now_ns + preemptWindowNs();
+    c.preempt_due = if (c.preempt_requested) c.window_end else std.math.maxInt(u64);
+    if (apic.timerReady()) timer.arm(.running);
     // A woken thread asked for this CPU (`preemptForWoken`), and the CPU
     // goes back to a thread that was switched away from while it could
     // run on (it comes back to the rest of its slice, or to a new one if
@@ -1362,7 +1420,6 @@ fn switchToNext() bool {
     // one waited all of it.)
     const asked = c.preempt_requested and next.slice_rest != 0 and queues[c.id].len != 0;
     next.slice_rest = 0;
-    c.fresh = true;
     c.preempt_requested = asked;
     switches += 1;
 
@@ -1519,14 +1576,19 @@ pub fn tick(is_tick: bool) void {
         if (c.thread != c.idle_thread) c.switch_for_tick = true;
         return;
     }
-    if (!is_tick) return;
-    const fresh = c.fresh;
-    c.fresh = false;
+    if (!is_tick) {
+        // Came for a timer, or for the end of the running thread's preempt
+        // window (`switchToNext` set the timer for it): a switch asked for
+        // on this CPU (`preemptForWoken`) happens then, the thread having
+        // run the window by now, rather than waiting for the tick.
+        if (c.preempt_requested and ranWindow(c)) c.switch_for_tick = true;
+        return;
+    }
     if (c.slice_left > 0) c.slice_left -= 1;
     // The slice is used up, or a thread woken on this CPU is to have it
-    // (`preemptForWoken`; the switch clears the request): unless the
-    // thread here has had no tick of its own yet, and then at the next.
-    if (c.slice_left == 0 or (c.preempt_requested and !fresh)) c.switch_for_tick = true;
+    // (`preemptForWoken`; the switch clears the request): the window is
+    // shorter than a tick, so by any tick the thread here has run it.
+    if (c.slice_left == 0 or c.preempt_requested) c.switch_for_tick = true;
 }
 
 /// The switch of threads an interrupt's handler asked for (the timer's
@@ -1735,7 +1797,7 @@ pub fn runningOn(i: usize) struct { thread: ?*anyopaque, slice_left: u32, fresh:
     const held = lock.acquire();
     defer lock.release(held);
     const c = percpu.get(i);
-    return .{ .thread = c.thread, .slice_left = c.slice_left, .fresh = c.fresh, .switch_asked = c.preempt_requested, .queued = queues[i].len };
+    return .{ .thread = c.thread, .slice_left = c.slice_left, .fresh = !ranWindow(c), .switch_asked = c.preempt_requested, .queued = queues[i].len };
 }
 
 /// Context switches since boot.

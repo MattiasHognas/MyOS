@@ -70,9 +70,18 @@ pub const PerCpu = extern struct {
     // The scheduler's (`thread.zig`).
     /// Timer ticks left of the running thread's time slice.
     slice_left: u32 = 0,
-    /// The running thread has had no tick since it got the CPU: it is not
-    /// taken from for a woken thread before its first (`thread.preemptible`).
-    fresh: bool = false,
+    /// When the running thread's preempt window ends, nanoseconds of the
+    /// monotonic clock (`clock.nanos`): a thread woken by then takes the
+    /// CPU from it (`thread.preemptible`). Set when the thread gets the
+    /// CPU (`thread.switchToNext`); 0 for no thread on it yet.
+    window_end: u64 = 0,
+    /// When this CPU's preempt window ends (`clock.nanos`): `timer.arm`
+    /// brings the CPU's timer interrupt forward to it, so a thread woken
+    /// within the window takes the CPU then rather than at the tick. Set
+    /// when a preemption is asked for (`thread.preemptForWoken`, or
+    /// `thread.switchToNext` for one already waiting); the largest value
+    /// for none due.
+    preempt_due: u64 = std.math.maxInt(u64),
     /// Whether this CPU takes threads from the ready queues. While it does
     /// not, it runs only the thread it started in (`idle_thread`), which
     /// halts between interrupts: the CPU is parked. Changed under the

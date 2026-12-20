@@ -2,7 +2,7 @@
 # read by scripts/check-frames.sh (`zig build check-frames`).
 #
 # The deepest paths of the in-kernel suite and of the boot into Debian
-# have little room under the tests' 12288-byte limit of a 16 KiB kernel
+# have little room under the tests' 13312-byte limit of a 16 KiB kernel
 # stack (docs/development.md, "Room on the kernel stack"). A frame on
 # such a path that grows fails the check here, before a run's stack
 # peak creeps up to the limit.

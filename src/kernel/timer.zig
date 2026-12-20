@@ -144,6 +144,11 @@ pub fn arm(mode: enum { running, idle }) void {
     } else c.tick_due = std.math.maxInt(u64);
     var set_for = c.tick_due;
     if (c.id == 0 and period == null) set_for = t + IDLE_MAX_NS;
+    // The end of the running thread's preempt window (set when a
+    // preemption is asked for, `thread.preemptForWoken`): an interrupt
+    // then lets a thread woken within the window take the CPU over, rather
+    // than its waiting for the tick.
+    set_for = @min(set_for, c.preempt_due);
     const b = &bases[c.id];
     {
         const held = b.lock.acquire();
@@ -381,6 +386,10 @@ pub fn tick() bool {
             c.sched_ticks += 1;
             c.tick_due = std.math.maxInt(u64); // `arm` sets the next
         }
+        // The preempt window's end has come (`thread.switchToNext` set it):
+        // it has had its interrupt, and `arm` no longer brings the next one
+        // forward to it.
+        if (t >= c.preempt_due) c.preempt_due = std.math.maxInt(u64);
     }
     var held = b.lock.acquire();
     const t = clock.nanos();

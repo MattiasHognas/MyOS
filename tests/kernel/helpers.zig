@@ -3556,7 +3556,14 @@ pub fn networkRxFlood() u32 {
     var request: [32]u8 = undefined;
     stack.udpSend(host, FLOOD_PORT, port, std.fmt.bufPrint(&request, "flood {d} {d}", .{ FLOOD_COUNT, FLOOD_SIZE }) catch unreachable) catch return 4;
     const sent_by = clock.nanos() + 2 * std.time.ns_per_s;
+    // Interrupts on while the request goes out: the send's interrupt wakes
+    // the driver's thread (it cannot run with this CPU's interrupts off),
+    // and the loop ends as soon as the request is handed to the device --
+    // before the flood it brings back can arrive, so the flood waits in the
+    // ring while the driver is stopped.
+    const irq = enableInterrupts();
     while (cardCounters(v).sent == before.sent and clock.nanos() < sent_by) std.atomic.spinLoopHint();
+    restoreInterrupts(irq);
     if (!signalDriver(v, abi.SIGSTOP)) return 5;
     // Frames come in and wait (the ring holds 128; QEMU keeps the rest).
     // Each batch raises the device's interrupt, which no driver turns off
@@ -5161,7 +5168,7 @@ pub const SleepSeen = struct {
     /// loaded host, on one CPU, between a wake and the tick).
     ticks_to_run: ?u64,
     /// The CPU's thread at the wake had had no tick since it got the CPU
-    /// (`PerCpu.fresh`): a third thread had had the CPU during the sleep,
+    /// (`thread.ranWindow`): a third thread had had the CPU during the sleep,
     /// or a host held the CPU up and its first tick came in the interrupt
     /// of the wake. The woken thread then waits for that thread's first
     /// tick and runs at the next (`thread.preemptForWoken`): two ticks.
@@ -5200,7 +5207,10 @@ const OwnSleep = struct {
         self.ticks_at_fire = @atomicLoad(u64, &self.on.sched_ticks, .monotonic);
         // (Read before the wake looks at it, and before this interrupt's
         // tick, if it is one, clears it: `timer.tick` runs the timers first.)
-        self.cpu_fresh = self.on.fresh;
+        // Whether the CPU's thread has run the preempt window yet
+        // (`thread.preemptible`): a woken thread takes the CPU from it
+        // then, and waits the window's end otherwise.
+        self.cpu_fresh = !thread.ranWindow(self.on);
         self.fired.store(true, .release);
         thread.wake(self.sleeper);
         self.finished.store(true, .release);
@@ -7794,7 +7804,7 @@ fn latencySleeper() void {
         // so it wakes where it slept.
         const seen = sleepSeen(2);
         const ticks = seen.ticks_to_run orelse std.math.maxInt(u64);
-        // A thread on the CPU that had had no tick yet (`SleepSeen.cpu_fresh`):
+        // A thread on the CPU that had not run the preempt window yet (`SleepSeen.cpu_fresh`):
         // the woken one waits for its first tick, by design.
         if (seen.cpu_fresh) {
             lat_seen.fresh += 1;
@@ -7869,15 +7879,21 @@ pub fn wokenAfterThird() u32 {
     // time; and a third late every time is one (a CPU that does not
     // switch when asked).
     var all_late = true;
+    var all_new_slice = true;
     for (0..20) |_| {
         const result = wokenAfterThirdOnce();
-        if (result != STALLED and result != THIRD_LATE) return result;
+        if (result != STALLED and result != THIRD_LATE and result != NEW_SLICE) return result;
         if (result != THIRD_LATE) all_late = false;
+        if (result != NEW_SLICE) all_new_slice = false;
         third_stalls += 1;
     }
     if (all_late) {
         kernel_root.print("  woken after a third thread: the third got CPU 1 only at its next tick, 20 times\n", .{});
         return 8;
+    }
+    if (all_new_slice) {
+        kernel_root.print("  woken after a third thread: the spinner came back to a new slice, 20 times; it does not keep the rest of its slice\n", .{});
+        return 9;
     }
     kernel_root.print("  woken after a third thread: CPU 0 stopped mid-try 20 times; nothing measured\n", .{});
     return 0;
@@ -7887,6 +7903,10 @@ pub fn wokenAfterThird() u32 {
 const STALLED: u32 = 100;
 /// What a try returns in which the third got CPU 1 only at a tick.
 const THIRD_LATE: u32 = 101;
+/// What a try returns in which the spinner came back to a new slice: a
+/// host let its slice run out before the third was woken, so the try
+/// measured nothing of the scheduler and is made again.
+const NEW_SLICE: u32 = 102;
 /// Tries made again for it, since boot: for the case's log.
 pub var third_stalls: u64 = 0;
 var third_waited: u64 = 0;
@@ -7932,8 +7952,8 @@ fn wokenAfterThirdOnce() u32 {
         const ready = third_next.load(.monotonic) == 2 and on.thread == @as(?*anyopaque, @ptrCast(spinner));
         // Any part of the slice gone and some left: watched for exactly one
         // tick gone, a CPU 0 the host runs seldom missed it for seconds.
-        // (And a tick of its own since it got the CPU: the third then takes
-        // it at once, `ipi.preempt`, not at the tick after the spinner's first.)
+        // (And the preempt window run since it got the CPU: the third then
+        // takes it at once, `ipi.preempt`, not at the window's end.)
         if (ready and !on.fresh and on.slice_left >= 1 and on.slice_left < thread.SLICE_TICKS) break;
         if (clock.nanos() > until) failed = 3;
         std.atomic.spinLoopHint();
@@ -7964,8 +7984,10 @@ fn wokenAfterThirdOnce() u32 {
     // rightly comes back to a new one: check 5).
     if (failed == 0 and third_ran_ticks[0] != at_ready) failed = THIRD_LATE;
     if (failed == 0) {
-        // Back to what was left (a tick may have passed: less, never a new slice).
-        if (back_left >= thread.SLICE_TICKS) failed = 5;
+        // Back to what was left (a tick may have passed: less, never a new
+        // slice); a new slice means a host let the slice run out before the
+        // third was woken, so the try is made again (`NEW_SLICE`).
+        if (back_left >= thread.SLICE_TICKS) failed = NEW_SLICE;
         const told = @atomicLoad(u64, &one.sched_ticks, .monotonic);
         thirdTell(1);
         // A tick between counting and the wake: this CPU was stopped.
@@ -7988,7 +8010,7 @@ fn wokenAfterThirdOnce() u32 {
                 third_waited,
                 if (after.thread == @as(?*anyopaque, @ptrCast(spinner))) "the spinner" else "another",
                 after.slice_left,
-                if (after.fresh) "no tick yet" else "ticked",
+                if (after.fresh) "within the window" else "window run",
                 if (after.switch_asked) "a" else "no",
                 after.queued,
             });

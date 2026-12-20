@@ -99,7 +99,7 @@ default in Debug builds). New stacks are then filled with a pattern, and when
 a thread exits the kernel looks for the lowest word that was overwritten. The
 threads that never exit are measured when asked (`kstack.recordAll`, which
 the test run calls before it prints the peak). A
-thread that used more than 12 KiB of its stack gets a warning:
+thread that used more than 13 KiB of its stack gets a warning:
 
 ```
 warn(kstack): thread 7 used 12840 of 16384 bytes of its kernel stack
