@@ -267,13 +267,26 @@ did.
   with the CPU. Not `virtio-vga`: the card that holds the firmware's
   framebuffer stays the console's.
 
-In Debian, as user 0, the packages (`--no-install-recommends`: what
-sway recommends beside is not needed):
+Mesa comes from trixie-backports (Mesa 26.1, newer than trixie's 25.0,
+with fixes to its Vulkan driver over virtio-gpu, Venus). Add it to
+apt's sources at the snapshot I test with; its `Release` says it is
+valid for a week, which a fixed snapshot outlives, hence
+`check-valid-until=no`:
 
 ```
+# echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261217T000000Z trixie-backports main' >/etc/apt/sources.list.d/backports.list
+# apt update
+```
+
+Then, as user 0, the packages, Mesa's each named with
+`/trixie-backports` (apt takes nothing from backports unless asked;
+`--no-install-recommends`: what sway recommends beside is not needed):
+
+```
+# B=/trixie-backports
 # apt install --no-install-recommends passwd udev sway foot seatd \
-    libgl1-mesa-dri libegl-mesa0 libegl1 libgles2
-# apt install --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools   # for Vulkan
+    mesa-libgallium$B libgbm1$B libgl1-mesa-dri$B libegl-mesa0$B libegl1 libgles2
+# apt install --no-install-recommends mesa-vulkan-drivers$B libvulkan1 vulkan-tools   # for Vulkan
 ```
 
 Then the devices and the seat, and a person in groups `video` (the
@@ -311,15 +324,17 @@ tools/niri/build.sh niri-build      # writes niri-build/niri
 
 The guest reaches the host at `10.0.2.2` through QEMU's user network.
 Serve `niri-build` with a web server on the host and fetch it in the
-guest with apt's own helper, which needs nothing more installed:
+guest with apt's own helper, which needs nothing more installed; then
+the packages, with trixie-backports in apt's sources as for sway:
 
 ```
 # /usr/lib/apt/apt-helper download-file http://10.0.2.2:<port>/niri /usr/local/bin/niri
 # chmod 755 /usr/local/bin/niri
+# B=/trixie-backports
 # apt install --no-install-recommends passwd udev foot seatd \
-    libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 libpangocairo-1.0-0 \
-    libcairo2 libdisplay-info2 libgbm1 libseat1 libinput10 \
-    libpixman-1-0 libxkbcommon0
+    mesa-libgallium$B libgbm1$B libgl1-mesa-dri$B libegl-mesa0$B \
+    libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 \
+    libseat1 libinput10 libpixman-1-0 libxkbcommon0
 ```
 
 udev, seatd and the person as for sway; then, as the person:

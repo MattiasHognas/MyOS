@@ -3077,6 +3077,12 @@ which rendering with pixman does not load); Mesa's GL, EGL and Vulkan
 drivers for clients (`libgl1-mesa-dri`, `libegl-mesa0`, `libegl1`,
 `libgles2`, `mesa-vulkan-drivers`, `libvulkan1`), `glmark2-es2-wayland`
 and `vulkan-tools` (2026-12-15: 5 packages more, 20.4 MiB);
+Mesa 26.1.6 from trixie-backports in place of trixie's 25.0.7 for the
+desktops (`mesa-libgallium`, `libgbm1`, `libegl-mesa0`,
+`libgl1-mesa-dri`, `mesa-vulkan-drivers`, 2026-12-17: nothing more
+with them, as what they need is there at versions that satisfy them),
+each asked for by name from backports, whose `Release` is not held to
+its Valid-Until;
 each with what it needs. Not approved: `libinput-tools` (it needs GTK 3,
 Python and D-Bus, 87 packages more), `labwc`, `weston`,
 `dbus-user-session`, `systemd-sysv`, `libpam-systemd`, GTK4 programs

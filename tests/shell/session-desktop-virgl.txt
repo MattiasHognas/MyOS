@@ -4,7 +4,11 @@
 # passwd, sway, foot, seatd, udev, grim, Mesa's OpenGL and glmark2 from
 # the archive the host serves (@PORT@), and, where QEMU and the host
 # offer Venus (the lines marked @V@, left out otherwise:
-# scripts/test-qemu.sh), Mesa's Vulkan drivers and vulkan-tools. The
+# scripts/test-qemu.sh), Mesa's Vulkan drivers and vulkan-tools. Mesa's
+# own packages come from trixie-backports (26.1, served beside trixie
+# from the same archive; its Release is held to no Valid-Until), each
+# asked for by name with `/trixie-backports`, and their versions are
+# said (`mesa`, `mesa-vulkan`). The
 # render node is root's (0600) until udev's rule gives it to group render
 # (0660); user 1000 outside that group is refused it. A person is made in
 # groups video (which seatd hands the card and input devices to) and
@@ -16,11 +20,6 @@
 # for 660, the difference the time of 600 (`vkcube-exit` its two exit
 # statuses), then in a window, its device Venus (the wait for its
 # window ends early if it ends, and its log is shown then).
-# vkcube runs with Venus's fence feedback off (VN_PERF=no_fence_feedback):
-# Mesa's Venus driver can leave the host's command ring asleep with
-# work in it (it may skip the wake-up the ring needs), and a fence read
-# from feedback memory then waits for ever. With feedback off a fence is
-# asked through the ring, and those calls wake it again.
 # A picture of the output as grim reads it from sway after each, sent
 # gzipped in base64 between "BEGIN PICTURE name" and "END PICTURE name"
 # lines (QEMU's screendump has no picture of an output the host draws
@@ -31,11 +30,14 @@
 # is a poll with a deadline (`w TRIES COMMAND`: 0.2 s apart). At the end
 # the person logs out and their runtime directory is gone.
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
+echo 'deb [check-valid-until=no] http://10.0.2.2:@PORT@/file/debian trixie-backports main' >>/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
 export APT_CONFIG=/tmp/apt-debian.conf
 apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd grim libgl1-mesa-dri libegl-mesa0 libegl1 libgles2 glmark2-es2-wayland@VPKGS@ >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
+apt-get install -y -qq --no-install-recommends passwd udev sway foot seatd grim mesa-libgallium/trixie-backports libgbm1/trixie-backports libgl1-mesa-dri/trixie-backports libegl-mesa0/trixie-backports libegl1 libgles2 glmark2-es2-wayland@VPKGS@ >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
+echo mesa $(dpkg-query -W -f='${Version} ' mesa-libgallium libgbm1 libegl-mesa0 libgl1-mesa-dri)
 @V@echo venus-install=$s
+@V@echo mesa-vulkan $(dpkg-query -W -f='${Version}' mesa-vulkan-drivers)
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
 echo render-before $(stat -c '%a %U %G' /dev/dri/renderD128)
 /usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
@@ -71,9 +73,9 @@ frames glmark2
 w 1500 'grep -q "glmark2 Score" /tmp/glmark2.log'; echo glmark2=$?
 grep -E 'GL_(VENDOR|RENDERER)|glmark2 Score|FPS:' /tmp/glmark2.log
 @V@vulkaninfo --summary 2>/dev/null | grep -E 'deviceName|driverID' | sed 's/^[[:space:]]*/vulkaninfo /' | tr -s ' '
-@V@vkc() { t0=$(date +%s%N); timeout 300 env VN_PERF=no_fence_feedback vkcube --wsi wayland --c $1 >/dev/null 2>&1; s=$?; echo $s $(( ($(date +%s%N) - t0) / 1000000 )); }
+@V@vkc() { t0=$(date +%s%N); timeout 300 vkcube --wsi wayland --c $1 >/dev/null 2>&1; s=$?; echo $s $(( ($(date +%s%N) - t0) / 1000000 )); }
 @V@set -- $(vkc 60) $(vkc 660); echo vkcube-exit=$1,$3 600-frames-ms=$(( $4 - $2 ))
-@V@echo 'VN_PERF=no_fence_feedback vkcube --wsi wayland >/tmp/vkcube.log 2>&1; echo $? >/tmp/vkcube.exit' >/tmp/vkcube.sh; swaymsg exec 'sh /tmp/vkcube.sh'; w 3000 '[ "$(focused)" = vkcube ] || [ -e /tmp/vkcube.exit ]'; echo vkcube-window=$? focused $(focused)
+@V@echo 'vkcube --wsi wayland >/tmp/vkcube.log 2>&1; echo $? >/tmp/vkcube.exit' >/tmp/vkcube.sh; swaymsg exec 'sh /tmp/vkcube.sh'; w 3000 '[ "$(focused)" = vkcube ] || [ -e /tmp/vkcube.exit ]'; echo vkcube-window=$? focused $(focused)
 @V@[ ! -e /tmp/vkcube.exit ] || { echo vkcube-ended=$(cat /tmp/vkcube.exit); tail -20 /tmp/vkcube.log; }
 @V@sleep 3; frames vkcube
 @V@swaymsg kill; w 300 '! swaymsg -t get_tree | grep -q "\"name\": \"vkcube\""'; echo vkcube-closed=$?
