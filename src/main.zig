@@ -119,6 +119,7 @@ pub const kernel = struct {
     pub const pcinput = @import("kernel/pcinput.zig");
     pub const pcgpu = @import("kernel/pcgpu.zig");
     pub const pcnode = @import("kernel/pcnode.zig");
+    pub const pcradio = @import("kernel/pcradio.zig");
     pub const driver_programs = @import("kernel/driver_programs.zig");
     pub const shm = @import("kernel/shm.zig");
     pub const readiness = @import("kernel/readiness.zig");

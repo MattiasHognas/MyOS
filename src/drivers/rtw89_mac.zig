@@ -7,6 +7,7 @@
 
 const regs = @import("rtw89_regs.zig");
 const io_mod = @import("rtw89_io.zig");
+const init = @import("rtw89_init.zig");
 
 pub const Error = io_mod.Error || error{
     /// The DMAC is not on (its function bits read back clear).
@@ -249,12 +250,6 @@ fn checkMacEnabled(io: anytype) Error!void {
     if (v == 0xFFFF_FFFF or v == 0xDEAD_BEEF or v & want != want) return error.MacNotEnabled;
 }
 
-/// The packet memories' quotas while the firmware is downloaded
-/// (`rtw8922a_dle_mem_pcie[RTW89_QTA_DLFW]`): WDE's least and most pages
-/// of its five queues (the WLAN CPU's from the normal mode's), PLE's of
-/// its thirteen.
-const WDE_QTA_DLFW = [5][2]u32{ .{ 0, 0 }, .{ 6, 6 }, .{ 0, 0 }, .{ 0, 0 }, .{ 0, 0 } };
-const PLE_QTA_DLFW = [13]u32{ 0, 0, 32, 256, 0, 0, 0, 0, 0, 0, 1, 0, 0 };
 /// The H2C channel's pages while the firmware is downloaded
 /// (`hfc_prec_cfg_c2`): 256, which its 6-bit field cannot hold; Linux
 /// writes it masked, which is 0, and so does this.
@@ -270,28 +265,7 @@ pub fn dmacPreInit(io: anytype) Error!void {
     io.set32(regs.DMAC_TABLE_CTRL, regs.DMAC_ADDR_MODE);
 
     // DLE (`rtw89_mac_dle_init`, `RTW89_QTA_DLFW`).
-    try checkMacEnabled(io);
-    io.clr32(regs.DMAC_FUNC_EN, regs.DLE_WDE_EN | regs.DLE_PLE_EN);
-    io.set32(regs.DMAC_CLK_EN, regs.DLE_WDE_CLK_EN | regs.DLE_PLE_CLK_EN);
-    var v = io.r32(regs.WDE_PKTBUF_CFG);
-    v = replace(v, regs.PAGE_SEL_MASK, regs.WDE_PAGE_SEL_64);
-    v = replace(v, regs.START_BOUND_MASK, 0);
-    v = replace(v, regs.FREE_PAGE_NUM_MASK, 0);
-    io.w32(regs.WDE_PKTBUF_CFG, v);
-    v = io.r32(regs.PLE_PKTBUF_CFG);
-    v = replace(v, regs.PAGE_SEL_MASK, regs.PLE_PAGE_SEL_128);
-    v = replace(v, regs.START_BOUND_MASK, 212992 / regs.DLE_BOUND_UNIT);
-    v = replace(v, regs.FREE_PAGE_NUM_MASK, 2928);
-    io.w32(regs.PLE_PKTBUF_CFG, v);
-    for (WDE_QTA_DLFW, 0..) |q, i| {
-        io.w32(regs.WDE_QTA0_CFG + 4 * @as(u32, @intCast(i)), regs.field(regs.QTA_MIN_MASK, q[0]) | regs.field(regs.QTA_MAX_MASK, q[1]));
-    }
-    for (PLE_QTA_DLFW, 0..) |q, i| {
-        io.w32(regs.PLE_QTA0_CFG + 4 * @as(u32, @intCast(i)), regs.field(regs.QTA_MIN_MASK, q) | regs.field(regs.QTA_MAX_MASK, q));
-    }
-    io.set32(regs.DMAC_FUNC_EN, regs.DLE_WDE_EN | regs.DLE_PLE_EN);
-    _ = try io.poll32(regs.WDE_INI_STATUS, regs.DLE_MGN_INI_RDY, regs.DLE_MGN_INI_RDY, 1, 2000);
-    _ = try io.poll32(regs.PLE_INI_STATUS, regs.DLE_MGN_INI_RDY, regs.DLE_MGN_INI_RDY, 1, 2000);
+    try init.dleInit(io, &init.DLE_DLFW);
 
     // HFC (`rtw89_mac_hfc_init(reset, !en, h2c_en)`).
     try checkMacEnabled(io);

@@ -32,6 +32,9 @@
 //! - `ioctl(NODE_ATTACH)`, `ioctl(NODE_KICK)`: a device node of the
 //!   driver's own, whose `open`s and `ioctl`s the kernel forwards to it
 //!   through memory the two share (below, "A device node");
+//! - `ioctl(WIFI_ATTACH)`, `ioctl(WIFI_KICK)`: for a Wi-Fi radio, the
+//!   kernel's 802.11 station layer on the other side of memory the two
+//!   share (below, "A Wi-Fi radio");
 //! - `ioctl(BUS_MASTER)`: the device may answer to memory and do DMA;
 //! - `ioctl(CONFIG_READ)`: a word of its configuration space;
 //! - `ioctl(FAULTS)`: the IOMMU's faults for it since it was claimed;
@@ -1131,3 +1134,167 @@ pub fn drmGiveAt(at: u32, bytes: u32, size: u32, dir: u32) bool {
 fn le32(b: *const [4]u8) u32 {
     return @as(u32, b[0]) | @as(u32, b[1]) << 8 | @as(u32, b[2]) << 16 | @as(u32, b[3]) << 24;
 }
+
+// A Wi-Fi radio whose driver is the process.
+//
+// The kernel's 802.11 station layer is on the other side (`wlan0`, and
+// `nl80211` above it): the device's slot is made a radio by whoever may
+// start its driver (`kernel/driver_programs.zig`), and the process
+// attaches to it with `WIFI_ATTACH`, which gives the radio's address,
+// its bands and whether it scans by itself, and makes the memory the two
+// share, `mmap` at `WIFI_OFFSET`: a header (`WifiHeader`, the first page)
+// of four counters and an entry for each slot, then `WIFI_SLOTS` pages
+// for what the kernel asks (frames to send, a channel to go to, a scan),
+// then as many for what the process tells (frames heard, a scan's end).
+// The radio's interface comes with the attach and goes with the claim.
+//
+// The rings are kept as a network card's are (above): one producer and
+// one consumer each, free-running counters, the entry and the page
+// written before the counter, everything copied by the kernel before it
+// looks at it. The kernel tells the process by ending its `read` when it
+// put an entry into a ring the process had emptied; the process tells
+// the kernel with `WIFI_KICK`, and the kernel takes everything in then,
+// on the process's thread.
+
+/// The `mmap` offset of the shared memory.
+pub const WIFI_OFFSET: u64 = 15 << REGION_SHIFT;
+/// Entries in each direction (a card's own receive ring is as long).
+pub const WIFI_SLOTS: u32 = 64;
+/// The bytes of a slot: a page, so no frame crosses one.
+pub const WIFI_BUF: u32 = 4096;
+/// The shortest frame heard that is taken: an acknowledgement's header.
+pub const WIFI_MIN_FRAME: u32 = 10;
+pub const WIFI_SIZE: u64 = 4096 + 2 * @as(u64, WIFI_SLOTS) * WIFI_BUF;
+
+/// What an entry from the kernel asks (`WifiEntry.kind`): send the frame
+/// in its page on the channel the radio is on; go to channel `freq`; scan
+/// as the `WifiScan` in its page says (a radio that scans by itself);
+/// stop the scan.
+pub const WIFI_TX_FRAME: u16 = 1;
+pub const WIFI_TX_CHANNEL: u16 = 2;
+pub const WIFI_TX_SCAN: u16 = 3;
+pub const WIFI_TX_SCAN_ABORT: u16 = 4;
+/// What an entry from the process tells: a frame heard on `freq` with
+/// `signal` dBm, the frame in its page; the scan ended (`flags` has
+/// `WIFI_SCAN_ABORTED` when it was stopped). The radio goes back to the
+/// channel it was on before the scan by itself.
+pub const WIFI_RX_FRAME: u16 = 1;
+pub const WIFI_RX_SCAN_DONE: u16 = 2;
+pub const WIFI_SCAN_ABORTED: u16 = 1;
+
+/// An entry of either ring.
+pub const WifiEntry = extern struct {
+    kind: u16 = 0,
+    flags: u16 = 0,
+    len: u32 = 0,
+    freq: u32 = 0,
+    signal: i32 = 0,
+};
+
+pub const WifiHeader = extern struct {
+    /// What the kernel has put in, and the process taken.
+    tx_head: u32 align(64),
+    tx_tail: u32 align(64),
+    /// What the process has put in, and the kernel taken in.
+    rx_head: u32 align(64),
+    rx_tail: u32 align(64),
+    tx: [WIFI_SLOTS]WifiEntry align(64),
+    rx: [WIFI_SLOTS]WifiEntry,
+    /// The driver's own counters: written by the process, read by the
+    /// tests only.
+    counters: [32]u64 align(64),
+};
+
+comptime {
+    if (@sizeOf(WifiHeader) > 4096) @compileError("the header is one page");
+}
+
+/// Where slot `i` of the kernel's ring is in the shared memory.
+pub fn wifiTxBuf(i: u32) u64 {
+    return 4096 + @as(u64, i % WIFI_SLOTS) * WIFI_BUF;
+}
+
+/// Where slot `i` of the process's ring is.
+pub fn wifiRxBuf(i: u32) u64 {
+    return 4096 + (@as(u64, WIFI_SLOTS) + i % WIFI_SLOTS) * WIFI_BUF;
+}
+
+/// How many entries a ring's consumer may take: null when the counters
+/// cannot be.
+pub fn wifiFilled(head: u32, tail: u32) ?u32 {
+    const n = head -% tail;
+    return if (n > WIFI_SLOTS) null else n;
+}
+
+/// The radio scans by itself (its firmware): the kernel asks for a whole
+/// scan with `WIFI_TX_SCAN` rather than visiting the channels itself.
+pub const WIFI_F_SCAN: u16 = 1;
+/// The bands it has (`WifiAttach.bands`), a bit per `nl80211_band`.
+pub const WIFI_BAND_2GHZ: u32 = 1 << 0;
+pub const WIFI_BAND_5GHZ: u32 = 1 << 1;
+
+/// `WIFI_ATTACH`: the radio's address, what it does and its bands, in;
+/// the shared memory's size and `mmap` offset and the radio's wiphy
+/// number, out.
+pub const WifiAttach = extern struct {
+    mac: [6]u8,
+    flags: u16 = 0,
+    bands: u32 = WIFI_BAND_2GHZ,
+    wiphy: u32 = 0,
+    size: u64 = 0,
+    offset: u64 = 0,
+};
+
+/// Whether what an attach says is one the kernel takes: an address that
+/// is one station's (not a group's, not zero), its flags and bands known,
+/// a band at least.
+pub fn wifiAttachValid(a: *const WifiAttach) bool {
+    if ((a.mac[0] & 1) != 0 or (a.mac[0] | a.mac[1] | a.mac[2] | a.mac[3] | a.mac[4] | a.mac[5]) == 0) return false;
+    if (a.flags & ~WIFI_F_SCAN != 0) return false;
+    return a.bands != 0 and a.bands & ~(WIFI_BAND_2GHZ | WIFI_BAND_5GHZ) == 0;
+}
+
+pub const WIFI_SCAN_FREQS = 64;
+pub const WIFI_SCAN_SSIDS = 4;
+pub const WIFI_SCAN_IE = 256;
+
+/// A scan as the kernel asks it (`WIFI_TX_SCAN`'s page): the channels,
+/// the SSIDs to probe for (none: listen only), the elements to add to the
+/// probes, the BSSID probed for. A channel where the rules forbid sending
+/// first is in `passive` (a bit per channel): listened on only.
+pub const WifiScan = extern struct {
+    n_freqs: u16 = 0,
+    n_ssids: u8 = 0,
+    _pad: u8 = 0,
+    ie_len: u16 = 0,
+    bssid: [6]u8 = @splat(0xFF),
+    passive: u64 = 0,
+    freqs: [WIFI_SCAN_FREQS]u32 = @splat(0),
+    ssid_len: [WIFI_SCAN_SSIDS]u8 = @splat(0),
+    ssids: [WIFI_SCAN_SSIDS][32]u8 = @splat(@splat(0)),
+    ie: [WIFI_SCAN_IE]u8 = @splat(0),
+
+    /// Whether it is one that can be (for the driver, which takes it from
+    /// memory the kernel writes, as the kernel takes what the driver
+    /// writes: checked before it is used).
+    pub fn valid(s: *const WifiScan) bool {
+        if (s.n_freqs == 0 or s.n_freqs > WIFI_SCAN_FREQS or s.n_ssids > WIFI_SCAN_SSIDS or s.ie_len > WIFI_SCAN_IE) return false;
+        for (s.ssid_len[0..s.n_ssids]) |l| if (l > 32) return false;
+        return true;
+    }
+
+    pub fn ssid(s: *const WifiScan, k: usize) []const u8 {
+        return s.ssids[k][0..s.ssid_len[k]];
+    }
+
+    pub fn isPassive(s: *const WifiScan, k: usize) bool {
+        return s.n_ssids == 0 or s.passive & (@as(u64, 1) << @intCast(k)) != 0;
+    }
+};
+
+comptime {
+    if (@sizeOf(WifiScan) > WIFI_BUF) @compileError("a scan is one slot");
+}
+
+pub const WIFI_ATTACH = ioc(R | W, 25, @sizeOf(WifiAttach));
+pub const WIFI_KICK = ioc(0, 26, 0);

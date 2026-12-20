@@ -16,7 +16,10 @@
 //! stack on `wlan0`, while `eth0` keeps an address of its own; the station
 //! as `GET_STATION` tells it; and leaving. With `wrong`, the passphrase
 //! is another: the AP turns the handshake down and the station is told
-//! it was deauthenticated. Last, what the AP saw is checked.
+//! it was deauthenticated. Last, what the AP saw is checked. With
+//! `radio`, `wlan0` is a radio whose driver is a process (`wifi_radio.zig`,
+//! which has the AP), the join is WPA2's without IP over `wlan0`, and the
+//! AP is not looked at.
 //!
 //! WPA3 goes further, against an AP that offers SAE's group 19 alone and
 //! asks for an anti-clogging token: a commit in group 20 turned down;
@@ -171,7 +174,9 @@ fn expect(ok: bool, check: u64) void {
 
 /// `kernel`: WPA2, with wlan0's address from the kernel's DHCP
 /// (`kernelIp`) instead of this program's.
-const Mode = enum { wpa2, wpa3, wrong, kernel };
+/// `radio`: WPA2 on a radio whose driver is a process (`wifi_radio.zig`,
+/// which has the AP): nothing of the AP's is looked at here.
+const Mode = enum { wpa2, wpa3, wrong, kernel, radio };
 
 // Netlink.
 
@@ -385,6 +390,12 @@ pub fn main() noreturn {
     expect(args.len == 2, 1);
     const arg = std.mem.span(args[1]);
     const mode: Mode = std.meta.stringToEnum(Mode, arg) orelse .wpa2;
+    // The AP is the radio driver's own: this program only joins it.
+    if (mode == .radio) {
+        run(mode);
+        _ = lib.syscall(Sys.exit_group, 0, 0, 0);
+        unreachable;
+    }
 
     // The access point, in a child of its own (gone with this process).
     var stop: [2]i32 = undefined;
@@ -451,6 +462,7 @@ pub fn main() noreturn {
             // (Brought down, the station leaves with a deauthentication.)
             expect(c.deauths_rx == 1 and c.rx_dropped == 0, 167);
         },
+        .radio => unreachable,
     }
     _ = lib.syscall(Sys.exit_group, 0, 0, 0);
     unreachable;
@@ -582,6 +594,7 @@ fn run(mode: Mode) void {
         if (scanFor(ifindex, &ev_buf, &bssid, &bss_ies, &bss_ies_len, &listed)) break;
         if (scans == SCANS - 1) {
             // Not found: what the AP and the station saw, then the check fails.
+            if (ap_child == 0) expect(false, 26);
             _ = lib.syscall(Sys.write, ap_stop, @intFromPtr("x"), 1);
             var c: ap.Counters = .{};
             _ = lib.syscall(Sys.read, ap_result, @intFromPtr(&c), @sizeOf(ap.Counters));
@@ -836,7 +849,8 @@ fn run(mode: Mode) void {
         expect(std.mem.eql(u8, in[0..6], &@as([6]u8, @splat(0xFF))) and std.mem.eql(u8, in[14..n], "myos-group"), 111);
     }
 
-    ipOverWlan(pk, ifindex, own_addr, udp);
+    // (IP beside eth0 is not what a radio of a process changes.)
+    if (mode != .radio) ipOverWlan(pk, ifindex, own_addr, udp);
 
     // The station as GET_STATION tells it.
     a = .{};
@@ -1609,7 +1623,9 @@ fn noAnswerReport(pk: u64, ifindex: u32, bssid: [6]u8, udp: u64, ev_buf: *[4096]
         }
     } else lib.print("wifi_join: GET_STATION: no station\n", .{});
     _ = ackOf(seq);
-    // The AP's view, as it was when told to stop.
+    // The AP's view, as it was when told to stop (not this program's
+    // with `radio`).
+    if (ap_child == 0) return;
     _ = lib.syscall(Sys.write, ap_stop, @intFromPtr("x"), 1);
     var c: ap.Counters = .{};
     _ = lib.syscall(Sys.read, ap_result, @intFromPtr(&c), @sizeOf(ap.Counters));

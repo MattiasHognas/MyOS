@@ -44,6 +44,8 @@
 //! For a device whose programs reach it through `ioctl`s of its own
 //! (`pcnode.zig`), a node in `/dev` whose `open`s and `ioctl`s the
 //! kernel forwards to the driver, through slots of memory the two share.
+//! For a radio (`pcradio.zig`), as for a display, with the 802.11 station: a ring
+//! of what the station asks and one of what the driver heard.
 //!
 //! **Taken back.** The device is stopped (MSI and MSI-X off, memory, I/O
 //! and bus mastering off), its domain taken down (its DMA stopped and
@@ -88,6 +90,7 @@ const pcblock = @import("pcblock.zig");
 const pcgpu = @import("pcgpu.zig");
 const pcnode = @import("pcnode.zig");
 const served = @import("drm/served.zig");
+const pcradio = @import("pcradio.zig");
 const clock = @import("clock.zig");
 const thread = @import("thread.zig");
 const stats = @import("stats.zig");
@@ -137,6 +140,8 @@ pub const Slot = struct {
     /// Its DRM node, when its driver made one (`drm/served.zig`): the
     /// kernel's from then on, as `node`.
     drm_node: ?*pcnode.Node = null,
+    /// Its radio, when it is one whose driver is a process (`pcradio.zig`).
+    radio: ?*pcradio.Radio = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
@@ -201,6 +206,7 @@ pub const Claim = struct {
     /// For a node's driver (`pcnode.zig`): the node it serves, set at its
     /// attach under the slot's lock.
     served: ?*pcnode.Node = null,
+    wifi_mem: ?*memfd.Object = null,
     /// The times the driver was told of frames to send or requests since
     /// its last `read` (under the slot's lock).
     events: u64 = 0,
@@ -406,6 +412,8 @@ fn stop(c: *Claim) void {
     pcgpu.detach(c);
     // A node's calls end; the node waits for the next driver.
     pcnode.detach(c);
+    // A radio's station goes, on a thread of the kernel's.
+    pcradio.detach(c);
     msi.disableAll(d);
     pci.write16(d, 0x04, (pci.read16(d, 0x04) & ~@as(u16, 0b111)) | (1 << 10));
     iommu.detach(&c.domain, d);
@@ -416,6 +424,7 @@ fn stop(c: *Claim) void {
     if (c.block_mem) |m| memfd.release(m);
     if (c.gpu_mem) |m| memfd.release(m);
     if (c.node_mem) |m| memfd.release(m);
+    if (c.wifi_mem) |m| memfd.release(m);
     for (c.input_mem[0..c.n_inputs]) |m| if (m) |one| memfd.release(one);
 }
 
@@ -484,6 +493,13 @@ pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u6
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
     const how: MapHow = .{ .hint = hint, .length = length, .prot = prot, .flags = flags, .writable = writable };
+    // (The highest region first: each test below takes every offset above
+    // its own.)
+    if (offset >= uapi.WIFI_OFFSET) {
+        // A radio's rings.
+        if (offset != uapi.WIFI_OFFSET or length > uapi.WIFI_SIZE) return err(.INVAL);
+        return mapRings(p, c, .wifi, 0, how);
+    }
     if (offset >= uapi.DRM_BUFFER_OFFSET) {
         // A buffer of a DRM node's driver, by its bus address.
         const mem, const at = served.bufferOf(c, offset - uapi.DRM_BUFFER_OFFSET, length) orelse return err(.INVAL);
@@ -537,13 +553,14 @@ noinline fn mapMemory(p: *@import("process.zig").Process, mem: *memfd.Object, at
 
 /// The rings of one kind a claim has attached, held while they are
 /// mapped.
-const Rings = enum { node, gpu, block, net, input };
+const Rings = enum { wifi, node, gpu, block, net, input };
 
 noinline fn mapRings(p: *@import("process.zig").Process, c: *Claim, which: Rings, number: u32, how: MapHow) u64 {
     const mem = blk: {
         const held = c.slot.lock.acquire();
         defer c.slot.lock.release(held);
         const m = switch (which) {
+            .wifi => c.wifi_mem,
             .node => c.node_mem,
             .gpu => c.gpu_mem,
             .block => c.block_mem,
@@ -638,6 +655,8 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.DRM_BUFFER_NEW => served.bufferNew(c, arg),
         uapi.DRM_BUFFER_FREE => served.bufferFree(c, arg),
         uapi.DRM_EVENT => served.event(c, arg),
+        uapi.WIFI_ATTACH => pcradio.attach(c, arg),
+        uapi.WIFI_KICK => pcradio.kick(c),
         else => err(.NOTTY),
     };
 }

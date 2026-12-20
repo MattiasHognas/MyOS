@@ -2849,14 +2849,19 @@ Next free id: HW-28
     chip version, thermal calibration, secure-boot key choice, RF block,
     MAC address), the firmware file's parsing (its key pool, the BB
     MCU's element), the DMAC and PCIe set-up, the rings and the H2C
-    channel, and both firmwares' download up to the firmware's start.
-    The program is run by hand, not by the kernel.
-  - *Still to write*: C2H and the RX ring, the MAC's own init after the
-    firmware (`sys_init`, `trx_init`), the kernel's side of a radio
-    driven by a process (a driver attached to the station layer),
-    scanning by the firmware; then the security CAM, channel switches,
-    the BB and RF tables from the firmware's elements, RF calibration,
-    data TX and RX, joining.
+    channel, both firmwares' download up to the firmware's start, the
+    MAC's own init after it for the first band (`sys_init`, `trx_init`)
+    and the PCIe side's, the RX queue and the firmware's C2H messages,
+    scanning by the firmware (for its version's layouts), and the
+    kernel's side of a radio driven by a process (`kernel/pcradio.zig`,
+    tried in QEMU with a fake radio process). The program is run by
+    hand, not by the kernel.
+  - *Still to write*: the second band as Linux enables it on a BE chip
+    (DBCC: the second CMAC and BB, the firmware told); the role and
+    MAC ID the firmware scans and joins for; the card's interrupts (the
+    RX queue is polled now); the security CAM, channel switches, the BB
+    and RF tables from the firmware's elements, RF calibration, a
+    frame's signal from the PPDU status, data TX and RX, joining.
   - *Waits for the card*: every register's behaviour, which so far
     only a model of it has answered; the secure-boot key the card's
     efuse chooses; the two config-space writes (HW-27); then the kernel

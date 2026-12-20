@@ -16,6 +16,7 @@
 const std = @import("std");
 const rtw = @import("rtw89");
 const regs = rtw.regs;
+const mr = rtw.regs_mac;
 
 pub const Write = struct { off: u32, width: u8, value: u32 };
 
@@ -50,6 +51,27 @@ pub const Model = struct {
     boots: u32 = 0,
     /// Fail the next `fail_downloads` downloads with a checksum error.
     fail_downloads: u32 = 0,
+    /// The flow control reports one page fewer than it has.
+    hfc_lies: bool = false,
+
+    /// The firmware at work: the RX queue it fills, what it was told.
+    pending: std.ArrayList([]u8) = .empty,
+    rx_hw: u32 = 0,
+    rx_tag: u32 = 1,
+    cmds: std.ArrayList(Cmd) = .empty,
+    pkts: [256]?u16 = @splat(null),
+    chans: [64]ScanChan = undefined,
+    n_chans: usize = 0,
+    /// A scan started waits for its stop (to test an abort).
+    scan_hold: bool = false,
+    scan_held: bool = false,
+    /// An access point the scan hears: on its channel, its frame (a
+    /// beacon or probe response) with its signal's raw value.
+    ap_ch: u8 = 0,
+    ap_frame: []const u8 = &.{},
+    ap_rssi_raw: u16 = 0,
+    /// Answer no command (the firmware hung).
+    mute: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) !*Model {
         const m = try gpa.create(Model);
@@ -63,6 +85,9 @@ pub const Model = struct {
         m.headers.deinit(m.gpa);
         m.data[0].deinit(m.gpa);
         m.data[1].deinit(m.gpa);
+        for (m.pending.items) |p| m.gpa.free(p);
+        m.pending.deinit(m.gpa);
+        m.cmds.deinit(m.gpa);
         m.writes.deinit(m.gpa);
         m.violations.deinit(m.gpa);
         m.gpa.free(m.reg);
@@ -181,6 +206,17 @@ pub const Model = struct {
         if (base >= regs.BBMCU_ADDR_OFFSET + 0x6800 and base < regs.BBMCU_ADDR_OFFSET + 0x7000 and
             m.get(regs.DMAC_SYS_CR32B) & 0xFFFF != 0x7FF9)
             m.violate("BB MCU written before its preinit");
+        if (base >= 0x10000 and base < 0x18000 and base != regs.CMAC_FUNC_EN and base != regs.CK_EN) {
+            const on = m.get(regs.FEN_RST_ENABLE) & regs.CMAC0_FEN != 0 and
+                m.get(regs.CMAC_FUNC_EN) & regs.CMAC_FUNC_EN_SET == regs.CMAC_FUNC_EN_SET;
+            if (!on) m.violate("CMAC register written before its power and functions");
+        }
+        const hfc = (base >= mr.CH0_PAGE_CTRL and base < mr.CH0_PAGE_CTRL + 48) or base == mr.PUB_PAGE_CTRL1 or
+            base == mr.PUB_PAGE_CTRL2 or base == mr.WP_PAGE_CTRL1 or base == mr.WP_PAGE_CTRL2;
+        if (hfc and m.get(regs.HCI_FC_CTRL) & regs.HCI_FC_EN != 0) m.violate("flow control set while it runs");
+        const quota = (base >= regs.WDE_QTA0_CFG and base < regs.WDE_QTA0_CFG + 20) or
+            (base >= regs.PLE_QTA0_CFG and base < regs.PLE_QTA0_CFG + 52);
+        if (quota and m.get(regs.DMAC_FUNC_EN) & (regs.DLE_WDE_EN | regs.DLE_PLE_EN) != 0) m.violate("DLE quota set while it runs");
         if (base >= 0x8000 and base < regs.BBMCU_ADDR_OFFSET and m.mac_state != regs.MAC_ON)
             m.violate("MAC register written with the MAC off");
     }
@@ -237,6 +273,23 @@ pub const Model = struct {
                 m.raw(regs.PLE_INI_STATUS, rdy);
             },
             regs.HAXI_INIT_CFG1 => m.raw(base, new & ~regs.SET_BDRAM_BOUND),
+            regs.RXBD_RWPTR_CLR1 => {
+                m.rx_hw = 0;
+                m.rx_tag = 1;
+                m.raw(regs.rxbdIdx(rtw.pci.RXQ), 0);
+                m.raw(regs.rxbdIdx(rtw.pci.RPQ), 0);
+            },
+            // The MAC's own init: its parts say they are done.
+            mr.SS_CTRL => if (new & mr.SS_EN != 0) m.raw(base, new | mr.SS_INIT_DONE),
+            mr.MLO_INIT_CTL => if (old & mr.MLO_TABLE_REINIT != 0 and new & mr.MLO_TABLE_REINIT == 0) {
+                m.raw(base, new | mr.MLO_TABLE_INIT_DONE);
+            },
+            mr.ADDR_CAM_CTRL => m.raw(base, new & ~mr.ADDR_CAM_CLR),
+            mr.RESPBA_CAM_CTRL => m.raw(base, (new & ~mr.BACAM_RST_MASK) | regs.field(mr.BACAM_RST_MASK, mr.BACAM_RST_DONE)),
+            regs.HCI_FC_CTRL => if (new & regs.HCI_FC_EN != 0) {
+                m.raw(mr.PUB_PAGE_INFO1, 0);
+                m.raw(mr.PUB_PAGE_INFO2, regs.get(mr.PUBPG_ALL_MASK, m.get(mr.PUB_PAGE_CTRL2)) - @intFromBool(m.hfc_lies));
+            },
             regs.PLATFORM_ENABLE => {
                 const rose = old & regs.WCPU_EN == 0 and new & regs.WCPU_EN != 0;
                 if (rose and new & regs.HOLD_AFTER_RESET == 0 and m.get(regs.WCPU_FW_CTRL) & regs.WLANCPU_FWDL_EN != 0) {
@@ -251,6 +304,7 @@ pub const Model = struct {
             else => {},
         }
         if (base == regs.txbdIdx(rtw.pci.CH_H2C) and off == base and width == 2) m.kick(@truncate(new));
+        if (base == regs.rxbdIdx(rtw.pci.RXQ) and off == base and width == 2) m.deliver();
     }
 
     /// The H2C ring's new host index: the card takes each packet.
@@ -296,6 +350,7 @@ pub const Model = struct {
         if (len + 24 != pkt.len) return m.violate("H2C descriptor's length wrong");
         const body = pkt[24..];
         var ctrl = m.get(regs.WCPU_FW_CTRL);
+        if (kind == rtw.pci.TYPE_H2C and m.stage == 2) return m.command(body);
         if (kind == rtw.pci.TYPE_H2C) {
             if (ctrl & regs.H2C_PATH_RDY == 0) return m.violate("H2C before its path was ready");
             const h0 = std.mem.readInt(u32, body[0..4], .little);
@@ -339,5 +394,175 @@ pub const Model = struct {
             if (w1 & regs.bit(28) != 0) total += 8;
         }
         return total;
+    }
+
+    // The firmware at work.
+
+    pub const Cmd = struct { class: u8, func: u8, seq: u8, len: u32 };
+    pub const ScanChan = struct { ch: u8, band: u8, dfs: bool, pkt_ids: [8]u8, period: u32, w1: u32 };
+
+    /// An H2C command to the running firmware: recorded, and answered as
+    /// the firmware does (packet offloads, a scan's channels and start).
+    fn command(m: *Model, body: []const u8) void {
+        if (body.len < 8) return m.violate("H2C command shorter than its header");
+        const h0 = std.mem.readInt(u32, body[0..4], .little);
+        const h1 = std.mem.readInt(u32, body[4..8], .little);
+        if (regs.get(regs.genmask(13, 0), h1) != body.len) return m.violate("H2C header's length wrong");
+        const cat: u8 = @intCast(h0 & 3);
+        const class: u8 = @intCast(regs.get(regs.genmask(7, 2), h0));
+        const func: u8 = @intCast(regs.get(regs.genmask(15, 8), h0));
+        const seq: u8 = @intCast(h0 >> 24);
+        m.cmds.append(m.gpa, .{ .class = class, .func = func, .seq = seq, .len = @intCast(body.len - 8) }) catch {};
+        if (m.mute or cat != 1 or class != rtw.scan.H2C_CL_MAC_FW_OFLD) return;
+        const b = body[8..];
+        switch (func) {
+            rtw.scan.H2C_FUNC_PACKET_OFLD => {
+                const w = std.mem.readInt(u32, b[0..4], .little);
+                const id: u8 = @truncate(w);
+                const op: u8 = @intCast(regs.get(regs.genmask(10, 8), w));
+                const len: u16 = @intCast(w >> 16);
+                if (op == rtw.scan.PKT_OFLD_ADD) {
+                    if (len + 4 != b.len) m.violate("packet offload's length wrong");
+                    const taken = m.pkts[id] == null and len >= 24;
+                    if (taken) m.pkts[id] = len;
+                    m.c2h(1, 2, .{ id | @as(u32, op) << 8 | @as(u32, if (taken) len else 0) << 16, 0 });
+                } else {
+                    if (m.pkts[id] == null) m.violate("a packet deleted that was not added");
+                    m.pkts[id] = null;
+                    m.c2h(1, 2, .{ id | @as(u32, op) << 8, 0 });
+                }
+            },
+            rtw.scan.H2C_FUNC_ADD_SCANOFLD_CH => {
+                const n = b[0];
+                if (b[1] != 8 or b.len != 4 + @as(usize, n) * 32) m.violate("scan list's size wrong");
+                m.n_chans = 0;
+                for (0..n) |i| {
+                    const e = b[4 + 32 * i ..][0..32];
+                    const w0 = std.mem.readInt(u32, e[0..4], .little);
+                    const w1 = std.mem.readInt(u32, e[4..8], .little);
+                    var c: ScanChan = .{ .ch = @intCast(w0 >> 24), .band = @intCast(regs.get(regs.genmask(4, 3), w1)), .dfs = w1 & regs.bit(5) != 0, .pkt_ids = e[12..20].*, .period = std.mem.readInt(u32, e[28..32], .little), .w1 = w1 };
+                    for (c.pkt_ids) |id| if (id != 0xFF and m.pkts[id] == null) m.violate("a channel probes with a packet not added");
+                    if (regs.get(regs.genmask(23, 16), w0) != c.ch) m.violate("scan channel's centre not its primary");
+                    c.period = if (c.period == 0) w0 & 0xFF else c.period;
+                    m.chans[i] = c;
+                    m.n_chans += 1;
+                }
+                m.doneAck(func, seq, 0);
+            },
+            rtw.scan.H2C_FUNC_SCANOFLD_BE => {
+                const w0 = std.mem.readInt(u32, b[0..4], .little);
+                const start = w0 & 3 == 1;
+                m.doneAck(func, seq, 0);
+                if (!start) {
+                    if (m.scan_held) m.scanRsp(0, 5, 1);
+                    m.scan_held = false;
+                    return;
+                }
+                if (b.len != 40) m.violate("scan command's size not this firmware's");
+                if (m.n_chans == 0) m.violate("scan started with no channels");
+                if (m.scan_hold) {
+                    m.scan_held = true;
+                    return;
+                }
+                for (m.chans[0..m.n_chans]) |c| {
+                    m.scanRsp(c.ch, 3, 0);
+                    if (c.ch == m.ap_ch and m.ap_frame.len != 0) m.frame(m.ap_frame, m.ap_rssi_raw);
+                    m.scanRsp(c.ch, 4, 0);
+                }
+                m.n_chans = 0;
+                m.scanRsp(0, 5, 1);
+            },
+            else => {},
+        }
+    }
+
+    fn doneAck(m: *Model, func: u8, seq: u8, ret: u8) void {
+        m.c2h(0, 1, .{ 1 | @as(u32, rtw.scan.H2C_CL_MAC_FW_OFLD) << 2 | @as(u32, func) << 8 | @as(u32, ret) << 16 | @as(u32, seq) << 24, 0 });
+    }
+
+    fn scanRsp(m: *Model, ch: u8, reason: u32, status: u32) void {
+        const band: u32 = if (ch > 14) 1 else 0;
+        m.c2hScan(.{ ch | reason << 16 | status << 20, 0, 0, band << 24, 0, 0, 0 });
+    }
+
+    /// A C2H message: header (category MAC), `w2` on.
+    fn c2h(m: *Model, class: u32, func: u32, w: [2]u32) void {
+        var p: [16]u8 = undefined;
+        std.mem.writeInt(u32, p[0..4], 1 | class << 2 | func << 8, .little);
+        std.mem.writeInt(u32, p[4..8], 16, .little);
+        std.mem.writeInt(u32, p[8..12], w[0], .little);
+        std.mem.writeInt(u32, p[12..16], w[1], .little);
+        m.queue(10, &p, null);
+    }
+
+    fn c2hScan(m: *Model, w: [7]u32) void {
+        var p: [36]u8 = undefined;
+        std.mem.writeInt(u32, p[0..4], 1 | 1 << 2 | 9 << 8, .little);
+        std.mem.writeInt(u32, p[4..8], 36, .little);
+        for (w, 0..) |x, i| std.mem.writeInt(u32, p[8 + 4 * i ..][0..4], x, .little);
+        m.queue(10, &p, null);
+    }
+
+    /// A log line of the firmware's (`RTW89_MAC_C2H_FUNC_C2H_LOG`).
+    pub fn c2hLog(m: *Model) void {
+        m.c2h(0, 2, .{ 0x6f6c, 0 });
+    }
+
+    /// A frame heard, with its PHY report's signal.
+    pub fn frame(m: *Model, f: []const u8, rssi_raw: u16) void {
+        m.queue(0, f, rssi_raw);
+    }
+
+    /// A packet for the RX queue: its descriptor (short, with a PHY
+    /// report when there is a signal) and the packet, sent when a buffer
+    /// is free.
+    pub fn queue(m: *Model, kind: u32, pkt: []const u8, rssi_raw: ?u16) void {
+        const phy: usize = if (rssi_raw != null) 8 else 0;
+        const buf = m.gpa.alloc(u8, 24 + phy + pkt.len) catch return;
+        @memset(buf, 0);
+        const d0 = @as(u32, @intCast(pkt.len)) | kind << 24 | @as(u32, if (phy != 0) 1 else 0) << 22;
+        std.mem.writeInt(u32, buf[0..4], d0, .little);
+        if (rssi_raw) |r| std.mem.writeInt(u32, buf[24..28], r, .little);
+        @memcpy(buf[24 + phy ..], pkt);
+        m.pending.append(m.gpa, buf) catch return m.gpa.free(buf);
+        m.deliver();
+    }
+
+    /// The pending packets put in the RX buffers the host has given back
+    /// (the ring full when the card's index reaches the host's).
+    fn deliver(m: *Model) void {
+        const idx_reg = regs.rxbdIdx(rtw.pci.RXQ);
+        const base_l = m.get(regs.rxbdDesaL(rtw.pci.RXQ));
+        const base_h = m.get(regs.rxbdDesaL(rtw.pci.RXQ) + 4);
+        const ring = @as(u64, base_h) << 32 | base_l;
+        while (m.pending.items.len > 0) {
+            const host = m.get(idx_reg) & 0xFFF;
+            if (m.rx_hw == host) return;
+            const bd = m.dmaSlice(ring + m.rx_hw * 8, 8) orelse return m.violate("RX ring not in DMA memory");
+            const len = std.mem.readInt(u16, bd[0..2], .little);
+            const opt = std.mem.readInt(u16, bd[2..4], .little);
+            const lo = std.mem.readInt(u32, bd[4..8], .little);
+            const hi: u64 = regs.get(regs.genmask(13, 6), opt);
+            const p = m.pending.orderedRemove(0);
+            defer m.gpa.free(p);
+            if (p.len + 4 > len) return m.violate("RX buffer smaller than a packet");
+            const dst = m.dmaMut(hi << 32 | lo, p.len + 4) orelse return m.violate("RX buffer not in DMA memory");
+            @memcpy(dst[4..], p);
+            const info = @as(u32, @intCast(p.len)) | regs.bit(14) | m.rx_tag << 16;
+            std.mem.writeInt(u32, dst[0..4], info, .little);
+            m.rx_tag = m.rx_tag % 0x1FFF + 1;
+            m.rx_hw = (m.rx_hw + 1) % rtw.pci.RX_LEN;
+            m.raw(idx_reg, (m.get(idx_reg) & 0xFFFF) | m.rx_hw << 16);
+        }
+    }
+
+    fn dmaMut(m: *Model, iova: u64, len: usize) ?[]u8 {
+        for (m.dma) |r| {
+            if (iova >= r.iova and iova + len <= r.iova + r.mem.len) {
+                const at: usize = @intCast(iova - r.iova);
+                return r.mem[at..][0..len];
+            }
+        }
+        return null;
     }
 };

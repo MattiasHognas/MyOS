@@ -15,6 +15,7 @@
 const std = @import("std");
 const regs = @import("rtw89_regs.zig");
 const io_mod = @import("rtw89_io.zig");
+const m = @import("rtw89_regs_mac.zig");
 
 pub const Error = io_mod.Error || error{
     /// The DMA memory given is smaller than the rings need.
@@ -23,6 +24,8 @@ pub const Error = io_mod.Error || error{
     RingFull,
     /// A packet larger than its slot.
     TooLarge,
+    /// A register of the link read back as the link's error value.
+    LinkUnreadable,
 };
 
 pub const TX_CHANNELS = 13;
@@ -51,6 +54,10 @@ const RPKT_LEN_MASK = regs.genmask(13, 0);
 const RPKT_TYPE_MASK = regs.genmask(29, 24);
 const TXBD_OPT_LS: u16 = 1 << 14;
 const BD_OPT_DMA_HI_MASK: u32 = regs.genmask(13, 6);
+/// An RX buffer's info word (`struct rtw89_pci_rxbd_info`).
+const RXBD_LS: u32 = regs.bit(14);
+const RXBD_WRITE_SIZE = regs.genmask(13, 0);
+const RXBD_TAG = regs.genmask(28, 16);
 
 /// DMA memory: what the card sees (`iova`) and what the driver writes.
 pub const Region = struct {
@@ -84,6 +91,11 @@ pub const Rings = struct {
     tx_rp: [TX_CHANNELS]u32 = @splat(0),
     rx_wp: [RX_CHANNELS]u32 = @splat(0),
     rx_rp: [RX_CHANNELS]u32 = @splat(0),
+    /// The tag the next RX buffer must carry (1 to 0x1FFF, then round).
+    rx_tag: [RX_CHANNELS]u32 = @splat(1),
+    /// RX buffers dropped: a tag that never came right, or a packet in
+    /// more than one buffer.
+    rx_dropped: u32 = 0,
 
     /// The rings over their memory, the RX descriptors pointing at their
     /// buffers (`rtw89_pci_init_rx_bd`).
@@ -132,6 +144,7 @@ pub const Rings = struct {
             const c: u32 = @intCast(ch);
             r.rx_wp[ch] = RX_LEN - 1;
             r.rx_rp[ch] = 0;
+            r.rx_tag[ch] = 1;
             io.w16(regs.rxbdNum(c), RX_LEN);
             const iova = r.rxRingIova(ch);
             io.w32(regs.rxbdDesaL(c), @truncate(iova));
@@ -155,6 +168,51 @@ pub const Rings = struct {
         const n = if (hw >= rp) hw - rp else TX_LEN - (rp - hw);
         r.tx_rp[CH_H2C] = hw;
         return n;
+    }
+
+    /// The RX buffers the card has filled on channel `ch` since the last
+    /// look (`rtw89_pci_rxbd_recalc`, the ring "full" when its indices are
+    /// equal: the host's index is the last buffer it gave back).
+    pub fn rxPending(r: *Rings, io: anytype, ch: usize) u32 {
+        const idx = io.r32(regs.rxbdIdx(@intCast(ch)));
+        const hw: u32 = regs.get(regs.TXBD_HW_IDX_MASK, idx) % RX_LEN;
+        const next = (r.rx_wp[ch] + 1) % RX_LEN;
+        r.rx_rp[ch] = hw;
+        return if (hw >= next) hw - next else RX_LEN - (next - hw);
+    }
+
+    /// The next filled RX buffer's bytes after its 4-byte info (the RX
+    /// descriptor and the packet), or null when it is to be dropped; each
+    /// call moves past one buffer (`rtw89_pci_rxbd_deliver_skbs`). The card
+    /// writes the info word last, with a tag counting up: a buffer whose
+    /// tag is not yet the expected one is looked at again, up to 1000
+    /// times. Give the buffers back with `rxDone`.
+    pub fn rxNext(r: *Rings, io: anytype, ch: usize) ?[]const u8 {
+        const at = (r.rx_wp[ch] + 1) % RX_LEN;
+        r.rx_wp[ch] = at;
+        const buf = r.rx_bufs.mem[(ch * RX_LEN + at) * RX_BUF_STRIDE ..][0..RX_BUF_SIZE];
+        const word: *align(1) const volatile u32 = @ptrCast(&buf[0]);
+        var info = std.mem.littleToNative(u32, word.*);
+        var tries: u32 = 0;
+        while (regs.get(RXBD_TAG, info) != r.rx_tag[ch] and tries < 1000) : (tries += 1) {
+            io.delayUs(1);
+            info = std.mem.littleToNative(u32, word.*);
+        }
+        r.rx_tag[ch] = regs.get(RXBD_TAG, info) % 0x1FFF + 1;
+        const len = regs.get(RXBD_WRITE_SIZE, info);
+        // (The first-segment bit is not kept by this chip: a buffer not
+        // also the last is a packet in more than one, which does not
+        // happen with buffers of the longest frame.)
+        if (tries == 1000 or info & RXBD_LS == 0 or len < 4 or len > RX_BUF_SIZE - 4) {
+            r.rx_dropped += 1;
+            return null;
+        }
+        return buf[4..][0..len];
+    }
+
+    /// The buffers taken given back to the card (`rtw89_pci_rxbd_deliver`).
+    pub fn rxDone(r: *Rings, io: anytype, ch: usize) void {
+        io.w16(regs.rxbdIdx(@intCast(ch)), @intCast(r.rx_wp[ch]));
     }
 
     fn h2cInFlight(r: *const Rings) u32 {
@@ -302,3 +360,61 @@ fn clearIndices(io: anytype) void {
 fn replace(v: u32, mask: u32, x: u32) u32 {
     return (v & ~mask) | regs.field(mask, x);
 }
+
+/// The host interface after the MAC's init (`rtw89_pci_ops_mac_post_init_be`):
+/// the link's latency reporting on, the AXI master on, the write-pointer
+/// DMA and every TX channel open (13 and 14 stay stopped), and the RX
+/// interrupts moderated: one per half ring or after 2 ms.
+pub fn postInit(io: anytype) Error!void {
+    try ltrSet(io);
+    io.clr32(regs.HAXI_INIT_CFG1, regs.STOP_AXI_MST);
+    io.mask32(regs.HAXI_MST_WDT_TIMEOUT_SEL, regs.HAXI_MST_WDT_TIMEOUT_SEL_MASK, 4);
+    io.clr32(regs.HAXI_DMA_STOP1, regs.STOP_WPDMA);
+    var v = io.r32(regs.HAXI_DMA_STOP1) | regs.stopCh(13) | regs.stopCh(14);
+    v &= ~(regs.TX_STOP1_MASK & regs.genmask(11, 0));
+    io.w32(regs.HAXI_DMA_STOP1, v);
+    io.clr32(regs.HAXI_DMA_STOP1, regs.stopCh(12));
+    io.mask32(m.PCIE_MIT0_TMR, m.PCIE_MIT0_RX_TMR_MASK, MIT0_TMR_UNIT_1MS);
+    v = io.r32(m.PCIE_MIT0_CNT);
+    v = replace(v, m.PCIE_RX_MIT0_CNT_MASK, @min(255, RX_LEN / 2));
+    v = replace(v, m.PCIE_RX_MIT0_TMR_CNT_MASK, 2);
+    io.w32(m.PCIE_MIT0_CNT, v);
+}
+
+const MIT0_TMR_UNIT_1MS = 0;
+
+/// A register the link could not read (`rtw89_pci_ltr_is_err_reg_val`).
+fn ltrBad(v: u32) bool {
+    return v == 0xFFFF_FFFF or v == 0xEAEA_EAEA;
+}
+
+/// `rtw89_pci_ltr_set_v2(true)`: the latency the card reports to the
+/// link, by the hardware, 500 us apart, idle after 3.2 ms.
+fn ltrSet(io: anytype) Error!void {
+    var ctrl0 = io.r32(m.LTR_CTRL_0);
+    var cfg0 = io.r32(m.LTR_CFG_0);
+    var cfg1 = io.r32(m.LTR_CFG_1);
+    var dec = io.r32(m.LTR_DECISION_CTRL_V1);
+    for ([_]u32{ ctrl0, cfg0, cfg1, dec, io.r32(m.LTR_LATENCY_IDX3_V1), io.r32(m.LTR_LATENCY_IDX1_V1), io.r32(m.LTR_LATENCY_IDX0_V1) }) |x| {
+        if (ltrBad(x)) return error.LinkUnreadable;
+    }
+    dec |= m.ENABLE_LTR_CTL_DECISION | m.LTR_HW_DEC_EN_V1;
+    ctrl0 |= m.LTR_HW_EN;
+    dec = replace(dec, m.LTR_SPACE_IDX_MASK, LTR_SPC_500US);
+    cfg0 = replace(cfg0, m.LTR_IDLE_TIMER_IDX_MASK, LTR_IDLE_TIMER_3_2MS);
+    cfg1 = replace(cfg1, m.LTR_CMAC0_RX_USE_PG_TH_MASK, 0xC0);
+    cfg1 = replace(cfg1, m.LTR_CMAC1_RX_USE_PG_TH_MASK, 0xC0);
+    cfg0 = replace(cfg0, m.LTR_IDX_ACTIVE_MASK, 1);
+    cfg0 = replace(cfg0, m.LTR_IDX_IDLE_MASK, 3);
+    dec = replace(dec, m.LTR_IDX_DISABLE_V1_MASK, 0);
+    io.w32(m.LTR_LATENCY_IDX3_V1, 0x9003_9003);
+    io.w32(m.LTR_LATENCY_IDX1_V1, 0x880B_880B);
+    io.w32(m.LTR_LATENCY_IDX0_V1, 0);
+    io.w32(m.LTR_DECISION_CTRL_V1, dec);
+    io.w32(m.LTR_CFG_0, cfg0);
+    io.w32(m.LTR_CFG_1, cfg1);
+    io.w32(m.LTR_CTRL_0, ctrl0);
+}
+
+const LTR_SPC_500US = 2;
+const LTR_IDLE_TIMER_3_2MS = 7;

@@ -975,3 +975,111 @@ fn pollGpu(check: *const fn (?*anyopaque) callconv(.c) bool, arg: ?*anyopaque) b
     }
     return false;
 }
+
+// A Wi-Fi radio: the kernel's station on the other side of the shared
+// memory (`uapi`, "A Wi-Fi radio whose driver is the process"). Driven
+// by the driver's own loop, not through `driver.Api`.
+
+/// What the kernel asked: its kind (`uapi.WIFI_TX_*`), channel, and the
+/// bytes of its slot (a frame, or a `uapi.WifiScan`), valid until `done`.
+pub const RadioRequest = struct { kind: u16, freq: u32, data: []const u8 };
+
+pub const Radio = struct {
+    base: [*]u8,
+    wiphy: u32,
+    /// The kernel's entries taken so far, and the process's put in and
+    /// not yet told of (`WIFI_KICK`).
+    tx_tail: u32 = 0,
+    untold: u32 = 0,
+
+    /// Attach to the device's radio: its address, `uapi.WIFI_F_*` and
+    /// bands. Null if the device is not one, or another driver has it.
+    pub fn attach(mac: [6]u8, flags: u16, bands: u32) ?Radio {
+        var req: uapi.WifiAttach = .{ .mac = mac, .flags = flags, .bands = bands };
+        if (failed(syscall6(SYS_IOCTL, fd, uapi.WIFI_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
+        const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared
+        if (failed(at)) return null;
+        return .{ .base = @ptrFromInt(at), .wiphy = req.wiphy };
+    }
+
+    pub fn header(r: *Radio) *uapi.WifiHeader {
+        return @ptrCast(@alignCast(r.base));
+    }
+
+    /// The kernel's next entry, or null when it has none (the kernel then
+    /// ends a `read` when it puts one in). A counter that cannot be is
+    /// none.
+    pub fn next(r: *Radio) ?RadioRequest {
+        const h = r.header();
+        const head = @atomicLoad(u32, &h.tx_head, .acquire);
+        const n = uapi.wifiFilled(head, r.tx_tail) orelse return null;
+        if (n == 0) return null;
+        const e = h.tx[r.tx_tail % uapi.WIFI_SLOTS];
+        const len = @min(e.len, uapi.WIFI_BUF);
+        return .{ .kind = e.kind, .freq = e.freq, .data = (r.base + uapi.wifiTxBuf(r.tx_tail))[0..len] };
+    }
+
+    /// The entry `next` gave is done with: its slot given back.
+    pub fn done(r: *Radio) void {
+        r.tx_tail +%= 1;
+        @atomicStore(u32, &r.header().tx_tail, r.tx_tail, .seq_cst);
+    }
+
+    /// Put an entry of the driver's in: whether there was room (the ring
+    /// full is told of first, and looked at again).
+    fn put(r: *Radio, kind: u16, flags: u16, freq: u32, signal: i32, data: []const u8) bool {
+        if (data.len > uapi.WIFI_BUF) return false;
+        const h = r.header();
+        const head = @atomicLoad(u32, &h.rx_head, .monotonic);
+        if (r.full(head)) {
+            r.kick();
+            if (r.full(head)) return false;
+        }
+        @memcpy((r.base + uapi.wifiRxBuf(head))[0..data.len], data);
+        h.rx[head % uapi.WIFI_SLOTS] = .{ .kind = kind, .flags = flags, .len = @intCast(data.len), .freq = freq, .signal = signal };
+        @atomicStore(u32, &h.rx_head, head +% 1, .release);
+        r.untold += 1;
+        return true;
+    }
+
+    fn full(r: *Radio, head: u32) bool {
+        const n = uapi.wifiFilled(head, @atomicLoad(u32, &r.header().rx_tail, .acquire)) orelse return true;
+        return n >= uapi.WIFI_SLOTS;
+    }
+
+    /// A frame heard on channel `freq` with `signal` dBm.
+    pub fn heard(r: *Radio, frame: []const u8, freq: u32, signal: i32) bool {
+        return r.put(uapi.WIFI_RX_FRAME, 0, freq, signal, frame);
+    }
+
+    /// The scan asked for ended (stopped, with `aborted`).
+    pub fn scanDone(r: *Radio, aborted: bool) bool {
+        return r.put(uapi.WIFI_RX_SCAN_DONE, if (aborted) uapi.WIFI_SCAN_ABORTED else 0, 0, 0, &.{});
+    }
+
+    /// What was put in told of.
+    pub fn kick(r: *Radio) void {
+        if (r.untold == 0) return;
+        r.untold = 0;
+        _ = syscall6(SYS_IOCTL, fd, uapi.WIFI_KICK, 0, 0, 0, 0);
+    }
+
+    /// Wait for the kernel's next entry or an interrupt, up to `timeout_ns`
+    /// (0: no limit): each MSI-X entry's interrupts since the last wait,
+    /// all 0 when the kernel put something in or the time ran out. What was
+    /// put in is told of first.
+    pub fn wait(r: *Radio, timeout_ns: u64) [uapi.IRQ_ENTRIES]u64 {
+        r.kick();
+        var counts: [uapi.IRQ_ENTRIES]u64 = @splat(0);
+        if (r.next() != null) return counts;
+        if (timeout_ns != 0) {
+            var pfd = [1]PollFd{.{ .fd = @intCast(fd), .events = POLLIN }};
+            const ts = [2]u64{ timeout_ns / 1_000_000_000, timeout_ns % 1_000_000_000 };
+            const n = syscall6(SYS_PPOLL, @intFromPtr(&pfd), 1, @intFromPtr(&ts), 0, 8, 0);
+            if (n == 0 or failed(n)) return counts;
+        }
+        const got = syscall6(SYS_READ, fd, @intFromPtr(&counts), @sizeOf(@TypeOf(counts)), 0, 0, 0);
+        if (failed(got)) counts = @splat(0);
+        return counts;
+    }
+};

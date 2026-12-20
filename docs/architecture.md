@@ -792,15 +792,23 @@ keyboard and mouse stay in the kernel
 
 The RTL8922AE Wi-Fi card's driver, `/usr/lib/myos/drivers/rtw89`
 (`src/drivers/rtw89_main.zig` and the `rtw89_*.zig` beside it, Linux's
-`rtw89` the reference), is not in the kernel's list and is run by hand:
-it has not yet run on the card. It reads its firmware from
+`rtw89` the reference), is run by hand: it has not yet run on the card.
+The kernel makes the card's slot a radio driven by a process (above)
+but does not start the driver. It reads its firmware from
 `/usr/lib/firmware/rtw89/` (upstream `linux-firmware`'s, pinned and
 fetched by `scripts/fetch-firmware.sh`), reads the chip's version and
 its efuse, powers the MAC on, sets up the DMAC, the PCIe side and the
 DMA rings, and downloads the WLAN CPU's and the BB MCU's firmware over
-the H2C channel until the firmware says it runs; then it powers the
-card off and ends. Every register access goes through one layer
-(`rtw89_io.zig`) over a bus that is the card's mapped BAR or, in the
+the H2C channel until the firmware says it runs. Then the MAC's own
+init, as Linux's for one band (`rtw89_init.zig`: the packet memories'
+and the host's flow control's quotas, the first CMAC, the interrupt
+masks), and the PCIe side's after it; the RX queue is read as the card
+fills it (`rtw89_rx.zig`: frames, the firmware's C2H messages). It
+attaches to the station layer as its radio, and a scan runs on the
+firmware (`rtw89_scan.zig`: the probe requests given to it once, the
+channels in lists, the start; frames heard on the channel it reports).
+It sends no frame yet, so it cannot join. Every register access goes
+through one layer (`rtw89_io.zig`) over a bus that is the card's mapped BAR or, in the
 host tests, a model of the card (`tests/host/rtw89_model.zig`), and that
 layer refuses every write that could program the efuse
 ([decisions](decisions.md#the-rtl8922ae-its-firmware-from-upstream-its-efuse-never-written-run-by-hand-until-tried)).
@@ -1174,9 +1182,21 @@ between two radios, a frame heard by the other radio on the same
 channel); the second is `hwsim0`, its frames as they are through a
 packet socket, for a program to be the access point. The test kernel
 makes both (and, when the host asks with `opt/myos/wifi`, the boot
-into Debian, for its `wpa_supplicant`); nothing else does until a
-card's driver is there. Read:
-`src/kernel/wlan.zig`, `src/kernel/net/station.zig`, `net/hwsim.zig`.
+into Debian, for its `wpa_supplicant`). The other kind of radio is a
+card whose driver is a process (`pcradio.zig`): the kernel makes its
+device's slot a radio, the process attaches with `WIFI_ATTACH` (its
+address, its bands, whether its firmware scans), and the station,
+`wlan0` and its wiphy come with it and go when the process lets go
+of the device. Frames to send, the channel to listen on and scans go
+to the process through a ring in shared memory, frames heard and a
+scan's end come back through another, each side told only when it
+emptied the ring before (as a network card's driver's, `pcinet.zig`).
+A radio whose firmware scans is handed the whole scan (its channels,
+each marked passive where the rules forbid sending first, its SSIDs
+and elements) and says when it ended; the station layer visits the
+channels itself otherwise. One station at a time: whichever radio
+comes first. Read: `src/kernel/wlan.zig`, `src/kernel/net/station.zig`,
+`net/hwsim.zig`, `src/kernel/pcradio.zig`.
 
 
 **Views and rights.** What a process may name and do is narrowed, never

@@ -36,7 +36,10 @@
 #          the IOMMU, the driver killed and the device taken back; and a
 #          node of its driver's own (/test/nodedrv), whose ioctls the
 #          kernel forwards to it, used by /test/nodeuse; and a DRM render
-#          node its driver serves (/test/drmdrv), used by /test/drmuse
+#          node its driver serves (/test/drmdrv), used by /test/drmuse;
+#          then made a disk (/test/blockdrv) and a Wi-Fi radio
+#          (/test/wifi_radio, joined by /test/wifi_join radio) whose
+#          drivers are processes
 #   userdriver_amd  the same behind AMD's IOMMU (as `e1000e_amd`)
 #   nvme_proc  a second NVMe controller, with a copy of the test disk,
 #          driven by its own driver process (/test/nvmedrv, behind
@@ -2529,8 +2532,10 @@ run_scenario() {
             expect_line '^info\(drm\): /dev/dri/renderD1[2-3][0-9]: a DRM node of 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] \(edu\), served by its driver$'
             expect_line '^info\(drm\): /dev/dri/renderD1[2-3][0-9]: driver attached again$'
             expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] taken back$'
+            # The radio of a process: attached three times, the station on it.
+            expect_line '^info\(pcradio\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: radio driver attached, 02:00:00:00:02:00, wiphy [0-9]+$'
             expect_line '^MYOS_TEST_PASS$'
-            expect_line '^MYOS_TEST_SUMMARY passed=6 failed=0$'
+            expect_line '^MYOS_TEST_SUMMARY passed=7 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             if grep -q '  skipped: no edu device' "$log"; then fail "the edu device was not offered"; fi
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'
