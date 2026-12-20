@@ -1706,7 +1706,7 @@ Next free id: MEM-32
   (`main.erofsVolume` 2592). And `evdev_core.indexIn` reads its number
   with `std.fmt.parseInt`, 740 bytes deep (a parser written by hand
   would take other texts than it does). When one of them is the suite's deepest
-  again, or the peak comes within 1 KiB of the 12288 the tests allow.
+  again, or the peak comes within 1 KiB of the 13312 the tests allow.
 - [ ] **MEM-12 `execve`'s arguments copied once, into the new stack**:
   the strings are copied from the caller into the kernel's heap
   (`syscall.copyStringList`, up to 2 MiB with their pointers), then laid

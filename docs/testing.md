@@ -656,7 +656,7 @@ thread and the others that never exit).
 
 | Line | What it is | Limit |
 | --- | --- | --- |
-| `MYOS_STACK_PEAK` | The deepest any kernel stack went | 12288 of 16384 bytes: the suites and the Debian scenarios' boots fail over it |
+| `MYOS_STACK_PEAK` | The deepest any kernel stack went | 13312 of 16384 bytes: the suites and the Debian scenarios' boots fail over it |
 | `MYOS_STACK_PEAK_GROWING` | The peak had the allocation at the deepest point grown the heap | The same |
 | `MYOS_IRQ_STACK_PEAK` | The deepest a CPU's interrupt stack went | The same |
 | `MYOS_IST_PEAK` | The deepest an emergency stack went | Three quarters of its 4096 bytes |

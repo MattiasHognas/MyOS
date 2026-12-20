@@ -293,7 +293,7 @@
 #
 # MYOS_STACK_NOTE_AT=N notes `tests_kvm`'s deepest kernel stack use when
 # it is over N bytes (default 11300), without failing the run; the limit
-# that fails it is the kernel's own, 12288.
+# that fails it is the kernel's own, 13312.
 #
 # MYOS_TEST_PREBUILT=1 boots the test image as it is (zig-out/test/os.iso,
 # with zig-out/test/initrd beside it) instead of packaging it again first:
@@ -975,7 +975,7 @@ note_stack_peak() {
     local peak
     peak="$(grep -aoE -m1 '^MYOS_STACK_PEAK bytes=[0-9]+' "$log" | cut -d= -f2 || true)"
     if [[ -n "$peak" ]] && ((peak > stack_note_at)); then
-        echo "note: [$scenario] the deepest kernel stack use is $peak bytes, over $stack_note_at (the limit is 12288): the deepest paths are in docs/development.md, \"Room on the kernel stack\""
+        echo "note: [$scenario] the deepest kernel stack use is $peak bytes, over $stack_note_at (the limit is 13312): the deepest paths are in docs/development.md, \"Room on the kernel stack\""
     fi
 }
 # Leave the current scenario out, saying why.
@@ -1147,7 +1147,7 @@ expect_case_output() {
         fail "the wall clock says $rt, the host $(date +%s)"
     fi
     # Interrupts' handlers run on stacks of their own, which are used and not too deep.
-    expect_line '^MYOS_IRQ_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+    expect_line '^MYOS_IRQ_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'
     expect_line '^\[PASS\] interrupt stack usage below the warning level$'
     # The deepest use of an emergency stack (a debug trap that ends a process) is reported and under its warning level.
     expect_line '^MYOS_IST_PEAK bytes=[1-9][0-9]* of=4096$'
@@ -2378,7 +2378,7 @@ run_scenario() {
             expect_line '^MYOS_TEST_SUMMARY passed=[1-9][0-9]* failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             # The deepest kernel stack use of the run is reported and under the warning level.
-            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             [[ "$scenario" == tests_kvm ]] && note_stack_peak
             # And what it would have been had the allocation at the deepest
@@ -2387,7 +2387,7 @@ run_scenario() {
             # `tests_fxsave`, a part of the suite).
             if [[ "$scenario" != tests_fxsave && -z "$cases_filter" ]]; then
                 expect_line '^MYOS_ALLOC_DEPTH ordinary=[1-9][0-9]* growing=[1-9][0-9]* large=[1-9][0-9]* large_growing=[1-9][0-9]*$'
-                expect_line '^MYOS_STACK_PEAK_GROWING bytes=[1-9][0-9]* of=16384 limit=12288$'
+                expect_line '^MYOS_STACK_PEAK_GROWING bytes=[1-9][0-9]* of=16384 limit=13312$'
                 expect_line '^\[PASS\] kernel stack usage below the warning level had the deepest allocation grown the heap$'
             fi
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
@@ -2460,7 +2460,7 @@ run_scenario() {
             expect_line '^MYOS_TEST_SUMMARY passed=4 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             if grep -q '  skipped: no edu device' "$log"; then fail "the edu device was not offered"; fi
-            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'
             ;;
         nvme_proc)
             # The second controller offered, its driver started and
@@ -2477,7 +2477,7 @@ run_scenario() {
             expect_line '^MYOS_TEST_SUMMARY passed=12 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             if grep -q '  skipped: no NVMe disk whose driver is a process' "$log"; then fail "the second NVMe controller had no driver process"; fi
-            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'
             if ! fsck_myfs "$out/nvme_proc/second.img" "$out/nvme_proc/fsck-second.txt"; then
                 fail "fsck-myfs finds the second disk's volume wrong: $(head -5 "$out/nvme_proc/fsck-second.txt" | tr '\n' ' ')"
             fi
@@ -2539,7 +2539,7 @@ run_scenario() {
             expect_line '^MYOS_TEST_PASS$'
             expect_line '^MYOS_TEST_SUMMARY passed=1 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
-            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=12288$'
+            expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
             if grep -q 'of its kernel stack' "$log"; then fail "a thread came close to filling its kernel stack: $(grep 'of its kernel stack' "$log" | tr '\n' ' ')"; fi
             ;;

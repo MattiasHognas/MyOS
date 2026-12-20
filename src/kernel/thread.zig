@@ -935,7 +935,7 @@ fn preemptForWoken(t: *const Thread, c: *percpu.PerCpu) void {
 /// once; another CPU is asked to switch, and arms it as it takes that
 /// interrupt (`preemptRequested`).
 fn armPreemptWindow(c: *percpu.PerCpu) void {
-    c.preempt_due = c.on_cpu_at + preemptWindowNs();
+    c.preempt_due = c.window_end;
     if (c != percpu.current()) {
         ipi.preempt(c);
     } else if (apic.timerReady()) {
@@ -963,11 +963,11 @@ pub fn preemptWindowNs() u64 {
 }
 
 /// Whether the thread running on `c` has run the preempt window since it
-/// got the CPU (`switchToNext` sets `on_cpu_at`). False where no thread
+/// got the CPU (`switchToNext` sets `window_end`). False where no thread
 /// runs on it yet. On the monotonic clock, whatever the clock's source is.
 pub fn ranWindow(c: *const percpu.PerCpu) bool {
-    if (c.on_cpu_at == 0) return false;
-    return clock.nanos() -| c.on_cpu_at >= preemptWindowNs();
+    if (c.window_end == 0) return false;
+    return clock.nanos() >= c.window_end;
 }
 
 /// For tests: leave a request to switch threads standing on this CPU, as
@@ -1404,8 +1404,8 @@ fn switchToNext() bool {
     // (`preemptForWoken`), or here if one is already waiting to take the
     // CPU, so a switch with nothing waiting costs no extra interrupt.
     const now_ns = clock.nanos();
-    c.on_cpu_at = now_ns;
-    c.preempt_due = if (c.preempt_requested) now_ns + preemptWindowNs() else std.math.maxInt(u64);
+    c.window_end = now_ns + preemptWindowNs();
+    c.preempt_due = if (c.preempt_requested) c.window_end else std.math.maxInt(u64);
     if (apic.timerReady()) timer.arm(.running);
     // A woken thread asked for this CPU (`preemptForWoken`), and the CPU
     // goes back to a thread that was switched away from while it could
