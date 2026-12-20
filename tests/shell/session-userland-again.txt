@@ -4,6 +4,7 @@
 # the link that install made. The shell is Debian's, every package is
 # installed, and the file in /root from before the first install is
 # there.
+#login root
 readlink /bin/sh
 dpkg --audit; echo audit=$?
 echo apt-cache: $(ls -A /var/cache/apt) / archives: $(ls -A /var/cache/apt/archives) / partial: $(ls -A /var/cache/apt/archives/partial | wc -l)

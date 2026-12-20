@@ -47,6 +47,7 @@
 # sources written, the volume's link made, and the packages taken out of
 # the cache by Debian's `apt-get clean`; MyOS's own root still (no dpkg there,
 # nothing mounted in the tree); then once more, which has nothing to do.
+#login root
 echo not-the-trees > /root/kept-file
 echo myos-own > /etc/myos-own-file
 mkdir -p /var/lib/myos/userlands/debian/etc/dpkg/dpkg.cfg.d /var/lib/myos/userlands/debian/tmp

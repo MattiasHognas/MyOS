@@ -4,6 +4,7 @@
 # from Debian's own archive (snapshot.debian.org, found by DNS), with
 # nothing given but the command. Then the link it made, MyOS's own root
 # still (no dpkg there), and the command again, which has nothing to do.
+#login root
 userland install debian
 echo install-status $?
 ls -l /var/lib/myos

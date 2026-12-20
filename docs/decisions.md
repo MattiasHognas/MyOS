@@ -712,6 +712,58 @@ directory's socket or nothing.
 Left out, compared to Linux: logind's D-Bus interface (who is logged
 in, `loginctl`), lingering, and a seat of its own (`seatd` holds it).
 
+### A login on the console
+
+Decided 2026-12-16 and 2026-12-20. `init` starts MyOS's `login` on the
+console at boot, where a Linux distribution starts a getty, and starts
+it again when the session ends; there is no root shell without a
+login. Root's password is never one a release ships:
+
+- **The live system** (MyOS started from its ISO, running from memory
+  with nothing kept) logs root in on the console without asking
+  (`login -f root`), as Arch Linux's ISO does: there is nothing on it
+  to protect, and nothing typed there is kept.
+- **An installed disk**: `myos-install` asks for root's password,
+  typed twice with the echo off, as Debian's installer does, and
+  writes its hash (yescrypt, Debian's default) into the new state's
+  `/etc/shadow`. `--root-password-file` gives it for tests and
+  scripts.
+- **A kept system whose root has no password at all** (`x` and no
+  `/etc/shadow` line: installed without one, or a developer's disk):
+  the console's `login` has one chosen, typed twice, before the
+  session. A locked password (`*`, `!`) stays locked. Whoever is at
+  the console first chooses it; whoever is at the console can start
+  the machine from the ISO anyway.
+
+`/run` is a `tmpfs` that `init` mounts at every boot, as on Linux:
+what a running system leaves there (sockets, process IDs, the
+runtime directories) is not kept to the next boot, and the live
+system's read-only image has a place for a session's runtime
+directory.
+
+**Accounts under Debian.** Debian's tree has its own `/etc/passwd`,
+with `root:*` (never set) and no `/etc/shadow`, and laid over the root
+it hides MyOS's. So when MyOS makes the tree (`userland install
+debian`, and `seed` at the first boot), it carries MyOS's accounts
+into Debian's files in Debian's formats (`pwhash.carry`): the accounts
+and groups Debian lacks, and root's password where Debian's was never
+set, so the password that logs in on MyOS logs in on Debian, as
+Debian's installer writes the one it was given. Debian's own entries
+are kept. MyOS's files are not changed, and are as they were when
+Debian is removed. Chosen over sharing one set of files between the
+two (as `/root` and `/home` are shared): `shadow-utils` writes
+`/etc/passwd` by renaming a new file over it, which a file mounted in
+its place does not take.
+
+**Tests.** The test image alone has accounts with known passwords
+(`tests/image/`): root, and `test`, a person (user ID 60100, above
+Debian's `UID_MAX`, so the first person a scenario makes with
+`useradd` is still 1000). Every scenario that types at the console
+logs in first (`#login`), as root where it needs root.
+
+Left out, compared to Linux: a `passwd` of MyOS's own to change a
+password ([todo](todo.md)); under Debian, Debian's `passwd` does it.
+
 ### No kernel page-table isolation
 
 A CPU that Meltdown affects is refused at boot

@@ -29,6 +29,7 @@
 # for a second, one that stopped draws nothing new in three. Each wait
 # is a poll with a deadline (`w TRIES COMMAND`: 0.2 s apart). At the end
 # the person logs out and their runtime directory is gone.
+#login root
 echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
 echo 'deb [check-valid-until=no] http://10.0.2.2:@PORT@/file/debian trixie-backports main' >>/tmp/debian.list
 echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf

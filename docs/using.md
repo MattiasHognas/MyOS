@@ -26,8 +26,16 @@ Without `/dev/kvm`, use `-cpu max` in place of `-enable-kvm -cpu host`;
 it is much slower.
 
 MyOS runs from memory here and says so before the first prompt: nothing
-written is kept until it is installed. The prompt is MyOS's own shell,
-with `ls`, `cat`, `ps`, `nc`, `ping` and the rest.
+written is kept until it is installed. Its console logs root in by
+itself, with no password to type (there is nothing kept to protect):
+
+```
+myos login: root (automatic login)
+$
+```
+
+The prompt is MyOS's own shell, with `ls`, `cat`, `ps`, `nc`, `ping`
+and the rest.
 
 ### 2. Install onto the virtual disk
 
@@ -37,6 +45,10 @@ $ myos-install
 
 It lists the disks with their size and model, asks which one, shows
 what is on it, and installs only when the disk's name is typed again.
+Then it asks for root's password on the installed system, typed twice
+without echo; nothing typed leaves it to be chosen at the installed
+system's first login. (`--root-password-file FILE` takes it from the
+first line of a file, for scripts.)
 The whole disk is erased; it needs 3.3 GiB at the least.
 `myos-install --list` only lists the disks.
 
@@ -49,7 +61,29 @@ qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -m 1G -serial stdio \
   -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on
 ```
 
-MyOS runs from the disk now and keeps what is written. Go on with
+MyOS runs from the disk now and keeps what is written. The console asks
+for a login, as a Linux distribution's does; root logs in with the
+password given to `myos-install`:
+
+```
+myos login: root
+Password:
+$
+```
+
+Where root has no password yet (none was typed at the install), the
+first login asks for one to be chosen, typed twice, and keeps it:
+
+```
+myos login: root
+root has no password yet: choose one now.
+New password:
+Retype new password:
+passwd: password updated successfully
+$
+```
+
+`exit` logs out, and the login prompt comes back. Go on with
 [Debian](#debian).
 
 ## On a real machine
@@ -179,7 +213,10 @@ $ reboot
 - **If the network drops**: run it again; it keeps what it already
   fetched and checked.
 
-After `reboot` the prompt is Debian's, and it is ordinary Debian:
+After `reboot` the console asks for a login again, and root's password
+is the one it had on MyOS: `userland install debian` carries MyOS's
+accounts into Debian's tree, as Debian's installer writes the password
+it was given. The prompt is then Debian's, and it is ordinary Debian:
 
 ```
 # apt update
@@ -195,7 +232,7 @@ run unchanged: .NET, Go, Rust and C.
 
 ### Logging in as a person
 
-The console's prompt is user 0's. A person logs in on it with MyOS's
+Root's prompt on the console starts a person's session with MyOS's
 own `login` (Debian's `login`, PAM and `elogind` are not used):
 
 ```
@@ -221,7 +258,8 @@ ana@myos:~$
   `/var/tmp`, and not elsewhere in the system's tree.
 - `exit` logs out: every program of the session ends, those that left
   for a session of their own too, and the runtime directory goes with
-  the person's last session. The prompt is user 0's again.
+  the person's last session. The prompt is user 0's again (and an `exit`
+there brings the console's login back).
 - A compositor runs as the person: `seatd -g video` started by user 0
   gives it the display and the input devices, and the person starts
   `sway` from their shell (with `LIBSEAT_BACKEND=seatd`), as below.
@@ -384,6 +422,8 @@ The next boot from the first entry is then MyOS's own as well.
 - Disks: NVMe only, and a kept install needs a whole disk.
 - Network: no Realtek cards, and no Wi-Fi card's driver.
 - At most 1024 open files per process.
+- No `passwd` of MyOS's own: root's password is set at the install or
+  at the first login, and changed under Debian with Debian's `passwd`.
 
 What is planned is in the [roadmap](todo.md). The full list of what
 runs is in

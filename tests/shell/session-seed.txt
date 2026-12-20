@@ -1,15 +1,19 @@
 # Typed in the "seed" scenario's first boot (scripts/test-qemu.sh), after
 # init has unpacked the seed into the userland tree laid over the root
-# (/var/lib/myos/userlands/debian on the empty state volume): the shell is
-# Debian's (dash, a login shell, with Debian's /etc/profile), and Debian's
+# (/var/lib/myos/userlands/debian on the empty state volume): root logs
+# in with the test image's password, which seed carried into the tree, and
+# the shell is Debian's (root's bash, a login shell, with Debian's
+# /etc/profile; /bin/sh is dash), and Debian's
 # programs run from the tree: dpkg, and a file's mode and owner as the
 # archive had them. The volume's own /root and /home are mounted over the
 # tree's; a file put in /root is seen again from MyOS's own prompt, in
 # the boot without a userland. Each line is typed when the prompt is
 # there.
+#login root
 readlink /bin/sh
 dpkg --version
 dash -c 'echo dash-runs $((6*7))'
+echo accounts root=$(grep -c '^root:x:0:0:' /etc/passwd) test=$(grep -c '^test:x:60100:' /etc/passwd) shadow=$(grep -c '^root:\$' /etc/shadow)
 bash -c 'cat <(echo an-object-is-opened)'
 bash -c 'mkdir -p /tmp/mv1/in; cd /tmp/mv1/in; mv /tmp/mv1 /tmp/mv2; pwd -P; touch here; ls /proc/self/cwd/; cd /; rm -r /tmp/mv2'
 stat -c '%A %U %G' /usr/bin/su

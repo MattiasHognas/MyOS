@@ -152,15 +152,16 @@ pub fn main() noreturn {
     expect(lib.read(etc, &buf) == lib.err(.ISDIR) and lib.syscall(Sys.write, etc, bufp, 1) == lib.err(.BADF), 111);
     expect(lib.syscall(Sys.fcntl, etc, 3, 0) == abi.O.RDONLY | abi.O.DIRECTORY, 112);
     {
-        // `motd`, the one user there is to programs (`passwd`, `group`,
+        // `motd`, the test image's accounts (`passwd`, `group`, `shadow`,
         // `nsswitch.conf`), `hosts`, `hostname` and `myos` (the profiles), in
         // whatever order the image has them.
         const etc_list = listing(etc);
         var names: usize = 0;
         var it = std.mem.tokenizeScalar(u8, etc_list, ' ');
         while (it.next()) |_| names += 1;
-        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 9 and std.mem.indexOf(u8, etc_list, "motd") != null and std.mem.indexOf(u8, etc_list, "hosts") != null and
-            std.mem.indexOf(u8, etc_list, "passwd") != null and std.mem.indexOf(u8, etc_list, "nsswitch.conf") != null, 113);
+        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 10 and std.mem.indexOf(u8, etc_list, "motd") != null and std.mem.indexOf(u8, etc_list, "hosts") != null and
+            std.mem.indexOf(u8, etc_list, "passwd") != null and std.mem.indexOf(u8, etc_list, "nsswitch.conf") != null and
+            std.mem.indexOf(u8, etc_list, "shadow") != null, 113);
     }
     expect(std.mem.eql(u8, listing(etc), ""), 114); // at the end it stays at the end
     expect(lib.syscall(Sys.lseek, etc, 0, abi.SEEK.SET) == 0 and std.mem.startsWith(u8, listing(etc), ". .. "), 115); // from the start again
@@ -183,14 +184,14 @@ pub fn main() noreturn {
         } else false;
         expect(!lib.isError(got) and got >= 24 and got == std.mem.readInt(u16, one[16..18], .little) and known and one[18] == abi.DT.REG, 120);
     }
-    // The rest one at a time (`passwd`, the others and `myos`), then the
+    // The rest one at a time (`passwd`, `shadow`, the others and `myos`), then the
     // end.
     var rest_left: usize = 0;
     while (rest_left < 8) : (rest_left += 1) {
         const got = lib.syscall(Sys.getdents64, etc, bufp, 40); // one record: `nsswitch.conf`'s is 40 bytes
         if (got == 0 or lib.isError(got)) break;
     }
-    expect(rest_left == 6, 121);
+    expect(rest_left == 7, 121);
     // The resolver's configuration is there to be read though the image
     // has no such file: the kernel makes it from what the network was told.
     {

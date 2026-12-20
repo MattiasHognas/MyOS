@@ -163,6 +163,15 @@ pub fn build(b: *std.Build) void {
         .optimize = app_optimize,
     });
     profile_text.addImport("profile_table", profile_table);
+    // The account files read and written in a system's `etc`: by `login`,
+    // `seed` and `userland`.
+    const accounts = b.createModule(.{
+        .root_source_file = b.path("app/accounts.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
+    accounts.addImport("util", util);
+    accounts.addImport("pwhash", pwhash);
     http_get.addImport("util", util);
     http_get.addImport("net_text", net_text);
     util.addImport("dns_text", dns_text);
@@ -188,6 +197,7 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("env_file", env_file);
         exe.root_module.addImport("pwhash", pwhash);
         exe.root_module.addImport("untar", untar);
+        exe.root_module.addImport("accounts", accounts);
         exe.root_module.addImport("deb", deb);
         exe.root_module.addImport("http_get", http_get);
         exe.root_module.addImport("profile_text", profile_text);
@@ -235,6 +245,8 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("mkfs_myfs", app_mkfs_myfs);
         exe.root_module.addImport("image_file", app_image_file);
         exe.root_module.addImport("disk_layout", disk_layout);
+        exe.root_module.addImport("pwhash", pwhash);
+        exe.root_module.addImport("accounts", accounts);
         exe.root_module.addImport("erofs", mod.of(b, "src/kernel/fs/erofs.zig", linux_target, app_optimize));
         b.installArtifact(exe);
     }
@@ -876,6 +888,10 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .optimize = .Debug,
     }));
     tests.root_module.addAnonymousImport("regdb_txt", .{ .root_source_file = b.path("tools/regdb/db.txt") });
+    // The test image's accounts and their passwords, which the tests hold
+    // against each other.
+    tests.root_module.addAnonymousImport("test_shadow", .{ .root_source_file = b.path("tests/image/etc/shadow") });
+    tests.root_module.addAnonymousImport("test_passwords", .{ .root_source_file = b.path("tests/image/passwords") });
     // Modules that use the ABI definitions import the same module the tests do.
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);

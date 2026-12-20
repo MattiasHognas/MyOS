@@ -132,9 +132,11 @@ for f in zig-out/bin/driver-*.elf; do
 done
 
 printf 'Welcome to MyOS!\n' > "$initrd/etc/motd"
-# The one user there is to programs: user 0 (the kernel has no users; this
-# is what the identity calls and `stat` report). C libraries look it up
-# here (`getpwuid`): the .NET runtime does, for a named Mutex.
+# The accounts: root, whose password is in /etc/shadow (`x`), which the
+# image does not have: the console's `login` has one chosen at the first
+# login, and `myos-install` writes the installed system's. C libraries
+# look users up here (`getpwuid`): the .NET runtime does, for a named
+# Mutex.
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$initrd/etc/passwd"
 printf 'root:x:0:\n' > "$initrd/etc/group"
 # Names of hosts: this file first, then the name server of
@@ -200,6 +202,12 @@ if [[ "$mode" == --package-test ]]; then
     # The checks those programs run (tests/compat): /test/compat/<name>.sh
     mkdir -p "$initrd/test/compat"
     cp tests/compat/*.sh "$initrd/test/compat/"
+    # The test image's accounts, root and `test`, with passwords the
+    # QEMU scenarios log in with at the console (tests/image/passwords).
+    # A release's image has root without a password: the console's login
+    # has one chosen (docs/decisions.md, "A login on the console").
+    cp tests/image/etc/passwd tests/image/etc/group tests/image/etc/shadow "$initrd/etc/"
+    chmod 600 "$initrd/etc/shadow"
 fi
 # Anything else the image is to hold: the tree under MYOS_INITRD_EXTRA is
 # copied over the root, so <dir>/app/hello becomes /app/hello. This is how

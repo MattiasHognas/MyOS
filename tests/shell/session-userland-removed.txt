@@ -11,6 +11,7 @@
 # put in for @LIST@ (the three tiny packages, which are fetched and
 # unpacked and cannot be installed, there being no dpkg among them; or,
 # where the boots run with KVM, the seed's packages, all of it again).
+#login root
 ls /var/lib/myos
 ls /var/lib/myos/userlands/debian
 ls /var/lib/myos/userlands/debian.removing

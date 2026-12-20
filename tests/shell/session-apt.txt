@@ -7,6 +7,7 @@
 # libraries, ca-certificates' and adduser's scripts); the programs they
 # brought run (a pipeline into a pager, a listing, a fetch over HTTP and
 # one over TLS with the certificates just installed, a group made by
+#login root
 `addgroup`, which is `adduser` under another name); a package with a
 # service and what it brings (`openssh-server`: systemd and dbus, whose
 # scripts make users with systemd's own tools) and one with many files

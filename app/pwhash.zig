@@ -8,9 +8,14 @@
 //! in constant time. Any other form (`$1$`, `$5$`, `$2b$`, DES, `$7$`,
 //! yescrypt with a ROM) is never a match.
 //!
-//! And `/etc/passwd`, `/etc/shadow` and `/etc/group` read as Linux keeps
-//! them: lines of fields separated by `:`. No system calls: tested on the
-//! host (`tests/host/pwhash_test.zig`).
+//! A password's hash made as Debian's `passwd` makes it (yescrypt with
+//! its default cost), for `login` and `myos-install` to set one.
+//!
+//! And `/etc/passwd`, `/etc/shadow` and `/etc/group` read and written as
+//! Linux keeps them: lines of fields separated by `:`; a password set in
+//! them, and one system's accounts carried into another's (MyOS's into
+//! Debian's tree). No system calls: tested on the host
+//! (`tests/host/pwhash_test.zig`).
 
 const std = @import("std");
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -285,38 +290,70 @@ fn encode64(out: []u8, src: []const u8) []u8 {
 }
 
 fn verifyYescrypt(gpa: std.mem.Allocator, password: []const u8, stored: []const u8) !bool {
+    var text: [43]u8 = undefined;
+    const want = (try yescryptText(gpa, password, stored, &text)) orelse return false;
+    return ctEql(&text, want);
+}
+
+/// The hash `password` gives with the settings and salt of `stored` (a
+/// whole yescrypt field), as its 43 characters into `out`; and the
+/// stored hash, to hold it to. Null where the settings are not taken.
+fn yescryptText(gpa: std.mem.Allocator, password: []const u8, stored: []const u8, out: *[43]u8) !?[]const u8 {
     var at: usize = 3;
     var params: Params = .{};
-    const flavor = decodeUint32(stored, &at, 0) orelse return false;
-    if (flavor < RW) return false; // scrypt itself and the WORM mode: not what Debian writes
-    if (flavor > RW + (RW_FLAVOR_MASK >> 2)) return false;
+    const flavor = decodeUint32(stored, &at, 0) orelse return null;
+    if (flavor < RW) return null; // scrypt itself and the WORM mode: not what Debian writes
+    if (flavor > RW + (RW_FLAVOR_MASK >> 2)) return null;
     params.flags = RW + ((flavor - RW) << 2);
-    const n_log2 = decodeUint32(stored, &at, 1) orelse return false;
-    if (n_log2 > 63) return false;
+    const n_log2 = decodeUint32(stored, &at, 1) orelse return null;
+    if (n_log2 > 63) return null;
     params.n = @as(u64, 1) << @intCast(n_log2);
-    params.r = decodeUint32(stored, &at, 1) orelse return false;
+    params.r = decodeUint32(stored, &at, 1) orelse return null;
     if (at < stored.len and stored[at] != '$') {
-        const have = decodeUint32(stored, &at, 1) orelse return false;
-        if (have & 1 != 0) params.p = decodeUint32(stored, &at, 2) orelse return false;
-        if (have & 2 != 0) params.t = decodeUint32(stored, &at, 1) orelse return false;
-        if (have & 4 != 0) return false; // upgrades: libxcrypt refuses them too
-        if (have & 8 != 0) return false; // a ROM: none is kept
-        if (have & ~@as(u32, 15) != 0) return false;
+        const have = decodeUint32(stored, &at, 1) orelse return null;
+        if (have & 1 != 0) params.p = decodeUint32(stored, &at, 2) orelse return null;
+        if (have & 2 != 0) params.t = decodeUint32(stored, &at, 1) orelse return null;
+        if (have & 4 != 0) return null; // upgrades: libxcrypt refuses them too
+        if (have & 8 != 0) return null; // a ROM: none is kept
+        if (have & ~@as(u32, 15) != 0) return null;
     }
-    if (at >= stored.len or stored[at] != '$') return false;
+    if (at >= stored.len or stored[at] != '$') return null;
     at += 1;
-    const salt_end = std.mem.lastIndexOfScalar(u8, stored, '$') orelse return false;
-    if (salt_end < at) return false;
+    const salt_end = std.mem.lastIndexOfScalar(u8, stored, '$') orelse return null;
+    if (salt_end < at) return null;
     var salt_buf: [64]u8 = undefined;
-    const salt = decode64(&salt_buf, stored[at..salt_end]) orelse return false;
+    const salt = decode64(&salt_buf, stored[at..salt_end]) orelse return null;
     const want = stored[salt_end + 1 ..];
-    if (want.len != 43) return false;
+    if (want.len != 43) return null;
 
     var hash: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &hash);
     try kdf(gpa, password, salt, params, &hash);
+    _ = encode64(out, &hash);
+    return want;
+}
+
+/// Debian's default settings: yescrypt, `YESCRYPT_COST_FACTOR` 5 (16 MiB).
+const YESCRYPT_DEFAULT = "$y$j9T$";
+/// The length of a hash `makeYescrypt` writes: the settings, a salt of 16
+/// bytes (22 characters), `$` and the hash.
+pub const YESCRYPT_LEN = YESCRYPT_DEFAULT.len + 22 + 1 + 43;
+
+/// The `/etc/shadow` field for `password`, as Debian 13's `passwd` and
+/// `chpasswd` write it with their defaults, with the salt `salt` (16
+/// random bytes, the caller's), into `buf`.
+pub fn makeYescrypt(gpa: std.mem.Allocator, password: []const u8, salt: *const [16]u8, buf: *[YESCRYPT_LEN]u8) ![]const u8 {
+    if (password.len > MAX_PASSWORD) return error.TooLong;
+    const s = YESCRYPT_DEFAULT.len;
+    @memcpy(buf[0..s], YESCRYPT_DEFAULT);
+    _ = encode64(buf[s..][0..22], salt);
+    buf[s + 22] = '$';
+    @memset(buf[s + 23 ..], '.');
     var text: [43]u8 = undefined;
-    return ctEql(encode64(&text, &hash), want);
+    defer std.crypto.secureZero(u8, &text);
+    _ = (try yescryptText(gpa, password, buf, &text)) orelse unreachable;
+    @memcpy(buf[s + 23 ..], &text);
+    return buf;
 }
 
 fn salsa20(b: *[16]u32, rounds: u32) void {
@@ -691,4 +728,202 @@ pub fn isUserName(s: []const u8) bool {
         else => return false,
     };
     return true;
+}
+
+// The account files written: a password set, and one system's accounts
+// carried into another's files. Each returns new text, made with `gpa`
+// (an arena's, as its callers use it); what it was given stays as it was.
+
+/// A field a password can match: a hash, not empty, locked (`!`, `*`) or
+/// pointing elsewhere (`x`).
+pub fn isHash(field: []const u8) bool {
+    return field.len > 1 and field[0] == '$';
+}
+
+/// Whether `name` has an account (in `passwd`) with no password set at
+/// all, as opposed to a locked one: `x` in `/etc/passwd` and no line in
+/// `/etc/shadow` (`shadow`), or an empty field. (An empty field lets
+/// anyone in without one where Linux's PAM is set up with `nullok`, and
+/// is never written here.)
+pub fn noPassword(passwd: []const u8, shadow: []const u8, name: []const u8) bool {
+    const p = findPasswd(passwd, name) orelse return false;
+    if (p.password.len == 0) return true;
+    if (!std.mem.eql(u8, p.password, "x")) return false;
+    const s = findShadow(shadow, name) orelse return true;
+    return s.hash.len == 0;
+}
+
+/// The three account files, as text.
+pub const Files = struct {
+    passwd: []const u8 = "",
+    shadow: []const u8 = "",
+    group: []const u8 = "",
+};
+
+/// `files` with `hash` as the password of `name` (who must be in
+/// `files.passwd`): `x` in its `/etc/passwd` line, the hash in its
+/// `/etc/shadow` line with `today` (days since 1970) as the day it was
+/// changed, or a new line with Debian's defaults where it had none.
+pub fn setPassword(gpa: std.mem.Allocator, files: Files, name: []const u8, hash: []const u8, today: u64) !Files {
+    var day_buf: [20]u8 = undefined;
+    const day = std.fmt.bufPrint(&day_buf, "{d}", .{today}) catch unreachable;
+    var passwd: std.ArrayList(u8) = .empty;
+    var lines = std.mem.splitScalar(u8, files.passwd, '\n');
+    while (lines.next()) |line| {
+        var f: [7][]const u8 = undefined;
+        if (fields(line, &f) and std.mem.eql(u8, f[0], name)) {
+            f[1] = "x";
+            try joinLine(gpa, &passwd, &f);
+        } else try addLine(gpa, &passwd, line);
+    }
+    var shadow: std.ArrayList(u8) = .empty;
+    var found = false;
+    lines = std.mem.splitScalar(u8, files.shadow, '\n');
+    while (lines.next()) |line| {
+        var f: [9][]const u8 = undefined;
+        if (fields(line, &f) and std.mem.eql(u8, f[0], name)) {
+            f[1] = hash;
+            f[2] = day;
+            try joinLine(gpa, &shadow, &f);
+            found = true;
+        } else try addLine(gpa, &shadow, line);
+    }
+    if (!found) {
+        var f = [9][]const u8{ name, hash, day, "0", "99999", "7", "", "", "" };
+        try joinLine(gpa, &shadow, &f);
+    }
+    return .{ .passwd = try passwd.toOwnedSlice(gpa), .shadow = try shadow.toOwnedSlice(gpa), .group = files.group };
+}
+
+/// The accounts of `mine` carried into `theirs` (another system's files,
+/// a userland's tree's): theirs are kept, with what mine has added.
+///
+/// - An account of mine that theirs lacks (by name) is added, with its
+///   `/etc/shadow` line; a group of mine theirs lacks is added, and a
+///   group both have gets the members of mine it lacks.
+/// - An account both have keeps theirs, but where theirs has no hash a
+///   password can match (Debian's `root:*`, never set) it takes mine's
+///   password: the hash where mine has one, and none set (`x`, no
+///   `/etc/shadow` line) where mine has none, so the console's login asks
+///   for one to be chosen. A locked password of mine stays theirs.
+///
+/// Names, user and group IDs, homes and shells are theirs where both
+/// have the name; an ID both use for different names is not looked at.
+pub fn carry(gpa: std.mem.Allocator, mine: Files, theirs: Files) !Files {
+    var passwd: std.ArrayList(u8) = .empty;
+    var shadow: std.ArrayList(u8) = .empty;
+    var group: std.ArrayList(u8) = .empty;
+
+    var lines = std.mem.splitScalar(u8, theirs.passwd, '\n');
+    while (lines.next()) |line| {
+        var f: [7][]const u8 = undefined;
+        if (fields(line, &f) and takesMine(mine, theirs, f[0])) {
+            f[1] = "x";
+            try joinLine(gpa, &passwd, &f);
+        } else try addLine(gpa, &passwd, line);
+    }
+    lines = std.mem.splitScalar(u8, mine.passwd, '\n');
+    while (lines.next()) |line| {
+        var f: [7][]const u8 = undefined;
+        if (!fields(line, &f) or findPasswd(theirs.passwd, f[0]) != null) continue;
+        if (f[1].len == 0) f[1] = "x"; // none set, never written empty
+        try joinLine(gpa, &passwd, &f);
+    }
+
+    lines = std.mem.splitScalar(u8, theirs.shadow, '\n');
+    while (lines.next()) |line| {
+        var f: [9][]const u8 = undefined;
+        if (fields(line, &f) and takesMine(mine, theirs, f[0])) {
+            const m = findShadow(mine.shadow, f[0]) orelse continue; // none set: no line
+            if (!isHash(m.hash)) continue;
+            f[1] = m.hash;
+            try joinLine(gpa, &shadow, &f);
+        } else try addLine(gpa, &shadow, line);
+    }
+    lines = std.mem.splitScalar(u8, mine.shadow, '\n');
+    while (lines.next()) |line| {
+        var f: [9][]const u8 = undefined;
+        if (!fields(line, &f) or findShadow(theirs.shadow, f[0]) != null) continue;
+        if (f[1].len == 0) continue; // none set: no line
+        const theirs_has = findPasswd(theirs.passwd, f[0]) != null;
+        if (theirs_has and !(takesMine(mine, theirs, f[0]) and isHash(f[1]))) continue;
+        if (!theirs_has and findPasswd(mine.passwd, f[0]) == null) continue;
+        try addLine(gpa, &shadow, line);
+    }
+
+    lines = std.mem.splitScalar(u8, theirs.group, '\n');
+    while (lines.next()) |line| {
+        var f: [4][]const u8 = undefined;
+        const m = if (fields(line, &f)) findGroupMembers(mine.group, f[0]) else null;
+        if (m == null) {
+            try addLine(gpa, &group, line);
+            continue;
+        }
+        var members: std.ArrayList(u8) = .empty;
+        try members.appendSlice(gpa, f[3]);
+        var it = std.mem.splitScalar(u8, m.?, ',');
+        while (it.next()) |name| {
+            if (name.len == 0 or listed(f[3], name)) continue;
+            if (members.items.len != 0) try members.append(gpa, ',');
+            try members.appendSlice(gpa, name);
+        }
+        f[3] = members.items;
+        try joinLine(gpa, &group, &f);
+    }
+    lines = std.mem.splitScalar(u8, mine.group, '\n');
+    while (lines.next()) |line| {
+        var f: [4][]const u8 = undefined;
+        if (!fields(line, &f) or findGroupMembers(theirs.group, f[0]) != null) continue;
+        try addLine(gpa, &group, line);
+    }
+    return .{ .passwd = try passwd.toOwnedSlice(gpa), .shadow = try shadow.toOwnedSlice(gpa), .group = try group.toOwnedSlice(gpa) };
+}
+
+/// Whether the account `name`, which both have, takes mine's password:
+/// theirs has none a password can match, and mine has a hash or none set.
+fn takesMine(mine: Files, theirs: Files, name: []const u8) bool {
+    const m = findPasswd(mine.passwd, name) orelse return false;
+    const t = findPasswd(theirs.passwd, name) orelse return false;
+    if (isHash(t.password)) return false;
+    // Their `/etc/shadow` counts only where its `/etc/passwd` says so.
+    if (std.mem.eql(u8, t.password, "x")) {
+        if (findShadow(theirs.shadow, name)) |s| if (isHash(s.hash)) return false;
+    }
+    if (noPassword(mine.passwd, mine.shadow, name)) return true;
+    if (isHash(m.password)) return false; // a hash in /etc/passwd itself: not carried
+    const s = findShadow(mine.shadow, name) orelse return false;
+    return isHash(s.hash);
+}
+
+/// The members of the group `name` in `text` (`/etc/group`), if it is
+/// there.
+fn findGroupMembers(text: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        var f: [4][]const u8 = undefined;
+        if (fields(line, &f) and std.mem.eql(u8, f[0], name)) return f[3];
+    }
+    return null;
+}
+
+fn listed(members: []const u8, name: []const u8) bool {
+    var it = std.mem.splitScalar(u8, members, ',');
+    while (it.next()) |m| if (std.mem.eql(u8, m, name)) return true;
+    return false;
+}
+
+/// `line` and a newline, unless it is the empty piece after the last
+/// newline.
+fn addLine(gpa: std.mem.Allocator, out: *std.ArrayList(u8), line: []const u8) !void {
+    if (line.len == 0) return;
+    try out.appendSlice(gpa, line);
+    try out.append(gpa, '\n');
+}
+
+fn joinLine(gpa: std.mem.Allocator, out: *std.ArrayList(u8), f: []const []const u8) !void {
+    for (f, 0..) |field, i| {
+        if (i != 0) try out.append(gpa, ':');
+        try out.appendSlice(gpa, field);
+    }
+    try out.append(gpa, '\n');
 }

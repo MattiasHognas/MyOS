@@ -503,3 +503,17 @@ pub fn rootKept() bool {
     const kind = rootKind(buf[0..len]) orelse return true;
     return eql(kind, "overlay");
 }
+
+/// `buf` filled from the kernel's random numbers (`getrandom`), which
+/// wait for the pool to be ready.
+pub fn random(buf: []u8) void {
+    var done: usize = 0;
+    while (done < buf.len) {
+        const n = linux.getrandom(buf[done..].ptr, buf.len - done, 0);
+        if (isErr(n)) {
+            if (errnoOf(n) == 4) continue;
+            break;
+        }
+        done += n;
+    }
+}

@@ -1,7 +1,9 @@
 # Typed in the "userland" scenario's fourth boot (scripts/test-qemu.sh),
 # on the disk `userland install debian` left, with nothing on the command
 # line but the state volume: the link it made has Debian's tree laid over
-# the root, and the shell is Debian's (`dash`). dpkg finds every package
+# the root; root logs in with the password `userland install debian`
+# carried into the tree, and the shell is Debian's (root's `bash`, with
+# `dash` as /bin/sh). dpkg finds every package
 # installed and nothing half done; the sources name the list's archive;
 # one more package (the scenario's tiny `alpha`, fetched from the host at
 # the port put in for @PORT@ by apt's own `apt-helper download-file`,
@@ -36,6 +38,7 @@
 # archive, what session-userland-mark.txt does (Debian marked to be
 # removed), put in at the line #mark; with the archive that is done in
 # the boot after this one (session-userland-restart.txt).
+#login root
 readlink /bin/sh
 dpkg --audit; echo audit=$?
 echo apt-cache: $(ls -A /var/cache/apt) / archives: $(ls -A /var/cache/apt/archives) / partial: $(ls -A /var/cache/apt/archives/partial | wc -l)

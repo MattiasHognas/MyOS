@@ -4,9 +4,11 @@
 # it deletes (`debian.removing`: the kernel's scenario "userland_cut", a
 # removal the power cut off there): `init` had the removal finished
 # before this shell, so neither name is there, and the file in /root is.
+#login root
 ls /var/lib/myos/userlands/debian
 ls /var/lib/myos/userlands/debian.removing
 ls /var/lib/myos
 cat /root/kept-file
 exit 0
+#login root
 exit 0

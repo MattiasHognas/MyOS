@@ -5,6 +5,8 @@
 //!   myos-install                          asks which disk, and to confirm
 //!   myos-install --list                   the disks, and what is on them
 //!   myos-install --disk NAME --yes-erase  without a question (for tests)
+//!   myos-install ... --root-password-file FILE
+//!                                         root's password from FILE
 //!
 //! The whole disk is taken: a GPT with the partitions of
 //! `app/disk_layout.zig` (Limine's for the BIOS and for UEFI, the image
@@ -28,6 +30,15 @@
 //! is refused; what is on the chosen disk is shown, and nothing is written
 //! before its name is typed again. Without a terminal to ask at, the disk
 //! and the word `--yes-erase` must both be given.
+//!
+//! Root's password on the installed system is asked for, typed twice
+//! with the echo off (as Debian's installer asks for it), once the disk is
+//! confirmed and before anything is written, or read from the first line
+//! of the file `--root-password-file` names. Its hash (yescrypt, as
+//! Debian's `passwd` makes it) goes into the state's `/etc/shadow`, with
+//! the lines this system's has for its other accounts. With none (nothing
+//! typed, or no terminal and no file) the installed system has none, and
+//! its console's `login` has one chosen at the first login.
 //!
 //! What was written is read back where that is cheap: the table with the
 //! kernel's parser, the image against the SHA-256 of what was copied and
@@ -53,6 +64,8 @@ const mkfs_myfs = @import("mkfs_myfs");
 const myfs = @import("myfs");
 const mkfat = @import("mkfat");
 const erofs = @import("erofs");
+const pw = @import("pwhash");
+const accounts = @import("accounts");
 
 const NAME = "myos-install";
 const BOOT_DIR = "/usr/lib/myos/boot";
@@ -274,6 +287,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var list = false;
     var yes = false;
     var named: ?[]const u8 = null;
+    var password_file: ?[*:0]const u8 = null;
     var i: usize = 1;
     while (i < argv.len) : (i += 1) {
         const a = u.span(argv[i]);
@@ -284,10 +298,13 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         } else if (u.eql(a, "--disk") and i + 1 < argv.len) {
             i += 1;
             named = u.span(argv[i]);
+        } else if (u.eql(a, "--root-password-file") and i + 1 < argv.len) {
+            i += 1;
+            password_file = argv[i];
         } else return usage();
     }
     if (yes and named == null) return usage();
-    if (list and (yes or named != null)) return usage();
+    if (list and (yes or named != null or password_file != null)) return usage();
 
     if (!findDisks()) return 1;
     if (list) {
@@ -336,11 +353,136 @@ pub fn main(init: std.process.Init.Minimal) u8 {
         const typed = ask("All of it is erased. Type the disk's name, {s}, to install MyOS onto it (anything else stops): ", .{d.nameText()}, &again) orelse return stopped();
         if (!layout.confirmed(typed, d.nameText())) return stopped();
     }
-    return install(d, &plan, &sources);
+    // Root's password on the installed system, made into its hash before
+    // anything is written. None (not asked, or nothing typed): it is
+    // chosen at the installed system's first login.
+    var pass_buf: [pw.MAX_PASSWORD + 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &pass_buf);
+    var password: []const u8 = "";
+    if (password_file) |f| {
+        password = readPasswordFile(f, &pass_buf) orelse return 1;
+    } else if (!yes and isTerminal()) {
+        password = askPassword(&pass_buf) orelse return stopped();
+    }
+    var shadow: ?[]const u8 = null;
+    if (password.len != 0) shadow = rootShadow(password) orelse return 1;
+    return install(d, &plan, &sources, shadow);
+}
+
+const TCGETS = 0x5401;
+const TCSETS = 0x5402;
+const ECHO: u32 = 0o10;
+
+/// Whether standard input is a terminal.
+fn isTerminal() bool {
+    var tty: [64]u8 align(4) = undefined;
+    return !u.isErr(u.sys3(.ioctl, 0, TCGETS, @intFromPtr(&tty)));
+}
+
+/// A line typed with the terminal's echo off, after `prompt`.
+fn askQuietly(prompt: []const u8, buf: []u8) ?[]const u8 {
+    var tty: [64]u8 align(4) = undefined;
+    const has_tty = !u.isErr(u.sys3(.ioctl, 0, TCGETS, @intFromPtr(&tty)));
+    if (has_tty) {
+        var quiet = tty;
+        const lflag = std.mem.readInt(u32, quiet[12..16], .little) & ~ECHO;
+        std.mem.writeInt(u32, quiet[12..16], lflag, .little);
+        _ = u.sys3(.ioctl, 0, TCSETS, @intFromPtr(&quiet));
+    }
+    defer if (has_tty) {
+        _ = u.sys3(.ioctl, 0, TCSETS, @intFromPtr(&tty));
+        say("", .{});
+    };
+    // Read as typed: spaces at its end are the password's.
+    u.print(1, "{s}", .{prompt});
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = u.read(0, buf[len .. len + 1]);
+        if (u.isErr(n) or n == 0) return if (len == 0) null else buf[0..len];
+        if (buf[len] == '\n') return std.mem.trimEnd(u8, buf[0..len], "\r");
+        len += 1;
+    }
+    return buf[0..len];
+}
+
+/// Root's password, typed twice; "" for none (chosen at the installed
+/// system's first login). Null at the end of input, or when the two
+/// differ three times.
+fn askPassword(buf: *[pw.MAX_PASSWORD + 2]u8) ?[]const u8 {
+    var again: [pw.MAX_PASSWORD + 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &again);
+    for (0..3) |_| {
+        const first = askQuietly("Root's password on the installed system (nothing: it is chosen at its first login): ", buf) orelse return null;
+        if (first.len == 0) return "";
+        if (first.len > pw.MAX_PASSWORD) {
+            say("The password is longer than {d} bytes.", .{pw.MAX_PASSWORD});
+            continue;
+        }
+        const second = askQuietly("The same again: ", &again) orelse return null;
+        if (pw.ctEql(first, second)) return first;
+        say("The two differ.", .{});
+    }
+    return null;
+}
+
+/// The password in the file `path`: its first line (for tests and
+/// scripts, which have no one to type it). Null if it cannot be read
+/// (said).
+fn readPasswordFile(path: [*:0]const u8, buf: *[pw.MAX_PASSWORD + 2]u8) ?[]const u8 {
+    const fd = u.open(path, u.O.RDONLY | u.O.CLOEXEC, 0);
+    if (u.isErr(fd)) {
+        u.complain(NAME, u.span(path), fd);
+        return null;
+    }
+    defer u.close(fd);
+    var len: usize = 0;
+    while (len < buf.len) {
+        const n = u.read(fd, buf[len..]);
+        if (u.isErr(n)) {
+            if (u.errnoOf(n) == 4) continue;
+            u.complain(NAME, u.span(path), n);
+            return null;
+        }
+        if (n == 0) break;
+        len += n;
+    }
+    const line = buf[0 .. std.mem.indexOfScalar(u8, buf[0..len], '\n') orelse len];
+    if (line.len > pw.MAX_PASSWORD) {
+        u.print(2, NAME ++ ": {s}: the password is longer than {d} bytes\n", .{ u.span(path), pw.MAX_PASSWORD });
+        return null;
+    }
+    return line;
+}
+
+/// The installed system's `/etc/shadow`: this system's, with root's
+/// password `password` (yescrypt, as Debian's `passwd` makes it). Null if
+/// it could not be made (said).
+fn rootShadow(password: []const u8) ?[]const u8 {
+    var salt: [16]u8 = undefined;
+    random(&salt);
+    var hash_buf: [pw.YESCRYPT_LEN]u8 = undefined;
+    const hash = pw.makeYescrypt(gpa, password, &salt, &hash_buf) catch {
+        _ = fail("no memory to make the password's hash", .{});
+        return null;
+    };
+    const mine = accounts.read(gpa, null, "/etc") catch {
+        _ = fail("/etc: the account files cannot be read", .{});
+        return null;
+    };
+    if (pw.findPasswd(mine.passwd, "root") == null) {
+        _ = fail("/etc/passwd has no root", .{});
+        return null;
+    }
+    const today = @as(u64, @intCast(@max(0, now()))) / 86400;
+    const files = pw.setPassword(gpa, mine, "root", hash, today) catch {
+        _ = fail("no memory for the account files", .{});
+        return null;
+    };
+    return files.shadow;
 }
 
 fn usage() u8 {
-    u.print(2, "usage: " ++ NAME ++ " [--list | --disk NAME [--yes-erase]]\n", .{});
+    u.print(2, "usage: " ++ NAME ++ " [--list | [--disk NAME [--yes-erase]] [--root-password-file FILE]]\n", .{});
     return 2;
 }
 
@@ -447,14 +589,7 @@ fn pwriteAll(fd: i32, data: []const u8, offset: u64) bool {
     return true;
 }
 
-fn random(buf: []u8) void {
-    var done: usize = 0;
-    while (done < buf.len) {
-        const n = linux.getrandom(buf[done..].ptr, buf.len - done, 0);
-        if (u.isErr(n)) break;
-        done += n;
-    }
-}
+const random = u.random;
 
 /// A random GUID (version 4).
 fn randomGuid() gpt.Guid {
@@ -483,7 +618,7 @@ const Stream = struct {
 
 // Installing.
 
-fn install(d: *Disk, plan: *const layout.Layout, src: *Sources) u8 {
+fn install(d: *Disk, plan: *const layout.Layout, src: *Sources, shadow: ?[]const u8) u8 {
     var path_buf: [64]u8 = undefined;
     const path = u.bufZ(&path_buf, "/dev/{s}", .{d.nameText()}) catch return 1;
     const rc = u.open(path, u.O.RDWR | u.O.CLOEXEC, 0);
@@ -541,12 +676,25 @@ fn install(d: *Disk, plan: *const layout.Layout, src: *Sources) u8 {
         random(&seed);
         const p: mkfs_myfs.Plan = .{ .seed = std.mem.readInt(u64, &seed, .little), .time = now() };
         const v = mkfs_myfs.make(gpa, &dev, &p) catch |e| return fail("{s}: the state: {s}", .{ d.nameText(), @errorName(e) });
+        // Root's password, in the state's /etc/shadow (over the image's
+        // /etc, where /etc/passwd says root's is in /etc/shadow).
+        if (shadow) |text| {
+            mkfs_myfs.add(v, .{ .path = "/etc", .kind = .directory, .mode = 0o755 }) catch |e| {
+                v.close();
+                return fail("{s}: the state's /etc: {s}", .{ d.nameText(), @errorName(e) });
+            };
+            mkfs_myfs.add(v, .{ .path = "/etc/shadow", .kind = .file, .mode = 0o600, .data = text }) catch |e| {
+                v.close();
+                return fail("{s}: the state's /etc/shadow: {s}", .{ d.nameText(), @errorName(e) });
+            };
+        }
         v.commit() catch |e| {
             v.close();
             return fail("{s}: the state: {s}", .{ d.nameText(), @errorName(e) });
         };
         v.close();
         say("  the state (myfs, {s}): made", .{sizeOf(r.blocks() * bs)});
+        if (shadow != null) say("  root's password: in the state's /etc/shadow", .{}) else say("  root's password: none yet; it is chosen at the first login", .{});
     }
 
     if (u.isErr(u.sys1(.fsync, @intCast(fd)))) return fail("{s}: what was written cannot be put on the disk (fsync)", .{d.nameText()});

@@ -9,6 +9,7 @@
 # configuration files, as `remove` does; dpkg's database whole after
 # it. Then what session-userland-mark.txt does (Debian marked to be
 # removed), put in at the line #mark.
+#login root
 readlink /bin/sh
 dpkg --audit; echo restart-audit=$?
 echo restart-packages $(dpkg -l | grep -c '^ii')

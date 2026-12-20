@@ -669,6 +669,28 @@ wait_for_prompt() {
     return 1
 }
 
+# Wait until the serial log $1 has grown since the last thing typed (at
+# size $2) and ends with the text $3 (what `login` asks: "login: ",
+# "Password: "). Given up after MYOS_PROMPT_TIMEOUT seconds (60), as
+# `wait_for_prompt`; ends at once (2) when QEMU has exited.
+wait_for_end() {
+    local raw="$1" typed_at="$2" text="$3" tries=$((${MYOS_PROMPT_TIMEOUT:-60} * 20))
+    while ((tries-- > 0)); do
+        qemu_gone && return 2
+        if (($(stat -c %s "$raw" 2>/dev/null || echo 0) > typed_at)) &&
+            [[ "$(tail -c "${#text}" "$raw")" == "$text" ]]; then
+            return 0
+        fi
+        sleep 0.05
+    done
+    return 1
+}
+
+# The password of the test image's account $1 (tests/image/passwords).
+test_password() {
+    awk -v n="$1" '$1 == n { print $2 }' tests/image/passwords
+}
+
 # Type the session file $1 as a person would, reading the serial log $2:
 # each line when the shell's prompt is there, then Enter (CR, as a
 # terminal sends it). A line that is only a control character (\xNN) is
@@ -681,8 +703,11 @@ wait_for_prompt() {
 # the display through its VNC server (`tools/vnc-resize`), "#keys DEVICE KEY..."
 # and "#keys-seen DEVICE KEY..." have QEMU's input devices press keys
 # (`inject_keys`), "#type TEXT" types TEXT and Enter at once, with no
-# prompt waited for (what `login` asks); "# " lines are
-# comments; \xNN in a line is a control character. A wait that gives up
+# prompt waited for (what `login` asks), "#login NAME [PASSWORD]" logs
+# in at the console's `login` (`init` starts it at boot and after each
+# session): NAME when it asks for a name, then PASSWORD (without one, the
+# test image's, tests/image/passwords) when it asks for it; "# " lines
+# are comments; \xNN in a line is a control character. A wait that gives up
 # (a prompt or an "#until" text that did not come in time) is written to
 # the file $3 as a line saying what was waited for, for how long, and
 # what was typed then (`boot` prints them). Once the file $4 is there
@@ -728,6 +753,25 @@ type_session() {
                 ;;
             "#keys "*) inject_keys ${line#\#keys } ;;
             "#keys-seen "*) inject_keys --seen ${line#\#keys-seen } ;;
+            "#login "*)
+                local who pass asked
+                read -r who pass <<<"${line#\#login }"
+                [[ -n "$pass" ]] || pass=$(test_password "$who")
+                for asked in "login: " "Password: "; do
+                    since=$SECONDS
+                    wait_for_end "$raw" "$typed_at" "$asked"
+                    case $? in
+                        0) ;;
+                        2)
+                            session_stopped "$line"
+                            return 0
+                            ;;
+                        *) echo "gave up after $((SECONDS - since)) s waiting for \"$asked\", then typed: $line" >>"$gave_up" ;;
+                    esac
+                    typed_at=$(stat -c %s "$raw" 2>/dev/null || echo 0)
+                    if [[ "$asked" == "login: " ]]; then printf '%s\r' "$who"; else printf '%s\r' "$pass"; fi
+                done
+                ;;
             "#type "*)
                 # A line for a program that asks for it with no shell's
                 # prompt (a login's name and password): typed at once.
@@ -3053,6 +3097,9 @@ run_scenario() {
             [[ "$shell_first_status" == 1 ]] || fail "the first boot ended with QEMU exit status $shell_first_status, expected 1"
             log="$out/shell/serial-clean.log"
             expect_line '^MYOS_SHELL_DONE status=0$'
+            # The console's login: a wrong password refused, then root.
+            expect_line '^[a-z0-9.-]+ login: root$'
+            expect_line '^Login incorrect$'
             expect_line '^hello world$'
             expect_line '^profiles: 0 programs in the table loaded$' # by init at boot
             expect_line '^ +[1-9][0-9]*$' # ls /bin | wc -l
@@ -3095,7 +3142,7 @@ run_scenario() {
             expect_line '^resolv-stand-in [1-9][0-9]*$'
             expect_line '^PING localhost \(127\.0\.0\.1\) 56 bytes of data\.$'
             expect_line '^ping: a\.\.b: Name or service not known$'
-            expect_line '^user root root /bin/sh /tmp$' # what init gives every program
+            expect_line '^user root root /bin/sh /root /usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin$' # what login gives root's shell
             expect_line '^  PID  PPID S CMD$'
             expect_line '^hello editing$'
             expect_line '^after-kill$'
@@ -3113,30 +3160,39 @@ run_scenario() {
             expect_line '^echo is off$'
             expect_line '^\$ echo typed-after-noecho$' # echoed: the shell put the settings back
             expect_line '^argv\[1\]=from-shell$'
-            expect_line '^init: the shell ended \(status 5\); starting a new one$'
+            expect_line '^init: the session ended \(status 5\); a new login$'
             expect_line '^second shell$'
-            # Variables that last: /etc/environment, read by init for the
-            # second shell, and /root/.profile, run by that login shell;
+            # Variables that last: /etc/environment, read by login for the
+            # second session, and /root/.profile, run by its login shell;
             # each with a wrong line, said and passed over.
-            expect_line "^init: /etc/environment: line 2: no '=' in it; passed over$"
-            expect_line '^profile-sees set in /etc/environment$' # init's, before the profile ran
+            expect_line "^login: /etc/environment: line 2: no '=' in it; passed over$"
+            expect_line '^profile-sees set in /etc/environment$' # login's, before the profile ran
             expect_line '^sh: /root/.profile: line 2: a quote is not closed$'
             expect_line '^second set in /etc/environment yes set-in-profile$'
             expect_line '^FROM_ETC=set in /etc/environment$' # in env, a program the shell starts
             expect_line '^FROM_PROFILE=set-in-profile$'
-            expect_line '^init: the shell ended \(status 0\); done$'
+            expect_line '^init: the session ended \(status 0\); done$'
             if grep -q 'garbage' "$log" && ! grep -q 'garbage.*echo after-kill' "$log"; then fail "Ctrl+U did not take the line back"; fi
-            # The second boot, on the disk the first left: the variables
-            # are there after a restart of the machine, in init's
-            # environment and the login shell's.
+            # The second boot, on the disk the first left: the test account
+            # logs in, in its home, with its runtime directory and a
+            # person's search path, and cannot write /etc; then root, and
+            # the variables are there after a restart of the machine, in
+            # login's environment and the login shell's.
             log="$out/shell_reboot/serial-clean.log"
             expect_line '^MYOS_SHELL_DONE status=0$'
-            expect_line "^init: /etc/environment: line 2: no '=' in it; passed over$"
+            expect_line '^person test test /home/test /run/user/60100 /usr/local/bin:/usr/bin:/bin:/usr/games$'
+            expect_line '^/home/test$'
+            expect_line '^person-write [1-9][0-9]*$'
+            expect_line '^init: the session ended \(status 5\); a new login$'
+            expect_line "^login: /etc/environment: line 2: no '=' in it; passed over$"
             expect_line '^profile-sees set in /etc/environment$'
             expect_line '^rebooted set in /etc/environment yes set-in-profile$'
+            # /run a tmpfs again at each boot: what the first boot left is gone.
+            expect_line '^tmpfs /run tmpfs '
+            expect_line '^cat: /run/left-by-the-first-boot: No such file or directory$'
             expect_line '^FROM_ETC=set in /etc/environment$'
             expect_line '^FROM_PROFILE=set-in-profile$'
-            expect_line '^rebooted again set in /etc/environment set-in-profile$'
+            expect_line '^init: the session ended \(status 0\); done$'
             ;;
         install)
             # The first boot: the ISO, its root the image in memory.
@@ -3152,6 +3208,8 @@ run_scenario() {
             # It runs from memory and says so, before the prompt and to
             # who asks for Debian there.
             expect_line '^MyOS runs from memory: nothing written here is kept when the machine stops\. `myos-install` installs MyOS onto a disk\.$'
+            # Its live system logs root in at the console without a password.
+            expect_line '^[a-z0-9.-]+ login: root \(automatic login\)$'
             expect_line '^userland: MyOS runs from memory here \(no state volume is laid over the root\), so Debian.s tree could not be kept: nothing was done\.'
             expect_line '^userland status 1$'
             expect_line '^info\(pcblock\): nvme1n1: driver attached, '
@@ -3161,6 +3219,7 @@ run_scenario() {
             expect_line '^status 3$'
             expect_line '^  nvme0n1p5  state  blocks [0-9]+\.\.[0-9]+  '
             expect_line '^  read back: the table, the image \(SHA-256, its superblock.s checksum\) and the state$'
+            expect_line "^  root's password: in the state's /etc/shadow\$"
             expect_line '^MyOS is installed on nvme0n1\. '
             # What makes the disk start, after everything it starts was
             # read back: a disk an install stopped on half way starts
@@ -3202,6 +3261,9 @@ run_scenario() {
             expect_line 'nvme0n1p5: the system.s state, over the whole tree$'
             expect_line '^Welcome to MyOS!$'
             if grep -q '^MyOS runs from memory' "$log"; then fail "the installed disk's boot says it runs from memory"; fi
+            # root logs in with the password the install set.
+            expect_line '^[a-z0-9.-]+ login: root$'
+            if grep -q '^Login incorrect$' "$log"; then fail "the password the install set does not log root in"; fi
             expect_line '^installed-under-bios$'
             expect_line '^  nvme0n1  4 GiB  QEMU NVMe Ctrl  -- in use by the running system$'
             expect_line '^myos-install: nvme0n1: in use by the running system$'
@@ -3246,6 +3308,9 @@ run_scenario() {
             expect_line '^dash$' # /bin/sh is Debian's
             expect_line "^Debian 'dpkg' package management program version "
             expect_line '^dash-runs 42$'
+            # MyOS's accounts carried into Debian's files: root's password
+            # (root logged in with it), the test account.
+            expect_line '^accounts root=1 test=1 shadow=1$'
             # bash's `<(...)` names a pipe `/dev/fd/<n>`, which is opened as the pipe; and
             # a working directory follows a rename of the directory above it.
             expect_line '^an-object-is-opened$'
@@ -3256,7 +3321,7 @@ run_scenario() {
             # The volume's /root and /home over the tree's.
             expect_line '^/dev/[a-z0-9]+ /root myfs rw,relatime 0 0$'
             expect_line '^/dev/[a-z0-9]+ /home myfs rw,relatime 0 0$'
-            expect_line '^init: the shell ended \(status 0\); done$'
+            expect_line '^init: the session ended \(status 0\); done$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             # The kernel stacks held to the suites' limit, in each boot.
             expect_line '^\[PASS\] kernel stack usage below the warning level$'
@@ -4062,7 +4127,7 @@ run_scenario() {
             expect_line "^ls: cannot access '/usr/bin/tree': No such file or directory$"
             expect_line '^audit-after=0$'
             expect_line '^installed-packages [1-9][0-9]+$'
-            expect_line '^init: the shell ended \(status 0\); done$'
+            expect_line '^init: the session ended \(status 0\); done$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             # The kernel stacks held to the suites' limit under apt's
             # work too: a failure here is said as that, not passed over.

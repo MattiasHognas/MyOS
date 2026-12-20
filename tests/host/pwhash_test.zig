@@ -104,3 +104,120 @@ test "the account files" {
     try std.testing.expect(!pw.isUserName("-r"));
     try std.testing.expect(!pw.isUserName(""));
 }
+
+test "the test image's accounts: each password its hash's, a wrong one none" {
+    // tests/image/passwords: the name and the password scripts/test-qemu.sh
+    // types at the console's login; tests/image/etc/shadow: their hashes.
+    const shadow = @embedFile("test_shadow");
+    var lines = std.mem.splitScalar(u8, @embedFile("test_passwords"), '\n');
+    var accounts: usize = 0;
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        const space = std.mem.indexOfScalar(u8, line, ' ') orelse return error.NoPassword;
+        const s = pw.findShadow(shadow, line[0..space]) orelse return error.NoAccount;
+        try std.testing.expect(std.mem.startsWith(u8, s.hash, "$6$"));
+        try std.testing.expect(pw.verify(gpa, line[space + 1 ..], s.hash));
+        try std.testing.expect(!pw.verify(gpa, "wrong", s.hash));
+        try std.testing.expectEqual(@as(?u64, null), s.expire);
+        accounts += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), accounts);
+}
+
+test "a hash made as Debian's passwd makes it, which the password matches" {
+    var salt: [16]u8 = undefined;
+    for (&salt, 0..) |*b, i| b.* = @truncate(i * 17 + 3);
+    var buf: [pw.YESCRYPT_LEN]u8 = undefined;
+    const h = try pw.makeYescrypt(gpa, "correct horse", &salt, &buf);
+    try std.testing.expectEqual(@as(usize, 73), h.len);
+    try std.testing.expect(std.mem.startsWith(u8, h, "$y$j9T$"));
+    try std.testing.expect(pw.verify(gpa, "correct horse", h));
+    try std.testing.expect(!pw.verify(gpa, "correct horsE", h));
+    // Another salt, another hash.
+    salt[0] ^= 1;
+    var other: [pw.YESCRYPT_LEN]u8 = undefined;
+    try std.testing.expect(!std.mem.eql(u8, h, try pw.makeYescrypt(gpa, "correct horse", &salt, &other)));
+}
+
+test "no password set, as opposed to a locked one" {
+    const passwd = "root:x:0:0:root:/root:/bin/sh\nana:x:1000:1000::/home/ana:/bin/sh\nbo:*:1001:1001::/:/bin/sh\ncy::1002:1002::/:/bin/sh\n";
+    const shadow = "ana:$6$x$y:20000:0:99999:7:::\n";
+    try std.testing.expect(pw.noPassword(passwd, shadow, "root"));
+    try std.testing.expect(pw.noPassword(passwd, "root::20000:0:99999:7:::\n", "root"));
+    try std.testing.expect(!pw.noPassword(passwd, "root:*:20000:0:99999:7:::\n", "root"));
+    try std.testing.expect(!pw.noPassword(passwd, shadow, "ana"));
+    try std.testing.expect(!pw.noPassword(passwd, shadow, "bo"));
+    try std.testing.expect(pw.noPassword(passwd, shadow, "cy"));
+    try std.testing.expect(!pw.noPassword(passwd, shadow, "nobody"));
+}
+
+test "a password set: the line changed, or one added" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const before: pw.Files = .{ .passwd = "root::0:0:root:/root:/bin/sh\nana:x:1000:1000::/home/ana:/bin/sh\n", .shadow = "ana:$6$x$y:20000:0:99999:7:::\n", .group = "root:x:0:\n" };
+    const after = try pw.setPassword(a, before, "root", "$6$new$hash", 20500);
+    try std.testing.expectEqualStrings("root:x:0:0:root:/root:/bin/sh\nana:x:1000:1000::/home/ana:/bin/sh\n", after.passwd);
+    try std.testing.expectEqualStrings("ana:$6$x$y:20000:0:99999:7:::\nroot:$6$new$hash:20500:0:99999:7:::\n", after.shadow);
+    try std.testing.expectEqualStrings(before.group, after.group);
+    const again = try pw.setPassword(a, after, "ana", "$6$other$h", 20501);
+    try std.testing.expectEqualStrings("ana:$6$other$h:20501:0:99999:7:::\nroot:$6$new$hash:20500:0:99999:7:::\n", again.shadow);
+}
+
+test "MyOS's accounts carried into Debian's tree" {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mine: pw.Files = .{
+        .passwd = "root:x:0:0:root:/root:/bin/sh\ntest:x:1000:1000:test:/home/test:/bin/sh\nlocked:x:1001:1001::/:/bin/sh\n",
+        .shadow = "root:$6$r$root:20000:0:99999:7:::\ntest:$6$t$test:20000:0:99999:7:::\nlocked:!:20000:0:99999:7:::\n",
+        .group = "root:x:0:\nvideo:x:44:test\ntest:x:1000:\n",
+    };
+    // As mmdebstrap leaves it: no /etc/shadow, root's password never set.
+    const debian: pw.Files = .{
+        .passwd = "root:*:0:0:root:/root:/bin/bash\ndaemon:*:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n",
+        .group = "root:x:0:\ndaemon:x:1:\nvideo:x:44:\n",
+    };
+    const c = try pw.carry(a, mine, debian);
+    try std.testing.expectEqualStrings(
+        "root:x:0:0:root:/root:/bin/bash\ndaemon:*:1:1:daemon:/usr/sbin:/usr/sbin/nologin\ntest:x:1000:1000:test:/home/test:/bin/sh\nlocked:x:1001:1001::/:/bin/sh\n",
+        c.passwd,
+    );
+    try std.testing.expectEqualStrings("root:$6$r$root:20000:0:99999:7:::\ntest:$6$t$test:20000:0:99999:7:::\nlocked:!:20000:0:99999:7:::\n", c.shadow);
+    try std.testing.expectEqualStrings("root:x:0:\ndaemon:x:1:\nvideo:x:44:test\ntest:x:1000:\n", c.group);
+    // root's password from MyOS's: what login checks.
+    try std.testing.expectEqualStrings("$6$r$root", pw.findShadow(c.shadow, "root").?.hash);
+
+    // Carried again: nothing changes.
+    const twice = try pw.carry(a, mine, c);
+    try std.testing.expectEqualStrings(c.passwd, twice.passwd);
+    try std.testing.expectEqualStrings(c.shadow, twice.shadow);
+    try std.testing.expectEqualStrings(c.group, twice.group);
+
+    // Debian's root with a password of its own (shadow): kept.
+    const own: pw.Files = .{ .passwd = "root:x:0:0:root:/root:/bin/bash\n", .shadow = "root:$y$own:20000:0:99999:7:::\n", .group = "root:x:0:\n" };
+    const kept = try pw.carry(a, mine, own);
+    try std.testing.expectEqualStrings("$y$own", pw.findShadow(kept.shadow, "root").?.hash);
+
+    // Debian's root:* in /etc/shadow (with Debian's passwd installed), and
+    // MyOS's root with none set: none set in Debian's too, so the
+    // console's login asks for one.
+    const unset: pw.Files = .{ .passwd = "root:x:0:0:root:/root:/bin/sh\n", .group = "root:x:0:\n" };
+    const shadowed: pw.Files = .{ .passwd = "root:x:0:0:root:/root:/bin/bash\n", .shadow = "root:*:20000:0:99999:7:::\n", .group = "root:x:0:\n" };
+    const asks = try pw.carry(a, unset, shadowed);
+    try std.testing.expectEqualStrings("", asks.shadow);
+    try std.testing.expect(pw.noPassword(asks.passwd, asks.shadow, "root"));
+    // A locked root of MyOS's leaves Debian's as it was.
+    const locked: pw.Files = .{ .passwd = "root:x:0:0:root:/root:/bin/sh\n", .shadow = "root:!:20000:0:99999:7:::\n" };
+    const same = try pw.carry(a, locked, debian);
+    try std.testing.expect(std.mem.startsWith(u8, same.passwd, "root:*:"));
+    try std.testing.expectEqualStrings("", same.shadow);
+
+    // Debian's /etc/passwd over MyOS's /etc/shadow, which shows through
+    // where the tree has none: root:* is what counts, and takes mine.
+    const through: pw.Files = .{ .passwd = debian.passwd, .shadow = mine.shadow, .group = debian.group };
+    const over = try pw.carry(a, mine, through);
+    try std.testing.expect(std.mem.startsWith(u8, over.passwd, "root:x:0:0:root:/root:/bin/bash\n"));
+    try std.testing.expectEqualStrings("$6$r$root", pw.findShadow(over.shadow, "root").?.hash);
+    try std.testing.expect(pw.findPasswd(over.passwd, "test") != null);
+}
