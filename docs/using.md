@@ -334,7 +334,7 @@ the packages, with trixie-backports in apt's sources as for sway:
 # apt install --no-install-recommends passwd udev foot seatd \
     mesa-libgallium$B libgbm1$B libgl1-mesa-dri$B libegl-mesa0$B \
     libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 \
-    libseat1 libinput10 libpixman-1-0 libxkbcommon0
+    libseat1 libinput10 libpixman-1-0 libxkbcommon0 libwayland-server0
 ```
 
 udev, seatd and the person as for sway; then, as the person:
