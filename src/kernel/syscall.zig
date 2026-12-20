@@ -3131,31 +3131,38 @@ fn releaseEventfd(ctx: *anyopaque) void {
     open_file.unref(@ptrCast(@alignCast(ctx)));
 }
 
-/// The memory of the `dma-buf` descriptor `fd` is, held (`EBADF` for no
-/// descriptor, `EINVAL` for one of anything else).
+/// The memory of the `dma-buf` descriptor `fd` is, or the buffer in a
+/// device's memory it is of, held (`EBADF` for no descriptor, `EINVAL`
+/// for one of anything else).
 fn drmDmabufOf(fd: i32) kdrm.Descriptors.Dmabuf {
     if (fd < 0) return .{ .err = .BADF };
     const of = getFile(@intCast(fd)) orelse return .{ .err = .BADF };
     defer putFile(of);
-    const o = (if (of.kind == .file) memfd.fromNode(&of.node) else null) orelse return .{ .err = .INVAL };
+    if (of.kind != .file) return .{ .err = .INVAL };
+    if (kdrm.bar_mem.ofDmabuf(&of.node)) |m| {
+        kdrm.bar_mem.retain(m);
+        return .{ .bar = m };
+    }
+    const o = memfd.fromNode(&of.node) orelse return .{ .err = .INVAL };
     if (!@atomicLoad(bool, &o.dmabuf, .acquire)) return .{ .err = .INVAL };
     memfd.retain(o);
     return .{ .mem = o };
 }
 
-/// A new descriptor of the `dma-buf` that is `mem`, taking its hold: a
-/// file of the memory, as a `memfd`'s is, so it maps, seeks to its size
-/// and is passed as any descriptor is.
-fn drmInstallDmabuf(mem: *memfd.Object, writable: bool, cloexec: bool) kdrm.Descriptors.Installed {
+/// A new descriptor of the `dma-buf` that is `node`, taking its hold: a
+/// file of the memory, as a `memfd`'s is, or of the buffer in a device's
+/// memory, so it maps, seeks to its size and is passed as any descriptor
+/// is.
+fn drmInstallDmabuf(node: vfs.Node, writable: bool, cloexec: bool) kdrm.Descriptors.Installed {
     const p = thread.current().process orelse {
-        memfd.release(mem);
+        vfs.release(&node);
         return .{ .err = .BADF };
     };
     const of = heap.allocator.create(OpenFile) catch {
-        memfd.release(mem);
+        vfs.release(&node);
         return .{ .err = .NOMEM };
     };
-    of.* = .{ .kind = .file, .node = memfd.node(mem), .readable = true, .writable = writable };
+    of.* = .{ .kind = .file, .node = node, .readable = true, .writable = writable };
     const fd = installFileFlags(p, of, 0, cloexec) orelse {
         open_file.destroy(of);
         return .{ .err = .MFILE };
@@ -3278,10 +3285,12 @@ fn sysIoctl(fd: u64, request: u64, arg: u64) u64 {
         defer putFile(of);
         return kdrm.ioctl(of.drm, request, arg, drm_descriptors);
     }
-    // A `dma-buf` (a DRM buffer's memory, `drm.zig`): its one request,
+    // A `dma-buf` (a DRM buffer's memory, `drm.zig`, or a buffer in a
+    // device's memory, `drm/bar_mem.zig`): its one request,
     // `DMA_BUF_IOCTL_SYNC`, which has nothing to do here, the CPU being
-    // the only one to touch the memory.
-    const dmabuf = kind == .file and if (memfd.fromNode(&of.node)) |o| @atomicLoad(bool, &o.dmabuf, .acquire) else false;
+    // the only one to touch the memory, or reaching a device's through a
+    // write-combining mapping.
+    const dmabuf = kind == .file and (kdrm.bar_mem.ofDmabuf(&of.node) != null or if (memfd.fromNode(&of.node)) |o| @atomicLoad(bool, &o.dmabuf, .acquire) else false);
     if (kind == .pcidev) {
         defer putFile(of);
         return kpcidev.ioctl(of.pcidev, request, arg);
@@ -13120,6 +13129,9 @@ fn memory(comptime call: enum { mmap, mprotect, munmap, mremap, brk, madvise }, 
             // A PCI device handed to the process: its registers or its
             // DMA memory, by the offset.
             if (of.kind == .pcidev) break :blk kpcidev.mmap(p, of.pcidev, f.rdi, f.rsi, f.rdx, f.r10, f.r9, of.writable);
+            // A `dma-buf` of a buffer in a device's memory: its pages
+            // there, taken back with the buffer's other mappings.
+            if (of.kind == .file) if (kdrm.bar_mem.ofDmabuf(&of.node)) |m| break :blk kdrm.bar_mem.mapDmabuf(p, m, f.rdi, f.rsi, f.rdx, f.r10, f.r9, of.writable);
             // A file that can change or go away cannot be mapped: a page
             // fault is handled where its filesystem's lock cannot be taken.
             // A memory object can (`memfd.zig`): it has a lock of its own.

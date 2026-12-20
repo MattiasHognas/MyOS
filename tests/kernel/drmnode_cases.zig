@@ -11,15 +11,18 @@
 //! it, an event of the driver's waking a `poll`, sync objects signalled by
 //! the driver's submits; under a profile's `limit gpu 1M` a 2 MiB buffer
 //! the driver makes refused and smaller ones given; a buffer in the
-//! device's BAR mapped by a program and freed by the driver, the
-//! program's next touch `SIGBUS`; a call the driver never answers ended
-//! with `ENODEV` when the driver is killed, and a submit's fence it never
-//! signalled signalled with `ENODEV` for the process that waits for it,
-//! the buffers of the program still its own, the node then served by the
-//! next driver; a buffer in the BAR mapped while the driver is killed,
-//! the mapping taken back before the device is claimed again and the
-//! program's touch after `SIGBUS`; the device given back after the last,
-//! no buffer of the driver's left.
+//! device's BAR mapped by a program, exported as a `dma-buf` that alone
+//! holds it once its handle and mapping are gone, imported, mapped by
+//! another program that sees the device's answers through it, then freed
+//! by the driver, each program's next touch `SIGBUS`; a call the driver
+//! never answers ended with `ENODEV` when the driver is killed, and a
+//! submit's fence it never signalled signalled with `ENODEV` for the
+//! process that waits for it, the buffers of the program still its own,
+//! the node then served by the next driver; a buffer in the BAR mapped
+//! by a program and through its `dma-buf` by another while the driver is
+//! killed, the mappings taken back before the device is claimed again
+//! and both programs' touches after `SIGBUS`; the device given back
+//! after the last, no buffer of the driver's left, none in its BAR.
 //! Returns 0, or the number of the first failing check; null where there
 //! is no edu device.
 
@@ -133,6 +136,11 @@ fn zappedPast(a: struct { *served.Dev, u64 }) bool {
 
 fn noZaps(_: void) bool {
     return slot.zaps.load(.seq_cst) == 0;
+}
+
+/// No buffer in a BAR left: their driver, programs and `dma-buf`s gone.
+fn noBarBuffers(_: void) bool {
+    return drm.bar_mem.liveCount() == 0;
 }
 
 fn noBuffers(d: *served.Dev) bool {
@@ -271,5 +279,6 @@ fn steps() u32 {
     if (served.statsOf(d)[1] != 0) return 43;
     if (drm.counts().gems != gems_before or drm.counts().files != files_before) return 44;
     if (drm.syncobj.live.load(.acquire) != 0) return 45;
+    if (!waitFor(5_000, noBarBuffers, {})) return 46;
     return 0;
 }

@@ -288,8 +288,11 @@ fn handle(tag: u32) void {
                 return answer(tag, uapi.NODE_RETRY, 0);
             }
             const b = find(q.ids[0]) orelse return answer(tag, uapi.NODE_DONE, errno(ENOENT));
+            // (One in the BAR it does not map: its sum 0.)
             var sum: u64 = 0;
-            for (@as([*]const u8, @ptrFromInt(b.addr))[0..b.size]) |byte| sum += byte;
+            if (b.addr != 0) {
+                for (@as([*]const u8, @ptrFromInt(b.addr))[0..b.size]) |byte| sum += byte;
+            }
             g.id = b.id;
             g.sum = sum;
             q.gives[0] = .{ .id = b.id, .offset_at = @offsetOf(GemInfo, "offset") };

@@ -2217,7 +2217,8 @@ asks for a DRM node (`DRM_ATTACH`), not a plain one.
   it from the domain; a driver that ends has its buffers freed. Mappings
   and `dma-buf`s keep the memory either way, so what a program holds
   stays valid after its driver ends, while every request of a file of
-  that driver is `ENODEV`, as on a GPU unplugged in Linux.
+  that driver is `ENODEV`, as on a GPU unplugged in Linux. A buffer in
+  the device's own memory is held otherwise (below).
 - **A buffer is charged to the program it is made for**: the caller
   whose request the driver first answers with it, against its
   profile's `limit gpu` as a buffer of virtio-gpu's is
@@ -2233,11 +2234,31 @@ asks for a DRM node (`DRM_ATTACH`), not a plain one.
   as they are. A program maps it as a device's memory, write-combining
   as Linux maps VRAM, each page faulted in from the BAR; the mapping is
   never copied by `fork`. A BAR's pages of the MSI-X table stay the
-  kernel's. `PRIME` does not export it yet (`EINVAL`).
+  kernel's.
+- **A buffer in a BAR leaves as a `dma-buf`** (`PRIME_HANDLE_TO_FD`),
+  a file of its own: it seeks to the buffer's size, and its `mmap`
+  (shared and inside it, else `EINVAL`, as Linux's `dma_buf_mmap` and
+  TTM check) maps the BAR's pages as the GEM object's mapping does, so
+  it is taken back with them. It comes back in
+  (`PRIME_FD_TO_HANDLE`) as the same buffer, on its own node alone. On
+  Linux a GPU's driver moves such a buffer to system memory to share
+  it with another device, or lets the other reach the BAR peer to
+  peer; here the BAR's pages are the driver's and cannot move, and no
+  other device's DMA window ever maps a BAR, so another device's file
+  is refused (`EINVAL`, as `amdgpu` answers an importer that cannot
+  reach a buffer held in VRAM). No device but its own reaches the BAR,
+  so taking the CPU's mappings back takes back every access to it.
+- **A buffer in a BAR is held as Linux holds a GEM object**: by its
+  GEM objects (each by its handles), its `dma-buf`s and its mappings.
+  The driver is told it is gone when the last of them goes, not at its
+  last handle, so a `dma-buf` a program passes on (a client's buffer
+  on its way to the compositor) keeps it. Once the driver has freed it
+  or ended, nothing tells it again.
 - **Its mappings are taken back** when the driver frees the buffer or
   ends, as Linux's `drm_vma_node_unmap`: the buffer is marked at once,
   so no fault maps a page of it and no new mapping is made (`ENODEV`),
-  then every page-table entry of it in every process that mapped it
+  then every page-table entry of it in every process that mapped it,
+  through a handle or a `dma-buf`,
   (listed by ID) is taken out and flushed. A touch after is `SIGBUS`.
   A free returns once that is done, so the driver may give the pages
   to another buffer (a move) at once. At the driver's end it is done
@@ -2281,8 +2302,7 @@ waits in its `EXECBUFFER`, rather than the driver queuing the submit
 behind them as a driver with Linux's scheduler (`drm_sched`) does: a
 wait in the kernel needs no new interface. Not done yet
 ([todo](todo.md)): a submit queued behind its fences, returning at
-once; a buffer in the device's own memory exported as a `dma-buf`; a
-`dma-buf` of another device's made known to the driver.
+once; a `dma-buf` of another device's made known to the driver.
 
 ### One versioned interface is the only way a driver reaches the kernel
 

@@ -43,7 +43,10 @@
 //!
 //! **Buffers in a BAR.** A driver's buffer may instead be pages of its
 //! device's memory BAR (`bufferBar`, `bar_mem.zig`): its GEM object maps
-//! them, and the kernel takes every program's mapping of them back when
+//! them, and so does its `dma-buf`, which goes back in as the same buffer
+//! on this node alone. Its GEM objects, `dma-buf`s and mappings hold it,
+//! as on Linux: the driver is told it is gone when the last of them goes
+//! (`bar_mem.drop`). The kernel takes every program's mapping of it back when
 //! the driver frees the buffer (at once) or ends (on a thread of the
 //! kernel's, `zapGone`, the device unclaimed until then: `Slot.zaps`).
 //!
@@ -485,7 +488,7 @@ pub fn bufferBar(claim: *pcidev.Claim, arg: u64) u64 {
     // Its memory stands for it (no page of it is made: it is never
     // mapped).
     const mem = memfd.createAnonymous(req.size) catch return err(.NOMEM);
-    const m = bar_mem.create(bar.phys + req.at, req.size, name) catch {
+    const m = bar_mem.create(bar.phys + req.at, req.size, mem, name) catch {
         memfd.release(mem);
         return err(.NOMEM);
     };
@@ -500,6 +503,9 @@ pub fn bufferBar(claim: *pcidev.Claim, arg: u64) u64 {
             if (b.id == 0 and b.mem == null and free == null) free = b;
         }
         const b = free orelse break :blk .NOMEM;
+        m.owner = d.node;
+        m.generation = d.node.generation;
+        m.id = req.id;
         b.* = .{ .id = req.id, .mem = mem, .pages = req.size / 4096, .bar = m };
         d.n_bufs += 1;
         d.stats.buffers += 1;
@@ -691,7 +697,7 @@ fn give(ctx: *anyopaque, id: u64) pcnode.GiveError!pcnode.Given {
         const g = heap.allocator.create(drm.Gem) catch return error.OutOfMemory;
         memfd.retain(mem);
         g.* = .{ .mem = mem, .size = size, .offset = drm.next_offset, .node = n, .driver_id = id, .generation = pf.generation, .bar = bar };
-        if (bar) |m| bar_mem.retain(m);
+        if (bar) |m| bar_mem.hold(m);
         if (drm.chargeGem(g) != null) {
             drm.putGem(g);
             return error.OutOfMemory;

@@ -667,6 +667,19 @@ pub fn bufferHolds(cmd: *const uapi.FbCmd2, size: u64) bool {
     return size >= least;
 }
 
+/// Whether `length` bytes from `offset` (a page's start) of a `dma-buf`
+/// of `size` bytes in a device's memory may be mapped, `shared` or not:
+/// inside it by whole pages, as `dma_buf_mmap_internal` checks, and
+/// shared, as TTM refuses a mapping that copies on write
+/// (`ttm_bo_mmap_obj`): `EINVAL` otherwise.
+pub fn dmabufMap(offset: u64, length: u64, size: u64, shared: bool) ?E {
+    if (!shared or length == 0) return .INVAL;
+    const pages = std.math.divCeil(u64, length, 4096) catch unreachable;
+    const end = std.math.add(u64, offset / 4096, pages) catch return .INVAL;
+    if (end > size / 4096) return .INVAL;
+    return null;
+}
+
 /// A mode a program gives (`SETCRTC`'s, or a blob for `MODE_ID`),
 /// checked as `drm_mode_convert_umode` checks it: `ERANGE` for a clock
 /// past `INT_MAX`, `EINVAL` for flags or timings that are no mode.

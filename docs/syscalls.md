@@ -580,8 +580,13 @@ Every other number returns `ENOSYS`.
   `dma-buf`s' after the last handle and after the driver. A buffer in
   the device's BAR maps its pages, write-combining; when the driver
   frees it or ends, every mapping of it is taken back, a touch after is
-  `SIGBUS` and a new `mmap` `ENODEV`; `PRIME_HANDLE_TO_FD` of it is
-  `EINVAL`. `read` and
+  `SIGBUS` and a new `mmap` `ENODEV`. `PRIME_HANDLE_TO_FD` of it gives
+  a `dma-buf` that is a file of its own: `lseek` to its end gives its
+  size, `read` nothing, `mmap` (shared and inside it, else `EINVAL`)
+  its pages, taken back with its other mappings; `PRIME_FD_TO_HANDLE`
+  of it is the same buffer on its own node and `EINVAL` on any other
+  device. Its GEM objects, `dma-buf`s and mappings hold it: the driver
+  is told it is gone when the last of them goes. `read` and
   `poll`: the driver's events, as DRM's. Every request of a file
   opened under a driver that has ended is `ENODEV`.
 - **The display, through DRM** (`/dev/dri/card0`, 226:0, mode 0600;

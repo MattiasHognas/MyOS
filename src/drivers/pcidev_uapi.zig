@@ -1062,11 +1062,14 @@ pub fn nodeResult(result: i64) i64 {
 //   (`DrmAttach.dma_bits`) lets it be, up to half of the machine's
 //   memory (`drmWindow`).
 // - **Buffers in the device's own memory.** `DRM_BUFFER_BAR` makes one
-//   of pages of a memory BAR the driver names (a GPU's VRAM), given and
-//   let go of as the others. A program's mapping of it reaches the BAR
-//   until the driver frees the buffer or ends: then the kernel takes
-//   every such mapping back (Linux's `drm_vma_node_unmap`), so a touch
-//   there is `SIGBUS`, and the device is not claimed again before.
+//   of pages of a memory BAR the driver names (a GPU's VRAM), given as
+//   the others. It is let go of when its last handle, `dma-buf` and
+//   mapping are gone, as Linux holds a GEM object; its `dma-buf` goes
+//   back in on this node alone. A program's mapping of it, through a
+//   handle or its `dma-buf`, reaches the BAR until the driver frees the
+//   buffer or ends: then the kernel takes every such mapping back
+//   (Linux's `drm_vma_node_unmap`), so a touch there is `SIGBUS`, and
+//   the device is not claimed again before.
 // - **Events.** `DRM_EVENT` puts a DRM event (`struct drm_event` and
 //   what follows it, `DRM_EVENT_MAX` bytes at most, of a type of the
 //   driver's own, from `DRM_EVENT_DRIVER` on) in an open file's queue,
