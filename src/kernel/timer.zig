@@ -386,7 +386,7 @@ pub fn tick() bool {
             c.sched_ticks += 1;
             c.tick_due = std.math.maxInt(u64); // `arm` sets the next
         }
-        // The preempt window's end has come (`thread.switchToNext` set it):
+        // The preempt window's end has come (`thread.armPreemptWindow` set it):
         // it has had its interrupt, and `arm` no longer brings the next one
         // forward to it.
         if (t >= c.preempt_due) c.preempt_due = std.math.maxInt(u64);

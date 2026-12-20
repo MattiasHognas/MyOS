@@ -1402,11 +1402,9 @@ fn switchToNext() bool {
     // for a woken thread once it has run the window (`preemptible`). The
     // window's end is armed when a thread is woken within it
     // (`preemptForWoken`), or here if one is already waiting to take the
-    // CPU, so a switch with nothing waiting costs no extra interrupt.
-    const now_ns = clock.nanos();
-    c.window_end = now_ns + preemptWindowNs();
-    c.preempt_due = if (c.preempt_requested) c.window_end else std.math.maxInt(u64);
-    if (apic.timerReady()) timer.arm(.running);
+    // CPU (`asked`, below), so a switch with nothing waiting neither
+    // touches the timer nor costs an extra interrupt.
+    c.window_end = clock.nanos() + preemptWindowNs();
     // A woken thread asked for this CPU (`preemptForWoken`), and the CPU
     // goes back to a thread that was switched away from while it could
     // run on (it comes back to the rest of its slice, or to a new one if
@@ -1421,6 +1419,13 @@ fn switchToNext() bool {
     const asked = c.preempt_requested and next.slice_rest != 0 and queues[c.id].len != 0;
     next.slice_rest = 0;
     c.preempt_requested = asked;
+    // A request that stands is for the window's end. One that the switch
+    // answered leaves the window unarmed: if its interrupt is still set,
+    // it comes once and finds nothing asked (`tick`).
+    if (asked) {
+        c.preempt_due = c.window_end;
+        if (apic.timerReady()) timer.arm(.running);
+    } else c.preempt_due = std.math.maxInt(u64);
     switches += 1;
 
     if (next.stack) |s| {
