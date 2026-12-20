@@ -87,6 +87,7 @@ const pcinput = @import("pcinput.zig");
 const pcblock = @import("pcblock.zig");
 const pcgpu = @import("pcgpu.zig");
 const pcnode = @import("pcnode.zig");
+const served = @import("drm/served.zig");
 const clock = @import("clock.zig");
 const thread = @import("thread.zig");
 const stats = @import("stats.zig");
@@ -133,6 +134,9 @@ pub const Slot = struct {
     /// Its node, when its driver made one (`pcnode.zig`): the kernel's
     /// from then on, for every driver after it.
     node: ?*pcnode.Node = null,
+    /// Its DRM node, when its driver made one (`drm/served.zig`): the
+    /// kernel's from then on, as `node`.
+    drm_node: ?*pcnode.Node = null,
 
     pub fn nodeName(s: *const Slot) []const u8 {
         return s.name[0..12];
@@ -194,6 +198,9 @@ pub const Claim = struct {
     block_mem: ?*memfd.Object = null,
     gpu_mem: ?*memfd.Object = null,
     node_mem: ?*memfd.Object = null,
+    /// For a node's driver (`pcnode.zig`): the node it serves, set at its
+    /// attach under the slot's lock.
+    served: ?*pcnode.Node = null,
     /// The times the driver was told of frames to send or requests since
     /// its last `read` (under the slot's lock).
     events: u64 = 0,
@@ -476,77 +483,36 @@ pub fn pathOf(ctx: u64) []const u8 {
 pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0 or length == 0) return err(.INVAL);
     if (prot & abi.PROT.EXEC != 0) return err(.PERM);
+    const how: MapHow = .{ .hint = hint, .length = length, .prot = prot, .flags = flags, .writable = writable };
+    if (offset >= uapi.DRM_BUFFER_OFFSET) {
+        // A buffer of a DRM node's driver, by its bus address.
+        const mem, const at = served.bufferOf(c, offset - uapi.DRM_BUFFER_OFFSET, length) orelse return err(.INVAL);
+        defer memfd.release(mem);
+        return mapMemory(p, mem, at, how);
+    }
     if (offset >= uapi.NODE_OFFSET) {
         // A node's rings and slots.
         if (offset != uapi.NODE_OFFSET or length > uapi.NODE_SIZE) return err(.INVAL);
-        const mem = blk: {
-            const held = c.slot.lock.acquire();
-            defer c.slot.lock.release(held);
-            const m = c.node_mem orelse return err(.INVAL);
-            memfd.retain(m);
-            break :blk m;
-        };
-        defer memfd.release(mem);
-        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+        return mapRings(p, c, .node, 0, how);
     }
     if (offset >= uapi.GPU_OFFSET) {
         // A display's rings.
         if (offset != uapi.GPU_OFFSET or length > uapi.GPU_SIZE) return err(.INVAL);
-        const mem = blk: {
-            const held = c.slot.lock.acquire();
-            defer c.slot.lock.release(held);
-            const m = c.gpu_mem orelse return err(.INVAL);
-            memfd.retain(m);
-            break :blk m;
-        };
-        defer memfd.release(mem);
-        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+        return mapRings(p, c, .gpu, 0, how);
     }
     if (offset >= uapi.BLOCK_OFFSET) {
         // A disk's rings.
         if (offset != uapi.BLOCK_OFFSET or length > uapi.BLOCK_SIZE) return err(.INVAL);
-        const mem = blk: {
-            const held = c.slot.lock.acquire();
-            defer c.slot.lock.release(held);
-            const m = c.block_mem orelse return err(.INVAL);
-            memfd.retain(m);
-            break :blk m;
-        };
-        defer memfd.release(mem);
-        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+        return mapRings(p, c, .block, 0, how);
     }
     if (offset >= uapi.NET_OFFSET) {
         const input = offset >= uapi.INPUT_OFFSET;
         // An input device's page: the attach the offset names.
         const number: u32 = if (input) uapi.inputOfOffset(offset) orelse return err(.INVAL) else 0;
         if ((!input and offset != uapi.NET_OFFSET) or length > (if (input) uapi.INPUT_SIZE else uapi.NET_SIZE)) return err(.INVAL);
-        const mem = blk: {
-            const held = c.slot.lock.acquire();
-            defer c.slot.lock.release(held);
-            const m = (if (input) c.input_mem[number] else c.net_mem) orelse return err(.INVAL);
-            memfd.retain(m);
-            break :blk m;
-        };
-        defer memfd.release(mem);
-        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = 0, .writable = writable });
+        return mapRings(p, c, if (input) .input else .net, number, how);
     }
-    if (offset >= uapi.DMA_OFFSET) {
-        const iova = offset - uapi.DMA_OFFSET;
-        const mem, const at = blk: {
-            const held = c.slot.lock.acquire();
-            defer c.slot.lock.release(held);
-            for (c.dma[0..c.n_dma]) |m| {
-                if (iova >= m.iova and iova - m.iova < m.len) {
-                    if (length > m.len - (iova - m.iova)) return err(.INVAL);
-                    memfd.retain(m.mem);
-                    break :blk .{ m.mem, iova - m.iova };
-                }
-            }
-            return err(.INVAL);
-        };
-        defer memfd.release(mem);
-        return user_memory.mmap(p, hint, length, prot, flags, .{ .node = memfd.node(mem), .offset = at, .writable = writable });
-    }
+    if (offset >= uapi.DMA_OFFSET) return mapDma(p, c, offset - uapi.DMA_OFFSET, how);
     const index = offset >> uapi.REGION_SHIFT;
     if (index < 1 or index > 6) return err(.INVAL);
     const b = c.bars[index - 1];
@@ -558,6 +524,55 @@ pub fn mmap(p: *@import("process.zig").Process, c: *Claim, hint: u64, length: u6
     if (msixTableIn(c.slot.dev, @intCast(index - 1), at, length)) return err(.PERM);
     const node: vfs.Node = .{ .size = 0, .ctx = @intFromPtr(c), .ops = &region_ops };
     return user_memory.mmap(p, hint, length, prot, flags, .{ .node = node, .offset = offset, .writable = writable });
+}
+
+/// What `mmap` was asked, passed on to the helpers below.
+const MapHow = struct { hint: u64, length: u64, prot: u64, flags: u64, writable: bool };
+
+/// Memory the kernel shares with the driver (its rings, a buffer), at
+/// `at` in it. (Out of `mmap`, whose frame stays small.)
+noinline fn mapMemory(p: *@import("process.zig").Process, mem: *memfd.Object, at: u64, how: MapHow) u64 {
+    return user_memory.mmap(p, how.hint, how.length, how.prot, how.flags, .{ .node = memfd.node(mem), .offset = at, .writable = how.writable });
+}
+
+/// The rings of one kind a claim has attached, held while they are
+/// mapped.
+const Rings = enum { node, gpu, block, net, input };
+
+noinline fn mapRings(p: *@import("process.zig").Process, c: *Claim, which: Rings, number: u32, how: MapHow) u64 {
+    const mem = blk: {
+        const held = c.slot.lock.acquire();
+        defer c.slot.lock.release(held);
+        const m = switch (which) {
+            .node => c.node_mem,
+            .gpu => c.gpu_mem,
+            .block => c.block_mem,
+            .net => c.net_mem,
+            .input => c.input_mem[number],
+        } orelse return err(.INVAL);
+        memfd.retain(m);
+        break :blk m;
+    };
+    defer memfd.release(mem);
+    return mapMemory(p, mem, 0, how);
+}
+
+/// The DMA memory the claim has at bus address `iova`.
+noinline fn mapDma(p: *@import("process.zig").Process, c: *Claim, iova: u64, how: MapHow) u64 {
+    const mem, const at = blk: {
+        const held = c.slot.lock.acquire();
+        defer c.slot.lock.release(held);
+        for (c.dma[0..c.n_dma]) |m| {
+            if (iova >= m.iova and iova - m.iova < m.len) {
+                if (how.length > m.len - (iova - m.iova)) return err(.INVAL);
+                memfd.retain(m.mem);
+                break :blk .{ m.mem, iova - m.iova };
+            }
+        }
+        return err(.INVAL);
+    };
+    defer memfd.release(mem);
+    return mapMemory(p, mem, at, how);
 }
 
 /// Whether `[at, at + len)` of BAR `bar` touches a page of the device's
@@ -619,6 +634,10 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.GPU_OUTPUTS => pcgpu.setOutputs(c, arg),
         uapi.NODE_ATTACH => pcnode.attach(c, arg),
         uapi.NODE_KICK => pcnode.kick(c),
+        uapi.DRM_ATTACH => served.attach(c, arg),
+        uapi.DRM_BUFFER_NEW => served.bufferNew(c, arg),
+        uapi.DRM_BUFFER_FREE => served.bufferFree(c, arg),
+        uapi.DRM_EVENT => served.event(c, arg),
         else => err(.NOTTY),
     };
 }

@@ -3,7 +3,8 @@
 //! their layout, the counters a consumer takes from, and when a producer
 //! tells; an input device's description (`driver.zig`), and what a
 //! display's attach must say; a device node's memory, its names, a
-//! request's data and a driver's result.
+//! request's data and a driver's result; a DRM node's attach, buffers,
+//! events and the places its answers write handles at.
 
 const std = @import("std");
 const uapi = @import("pcidev_uapi");
@@ -277,4 +278,106 @@ test "a driver's result: what an int holds and errors there are, the rest EIO's"
     try expectEqual(@as(i64, -4095), uapi.nodeResult(-4095));
     try expectEqual(@as(i64, -5), uapi.nodeResult(-4096));
     try expectEqual(@as(i64, -5), uapi.nodeResult(std.math.minInt(i64)));
+}
+
+fn drmAttach(name: []const u8, desc: []const u8, date: []const u8) uapi.DrmAttach {
+    var a: uapi.DrmAttach = .{ .name = @splat(0) };
+    @memcpy(a.name[0..name.len], name);
+    @memcpy(a.desc[0..desc.len], desc);
+    @memcpy(a.date[0..date.len], date);
+    return a;
+}
+
+test "a DRM node's attach: the name as a node's, the description and date printable, each ended" {
+    var a = drmAttach("nouveau", "nVidia Riva/TNT/GeForce/Quadro/Tesla/Tegra K1+", "20120801");
+    const t = uapi.drmTexts(&a).?;
+    try std.testing.expectEqualStrings("nouveau", t.name);
+    try std.testing.expectEqualStrings("20120801", t.date);
+    try std.testing.expectEqualStrings("nVidia Riva/TNT/GeForce/Quadro/Tesla/Tegra K1+", t.desc);
+    // Empty description and date are texts too.
+    a = drmAttach("edu", "", "");
+    try expect(uapi.drmTexts(&a) != null);
+    // A name that is no node's name, a byte that is no text, no end.
+    a = drmAttach("dri/card0", "", "");
+    try expect(uapi.drmTexts(&a) == null);
+    a = drmAttach("edu", "bell\x07", "");
+    try expect(uapi.drmTexts(&a) == null);
+    a = drmAttach("edu", "", "\xff");
+    try expect(uapi.drmTexts(&a) == null);
+    a = drmAttach("edu", "", "");
+    a.desc = @splat('x');
+    try expect(uapi.drmTexts(&a) == null);
+    a = drmAttach("edu", "", "");
+    a.date = @splat('1');
+    try expect(uapi.drmTexts(&a) == null);
+}
+
+test "a DRM node's buffer: a size within the window, an id not 0 and below the release bit" {
+    try expect(uapi.drmBufferValid(1, 1));
+    try expect(uapi.drmBufferValid(uapi.DRM_WINDOW_SIZE, uapi.NODE_RELEASE_BUFFER - 1));
+    try expect(!uapi.drmBufferValid(0, 1));
+    try expect(!uapi.drmBufferValid(uapi.DRM_WINDOW_SIZE + 1, 1));
+    try expect(!uapi.drmBufferValid(4096, 0));
+    try expect(!uapi.drmBufferValid(4096, uapi.NODE_RELEASE_BUFFER));
+    try expect(!uapi.drmBufferValid(std.math.maxInt(u64), 1));
+    // The window is above DMA_ALLOC's addresses and below a 28-bit
+    // device's reach, on a 2 MiB boundary; the offsets are no other's.
+    try expect(uapi.DRM_WINDOW_BASE >= uapi.DMA_BASE + uapi.DMA_MAX + uapi.DMA_PAGES * 4096);
+    try expect(uapi.DRM_WINDOW_BASE + uapi.DRM_WINDOW_SIZE <= 1 << 28);
+    try expectEqual(@as(u64, 0), uapi.DRM_WINDOW_BASE % (2 << 20));
+    try expect(uapi.DRM_BUFFER_OFFSET >= uapi.NODE_OFFSET + uapi.NODE_SIZE);
+    try expect(uapi.DRM_BUFFER_OFFSET + uapi.DRM_WINDOW_BASE + uapi.DRM_WINDOW_SIZE <= 15 << uapi.REGION_SHIFT);
+    // Linux's render minors are 128 to 191.
+    try expect(uapi.DRM_MINOR_BASE > 128 and uapi.DRM_MINOR_BASE + 8 <= 192);
+}
+
+fn drmEvent(kind: u32, len: u32) uapi.DrmEvent {
+    var e: uapi.DrmEvent = .{ .file = 1 };
+    std.mem.writeInt(u32, e.event[0..4], kind, .little);
+    std.mem.writeInt(u32, e.event[4..8], len, .little);
+    return e;
+}
+
+test "a DRM node's event: of the driver's own type, 8 to 32 bytes, a multiple of 8" {
+    var e = drmEvent(0x8000_0001, 16);
+    try expectEqual(@as(?u32, 16), uapi.drmEventLength(&e));
+    e = drmEvent(0xFFFF_FFFF, 8);
+    try expectEqual(@as(?u32, 8), uapi.drmEventLength(&e));
+    e = drmEvent(0x8000_0000, uapi.DRM_EVENT_MAX);
+    try expectEqual(@as(?u32, uapi.DRM_EVENT_MAX), uapi.drmEventLength(&e));
+    // DRM's own types (a vertical blank's, a flip's) are the kernel's.
+    e = drmEvent(0x01, 32);
+    try expect(uapi.drmEventLength(&e) == null);
+    e = drmEvent(0x02, 32);
+    try expect(uapi.drmEventLength(&e) == null);
+    // Shorter than the header, longer than the most, not whole words.
+    for ([_]u32{ 0, 4, 12, uapi.DRM_EVENT_MAX + 8, 0xFFFF_FFF8 }) |len| {
+        e = drmEvent(0x8000_0001, len);
+        try expect(uapi.drmEventLength(&e) == null);
+    }
+}
+
+test "a give writes inside an argument given back, aligned to what it writes" {
+    const rw = uapi.NODE_IOC_READ | uapi.NODE_IOC_WRITE;
+    // Nothing written always may.
+    try expect(uapi.drmGiveAt(uapi.NODE_NOWHERE, 4, 0, 0));
+    try expect(uapi.drmGiveAt(0, 4, 32, rw));
+    try expect(uapi.drmGiveAt(28, 4, 32, rw));
+    try expect(uapi.drmGiveAt(24, 8, 32, uapi.NODE_IOC_READ));
+    // Past the end, over it, unaligned.
+    try expect(!uapi.drmGiveAt(32, 4, 32, rw));
+    try expect(!uapi.drmGiveAt(30, 4, 32, rw));
+    try expect(!uapi.drmGiveAt(28, 8, 32, rw));
+    try expect(!uapi.drmGiveAt(2, 4, 32, rw));
+    try expect(!uapi.drmGiveAt(0xFFFF_FFFC, 4, 32, rw));
+    // An argument not given back: nowhere to write.
+    try expect(!uapi.drmGiveAt(0, 4, 32, uapi.NODE_IOC_WRITE));
+    try expect(!uapi.drmGiveAt(0, 4, 0, rw));
+}
+
+test "a DRM node's request fits in its slot's header; its calls' numbers are no other's" {
+    try expect(@sizeOf(uapi.NodeRequest) <= uapi.NODE_HEADER);
+    try expect(uapi.NODE_HANDLES >= 1 and uapi.NODE_GIVES >= 1);
+    const numbers = [_]u32{ uapi.NODE_ATTACH, uapi.NODE_KICK, uapi.DRM_ATTACH, uapi.DRM_BUFFER_NEW, uapi.DRM_BUFFER_FREE, uapi.DRM_EVENT, uapi.GPU_ATTACH, uapi.GPU_KICK, uapi.GPU_OUTPUTS };
+    for (numbers, 0..) |a, i| for (numbers[i + 1 ..]) |b| try expect(a & 0xFF != b & 0xFF);
 }

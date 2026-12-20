@@ -139,6 +139,8 @@ const uevent = @import("../uevent.zig");
 const sync_file = @import("../sync_file.zig");
 pub const gpu_account = @import("gpu_account.zig");
 const vfs = @import("../vfs.zig");
+const pcnode = @import("../pcnode.zig");
+const served = @import("served.zig");
 
 const log = std.log.scoped(.drm);
 
@@ -186,6 +188,12 @@ pub const Gem = struct {
     /// The process it is charged to (`gpu_account.zig`), by its size:
     /// the one that made it. Null for one made around a `dma-buf`.
     account: ?*gpu_account.Account = null,
+    /// A buffer a driver that is a process made (`served.zig`): the DRM
+    /// node it is of, the driver's id for it and the attach it was made
+    /// under (null: the kernel's own, or one no driver knows).
+    node: ?*pcnode.Node = null,
+    driver_id: u64 = 0,
+    generation: u32 = 0,
 };
 
 const Handle = struct { id: u32, gem: *Gem };
@@ -237,6 +245,9 @@ pub const File = struct {
     /// `CONTEXT_INIT` made them (0: none).
     fence_ctx: u64 = 0,
     /// Moves on with each event: an edge for `epoll`.
+    /// Of a DRM node a driver that is a process serves (`served.zig`):
+    /// its open file of the node, whose requests are forwarded.
+    served: ?*pcnode.File = null,
     version: u64 = 0,
     source: readiness.Source = .{},
 };
@@ -277,14 +288,14 @@ var unique_name: []const u8 = kms.UNIQUE;
 /// How many outputs it has: one plane, CRTC, encoder and connector each.
 var heads: u8 = 1;
 
-var lock: Mutex = .{};
+pub var lock: Mutex = .{};
 var master: kms.Master = .{};
-var files: std.ArrayListUnmanaged(*File) = .empty;
-var gems: std.ArrayListUnmanaged(*Gem) = .empty;
+pub var files: std.ArrayListUnmanaged(*File) = .empty;
+pub var gems: std.ArrayListUnmanaged(*Gem) = .empty;
 /// The framebuffers, newest first (Linux's lists them so).
 var fbs: std.ArrayListUnmanaged(*Fb) = .empty;
 var blobs: std.ArrayListUnmanaged(*Blob) = .empty;
-var next_offset: u64 = OFFSET_START;
+pub var next_offset: u64 = OFFSET_START;
 
 /// What each output shows. Changed by `commit` alone (and the
 /// connector's `DPMS` in it by the legacy call that sets it, and its
@@ -805,6 +816,7 @@ pub fn close(f: *File) void {
     if (std.mem.indexOfScalar(*File, files.items, f)) |at| _ = files.orderedRemove(at);
     updateScreen();
     lock.unlock();
+    if (f.served) |pf| pcnode.close(pf);
     f.source.retire(freeFile);
 }
 
@@ -1099,7 +1111,7 @@ fn fbOnResource(cmd: *const uapi.FbCmd2, g: *Gem) bool {
 
 // Objects.
 
-fn gemOf(f: *const File, handle: u32) ?*Gem {
+pub fn gemOf(f: *const File, handle: u32) ?*Gem {
     for (f.handles.items) |h| {
         if (h.id == handle) return h.gem;
     }
@@ -1107,7 +1119,7 @@ fn gemOf(f: *const File, handle: u32) ?*Gem {
 }
 
 /// A new handle of `f` on `g`, which takes a reference of its own.
-fn addHandle(f: *File, g: *Gem) error{OutOfMemory}!u32 {
+pub fn addHandle(f: *File, g: *Gem) error{OutOfMemory}!u32 {
     // The lowest number free, as Linux's handles are given.
     var id: u32 = 1;
     while (gemOf(f, id) != null) id += 1;
@@ -1228,9 +1240,11 @@ pub fn accountsLive() usize {
     return accounts.live();
 }
 
-fn putGem(g: *Gem) void {
+pub fn putGem(g: *Gem) void {
     g.refs -= 1;
     if (g.refs != 0) return;
+    // A driver's buffer: the driver told the last handle is gone.
+    if (g.node) |n| pcnode.bufferGone(n, g.generation, g.driver_id);
     if (std.mem.indexOfScalar(*Gem, gems.items, g)) |at| _ = gems.orderedRemove(at);
     if (g.account) |a| gpu_account.uncharge(a, .memory, g.size);
     g.account = null;
@@ -1409,6 +1423,13 @@ pub const Descriptors = struct {
 pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
     const request: u32 = @truncate(request_arg); // `cmd` is an `unsigned int`
     const nr = uapi.nrOf(request);
+    if (f.served) |pf| {
+        // A DRM node a driver serves: its range forwarded to the driver,
+        // DRM's own requests here, all `ENODEV` once that driver ended.
+        if (nr >= uapi.COMMAND_BASE and nr < uapi.COMMAND_END) return served.forward(f, pf, request, arg);
+        if (served.isSyncobj(nr)) return err(.OPNOTSUPP);
+        if (!pcnode.current(pf)) return err(.NODEV);
+    }
     const what = kms.need(nr) orelse return err(.INVAL);
     const sz = kms.sizes(request, kms.ownRequest(nr).?);
     var small: [16]u64 = undefined;
@@ -1565,13 +1586,13 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
     const R = uapi.IOCTL;
     const n = uapi.nrOf;
     return switch (nr) {
-        n(R.VERSION) => version(as(uapi.Version, k)),
+        n(R.VERSION) => if (f.served) |pf| served.version(pf.node, as(uapi.Version, k)) else version(as(uapi.Version, k)),
         n(R.GET_UNIQUE) => unique(as(uapi.Unique, k), if (f.opener.unique) unique_name else ""),
         n(R.GET_MAGIC) => getMagic(f, as(uapi.Auth, k)),
         n(R.AUTH_MAGIC) => authMagic(as(uapi.Auth, k).magic),
         n(R.GET_CAP) => blk: {
             const v = as(uapi.GetCap, k);
-            v.value = kms.capability(v.capability) orelse break :blk .INVAL;
+            v.value = (if (f.served != null) served.capability(v.capability) else kms.capability(v.capability)) orelse break :blk .INVAL;
             break :blk null;
         },
         n(R.SET_CLIENT_CAP) => blk: {
@@ -2181,7 +2202,7 @@ pub fn nextFenceSeqno() u64 {
     return fence_seqno.fetchAdd(1, .monotonic) + 1;
 }
 
-fn copyField(text: []const u8, len: *u64, ptr: u64) ?E {
+pub fn copyField(text: []const u8, len: *u64, ptr: u64) ?E {
     const n = kms.fieldCopy(text.len, len.*);
     len.* = text.len;
     if (n != 0 and ptr != 0) uaccess.copyToUser(ptr, text[0..n]) catch return .FAULT;
@@ -2619,7 +2640,7 @@ fn pageFlip(f: *File, v: *uapi.CrtcPageFlip) ?E {
 
 /// Whether `f` has room for another event. Under `lock`, which every
 /// event is sent under: the room stays.
-fn eventRoom(f: *File) bool {
+pub fn eventRoom(f: *File) bool {
     return eventRoomFor(f, 1);
 }
 
@@ -2630,7 +2651,7 @@ fn eventRoomFor(f: *File, n: usize) bool {
     return f.events.count + n <= f.events.ring.len;
 }
 
-fn sendEvent(f: *File, e: uapi.EventVblank) void {
+pub fn sendEvent(f: *File, e: uapi.EventVblank) void {
     const held = f.ev_lock.acquire();
     defer f.ev_lock.release(held);
     if (!f.events.push(e)) return;

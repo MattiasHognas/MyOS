@@ -60,6 +60,7 @@ const readiness = @import("readiness.zig");
 const kepoll = @import("epoll.zig");
 const kpidfd = @import("pidfd.zig");
 const kdrm = @import("drm/drm.zig");
+const kserved_drm = @import("drm/served.zig");
 const ksync_file = @import("sync_file.zig");
 const kpcidev = @import("pcidev.zig");
 const kpcnode = @import("pcnode.zig");
@@ -5060,7 +5061,18 @@ fn openChar(rdev: u32, flags: u64, opened: *OpenFile) ?u64 {
 /// open file of it, master if nobody is (`drm/drm.zig`). `ENXIO` for a
 /// card there is not.
 noinline fn openDrm(minor: u32, flags: u64, opened: *OpenFile) ?u64 {
-    opened.drm = kdrm.open(minor) catch |e| return switch (e) {
+    if (minor >= kserved_drm.FIRST_MINOR) {
+        // A render node a driver that is a process serves
+        // (`drm/served.zig`): its open asked of the driver, as a node's
+        // it serves (`openServed`).
+        var refused: u64 = 0;
+        opened.drm = kserved_drm.open(minor, flags, &refused) catch |e| return switch (e) {
+            error.NoDevice => if (kserved_drm.byMinor(minor) == null) err(.NXIO) else err(.NODEV),
+            error.Interrupted => err(.INTR),
+            error.OutOfMemory => err(.NOMEM),
+            error.Refused => refused,
+        };
+    } else opened.drm = kdrm.open(minor) catch |e| return switch (e) {
         error.NoDevice => err(.NXIO),
         error.OutOfMemory => err(.NOMEM),
     };

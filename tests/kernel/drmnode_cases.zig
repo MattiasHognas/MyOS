@@ -1,0 +1,151 @@
+//! Kernel test cases of a DRM render node whose driver is a process
+//! (`src/kernel/drm/served.zig`), on QEMU's `edu` device behind VT-d or
+//! AMD-Vi (the `userdriver` and `userdriver_amd` scenarios):
+//! `/test/drmdrv` drives the device from ring 3 and serves
+//! `/dev/dri/renderD<n>`, whose driver's range the kernel forwards to it;
+//! `/test/drmuse` uses the node as a GPU's Mesa driver would. In order:
+//! the node made at the driver's attach; libdrm's `drmGetVersion` naming
+//! it, the node in `/sys`, a buffer the driver makes (filled by its
+//! device through the IOMMU) mapped by a program, exported as a `dma-buf`
+//! and imported by another, its last handle closed and the driver freeing
+//! it, an event of the driver's waking a `poll`; a call the driver never
+//! answers ended with `ENODEV` when the driver is killed, the buffers of
+//! the program still its own, the node then served by the next driver;
+//! the device given back after the last, no buffer of the driver's left.
+//! Returns 0, or the number of the first failing check; null where there
+//! is no edu device.
+
+const std = @import("std");
+const kernel_root = @import("root");
+const pcidev = kernel_root.kernel.pcidev;
+const pcnode = kernel_root.kernel.pcnode;
+const drm = kernel_root.kernel.drm;
+const served = kernel_root.kernel.drm_served;
+const process = kernel_root.kernel.process;
+const timer = kernel_root.kernel.timer;
+const helpers = @import("helpers.zig");
+
+const DRIVER = "/test/drmdrv";
+const USER = "/test/drmuse";
+const KILLED: u64 = 128 + 9;
+
+var slot: *pcidev.Slot = undefined;
+var path_buf: [32]u8 = undefined;
+var path: []const u8 = undefined;
+
+fn eduSlot() ?*pcidev.Slot {
+    for (pcidev.all()) |*s| {
+        if (s.dev.vendor == 0x1234 and s.dev.device == 0x11e8) return s;
+    }
+    return null;
+}
+
+fn start() ?*process.Process {
+    return process.spawnPath(DRIVER, .{ .argv = &.{ DRIVER, path } }) catch null;
+}
+
+fn kill(p: *process.Process) u64 {
+    _ = process.signalPid(p.pid, 9);
+    return helpers.waitUntilGone(p);
+}
+
+/// Wait up to `ms` milliseconds for `cond(arg)`.
+fn waitFor(ms: u64, comptime cond: anytype, arg: anytype) bool {
+    var waited: u64 = 0;
+    while (!cond(arg)) : (waited += 10) {
+        if (waited >= ms) return false;
+        timer.sleepMs(10);
+    }
+    return true;
+}
+
+fn drmServed(_: void) bool {
+    const n = @atomicLoad(?*pcnode.Node, &slot.drm_node, .acquire) orelse return false;
+    return n.drm != null and pcnode.isServed(n);
+}
+
+fn unserved(n: *pcnode.Node) bool {
+    return !pcnode.isServed(n);
+}
+
+/// The call the program makes that the driver never answers, after the
+/// one that makes its buffer: out, and counted.
+const Held = struct { n: *pcnode.Node, calls: u64 };
+
+fn heldOut(h: Held) bool {
+    return @atomicLoad(u64, &h.n.stats.calls, .monotonic) >= h.calls + 2 and pcnode.outstanding(h.n) == 1;
+}
+
+fn noClaim(_: void) bool {
+    return @atomicLoad(?*pcidev.Claim, &slot.claim, .acquire) == null;
+}
+
+pub fn run() ?u32 {
+    slot = eduSlot() orelse return null;
+    path = std.fmt.bufPrint(&path_buf, "{s}", .{slot.path[0..slot.path_len]}) catch return 1;
+    return steps();
+}
+
+fn steps() u32 {
+    const gems_before = drm.counts().gems;
+    const files_before = drm.counts().files;
+
+    // The driver: its node made, of the device's number.
+    var p = start() orelse return 10;
+    if (!waitFor(10_000, drmServed, {})) {
+        _ = kill(p);
+        return 11;
+    }
+    const n = slot.drm_node.?;
+    const d = n.drm.?;
+    if (d.minor != served.FIRST_MINOR + pcidev.indexOf(slot)) return 12;
+    if (served.byMinor(d.minor) != d) return 13;
+
+    // Used by programs.
+    var minor_buf: [12]u8 = undefined;
+    const minor = std.fmt.bufPrint(&minor_buf, "{d}", .{d.minor}) catch return 20;
+    const code = helpers.runProgramArgs(USER, &.{ USER, "use", minor, slot.nodeName() }, &.{}) orelse return 21;
+    if (code != 0) {
+        kernel_root.print("  /test/drmuse use failed check {d}\n", .{code});
+        _ = kill(p);
+        return 22;
+    }
+    const s, const bufs = served.statsOf(d);
+    // The buffer made, given three times (made, and named back to the
+    // maker and to the importer with their offsets), freed; the event
+    // sent.
+    if (s.buffers < 1 or s.given < 3 or s.freed < 1 or s.events < 1) return 23;
+    if (bufs != 0) return 24;
+    if (drm.counts().gems != gems_before or drm.counts().files != files_before) return 25;
+
+    // A call the driver never answers: ended by its kill; the buffer the
+    // program made stays its own; the node opened again waits for the
+    // next driver.
+    const calls = @atomicLoad(u64, &n.stats.calls, .monotonic);
+    const user = process.spawnPath(USER, .{ .argv = &.{ USER, "pending", minor } }) catch return 30;
+    if (!waitFor(10_000, heldOut, Held{ .n = n, .calls = calls })) {
+        _ = kill(user);
+        _ = kill(p);
+        return 31;
+    }
+    if (kill(p) != KILLED) return 32;
+    if (!waitFor(5_000, unserved, n)) return 33;
+    if (served.statsOf(d)[1] != 0) return 34;
+    p = start() orelse return 35;
+    const pending = helpers.waitUntilGone(user);
+    if (pending != 0) {
+        kernel_root.print("  /test/drmuse pending failed check {d}\n", .{pending});
+        _ = kill(p);
+        return 36;
+    }
+    if (slot.drm_node != n or n.drm != d or n.generation < 2) return 37;
+
+    // The last driver killed: the device given back, no buffer of it left
+    // and none of the programs'.
+    if (kill(p) != KILLED) return 40;
+    if (!waitFor(5_000, noClaim, {})) return 41;
+    if (pcnode.isServed(n)) return 42;
+    if (served.statsOf(d)[1] != 0) return 43;
+    if (drm.counts().gems != gems_before or drm.counts().files != files_before) return 44;
+    return 0;
+}

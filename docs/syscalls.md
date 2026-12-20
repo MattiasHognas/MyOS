@@ -93,7 +93,7 @@ Linux calls, with Linux's numbers:
 | 13 | `rt_sigaction(sig, act, oldact, size)` | What a signal does: default, ignore, or a handler with `SA_SIGINFO`, `SA_ONSTACK`, `SA_RESTART`, `SA_NODEFER`, `SA_RESETHAND` and `sa_mask`. A handler needs `SA_RESTORER` (C libraries always set it); without, delivering to it kills the program, as on Linux. `EINVAL` for `SIGKILL` and `SIGSTOP`. |
 | 14 | `rt_sigprocmask(how, set, oldset, size)` | The thread's blocked signals; `SIGKILL` and `SIGSTOP` cannot be blocked. A signal unblocked here is delivered as the call returns. |
 | 15 | `rt_sigreturn()` | Back from a handler: registers, signal mask, alternate stack and FP state as the frame says, with what the handler changed in it. Selectors are user mode's whatever it says, flags only user-settable ones, the return address checked like any; an FP image cannot make the kernel fault. A frame that cannot be read kills the program. |
-| 16 | `ioctl(fd, request, arg)` | Every descriptor, before its own requests (as Linux's `do_vfs_ioctl`): `FIOCLEX` and `FIONCLEX` set and clear close-on-exec, `FIONBIO` sets or clears `O_NONBLOCK` from the `int` at `arg` (`EFAULT`). The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends; a group is one with a process not yet waited for, so a shell hands the terminal to a pipeline whose first program ended already). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. A pseudo-terminal, either end: the same, with its own settings (output processing, `OPOST` with `ONLCR`, too), window size (0 by 0 until set) and foreground group, which needs it to be the caller's controlling terminal (`ENOTTY`), as do `TIOCGPGRP` and `TIOCGSID` on the slave; `TIOCSCTTY` (a session leader with none takes it; another session's only with 1 and `CAP_SYS_ADMIN`, which takes it from every process of that session; `EPERM`), `TIOCNOTTY` (a session leader gives it up for its session, and the foreground group gets `SIGHUP` and `SIGCONT`), `TIOCOUTQ`, `TCSBRK` and `TCXONC` (nothing is held); on the master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` and `TIOCGPTPEER` (the slave as a new descriptor, with `O_NOCTTY`, `O_NONBLOCK`, `O_CLOEXEC`); `ENOTTY` for other requests on it. Ctrl+C typed on its master goes to its foreground group. `EINVAL` for other requests. A pipe or FIFO, either end: `FIONREAD`, the bytes a read would find now. A socket: `FIONREAD`, and the interfaces' questions of `struct ifreq` (`SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`: what `if_nametoindex` and `if_indextoname` ask; `ENODEV`, `EADDRNOTAVAIL`), answered from what route netlink tells, and `SIOCSIFFLAGS`, which brings an interface beside the stack's (a Wi-Fi station's) up or down (`IFF_UP`; the other flags are not looked at), takes the loopback interface and the card only as they are (up; down is `EOPNOTSUPP`), and needs `CAP_NET_ADMIN` (`EPERM`, asked first, as Linux). An input device: the `EVIOC*` requests of Linux's evdev (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCSREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ` (`ENOENT` for none), `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (which flush what waits of their type), `EVIOCGBIT`, `EVIOCGABS`, `EVIOCSABS`, `EVIOCGRAB`, `EVIOCREVOKE` (of the open file, as `myos_revoke` but without its right: every descriptor of it, a reader waiting too), `EVIOCGMASK`, `EVIOCSMASK`, `EVIOCSCLOCKID`, `EVIOCGEFFECTS`; `EVIOCGKEYCODE`, `EVIOCSKEYCODE` and `EVIOCGMTSLOTS` are `EINVAL`, force feedback `ENOSYS`), `EINVAL` for any other request, `ENODEV` once revoked. `/dev/dri/card0` and `/dev/dri/renderD128`: DRM's requests, as below (The display, through DRM); `EINVAL` for one it does not have. A sync file: `SYNC_IOC_MERGE` and `SYNC_IOC_FILE_INFO`, as below. A PCI device handed to a process (`/dev/bus/pci/<address>`): MyOS's own requests, as below. A node a driver process serves (`/dev/<name>`, major 241): every request forwarded to the driver, as below. `ENOTTY` for every other request on a descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
+| 16 | `ioctl(fd, request, arg)` | Every descriptor, before its own requests (as Linux's `do_vfs_ioctl`): `FIOCLEX` and `FIONCLEX` set and clear close-on-exec, `FIONBIO` sets or clears `O_NONBLOCK` from the `int` at `arg` (`EFAULT`). The terminal: `TCGETS`, `TCSETS`, `TCSETSW`, `TCSETSF` (line editing, echo, Ctrl+C, CR to newline; other settings are ignored), `TIOCGWINSZ` (80 by 25 until set), `TIOCSWINSZ` (kept and reported; a new size sends `SIGWINCH` to the foreground group, as on Linux), `FIONREAD`, `TCFLSH`, `TIOCSPGRP` and `TIOCGPGRP` (the foreground process group, which Ctrl+C, Ctrl+\ and Ctrl+Z send `SIGINT`, `SIGQUIT` and `SIGTSTP` to; until one is set, the caller's group; it has none again when the group's last process ends; a group is one with a process not yet waited for, so a shell hands the terminal to a pipeline whose first program ended already). A process in the background that reads the terminal gets `SIGTTIN` and `EINTR` (`EIO` if it blocks or ignores `SIGTTIN`), and one that sets the foreground group `SIGTTOU` unless it blocks or ignores that. A pseudo-terminal, either end: the same, with its own settings (output processing, `OPOST` with `ONLCR`, too), window size (0 by 0 until set) and foreground group, which needs it to be the caller's controlling terminal (`ENOTTY`), as do `TIOCGPGRP` and `TIOCGSID` on the slave; `TIOCSCTTY` (a session leader with none takes it; another session's only with 1 and `CAP_SYS_ADMIN`, which takes it from every process of that session; `EPERM`), `TIOCNOTTY` (a session leader gives it up for its session, and the foreground group gets `SIGHUP` and `SIGCONT`), `TIOCOUTQ`, `TCSBRK` and `TCXONC` (nothing is held); on the master `TIOCGPTN`, `TIOCSPTLCK`, `TIOCGPTLCK` and `TIOCGPTPEER` (the slave as a new descriptor, with `O_NOCTTY`, `O_NONBLOCK`, `O_CLOEXEC`); `ENOTTY` for other requests on it. Ctrl+C typed on its master goes to its foreground group. `EINVAL` for other requests. A pipe or FIFO, either end: `FIONREAD`, the bytes a read would find now. A socket: `FIONREAD`, and the interfaces' questions of `struct ifreq` (`SIOCGIFINDEX`, `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFBRDADDR`: what `if_nametoindex` and `if_indextoname` ask; `ENODEV`, `EADDRNOTAVAIL`), answered from what route netlink tells, and `SIOCSIFFLAGS`, which brings an interface beside the stack's (a Wi-Fi station's) up or down (`IFF_UP`; the other flags are not looked at), takes the loopback interface and the card only as they are (up; down is `EOPNOTSUPP`), and needs `CAP_NET_ADMIN` (`EPERM`, asked first, as Linux). An input device: the `EVIOC*` requests of Linux's evdev (`EVIOCGVERSION`, `EVIOCGID`, `EVIOCGREP`, `EVIOCSREP`, `EVIOCGNAME`, `EVIOCGPHYS`, `EVIOCGUNIQ` (`ENOENT` for none), `EVIOCGPROP`, `EVIOCGKEY`, `EVIOCGLED`, `EVIOCGSND`, `EVIOCGSW` (which flush what waits of their type), `EVIOCGBIT`, `EVIOCGABS`, `EVIOCSABS`, `EVIOCGRAB`, `EVIOCREVOKE` (of the open file, as `myos_revoke` but without its right: every descriptor of it, a reader waiting too), `EVIOCGMASK`, `EVIOCSMASK`, `EVIOCSCLOCKID`, `EVIOCGEFFECTS`; `EVIOCGKEYCODE`, `EVIOCSKEYCODE` and `EVIOCGMTSLOTS` are `EINVAL`, force feedback `ENOSYS`), `EINVAL` for any other request, `ENODEV` once revoked. `/dev/dri/card0` and `/dev/dri/renderD128`: DRM's requests, as below (The display, through DRM); `EINVAL` for one it does not have. A render node a driver process serves (`/dev/dri/renderD129` on): DRM's requests and its driver's, as below. A sync file: `SYNC_IOC_MERGE` and `SYNC_IOC_FILE_INFO`, as below. A PCI device handed to a process (`/dev/bus/pci/<address>`): MyOS's own requests, as below. A node a driver process serves (`/dev/<name>`, major 241): every request forwarded to the driver, as below. `ENOTTY` for every other request on a descriptor that is not the terminal (how a C library finds out that its output is not one), `EBADF` otherwise. |
 | 17 | `pread64(fd, buf, count, offset)` | |
 | 18 | `pwrite64(fd, buf, count, offset)` | `write` to a file at an offset; the descriptor's own stays. |
 | 19 | `readv(fd, iov, iovcnt)` | `read` into up to 1024 buffers. |
@@ -488,7 +488,22 @@ Every other number returns `ENOSYS`.
   node made at the first, the shared memory made, `mmap` at
   `NODE_OFFSET`; `EBUSY` when the node has a driver) and `NODE_KICK`
   (the answers put in taken in and their callers woken; `EINVAL` when
-  one has a tag of no request out, or the counter cannot be);
+  one has a tag of no request out, or the counter cannot be); for a
+  driver that serves a DRM render node (`drm/served.zig`): `DRM_ATTACH`
+  (its name as a node's, its description and date printable, its
+  version, as `DRM_IOCTL_VERSION` gives them, `EINVAL` otherwise; the
+  node made at the first, the shared memory made as `NODE_ATTACH`'s,
+  the node's minor out; `EBUSY` when the node or the claim has a
+  driver), `DRM_BUFFER_NEW` (a buffer of up to 16 MiB of the kernel's
+  memory, all of it made, mapped in the device's domain at a bus
+  address from 16 MiB on and by the driver at its `mmap` offset, under
+  the driver's id; `EINVAL` for a size or id that cannot be, `EEXIST`
+  for an id it has, `ENOMEM` past 1024 buffers or 16 MiB in all),
+  `DRM_BUFFER_FREE` (the buffer's bus addresses unmapped, its memory
+  left to whoever holds it; `ENOENT` for none) and `DRM_EVENT` (a DRM
+  event of up to 32 bytes, of a type from `0x80000000` on, put in an
+  open file's queue; `EINVAL` for one that is none, `ENOENT` for no
+  such file of the driver's, `ENOMEM` when its queue is full);
   `ENOTTY` for any other. `read` of 8 bytes: how many interrupts came
   since the last read (of 16 or more, each entry's count apart), waiting while none has and, for a card's
   driver, no frame to send was put in an emptied ring (for a disk's or a display's, no request) (`EAGAIN` with
@@ -519,6 +534,30 @@ Every other number returns `ENOSYS`.
   driver that holds a call more than 10 s is killed. The last `close`
   is told to the driver. `read` and `write` are `EINVAL`; `poll` says
   nothing ever.
+- **A DRM render node served by a driver process**
+  (`/dev/dri/renderD<n>`, 226:`n`, `n` 129 and the device's number
+  among those that can be handed out, mode 0600; `drm/served.zig`).
+  Made by its device's first driver (`DRM_ATTACH`, above), kept after
+  it; in `/sys` its PCI device (`/sys/devices/pci0000:00/<address>`,
+  with `vendor`, `device`, `subsystem_vendor`, `subsystem_device`,
+  `class`, `revision`, `uevent` and `subsystem`) and the node in its
+  `drm`, linked from `/sys/class/drm`, `/sys/dev/char` and
+  `/sys/bus/pci/devices`. `open` as a node's a driver serves (above).
+  DRM's own requests are the kernel's, as a render node has them:
+  `VERSION` (the driver's names and version), `GET_CAP`
+  (`TIMESTAMP_MONOTONIC` 1, `PRIME` import and export, `SYNCOBJ` and
+  `SYNCOBJ_TIMELINE` 0; `EINVAL` for any other), `GEM_CLOSE`,
+  `PRIME_HANDLE_TO_FD` and `PRIME_FD_TO_HANDLE` on the kernel's GEM
+  handles; the sync objects' requests `EOPNOTSUPP`; the rest as a render
+  node refuses them. The driver's range (`DRM_COMMAND_BASE` to
+  `DRM_COMMAND_END`) is forwarded as a node's `ioctl`, and the
+  driver's answers may name the caller's handles (up to 8 a round) and
+  give it buffers (up to 4 a call), whose handle and `mmap` offset the
+  kernel writes into the argument. `mmap` of a buffer by that offset,
+  shared, as a dumb buffer's; its memory stays the mapping's and its
+  `dma-buf`s' after the last handle and after the driver. `read` and
+  `poll`: the driver's events, as DRM's. Every request of a file
+  opened under a driver that has ended is `ENODEV`.
 - **The display, through DRM** (`/dev/dri/card0`, 226:0, mode 0600;
   `drm/drm.zig`). The firmware's framebuffer as Linux's `simpledrm`
   presents it, a driver with atomic commits: one CRTC, one encoder,
