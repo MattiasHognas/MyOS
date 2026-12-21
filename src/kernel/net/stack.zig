@@ -1320,6 +1320,17 @@ pub fn udpRecv(u: *Udp, buf: []u8, peek: bool) UdpError!?Datagram {
     return u.pop(buf, peek);
 }
 
+/// Whether a socket is bound to UDP port `port` (tests wait for a server
+/// to be there).
+pub fn udpBound(port: u16) bool {
+    const held = lock.acquire();
+    defer unlock(held);
+    for (&udp_socks) |*sock| {
+        if (sock.used and !sock.echo and sock.port == port) return true;
+    }
+    return false;
+}
+
 /// The length of the next datagram for `u` (`FIONREAD`); 0 if none.
 pub fn udpPending(u: *Udp) usize {
     const held = lock.acquire();

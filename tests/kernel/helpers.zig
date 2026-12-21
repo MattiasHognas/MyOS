@@ -278,8 +278,10 @@ pub fn resolveNames(path: []const u8) u32 {
     defer stack.card_dhcp.dns = before;
     const server = process.spawnPath("/test/dns", .{ .randomize = randomize_layout }) catch return 1;
     var failed: u32 = 0;
-    // (The server binds its port at once; a question sent before it has
-    // is asked again by the resolver.)
+    // The server has its port before anyone asks: a question sent earlier
+    // is refused, and glibc's resolver, told so by each try, gives up at
+    // once.
+    awaitNameServer();
     if (runProgramArgs(path, &.{ "resolve", "myos.test" }, &.{}) != 0) failed = 2; // both kinds of address asked for
     if (failed == 0 and runProgramArgs(path, &.{ "resolve", "MyOS.Test", "4" }, &.{}) != 0) failed = 3; // IPv4 only; names have no case
     if (failed == 0 and runProgramArgs(path, &.{ "resolve", "nowhere.test" }, &.{}) != 2) failed = 4; // no such name
@@ -287,6 +289,16 @@ pub fn resolveNames(path: []const u8) u32 {
     // It ends by itself when nobody has asked for a while.
     if (waitUntilGone(server) != 0 and failed == 0) failed = 6;
     return failed;
+}
+
+/// Wait, for ten seconds at most, until the test's name server is bound
+/// to its port.
+fn awaitNameServer() void {
+    const deadline = timer.now() + 10 * timer.HZ;
+    while (!kernel_root.kernel.net.stack.udpBound(53) and timer.now() < deadline) {
+        answerOtherCpus();
+        thread.yield();
+    }
 }
 
 /// The system's own programs look names up (`app/util.zig`'s resolver):
@@ -309,6 +321,7 @@ pub fn resolveByOwnPrograms() u32 {
     if (failed != 0) return failed;
     stack.card_dhcp.dns = 0x7F00_0001;
     const server = process.spawnPath("/test/dns", .{ .randomize = randomize_layout }) catch return 4;
+    awaitNameServer();
     if (runProgramArgs(ping, &.{ "ping", "-c", "1", "loop.test" }, &.{}) != 0) failed = 5;
     if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "LOOP.Test." }, &.{}) != 0) failed = 6;
     if (failed == 0 and runProgramArgs(ping, &.{ "ping", "-c", "1", "nowhere.test" }, &.{}) != 2) failed = 7;
