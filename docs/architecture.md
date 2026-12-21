@@ -1046,10 +1046,13 @@ IDs of 2^22 and up (past Linux's `PID_MAX_LIMIT`) are not shown. Their
 files are texts made when one is opened (`Fs.generated`): the walk says
 a file and its handle, and the system call layer makes the text from the
 handle (`procfs.zig`); no path of `/proc` or `/sys` is compared as text.
-`/proc/<pid>/exe` is a file to the walk, not a link it follows by a text:
-it opens, runs and `stat`s as the program the process runs, view or
-not, and `readlink` gives the program's path as the view shows it, as
-Linux's link leads to the file itself.
+The caller's own `/proc/<pid>/exe` is a file to the walk, not a link it
+follows by a text: it opens, runs and `stat`s as the program the
+process runs, view or not, and `readlink` gives the program's path as
+the view shows it, as Linux's link leads to the file itself. Another
+process's `exe`, `cwd`, `root` and `fd/<n>` are links by their text,
+read and followed only by who may trace it (`vfs.What.refused`:
+`EACCES` to the rest).
 
 **Input devices.** Every keyboard and pointer is an event device as
 Linux's evdev makes it (`src/kernel/input/`): `/dev/input/event<n>`,

@@ -253,7 +253,9 @@
 #          sent over the serial line, held by `tools/screen-check niri`
 #          to two windows side by side, the focused one ringed and whole,
 #          the first cut by the left edge, and the
-#          typed command's output in it. Skipped as modetest is, and
+#          typed command's output in it; no frame niri queued refused,
+#          and a click by the virtio tablet on the first window
+#          focusing it. Skipped as modetest is, and
 #          without niri (a failure in CI and with MYOS_NIRI_REQUIRED=1)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
@@ -1482,8 +1484,11 @@ client_frames() {
 # "#keys DEVICE KEY..." asks, through the QMP socket at $screen_qmp_port:
 # addressed to the display device DEVICE (the input devices bound to
 # it), or with "-" to none (the first that is bound to no display).
-# Each KEY is QEMU's name of a key (its `qcode`), "shift+KEY" for the
-# key with Shift held, or "rel:AXIS:N" for a relative move. Each press
+# Each KEY is QEMU's name of a key (its `qcode`), "shift+KEY" or
+# "meta+KEY" for the key with Shift or the left Super key held,
+# "rel:AXIS:N" for a relative move, "abs:X:Y" for a tablet's move to X,
+# Y (each 0 to 32767 across the screen), or "btn:NAME" for a click of a
+# button (QEMU's name: left, right, middle). Each press
 # and each release is a batch of its own (a batch is one report).
 #
 # "#keys-seen DEVICE KEY..." is the same for keys that each give the
@@ -1513,10 +1518,23 @@ inject_keys() {
             qmp_event "$screen_qmp_port" "[{\"type\":\"rel\",\"data\":{\"axis\":\"$axis\",\"value\":$value}}]" "$device"
             continue
         fi
+        if [[ "$key" == abs:* ]]; then
+            IFS=: read -r _ x y <<<"$key"
+            qmp_event "$screen_qmp_port" "[{\"type\":\"abs\",\"data\":{\"axis\":\"x\",\"value\":$x}},{\"type\":\"abs\",\"data\":{\"axis\":\"y\",\"value\":$y}}]" "$device"
+            continue
+        fi
+        if [[ "$key" == btn:* ]]; then
+            local button="${key#btn:}" down
+            for down in true false; do
+                qmp_event "$screen_qmp_port" "[{\"type\":\"btn\",\"data\":{\"down\":$down,\"button\":\"$button\"}}]" "$device"
+            done
+            continue
+        fi
         held=""
-        if [[ "$key" == shift+* ]]; then
-            held="shift"
-            key="${key#shift+}"
+        if [[ "$key" == shift+* || "$key" == meta+* ]]; then
+            held="${key%%+*}"
+            [[ "$held" == meta ]] && held=meta_l
+            key="${key#*+}"
             qmp_event "$screen_qmp_port" "[$(printf "$press" true "$held")]" "$device"
         fi
         qmp_event "$screen_qmp_port" "[$(printf "$press" true "$key")]" "$device"
@@ -3077,6 +3095,10 @@ run_scenario() {
             expect_line '^typed=0 typed in foot$'
             expect_line '^keys-in-foot=0 36$'
             expect_line '^picture-niri=0$'
+            # Every frame niri queued taken, none refused by the atomic
+            # check (a plane's IN_FENCE_FD), and a click focusing.
+            expect_line '^niri-frames-refused=0$'
+            expect_line '^click-focus=0 focused one$'
             expect_line '^niri-exit=0$'
             expect_line '^after-logout runtime=gone$'
             expect_line '^ended$'

@@ -88,6 +88,7 @@ pub const IFLA_MTU = 4;
 pub const IFLA_TXQLEN = 13;
 pub const IFLA_OPERSTATE = 16;
 pub const IFLA_LINKMODE = 17;
+pub const IFLA_CARRIER = 33;
 
 pub const ARPHRD_ETHER = 1;
 pub const ARPHRD_LOOPBACK = 772;
@@ -905,6 +906,9 @@ pub const Link = struct {
     mac: [6]u8,
     broadcast: [6]u8,
     operstate: u8,
+    /// Whether it has a link (`netif_carrier_ok`), whether it is up or
+    /// not: `IFLA_CARRIER`.
+    carrier: bool,
 };
 
 /// The flags of an interface beside the stack's.
@@ -929,6 +933,7 @@ pub fn links(cfg: *const Config, out: *[MAX_LINKS]Link) []Link {
             .mac = o.mac,
             .broadcast = @splat(0xFF),
             .operstate = if (o.up and o.carrier) IF_OPER_UP else IF_OPER_DOWN,
+            .carrier = o.carrier,
         };
         k += 1;
     }
@@ -947,6 +952,7 @@ fn stackLinks(cfg: *const Config, out: *[2]Link) usize {
         .broadcast = @splat(0),
         // (Linux's loopback says it does not know.)
         .operstate = IF_OPER_UNKNOWN,
+        .carrier = true,
     };
     const card = cfg.card orelse return 1;
     out[1] = .{
@@ -958,14 +964,16 @@ fn stackLinks(cfg: *const Config, out: *[2]Link) usize {
         .mac = card.mac,
         .broadcast = @splat(0xFF),
         .operstate = if (card.carrier) IF_OPER_UP else IF_OPER_DOWN,
+        .carrier = card.carrier,
     };
     return 2;
 }
 
 /// An `RTM_NEWLINK` message for `l` (in a dump: `NLM_F_MULTI`), as
 /// Linux's `rtnl_fill_ifinfo` lays it out, with the attributes programs
-/// read: the name, the queue length, the state, the MTU, the hardware
-/// and broadcast addresses.
+/// read: the name, the queue length, the state, the MTU, whether it has
+/// a link (`IFLA_CARRIER`, which Linux always gives and waybar takes the
+/// link from), the hardware and broadcast addresses.
 pub fn writeLink(w: *Writer, l: Link, flags: u16, seq: u32, port: u32) bool {
     return writeLinkChanged(w, l, 0, flags, seq, port);
 }
@@ -989,6 +997,7 @@ pub fn writeLinkChanged(w: *Writer, l: Link, change: u32, flags: u16, seq: u32, 
     w.attr(IFLA_OPERSTATE, &.{l.operstate});
     w.attr(IFLA_LINKMODE, &.{0});
     w.attrU32(IFLA_MTU, l.mtu);
+    w.attr(IFLA_CARRIER, &.{@intFromBool(l.carrier)});
     w.attr(IFLA_ADDRESS, &l.mac);
     w.attr(IFLA_BROADCAST, &l.broadcast);
     return w.end();

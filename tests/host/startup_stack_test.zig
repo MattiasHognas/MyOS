@@ -167,7 +167,7 @@ test "no arguments and no environment" {
     try expect(v.auxValue(rsp + 24, AT.PAGESZ).? == 4096);
 }
 
-test "the argument strings lie together where argStrings says, the environment's right above" {
+test "the argument strings lie together where argStrings says, the environment's right above them up to env_end" {
     var mem: [2048]u8 = @splat(0xAA);
     const argv = [_][]const u8{ "/bin/prog", "one", "", "two words" };
     const envp = [_][]const u8{ "HOME=/", "TERM=myos" };
@@ -178,6 +178,7 @@ test "the argument strings lie together where argStrings says, the environment's
     try expectEqual(v.word(rsp + 8), at.start);
     try expectEqual(v.word(rsp + 8 + 8 * (argv.len + 1)), at.end);
     try expectEqualStrings("/bin/prog\x00one\x00\x00two words\x00", v.bytes(at.start, @intCast(at.end - at.start)));
+    try expectEqualStrings("HOME=/\x00TERM=myos\x00", v.bytes(at.end, @intCast(at.env_end - at.end)));
     // With none, an empty range where the environment starts.
     const bare = sample(&.{}, &envp);
     const rsp2 = try startup_stack.build(&mem, TOP, bare);

@@ -920,7 +920,10 @@ test "each property of a commit: what it sets, what reads it back, what it refus
     try expectEqual(signed(-1), kms.propValue(&c.new, PLANE, I.PROP_IN_FENCE_FD));
     try expectEqual(0, kms.propValue(&c.new, PLANE, I.PROP_FB_DAMAGE_CLIPS));
     try expectEqual(null, c.set(PLANE, I.PROP_IN_FENCE_FD, signed(-1), o));
-    try expectEqual(E.INVAL, c.set(PLANE, I.PROP_IN_FENCE_FD, 3, o).?); // no descriptor is a sync file
+    try expectEqual(null, c.set(PLANE, I.PROP_IN_FENCE_FD, 3, o)); // its sync file is looked up by drm.zig
+    try testing.expect(c.in_fence);
+    try expectEqual(E.INVAL, c.set(PLANE, I.PROP_IN_FENCE_FD, 4, o).?); // a second fence for the plane
+    try expectEqual(null, c.set(PLANE, I.PROP_IN_FENCE_FD, signed(-1), o)); // none is always taken
     try expectEqual(E.INVAL, c.set(PLANE, I.PROP_FB_ID, 99, o).?);
     try expectEqual(E.INVAL, c.set(PLANE, I.PROP_CRTC_ID, I.PLANE, o).?);
     try expectEqual(E.INVAL, c.set(PLANE, I.PROP_TYPE, 1, o).?);

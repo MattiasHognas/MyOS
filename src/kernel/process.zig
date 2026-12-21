@@ -299,11 +299,13 @@ pub const Process = struct {
     /// from a file without one, and for one the kernel started.
     exe_object: ?*filemap.FileObject = null,
     /// Where the strings of its arguments are in its memory, from the
-    /// first to past the last (`startup_stack.argStrings`; 0 and 0 for a
-    /// structure that never ran): what `/proc/<pid>/cmdline` reads there
-    /// (`argsText`), as Linux reads `arg_start` to `arg_end`. Changed by
+    /// first to past the last, and past the last of its environment's,
+    /// which follow them (`startup_stack.argStrings`; all 0 for a
+    /// structure that never ran): what `/proc/<pid>/cmdline` and
+    /// `environ` read there (`argsText`, `envText`), as Linux reads
+    /// `arg_start` to `arg_end` and `env_start` to `env_end`. Changed by
     /// `execve` under the address-space lock.
-    args: [2]u64 = .{ 0, 0 },
+    args: [3]u64 = .{ 0, 0, 0 },
     /// File descriptor table, indexed by fd. A process starts with 0, 1
     /// and 2 open on the console. Several descriptors can refer to one
     /// open file (`dup`), which is counted (`OpenFile.refs`).
@@ -1071,6 +1073,37 @@ pub fn argsText(p: *Process) error{OutOfMemory}![]u8 {
     if (got == buf.len) return buf;
     defer heap.allocator.free(buf);
     return heap.allocator.dupe(u8, buf[0..got]);
+}
+
+/// What `/proc/<pid>/environ` gives of `p`, on the heap: the bytes of its
+/// environment's strings as they are in its memory now, from the first
+/// to past the last (`Process.args`), as Linux's `environ_read` gives
+/// them. Empty for a process whose memory is gone, and short where its
+/// pages are not there.
+pub fn envText(p: *Process) error{OutOfMemory}![]u8 {
+    const range = blk: {
+        const held = p.mem.lock.acquire();
+        defer p.mem.lock.release(held);
+        break :blk [2]u64{ p.args[1], p.args[2] };
+    };
+    if (range[0] >= range[1]) return heap.allocator.alloc(u8, 0);
+    const buf = try heap.allocator.alloc(u8, @intCast(range[1] - range[0]));
+    const got = user_memory.readOther(p, range[0], buf);
+    if (got == buf.len) return buf;
+    defer heap.allocator.free(buf);
+    return heap.allocator.dupe(u8, buf[0..got]);
+}
+
+/// The path of the program `p` runs (`Process.name`, what
+/// `/proc/<pid>/exe` of another process links to), copied into `buf` as
+/// far as it fits; its whole length. Read under the address-space lock,
+/// which `execve` changes it under.
+pub fn programNameOf(p: *Process, buf: []u8) usize {
+    const held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    const n = @min(p.name.len, buf.len);
+    @memcpy(buf[0..n], p.name[0..n]);
+    return p.name.len;
 }
 
 /// Send `sig` to the process with ID `pid` (`kill`); 0 checks only. False
@@ -2829,27 +2862,26 @@ pub fn liveCount() usize {
 // Guarded by the tree lock.
 var live: usize = 0;
 
-/// Close every open file of `p` and free its descriptor table. Nothing
-/// else uses them: the caller is the process's last thread.
+/// Close every open file of `p` and free its descriptor table. No thread
+/// of it uses them: the caller is the process's last thread.
 fn closeFiles(p: *Process) void {
     if (p.record_locks.load(.acquire)) @import("reclock.zig").releaseOwner(.{ .process = p.pid }, null);
-    for (p.files) |*slot| {
-        if (slot.*) |of| open_file.unref(of);
-        slot.* = null;
-    }
-    heap.allocator.free(p.files);
-    p.files = &.{};
-    heap.allocator.free(p.fd_info);
-    p.fd_info = &.{};
     // (Taken out under the lock: a `pivot_root` of its table, and
-    // `/proc`, look at another process's.)
-    const cwd = blk: {
+    // `/proc/<pid>/fd` and `cwd`, look at another process's.)
+    const files, const info, const cwd = blk: {
         const held = p.files_lock.acquire();
         defer p.files_lock.release(held);
-        const d = p.cwd;
+        const taken = .{ p.files, p.fd_info, p.cwd };
+        p.files = &.{};
+        p.fd_info = &.{};
         p.cwd = null;
-        break :blk d;
+        break :blk taken;
     };
+    for (files) |slot| {
+        if (slot) |of| open_file.unref(of);
+    }
+    heap.allocator.free(files);
+    heap.allocator.free(info);
     if (cwd) |d| vfs.dirs.release(d);
 }
 
@@ -3977,7 +4009,7 @@ noinline fn writeStartupData(
     stack_top: u64,
     data_top: u64,
     extra_pages: *u64,
-    args_at: *[2]u64,
+    args_at: *[3]u64,
 ) !u64 {
     var random_bytes: [16]u8 = undefined;
     random.bytes(&random_bytes);
@@ -4006,7 +4038,7 @@ noinline fn writeStartupData(
     const entry_rsp = startup_stack.build(start_block, data_top, start_args) catch unreachable; // it has the size asked for
     try copyToStack(root, stack_pages, stack_top, entry_rsp, start_block, extra_pages);
     const at = startup_stack.argStrings(data_top, start_args);
-    args_at.* = .{ at.start, at.end };
+    args_at.* = .{ at.start, at.end, at.env_end };
     return entry_rsp;
 }
 
@@ -4392,6 +4424,7 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
     // The new address space in, the old one out.
     const old_root = p.root;
     var old_regions: vm_regions.Regions = undefined;
+    const old_name = p.name;
     {
         const flags = cpu.saveAndDisableInterrupts();
         defer cpu.restoreInterrupts(flags);
@@ -4406,6 +4439,8 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
         p.mem.mmap_top = img.mmap_top;
         p.root = img.root;
         p.args = img.args;
+        // (Read by others under this lock: `programNameOf`.)
+        p.name = name;
         p.pages = img.pages + kstack.STACK_PAGES;
     }
     vmm.unloadRoot(old_root); // no other CPU should have it, but make sure
@@ -4414,8 +4449,6 @@ noinline fn replaceProgram(p: *Process, img: *const Image, name: []const u8, exe
     p.entry = img.entry;
     p.entry_rsp = img.entry_rsp;
     p.stack_top = img.stack_top;
-    const old_name = p.name;
-    p.name = name;
     heap.allocator.free(old_name);
     if (p.exec_name.len != 0) {
         heap.allocator.free(p.exec_name);
@@ -4873,7 +4906,7 @@ const Image = struct {
     /// Where the `brk` heap begins: the end of the program.
     brk: u64,
     /// Where its argument strings are on its stack (`Process.args`).
-    args: [2]u64,
+    args: [3]u64,
     /// Pages it takes: program, interpreter, stack, page tables.
     pages: u64,
 
@@ -4945,7 +4978,7 @@ noinline fn buildImage(name: []const u8, image: []const u8, options: *const Spaw
     }
 
     var start_pages: u64 = 0; // of the stack, beyond its first ones
-    var args_at: [2]u64 = undefined;
+    var args_at: [3]u64 = undefined;
     const entry_rsp = try writeStartupData(root, name, options, loaded, interp_base, vdso_base, uid, gid, &stack_pages, stack_top, data_top, &start_pages, &args_at);
 
     // Everything the program takes, now that its page tables exist (the

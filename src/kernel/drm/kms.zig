@@ -323,8 +323,9 @@ pub fn propById(id: u32) ?*const Prop {
 /// `drm_plane_enable_fb_damage_clips`, `drm_crtc_init_with_planes`), and
 /// null for an object that has none at all (an encoder, a framebuffer, a
 /// blob: `OBJ_GETPROPERTIES` on one is `EINVAL`). One of Linux's is left
-/// out: the CRTC's `OUT_FENCE_PTR`, which gives a sync file, and those
-/// MyOS has not. The plane's `IN_FENCE_FD` is there and takes "none".
+/// out: the CRTC's `OUT_FENCE_PTR`, which gives a sync file of when a
+/// commit is shown. The plane's `IN_FENCE_FD` takes a sync file's
+/// descriptor, or -1 for none.
 pub fn propsOf(obj_type: u32) ?[]const u32 {
     return switch (obj_type) {
         uapi.OBJECT.CONNECTOR => &.{ ID.PROP_EDID, ID.PROP_DPMS, ID.PROP_LINK_STATUS, ID.PROP_NON_DESKTOP, ID.PROP_TILE, ID.PROP_CRTC_ID },
@@ -1092,6 +1093,10 @@ pub const Commit = struct {
     /// (`FB_DAMAGE_CLIPS`: a blob's bytes, `uapi.ModeRect` each), for
     /// this commit only; null for all of it.
     damage: ?[]const u8 = null,
+    /// The plane was given a fence to wait for (`IN_FENCE_FD`), a sync
+    /// file's, which `drm.zig` looked up and waits for before the
+    /// commit is put in place.
+    in_fence: bool = false,
     /// Worked out by `check`: it sets a mode
     /// (`drm_atomic_crtc_needs_modeset`).
     modeset: bool = false,
@@ -1115,8 +1120,10 @@ pub const Commit = struct {
     /// cannot have (`valueValid`), for the connector's `DPMS`, which an
     /// atomic commit may not set, for a blob that is no mode
     /// (`MODE_ID`) or no list of rectangles (`FB_DAMAGE_CLIPS`), and for
-    /// a fence (`IN_FENCE_FD` other than -1: no descriptor here is a
-    /// sync file).
+    /// a second fence for the plane (`IN_FENCE_FD` other than -1 once
+    /// one was given: `drm_atomic_plane_set_property`). A fence's
+    /// descriptor is looked up by the caller, before its lock
+    /// (`fenceFds`).
     pub fn set(c: *Commit, obj_type: u32, prop_id: u32, value: u64, objects: anytype) ?E {
         const p = propById(prop_id) orelse return .INVAL;
         if (!valueValidOn(p, value, objects, c.new.head)) return .INVAL;
@@ -1164,7 +1171,10 @@ pub const Commit = struct {
                 c.takePlane();
                 switch (prop_id) {
                     ID.PROP_FB_ID => n.fb = id,
-                    ID.PROP_IN_FENCE_FD => if (@as(i64, @bitCast(value)) != -1) return .INVAL,
+                    ID.PROP_IN_FENCE_FD => if (@as(i64, @bitCast(value)) != -1) {
+                        if (c.in_fence) return .INVAL;
+                        c.in_fence = true;
+                    },
                     ID.PROP_CRTC_ID => {
                         n.plane_crtc = id != 0;
                         if (id != 0) c.crtc = true;

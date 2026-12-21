@@ -1021,7 +1021,7 @@ Users and permissions:
 | `ids`, `creds` | Users and groups: a child that drops to another user; every change the `set*id` calls can make |
 | `caps` | Linux's capabilities, each part in a child of its own |
 | `setid` | Set-user-ID and set-group-ID programs run as user 1000 |
-| `perms`, `protect` | Permissions as Linux's, at `/tmp` and on myfs: the bits by class and group, the walk's search, the sticky bit, `access`, capabilities; and what only an owner may do, protected links, `/proc/<pid>`'s owners. The rules themselves are tested exhaustively on the host (`tests/host/cred_test.zig`) |
+| `perms`, `protect` | Permissions as Linux's, at `/tmp` and on myfs: the bits by class and group, the walk's search, the sticky bit, `access`, capabilities; and what only an owner may do, protected links, `/proc/<pid>`'s owners, and another process's `fd`, `exe`, `cwd`, `root` and `environ` read by its own user and refused to another (`EACCES`). The rules themselves are tested exhaustively on the host (`tests/host/cred_test.zig`) |
 | `peercreds` | Who is at the other end of a Unix-domain socket, and who sent a message (`SO_PEERCRED`, `SCM_CREDENTIALS`) |
 
 The terminal, the network and devices:

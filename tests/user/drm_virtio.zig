@@ -7,7 +7,9 @@
 //! (the host's size preferred, first) and the EDID as the connector's
 //! property, the second not connected; the connectors in `/sys`; an
 //! atomic mode set on the first output and a page flip with its event,
-//! each shown; then, when the host turns the second output on and
+//! each shown; a flip with a fence to wait for (`IN_FENCE_FD`, a sync
+//! file's) shown, and a descriptor that is no sync file and a second
+//! fence for one plane refused; then, when the host turns the second output on and
 //! resizes the first (`MYOS_VIRTIO_GPU_RESIZE`: the `virtio_gpu`
 //! scenario, `tools/vnc-resize`), the hotplug event (`HOTPLUG=1` from
 //! the card) and the outputs' new modes, and one commit that sets both
@@ -385,6 +387,40 @@ pub fn main() noreturn {
     expect(shows(0, b), 47);
     timeCommits(fd, a, b);
     expect(shows(0, b), 47);
+    // A flip with a fence to wait for (`IN_FENCE_FD`), as a compositor
+    // gives the one its rendering ends with: a sync file's is taken and
+    // the picture shown once it is signalled; a descriptor that is no
+    // sync file, and a second fence for one plane, are refused.
+    {
+        const p_fence = find(fd, heads[0].plane, "IN_FENCE_FD");
+        var so: uapi.SyncobjCreate = .{ .flags = uapi.SYNCOBJ.CREATE_SIGNALED };
+        expect(p_fence != 0 and ioctl(fd, R.SYNCOBJ_CREATE, &so) == 0, 123);
+        var out: uapi.SyncobjHandle = .{ .handle = so.handle, .flags = uapi.SYNCOBJ.HANDLE_TO_FD_EXPORT_SYNC_FILE };
+        expect(ioctl(fd, R.SYNCOBJ_HANDLE_TO_FD, &out) == 0 and out.fd >= 0, 124);
+        const sync_fd: u64 = @intCast(out.fd);
+        r = .{};
+        r.add(heads[0].plane, p_fb, a.fb);
+        r.add(heads[0].plane, p_fence, sync_fd);
+        expect(r.commit(fd, A.TEST_ONLY, 0) == 0, 125);
+        expect(r.commit(fd, A.NONBLOCK | uapi.PAGE_FLIP.EVENT, 0x78) == 0, 126);
+        ev = .{};
+        expect(pollIn(fd, 1000) and lib.read(fd, std.mem.asBytes(&ev)) == 32 and ev.user_data == 0x78, 127);
+        expect(shows(0, a), 128);
+        r = .{};
+        r.add(heads[0].plane, p_fb, b.fb);
+        r.add(heads[0].plane, p_fence, 0); // standard input: no sync file
+        expect(r.commit(fd, 0, 0) == lib.err(.INVAL), 129);
+        r = .{};
+        r.add(heads[0].plane, p_fence, sync_fd);
+        r.add(heads[0].plane, p_fence, sync_fd);
+        expect(r.commit(fd, A.TEST_ONLY, 0) == lib.err(.INVAL), 130);
+        expect(shows(0, a), 131); // nothing refused changed the screen
+        _ = lib.close(sync_fd);
+        // Back to b, which the checks below expect the first output to show.
+        r = .{};
+        r.add(heads[0].plane, p_fb, b.fb);
+        expect(r.commit(fd, 0, 0) == 0 and shows(0, b), 132);
+    }
     // The second output's CRTC, plane or connector are not the first's.
     r = .{};
     r.add(heads[0].plane, p_crtc, heads[1].crtc);

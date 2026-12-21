@@ -1,7 +1,8 @@
 //! `/test/procmount`: `/proc` and `/sys` as filesystems mounted like any
 //! other. Each is a mount of its own type in `/proc/mounts`, with Linux's
 //! device and `statfs` magic; `/proc/self` is a link to the caller's
-//! directory; `/proc`, a process's directory and its `fd` are listed;
+//! directory; `/proc`, a process's directory (another's with the same
+//! names) and its `fd` are listed;
 //! `/sys/block` lists the disks, each with its size and model;
 //! `/proc` and `/sys` mounted a second time in `/tmp` say the same;
 //! a tree entered with `chroot`, with `/proc`, `/sys`, `/dev` and
@@ -208,8 +209,23 @@ pub fn main() noreturn {
     expect(has(root_list, std.fmt.bufPrint(&pid_entry, "{d}d", .{pid}) catch unreachable), 31);
     const self_list = listing("/proc/self/");
     expect(has(self_list, "statusf") and has(self_list, "taskd") and has(self_list, "exel") and has(self_list, "mapsf") and has(self_list, "fdd"), 32);
-    // Another process's: no `maps`, `exe` or `fd`.
-    expect(!has(listing("/proc/1"), "mapsf") and !has(listing("/proc/1"), "fdd") or pid == 1, 33);
+    // Another process's: the same names (read only by who may trace it).
+    var hold: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe, @intFromPtr(&hold), 0, 0) == 0, 33);
+    const other = lib.syscall(Sys.fork, 0, 0, 0);
+    if (other == 0) {
+        _ = lib.close(@intCast(hold[1]));
+        var b: [1]u8 = undefined;
+        _ = lib.read(@intCast(hold[0]), &b); // until the end is closed
+        lib.exit(0);
+    }
+    _ = lib.close(@intCast(hold[0]));
+    var other_dir: [32:0]u8 = @splat(0);
+    _ = std.fmt.bufPrint(other_dir[0..31], "/proc/{d}", .{other}) catch unreachable;
+    const other_list = listing(&other_dir);
+    _ = lib.close(@intCast(hold[1]));
+    _ = lib.syscall6(Sys.wait4, other, 0, 0, 0, 0, 0);
+    expect(has(other_list, "mapsf") and has(other_list, "environf") and has(other_list, "exel") and has(other_list, "fdd") and has(other_list, "cwdl") and has(other_list, "rootl"), 33);
     // `fd`: a link for each descriptor open, here a directory's, by its path.
     const dir_fd = lib.syscall(Sys.open, @intFromPtr("/tmp"), O.RDONLY | O.DIRECTORY, 0);
     expect(!lib.isError(dir_fd), 34);

@@ -406,43 +406,8 @@ whose GPU work goes 10 s without an answer loses its context: its
 fences end with an error, its GPU calls fail with `ECANCELED` from
 then on, and the other programs keep drawing.
 
-**niri** is in no Debian release. It is built from its pinned source
-on the host, in a container (podman):
-
-```bash
-tools/niri/build.sh niri-build      # writes niri-build/niri
-```
-
-The guest reaches the host at `10.0.2.2` through QEMU's user network.
-Serve `niri-build` with a web server on the host and fetch it in the
-guest with apt's own helper, which needs nothing more installed; then
-the packages, with trixie-backports in apt's sources as for sway:
-
-```
-# /usr/lib/apt/apt-helper download-file http://10.0.2.2:<port>/niri /usr/local/bin/niri
-# chmod 755 /usr/local/bin/niri
-# B=/trixie-backports
-# apt install --no-install-recommends passwd udev foot seatd \
-    mesa-libgallium$B libgbm1$B libgl1-mesa-dri$B libegl-mesa0$B \
-    libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 \
-    libseat1 libinput10 libpixman-1-0 libxkbcommon0 libwayland-server0
-```
-
-udev, seatd and the person as for sway; then, as the person:
-
-```
-$ export LIBSEAT_BACKEND=seatd LANG=C.UTF-8
-$ niri >/tmp/niri.log 2>&1 &
-```
-
-At its first start niri writes its default configuration to
-`~/.config/niri/config.kdl`, whose terminal (`Super+T`) is
-`alacritty`. Once niri shows its screen, this makes it foot (niri
-reads the file again when it changes):
-
-```
-$ sed -i 's/"alacritty"/"foot"/' ~/.config/niri/config.kdl
-```
+**niri** runs on the same machine: [niri, step by step](#niri-step-by-step)
+goes from a checkout to its desktop.
 
 To take Debian away again:
 
@@ -467,6 +432,193 @@ $ userland remove debian
 ```
 
 The next boot from the first entry is then MyOS's own as well.
+
+### niri, step by step
+
+From a checkout of MyOS to niri's desktop with its bar (waybar), its
+launcher (fuzzel) and a terminal (foot), in QEMU. Every command here is
+one I ran, in this order. Lines starting with `$` on the host are typed
+in a terminal on the host, in the checkout; lines starting with `#` or
+`$` in the guest are typed at MyOS's console, which is the terminal
+QEMU was started in (`-serial stdio`). Type or paste one command at a
+time and wait for the prompt before the next.
+
+**1. On the host: niri, and a web server for it.** niri is in no
+Debian release; it is built from its pinned source in a container
+(podman):
+
+```bash
+tools/niri/build.sh niri-build
+```
+
+It writes `niri-build/niri`. Serve that directory to the guest, which
+reaches the host at `10.0.2.2` through QEMU's user network; leave this
+running in a second terminal:
+
+```bash
+busybox httpd -f -p 8000 -h niri-build
+```
+
+**2. On the host: the ISO, and MyOS installed on a disk image.**
+
+```bash
+scripts/build.sh
+truncate -s 8G disk.img
+qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -m 1G -serial stdio \
+  -cdrom os-install.iso -boot d \
+  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d \
+  -device intel-iommu -netdev user,id=n \
+  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on
+```
+
+(A release's `myos-<version>.iso` in place of `os-install.iso` is the
+same.) At the prompt:
+
+```
+$ myos-install
+```
+
+Type the disk's name (`nvme0n1`) twice, then root's password twice.
+When it is done, close QEMU.
+
+**3. On the host: start the machine from the disk, with the display.**
+This is the command for every start from here on:
+
+```bash
+qemu-system-x86_64 -machine q35,memory-backend=mem -enable-kvm -cpu host -m 1G \
+  -object memory-backend-memfd,id=mem,size=1G,share=on -serial stdio \
+  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d,bootindex=1 \
+  -device intel-iommu -netdev user,id=n \
+  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on \
+  -device virtio-gpu-gl-pci,iommu_platform=on,blob=on,hostmem=256M \
+  -device virtio-keyboard-pci,iommu_platform=on \
+  -device virtio-tablet-pci,iommu_platform=on \
+  -display gtk,gl=on
+```
+
+The window shows the console (the VGA card's) at first. The desktop is
+on the virtio-gpu: QEMU's **View** menu, `virtio-gpu-gl-pci`, shows it
+once niri runs (until then that view says "Display output is not
+active").
+
+**4. In the guest: Debian.** Log in as root, then:
+
+```
+$ userland install debian
+$ reboot
+```
+
+**5. In the guest: the packages.** Log in as root again; the prompt is
+Debian's now. apt knows no package until `apt update` has run, and
+Mesa comes from trixie-backports (as for sway, above):
+
+```
+# echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261217T000000Z trixie-backports main' >/etc/apt/sources.list.d/backports.list
+# apt update
+# B=/trixie-backports
+# apt install --no-install-recommends passwd udev seatd foot mesa-libgallium$B libgbm1$B libgl1-mesa-dri$B libegl-mesa0$B libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 libseat1 libinput10 libpixman-1-0 libxkbcommon0 libwayland-server0
+# apt install --no-install-recommends waybar fuzzel dbus-daemon dbus-bin adwaita-icon-theme fonts-dejavu-core fonts-font-awesome
+```
+
+- `waybar` and `fuzzel`: the bar and the launcher niri's default
+  configuration starts. waybar needs a session bus, hence `dbus-daemon`
+  and `dbus-bin` (`dbus-run-session`, step 9).
+- `adwaita-icon-theme`: the mouse cursor; `fonts-dejavu-core` and
+  `fonts-font-awesome`: the text and the bar's icons.
+
+**6. In the guest: niri itself**, from the host's web server, with
+apt's own helper:
+
+```
+# /usr/lib/apt/apt-helper download-file http://10.0.2.2:8000/niri /usr/local/bin/niri
+# chmod 755 /usr/local/bin/niri
+```
+
+**7. In the guest: a script that starts the devices and the seat.**
+Nothing starts udev and seatd at boot, so root runs this once after
+every boot. Made once:
+
+```
+# cat >/usr/local/sbin/start-desktop <<'EOF'
+#!/bin/sh
+/usr/lib/systemd/systemd-udevd --daemon
+udevadm trigger --type=subsystems --action=add
+udevadm trigger --type=devices --action=add
+udevadm settle
+SEATD_VTBOUND=0 seatd -g video >/var/log/seatd.log 2>&1 &
+EOF
+# chmod 755 /usr/local/sbin/start-desktop
+```
+
+`SEATD_VTBOUND=0`: MyOS has no virtual terminals. seatd runs in the
+background, so the prompt comes back.
+
+**8. In the guest: a person**, in groups `video` (the seat's) and
+`render` (the GPU's render node):
+
+```
+# useradd -m -s /bin/bash -G video,render ana
+# echo 'ana:a password' | chpasswd
+# profiles load
+```
+
+**9. In the guest: start niri.** After this and every later boot, as
+root:
+
+```
+# start-desktop
+# login
+myos login: ana
+Password:
+```
+
+Then, as the person:
+
+```
+$ export LIBSEAT_BACKEND=seatd LANG=C.UTF-8
+$ dbus-run-session niri >/tmp/niri.log 2>&1 &
+```
+
+Switch QEMU's view to `virtio-gpu-gl-pci` (View menu): niri shows its
+list of important keys, and waybar runs along the top.
+
+**10. The terminal key, once.** At its first start niri writes its
+default configuration to `~/.config/niri/config.kdl`, where the
+terminal (`Super+T`) is `alacritty`, which is not installed here. Make
+it foot (niri reads the file again when it
+changes):
+
+```
+$ sed -i 's/alacritty/foot/g' ~/.config/niri/config.kdl
+```
+
+**Using it.** Click in QEMU's window first; if the host's desktop takes
+the Super key for itself, QEMU's `Ctrl+Alt+G` gives the keyboard to the
+guest (and takes it back).
+
+| Keys | What |
+|---|---|
+| `Super+T` | a terminal (foot) |
+| `Super+D` | the launcher (fuzzel): type a name, `Enter` |
+| `Super+Q` | close the window |
+| `Super+Left`, `Super+Right` | the window to the left, to the right |
+| `Super+Shift+/` | the list of keys |
+| `Super+Shift+E` | leave niri (asks first) |
+
+The mouse moves, focuses and clicks as on any desktop. niri's log is
+`/tmp/niri.log`.
+
+**Stopping.** `exit` at the person's prompt ends their session, niri
+and every program in it with it; then, as root, `poweroff -f`. Under
+Debian, `poweroff` and `reboot` without `-f` ask systemd, which does
+not run, and fail; `poweroff -f` and `reboot -f` stop the machine at
+once.
+
+**Pasting into the console.** The console does not know the terminal's
+size, so a pasted line longer than a row is drawn over itself (what is
+run is what was pasted). `stty cols 200 rows 50`, with the numbers of
+the host terminal's own size (`stty size` on the host), fixes the
+drawing.
 
 ### An NVIDIA card
 

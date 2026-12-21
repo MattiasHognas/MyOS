@@ -4712,7 +4712,9 @@ noinline fn reopen(of: *OpenFile, fd: u64, flags: u64, opened: *OpenFile) ?u64 {
 /// writes too, but a FIFO's), a directory read; a name to be made needs
 /// the directory it is in written and searched (`EROFS` first where
 /// nothing can be made there). A file `O_CREAT` makes is opened however
-/// its bits are, as on Linux. `EACCES`, or null to go on. (The kernel's
+/// its bits are, as on Linux. `EACCES` (`ENOENT` or `ENOTDIR` for a name
+/// to be made where its directory is not there: `parentRefused`), or
+/// null to go on. (The kernel's
 /// texts in `/proc` and `/sys` are asked by theirs: `generatedRefused`.)
 noinline fn openRefused(given: *const Path, what: *const Named, flags: u64) ?u64 {
     const path = given.text;
@@ -4730,7 +4732,11 @@ noinline fn openRefused(given: *const Path, what: *const Named, flags: u64) ?u64
             perm.may(vfs.attrsWalked(path, walked, false) orelse return null, mask, false),
         else => true,
     };
-    return if (allowed) null else err(.ACCES);
+    if (allowed) return null;
+    // A name to be made under a directory that is not there: what the
+    // walk says, as for the other calls that make names.
+    if (what.* == .none) if (parentRefused(path)) |e| return e;
+    return err(.ACCES);
 }
 
 /// What `open` asks of the mount the walk of `given` came to before the
@@ -4809,7 +4815,39 @@ fn fileMay(path: []const u8, walked: *const vfs.Walked, mask: u32) bool {
 fn makeRefused(path: []const u8, walked: ?*const vfs.Walked) ?u64 {
     if (vfs.mountFlagsWalked(path, walked).read_only or !vfs.mayChangeName(path)) return err(.ROFS);
     if (perm.mayMakeIn(path, walked) or !vfs.isWritableWalked(path, walked)) return null;
+    if (parentRefused(path)) |e| return e;
     return err(.ACCES);
+}
+
+/// For `makeRefused`: what Linux's walk to the directory a name is to be
+/// made in answers before that directory's permissions are asked:
+/// `ENOENT` where it is not there (as Rust's `create_dir_all` needs, to
+/// make the directories above first), `ENOTDIR` where something on the
+/// way is no directory, `EACCES` where the deepest directory there is on
+/// the way may not be searched. Null where it is a directory.
+fn parentRefused(path: []const u8) ?u64 {
+    var dir = parentPath(path);
+    switch (named(dir)) {
+        .directory => return null,
+        .none => {},
+        else => return err(.NOTDIR),
+    }
+    while (dir.len > 1) {
+        dir = parentPath(dir);
+        switch (named(dir)) {
+            .directory => break,
+            .none => {},
+            else => return err(.NOTDIR),
+        }
+    }
+    if (!perm.mayDir(dir, null, perm.MAY_EXEC)) return err(.ACCES);
+    return err(.NOENT);
+}
+
+/// The directory `path` (absolute) is in: "/" for a name at the root.
+fn parentPath(path: []const u8) []const u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return "/";
+    return if (slash == 0) "/" else path[0..slash];
 }
 
 /// For the calls that remove a name at `path` or rename it away (a
@@ -5333,9 +5371,9 @@ noinline fn isUeventFile(file: procfs.File, arg: u8) bool {
 /// `openGenerated`'s permission, for the caller `p`, of the text `g` at
 /// `path` opened as `access` asks: its bits and owner as `stat` says them
 /// (`generatedStat`), read and written by them as any file's
-/// (`EACCES`); and another process's `maps` only for who may trace it
-/// (`perm.mayTraceRead`, `EACCES` as Linux's `mm_access`). Null to go on
-/// (what may be written at all is `openGenerated`'s).
+/// (`EACCES`); and another process's `maps` and `environ` only for who
+/// may trace it (`perm.mayTraceRead`, `EACCES` as Linux's `mm_access`).
+/// Null to go on (what may be written at all is `openGenerated`'s).
 noinline fn generatedRefused(p: *proc.Process, g: *const Generated, path: []const u8, access: u64) ?u64 {
     var mask: u32 = 0;
     if (access != abi.O.WRONLY) mask |= perm.MAY_READ;
@@ -5344,7 +5382,7 @@ noinline fn generatedRefused(p: *proc.Process, g: *const Generated, path: []cons
         var m: vfs.Meta = undefined;
         if (g.dev != 0 and vfs.metaAt(path, &m) and !perm.may(.{ .mode = m.mode & 0o7777, .uid = m.uid, .gid = m.gid }, mask, false)) return err(.ACCES);
     }
-    if (g.file == .maps and g.pid != 0 and g.pid != p.pid) {
+    if ((g.file == .maps or g.file == .environ) and g.pid != 0 and g.pid != p.pid) {
         const other = proc.findRetained(g.pid) orelse return err(.NOENT);
         defer proc.release(other);
         const c = proc.credOf(other);
@@ -7048,6 +7086,9 @@ noinline fn readlinkGiven(given: *Path, buf: u64, size: u64) u64 {
         .none => return missing(path, &given.walked),
         .file, .directory, .generated, .node, .fifo, .socket => return err(.INVAL),
         .symlink => blk: {
+            // Another process's `/proc/<pid>/cwd` and the like, to who
+            // may not trace it (Linux's `proc_pid_readlink`).
+            if (given.walked.refused) return err(.ACCES);
             const len = vfs.readLinkWalked(path, &given.walked, &target_buf) orelse return err(.NOENT);
             if (len <= target_buf.len) break :blk target_buf[0..len];
             const big = heap.allocator.alloc(u8, len) catch return err(.NOMEM);
