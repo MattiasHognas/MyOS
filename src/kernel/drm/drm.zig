@@ -609,8 +609,9 @@ pub fn outputsChanged(list: []const Output, announce: bool) void {
 fn hotplugEvent() void {
     const devpath = if (backend == .virtio) pci_card.devpath_card else kms.DEVPATH_CARD;
     const card = std.fmt.comptimePrint("MAJOR={d}\nMINOR=0\nDEVNAME=dri/card0\nDEVTYPE=drm_minor\n", .{MAJOR});
-    uevent.send(.{ .action = .change, .devpath = devpath, .subsystem = "drm", .synth = "HOTPLUG=1\x00", .device = card, .seqnum = 0 }) catch |e| log.warn("the hotplug event was not sent: {s}", .{@errorName(e)});
+    // Counted before it is sent: who hears the event finds it counted.
     _ = @atomicRmw(u64, &hotplugs, .Add, 1, .release);
+    uevent.send(.{ .action = .change, .devpath = devpath, .subsystem = "drm", .synth = "HOTPLUG=1\x00", .device = card, .seqnum = 0 }) catch |e| log.warn("the hotplug event was not sent: {s}", .{@errorName(e)});
 }
 
 /// How many hotplug events have been sent (tests).
