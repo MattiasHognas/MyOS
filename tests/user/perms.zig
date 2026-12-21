@@ -10,7 +10,9 @@
 //!   group too) or the others' bits alone, `O_TRUNC` as a write.
 //! - A directory without search permission: nothing below it is opened,
 //!   looked at, made or entered (`EACCES`, from the walk), though it can
-//!   be listed; one without write permission: nothing made in it or
+//!   be listed; nothing made below a directory that is not there
+//!   (`ENOENT`) or below a file (`ENOTDIR`), unless the way there may
+//!   not be searched; one without write permission: nothing made in it or
 //!   removed from it (`open`'s `O_CREAT`, `mkdir`, `symlink`, `mknod`,
 //!   `link`, `unlink`, `rmdir`, `rename`), and its write bit taken away
 //!   and given back between two calls is seen by each; a directory moved
@@ -63,6 +65,8 @@ const O = abi.O;
 pub const CWD: u64 = @bitCast(@as(i64, abi.AT_FDCWD));
 pub const EACCES = lib.err(.ACCES);
 pub const EPERM = lib.err(.PERM);
+const ENOENT = lib.err(.NOENT);
+const ENOTDIR = lib.err(.NOTDIR);
 const AT_EACCESS = 0x200;
 const R_OK = 4;
 const W_OK = 2;
@@ -411,6 +415,7 @@ fn search() noreturn {
     is(tryOpen(at("private"), O.RDONLY | O.DIRECTORY), EACCES, 52);
     is(lib.syscall(Sys.chdir, @intFromPtr(at("private")), 0, 0), EACCES, 53);
     is(tryOpen(at("private/new"), O.WRONLY | O.CREAT), EACCES, 54);
+    is(mkdir(at("private/none/d"), 0o755), EACCES, 259); // not ENOENT: not searched
     // Read, not searched: listed, nothing in it reached.
     const fd = open(at("listable"), O.RDONLY | O.DIRECTORY);
     expect(!lib.isError(fd), 55);
@@ -597,7 +602,6 @@ fn leavingThread(n: usize) callconv(.c) u32 {
         _ = left_bad.cmpxchgStrong(0, 251, .seq_cst, .seq_cst);
         return 0;
     }
-    const ENOENT = lib.err(.NOENT);
     while (!left_stop.load(.seq_cst)) {
         // From the working directory, then from the descriptor: `x` is
         // in the closed directory alone, so it is never found.
@@ -710,6 +714,15 @@ fn makeAndRemove() noreturn {
     expect(!lib.isError(fd), 80);
     _ = lib.close(fd);
     is(mkdir(at("shared/d"), 0o755), 0, 81);
+    // Under a directory that is not there, or under something that is no
+    // directory: what the walk says (Rust's `create_dir_all` makes the
+    // directories above on `ENOENT`), whether or not the directory above
+    // may be written.
+    is(mkdir(at("shared/none/d"), 0o755), ENOENT, 255);
+    is(mkdir(at("locked/none/d"), 0o755), ENOENT, 256);
+    is(lib.syscall(Sys.symlink, @intFromPtr("f"), @intFromPtr(at("shared/none/l")), 0), ENOENT, 257);
+    is(mkdir(at("locked/f/d"), 0o755), ENOTDIR, 258);
+    is(tryOpen(at("shared/none/f"), O.WRONLY | O.CREAT), ENOENT, 260);
     is(rename(at("shared/f"), at("shared/g")), 0, 82);
     is(unlink(at("shared/g")), 0, 83);
     // A directory moved to another directory is written itself (its

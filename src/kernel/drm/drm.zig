@@ -1491,6 +1491,8 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
         const x = as(uapi.VirtgpuExecbuffer, k.ptr);
         looked_up = syncobjsIn(f, x, &deps);
         if (looked_up == null) looked_up = fenceIn(f, x, fds);
+    } else if (nr == uapi.nrOf(uapi.IOCTL.MODE_ATOMIC)) {
+        looked_up = fenceFds(as(uapi.Atomic, k.ptr), fds);
     }
     if (looked_up == null) {
         lock.lock();
@@ -1592,6 +1594,47 @@ fn fenceIn(f: *File, x: *const uapi.VirtgpuExecbuffer, fds: Descriptors) ?E {
     return waitForeign(list, timelineOf(f, x));
 }
 
+/// The sync files an atomic commit gives its planes (`IN_FENCE_FD`),
+/// looked up before the lock: `EINVAL` for a descriptor that is no sync
+/// file (`sync_file_get_fence` in `drm_atomic_plane_set_property`). A
+/// commit that is not only a test then waits for their fences before it
+/// is put in place, as Linux's commit does (`drm_atomic_helper_wait_for_fences`):
+/// `EINTR` for a signal. What else the arrays say is read again under
+/// the lock, and refused there (`atomic`).
+fn fenceFds(v: *const uapi.Atomic, fds: Descriptors) ?E {
+    var at: u64 = 0;
+    for (0..v.count_objs) |i| {
+        var obj: u32 = 0;
+        uaccess.copyFromUser(std.mem.asBytes(&obj), v.objs_ptr + i * 4) catch return null;
+        var count: u32 = 0;
+        uaccess.copyFromUser(std.mem.asBytes(&count), v.count_props_ptr + i * 4) catch return null;
+        // An object that is not there ends the commit under the lock.
+        const plane = (typeOf(obj) orelse return null) == uapi.OBJECT.PLANE;
+        for (0..count) |_| {
+            defer at += 1;
+            if (!plane) continue;
+            var prop: u32 = 0;
+            uaccess.copyFromUser(std.mem.asBytes(&prop), v.props_ptr + at * 4) catch return null;
+            if (prop != kms.ID.PROP_IN_FENCE_FD) continue;
+            var value: u64 = 0;
+            uaccess.copyFromUser(std.mem.asBytes(&value), v.prop_values_ptr + at * 8) catch return null;
+            const fd: i64 = @bitCast(value);
+            if (fd == -1) continue;
+            if (fd < 0 or fd > std.math.maxInt(i32)) return .INVAL;
+            const list = switch (fds.sync.fences(@intCast(fd))) {
+                .list => |l| l,
+                .err => return .INVAL,
+            };
+            defer sync_file.releaseAll(list);
+            if (v.flags & uapi.ATOMIC.TEST_ONLY != 0) continue;
+            switch (sync_file.wait(list, null)) {
+                .changed => {},
+                .timed_out, .interrupted => return .INTR,
+            }
+        }
+    }
+    return null;
+}
 /// The sync objects an `EXECBUFFER` names (`virtgpu_submit.c`), held
 /// across the lock: those to put its fence in (`post`, a point of each or
 /// its fence replaced), and those waited for that it resets after
