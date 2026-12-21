@@ -1,0 +1,9 @@
+# Typed in the "desktop_niri" scenario's third boot (scripts/test-qemu.sh),
+# after `desktop remove niri` (session-desktop-niri.txt): init found no
+# mark and ran no `desktop boot`, so neither udevd nor seatd runs, and
+# nothing of the desktop is left.
+#login root
+procs() { for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = $1 ] && echo ${p#/proc/}; done; }
+echo after-removal udevd=$(procs systemd-udevd | wc -l) seatd=$(procs seatd | wc -l) mark=$([ -e /var/lib/myos/desktop ] && echo there || echo gone) niri=$([ -e /usr/local/bin/niri ] && echo there || echo gone)
+desktop list
+exit 0

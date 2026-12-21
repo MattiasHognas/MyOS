@@ -1768,7 +1768,11 @@ package
   there, 5 packages and 20.4 MiB. And `wpasupplicant` (wlan0's address
   is the kernel's DHCP's): 7 packages, 1.9 MiB (`libnl-3-200`,
   `libnl-genl-3-200`, `libnl-route-3-200`, `libpcsclite1`,
-  `libreadline8t64` and `readline-common` with it).
+  `libreadline8t64` and `readline-common` with it). And what `desktop
+  install niri` brings beyond those: `waybar`, `fuzzel`, `dbus-bin`,
+  `adwaita-icon-theme`, `fonts-dejavu-core` and `fonts-font-awesome`
+  (79 packages, 25.2 MB, GTK 3 and the libraries waybar links among
+  them).
   `tools/archive/packages.list` is what those need beyond the
   seed's packages, themselves included: made, never edited, by
   `tools/userland-list --needed-by`, which follows `Depends` and
@@ -1876,16 +1880,20 @@ package
   `tools/archive/make.sh zig-out/archive` makes the real one on any
   host.
 - **Its size** (as `tools/archive/make.sh` makes it from the lists):
-  `archive.tar` is 180.1 MiB (188,876,800 bytes), 206 packages (199 of
+  `archive.tar` is 204.2 MiB (214,169,600 bytes), 285 packages (278 of
   `packages.list`, the 2 of `updates.list` and the 5 of
   `backports.list`) and three indexes.
 
 ### niri, the second desktop's compositor
 
-niri is in no Debian release, so the QEMU scenario `desktop_niri` runs
-one built here from its source, unmodified, served to the machine under
-test beside the archive. It is not committed and not published, and
-nothing of MyOS's own needs it.
+niri is in no Debian release, so MyOS builds it from its source,
+unmodified; the binary is published as a release of MyOS's own
+repository, `niri-<version>`, which `desktop install niri` fetches
+([using](using.md#niri)). The release `niri-26.04` is not there yet:
+until the workflow below has made it, that command gets a 404 and
+`--from` names a binary built here. The QEMU scenario `desktop_niri`
+runs one built here, served to the machine under test beside the
+archive. Nothing of MyOS's own needs it.
 
 - **Built** by `tools/niri/build.sh <dir>` into `<dir>/niri` (CI and
   the scenario use `zig-out/niri`): niri's source (GitHub's archive of
@@ -1901,9 +1909,36 @@ nothing of MyOS's own needs it.
   --no-default-features`: no D-Bus, systemd or PipeWire) and is
   stripped: 20.9 MB for 26.04, a few minutes on a fast host. Every
   library it loads is in the archive.
-- **Fetched in the guest** by apt's own helper, `apt-helper
-  download-file`, from `net-peer --serve`, checked against the SHA-256
-  the host puts into the session; then put at `/usr/local/bin/niri`.
+- **Published** by the "niri" workflow (`.github/workflows/niri.yml`),
+  in two jobs. `build`, on a pull request that changes what niri is
+  built from and when started by hand: built, its checksum shown, kept
+  as the run's artifact; it runs the tree's own script, so it can only
+  read the repository. `publish`, only when started by hand on main:
+  the artifact put into the release `niri-<version>` (made where it is
+  not there, never marked the latest) as the file `niri`, with
+  `SHA256SUMS`; it alone may write releases, and runs nothing of the
+  tree. The build's summary says the `binary` line of
+  `app/desktops/niri.list`, the list built into `desktop`, which is
+  changed by a commit. A release's binary is never replaced: every MyOS
+  whose list names it has its SHA-256 and would refuse another. Where
+  the release has `niri` already, a build that comes out the same
+  uploads nothing, and one that differs fails without uploading; it is
+  published only under a new `NIRI_VERSION`, or after the release is
+  deleted by hand, with the list changed to match.
+- **Its default configuration**: the list also has the size and
+  SHA-256 of niri's `resources/default-config.kdl` at the tag, which
+  the binary carries; `desktop` takes it out of the binary by those,
+  makes foot its terminal and writes it to `/etc/niri/config.kdl`. A
+  binary given with `--sha256` may be another version: there the
+  configuration is found by how it begins and where its braces close,
+  and without one none is written.
+- **In the guest** (the scenario): `desktop install niri --from
+  <the host's server>/niri --sha256 <its SHA-256>` against the
+  archive (`--archive`), as a person types it with nothing else (once
+  with an archive that is not there, which stops it, then going on);
+  then a boot whose `desktop boot` starts udev and seatd, `desktop
+  start niri` as a person, `desktop remove niri`, and a boot that
+  starts neither.
 - **In CI** the `tools` job builds it on a cache miss and saves
   `zig-out/niri` under a key of niri's pins, the script and the
   archive's lists; the ReleaseSafe `gpu` part restores it. A missing
@@ -1911,7 +1946,10 @@ nothing of MyOS's own needs it.
   and is a skip elsewhere; `MYOS_NIRI=<file>` names another binary.
 - **To move to a new release**: its version and the two checksums in
   `tools.versions`, and Smithay's revision in `tools/niri/build.sh` if
-  its `Cargo.lock` names another (the script stops, saying so).
+  its `Cargo.lock` names another (the script stops, saying so); then
+  the workflow run on main, and the list's `desktop`, `binary` and
+  `config` lines (the configuration's size and SHA-256 from the new
+  tag's `resources/default-config.kdl`).
 
 ### Debian from the prompt
 

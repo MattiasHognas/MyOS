@@ -1,72 +1,90 @@
-# Typed in the "desktop_niri" scenario's boot (scripts/test-qemu.sh), on
-# the desktop_virgl scenario's machine: a virtio-gpu with its 3D side
-# (virglrenderer on the host). apt installs passwd, udev, seatd, foot,
-# grim, Mesa's OpenGL and the libraries niri is linked with (and
-# libwayland-server0, which it loads at run time: Mesa 25's libgbm1
-# brought it, 26's does not) from the
-# archive the host serves (@PORT@), Mesa's own packages from
-# trixie-backports (26.1, as the desktop scenarios have it, its versions
-# said: `mesa`); niri itself, which is in no Debian
-# release, is built from its source (tools/niri/build.sh) and fetched
-# from the same server by apt's own helper, checked against its SHA-256
-# (@NIRI_SHA@). A person is made in groups video and render and logs in
-# on the console through MyOS's `login` (`#type`); niri, started by
-# them, unmodified, renders with OpenGL ES through Mesa's virgl on the
-# render node (it takes no software renderer), from a configuration of
-# theirs that keeps its hotkey help from covering the screen at start,
-# asks windows to leave their decorations to it (it draws none)
-# and says its layout: columns two thirds of the output wide, 16 pixels
-# apart (so two do not fit side by side),
-# the focused window ringed in #7fc8ff. A foot window opened through
-# `niri msg`, then a second one beside it, into which the host types a
-# command through the injected virtio keyboard (`#keys-seen`, as the
-# desktop scenario's session: each key once the one before has come),
-# which writes what it says into a file; the second window is focused,
-# in the column to the right of the first, and the view has scrolled to
-# it. A picture of the output as grim reads it from niri (QEMU's
-# screendump has no picture of an output the host draws with OpenGL),
-# sent gzipped in base64 between "BEGIN PICTURE name" and "END PICTURE
-# name" lines. Every frame niri queued was taken (none refused by the
-# atomic check). After the picture, a click through the injected tablet
-# on the first window, at the screen's left edge, focuses it. Each wait
-# is a poll with a deadline (`w TRIES COMMAND`: 0.2 s apart). At the
-# end niri is asked to quit, the person logs out and their runtime
+# Typed in the "desktop_niri" scenario's second boot (scripts/test-qemu.sh),
+# after `desktop install niri` (session-desktop-niri-install.txt): init
+# ran `desktop boot` before the first login, so udev and seatd run
+# (seatd as `seatd -g video`, its log in /var/log/seatd.log). A person
+# without the groups is refused by `desktop start niri`, saying what to
+# do, with their name in the command. The person in groups video and
+# render logs in on the console through MyOS's `login` (`#type`) and
+# types `desktop start niri`, twice.
+#
+# First with no configuration of their own: niri reads
+# /etc/niri/config.kdl (its log says so) and writes none into their
+# home, starts waybar by itself (a layer of niri's, on the session bus),
+# and Super+T, pressed on the injected virtio keyboard (`#keys`), opens
+# foot. A SIGTERM to `desktop` is passed on: niri and what it started
+# end, and `desktop` ends with 143.
+#
+# Then with a configuration of theirs, which keeps niri's hotkey help
+# from covering the screen at start, asks windows to leave their
+# decorations to it (it draws none) and says its layout: columns two
+# thirds of the output wide, 16 pixels apart (so two do not fit side by
+# side), the focused window ringed in #7fc8ff. niri, unmodified, under
+# its own session bus, renders with OpenGL ES through Mesa's virgl on
+# the render node (it takes no software renderer). A foot window opened
+# through `niri msg`, then a second one beside it, into which the host
+# types a command (`#keys-seen`, as the desktop scenario's session: each
+# key once the one before has come), which writes what it says into a
+# file; the second window is focused, in the column to the right of the
+# first, and the view has scrolled to it. A picture of the output as
+# grim reads it from niri (QEMU's screendump has no picture of an output
+# the host draws with OpenGL), sent gzipped in base64 between "BEGIN
+# PICTURE name" and "END PICTURE name" lines. Every frame niri queued
+# was taken (none refused by the atomic check). After the picture, a
+# click through the injected tablet on the first window, at the screen's
+# left edge, focuses it. Each wait is a poll with a deadline (`w TRIES
+# COMMAND`: 0.2 s apart). At the end niri is asked to quit, `desktop
+# start` ends with its status, the person logs out and their runtime
 # directory is gone.
+#
+# Then root takes it away with `desktop remove niri`: asked and answered
+# no first. Then with a package of the install's held (`apt-mark hold`),
+# which apt will not purge: the command says so and ends with 1, what
+# the install kept and niri's binary stay, and `desktop list` says it is
+# partly installed. With the hold taken off the same command goes on.
+# grim, which the scenario installed by name after the install, is not
+# the install's: it stays, with the packages of the install's that it
+# needs, and the command says so. With grim purged by the scenario (and
+# what only it needed), what is installed is what was before the
+# install, by name and by number; the binary, the configuration, the
+# source, the mark and what was kept are gone, with seatd and udevd
+# stopped and nothing left of what kept services from starting.
 #login root
-echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/tmp/debian.list
-echo 'deb [check-valid-until=no] http://10.0.2.2:@PORT@/file/debian trixie-backports main' >>/tmp/debian.list
-echo 'Dir::Etc::sourcelist "/tmp/debian.list"; Dir::Etc::sourceparts "-"; Acquire::Languages "none";' >/tmp/apt-debian.conf
-export APT_CONFIG=/tmp/apt-debian.conf
-apt-get update >/tmp/update.log 2>&1; s=$?; [ $s = 0 ] || tail -20 /tmp/update.log; echo desktop-update=$s
-apt-get install -y -qq --no-install-recommends passwd udev foot seatd grim mesa-libgallium/trixie-backports libgbm1/trixie-backports libgl1-mesa-dri/trixie-backports libegl-mesa0/trixie-backports libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 libseat1 libinput10 libpixman-1-0 libxkbcommon0 libwayland-server0 >/tmp/install.log 2>&1; s=$?; [ $s = 0 ] || grep -m20 -i 'error\|^[EW]:\|fail' /tmp/install.log; echo desktop-install=$s
-echo mesa $(dpkg-query -W -f='${Version} ' mesa-libgallium libgbm1 libegl-mesa0 libgl1-mesa-dri)
-/usr/lib/apt/apt-helper download-file http://10.0.2.2:@PORT@/file/niri /usr/local/bin/niri SHA256:@NIRI_SHA@ >/tmp/fetch.log 2>&1; s=$?; [ $s = 0 ] || tail -5 /tmp/fetch.log; chmod 755 /usr/local/bin/niri; echo niri-fetched=$s
-echo niri-libs-missing=$(ldd /usr/local/bin/niri | grep -c 'not found')
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
-/usr/lib/systemd/systemd-udevd --daemon; echo udevd=$?
-udevadm trigger --type=subsystems --action=add; udevadm trigger --type=devices --action=add; timeout 120 udevadm settle; echo settle=$?
-useradd -m -s /bin/bash -G video,render ana; echo useradd=$?
-echo 'ana:correct horse' | chpasswd; echo chpasswd=$?
-profiles load; echo profiles=$?
-SEATD_VTBOUND=0 seatd -g video >/tmp/seatd.log 2>&1 & seatd_pid=$!; w 300 '[ -S /run/seatd.sock ]'; echo seatd=$?
+procs() { for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = $1 ] && echo ${p#/proc/}; done; }
+udevadm control --ping; echo boot-udevd=$?
+w 300 '[ -S /run/seatd.sock ]'; echo boot-seatd=$? $(xargs -0 echo </proc/$(procs seatd | head -1)/cmdline) user $(stat -c %u /proc/$(procs seatd | head -1))
+echo seatd-log=$(test -f /var/log/seatd.log && echo there)
+su bob -c 'XDG_RUNTIME_DIR=/tmp desktop start niri'; echo start-bob=$?
 login
 #until login:
 #type ana
 #until Password:
 #type correct horse
 w() { n=0; while ! eval "$2" >/dev/null 2>&1; do n=$((n + 1)); [ $n -lt $1 ] || { echo "waited out: $2"; return 1; }; sleep 0.2; done; }
-echo session $(id -un) $(id -u) groups=$(id -Gn | tr ' ' ,) runtime=$XDG_RUNTIME_DIR
-mkdir -p ~/.config/niri; printf 'prefer-no-csd\nhotkey-overlay {\n    skip-at-startup\n}\nlayout {\n    gaps 16\n    center-focused-column "never"\n    default-column-width { proportion 0.66667; }\n    focus-ring {\n        width 4\n        active-color "#7fc8ff"\n        inactive-color "#505050"\n    }\n    border { off; }\n}\n' >~/.config/niri/config.kdl
-export LIBSEAT_BACKEND=seatd LANG=C.UTF-8 RUST_LOG=niri=debug,smithay::backend::renderer::gles=info
-niri >/tmp/niri.log 2>&1 & niri_pid=$!
-w 600 'grep -q "IPC listening on: " /tmp/niri.log || ! kill -0 $niri_pid'; export NIRI_SOCKET=$(grep -m1 -o 'IPC listening on: .*' /tmp/niri.log | cut -d' ' -f4)
-w 600 'niri msg outputs | grep -q "Current mode" || ! kill -0 $niri_pid'; echo niri=$?; kill -0 $niri_pid 2>/dev/null || tail -60 /tmp/niri.log; export WAYLAND_DISPLAY=$(grep -m1 -o 'listening on Wayland socket: [^ ]*' /tmp/niri.log | cut -d' ' -f5)
-niri msg outputs | grep -m1 'Current mode' | sed 's/^ */niri-mode /'
-echo niri-renderer $(grep -m1 -o "GL Renderer: .*" /tmp/niri.log | tr -d '"')
-grep -m1 -o "using as the render node: .*" /tmp/niri.log
-echo niri-user $(stat -c %u /proc/$niri_pid)
+procs() { for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = $1 ] && echo ${p#/proc/}; done; }
 focused() { niri msg focused-window | grep -m1 '^ *Title:' | cut -d'"' -f2; }
 windows() { niri msg windows | grep -c '^Window ID'; }
+echo session $(id -un) $(id -u) groups=$(id -Gn | tr ' ' ,) runtime=$XDG_RUNTIME_DIR
+export RUST_LOG=niri=debug,smithay::backend::renderer::gles=info; L=~/.local/state/niri.log
+desktop start niri >/tmp/start-etc.log 2>&1 & start_pid=$!
+w 600 'grep -q "IPC listening on: " $L || ! kill -0 $start_pid'; export NIRI_SOCKET=$(grep -m1 -o 'IPC listening on: .*' $L | cut -d' ' -f4)
+w 600 'niri msg outputs | grep -q "Current mode" || ! kill -0 $start_pid'; echo niri-etc=$? $(grep -m1 -o 'loaded config from .*' $L | tr -d '"') own=$([ -e ~/.config/niri/config.kdl ] && echo there || echo none); kill -0 $start_pid 2>/dev/null || { cat /tmp/start-etc.log; tail -60 $L; }
+w 600 'niri msg layers | grep -q "Namespace: .waybar."'; echo waybar-by-itself=$? windows $(windows)
+sleep 1; echo press super and t | tr a-z A-Z
+#until PRESS SUPER AND T
+#keys - meta+t
+w 600 '[ "$(windows)" = 1 ]'; echo super-t=$? $(niri msg windows | grep -m1 'App ID:' | tr -d '"' | sed 's/^ *//')
+kill -TERM $start_pid; wait $start_pid; echo niri-etc-exit=$? niri=$(procs niri | wc -l) waybar=$(procs waybar | wc -l) foot=$(procs foot | wc -l)
+tail -1 /tmp/start-etc.log
+rm -f $L; mkdir -p ~/.config/niri; printf 'prefer-no-csd\nhotkey-overlay {\n    skip-at-startup\n}\nlayout {\n    gaps 16\n    center-focused-column "never"\n    default-column-width { proportion 0.66667; }\n    focus-ring {\n        width 4\n        active-color "#7fc8ff"\n        inactive-color "#505050"\n    }\n    border { off; }\n}\n' >~/.config/niri/config.kdl
+desktop start niri >/tmp/start.log 2>&1 & start_pid=$!
+w 600 'grep -q "IPC listening on: " $L || ! kill -0 $start_pid'; export NIRI_SOCKET=$(grep -m1 -o 'IPC listening on: .*' $L | cut -d' ' -f4); niri_pid=$(procs niri | head -1)
+w 600 'niri msg outputs | grep -q "Current mode" || ! kill -0 $start_pid'; echo niri=$?; kill -0 $start_pid 2>/dev/null || { cat /tmp/start.log; tail -60 $L; }; export WAYLAND_DISPLAY=$(grep -m1 -o 'listening on Wayland socket: [^ ]*' $L | cut -d' ' -f5)
+head -1 /tmp/start.log
+niri msg outputs | grep -m1 'Current mode' | sed 's/^ */niri-mode /'
+echo niri-renderer $(grep -m1 -o "GL Renderer: .*" $L | tr -d '"')
+grep -m1 -o "using as the render node: .*" $L
+echo niri-user $(stat -c %u /proc/$niri_pid) env $(xargs -0 -n1 </proc/$niri_pid/environ | grep -E '^(LIBSEAT_BACKEND|LANG|DBUS_SESSION_BUS_ADDRESS)=' | cut -d= -f1 | sort | xargs)
 niri msg action spawn -- foot --title one; w 600 '[ "$(focused)" = one ]'; echo foot-one=$? focused $(focused)
 echo 'stty -icanon' >/tmp/two.sh; echo 'tee /tmp/keys | sh +m -i' >>/tmp/two.sh
 niri msg action spawn -- foot --title two sh /tmp/two.sh; w 600 '[ "$(focused)" = two ] && [ -e /tmp/keys ]'; echo foot-two=$? focused $(focused) windows $(windows)
@@ -80,14 +98,26 @@ w 600 '[ -s /tmp/typed ]'; echo typed=$? $(cat /tmp/typed)
 grab() { grim -t ppm $HOME/$1.ppm; echo picture-$1=$?; }
 send() { echo BEGIN PICTURE $1; gzip -c $HOME/$1.ppm | base64; echo END PICTURE $1; }
 sleep 2; grab niri; send niri
-grep -i ' ERROR \|panicked' /tmp/niri.log | cut -c1-200 | sort -u | head -20
-echo niri-frames-refused=$(grep -c 'error queueing frame' /tmp/niri.log)
+grep -i ' ERROR \|panicked' $L | cut -c1-200 | sort -u | head -20
+echo niri-frames-refused=$(grep -c 'error queueing frame' $L)
 echo click the first window | tr a-z A-Z
 #until CLICK THE FIRST WINDOW
 #keys - abs:2560:16384 btn:left
 w 600 '[ "$(focused)" = one ]'; echo click-focus=$? focused $(focused)
-niri msg action quit --skip-confirmation; wait $niri_pid; echo niri-exit=$?
+niri msg action quit --skip-confirmation; wait $start_pid; echo niri-exit=$?
+tail -1 /tmp/start.log
 exit
 echo after-logout runtime=$([ -e /run/user/1000 ] && echo there || echo gone)
-kill $seatd_pid; wait $seatd_pid; udevadm control --exit; echo ended
+echo n | desktop remove niri; echo remove-no=$? mark=$(cat /var/lib/myos/desktop/boot)
+apt-mark hold fuzzel >/dev/null; desktop remove niri --yes >/tmp/remove-held.log 2>&1; echo remove-held=$? kept=$([ -s /var/lib/myos/desktop/niri/packages ] && echo there || echo gone) binary=$([ -e /usr/local/bin/niri ] && echo there || echo gone) mark=$([ -e /var/lib/myos/desktop/boot ] && echo there || echo gone)
+grep -E '^desktop: (the boot step|seatd is|udevd is|apt: error: Held|stopped there)' /tmp/remove-held.log
+desktop list
+apt-mark unhold fuzzel >/dev/null; desktop remove niri --yes >/tmp/remove.log 2>&1; s=$?; [ $s = 0 ] || tail -30 /tmp/remove.log; echo desktop-remove=$s
+grep -E '^desktop: ([0-9]+ of the packages|niri is removed)' /tmp/remove.log; echo desktop-removing=$(cat /tmp/remove-held.log /tmp/remove.log | grep -c '^desktop: removing ') purges=$(cat /tmp/remove-held.log /tmp/remove.log | grep -c '^desktop: apt-get purge: ')
+echo grim-stays=$(dpkg-query -W -f='${Status}' grim | tr ' ' -)
+apt-get purge -y -qq --autoremove grim >/tmp/grim.log 2>&1; echo grim-purged=$?
+dpkg-query -W -f='${Status} ${Package}\n' | sed -n 's/^install ok installed //p' | sort >/root/packages-after; echo packages-after=$(wc -l </root/packages-after) packages-left=$(comm -13 /root/packages-before /root/packages-after | tr '\n' ' ') packages-gone=$(comm -23 /root/packages-before /root/packages-after | tr '\n' ' ')
+for f in /usr/local/bin/niri /etc/niri /etc/apt/sources.list.d/myos-desktop-niri.list /var/lib/myos/desktop /var/log/seatd.log /usr/sbin/policy-rc.d /usr/sbin/policy-rc.d.myos-desktop /usr/sbin/start-stop-daemon.REAL; do [ -e $f ] && echo left $f; done; echo removed-files=done
+echo stopped udevd=$(procs systemd-udevd | wc -l) seatd=$(procs seatd | wc -l) socket=$([ -S /run/seatd.sock ] && echo there || echo gone)
+desktop list
 exit 0

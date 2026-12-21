@@ -1,0 +1,52 @@
+# What `desktop install niri` brings (app/desktop.zig says how this is
+# read): niri's binary, from MyOS's own release of it, and the packages
+# from Debian's archive it runs with, at the snapshot I test with.
+#
+# niri is in no Debian release. Its binary is built from its pinned
+# source by tools/niri/build.sh, which the "niri" workflow
+# (.github/workflows/niri.yml) runs and, started by hand on main, puts
+# into the release niri-<version> as the file `niri`; its size and
+# SHA-256 here are the ones that run's summary says. Until the release
+# niri-26.04 is there, they are those of a binary built here with the
+# same script, and the address answers 404 (`--from` names another).
+desktop niri 26.04
+binary https://github.com/MattiasHognas/MyOS/releases/download/niri-26.04/niri 20921936 a11a248a3ec96c850d91751c731f8602a1a7cb738a4da1b30a22a2e7e23bb2b5
+# niri's default configuration as its binary carries it (the source's
+# resources/default-config.kdl at the release's tag): taken from the
+# binary, its terminal made foot, and written to /etc/niri/config.kdl.
+config 27264 993aa205ed47eada18b0ed85a8d4c7b31480c56c9d182840121943dd286ad080
+# Mesa 26.1 comes from trixie-backports, at the snapshot of Debian's
+# archive the desktop scenarios test with.
+backports http://snapshot.debian.org/archive/debian/20261217T000000Z
+# What niri needs to run (the libraries it is linked with, and
+# libwayland-server0, which it loads at run time), the seat (seatd), the
+# devices (udev), a terminal (foot), and `useradd` for a person (passwd).
+package passwd
+package udev
+package seatd
+package foot
+package mesa-libgallium backports
+package libgbm1 backports
+package libgl1-mesa-dri backports
+package libegl-mesa0 backports
+package libegl1
+package libgles2
+package libpangocairo-1.0-0
+package libcairo2
+package libdisplay-info2
+package libseat1
+package libinput10
+package libpixman-1-0
+package libxkbcommon0
+package libwayland-server0
+# What niri's default configuration starts: the bar (waybar), which needs
+# a session bus (dbus-daemon, and dbus-run-session from dbus-bin), the
+# launcher (fuzzel), the mouse cursor (adwaita-icon-theme), and the fonts
+# of the text and the bar's icons.
+package waybar
+package fuzzel
+package dbus-daemon
+package dbus-bin
+package adwaita-icon-theme
+package fonts-dejavu-core
+package fonts-font-awesome

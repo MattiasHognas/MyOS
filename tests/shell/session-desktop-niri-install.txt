@@ -1,0 +1,46 @@
+# Typed in the "desktop_niri" scenario's first boot (scripts/test-qemu.sh),
+# on the desktop_virgl scenario's machine, into the seed's Debian with
+# nothing else: niri set up with the one command a person types,
+# `desktop install niri`, from the archive the host serves (@PORT@) in
+# place of Debian's own (apt's sources pointed at it, and trixie-backports
+# at the same copy with `--archive`), and niri's binary from the same
+# server (`--from`; tools/niri/build.sh built it), checked against its
+# SHA-256 (@NIRI_SHA@, `--sha256`, as it is not the release's). First
+# with an archive for trixie-backports that is not there: niri is
+# fetched, `apt-get update` fails, the command says where it stopped and
+# ends with 1, and niri is partly installed. The same command with the
+# right archive goes on: the binary is kept, the source is written again.
+# What it said, its progress lines counted; Mesa's versions (`mesa`),
+# every library niri loads there, niri's configuration with foot in
+# /etc/niri/config.kdl, which niri reads; the boot step's mark; a second
+# run, which finds it installed. Nothing was started by a package's
+# scripts (neither udevd nor seatd runs), and nothing is left of what
+# kept them from it. Then grim (the scenario's, for its picture) and a
+# person in groups video and render. The next boot starts udev and seatd
+# (session-desktop-niri.txt).
+#login root
+echo 'deb http://10.0.2.2:@PORT@/file/debian trixie main' >/etc/apt/sources.list; echo 'Acquire::Languages "none";' >/etc/apt/apt.conf.d/99test-languages; echo sources-d=$(ls /etc/apt/sources.list.d | wc -l)
+dpkg-query -W -f='${Status} ${Package}\n' | sed -n 's/^install ok installed //p' | sort >/root/packages-before; echo packages-before=$(wc -l </root/packages-before)
+desktop --help | head -1
+desktop list
+procs() { for p in /proc/[0-9]*; do [ "$(cat $p/comm 2>/dev/null)" = $1 ] && echo ${p#/proc/}; done; }
+desktop install niri --archive http://10.0.2.2:@PORT@/file/nowhere --from http://10.0.2.2:@PORT@/file/niri --sha256 @NIRI_SHA@ >/tmp/desktop-first.log 2>&1; echo desktop-first=$? source=$(grep -c '/file/nowhere trixie-backports main$' /etc/apt/sources.list.d/myos-desktop-niri.list)
+grep -E '^desktop: (fetching niri|/usr/local/bin/niri: |apt: error: The repository|stopped there)' /tmp/desktop-first.log
+desktop list
+desktop install niri --archive http://10.0.2.2:@PORT@/file/debian --from http://10.0.2.2:@PORT@/file/niri --sha256 @NIRI_SHA@ >/tmp/desktop.log 2>&1; s=$?; [ $s = 0 ] || tail -30 /tmp/desktop.log; echo desktop-install=$s
+grep -E '^desktop: (niri [0-9]|/usr/local/bin/niri is there|trixie-backports added|apt-get|[0-9]+ packages installed|niri.s default configuration|niri is installed)' /tmp/desktop.log
+echo desktop-progress fetched=$(grep -c '^desktop: fetched ' /tmp/desktop.log) unpacking=$(grep -c '^desktop: unpacking ' /tmp/desktop.log) setting-up=$(grep -c '^desktop: setting up ' /tmp/desktop.log)
+cat /etc/apt/sources.list.d/myos-desktop-niri.list
+echo mesa $(dpkg-query -W -f='${Version} ' mesa-libgallium libgbm1 libegl-mesa0 libgl1-mesa-dri)
+echo niri-libs-missing=$(ldd /usr/local/bin/niri | grep -c 'not found')
+echo niri-config foot=$(grep -c 'spawn "foot"' /etc/niri/config.kdl) alacritty=$(grep -c alacritty /etc/niri/config.kdl)
+/usr/local/bin/niri validate -c /etc/niri/config.kdl >/tmp/validate.log 2>&1; s=$?; [ $s = 0 ] || tail -5 /tmp/validate.log; echo niri-validate=$s
+echo mark=$(cat /var/lib/myos/desktop/boot) brought=$(wc -l </var/lib/myos/desktop/niri/packages)
+echo after-install udevd=$(procs systemd-udevd | wc -l) seatd=$(procs seatd | wc -l) guard=$(ls /usr/sbin/policy-rc.d /usr/sbin/policy-rc.d.myos-desktop /usr/sbin/start-stop-daemon.REAL 2>/dev/null | wc -l) daemon=$(grep -c Fake /usr/sbin/start-stop-daemon)
+desktop list
+desktop install niri; echo desktop-again=$?
+apt-get install -y -qq --no-install-recommends grim >/tmp/grim.log 2>&1; s=$?; [ $s = 0 ] || tail -10 /tmp/grim.log; echo grim=$s
+useradd -m -s /bin/bash -G video,render ana; echo useradd=$?
+echo 'ana:correct horse' | chpasswd; echo chpasswd=$?
+useradd -m -s /bin/bash bob; echo useradd-bob=$?
+exit 0

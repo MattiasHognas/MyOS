@@ -407,8 +407,8 @@ whose GPU work goes 10 s without an answer loses its context: its
 fences end with an error, its GPU calls fail with `ECANCELED` from
 then on, and the other programs keep drawing.
 
-**niri** runs on the same machine: [niri, step by step](#niri-step-by-step)
-goes from a checkout to its desktop.
+**niri** runs on the same machine, set up with one command:
+[niri](#niri).
 
 To take Debian away again:
 
@@ -434,164 +434,106 @@ $ userland remove debian
 
 The next boot from the first entry is then MyOS's own as well.
 
-### niri, step by step
+### niri
 
-From a checkout of MyOS to niri's desktop with its bar (waybar), its
-launcher (fuzzel) and a terminal (foot), in QEMU. Every command here is
-one I ran, in this order. Lines starting with `$` on the host are typed
-in a terminal on the host, in the checkout; lines starting with `#` or
-`$` in the guest are typed at MyOS's console, which is the terminal
-QEMU was started in (`-serial stdio`). Type or paste one command at a
-time and wait for the prompt before the next.
+niri's desktop, with its bar (waybar), its launcher (fuzzel) and a
+terminal (foot), set up by MyOS's `desktop` under Debian, on the machine
+of [A desktop](#a-desktop): niri has no CPU renderer and needs the
+virtio-gpu's 3D side. Every command here is one I ran, in this order,
+typed at MyOS's console.
 
-**1. On the host: niri, and a web server for it.** niri is in no
-Debian release; it is built from its pinned source in a container
-(podman):
-
-```bash
-tools/niri/build.sh niri-build
-```
-
-It writes `niri-build/niri`. Serve that directory to the guest, which
-reaches the host at `10.0.2.2` through QEMU's user network; leave this
-running in a second terminal:
-
-```bash
-busybox httpd -f -p 8000 -h niri-build
-```
-
-**2. On the host: the ISO, and MyOS installed on a disk image.**
-
-```bash
-scripts/build.sh
-truncate -s 8G disk.img
-qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -m 1G -serial stdio \
-  -cdrom os-install.iso -boot d \
-  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d \
-  -device intel-iommu -netdev user,id=n \
-  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on
-```
-
-(A release's `myos-<version>.iso` in place of `os-install.iso` is the
-same.) At the prompt:
-
-```
-$ myos-install
-```
-
-Type the disk's name (`nvme0n1`) twice, then root's password twice.
-When it is done, close QEMU.
-
-**3. On the host: start the machine from the disk, with the display.**
-This is the command for every start from here on:
-
-```bash
-qemu-system-x86_64 -machine q35,memory-backend=mem -enable-kvm -cpu host -m 1G \
-  -object memory-backend-memfd,id=mem,size=1G,share=on -serial stdio \
-  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d,bootindex=1 \
-  -device intel-iommu -netdev user,id=n \
-  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on \
-  -device virtio-gpu-gl-pci,iommu_platform=on,blob=on,hostmem=256M \
-  -device virtio-keyboard-pci,iommu_platform=on \
-  -device virtio-tablet-pci,iommu_platform=on \
-  -display gtk,gl=on
-```
-
-The window shows the console (the VGA card's) at first. The desktop is
-on the virtio-gpu: QEMU's **View** menu, `virtio-gpu-gl-pci`, shows it
-once niri runs (until then that view says "Display output is not
-active").
-
-**4. In the guest: Debian.** Log in as root, then:
+**1. MyOS on a disk, and Debian**, as in
+[Install onto the virtual disk](#2-install-onto-the-virtual-disk) and
+[Debian](#debian): `myos-install`, then from the disk, as root:
 
 ```
 $ userland install debian
 $ reboot
 ```
 
-**5. In the guest: the packages.** Log in as root again; the prompt is
-Debian's now. apt knows no package until `apt update` has run, and
-Mesa comes from trixie-backports (as for sway, above):
+**2. niri**, as root at Debian's prompt:
 
 ```
-# echo 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261217T000000Z trixie-backports main' >/etc/apt/sources.list.d/backports.list
-# apt update
-# B=/trixie-backports
-# apt install --no-install-recommends passwd udev seatd foot mesa-libgallium$B libgbm1$B libgl1-mesa-dri$B libegl-mesa0$B libegl1 libgles2 libpangocairo-1.0-0 libcairo2 libdisplay-info2 libseat1 libinput10 libpixman-1-0 libxkbcommon0 libwayland-server0
-# apt install --no-install-recommends waybar fuzzel dbus-daemon dbus-bin adwaita-icon-theme fonts-dejavu-core fonts-font-awesome
+# desktop install niri
 ```
 
-- `waybar` and `fuzzel`: the bar and the launcher niri's default
-  configuration starts. waybar needs a session bus, hence `dbus-daemon`
-  and `dbus-bin` (`dbus-run-session`, step 9).
-- `adwaita-icon-theme`: the mouse cursor; `fonts-dejavu-core` and
-  `fonts-font-awesome`: the text and the bar's icons.
-
-**6. In the guest: niri itself**, from the host's web server, with
-apt's own helper:
-
-```
-# /usr/lib/apt/apt-helper download-file http://10.0.2.2:8000/niri /usr/local/bin/niri
-# chmod 755 /usr/local/bin/niri
-```
-
-**7. In the guest: a script that starts the devices and the seat.**
-Nothing starts udev and seatd at boot, so root runs this once after
-every boot. Made once:
+It does all of it: niri itself first, fetched over https from MyOS's
+release of it and checked against the size and SHA-256 built into
+`desktop`, to `/usr/local/bin/niri` (`Ctrl+C` stops the fetch, and
+nothing was installed then); trixie-backports in apt's sources at the
+snapshot I test with (`/etc/apt/sources.list.d/myos-desktop-niri.list`,
+for Mesa 26.1), `apt update`, the packages niri runs with (udev, seatd,
+foot, Mesa's from trixie-backports, waybar, fuzzel, a session bus, the
+mouse cursor and the fonts: 203 packages with what they need, 101 MB),
+with apt asking nothing and no package's scripts starting a service;
+niri's default configuration with foot as the terminal of `Super+T`, at
+`/etc/niri/config.kdl`; and a boot step that starts udev and seatd at
+every boot from then on. It says a line for each package fetched,
+unpacked and set up; what apt says is in `/var/log/myos-desktop.log`.
+It ends:
 
 ```
-# cat >/usr/local/sbin/start-desktop <<'EOF'
-#!/bin/sh
-/usr/lib/systemd/systemd-udevd --daemon
-udevadm trigger --type=subsystems --action=add
-udevadm trigger --type=devices --action=add
-udevadm settle
-SEATD_VTBOUND=0 seatd -g video >/var/log/seatd.log 2>&1 &
-EOF
-# chmod 755 /usr/local/sbin/start-desktop
+desktop: 203 packages installed (their names in /var/lib/myos/desktop/niri/packages)
+desktop: niri's default configuration, with foot as its terminal, in /etc/niri/config.kdl
+desktop: niri is installed. udev and seatd start at every boot from now on (now: `desktop boot`).
 ```
 
-`SEATD_VTBOUND=0`: MyOS has no virtual terminals. seatd runs in the
-background, so the prompt comes back.
+MyOS's release of niri, `niri-26.04`, is not published yet (the "niri"
+workflow makes it): until it is there the command says `the server
+answers 404` and installs nothing, and the way is to build niri
+yourself, below, and give `--from`.
 
-**8. In the guest: a person**, in groups `video` (the seat's) and
-`render` (the GPU's render node):
+Where it stops (the network, a package that does not install), it says
+where, and the same command goes on from there: niri is kept where it
+was fetched, and `--archive` may name another copy of Debian's archive
+that time. A `/usr/local/bin/niri` that `desktop` did not put there and
+that is another file is not replaced: the command says so and installs
+nothing.
+
+niri reads `/etc/niri/config.kdl` where a person has no
+`~/.config/niri/config.kdl` of their own, and then writes none into
+their home. To change it, copy it there and edit the copy (niri reads
+it again when it changes). A `/etc/niri/config.kdl` that `desktop` did
+not write is kept as it is.
+
+**3. A person**, in groups `video` (the seat's) and `render` (the GPU's
+render node), then a restart, which starts udev and seatd (`desktop
+boot` starts them without one):
 
 ```
 # useradd -m -s /bin/bash -G video,render ana
 # echo 'ana:a password' | chpasswd
-# profiles load
+# reboot -f
 ```
 
-**9. In the guest: start niri.** After this and every later boot, as
-root:
+The boot says `desktop: udev and seatd run` before the login prompt.
+
+**4. niri.** Log in as the person, at `myos login:`, and:
 
 ```
-# start-desktop
-# login
-myos login: ana
-Password:
+$ desktop start niri
+desktop: starting niri; its log is /home/ana/.local/state/niri.log. Super+Shift+E leaves it.
 ```
 
-Then, as the person:
+niri runs in the foreground under its own session bus
+(`dbus-run-session`), with what it needs in its environment
+(`LIBSEAT_BACKEND=seatd`, and `LANG=C.UTF-8` where none is set); its
+log is `$XDG_STATE_HOME/niri.log`. When it ends with an error,
+`desktop` shows the log's last lines. It refuses, saying what to do,
+where niri is not installed, where udev or seatd does not run, and where
+the person is not in both groups (here `bob`, in neither):
 
 ```
-$ export LIBSEAT_BACKEND=seatd LANG=C.UTF-8
-$ dbus-run-session niri >/tmp/niri.log 2>&1 &
+desktop: you are not in the groups video and render, which niri needs for the seat and the GPU: as root, `usermod -aG video,render bob`, then log in again
 ```
+
+A `SIGTERM` or `SIGHUP` to `desktop` (the session ending), or `Ctrl+C`
+where it runs in the foreground of a terminal, is passed on to niri and
+what it started; `desktop` waits for them and says `desktop: niri
+ended, stopped by signal 15`.
 
 Switch QEMU's view to `virtio-gpu-gl-pci` (View menu): niri shows its
 list of important keys, and waybar runs along the top.
-
-**10. The terminal key, once.** At its first start niri writes its
-default configuration to `~/.config/niri/config.kdl`, where the
-terminal (`Super+T`) is `alacritty`, which is not installed here. Make
-it foot (niri reads the file again when it
-changes):
-
-```
-$ sed -i 's/alacritty/foot/g' ~/.config/niri/config.kdl
-```
 
 **Using it.** Click in QEMU's window first; if the host's desktop takes
 the Super key for itself, QEMU's `Ctrl+Alt+G` gives the keyboard to the
@@ -606,14 +548,78 @@ guest (and takes it back).
 | `Super+Shift+/` | the list of keys |
 | `Super+Shift+E` | leave niri (asks first) |
 
-The mouse moves, focuses and clicks as on any desktop. niri's log is
-`/tmp/niri.log`.
+The mouse moves, focuses and clicks as on any desktop.
 
-**Stopping.** `exit` at the person's prompt ends their session, niri
-and every program in it with it; then, as root, `poweroff -f`. Under
-Debian, `poweroff` and `reboot` without `-f` ask systemd, which does
-not run, and fail; `poweroff -f` and `reboot -f` stop the machine at
-once.
+**Stopping.** `Super+Shift+E` and `Enter` leave niri, and `desktop`
+says `desktop: niri ended`; `exit` then ends the person's session. As
+root, `poweroff -f`. Under Debian, `poweroff` and `reboot` without `-f`
+ask systemd, which does not run, and fail; `poweroff -f` and `reboot -f`
+stop the machine at once.
+
+**Taking it away**, as root:
+
+```
+# desktop remove niri
+desktop: this removes niri: /usr/local/bin/niri, /etc/niri/config.kdl, the 203 packages `desktop install niri` brought (one installed by name since stays, with what it needs), the trixie-backports source it added, and the boot step that starts udev and seatd. A person's own ~/.config/niri stays.
+Remove it? [y/N] y
+desktop: the boot step is removed: the next boot starts neither udev nor seatd
+desktop: seatd is stopped
+desktop: udevd is stopped
+...
+desktop: niri is removed (what apt said is in /var/log/myos-desktop.log)
+```
+
+In between it says a line for each purge (`desktop: apt-get purge: ...
+packages that nothing else needs`) and for each package removed. Debian
+then has the 69 packages it had before, and the next boot starts
+neither udev nor seatd (`--yes` leaves the question out, for a script).
+`desktop list` says what is installed. With Debian removed (`userland
+remove debian`) nothing of niri is left either: all of it is in
+Debian's tree.
+
+Only what the install brought goes, and only what nothing else needs.
+A package installed since that needs some of its packages stays with
+them, and so does one of its packages that was installed by name
+since; with grim installed after it (`apt-get install
+--no-install-recommends grim`):
+
+```
+desktop: 4 of the packages it brought stay: grim, which stays, needs them (`apt-get autoremove --purge` takes them once nothing does)
+desktop: niri is removed (what apt said is in /var/log/myos-desktop.log)
+```
+
+A package that nothing needed before the install is left as it was.
+Each purge is tried first (`apt-get -s`), and is done only where it
+takes away nothing but packages of the install's. Where apt will not
+purge one of them (a package on hold, say), `desktop` shows what apt
+said and stops with status 1; what the install kept and niri's binary
+stay, `desktop list` says `partly installed`, and the same command goes
+on once the cause is gone. After an install that stopped half way,
+`desktop remove niri` takes away what it had installed until then.
+
+**Building niri yourself.** niri is in no Debian release; MyOS's
+release of it is built from its pinned source by `tools/niri/build.sh`
+(in a container, with podman), which builds the same on any host. On
+the host, in a checkout:
+
+```bash
+tools/niri/build.sh zig-out/niri
+busybox httpd -f -p 8000 -h zig-out/niri
+```
+
+The guest reaches the host at `10.0.2.2` through QEMU's user network:
+
+```
+# desktop install niri --from http://10.0.2.2:8000/niri
+```
+
+The binary must have the SHA-256 built into `desktop`; one built
+otherwise is taken with its own given, `--sha256 <its SHA-256>`. Such a
+binary may be another version of niri, whose default configuration is
+another: `desktop` takes that one out of it where it finds it, and
+where it does not it writes no `/etc/niri/config.kdl` and says so (niri
+then writes its own default into `~/.config/niri/config.kdl` at its
+first start, where the terminal of `Super+T` is set by hand).
 
 **Pasting into the console.** The console does not know the terminal's
 size, so a pasted line longer than a row is drawn over itself (what is

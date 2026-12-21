@@ -1,0 +1,129 @@
+name: niri
+
+# niri's binary, which `desktop install niri` (app/bin/desktop.zig)
+# fetches: niri is in no Debian release, so it is built here from its
+# pinned source (tools/niri/build.sh; docs/development.md, "niri") and
+# published as a release of MyOS's own repository, one for each version
+# of niri: the release niri-<version> (tools.versions' NIRI_VERSION),
+# with the file `niri` and its SHA256SUMS. `desktop` takes it only with
+# the size and SHA-256 that app/desktops/niri.list has for it.
+#
+# A release's binary is never replaced: every MyOS whose list names it
+# has its SHA-256, and a binary a byte different at the same address
+# would be refused by all of them. Where the release has `niri` already,
+# a build that comes out the same uploads nothing, and one that differs
+# fails without uploading: it is published only under a new
+# NIRI_VERSION, or after the release is deleted by hand (and the list
+# changed by a commit to what the new run says).
+#
+# Two jobs. `build` runs when what niri is built from changes (on a pull
+# request: built, its checksum shown, and kept as that run's artifact)
+# and when started by hand; it runs the tree's own tools/niri/build.sh,
+# so it may only read the repository, and its checkout keeps no token.
+# `publish` runs only when started by hand on main: it takes the
+# artifact, runs nothing of the tree, and alone may write releases. The
+# build's summary says the line to put in app/desktops/niri.list.
+on:
+  pull_request:
+    paths: [tools/niri/**, tools.versions, tools/archive/packages.list, tools/archive/updates.list, .github/workflows/niri.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build niri
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.built.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # In Debian 13's container (podman is on the runner), with no
+      # network for the build itself.
+      - name: Build niri
+        id: built
+        run: |
+          tools/niri/build.sh "$RUNNER_TEMP/niri"
+          version="$(cat "$RUNNER_TEMP/niri/niri-version")"
+          (cd "$RUNNER_TEMP/niri" && sha256sum niri >SHA256SUMS)
+          sum="$(cut -d' ' -f1 "$RUNNER_TEMP/niri/SHA256SUMS")"
+          size="$(stat -c %s "$RUNNER_TEMP/niri/niri")"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/niri-$version/niri"
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          {
+            echo "## niri $version"
+            echo
+            echo "SHA-256 of niri: \`$sum\`, $size bytes."
+            echo
+            echo "The line for app/desktops/niri.list:"
+            echo
+            echo '```'
+            echo "binary $url $size $sum"
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Keep niri
+        uses: actions/upload-artifact@v7
+        with:
+          name: niri-${{ steps.built.outputs.version }}
+          path: |
+            ${{ runner.temp }}/niri/niri
+            ${{ runner.temp }}/niri/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
+
+  # Only when started by hand on main: the release niri-<version>, made
+  # where it is not there. Its binary is never replaced (see above).
+  publish:
+    name: Publish niri
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # the release
+    steps:
+      - name: Take niri
+        uses: actions/download-artifact@v8
+        with:
+          name: niri-${{ needs.build.outputs.version }}
+          path: ${{ runner.temp }}/niri
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/niri"
+          sha256sum -c --quiet SHA256SUMS
+          tag="niri-$VERSION"
+          new="$(cut -d' ' -f1 SHA256SUMS)"
+          say() { echo "$1"; { echo; echo "$1"; } >>"$GITHUB_STEP_SUMMARY"; }
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --target "$GITHUB_SHA" --latest=false --title "niri $VERSION" \
+              --notes "niri $VERSION, built from its pinned source by tools/niri/build.sh, unmodified, for \`desktop install niri\`. Not MyOS itself: MyOS's releases are the ones named by its version."
+          fi
+          assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+          if grep -qx niri <<<"$assets"; then
+            mkdir "$RUNNER_TEMP/published"
+            gh release download "$tag" --pattern niri --dir "$RUNNER_TEMP/published"
+            have="$(sha256sum "$RUNNER_TEMP/published/niri" | cut -d' ' -f1)"
+            if [[ "$have" != "$new" ]]; then
+              echo "::error::The release $tag has a niri with the SHA-256 $have; this build's is $new. A release's binary is never replaced: publish this one under a new NIRI_VERSION, or delete the release by hand first. Nothing was uploaded."
+              exit 1
+            fi
+            grep -qx SHA256SUMS <<<"$assets" || gh release upload "$tag" SHA256SUMS
+            say "The release \`$tag\` has this binary already (SHA-256 \`$new\`): nothing was uploaded."
+          else
+            gh release upload "$tag" niri SHA256SUMS
+            say "Published as the release \`$tag\` (SHA-256 of niri: \`$new\`)."
+          fi

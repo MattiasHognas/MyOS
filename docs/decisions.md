@@ -3427,17 +3427,56 @@ compositor. Left out, compared to Linux: virtual-terminal switching,
 devices plugged in while the session runs, and Xwayland, which is not
 installed.
 
-### niri is built from its pinned source, and served as the archive is
+### niri is built from its pinned source, and published as a release of MyOS's
 
-Decided 2026-12-17. niri is in no Debian release. It is built from its
-release's source and niri's own archive of its crates, each pinned by
-SHA-256, in a pinned image of Debian 13 with the build's packages from
-the archive's snapshots and no network (`tools/niri/build.sh`), and
-served to the machine under test beside the archive; the binary is not
-committed and not published. It runs unmodified, on the GPU's 3D side
-(it takes no software renderer), started by a person logged in as sway
-is. Chosen over niri with its renderer check taken out and over niri
-inside sway. Nothing of MyOS's own depends on it.
+Decided 2026-12-17 (the release: 2026-12-21). niri is in no Debian
+release. It is built from its release's source and niri's own archive
+of its crates, each pinned by SHA-256, in a pinned image of Debian 13
+with the build's packages from the archive's snapshots and no network
+(`tools/niri/build.sh`). It is not committed: the "niri" workflow
+publishes it as the release `niri-<version>` of MyOS's own repository
+when it is started by hand on main, and `desktop install niri` takes it
+only with the size and SHA-256 built into `desktop`
+(`app/desktops/niri.list`). The release `niri-26.04` is not there yet:
+until it is, the command without `--from` gets a 404 and installs
+nothing, and `--from` names a binary built here. A release's binary is
+never replaced, since every MyOS whose list names it has its SHA-256:
+a build that comes out different is published under a new version, or
+after the release is deleted by hand. niri runs unmodified, on the
+GPU's 3D side (it takes no software renderer), started by a person
+logged in (`desktop start niri`). Chosen over niri with its renderer
+check taken out and over niri inside sway. Nothing of MyOS's own
+depends on it.
+
+### A desktop is set up and taken away with one command
+
+Decided 2026-12-21. `desktop install niri`, run by user 0 under Debian,
+does what took ten steps by hand: the packages from Debian's archive at
+the snapshot I test with (Mesa from trixie-backports), niri's binary
+from its release, its default configuration with foot as the terminal
+in `/etc/niri/config.kdl` (a person's own `~/.config/niri/config.kdl`
+is read in its place and never written), and a mark,
+`/var/lib/myos/desktop/boot`, while which `init` runs `desktop boot`
+before the first login: udev and seatd, which nothing else starts.
+The mark and everything else it writes are in Debian's tree, so with
+Debian removed nothing of it is left, and a boot without the mark
+starts nothing of it. `desktop remove niri` takes away what the
+install brought and nothing else, as far as nothing else needs it: of
+the packages installed then that were not before, those apt's
+autoremove would take and those apt keeps all the same, purged by name
+and only where a simulation shows that nothing else goes with them;
+then the binary, the configuration and the source, each only where a
+mark says that `desktop` wrote it, and the mark. So it is exactly
+undone where nothing was changed in between, and where something was,
+what a person did is kept: a package installed by name since stays,
+with every package it needs; a package that nothing needed before the
+install is not taken with the rest; a `/usr/local/bin/niri` or
+`/etc/niri/config.kdl` of the person's own is neither replaced nor
+removed. Only the packages the list names are marked as installed for
+others (`apt-mark auto`); a removal that apt will not finish says so,
+ends with 1 and keeps what it needs to go on. After `login` the person
+types `desktop start niri`, which starts it under its own session bus.
+So MyOS's own desktop can take niri's place later the same way.
 
 ### Atomic mode setting: one state, changed only by commits
 
