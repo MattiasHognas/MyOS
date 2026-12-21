@@ -23,7 +23,6 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - niri set up and taken away with one command each (DESK-66)
-- Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -3374,28 +3373,6 @@ them, and a graphical terminal runs.
 
 *The GPU*
 
-- [ ] **DESK-44 Which of Venus's two races left its ring asleep**:
-  under host load, with QEMU without KVM, vkcube on Venus at times
-  stopped drawing and its window did not close after `swaymsg kill`.
-  Its one thread polled a fence for ever (its log: "stuck in fence
-  wait"), while the host's ring thread (virglrenderer's
-  `vkr_ring_thread`) slept until it was woken (`vkNotifyRingMESA`).
-  Mesa's Venus driver, which wakes it (`vn_ring_submit_internal` in
-  `src/virtio/vulkan/vn_ring.c`), can leave it asleep in two ways. In
-  Debian's 25.0.7, the tail is stored with release order before the
-  idle flag is loaded, and the two may pass each other (Mesa fixed
-  that in 26.0). In every version, including Mesa's main, the driver
-  sends a wake-up at most once a millisecond, timed after it has read
-  the flag, and can skip one that is needed. With 25.0.7, about 1 run
-  of CI's gpu job in 5 hung without `VN_PERF=no_fence_feedback`, and
-  none with it. The guest's Mesa is now 26.1 from trixie-backports,
-  which has the first fix, and `desktop_virgl` runs vkcube without
-  `VN_PERF`: the gpu job's runs on 26.1 tell which of the two it was.
-  - *Done when*: the gpu job has passed 10 runs on 26.1 without
-    `VN_PERF` (the ordering was the cause, and nothing is left to do);
-    or, if vkcube hangs there, the notify throttle is reported to Mesa
-    with the run that shows it, and `VN_PERF=no_fence_feedback` is
-    back in `tests/shell/session-desktop-virgl.txt` until Mesa fixes it.
 - [ ] **DESK-33 A commit's out-fence, and commits that return before
   they are done**: a commit takes the plane's `IN_FENCE_FD` (a sync
   file's descriptor) and waits for it in the ioctl, before the commit

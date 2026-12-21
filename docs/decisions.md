@@ -3599,7 +3599,9 @@ and `vulkan-tools` (2026-12-15: 5 packages more, 20.4 MiB);
 Mesa 26.1.6 from trixie-backports in place of trixie's 25.0.7 for the
 desktops (`mesa-libgallium`, `libgbm1`, `libegl-mesa0`,
 `libgl1-mesa-dri`, `mesa-vulkan-drivers`, 2026-12-17: nothing more
-with them, as what they need is there at versions that satisfy them),
+with them, as what they need is there at versions that satisfy them;
+25.0.7's Venus can leave vkcube waiting on a fence for ever, which
+26.0 fixed),
 each asked for by name from backports, whose `Release` is not held to
 its Valid-Until;
 each with what it needs. Not approved: `libinput-tools` (it needs GTK 3,

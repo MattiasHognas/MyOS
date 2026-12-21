@@ -339,8 +339,9 @@ did.
   with the CPU. Not `virtio-vga`: the card that holds the firmware's
   framebuffer stays the console's.
 
-Mesa comes from trixie-backports (Mesa 26.1, newer than trixie's 25.0,
-with fixes to its Vulkan driver over virtio-gpu, Venus). Add it to
+Mesa comes from trixie-backports (Mesa 26.1: with trixie's 25.0 a Vulkan
+program on Venus, Mesa's Vulkan over virtio-gpu, can stop drawing for
+good, which 26.0 fixed). Add it to
 apt's sources at the snapshot I test with; its `Release` says it is
 valid for a week, which a fixed snapshot outlives, hence
 `check-valid-until=no`:
