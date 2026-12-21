@@ -231,7 +231,7 @@ pub fn main() noreturn {
     expect(std.mem.startsWith(u8, listing(dev_dir), ". .. null zero urandom random"), 128);
     _ = lib.close(dev_dir);
     const self_dir = lib.open("/proc/self/");
-    expect(std.mem.eql(u8, listing(self_dir), ". .. stat cmdline comm mountinfo cgroup schedstat status statm mounts timers loginuid sessionid task maps exe fd cwd root"), 129);
+    expect(std.mem.eql(u8, listing(self_dir), ". .. stat cmdline environ comm mountinfo cgroup schedstat status statm mounts timers loginuid sessionid task maps exe fd cwd root"), 129);
     _ = lib.close(self_dir);
     // Every process has a directory by its ID, this one included; another
     // process's has no `exe` or `maps`.

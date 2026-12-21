@@ -3358,16 +3358,19 @@ them, and a graphical terminal runs.
   `tools/niri/build.sh`, and the release carries it as
   `niri-<version>`), fetched over https and checked against the
   SHA-256 built into MyOS; a boot step that starts udev and seatd
-  only while a desktop is installed. `desktop remove niri` takes all
-  of it away again (the packages it brought, the binary, the boot
-  step), so MyOS's own desktop can take its place later
-  (`desktop install myos`), and nothing of MyOS depends on it.
+  only while a desktop is installed; and after `login`, the person
+  types `desktop start niri`, which starts niri with its session bus
+  (`dbus-run-session`) and what it needs in its environment.
+  `desktop remove niri` takes all of it away again (the packages it
+  brought, the binary, the boot step), so MyOS's own desktop can take
+  its place later (`desktop install myos`), and nothing of MyOS
+  depends on it.
   - *Needs* nothing. *Done when*: a QEMU scenario installs niri with
     the one command from a Debian with nothing else, reboots, logs a
-    person in and sees niri's output with waybar, a terminal opened by
-    `Super+T`; then `desktop remove niri` leaves the packages, the
-    binary and the boot step gone and the next boot starts neither udev
-    nor seatd; using.md's ten steps become the command.
+    person in who types `desktop start niri`, and sees niri's output
+    with waybar, a terminal opened by `Super+T`; then `desktop remove
+    niri` leaves the packages, the binary and the boot step gone and
+    the next boot starts neither udev nor seatd; using.md's ten steps become the command.
 
 *The GPU*
 
