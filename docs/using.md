@@ -608,10 +608,11 @@ guest (and takes it back).
 The mouse moves, focuses and clicks as on any desktop. niri's log is
 `/tmp/niri.log`.
 
-**Stopping.** Leave niri (`Super+Shift+E`), `exit` to end the person's
-session, then, as root, `poweroff -f`. Under Debian, `poweroff` and
-`reboot` without `-f` ask systemd, which does not run, and fail;
-`poweroff -f` and `reboot -f` stop the machine at once.
+**Stopping.** `exit` at the person's prompt ends their session, niri
+and every program in it with it; then, as root, `poweroff -f`. Under
+Debian, `poweroff` and `reboot` without `-f` ask systemd, which does
+not run, and fail; `poweroff -f` and `reboot -f` stop the machine at
+once.
 
 **Pasting into the console.** The console does not know the terminal's
 size, so a pasted line longer than a row is drawn over itself (what is
