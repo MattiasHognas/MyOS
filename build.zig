@@ -273,6 +273,8 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(userProgram(b, "driver-virtio_gpu", "src/drivers/virtio_gpu_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     // The RTL8922AE's, which the kernel does not start: run by hand.
     b.installArtifact(userProgram(b, "driver-rtw89", "src/drivers/rtw89_main.zig", 0x40_0000, user_target, .ReleaseSafe));
+    // The NVIDIA GB20x's, which the kernel does not start either.
+    b.installArtifact(userProgram(b, "driver-nvidia", "src/drivers/nvidia_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     // NVMe's, as it ships, and for the tests with the test kernel's
     // faults (`/test/nvmedrv`, which the test kernel starts instead).
     inline for (.{ .{ "driver-nvme", false }, .{ "test-nvmedrv", true } }) |v| {
@@ -866,6 +868,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "nl80211", "src/kernel/net/nl80211.zig" },
         .{ "station", "src/kernel/net/station.zig" },
         .{ "rtw89", "src/drivers/rtw89_driver.zig" },
+        .{ "nvidia", "src/drivers/nvidia_driver.zig" },
     }) |m| {
         tests.root_module.addImport(m[0], b.createModule(.{
             .root_source_file = b.path(m[1]),

@@ -21,7 +21,8 @@
 //! memory for DMA, a memory object (`memfd.zig`) whose pages are all
 //! made at once and mapped in the domain at bus addresses the kernel
 //! gives out one after the other, which the process maps and tells the
-//! device; its interrupt (MSI, or MSI-X entry 0) on a vector of the
+//! device, charged to its `RLIMIT_MEMLOCK` as Linux's VFIO charges it;
+//! its interrupt (MSI, or MSI-X entry 0) on a vector of the
 //! kernel's whose handler counts it and ends the open file's waiting
 //! readers (a request on the completion core, `io.zig`) and tells its
 //! pollers (`readiness.zig`), so `read`, `poll` and `epoll` wait for it
@@ -84,6 +85,7 @@ const io = @import("io.zig");
 const readiness = @import("readiness.zig");
 const uaccess = @import("uaccess.zig");
 const user_memory = @import("user_memory.zig");
+const kcred = @import("cred.zig");
 const pcinet = @import("pcinet.zig");
 const pcinput = @import("pcinput.zig");
 const pcblock = @import("pcblock.zig");
@@ -191,6 +193,7 @@ pub const Claim = struct {
     dma: [MAX_DMA]Dma = undefined,
     n_dma: usize = 0,
     next_iova: u64 = uapi.DMA_BASE,
+    next_high: u64 = uapi.DMA_HIGH_BASE,
     dma_bytes: u64 = 0,
     /// Interrupts not yet read, by entry, whether they are on, its
     /// readers and pollers, and what moves with each (for edge-triggered
@@ -695,9 +698,18 @@ fn info(c: *Claim, arg: u64) u64 {
 fn dmaAlloc(c: *Claim, arg: u64) u64 {
     var req: uapi.DmaAlloc = undefined;
     uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
-    if (req.size == 0) return err(.INVAL);
-    if (req.size > uapi.DMA_MAX) return err(.NOMEM);
+    if (req.size == 0 or req.size > uapi.DMA_BUS_END - uapi.DMA_HIGH_BASE) return err(.INVAL);
     const len = std.mem.alignForward(u64, req.size, 4096);
+    // Pinned memory is charged to the caller's `RLIMIT_MEMLOCK`, as
+    // Linux's VFIO charges it (`vfio_lock_acct`): with what the process
+    // has locked already, and no limit with `CAP_IPC_LOCK` (`cred.mayLock`,
+    // as `mlock`). Checked before the pages are made, and again with the
+    // claim's own under the lock.
+    const t = thread.current();
+    const p = t.process orelse return err(.NOMEM);
+    const limit = user_memory.lockLimit(p);
+    const locked = user_memory.lockedBytes(p);
+    kcred.mayLock(&t.cred, limit, locked, len) catch return err(.NOMEM);
     const pages = heap.allocator.alloc(u64, @intCast(len / 4096)) catch return err(.NOMEM);
     defer heap.allocator.free(pages);
     const mem = memfd.createAnonymous(len) catch return err(.NOMEM);
@@ -709,12 +721,15 @@ fn dmaAlloc(c: *Claim, arg: u64) u64 {
     const iova = blk: {
         const held = c.slot.lock.acquire();
         defer c.slot.lock.release(held);
-        if (c.n_dma == MAX_DMA or c.dma_bytes + len > uapi.DMA_MAX) {
+        const over = if (kcred.mayLock(&t.cred, limit, locked + c.dma_bytes, len)) |_| false else |_| true;
+        const place = uapi.dmaPlace(c.next_iova, c.next_high, len);
+        if (c.n_dma == MAX_DMA or over or place == null) {
             memfd.release(mem);
             return err(.NOMEM);
         }
-        const at = c.next_iova;
-        c.next_iova += len + 4096; // a page apart: an overrun faults
+        const at = place.?;
+        // A page apart: an overrun faults.
+        if (at < uapi.DMA_HIGH_BASE) c.next_iova = at + len + 4096 else c.next_high = at + len + 4096;
         c.dma[c.n_dma] = .{ .iova = at, .len = len, .mem = mem };
         c.n_dma += 1;
         c.dma_bytes += len;

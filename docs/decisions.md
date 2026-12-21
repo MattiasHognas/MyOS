@@ -2083,8 +2083,15 @@ what seL4, Fuchsia, MINIX 3, Linux's VFIO and uio, Redox and SUD do
   are made at once, mapped in the device's IOMMU domain at bus
   addresses the kernel gives out, a page left unmapped after each, and
   mapped by the process by an offset. The process never chooses a bus
-  address and never learns a physical one. Up to 8 MiB a device, as
-  Linux's default `RLIMIT_MEMLOCK`.
+  address and never learns a physical one. What a process pins is
+  charged to its `RLIMIT_MEMLOCK`, as Linux's VFIO charges it: 8 MiB by
+  default, with what it has locked by `mlock` counted, no limit with
+  `CAP_IPC_LOCK` (the same check as `mlock`'s). The first 8 MiB of a
+  device's are at low bus addresses, below every DRM window; past them,
+  from 256 GiB up, for devices that reach that far (a GPU). Today the
+  drivers the kernel starts hold `CAP_IPC_LOCK` (they run as user 0 with
+  every capability), so the limit binds only drivers run without it
+  ([roadmap](todo.md)).
 - **The IOMMU.** Intel's VT-d, in its legacy mode, its tables
   invalidated through registers; or AMD's AMD-Vi, its device table and
   v1 page tables invalidated through its command buffer, its faults
@@ -2947,6 +2954,45 @@ mac80211's drivers are below it on Linux:
 
 
 ## The display and the desktop
+
+### The NVIDIA GB20x: GSP-RM through the FSP, a list of the writes it may make, its firmware fetched
+
+Decided 2026-12-21 (`drivers/nvidia_*.zig`). My RTX 5070 Ti (GB203) is
+driven as Linux's nova-core and nouveau drive a GB20x, by a process
+through its node, and written before it ran on the card:
+
+- **GSP-RM does the work, booted by the FSP.** The driver hands NVIDIA's
+  firmware to the card and talks to GSP-RM over its rings; it programs
+  no engine itself. On GB20x the GSP is booted by the FSP, the card's
+  root of trust: the driver sends one message, the Chain of Trust,
+  naming the FMC, its hash, key and signature, and the FMC's boot
+  parameters. Version 570.144, the one linux-firmware has for GB20x.
+- **A list of writes, not a list of forbidden ranges.** Every register
+  write goes through one function (`nvidia_io.zig`) that lets through
+  only the writes on its list, each with the values it may carry: the
+  FSP's external memory and queue, the sysmem flush page, the GSP's OS
+  register and doorbell. Everything else is refused before it reaches
+  the card: the VBIOS's flash window, the fuses, the always-on scratch
+  registers, configuration space, the FSP's own registers among it.
+  The FSP's messages are checked at their NVDM header, and only the
+  Chain of Trust gets through: Product Reconfiguration Control, whose
+  settings the InfoROM keeps over a reset, cannot be sent. A host test
+  sends random writes at those ranges and at all of BAR 0.
+- **No vGPU.** A card whose SR-IOV offers virtual functions is refused.
+- **Its firmware is upstream's, pinned, and not shipped.** The three
+  files (61 MiB, nearly all GSP-RM's image) come from linux-firmware
+  at the commit rtw89's do, each checked by SHA-256, NVIDIA's licence
+  beside them, into `/usr/lib/firmware/nvidia/gb202/gsp/`. No image
+  carries them: the machine that has the card fetches them, by one
+  mechanism that becomes one firmware package later. The host tests and
+  CI keep cached copies (`scripts/fetch-firmware.sh`).
+- **Its DMA memory under `RLIMIT_MEMLOCK`.** It pins about 62 MiB,
+  worked out from the files' sizes (`nvidia_driver.MEMLOCK_570_144`),
+  less than nouveau pins for the same boot. Whoever starts it raises the
+  limit to that, as libvirt does for QEMU with VFIO.
+- **Not started on its own until it has run on the card.** It is run by
+  hand, as root, on the card's node, and stops GSP-RM again before it
+  ends. A card whose GSP already runs is refused until it is reset.
 
 ### The desktop, as decided 2026-12-01
 

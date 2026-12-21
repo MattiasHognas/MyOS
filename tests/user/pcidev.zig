@@ -22,7 +22,10 @@
 //! (`munmap`, `close`) and claimed by a child, which starts a DMA and is
 //! killed with it running; the device claimed again after, its bus
 //! mastering off as a new claim has it, and working: a factorial with
-//! its interrupt. Then revoked: its calls `ENODEV`, its registers
+//! its interrupt. The DMA memory a process pins charged to its
+//! `RLIMIT_MEMLOCK`: 8 MiB by default, more once raised (given out at
+//! the high bus addresses), none at 0, and no limit with `CAP_IPC_LOCK`.
+//! Then revoked: its calls `ENODEV`, its registers
 //! answering no more, claimed again once they are unmapped. The
 //! in-kernel case checks the device's configuration and the kernel's
 //! own state are as before.
@@ -242,6 +245,14 @@ pub fn main() noreturn {
     expect(factorial(api, 6) == 720, 35);
     expect(faults().count == 0, 36); // a claim's own faults only
 
+    // Pinned memory, charged to RLIMIT_MEMLOCK (as Linux's VFIO): in a
+    // child, which shares the descriptor and is charged for what it pins.
+    const lpid = lib.syscall(Sys.fork, 0, 0, 0);
+    if (lpid == 0) memlock();
+    var lstatus: u32 = 0;
+    expect(lib.syscall6(Sys.wait4, lpid, @intFromPtr(&lstatus), 0, 0, 0, 0) == lpid, 45);
+    expect(lstatus == 0, 46);
+
     // Revoked (`myos_revoke`, as whoever handed the descriptor on would):
     // its calls are `ENODEV`, the device stops decoding its registers at
     // once, and it is claimed again only once the mapping is gone.
@@ -311,5 +322,73 @@ fn none() noreturn {
     const r = lib.syscall(Sys.open, @intFromPtr(node), 2, 0);
     expect(isErr(r, ENXIO), 61);
     _ = lib.syscall(Sys.unlink, @intFromPtr(node), 0, 0);
+    lib.exit(0);
+}
+
+const CAP_IPC_LOCK = 14;
+const RLIMIT_MEMLOCK = 8;
+const ENOMEM = 12;
+const MiB = 1 << 20;
+
+const CapHeader = extern struct { version: u32 = 0x2008_0522, pid: i32 = 0 };
+const CapData = extern struct { effective: u32, permitted: u32, inheritable: u32 };
+
+/// The caller's effective capabilities set to `effective` (permitted and
+/// inheritable kept): whether it could.
+fn setEffective(effective: u64) bool {
+    var h: CapHeader = .{};
+    var d: [2]CapData = undefined;
+    if (lib.syscall(Sys.capget, @intFromPtr(&h), @intFromPtr(&d), 0) != 0) return false;
+    d[0].effective = @truncate(effective);
+    d[1].effective = @truncate(effective >> 32);
+    return lib.syscall(Sys.capset, @intFromPtr(&h), @intFromPtr(&d), 0) == 0;
+}
+
+fn permitted() u64 {
+    var h: CapHeader = .{};
+    var d: [2]CapData = undefined;
+    if (lib.syscall(Sys.capget, @intFromPtr(&h), @intFromPtr(&d), 0) != 0) return 0;
+    return @as(u64, d[1].permitted) << 32 | d[0].permitted;
+}
+
+fn setMemlock(bytes: u64) bool {
+    const r = [2]u64{ bytes, bytes };
+    return lib.syscall(Sys.setrlimit, RLIMIT_MEMLOCK, @intFromPtr(&r), 0) == 0;
+}
+
+/// `DMA_ALLOC` of `size` bytes: its bus address, or the error.
+fn dmaAlloc(size: u64) union(enum) { iova: u64, err: u64 } {
+    var req: uapi.DmaAlloc = .{ .size = size };
+    const r = lib.syscall(Sys.ioctl, proc.descriptor(), uapi.DMA_ALLOC, @intFromPtr(&req));
+    if (lib.isError(r)) return .{ .err = r };
+    return .{ .iova = req.iova };
+}
+
+fn refused(r: anytype) bool {
+    return switch (r) {
+        .err => |e| isErr(e, ENOMEM),
+        .iova => false,
+    };
+}
+
+/// The child of the limit's checks: without `CAP_IPC_LOCK` the default
+/// 8 MiB is all it may pin (the first 8 MiB at the low bus addresses);
+/// a raised limit lets it pin more, given out at the high ones; a limit
+/// of 0 nothing; with `CAP_IPC_LOCK` no limit holds.
+fn memlock() noreturn {
+    const all = permitted();
+    if (!setEffective(all & ~(@as(u64, 1) << CAP_IPC_LOCK))) lib.exit(70);
+    if (!refused(dmaAlloc(9 * MiB))) lib.exit(71);
+    const low = dmaAlloc(4 * MiB);
+    if (low != .iova or low.iova >= uapi.DMA_HIGH_BASE) lib.exit(72);
+    if (!refused(dmaAlloc(5 * MiB))) lib.exit(73);
+    if (!setMemlock(16 * MiB)) lib.exit(74);
+    const high = dmaAlloc(9 * MiB);
+    if (high != .iova or high.iova < uapi.DMA_HIGH_BASE) lib.exit(75);
+    if (!refused(dmaAlloc(4 * MiB))) lib.exit(76);
+    if (!setMemlock(0) or !refused(dmaAlloc(4096))) lib.exit(77);
+    if (!setEffective(all)) lib.exit(78);
+    const free = dmaAlloc(4 * MiB);
+    if (free != .iova) lib.exit(79);
     lib.exit(0);
 }

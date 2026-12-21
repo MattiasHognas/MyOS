@@ -123,6 +123,13 @@ What it drives:
   a real GPU yet. sway should run on it, drawing with the CPU, as it
   does on QEMU's plain VGA; it has been tried only in QEMU. niri needs
   a GPU and does not run there.
+- **NVIDIA's RTX 50 cards (GB20x)**: not yet. Their driver is in the
+  image (`/usr/lib/myos/drivers/nvidia`) but has not yet run on a card.
+  It brings the card up to NVIDIA's GSP firmware running and no
+  further, logs what the firmware says the card is, and stops it again.
+  It is run by hand, as root ([below](#an-nvidia-card)), on a card that
+  does not hold the screen: another GPU holds it, or the card is given
+  to MyOS in QEMU by VFIO.
 
 **Turn the IOMMU on in the firmware first.** Every driver of a device
 that reaches memory by DMA is a process, and a device is handed to one
@@ -454,10 +461,55 @@ $ userland remove debian
 
 The next boot from the first entry is then MyOS's own as well.
 
+### An NVIDIA card
+
+The driver of NVIDIA's RTX 50 cards needs NVIDIA's GSP firmware, which
+no image of MyOS carries (61 MiB, for one family of cards). It is
+fetched from upstream linux-firmware at the commit MyOS pins, each file
+checked against its SHA-256, NVIDIA's licence beside them, as root
+under Debian (with `curl` installed):
+
+```
+# mkdir -p /usr/lib/firmware/nvidia/gb202/gsp
+# cd /usr/lib/firmware/nvidia
+# base=https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain
+# id=c46910a4cbd8332ac45205424c5383dfbcb99ac5
+# for f in fmc bootloader; do curl -fsSL -o gb202/gsp/$f-570.144.bin "$base/nvidia/gb202/gsp/$f-570.144.bin?id=$id"; done
+# curl -fsSL -o gb202/gsp/gsp-570.144.bin "$base/nvidia/ga102/gsp/gsp-570.144.bin?id=$id"
+# curl -fsSL -o LICENCE.nvidia "$base/LICENSES/LICENCE.nvidia?id=$id"
+# sha256sum -c <<'EOF'
+cb59a35c1d4bd1274d7267fd10243c29f843ff41c851b9cbd59f5af2ddd7fece  gb202/gsp/fmc-570.144.bin
+d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071  gb202/gsp/bootloader-570.144.bin
+a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f  gb202/gsp/gsp-570.144.bin
+bc5225a57f49c5249dcf238e4ae6437811677a2a8a7f579c3d839e058653ee44  LICENCE.nvidia
+EOF
+gb202/gsp/fmc-570.144.bin: OK
+gb202/gsp/bootloader-570.144.bin: OK
+gb202/gsp/gsp-570.144.bin: OK
+LICENCE.nvidia: OK
+```
+
+The driver then runs on the card's node. The memory the card reads
+(62 MiB, nearly all the firmware) is counted against the process's
+locked-memory limit, as Linux counts it for VFIO, so the limit is
+raised first:
+
+```
+# ulimit -l 63488
+# /usr/lib/myos/drivers/nvidia /dev/bus/pci/0000:01:00.0
+```
+
+(`ls /dev/bus/pci` lists the cards' nodes.) It logs the chip, the
+framebuffer's size and, once the firmware runs, the card's name, then
+stops the firmware and ends. A card whose firmware runs already (a
+driver ran before, and no reset since) is refused until the machine is
+restarted. So far it has run only against a model of the card.
+
 ## What is not there
 
-- No driver for a real GPU: on a real machine the firmware's
-  framebuffer only, drawn with the CPU.
+- No driver that draws on a real GPU (NVIDIA's reaches the card's
+  firmware only): on a real machine the firmware's framebuffer, drawn
+  with the CPU.
 - Disks: NVMe only, and a kept install needs a whole disk.
 - Network: no Realtek cards, and no Wi-Fi network: the RTL8922AE's
   driver waits for its first run on the card, and is started by hand.

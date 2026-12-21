@@ -438,7 +438,10 @@ Every other number returns `ENOSYS`.
   the MSI-X table's pages; `mremap` of it is `EINVAL`, making it
   writable again with `mprotect` `EACCES`; a child of `fork` does not
   get it). `ioctl`: `INFO` (ids, where it is, BAR sizes and kinds, MSI
-  or MSI-X), `DMA_ALLOC` (up to 8 MiB a device, zeroed, mapped in its
+  or MSI-X), `DMA_ALLOC` (charged to the caller's `RLIMIT_MEMLOCK` with what it has
+  locked, `ENOMEM` past it, no limit with `CAP_IPC_LOCK`, as Linux's VFIO;
+  the first 8 MiB at low bus addresses, the rest from `DMA_HIGH_BASE`;
+  zeroed, mapped in its
   IOMMU domain at a bus address the kernel gives, with a page left
   unmapped after each; `mmap` at the offset it says maps it),
   `IRQ_ENABLE` (MSI, or MSI-X entry 0, with bus mastering; with its

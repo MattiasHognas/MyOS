@@ -111,4 +111,5 @@ test {
     std.testing.refAllDecls(@import("rtw89_tx_test.zig"));
     std.testing.refAllDecls(@import("rtw89_join_test.zig"));
     std.testing.refAllDecls(@import("rtw89_radio_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_test.zig"));
 }

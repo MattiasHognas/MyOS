@@ -97,15 +97,18 @@ with Debian: `userland install debian`, at the prompt of the installed
 system ([below](#installing-myos-onto-a-disk)).
 
 `scripts/fetch-firmware.sh` downloads the device firmware MyOS's
-drivers load (now the RTL8922AE's, `rtw89/rtw8922a_fw-4.bin`) from
-upstream `linux-firmware` at a pinned commit, each file's checksum
-verified, with its licence, into `firmware/`, which is not in the
-repository. `scripts/build.sh` runs it and puts the files into
-`/usr/lib/firmware/` (not in the `--package-test` image); offline it
-builds without them, with a warning. The host tests that read the real
-firmware file run when `firmware/` has it and are skipped otherwise; CI
-fetches it once in its tools job (cached on the script), so they run
-there, and the release's ISO is checked to hold it with its licence.
+drivers load from upstream `linux-firmware` at a pinned commit, each
+file's checksum verified, with its licence, into `firmware/`, which is
+not in the repository: the RTL8922AE's (`rtw89/`, 1.8 MiB) and the
+NVIDIA GB20x's GSP firmware (`nvidia/`, 61 MiB). `scripts/build.sh` runs
+it and puts the RTL8922AE's into `/usr/lib/firmware/` (not in the
+`--package-test` image); offline it builds without it, with a warning.
+NVIDIA's goes into no image: a machine with the card fetches it
+([using](using.md#an-nvidia-card)). The host tests that read the real
+firmware files run when `firmware/` has them and are skipped otherwise;
+CI fetches them once in its tools job (cached on the script), so they
+run there, and the release's ISO is checked to hold the RTL8922AE's
+with its licence and not NVIDIA's.
 
 Then build and boot:
 

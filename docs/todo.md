@@ -2806,7 +2806,7 @@ Next free id: PROG-65
 
 ## Hardware and platform
 
-Next free id: HW-29
+Next free id: HW-30
 
 *Planned* (the first boot on a real machine)
 
@@ -2930,6 +2930,17 @@ Next free id: HW-29
   - *Needed by* HW-3's verification on the card. *Done when*: a host
     test and an in-kernel case show the named fields written and every
     other offset refused, and the RTL8922AE's driver uses it.
+- [ ] **HW-29 Driver programs the kernel starts run without the
+  capabilities they do not need**: they run as user 0 with every
+  capability, `CAP_IPC_LOCK` among them, so the `RLIMIT_MEMLOCK` their
+  DMA memory is charged to binds none of them. Each is started with
+  the capabilities it needs only (none, as far as is known: its device
+  is handed to it by its node), and the one that pins more than the
+  default 8 MiB with its per-program limit raised instead
+  (`Program.memlock`), as libvirt starts QEMU for VFIO.
+  - *Done when*: an in-kernel case shows a started driver without
+    `CAP_IPC_LOCK` and held to its limit, and every driver's scenario
+    passes.
 - [ ] **HW-8 SATA disks (AHCI)** and USB storage (the xHCI driver's bulk
   transfers and the mass-storage class, SCSI's few commands over it):
   NVMe is the only storage driver. Both under the block interface NVMe
@@ -3327,7 +3338,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-63
+Next free id: DESK-64
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3396,8 +3407,8 @@ them, and a graphical terminal runs.
   machine with such a card to test on: mine has an RTX 5070 Ti, and a
   second GPU (AMD's, built in) that can hold the screen while QEMU is
   given the NVIDIA card (VFIO), so the driver is tried in the scripted
-  tests, on that machine only and with me at it. It is not written
-  before it can be run.
+  tests, on that machine only and with me at it. It is written ahead,
+  against a model of the card, and tried on the card with me.
   The driver never writes the card's VBIOS, its firmware's flash or any
   other memory that outlives a reset; a host test shows it has no such
   path.
@@ -3405,9 +3416,36 @@ them, and a graphical terminal runs.
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
+  - *Written*: the bring-up to GSP-RM running, for the GB20x family
+    (`src/drivers/nvidia_*.zig`, run by hand as `/usr/lib/myos/drivers/nvidia`):
+    the chip identified and anything else refused, GSP-RM 570.144's
+    files parsed and the FMC's signature checked, the framebuffer's
+    reserved parts worked out, the Chain of Trust sent to the FSP,
+    the command and message rings with their first RPCs (the
+    system's description, the registry, `INIT_DONE`, the static
+    information), and the unload. Host tests run it against a model
+    of the card. Its firmware is fetched onto the machine, not shipped
+    (DESK-63).
+  - *Waits for the card*: that bring-up tried on it; then memory
+    management (BAR 1, the GPU's page tables), channels and the
+    display, NVK on top, and the kernel starting it on its own with
+    its `RLIMIT_MEMLOCK` raised (`kernel/driver_programs.zig`).
   - *Needs* HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
+- [ ] **DESK-63 The installer fetches NVIDIA's GSP firmware over https**:
+  no image ships it (61 MiB, for one family of cards); until this is
+  done it is fetched onto the machine by hand with `curl` and
+  `sha256sum` ([using](using.md#an-nvidia-card)), which only Debian's
+  tree has. MyOS's own fetcher, over https, takes the three files and
+  NVIDIA's licence from git.kernel.org at the pinned linux-firmware
+  commit (its gitlab mirror if that fails, as `User-Agent: MyOS`), each
+  checked against the SHA-256 built into MyOS, into
+  `/usr/lib/firmware/nvidia/`: one mechanism, which becomes one firmware
+  package when MyOS has its own package manager (PROG-60).
+  - *Done when*: on an installed MyOS without Debian, one command puts
+    the three files and the licence in place, refuses a file whose
+    checksum differs, and a test runs it against a local server.
 
 *MyOS's own compositor*
 

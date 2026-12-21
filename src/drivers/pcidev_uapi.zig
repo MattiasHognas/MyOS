@@ -63,9 +63,11 @@ pub const REGION_SHIFT = 40;
 /// Where the DMA memory's offsets begin: this and the bus address.
 pub const DMA_OFFSET: u64 = 8 << REGION_SHIFT;
 
-/// The most memory for DMA one device may have: 8 MiB, Linux's default
-/// `RLIMIT_MEMLOCK`, which its VFIO counts pinned memory against.
-pub const DMA_MAX: u64 = 8 << 20;
+/// The memory for DMA a process may pin is charged to its
+/// `RLIMIT_MEMLOCK` (8 MiB by default), as Linux's VFIO charges it
+/// (`kernel/pcidev.zig`); this many bytes of it are at the low bus
+/// addresses, from `DMA_BASE` up, where a device of little reach reaches.
+pub const DMA_LOW: u64 = 8 << 20;
 /// The first bus address given out. The rest are above it, in the order
 /// they are asked for.
 pub const DMA_BASE: u64 = 0x10_0000;
@@ -73,6 +75,24 @@ pub const DMA_BASE: u64 = 0x10_0000;
 /// virtio-net card's two queues of 128 buffers, two to a page, and the
 /// queues' own pages are 132.
 pub const DMA_PAGES = 256;
+/// Where the low bus addresses end: `DMA_LOW` and a page between each
+/// of `DMA_PAGES` allocations.
+pub const DMA_LOW_END: u64 = DMA_BASE + DMA_LOW + DMA_PAGES * 4096;
+/// Memory past the low addresses (a limit raised above `DMA_LOW`) is
+/// given out from here up, above any DRM node's window (`drmWindow`)
+/// and below the IOMMU's end: a device that pins that much reaches 39
+/// bits, as GPUs do.
+pub const DMA_HIGH_BASE: u64 = 1 << 38;
+pub const DMA_BUS_END: u64 = DRM_BUS_END;
+
+/// Where an allocation of `len` bytes goes, the next low address being
+/// `low` and the next high one `high`: low while it fits there, else
+/// high; null when neither has room.
+pub fn dmaPlace(low: u64, high: u64, len: u64) ?u64 {
+    if (len <= DMA_LOW_END and low <= DMA_LOW_END - len) return low;
+    if (high < DMA_BUS_END and len <= DMA_BUS_END - high) return high;
+    return null;
+}
 
 /// How a driver program ends when its device cannot be driven as it is
 /// (`EX_CONFIG` of `sysexits.h`): whoever started it does not start it
@@ -1146,14 +1166,15 @@ pub const DrmAttach = extern struct {
 /// device whose DMA reaches `dma_bits` bits on a machine of `ram` bytes:
 /// from `DRM_WINDOW_BASE`, 16 MiB for a reach below 32 bits; else half of
 /// the machine's memory (what Linux's TTM lets a GPU's buffers take of
-/// it), as far as the device and the IOMMU reach, in 2 MiB blocks. Null
+/// it), as far as the device and the IOMMU reach and below the high DMA
+/// memory (`DMA_HIGH_BASE`), in 2 MiB blocks. Null
 /// for a reach below `DRM_DMA_BITS_MIN` or above 64.
 pub fn drmWindow(dma_bits: u32, ram: u64) ?struct { base: u64, size: u64 } {
     if (dma_bits < DRM_DMA_BITS_MIN or dma_bits > 64) return null;
     if (dma_bits < 32) return .{ .base = DRM_WINDOW_BASE, .size = DRM_WINDOW_SIZE };
     const reach: u64 = if (dma_bits >= 39) DRM_BUS_END else @as(u64, 1) << @intCast(dma_bits);
     const block: u64 = 2 << 20;
-    const size = @min(ram / 2, reach - DRM_WINDOW_BASE) / block * block;
+    const size = @min(ram / 2, reach - DRM_WINDOW_BASE, DMA_HIGH_BASE - DRM_WINDOW_BASE) / block * block;
     return .{ .base = DRM_WINDOW_BASE, .size = @max(size, DRM_WINDOW_SIZE) };
 }
 

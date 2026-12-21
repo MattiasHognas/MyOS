@@ -166,7 +166,7 @@ pub fn descriptor() u64 {
 
 /// `size` bytes of DMA memory in one piece (`DMA_ALLOC`, then mapped):
 /// its bus address and where the process sees it. Null when the device
-/// has no more (`uapi.DMA_MAX`, `uapi.DMA_PAGES`). For drivers whose
+/// may pin no more (its `RLIMIT_MEMLOCK`, `uapi.DMA_PAGES`). For drivers whose
 /// rings outgrow `alloc_page`'s pages.
 pub fn dmaAlloc(size: usize) ?struct { iova: u64, addr: usize } {
     var req: uapi.DmaAlloc = .{ .size = size };
@@ -198,6 +198,15 @@ pub fn readFile(path: [*:0]const u8, buf: []u8) ?usize {
         if (r == 0) return n;
         n += @intCast(r);
     }
+}
+
+/// `len` bytes of the process's own memory (an anonymous private
+/// mapping, its pages made as they are touched), or null. For a file too
+/// large for a buffer in the program, as GPU firmware is.
+pub fn mapAnonymous(len: usize) ?[]u8 {
+    const addr = syscall6(SYS_MMAP, 0, len, 3, 0x22, @bitCast(@as(i64, -1)), 0); // read, write; private, anonymous
+    if (failed(addr)) return null;
+    return @as([*]u8, @ptrFromInt(addr))[0..len];
 }
 
 /// Sleep at least `us` microseconds.
