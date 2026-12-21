@@ -5371,9 +5371,9 @@ noinline fn isUeventFile(file: procfs.File, arg: u8) bool {
 /// `openGenerated`'s permission, for the caller `p`, of the text `g` at
 /// `path` opened as `access` asks: its bits and owner as `stat` says them
 /// (`generatedStat`), read and written by them as any file's
-/// (`EACCES`); and another process's `maps` only for who may trace it
-/// (`perm.mayTraceRead`, `EACCES` as Linux's `mm_access`). Null to go on
-/// (what may be written at all is `openGenerated`'s).
+/// (`EACCES`); and another process's `maps` and `environ` only for who
+/// may trace it (`perm.mayTraceRead`, `EACCES` as Linux's `mm_access`).
+/// Null to go on (what may be written at all is `openGenerated`'s).
 noinline fn generatedRefused(p: *proc.Process, g: *const Generated, path: []const u8, access: u64) ?u64 {
     var mask: u32 = 0;
     if (access != abi.O.WRONLY) mask |= perm.MAY_READ;
@@ -5382,7 +5382,7 @@ noinline fn generatedRefused(p: *proc.Process, g: *const Generated, path: []cons
         var m: vfs.Meta = undefined;
         if (g.dev != 0 and vfs.metaAt(path, &m) and !perm.may(.{ .mode = m.mode & 0o7777, .uid = m.uid, .gid = m.gid }, mask, false)) return err(.ACCES);
     }
-    if (g.file == .maps and g.pid != 0 and g.pid != p.pid) {
+    if ((g.file == .maps or g.file == .environ) and g.pid != 0 and g.pid != p.pid) {
         const other = proc.findRetained(g.pid) orelse return err(.NOENT);
         defer proc.release(other);
         const c = proc.credOf(other);
@@ -7086,6 +7086,9 @@ noinline fn readlinkGiven(given: *Path, buf: u64, size: u64) u64 {
         .none => return missing(path, &given.walked),
         .file, .directory, .generated, .node, .fifo, .socket => return err(.INVAL),
         .symlink => blk: {
+            // Another process's `/proc/<pid>/cwd` and the like, to who
+            // may not trace it (Linux's `proc_pid_readlink`).
+            if (given.walked.refused) return err(.ACCES);
             const len = vfs.readLinkWalked(path, &given.walked, &target_buf) orelse return err(.NOENT);
             if (len <= target_buf.len) break :blk target_buf[0..len];
             const big = heap.allocator.alloc(u8, len) catch return err(.NOMEM);

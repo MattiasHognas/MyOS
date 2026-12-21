@@ -5366,7 +5366,8 @@ fn openLockedTry() TestError!void {
 
 /// What only an owner may do and Debian's protections, from ring 3
 /// (`/test/protect`): `O_NOATIME`, hard links and links in sticky
-/// directories, `/proc/<pid>`'s owners and `maps`, interpreters refused
+/// directories, `/proc/<pid>`'s owners, `maps`, `environ` and links of
+/// another process, interpreters refused
 /// by permission; at `/tmp` and on the myfs partition at /mnt; nothing
 /// left behind.
 fn protections() TestError!void {
@@ -6850,7 +6851,7 @@ fn runCases() noreturn {
         .{ .name = "O_PATH: a descriptor of a name opens nothing, what works on one and what is EBADF, a link itself, no way around a permission, a right or a view (ring 3)", .func = pathDescriptors },
         .{ .name = "RLIMIT_FSIZE: a write cut at the limit, then EFBIG and SIGXFSZ, from write, pwrite, writev, O_APPEND, sendfile, copy_file_range, truncate, ftruncate and fallocate; not for a pipe, a socket or a device (ring 3)", .func = fileSizeLimit },
         .{ .name = "a path as a program gives it: dots, doubled slashes, .. after a link and across a mount point, a link followed before /., the errors of path_resolution(7), a view not left, paths told plain (ring 3)", .func = pathsAsGiven },
-        .{ .name = "what only an owner may do and Debian's protections: O_NOATIME, protected hard links and links, /proc/<pid> owners and maps by the ptrace rule, interpreters refused by permission, at /tmp and on myfs (ring 3)", .func = protections },
+        .{ .name = "what only an owner may do and Debian's protections: O_NOATIME, protected hard links and links, /proc/<pid> owners, and maps, environ and another's links by the ptrace rule, interpreters refused by permission, at /tmp and on myfs (ring 3)", .func = protections },
         .{ .name = "identities bound to views: no other user or group taken or given a file by chown, not even by user 0, across threads, fork and execve; only narrowed (ring 3)", .func = viewIdentities },
         .{ .name = "rseq and getcpu: the CPU in the area, a critical section aborted, kept by fork (ring 3)", .func = restartableSequences },
         .{ .name = "memfd_create and shared mappings: two views of one file, the JIT's W^X, fork, seals (ring 3)", .func = memoryFiles },

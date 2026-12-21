@@ -13,7 +13,8 @@
 //!   anyone if the directory's owner owns it (`EACCES`), user 0 too.
 //! - `/proc/<pid>` (proc(5)): owned by the process's effective user and
 //!   group, user 0's while it is not dumpable; its own `fd` listed all the
-//!   same; another's `maps` read only by who may trace it (ptrace(2)'s
+//!   same; another's `maps`, `environ`, `fd`, `exe`, `cwd` and `root`
+//!   there, and read only by who may trace it (ptrace(2)'s
 //!   access mode check); the bits asked at `open`.
 //! - `execve` (execve(2)): a script's or a program's interpreter the
 //!   caller may not run, or not reach, is `EACCES`; one that is not there
@@ -55,6 +56,7 @@ pub fn main() noreturn {
     const av = lib.argv();
     // Run by `runs`, directly or as an interpreter: nothing more.
     for (av[1..]) |a| if (std.mem.eql(u8, std.mem.span(a), "ran")) lib.exit(0);
+    if (av.len > 1 and std.mem.eql(u8, std.mem.span(av[1]), "hold")) hold();
     t.program = "protect";
     _ = lib.syscall(Sys.umask, 0, 0, 0);
     if (av.len > 2 and std.mem.eql(u8, std.mem.span(av[1]), "race")) race(std.mem.span(av[2]));
@@ -95,6 +97,7 @@ pub fn main() noreturn {
     t.run(hardlinks);
     t.run(protectedSymlinks);
     t.run(procOwners);
+    t.run(procOthers);
     t.run(interpreters);
 
     // Everything goes again, whatever a part left.
@@ -357,6 +360,166 @@ fn procOwners() noreturn {
     is(stat_not, 0, 116);
     expect(st.uid == 0, 117);
     lib.exit(0);
+}
+
+/// The environment `procOthers` gives the program it holds (`hold`).
+const held_env = [_:null]?[*:0]const u8{ "PROC_OTHERS=one", "SECOND=two words" };
+/// The descriptor that program keeps open on `everyones`, for writing
+/// (a file open for writing keeps the path it was opened by).
+const HELD_FD = 10;
+/// Where it has its pipes: the end it says it runs on, and the one it
+/// waits on (above every descriptor `procOthers` has open).
+const READY_FD = 11;
+const GO_FD = 12;
+
+/// `/test/protect hold`, run by `procOthers` with its pipes at `READY_FD`
+/// (to say it runs) and `GO_FD` (closed when it is to end): it says so,
+/// and waits.
+fn hold() noreturn {
+    _ = lib.syscall(Sys.write, READY_FD, @intFromPtr("r"), 1);
+    var b: [1]u8 = undefined;
+    _ = lib.read(GO_FD, &b); // until the end is closed
+    lib.exit(0);
+}
+
+/// Another process's `/proc/<pid>` (proc(5)): its `fd`, `exe`, `cwd`,
+/// `root` and `environ` there for anyone; read by who may trace it (the
+/// same user here, ptrace(2)'s access mode check), `EACCES` to the rest
+/// (Linux's `proc_fd_access_allowed` and `mm_access`); its `fd` listed
+/// by its owner alone (0500).
+fn procOthers() noreturn {
+    var ready: [2]i32 = undefined;
+    var go: [2]i32 = undefined;
+    is(lib.syscall(Sys.pipe, @intFromPtr(&ready), 0, 0), 0, 153);
+    is(lib.syscall(Sys.pipe, @intFromPtr(&go), 0, 0), 0, 153);
+    var self_exe: [256]u8 = undefined;
+    const exe_n = lib.syscall(Sys.readlink, @intFromPtr("/proc/self/exe"), @intFromPtr(&self_exe), self_exe.len);
+    expect(!lib.isError(exe_n), 154);
+    var exe_path: [257:0]u8 = @splat(0);
+    @memcpy(exe_path[0..exe_n], self_exe[0..exe_n]);
+    const target = lib.syscall(Sys.fork, 0, 0, 0);
+    if (target == 0) {
+        become(1001, 101, &.{});
+        const f = t.open(at("everyones"), O.WRONLY);
+        if (lib.isError(f)) lib.exit(1);
+        if (lib.syscall(Sys.dup2, f, HELD_FD, 0) != HELD_FD) lib.exit(1);
+        if (lib.syscall(Sys.dup2, @intCast(ready[1]), READY_FD, 0) != READY_FD) lib.exit(1);
+        if (lib.syscall(Sys.dup2, @intCast(go[0]), GO_FD, 0) != GO_FD) lib.exit(1);
+        _ = lib.close(@intCast(go[1])); // its end is the parent's alone
+        if (lib.syscall(Sys.chdir, @intFromPtr(&t.base_buf), 0, 0) != 0) lib.exit(1);
+        const args = [_:null]?[*:0]const u8{ "protect", "hold" };
+        _ = lib.syscall(Sys.execve, @intFromPtr(&exe_path), @intFromPtr(&args), @intFromPtr(&held_env));
+        lib.exit(1);
+    }
+    _ = lib.close(@intCast(ready[1]));
+    _ = lib.close(@intCast(go[0]));
+    var b: [1]u8 = undefined;
+    expect(lib.read(@intCast(ready[0]), &b) == 1, 155);
+    var buf: [64:0]u8 = @splat(0);
+    var st: abi.Stat = undefined;
+    const names = [_][]const u8{ "fdd", "exel", "cwdl", "rootl", "environf", "mapsf" };
+    // Its own user's: everything there, and read.
+    const same = lib.syscall(Sys.fork, 0, 0, 0);
+    if (same == 0) {
+        become(1001, 101, &.{});
+        sameUser(target, self_exe[0..exe_n]);
+    }
+    t.waitOk(same, 223);
+    // Another user's: the names there, nothing read.
+    const other = lib.syscall(Sys.fork, 0, 0, 0);
+    if (other == 0) {
+        become(1000, 100, &.{});
+        for (names) |n| expect(lists(procPath(&buf, target, ""), n), 179);
+        is(tryOpen(procPath(&buf, target, "fd"), O.RDONLY | O.DIRECTORY), EACCES, 186);
+        var refused_text: [64]u8 = undefined;
+        for ([_][]const u8{ "cwd", "exe", "root" }) |n| {
+            is(lib.syscall(Sys.readlink, @intFromPtr(procPath(&buf, target, n)), @intFromPtr(&refused_text), refused_text.len), EACCES, 187);
+        }
+        is(lib.syscall(Sys.readlink, @intFromPtr(procPath(&buf, target, std.fmt.comptimePrint("fd/{d}", .{HELD_FD}))), @intFromPtr(&refused_text), refused_text.len), EACCES, 188);
+        is(lib.syscall(Sys.stat, @intFromPtr(procPath(&buf, target, "cwd")), @intFromPtr(&st), 0), EACCES, 189);
+        is(lib.syscall(Sys.lstat, @intFromPtr(procPath(&buf, target, "cwd")), @intFromPtr(&st), 0), 0, 196);
+        expect(st.mode & abi.S.IFMT == abi.S.IFLNK, 196);
+        is(tryOpen(procPath(&buf, target, "environ"), O.RDONLY), EACCES, 197);
+        lib.exit(0);
+    }
+    t.waitOk(other, 198);
+    _ = lib.close(@intCast(go[1]));
+    expect(t.wait(target) == 0, 199);
+    lib.exit(0);
+}
+
+/// `procOthers`' checks by a process of the user of the process `target`,
+/// which runs `exe`.
+fn sameUser(target: u64, exe: []const u8) noreturn {
+    var buf: [64:0]u8 = @splat(0);
+    var st: abi.Stat = undefined;
+    const names = [_][]const u8{ "fdd", "exel", "cwdl", "rootl", "environf", "mapsf" };
+    for (names) |n| expect(lists(procPath(&buf, target, ""), n), 156);
+    expect(lists(procPath(&buf, target, "fd"), std.fmt.comptimePrint("{d}l", .{HELD_FD})), 157);
+    expect(std.mem.eql(u8, linkOf(procPath(&buf, target, std.fmt.comptimePrint("fd/{d}", .{HELD_FD}))), std.mem.span(at("everyones"))), 158);
+    expect(std.mem.eql(u8, linkOf(procPath(&buf, target, "cwd")), t.base_buf[0..t.base_len]), 159);
+    expect(std.mem.eql(u8, linkOf(procPath(&buf, target, "exe")), exe), 171);
+    expect(std.mem.eql(u8, linkOf(procPath(&buf, target, "root")), "/"), 172);
+    is(lib.syscall(Sys.stat, @intFromPtr(procPath(&buf, target, "cwd")), @intFromPtr(&st), 0), 0, 173);
+    expect(st.mode & abi.S.IFMT == abi.S.IFDIR, 173);
+    // User 0's (the parent's): refused.
+    const root_pid = lib.syscall(Sys.getppid, 0, 0, 0);
+    var text: [64]u8 = undefined;
+    is(lib.syscall(Sys.readlink, @intFromPtr(procPath(&buf, root_pid, "cwd")), @intFromPtr(&text), text.len), EACCES, 200);
+    is(tryOpen(procPath(&buf, root_pid, "environ"), O.RDONLY), EACCES, 200);
+    statIs(procPath(&buf, target, "environ"), 1001, 101, abi.S.IFREG | 0o400, 177);
+    expect(std.mem.eql(u8, contents(procPath(&buf, target, "environ")), "PROC_OTHERS=one\x00SECOND=two words\x00"), 178);
+    lib.exit(0);
+}
+
+/// Whether the directory `dir` lists `entry` (its name and a letter for
+/// its type: `d`, `f`, `l`).
+fn lists(dir: [*:0]const u8, entry: []const u8) bool {
+    const fd = t.open(dir, O.RDONLY | O.DIRECTORY);
+    if (lib.isError(fd)) return false;
+    defer _ = lib.close(fd);
+    var block: [2048]u8 align(8) = undefined;
+    while (true) {
+        const n = lib.syscall(Sys.getdents64, fd, @intFromPtr(&block), block.len);
+        if (lib.isError(n) or n == 0) return false;
+        var off: usize = 0;
+        while (off < n) {
+            const reclen = std.mem.readInt(u16, block[off + 16 ..][0..2], .little);
+            const name = std.mem.sliceTo(block[off + 19 .. off + reclen], 0);
+            const kind: u8 = switch (block[off + 18]) {
+                abi.DT.DIR => 'd',
+                abi.DT.REG => 'f',
+                abi.DT.LNK => 'l',
+                else => '?',
+            };
+            if (name.len + 1 == entry.len and std.mem.eql(u8, name, entry[0..name.len]) and entry[name.len] == kind) return true;
+            off += reclen;
+        }
+    }
+}
+
+var link_buf: [256]u8 = undefined;
+
+/// What the link `path` says ("" if it cannot be read).
+fn linkOf(path: [*:0]const u8) []const u8 {
+    const n = lib.syscall(Sys.readlink, @intFromPtr(path), @intFromPtr(&link_buf), link_buf.len);
+    return if (lib.isError(n)) "" else link_buf[0..n];
+}
+
+var contents_buf: [256]u8 = undefined;
+
+/// What the file `path` holds, as far as it fits ("" if it cannot be read).
+fn contents(path: [*:0]const u8) []const u8 {
+    const fd = t.open(path, O.RDONLY);
+    if (lib.isError(fd)) return "";
+    defer _ = lib.close(fd);
+    var len: usize = 0;
+    while (len < contents_buf.len) {
+        const n = lib.read(fd, contents_buf[len..]);
+        if (lib.isError(n) or n == 0) break;
+        len += n;
+    }
+    return contents_buf[0..len];
 }
 
 /// `/proc/<pid>/<name>` in `buf` (`/proc/<pid>` for no name).

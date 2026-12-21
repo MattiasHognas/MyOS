@@ -1537,6 +1537,12 @@ pub const What = struct {
     /// by `handle`. Only of a filesystem nothing is kept of
     /// (`Fs.uncached`).
     magic: bool = false,
+    /// With `kind` `.symlink`: the caller may not read the link nor
+    /// follow it (`error.AccessDenied`; `readlink` `EACCES`): another
+    /// process's `/proc/<pid>/cwd` and the like to who may not trace
+    /// it, as Linux's `proc_fd_access_allowed`. Its target is not told
+    /// (`target_len` 0). Only of a filesystem nothing is kept of.
+    refused: bool = false,
 };
 
 /// `fs.what` of `path`, or what the other calls of `fs` say if it has
@@ -4141,7 +4147,7 @@ const Walk = struct {
             out.dir_attrs = 0;
             return;
         };
-        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .generated = st.w.kind == .file and s.mount.fs.generated, .seen = st.seen, .parent = st.last_parent, .dir = st.last_dir, .dropped = st.dropped, .notdir = st.notdir, .dir_attrs = if (st.last_dir != 0) out.dir_attrs else 0, .dir_owners = out.dir_owners };
+        out.* = .{ .instance = s.instance.load(.monotonic), .slot = @intCast(slotIndex(s)), .kind = st.w.kind, .handle = st.w.handle, .fifo = st.w.fifo, .lower = st.w.lower, .refused = st.w.refused, .generated = st.w.kind == .file and s.mount.fs.generated, .seen = st.seen, .parent = st.last_parent, .dir = st.last_dir, .dropped = st.dropped, .notdir = st.notdir, .dir_attrs = if (st.last_dir != 0) out.dir_attrs else 0, .dir_owners = out.dir_owners };
     }
 };
 
@@ -5591,6 +5597,9 @@ pub const Walked = struct {
     /// is the link's, `kind` is `.symlink`, and `handle` says which
     /// object (its filesystem's business: `fs/proc.zig`).
     object: bool = false,
+    /// What the path names is a link the caller may not read
+    /// (`What.refused`).
+    refused: bool = false,
     /// A name on the way was looked at and is not a directory: the
     /// error of a path that names nothing below it is `ENOTDIR`, not
     /// `ENOENT` (`syscall.missing`). False for a walk with no cache of
@@ -6450,6 +6459,8 @@ const Walker = struct {
     fn linkFound(wk: *Walker) (Error || error{Loop})!bool {
         if (wk.found == null) return true;
         if (!wk.follow) return false;
+        // A link the caller may not follow (`What.refused`).
+        if (wk.st.w.refused) return error.AccessDenied;
         // A link to an object, at the path's end, for a caller that acts
         // on the object: not followed by its text.
         if (wk.objects and wk.end == wk.len and wk.st.w.magic) {
@@ -6656,6 +6667,7 @@ const GivenWalker = struct {
             wk.stepped = false;
             if (wk.found) |target_len| {
                 if (!wk.follow) return false;
+                if (wk.st.w.refused) return error.AccessDenied;
                 if (wk.objects and wk.last and wk.st.w.magic) {
                     wk.at_object = true;
                     return false;

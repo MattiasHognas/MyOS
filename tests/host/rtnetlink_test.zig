@@ -88,13 +88,14 @@ test "a link, byte for byte" {
     try expectEqual(@as(usize, 2), list.len);
     try expect(rt.writeLink(&w, list[0], rt.NLM_F_MULTI, 1, 0x1234));
     const lo = [_]u8{
-        0x60, 0, 0, 0, 0x10, 0, 0x02, 0, 1, 0, 0, 0, 0x34, 0x12, 0, 0, // 96 bytes, RTM_NEWLINK, multi, seq 1, port
+        0x68, 0, 0, 0, 0x10, 0, 0x02, 0, 1, 0, 0, 0, 0x34, 0x12, 0, 0, // 104 bytes, RTM_NEWLINK, multi, seq 1, port
         0, 0, 0x04, 0x03, 1, 0, 0, 0, 0x49, 0, 0x01, 0, 0, 0, 0, 0, // ARPHRD_LOOPBACK, index 1, UP|LOOPBACK|RUNNING|LOWER_UP
         7, 0, 3, 0, 'l', 'o', 0, 0, // IFLA_IFNAME
         8, 0, 13, 0, 0xE8, 0x03, 0, 0, // IFLA_TXQLEN 1000
         5, 0, 16, 0, 0, 0, 0, 0, // IFLA_OPERSTATE unknown
         5, 0, 17, 0, 0, 0, 0, 0, // IFLA_LINKMODE
         8, 0, 4, 0, 0, 0, 1, 0, // IFLA_MTU 65536
+        5, 0, 33, 0, 1, 0, 0, 0, // IFLA_CARRIER: the loopback always has one
         10, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, // IFLA_ADDRESS
         10, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, // IFLA_BROADCAST
     };
@@ -102,20 +103,25 @@ test "a link, byte for byte" {
     const at = w.len;
     try expect(rt.writeLink(&w, list[1], 0, 2, 9));
     const eth0 = out[at..w.len];
-    try expectEqual(@as(usize, 100), eth0.len);
+    try expectEqual(@as(usize, 108), eth0.len);
     // ARPHRD_ETHER, index 2, UP|BROADCAST|RUNNING|MULTICAST|LOWER_UP.
     try expectEqualSlices(u8, &.{ 0, 0, 1, 0, 2, 0, 0, 0, 0x43, 0x10, 0x01, 0 }, eth0[16..28]);
     try expectEqualSlices(u8, &.{ 9, 0, 3, 0, 'e', 't', 'h', '0', 0, 0, 0, 0 }, eth0[32..44]);
     try expectEqualSlices(u8, &.{ 5, 0, 16, 0, 6, 0, 0, 0 }, eth0[52..60]); // up
     try expectEqualSlices(u8, &.{ 8, 0, 4, 0, 0xDC, 0x05, 0, 0 }, eth0[68..76]); // 1500
-    try expectEqualSlices(u8, &(.{ 10, 0, 1, 0 } ++ MAC ++ .{ 0, 0 }), eth0[76..88]);
-    try expectEqualSlices(u8, &.{ 10, 0, 2, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0 }, eth0[88..100]);
+    try expectEqualSlices(u8, &.{ 5, 0, 33, 0, 1, 0, 0, 0 }, eth0[76..84]); // a carrier
+    try expectEqualSlices(u8, &(.{ 10, 0, 1, 0 } ++ MAC ++ .{ 0, 0 }), eth0[84..96]);
+    try expectEqualSlices(u8, &.{ 10, 0, 2, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0 }, eth0[96..108]);
     // No cable: not running, and down.
     var unplugged = qemu;
     unplugged.card.?.carrier = false;
     const l = rt.links(&unplugged, &links)[1];
     try expectEqual(rt.IFF_UP | rt.IFF_BROADCAST | rt.IFF_MULTICAST, l.flags);
     try expectEqual(@as(u8, rt.IF_OPER_DOWN), l.operstate);
+    try expect(!l.carrier);
+    w = .{ .buf = &out };
+    try expect(rt.writeLink(&w, l, 0, 3, 9));
+    try expectEqualSlices(u8, &.{ 5, 0, 33, 0, 0, 0, 0, 0 }, out[76..84]); // IFLA_CARRIER 0
     // No card: the loopback interface alone.
     try expectEqual(@as(usize, 1), rt.links(&rt.Config{}, &links).len);
 }
@@ -225,7 +231,7 @@ test "a dump in datagrams of any size is the same messages" {
         const n = dumpAll(d, qemu, &whole, 1, 1);
         // In datagrams of `size` bytes: each message whole in one, none
         // cut, and together the same bytes.
-        for ([_]usize{ 100, 128, 200, 300 }) |size| {
+        for ([_]usize{ 108, 128, 200, 300 }) |size| {
             var joined: [2048]u8 = undefined;
             var joined_len: usize = 0;
             var part: [300]u8 = undefined;

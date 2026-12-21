@@ -6,30 +6,36 @@
 //! `net` (`procfs.findProc`), then a directory for every process by its
 //! ID. `self` is a link to the caller's (`<pid>`), as on Linux. A
 //! process's directory has its files (`procfs.find`), `task` with a
-//! directory for each thread (`comm`, `stat`), `maps` (read only by who
-//! may trace the process: `cred.mayTraceRead`, asked at `open`), and in
-//! the caller's own also `exe`, `fd` (a link for each open descriptor:
-//! its path as the caller's view shows it, where one is kept, with
-//! ` (deleted)` after a removed directory's; else Linux's `pipe:[0]`,
-//! `socket:[0]` or `anon_inode:[...]`), `cwd` (the working directory,
-//! said the same way) and `root` (`/`: the view's root is what the caller
-//! calls so). Everything of a process is owned by its effective user and
-//! group, or user 0's while it is not dumpable (`metaOf`).
+//! directory for each thread (`comm`, `stat`), `maps` and `environ` (read
+//! only by who may trace the process: `cred.mayTraceRead`, asked at
+//! `open`), `exe`, `fd` (a link for each open descriptor: its path as the
+//! caller's view shows it, where one is kept, with ` (deleted)` after a
+//! removed directory's; else Linux's `pipe:[0]`, `socket:[0]` or
+//! `anon_inode:[...]`), `cwd` (the working directory, said the same way)
+//! and `root` (in the caller's own `/`: the view's root is what the
+//! caller calls so; in another's the root of its view, as the caller's
+//! shows it). Another process's links are there for anyone, and are read
+//! and followed only by who may trace it (`What.refused`: `EACCES` to
+//! the rest, as Linux's `proc_fd_access_allowed`); its `fd` is listed by
+//! its owner alone, as a directory 0500. Everything of a process is owned
+//! by its effective user and group, or user 0's while it is not dumpable
+//! (`metaOf`).
 //!
-//! The links of `fd` and `cwd` lead to an object (Linux's "magic links":
-//! `What.magic`): `readlink` gives the text, and a walk that asks for
-//! objects (`vfs.walk`, `objects`) stops at one as its last name, so that
-//! `open`, `stat` and `access` act on the open file or directory itself
-//! (`linkedOf` says which; `syscall.openObject`), whatever its name is
-//! now and whether it has one. A walk that does not ask, and one that
-//! goes on below the link, follows the text.
+//! The links of the caller's own `fd` and `cwd` lead to an object
+//! (Linux's "magic links": `What.magic`): `readlink` gives the text, and a
+//! walk that asks for objects (`vfs.walk`, `objects`) stops at one as its
+//! last name, so that `open`, `stat` and `access` act on the open file or
+//! directory itself (`linkedOf` says which; `syscall.openObject`),
+//! whatever its name is now and whether it has one. A walk that does not
+//! ask, and one that goes on below the link, follows the text.
 //!
-//! `exe` is a link to `stat` without a symbolic link (`lstat`) and to
-//! `getdents`, but the walk does not follow it by a text: it says a file
-//! there, which the system call layer opens, runs and `stat`s as the
-//! program the process runs, view or not, and `readlink` gives as the
-//! view shows it (`syscall.Named.exe_link`), as Linux's link goes to the
-//! file itself.
+//! The caller's own `exe` is a link to `stat` without a symbolic link
+//! (`lstat`) and to `getdents`, but the walk does not follow it by a
+//! text: it says a file there, which the system call layer opens, runs
+//! and `stat`s as the program the process runs, view or not, and
+//! `readlink` gives as the view shows it (`syscall.Named.exe_link`), as
+//! Linux's link goes to the file itself. Another's links lead to their
+//! text alone (`othersLink`).
 //!
 //! Its files are texts the kernel makes when one is opened, from their
 //! handles (`Fs.generated`, `procfs_core.Handle`), which are their inode
@@ -59,6 +65,7 @@ const kview = @import("../view.zig");
 const open_file = @import("../open_file.zig");
 const sysfs = @import("sysfs.zig");
 const permission = @import("../permission.zig");
+const heap = @import("../heap.zig");
 
 /// The device number `stat` gives everything of it, wherever it is
 /// mounted: the one `/proc` always had here.
@@ -281,21 +288,21 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
         .name => |name| {
             // `exe`: a file to the walk, a link to the rest (above).
             if (std.mem.eql(u8, name, "exe")) {
-                if (own) out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .exe, .pid = pid }).encode().? };
+                if (own) out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .exe, .pid = pid }).encode().? } else othersLink(me, pid, .exe, 0, out, target);
                 return;
             }
             // `cwd`: the working directory, itself (a link to an object);
             // `root`: the root, which a process's own view shows at `/`.
             if (std.mem.eql(u8, name, "cwd")) {
-                if (own) out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .cwd_link, .pid = pid }).encode().?, .target_len = cwdTarget(me, target), .magic = true };
+                if (own) out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .cwd_link, .pid = pid }).encode().?, .target_len = cwdTarget(me, target), .magic = true } else othersLink(me, pid, .cwd_link, 0, out, target);
                 return;
             }
             if (std.mem.eql(u8, name, "root")) {
-                if (own) out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .root_link, .pid = pid }).encode().?, .target_len = copyTarget("/", target) };
+                if (own) out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .root_link, .pid = pid }).encode().?, .target_len = copyTarget("/", target) } else othersLink(me, pid, .root_link, 0, out, target);
                 return;
             }
-            // (Another's `maps` is there, and read only by who may trace
-            // it: `syscall.openGenerated`.)
+            // (Another's `maps` and `environ` are there, and read only by
+            // who may trace it: `syscall.openGenerated`.)
             const f = procfs.find(name, true) orelse return;
             out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .pid_file, .file = @intCast(@backingInt(f)), .pid = pid }).encode().? };
         },
@@ -308,14 +315,77 @@ fn pidWhat(me: *proc.Process, pid: u64, in: core.Shape.In, out: *vfs.What, targe
             if (!hasThread(me, pid, t.tid)) return;
             out.* = .{ .kind = .file, .handle = (core.Handle{ .kind = .tid_file, .file = @intCast(@backingInt(f)), .pid = pid, .sub = t.tid }).encode().? };
         },
-        .fd => if (own) {
-            out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .fd_dir, .pid = pid }).encode().? };
-        },
+        .fd => out.* = .{ .kind = .directory, .handle = (core.Handle{ .kind = .fd_dir, .pid = pid }).encode().? },
         .fd_n => |fd| if (own) {
-            const len = fdTarget(me, fd, target) orelse return;
+            const len = fdTarget(proc.viewOf(me), me, fd, target) orelse return;
             out.* = .{ .kind = .symlink, .handle = (core.Handle{ .kind = .fd_link, .pid = pid, .sub = fd }).encode().?, .target_len = len, .magic = true };
-        },
+        } else othersLink(me, pid, .fd_link, fd, out, target),
     }
+}
+
+/// `what` of `exe`, `cwd`, `root` or `fd/<fd>` (`kind` says which) of
+/// another process, `pid`: a link whose text is what it leads to, said as
+/// the caller's view shows it, as the caller's own are. A walk follows
+/// the text (no link of another's leads to an object). To a caller that
+/// may not trace the process (`permission.mayTraceRead`) the link is there
+/// all the same, but is neither read nor followed (`What.refused`), as
+/// Linux's `proc_fd_access_allowed` refuses it. Nothing for a process
+/// that gave up what the link would lead to on its way out, and for a
+/// descriptor not open.
+noinline fn othersLink(me: *proc.Process, pid: u64, kind: core.Kind, fd: u64, out: *vfs.What, target: []u8) void {
+    const p = proc.findShown(pid) orelse return;
+    defer proc.release(p);
+    const handle = (core.Handle{ .kind = kind, .pid = pid, .sub = fd }).encode() orelse return;
+    const c = proc.credOf(p);
+    if (!permission.mayTraceRead(&c, false, p.dumpable.load(.acquire) == 1)) {
+        if (kind == .fd_link and nextFd(p, fd) != fd) return;
+        out.* = .{ .kind = .symlink, .handle = handle, .refused = true };
+        return;
+    }
+    const v = proc.viewOf(me);
+    const len = switch (kind) {
+        .exe => exeTarget(v, p, target),
+        .cwd_link => blk: {
+            const d = proc.cwdHeldOf(p) orelse return;
+            defer vfs.dirs.release(d);
+            break :blk dirTarget(v, d, target);
+        },
+        .root_link => rootTarget(v, p, target),
+        .fd_link => fdTarget(v, p, fd, target),
+        else => null,
+    } orelse return;
+    out.* = .{ .kind = .symlink, .handle = handle, .target_len = len };
+}
+
+/// What the link `exe` of another process `p` says: the program it runs,
+/// as the view `v` shows it; null for one the view does not show.
+noinline fn exeTarget(v: ?*kview.View, p: *proc.Process, buf: []u8) ?usize {
+    var name_buf: [256]u8 = undefined;
+    var name: []u8 = &name_buf;
+    var heap_buf: ?[]u8 = null;
+    defer if (heap_buf) |h| heap.allocator.free(h);
+    var n = proc.programNameOf(p, name);
+    if (n > name.len) {
+        // (A longer path, on the heap: it may have changed meanwhile.)
+        heap_buf = heap.allocator.alloc(u8, n) catch return null;
+        name = heap_buf.?;
+        n = proc.programNameOf(p, name);
+        if (n > name.len) return null;
+    }
+    const shown = kview.shownOf(v, name[0..n], &.{}) orelse return null;
+    return copyTarget(shown, buf);
+}
+
+/// What the link `root` of another process `p` says: the root of its
+/// view, as the view `v` shows it (`/` for one at or above `v`'s); null
+/// once the process gave up its view on its way out.
+noinline fn rootTarget(v: ?*kview.View, p: *proc.Process, buf: []u8) ?usize {
+    var ended = false;
+    const its = proc.viewHeldOf(p, &ended);
+    defer proc.putView(its);
+    if (ended) return null;
+    const shown = kview.shownOf(v, kview.rootOf(its), &.{}) orelse "/";
+    return copyTarget(shown, buf);
 }
 
 /// Whether the process `pid` has the thread `tid`.
@@ -325,21 +395,21 @@ fn hasThread(me: *proc.Process, pid: u64, tid: u64) bool {
     return proc.hasThread(p, tid);
 }
 
-/// What the link of descriptor `fd` of `me` says, copied into `buf` as far
+/// What the link of descriptor `fd` of `p` says, copied into `buf` as far
 /// as it fits; its whole length, or null if `fd` is not open. A
 /// directory's path as it is now (`dirTarget`), and the path kept with a
-/// file open for writing, as the caller's view shows them; else what
+/// file open for writing, as the caller's view `v` shows them; else what
 /// Linux says of a pipe, a socket or an anonymous file. A text for
-/// `readlink` and for a path that goes on through it: what the link
-/// leads to is the open file itself (`linkedOf`).
-fn fdTarget(me: *proc.Process, fd: u64, buf: []u8) ?usize {
-    const v = proc.viewOf(me);
-    // Held past the table's lock: the open file may be closed meanwhile.
+/// `readlink` and for a path that goes on through it: what the caller's
+/// own link leads to is the open file itself (`linkedOf`).
+fn fdTarget(v: ?*kview.View, p: *proc.Process, fd: u64, buf: []u8) ?usize {
+    // Held past the table's lock: the open file may be closed meanwhile
+    // (and another process's table emptied as it ends: `closeFiles`).
     const of = blk: {
-        const held = me.files_lock.acquire();
-        defer me.files_lock.release(held);
-        if (fd >= me.files.len) return null;
-        const of = me.files[@intCast(fd)] orelse return null;
+        const held = p.files_lock.acquire();
+        defer p.files_lock.release(held);
+        if (fd >= p.files.len) return null;
+        const of = p.files[@intCast(fd)] orelse return null;
         open_file.retain(of);
         break :blk of;
     };
@@ -413,15 +483,16 @@ fn readlink(ctx: *anyopaque, path: []const u8, buf: []u8) ?usize {
 
 /// What `stat` says besides the type: the handle as the inode number;
 /// a process's things owned by its user, the rest by root's; files 0444
-/// (`comm` 0644), directories 0555 (`fd` 0500), links 0777, as Linux's
-/// (`fs/proc/base.c`). These are also the bits the walk and `open` ask
-/// of who comes (`permission.zig`).
+/// (`comm` 0644, `environ` 0400), directories 0555 (`fd` 0500), links
+/// 0777, as Linux's (`fs/proc/base.c`). These are also the bits the
+/// walk and `open` ask of who comes (`permission.zig`).
 ///
 /// A process's own `fd` is its own to search and list, whoever owns it
 /// (Linux's `proc_fd_permission`: one that is not dumpable, and so user
 /// 0's, lists its descriptors all the same): it is said to be the
-/// caller's (its filesystem user and group) to the process itself. Only
-/// the process itself sees its `fd`.
+/// caller's (its filesystem user and group) to the process itself.
+/// Another process's `fd` is searched and listed by its owner, as any
+/// directory 0500 is (`EACCES` to others).
 fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
     var w: vfs.What = .{};
     var none: [0]u8 = .{};
@@ -434,15 +505,20 @@ fn metaOf(ctx: *anyopaque, path: []const u8, out: *vfs.Meta) bool {
             out.nlink = 2;
             if (h.kind == .fd_dir) {
                 out.mode = 0o500;
-                const c = permission.credNow();
-                out.uid = c.uid[proc.Cred.FS];
-                out.gid = c.gid[proc.Cred.FS];
-                return true;
+                const me = caller() orelse return false;
+                if (h.pid == me.pid) {
+                    const c = permission.credNow();
+                    out.uid = c.uid[proc.Cred.FS];
+                    out.gid = c.gid[proc.Cred.FS];
+                    return true;
+                }
             }
         },
         .symlink => out.mode = 0o777,
         .file => if (h.kind == .exe) {
             out.mode = 0o777;
+        } else if (h.kind == .pid_file and h.file == @backingInt(procfs.File.environ)) {
+            out.mode = 0o400;
         } else if (h.kind == .pid_file and (h.file == @backingInt(procfs.File.comm) or h.file == @backingInt(procfs.File.loginuid)) or h.kind == .tid_file and h.file == @backingInt(procfs.File.task_comm)) {
             out.mode = 0o644;
         },
@@ -494,11 +570,14 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
             if (!exists(me, p.pid)) return null;
             switch (p.in) {
                 .dir => {
-                    const count = if (p.pid == me.pid) core.pid_entries.len else core.OTHERS_ENTRIES;
-                    if (cookie.* >= count) return null;
-                    const name = core.pid_entries[@intCast(cookie.*)].name;
-                    cookie.* += 1;
-                    return entry(ctx, dir, name, name_buf);
+                    // (A link of a process on its way out that leads to
+                    // nothing any more is left out; the rest come after.)
+                    while (cookie.* < core.pid_entries.len) {
+                        const name = core.pid_entries[@intCast(cookie.*)].name;
+                        cookie.* += 1;
+                        if (entry(ctx, dir, name, name_buf)) |e| return e;
+                    }
+                    return null;
                 },
                 .task => {
                     const t = if (p.pid == me.pid) me else proc.findShown(p.pid) orelse return null;
@@ -517,8 +596,9 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
                     return entry(ctx, dir, name, name_buf);
                 },
                 .fd => {
-                    if (p.pid != me.pid) return null;
-                    const fd = nextFd(me, cookie.*) orelse return null;
+                    const t = if (p.pid == me.pid) me else proc.findShown(p.pid) orelse return null;
+                    defer if (t != me) proc.release(t);
+                    const fd = nextFd(t, cookie.*) orelse return null;
                     cookie.* = fd + 1;
                     const name = std.fmt.bufPrint(name_buf, "{d}", .{fd}) catch return null;
                     return .{ .name = name, .kind = .symlink, .ino = (core.Handle{ .kind = .fd_link, .pid = p.pid, .sub = fd }).encode().? };
@@ -530,20 +610,20 @@ fn next(ctx: *anyopaque, dir: []const u8, cookie: *u64, name_buf: []u8) ?vfs.Dir
     }
 }
 
-/// The lowest open descriptor of `me` at or above `from`.
-fn nextFd(me: *proc.Process, from: u64) ?u64 {
-    const held = me.files_lock.acquire();
-    defer me.files_lock.release(held);
+/// The lowest open descriptor of `p` at or above `from`.
+fn nextFd(p: *proc.Process, from: u64) ?u64 {
+    const held = p.files_lock.acquire();
+    defer p.files_lock.release(held);
     var fd = from;
-    while (fd < me.files.len) : (fd += 1) {
-        if (me.files[@intCast(fd)] != null) return fd;
+    while (fd < p.files.len) : (fd += 1) {
+        if (p.files[@intCast(fd)] != null) return fd;
     }
     return null;
 }
 
 /// The entry `name` of the directory `dir` (inside the mount; "" for its
-/// root), as `what` says it is; null if it is nothing (a process's `maps`
-/// of another's). The name is copied into `name_buf`.
+/// root), as `what` says it is; null if it is nothing (a link of
+/// another process's that gave up what it leads to). The name is copied into `name_buf`.
 fn entry(ctx: *anyopaque, dir: []const u8, name: []const u8, name_buf: []u8) ?vfs.DirEntry {
     var path_buf: [64]u8 = undefined;
     const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir, name }) catch return null;

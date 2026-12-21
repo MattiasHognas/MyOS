@@ -170,14 +170,16 @@ pub fn build(mem: []u8, top: u64, a: Args) Error!u64 {
 
 /// Where `build` puts the argument strings of `a` below `top`: one after
 /// the other, each with its NUL, the first lowest, from `start` up to
-/// `end` (where the environment's start). What `/proc/<pid>/cmdline`
-/// reads, as Linux's `mm->arg_start` and `arg_end`.
-pub fn argStrings(top: u64, a: Args) struct { start: u64, end: u64 } {
-    var above: u64 = a.execfn.len + 1 + platform.len + 1 + a.random.len;
-    for (a.envp) |s| above += s.len + 1;
+/// `end`, where the environment's start, which go on up to `env_end`.
+/// What `/proc/<pid>/cmdline` and `environ` read, as Linux's
+/// `mm->arg_start`, `arg_end` (`env_start`) and `env_end`.
+pub fn argStrings(top: u64, a: Args) struct { start: u64, end: u64, env_end: u64 } {
+    const env_end: u64 = top - (a.execfn.len + 1 + platform.len + 1 + a.random.len);
+    var env_len: u64 = 0;
+    for (a.envp) |s| env_len += s.len + 1;
     var len: u64 = 0;
     for (a.argv) |s| len += s.len + 1;
-    return .{ .start = top - above - len, .end = top - above };
+    return .{ .start = env_end - env_len - len, .end = env_end - env_len, .env_end = env_end };
 }
 
 /// Copy `s` and a terminating NUL to just below `at`, move `at` down, and

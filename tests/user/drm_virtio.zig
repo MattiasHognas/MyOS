@@ -416,6 +416,10 @@ pub fn main() noreturn {
         expect(r.commit(fd, A.TEST_ONLY, 0) == lib.err(.INVAL), 130);
         expect(shows(0, a), 131); // nothing refused changed the screen
         _ = lib.close(sync_fd);
+        // Back to b, which the checks below expect the first output to show.
+        r = .{};
+        r.add(heads[0].plane, p_fb, b.fb);
+        expect(r.commit(fd, 0, 0) == 0 and shows(0, b), 132);
     }
     // The second output's CRTC, plane or connector are not the first's.
     r = .{};

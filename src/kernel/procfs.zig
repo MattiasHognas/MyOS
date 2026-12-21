@@ -10,6 +10,8 @@
 //!                        a C library finds the main thread's stack in it
 //!   /proc/<pid>/stat     one line about the process (`ps` reads it)
 //!   /proc/<pid>/cmdline  its arguments, each ending in a NUL
+//!   /proc/<pid>/environ  its environment, each string ending in a NUL
+//!                        (read only by who may trace it, as `maps`)
 //!   /proc/<pid>/comm     its name, as `stat` gives it
 //!   /proc/meminfo        memory in the machine and how much is free
 //!   /proc/cpuinfo        each CPU, with its features (`cpuinfo.zig`)
@@ -95,6 +97,8 @@ pub const File = enum {
     maps,
     stat,
     cmdline,
+    /// `/proc/<pid>/environ`: the bytes of its environment area.
+    environ,
     comm,
     mountinfo,
     cgroup,
@@ -213,7 +217,7 @@ pub fn inputFile(group: u2) File {
 /// if `per_process`, or below `/proc`.
 pub fn find(name: []const u8, per_process: bool) ?File {
     const table = if (per_process)
-        &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts }, .{ "timers", .timers }, .{ "loginuid", .loginuid }, .{ "sessionid", .sessionid } }
+        &[_]struct { []const u8, File }{ .{ "maps", .maps }, .{ "stat", .stat }, .{ "cmdline", .cmdline }, .{ "environ", .environ }, .{ "comm", .comm }, .{ "mountinfo", .mountinfo }, .{ "cgroup", .cgroup }, .{ "schedstat", .schedstat }, .{ "status", .status }, .{ "statm", .statm }, .{ "mounts", .mounts }, .{ "timers", .timers }, .{ "loginuid", .loginuid }, .{ "sessionid", .sessionid } }
     else
         &[_]struct { []const u8, File }{ .{ "stat", .system_stat }, .{ "meminfo", .meminfo }, .{ "uptime", .uptime }, .{ "loadavg", .loadavg }, .{ "version", .version }, .{ "cpuinfo", .cpuinfo }, .{ "syscalls", .syscalls }, .{ "lockstat", .lockstat }, .{ "profile", .profile }, .{ "mounts", .mounts }, .{ "cmdline", .boot_cmdline }, .{ "interrupts", .interrupts } };
     for (table) |entry| {
@@ -866,6 +870,7 @@ noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
             });
         },
         .cmdline => return proc.argsText(p),
+        .environ => return proc.envText(p),
         .comm => {
             // The thread the process is known by: its first.
             var buf: [16]u8 = undefined;

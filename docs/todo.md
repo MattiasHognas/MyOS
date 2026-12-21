@@ -22,6 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
+- niri set up and taken away with one command each (DESK-66)
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
@@ -915,10 +916,8 @@ Next free id: FS-174
 - [ ] **FS-81 Every descriptor's path in `/proc/<pid>/fd`**: an open file
   keeps its path only when it is a directory or open for writing
   (`syscall.installOpened`), so the link of a file opened for reading
-  says `anon_inode:[file]` where Linux says its path; and only the
-  caller's own `fd` is there (Linux shows another process's of the same
-  user). Wanted when a program reads another's (`lsof`) or its own
-  files' names back. *Done when*: `ls -l /proc/self/fd` shows the path of
+  says `anon_inode:[file]` where Linux says its path. Wanted when a
+  program reads another's (`lsof`) or its own files' names back. *Done when*: `ls -l /proc/self/fd` shows the path of
   a file opened for reading, without a copy of the path for each `open`
   (`native_lookup` measured before and after).
 - [ ] **FS-83 Process and thread IDs as Linux gives them**: MyOS's count
@@ -985,11 +984,11 @@ Next free id: FS-174
   still its lower layer's, opened again for writing through its link,
   is `EROFS` (the copy-up goes by a path). `/proc/<pid>/exe` leads to
   its object by a way of its own (`syscall.Named.exe_link`) and could
-  go by this one; `/proc/<pid>/root` is the text `/`; another process's
-  links are not shown (with FS-81). Wanted when a program fails for
-  one of them. *Done when*: `fexecve` of a file opened and removed runs
-  it, and `chmod` and `truncate` through `/proc/self/fd/<n>` of a file
-  removed since change it.
+  go by this one; `/proc/<pid>/root` is a text; another process's
+  links lead to their text alone, not to the object. Wanted when a
+  program fails for one of them. *Done when*: `fexecve` of a file
+  opened and removed runs it, and `chmod` and `truncate` through
+  `/proc/self/fd/<n>` of a file removed since change it.
 - [ ] **FS-63 A disk's partitions read again while it runs (`BLKRRPART`)**:
   the kernel reads a disk's table once, at boot. After `myos-install`
   writes a new one, `/dev/nvme0n1p1` and the rest are those of the old
@@ -1934,15 +1933,13 @@ more.
   a revoke of the first does not end a wait under way.
   - *Done when*: a `splice` blocked on its input pipe ends with `ENODEV`
     when that pipe is revoked, in a ring-3 check.
-- [ ] **VIEW-34 Another process's `fd`, `cwd`, `root`, `exe`, `environ`
-  and `mem` in `/proc`**: Linux shows them to whoever may trace the
-  process (ptrace(2)'s access mode check, `cred.mayTraceRead`, which
-  `maps` already uses); MyOS lists `fd`, `cwd`, `root` and `exe` only in
-  the caller's own directory, and has no `environ` or `mem` at all.
-  `ps e`, `lsof` and `pgrep -a` read them.
-  - *Done when*: user 1000 lists and reads another of its own dumpable
-    processes' `fd`, `cwd`, `exe` and `environ`, and is refused user
-    0's (`EACCES`), from ring 3.
+- [ ] **VIEW-34 `/proc/<pid>/mem`**: Linux reads and writes a
+  process's memory through it for whoever may attach to it
+  (`PTRACE_MODE_ATTACH_FSCREDS`, at `open`); MyOS has no `mem` at all.
+  Debuggers and `gcore` use it.
+  - *Done when*: user 1000 reads and writes another of its own dumpable
+    processes' memory through `mem`, and is refused user 0's
+    (`EACCES`), from ring 3.
 - [ ] **VIEW-35 `fstat` of an open text of `/proc`**: `stat` of
   `/proc/<pid>/status` says the process's user and Linux's bits, but
   `fstat` of it once open says user 0's and 0444 (the open file's node
@@ -3338,13 +3335,39 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-66
+Next free id: DESK-67
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
 
 **Done when:** several user programs show windows and are used through
 them, and a graphical terminal runs.
+
+*Setting a desktop up*
+
+- [ ] **DESK-66 `desktop install niri` and `desktop remove niri`**:
+  niri's desktop takes ten steps by hand today
+  ([using](using.md#niri-step-by-step)): trixie-backports in apt's
+  sources, about thirty packages, niri fetched from a web server on
+  the host, a script that starts udev and seatd after every boot, and
+  the terminal key changed in niri's configuration. A `desktop`
+  command beside `userland`, run by user 0 at Debian's prompt, does
+  all of it as `userland install debian` brings Debian: the packages
+  from Debian's archive at the snapshot I test with; niri's binary
+  from MyOS's release (CI builds it from its pinned source with
+  `tools/niri/build.sh`, and the release carries it as
+  `niri-<version>`), fetched over https and checked against the
+  SHA-256 built into MyOS; a boot step that starts udev and seatd
+  only while a desktop is installed. `desktop remove niri` takes all
+  of it away again (the packages it brought, the binary, the boot
+  step), so MyOS's own desktop can take its place later
+  (`desktop install myos`), and nothing of MyOS depends on it.
+  - *Needs* nothing. *Done when*: a QEMU scenario installs niri with
+    the one command from a Debian with nothing else, reboots, logs a
+    person in and sees niri's output with waybar, a terminal opened by
+    `Super+T`; then `desktop remove niri` leaves the packages, the
+    binary and the boot step gone and the next boot starts neither udev
+    nor seatd; using.md's ten steps become the command.
 
 *The GPU*
 
@@ -3370,21 +3393,21 @@ them, and a graphical terminal runs.
     or, if vkcube hangs there, the notify throttle is reported to Mesa
     with the run that shows it, and `VN_PERF=no_fence_feedback` is
     back in `tests/shell/session-desktop-virgl.txt` until Mesa fixes it.
-- [ ] **DESK-33 Sync files, and a commit's fences**: an atomic commit
-  takes no fence today. The plane's `IN_FENCE_FD` is there and takes
-  only -1 (`EINVAL` for a descriptor, as Linux answers one that is no
-  sync file), and the CRTC's `OUT_FENCE_PTR` is not attached, so a
-  compositor that looks for it does without. Sync files are there
-  (`sync_file.zig`, from virtio-gpu's `EXECBUFFER`). To do: a
-  commit that waits for the plane's fence before it shows the
-  framebuffer, `OUT_FENCE_PTR` giving one that is signalled when the
-  commit is on the screen, and with them a `NONBLOCK` commit that
-  returns before it is done, which is when Linux's `EBUSY` for a
-  second commit before the first is done begins to exist here.
-  - *Needs* nothing. *Done when*: a ring-3 test commits with a fence
-    that is signalled later and sees the framebuffer shown only then,
-    reads a commit's out-fence, and gets `EBUSY` for a commit made
-    while one waits.
+- [ ] **DESK-33 A commit's out-fence, and commits that return before
+  they are done**: a commit takes the plane's `IN_FENCE_FD` (a sync
+  file's descriptor) and waits for it in the ioctl, before the commit
+  is put in place, so even a `NONBLOCK` commit returns only once the
+  fence is signalled. The CRTC's `OUT_FENCE_PTR` is not attached, so a
+  compositor that looks for it does without. To do: `OUT_FENCE_PTR`
+  giving a sync file that is signalled when the commit is on the
+  screen, and a `NONBLOCK` commit that returns before its fence is
+  signalled and is put in place after, which is when Linux's `EBUSY`
+  for a second commit before the first is done begins to exist here.
+  - *Needs* nothing. *Done when*: a ring-3 test commits `NONBLOCK`
+    with a fence that is signalled later and sees the call return at
+    once and the framebuffer shown only after the signal, reads a
+    commit's out-fence, and gets `EBUSY` for a commit made while one
+    waits.
 - [ ] **DESK-58 A served node's submits queued behind their fences,
   not waited for by the caller**: a request of a driver process's that
   names points of the caller's sync objects to wait for has the kernel

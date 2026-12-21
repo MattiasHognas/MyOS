@@ -153,11 +153,12 @@ pub fn parse(path: []const u8) Shape {
 }
 
 /// The entries of a process's directory, in the order a listing gives
-/// them; `fd`, `exe`, `cwd` and `root` only in the caller's own
-/// (`own`).
+/// them, the same in every process's (another's `maps`, `environ` and
+/// links read only by who may trace it: `fs/proc.zig`).
 pub const pid_entries = [_]struct { name: []const u8, kind: enum { file, dir, link } }{
     .{ .name = "stat", .kind = .file },
     .{ .name = "cmdline", .kind = .file },
+    .{ .name = "environ", .kind = .file },
     .{ .name = "comm", .kind = .file },
     .{ .name = "mountinfo", .kind = .file },
     .{ .name = "cgroup", .kind = .file },
@@ -175,10 +176,6 @@ pub const pid_entries = [_]struct { name: []const u8, kind: enum { file, dir, li
     .{ .name = "cwd", .kind = .link },
     .{ .name = "root", .kind = .link },
 };
-
-/// How many of `pid_entries` another process's directory has (its `maps`
-/// read only by who may trace it: `fs/proc.zig`).
-pub const OTHERS_ENTRIES = 14;
 
 /// The entries of `/proc` itself before the processes', in a listing's
 /// order (`self` a link, `sys` and `net` directories, the rest files).

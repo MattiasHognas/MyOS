@@ -253,7 +253,9 @@
 #          sent over the serial line, held by `tools/screen-check niri`
 #          to two windows side by side, the focused one ringed and whole,
 #          the first cut by the left edge, and the
-#          typed command's output in it. Skipped as modetest is, and
+#          typed command's output in it; no frame niri queued refused,
+#          and a click by the virtio tablet on the first window
+#          focusing it. Skipped as modetest is, and
 #          without niri (a failure in CI and with MYOS_NIRI_REQUIRED=1)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
@@ -3093,6 +3095,10 @@ run_scenario() {
             expect_line '^typed=0 typed in foot$'
             expect_line '^keys-in-foot=0 36$'
             expect_line '^picture-niri=0$'
+            # Every frame niri queued taken, none refused by the atomic
+            # check (a plane's IN_FENCE_FD), and a click focusing.
+            expect_line '^niri-frames-refused=0$'
+            expect_line '^click-focus=0 focused one$'
             expect_line '^niri-exit=0$'
             expect_line '^after-logout runtime=gone$'
             expect_line '^ended$'

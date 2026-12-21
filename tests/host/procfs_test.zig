@@ -93,11 +93,17 @@ test "a fixed handle holds its file and argument, and tells paths apart" {
     try expectEqual(cache, core.fixedHandle(.sys_file, 40, 0x35, "/sys/devices/system/cpu/cpu0/cache/index3/size"));
 }
 
-test "a process's directory lists its own things only to itself, and its maps to others" {
-    try expectEqualStrings("task", core.pid_entries[core.OTHERS_ENTRIES - 2].name);
-    try expectEqualStrings("maps", core.pid_entries[core.OTHERS_ENTRIES - 1].name);
-    for (core.pid_entries[core.OTHERS_ENTRIES..]) |e| {
-        try expect(std.mem.eql(u8, e.name, "exe") or std.mem.eql(u8, e.name, "fd") or std.mem.eql(u8, e.name, "cwd") or std.mem.eql(u8, e.name, "root"));
+test "a process's directory lists the same names in every process's, each once, environ after cmdline" {
+    for (core.pid_entries, 0..) |e, i| {
+        for (core.pid_entries[i + 1 ..]) |later| try expect(!std.mem.eql(u8, e.name, later.name));
     }
+    const names = [_][]const u8{ "maps", "environ", "exe", "fd", "cwd", "root" };
+    for (names) |want| {
+        for (core.pid_entries) |e| {
+            if (std.mem.eql(u8, e.name, want)) break;
+        } else return error.TestUnexpectedResult;
+    }
+    try expectEqualStrings("cmdline", core.pid_entries[1].name);
+    try expectEqualStrings("environ", core.pid_entries[2].name);
     try expect(core.root_entries.len < core.PIDS_COOKIE);
 }

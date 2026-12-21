@@ -309,7 +309,7 @@ pub fn main() noreturn {
     named[16] = 9;
     expect(ask(fd, RTM_GETLINK, 0, 7, named[0..25]) == 41, 27);
     var n = recv(fd, &buf, 0);
-    expect(n == 100 and std.mem.readInt(u16, buf[4..6], .little) == RTM_NEWLINK and std.mem.readInt(u32, buf[20..24], .little) == 2, 28);
+    expect(n == 108 and std.mem.readInt(u16, buf[4..6], .little) == RTM_NEWLINK and std.mem.readInt(u32, buf[20..24], .little) == 2, 28);
     @memcpy(rbody[0..2], &[_]u8{ abi.AF.INET, 32 });
     @memcpy(rbody[12..16], &[_]u8{ 8, 0, RTA_DST, 0 });
     std.mem.writeInt(u32, rbody[16..20], ip(8, 8, 8, 8), .big);
@@ -351,7 +351,7 @@ pub fn main() noreturn {
     // flag MSG_TRUNC the whole length; a look leaves it.
     expect(ask(fd, RTM_GETLINK, F_DUMP, 12, &.{0}) == 17, 43);
     const whole = recv(fd, buf[0..0], abi.MSG.PEEK | abi.MSG.TRUNC);
-    expect(whole == 96 + 100 + 20, 44);
+    expect(whole == 104 + 108 + 20, 44);
     var small: [16]u8 = undefined;
     var iov = abi.IoVec{ .base = @intFromPtr(&small), .len = small.len };
     var from: abi.SockaddrNl = .{ .family = 0, .pid = 99 };
