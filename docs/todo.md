@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-18)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-63, DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -2358,7 +2358,7 @@ Next free id: HARD-8
 
 ## Programs and compatibility
 
-Next free id: PROG-65
+Next free id: PROG-66
 
 *Planned*
 
@@ -3430,7 +3430,7 @@ them, and a graphical terminal runs.
     management (BAR 1, the GPU's page tables), channels and the
     display, NVK on top, and the kernel starting it on its own with
     its `RLIMIT_MEMLOCK` raised (`kernel/driver_programs.zig`).
-  - *Needs* HW-2. *Done when*: on that machine the
+  - *Needs* DESK-63, HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
 - [ ] **DESK-63 The installer fetches NVIDIA's GSP firmware over https**:

@@ -1914,10 +1914,13 @@ What it does, in order:
    before any of it is unpacked. Each package is tried three times; a
    read that waits 30 s fails. A package whose length or checksum
    differs is removed, and nothing is unpacked. The client
-   (`app/http_get.zig`) asks with HTTP/1.0 and no `User-Agent`, reads a
+   (`app/http_get.zig`) asks with HTTP/1.0 and `User-Agent: MyOS`, reads a
    body by its `Content-Length` or to the close, refuses one in chunks,
    and follows up to five redirects (the archive answers a path below
-   `pool/` with a 302 to `/file/<sha1>/<name>`).
+   `pool/` with a 302 to `/file/<sha1>/<name>`), from `http://` to
+   `https://` but never back. An archive or a list at an `https://`
+   address is fetched over TLS, checked against the CA bundle
+   ([decisions](decisions.md#myoss-own-fetcher-speaks-https-against-mozillas-roots)).
 2. **Unpacks** them into the userland tree
    `/var/lib/myos/userlands/debian`, as `debootstrap`'s first stage
    does: the links of merged `/usr` (`bin`, `sbin`, `lib`, `lib32`,

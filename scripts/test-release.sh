@@ -193,6 +193,8 @@ run "$iso" "$log" \
     'ls /usr/lib/firmware/rtw89/rtw8922a_fw-4.bin' \
     'ls /usr/lib/firmware/rtw89/LICENCE.rtlwifi_firmware.txt' \
     'ls /usr/lib/firmware/nvidia' \
+    'ls /etc/ssl/certs/ca-certificates.crt' \
+    'ls /etc/ssl/certs/LICENSE.ca-certificates.txt' \
     '/opt/hello from-release' \
     'userland install debian' \
     'echo status $?' \
@@ -211,6 +213,10 @@ expect "$log" '^/usr/lib/firmware/rtw89/rtw8922a_fw-4\.bin$'
 expect "$log" '^/usr/lib/firmware/rtw89/LICENCE\.rtlwifi_firmware\.txt$'
 # NVIDIA's GSP firmware does not: the machine fetches it.
 expect "$log" "^ls: cannot access '/usr/lib/firmware/nvidia': "
+# The CA bundle MyOS's own fetcher checks https:// against, Mozilla's
+# roots, with its licence beside it, at Linux's path.
+expect "$log" '^/etc/ssl/certs/ca-certificates\.crt$'
+expect "$log" '^/etc/ssl/certs/LICENSE\.ca-certificates\.txt$'
 expect "$log" '^sh: /opt/hello: '
 expect "$log" '^userland: MyOS runs from memory here '
 expect "$log" '^status 1$'

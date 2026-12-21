@@ -1438,6 +1438,43 @@ stand-in before: a program of a distribution that is to go).
 The raw IPv4 sockets and packet sockets a client of a distribution
 needs stay: they are Linux's ABI, and need `CAP_NET_RAW` as there.
 
+### MyOS's own fetcher speaks https, against Mozilla's roots
+
+Decided 2026-12-21 (`app/http_get.zig`, `scripts/fetch-ca-bundle.sh`).
+What MyOS fetches itself (Debian's packages for `userland install
+debian`, and firmware that is fetched at install time rather than
+shipped) comes through one client of MyOS's own, which speaks
+`http://` and `https://`. Some of what is fetched is served over https
+only (linux-firmware at git.kernel.org and its GitLab mirror), and
+nothing of MyOS may need Debian's curl or OpenSSL to get it.
+
+- **TLS is Zig's own** (`std.crypto.tls.Client`): TLS 1.3, and TLS 1.2
+  with ECDHE and RSA certificates. The server's chain must lead to a
+  certificate of the CA bundle, every certificate on the way valid at
+  the time the machine's clock says, and the first one be for the host
+  the address names (its DNS names or IP addresses). A failure is said
+  as what it is: not for this host, not vouched for by the bundle, or
+  TLS itself.
+- **A redirect goes from http to https, never back.** A download that
+  began over TLS stays on it.
+- **The CA bundle is Mozilla's root set**, as curl publishes it
+  (`cacert.pem` of a pinned date, its SHA-256 checked when it is
+  fetched), at Linux's path `/etc/ssl/certs/ca-certificates.crt` with
+  its licence (MPL-2.0, `LICENSE.ca-certificates.txt`) beside it, in
+  every image. `SSL_CERT_FILE` names another, as OpenSSL and curl take
+  it. Chosen over Debian's `ca-certificates`, which is the same list but
+  Debian's package. When Debian is the userland, its `ca-certificates`
+  writes its own bundle at the same path; that file is in Debian's tree,
+  which lies over the image, so Debian's own update tools work as on
+  Debian, and removing Debian brings the image's bundle back. The image's
+  bundle is updated by changing the pinned date and checksum.
+- **The request says `User-Agent: MyOS`** and nothing more: no version,
+  no program. git.kernel.org refuses a request with none
+  (2026-12-21, my decision; before, no `User-Agent` was sent).
+- What is fetched is still checked by the caller against a checksum it
+  already has (a package's in the list, a firmware file's pinned): TLS
+  says who served it, the checksum what it is.
+
 ## Names and the VFS
 
 ### The VFS keeps names, not inodes
@@ -3508,7 +3545,7 @@ is never into a tree half deleted
   worth building in.
 - **A list fetched from an address is taken only with its own
   SHA-256** (`--list URL --sha256 HEX`): the list holds the checksum
-  every package is checked against and comes over plain HTTP.
+  every package is checked against and may come over plain HTTP.
 - The install ends with Debian's own `apt-get clean` in the tree
   (2026-12-13).
 - What `dpkg` says while it installs goes to the tree's

@@ -70,9 +70,17 @@ fn scan(ctx: *anyopaque, req: *const radio.ScanRequest) radio.Error!void {
 }
 
 /// A scan's while on the air: what it heard on the channels asked for,
-/// then its end.
+/// then its end. Counted as leaving before it counts itself finished:
+/// `unplug` waits for the count, and the case then measures the memory,
+/// which waits only for threads on their way out (`thread.noteLeaving`).
+/// Without it, a CPU held up between the count and the thread's exit
+/// left the thread's stack counted as in use, freed while the next part
+/// of the case was measured.
 fn airTime() void {
-    defer _ = finished.fetchAdd(1, .acq_rel);
+    defer {
+        thread.noteLeaving(thread.current());
+        _ = finished.fetchAdd(1, .acq_rel);
+    }
     timer.sleepMs(2);
     for (heard) |b| {
         if (std.mem.indexOfScalar(u32, asked[0..n_asked], b.freq) == null) continue;

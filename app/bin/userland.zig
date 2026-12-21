@@ -11,7 +11,10 @@
 //! archive, its size and its SHA-256. The archive is
 //! snapshot.debian.org at that snapshot, over plain HTTP
 //! (`app/http_get.zig`): the checksums are the check, and a package
-//! whose size or checksum differs is refused.
+//! whose size or checksum differs is refused. An archive or a list at
+//! an `https://` address is fetched over TLS, checked against the CA
+//! bundle at `/etc/ssl/certs/ca-certificates.crt`, or the one
+//! `SSL_CERT_FILE` names, as OpenSSL and curl take it.
 //!
 //! In three steps, each over every package before the next begins:
 //!
@@ -94,8 +97,8 @@
 //! `--archive URL` fetches from another copy of the archive (the tests'
 //! server), `--list FILE` takes another list, `--root DIR` another tree
 //! (the program runs on the host too, for trying it there). A list from
-//! an address, `--list URL`, is fetched as the packages are, over plain
-//! HTTP, and holds the checksums everything else is checked against: it
+//! an address, `--list URL`, is fetched as the packages are (over plain
+//! HTTP, or TLS for `https://`), and holds the checksums everything else is checked against: it
 //! is taken only with its own SHA-256 given, `--sha256 HEX`, and checked
 //! against that before it is read (without it, the command refuses; a
 //! list that differs is refused, and nothing is done). `--sha256` checks
@@ -209,6 +212,12 @@ const Args = struct {
 
 pub fn main(init: std.process.Init.Minimal) u8 {
     const argv = init.args.vector;
+    // The CA bundle `https://` is checked against: another where
+    // `SSL_CERT_FILE` names one, as OpenSSL and curl take it.
+    for (init.environ.block.slice) |entry| {
+        const e = u.span(entry orelse continue);
+        if (std.mem.startsWith(u8, e, "SSL_CERT_FILE=") and e.len > "SSL_CERT_FILE=".len) client.ca_file = entry.? + "SSL_CERT_FILE=".len;
+    }
     if (argv.len < 3) return usage();
     const removing = u.eql(u.span(argv[1]), "remove");
     if (!removing and !u.eql(u.span(argv[1]), "install")) return usage();
@@ -254,7 +263,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             return 2;
         }
     } else if (args.list) |list| if (isAddress(u.span(list))) {
-        u.print(2, "userland: --list {s}: a list from an address is taken only with its SHA-256 (--sha256 HEX): it holds the checksums every package is checked against, and comes over plain HTTP. Nothing was done.\n", .{u.span(list)});
+        u.print(2, "userland: --list {s}: a list from an address is taken only with its SHA-256 (--sha256 HEX): it holds the checksums every package is checked against. Nothing was done.\n", .{u.span(list)});
         return 2;
     };
     return install(args);
@@ -476,7 +485,7 @@ fn fetchList(url: []const u8) ?[]const u8 {
         switch (e) {
             error.Sink => u.print(2, "userland: {s}: longer than {d} bytes\n", .{ url, LIST_MAX }),
             error.Status => u.print(2, "userland: {s}: the server answers {d}\n", .{ url, client.status }),
-            else => u.print(2, "userland: {s}: {s}\n", .{ url, describe(e) }),
+            else => u.print(2, "userland: {s}: {s}{s}\n", .{ url, describe(e), detail(e) }),
         }
         return null;
     };
@@ -655,12 +664,12 @@ fn fetch(root: i32, archive: []const u8, p: deb.Package) Fetched {
                 _ = linux.unlinkat(root, partial, 0);
                 return .stopped;
             }
-            if (e == error.NotHttp or e == error.BadUrl or e == error.BadRedirect or e == error.Chunked) {
-                u.print(2, "userland: {s}: {s}\n", .{ url, describe(e) });
+            if (e == error.NotHttp or e == error.BadUrl or e == error.BadRedirect or e == error.Chunked or e == error.Downgrade or e == error.NoBundle or e == error.HostMismatch or e == error.Untrusted) {
+                u.print(2, "userland: {s}: {s}{s}\n", .{ url, describe(e), detail(e) });
                 _ = linux.unlinkat(root, partial, 0);
                 return .stopped;
             }
-            u.print(2, "userland: {s}: {s}{s}\n", .{ name, describe(e), if (tries < TRIES) "; trying again" else "" });
+            u.print(2, "userland: {s}: {s}{s}{s}\n", .{ name, describe(e), detail(e), if (tries < TRIES) "; trying again" else "" });
             if (tries >= TRIES) {
                 _ = linux.unlinkat(root, partial, 0);
                 return .network;
@@ -680,10 +689,27 @@ fn removeStopped(root: i32, partial: [*:0]const u8) Fetched {
     return .stopped;
 }
 
+var detail_buf: [256]u8 = undefined;
+
+/// What more the client knows of a failure: what TLS said, or which
+/// bundle could not be read.
+fn detail(e: http.Error) []const u8 {
+    return switch (e) {
+        error.Untrusted, error.Tls => if (client.tls_error.len == 0) "" else std.fmt.bufPrint(&detail_buf, " ({s})", .{client.tls_error}) catch "",
+        error.NoBundle => std.fmt.bufPrint(&detail_buf, " ({s})", .{u.span(client.ca_file)}) catch "",
+        else => "",
+    };
+}
+
 fn describe(e: http.Error) []const u8 {
     return switch (e) {
         error.BadUrl => "not an address that can be fetched",
-        error.NotHttp => "only http:// is spoken here (the checksums are the check)",
+        error.NotHttp => "only http:// and https:// are spoken here",
+        error.Downgrade => "a redirect from https:// to http://, which is not followed",
+        error.NoBundle => "the CA bundle cannot be read, or holds no certificate",
+        error.HostMismatch => "the server's certificate is not for this host",
+        error.Untrusted => "the server's certificate is not vouched for by the CA bundle",
+        error.Tls => "TLS failed",
         error.NoSuchName => "no such host",
         error.NoAnswer => "no name server answered",
         error.Connect => "no connection could be made",
