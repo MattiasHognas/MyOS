@@ -28,6 +28,32 @@
 //!   whose fence the driver never signals, its point waited for by
 //!   another process and exported as a sync file: the wait ends when the
 //!   driver is killed, its fence signalled with `ENODEV`.
+//! - `limited <minor>` (`exec-limited <minor>` runs it by `execve`), under
+//!   a profile of `limit gpu 1M`: a 2 MiB buffer the driver makes for it
+//!   refused (`ENOMEM`), the driver told it is gone and freeing it; a
+//!   256 KiB one given, mapped and written; another 1 MiB past what it
+//!   holds refused, and 768 KiB given once the first is closed. Before
+//!   them, two buffers asked for in one call, the second past the limit:
+//!   neither given, the first's handle taken back.
+//! - `barfree <minor>`: a buffer in the device's BAR (its registers)
+//!   mapped, the device's answers read through it, exported as a
+//!   `dma-buf` (imported again on the file as the handle it has, refused
+//!   on another device); its handle closed and its mapping gone, the
+//!   `dma-buf` alone holds it (the driver is not told it is gone); taken
+//!   back in as a new handle, mapped as the `dma-buf`, and held by
+//!   another program (`barheld`); freed by the driver: its handle and
+//!   `dma-buf` map it no more, and a touch of either program's mapping
+//!   ends it with `SIGBUS`.
+//! - `bar <minor>`: the same buffer mapped, and through its `dma-buf` by
+//!   another program, while the driver is killed: a call it never
+//!   answers ended with `ENODEV`, the node opened again (of the next
+//!   driver, which has the device only once the mappings are taken back),
+//!   then a touch of either mapping ends its program with `SIGBUS`.
+//! - `barheld <minor> <dmabuf> <id> <ready> <go>`: the other program: the
+//!   `dma-buf` a file of the buffer's size, a private mapping and one past
+//!   its end refused, mapped and the device's answers read through it,
+//!   imported on the node as the same buffer to the driver and mapped
+//!   there; told by `go`, neither maps it any more and a touch faults.
 //! - `syncfile <minor> <fd>`: the sync file `fd` (a point of a timeline
 //!   the first program exported) waited for with `poll`, signalled.
 //!   which waits for the next driver, and used.
@@ -53,6 +79,7 @@ const EINVAL = 22;
 const EACCES = 13;
 
 const EIO = 5;
+const ENOMEM = 12;
 const SY = uapi.SYNCOBJ;
 
 fn expect(ok: bool, n: u64) void {
@@ -150,6 +177,16 @@ pub fn main() noreturn {
     const mode = std.mem.span(args[1]);
     const minor: u32 = @intCast(number(args[2]));
     if (std.mem.eql(u8, mode, "pending")) pending(minor);
+    if (std.mem.eql(u8, mode, "limited")) limited(minor);
+    if (std.mem.eql(u8, mode, "bar")) bar(minor);
+    if (std.mem.eql(u8, mode, "barfree")) barFree(minor);
+    if (std.mem.eql(u8, mode, "barheld") and args.len >= 7) barHeld(minor, number(args[3]), number(args[4]), number(args[5]), number(args[6]));
+    if (std.mem.eql(u8, mode, "exec-limited")) {
+        // Run again by `execve`, where a profile is applied.
+        const list = [_:null]?[*:0]const u8{ args[0], "limited", args[2] };
+        _ = lib.syscall(Sys.execve, @intFromPtr(args[0]), @intFromPtr(&list), @intFromPtr(lib.environPointers()));
+        lib.exit(103);
+    }
     if (std.mem.eql(u8, mode, "syncfile") and args.len >= 4) syncFile(number(args[3]));
     if (std.mem.eql(u8, mode, "import") and args.len >= 6) import(minor, number(args[3]), number(args[4]), number(args[5]));
     if (!std.mem.eql(u8, mode, "use") or args.len < 4) lib.exit(101);
@@ -500,4 +537,249 @@ fn syncFile(sf: u64) noreturn {
     expect(pollIn(sf, 5000) & abi.POLL.IN != 0, 190);
     expect(syncStatus(@intCast(sf)) == 1, 191);
     lib.exit(0);
+}
+
+/// Under a profile of `limit gpu 1M`: the buffers the driver makes for it
+/// charged to it.
+fn limited(minor: u32) noreturn {
+    const fd = openNode(minor);
+    expect(!lib.isError(fd), 1);
+    var s0: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s0) == 0, 2);
+    // Two buffers in one answer, the second past it: neither given, the
+    // first's handle taken back, the driver told both are gone; then all
+    // of the limit is there for one buffer.
+    var pair: drv.GemPair = .{ .size = .{ 256 << 10, 2 << 20 } };
+    expect(isErr(ioctl(fd, drv.GEM_PAIR, &pair), ENOMEM), 15);
+    var sp: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &sp) == 0, 16);
+    expect(sp.buffers == s0.buffers + 2 and sp.gone == s0.gone + 2 and sp.freed == s0.freed + 2, 17);
+    var whole: drv.GemNew = .{ .size = 1 << 20, .fill = drv.NO_FILL };
+    expect(ioctl(fd, drv.GEM_NEW, &whole) == 0, 18);
+    var wc: uapi.GemClose = .{ .handle = whole.handle };
+    expect(ioctl(fd, R.GEM_CLOSE, &wc) == 0, 19);
+    expect(ioctl(fd, drv.STATS, &s0) == 0, 2);
+    // 2 MiB: past it, refused; the driver's buffer gone with it.
+    var big: drv.GemNew = .{ .size = 2 << 20, .fill = drv.NO_FILL };
+    expect(isErr(ioctl(fd, drv.GEM_NEW, &big), ENOMEM), 3);
+    var s1: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s1) == 0, 4);
+    expect(s1.buffers == s0.buffers + 1 and s1.gone == s0.gone + 1 and s1.freed == s0.freed + 1, 5);
+    // 256 KiB: within it, given, mapped and written.
+    var small: drv.GemNew = .{ .size = 256 << 10, .fill = drv.NO_FILL };
+    expect(ioctl(fd, drv.GEM_NEW, &small) == 0, 6);
+    expect(small.handle != 0, 7);
+    const at = mapShared(fd, small.size, small.offset);
+    expect(!lib.isError(at), 8);
+    const bytes: [*]u8 = @ptrFromInt(at);
+    expect(bytes[0] == 0 and bytes[small.size - 1] == 0, 9);
+    bytes[small.size - 1] = 0x5A;
+    // 256 KiB held: another 1 MiB is past it.
+    var more: drv.GemNew = .{ .size = 1 << 20, .fill = drv.NO_FILL };
+    expect(isErr(ioctl(fd, drv.GEM_NEW, &more), ENOMEM), 10);
+    // Its handle closed: the charge let go of, and 768 KiB given.
+    expect(lib.munmap(at, small.size) == 0, 11);
+    var gc: uapi.GemClose = .{ .handle = small.handle };
+    expect(ioctl(fd, R.GEM_CLOSE, &gc) == 0, 12);
+    var back: drv.GemNew = .{ .size = 768 << 10, .fill = drv.NO_FILL };
+    expect(ioctl(fd, drv.GEM_NEW, &back) == 0, 13);
+    expect(lib.close(fd) == 0, 14);
+    lib.exit(0);
+}
+
+/// The edu device's registers, as a buffer in its BAR gives them: its
+/// identification, and a word it gives back inverted.
+const EDU_IDENT: u32 = 0x010000ED;
+const R_LIVENESS = 4;
+
+/// The device's answers read through a mapping of its registers `at`:
+/// its identification, and a word written given back inverted.
+fn answers(at: u64, word: u32) bool {
+    const regs: [*]volatile u32 = @ptrFromInt(at);
+    if (regs[0] != EDU_IDENT) return false;
+    regs[R_LIVENESS / 4] = word;
+    asm volatile ("mfence" ::: .{ .memory = true });
+    return regs[R_LIVENESS / 4] == ~word;
+}
+
+/// A buffer the driver makes in its device's BAR, mapped: written, and
+/// what the device answers read back; exported as a `dma-buf`. Its
+/// handle, mapping and `dma-buf`.
+fn barBuffer(fd: u64) struct { handle: u32, id: u64, at: u64, offset: u64, dmabuf: u64 } {
+    var g: drv.GemBar = .{ .at = 0, .size = 4096 };
+    expect(ioctl(fd, drv.GEM_BAR, &g) == 0, 220);
+    expect(g.handle != 0 and g.id != 0, 221);
+    const at = mapShared(fd, 4096, g.offset);
+    expect(!lib.isError(at), 222);
+    expect(answers(at, 0x1234_5678), 223);
+    // A flag PRIME has not: refused; then its `dma-buf`.
+    var ph: uapi.PrimeHandle = .{ .handle = g.handle, .flags = 0x4 };
+    expect(isErr(ioctl(fd, R.PRIME_HANDLE_TO_FD, &ph), EINVAL), 224);
+    ph = .{ .handle = g.handle, .flags = uapi.PRIME_FLAG.RDWR };
+    expect(ioctl(fd, R.PRIME_HANDLE_TO_FD, &ph) == 0 and ph.fd >= 0, 225);
+    // Imported again on the same file: the handle it has.
+    var back: uapi.PrimeHandle = .{ .fd = ph.fd };
+    expect(ioctl(fd, R.PRIME_FD_TO_HANDLE, &back) == 0 and back.handle == g.handle, 226);
+    // Another device cannot reach the BAR: refused there (where the
+    // machine has one, and a file of it may import at all).
+    const card = lib.syscall(Sys.open, @intFromPtr("/dev/dri/card0"), abi.O.RDWR | abi.O.CLOEXEC, 0);
+    if (!lib.isError(card)) {
+        var other: uapi.PrimeHandle = .{ .fd = ph.fd };
+        const r = ioctl(card, R.PRIME_FD_TO_HANDLE, &other);
+        expect(isErr(r, EINVAL) or isErr(r, EACCES), 227);
+        _ = lib.close(card);
+    }
+    return .{ .handle = g.handle, .id = g.id, .at = at, .offset = g.offset, .dmabuf = @intCast(ph.fd) };
+}
+
+/// A touch of the buffer's mapping that must fault (`SIGBUS`): the
+/// program ends here, or with `check` if it does not.
+fn touchGone(at: u64, check: u64) noreturn {
+    const regs: [*]volatile u32 = @ptrFromInt(at);
+    regs[R_LIVENESS / 4] = 0x5555_aaaa;
+    _ = regs[0];
+    lib.exit(check);
+}
+
+/// A second program on the buffer's `dma-buf` (`barheld`), and the pipe
+/// that tells it to touch the buffer.
+const Holder = struct { pid: u64, go: u64 };
+
+/// `/test/drmuse barheld` started on the `dma-buf`, the descriptor
+/// passed down: back once it has mapped and imported it.
+fn startHolder(minor: u32, dmabuf: u64, id: u64) Holder {
+    var ready: [2]i32 = undefined;
+    var go: [2]i32 = undefined;
+    expect(lib.syscall(Sys.pipe2, @intFromPtr(&ready), 0, 0) == 0 and lib.syscall(Sys.pipe2, @intFromPtr(&go), 0, 0) == 0, 270);
+    var a: [5][24]u8 = undefined;
+    const argv = [_:null]?[*:0]const u8{
+        "/test/drmuse",
+        "barheld",
+        (std.fmt.bufPrintSentinel(&a[0], "{d}", .{minor}, 0) catch unreachable).ptr,
+        (std.fmt.bufPrintSentinel(&a[1], "{d}", .{dmabuf}, 0) catch unreachable).ptr,
+        (std.fmt.bufPrintSentinel(&a[2], "{d}", .{id}, 0) catch unreachable).ptr,
+        (std.fmt.bufPrintSentinel(&a[3], "{d}", .{ready[1]}, 0) catch unreachable).ptr,
+        (std.fmt.bufPrintSentinel(&a[4], "{d}", .{go[0]}, 0) catch unreachable).ptr,
+    };
+    const pid = lib.syscall(Sys.fork, 0, 0, 0);
+    expect(!lib.isError(pid), 271);
+    if (pid == 0) {
+        _ = lib.syscall(Sys.execve, @intFromPtr(argv[0].?), @intFromPtr(&argv), @intFromPtr(lib.environPointers()));
+        lib.exit(272);
+    }
+    _ = lib.close(@intCast(ready[1]));
+    _ = lib.close(@intCast(go[0]));
+    var byte: [1]u8 = undefined;
+    if (lib.read(@intCast(ready[0]), &byte) != 1) {
+        holderEnded(pid, 273);
+        lib.exit(273);
+    }
+    _ = lib.close(@intCast(ready[0]));
+    return .{ .pid = pid, .go = @intCast(go[1]) };
+}
+
+/// The holder waited for: killed by `SIGBUS`, or this program ends with
+/// its check (or `check`).
+fn holderEnded(pid: u64, check: u64) void {
+    var status: i32 = -1;
+    _ = lib.syscall6(Sys.wait4, pid, @intFromPtr(&status), 0, 0, 0, 0);
+    if (status & 0x7f == 7) return;
+    const code: u64 = if (status & 0x7f == 0) @intCast((status >> 8) & 0xff) else 0;
+    lib.print("drmuse: barheld ended with status {d}\n", .{status});
+    lib.exit(if (code != 0) code else check);
+}
+
+/// The holder told to touch the buffer, which must kill it (`SIGBUS`).
+fn holderTouches(h: Holder, check: u64) void {
+    expect(lib.syscall(Sys.write, h.go, @intFromPtr("g"), 1) == 1, check);
+    holderEnded(h.pid, check);
+}
+
+/// `barheld <minor> <dmabuf> <id> <ready> <go>`: the `dma-buf` of a
+/// buffer in the device's BAR, of another program's: a file of its size;
+/// a private mapping and one past its end refused; mapped, the device's
+/// answers read through it; imported on the node, the same buffer to the
+/// driver, mapped there too. Then told (`go`, once the driver has let the
+/// buffer go): neither maps it any more, and a touch of the `dma-buf`'s
+/// mapping ends the program with `SIGBUS`.
+fn barHeld(minor: u32, dmabuf: u64, id: u64, ready: u64, go: u64) noreturn {
+    expect(lib.syscall(Sys.lseek, dmabuf, 0, abi.SEEK.END) == 4096, 250);
+    const private = lib.syscall6(Sys.mmap, 0, 4096, abi.PROT.READ, abi.MAP.PRIVATE, dmabuf, 0);
+    expect(isErr(private, EINVAL), 251);
+    expect(isErr(mapShared(dmabuf, 8192, 0), EINVAL), 252);
+    const direct = mapShared(dmabuf, 4096, 0);
+    expect(!lib.isError(direct), 253);
+    expect(answers(direct, 0x0f0f_1234), 254);
+    const fd = openNode(minor);
+    expect(!lib.isError(fd), 255);
+    var ph: uapi.PrimeHandle = .{ .fd = @intCast(dmabuf) };
+    expect(ioctl(fd, R.PRIME_FD_TO_HANDLE, &ph) == 0 and ph.handle != 0, 256);
+    var info: drv.GemInfo = .{ .handle = ph.handle };
+    expect(ioctl(fd, drv.GEM_INFO, &info) == 0 and info.id == id, 257);
+    const at = mapShared(fd, 4096, info.offset);
+    expect(!lib.isError(at), 258);
+    expect(answers(at, 0x7777_0001), 259);
+    var byte: [1]u8 = .{'r'};
+    expect(lib.syscall(Sys.write, ready, @intFromPtr(&byte), 1) == 1, 260);
+    expect(lib.read(go, &byte) == 1, 261);
+    expect(isErr(mapShared(dmabuf, 4096, 0), ENODEV), 262);
+    expect(isErr(mapShared(fd, 4096, info.offset), ENODEV), 263);
+    touchGone(direct, 264);
+}
+
+/// `bar <minor>`: a buffer in the device's BAR, mapped and used, its
+/// `dma-buf` held and mapped by another program; a call the driver never
+/// answers, ended with `ENODEV` when it is killed; the node opened again,
+/// which waits for the next driver (the device is not claimed again
+/// before every mapping is taken back); then a touch of the other
+/// program's mapping and of this one's, which must end each with
+/// `SIGBUS`.
+fn bar(minor: u32) noreturn {
+    const fd = openNode(minor);
+    expect(!lib.isError(fd), 230);
+    const b = barBuffer(fd);
+    const h = startHolder(minor, b.dmabuf, b.id);
+    expect(isErr(lib.syscall(Sys.ioctl, fd, drv.HOLD, 0), ENODEV), 231);
+    const again = openNode(minor);
+    expect(!lib.isError(again), 232);
+    holderTouches(h, 235);
+    // Its handle maps it no more, nor its `dma-buf`.
+    expect(isErr(mapShared(fd, 4096, b.offset), ENODEV), 233);
+    expect(isErr(mapShared(b.dmabuf, 4096, 0), ENODEV), 236);
+    touchGone(b.at, 234);
+}
+
+/// `barfree <minor>`: a buffer in the device's BAR, mapped and exported;
+/// its handle closed and its mapping gone, the `dma-buf` alone holds it
+/// (the driver is not told it is gone), and taken back in as a new
+/// handle on it; mapped as the `dma-buf` here and by another program;
+/// then freed by the driver (asked with `BAR_FREE`): a touch of the
+/// other program's mapping and then of this one's must end each with
+/// `SIGBUS`.
+fn barFree(minor: u32) noreturn {
+    const fd = openNode(minor);
+    expect(!lib.isError(fd), 240);
+    const b = barBuffer(fd);
+    var s0: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s0) == 0, 245);
+    var gc: uapi.GemClose = .{ .handle = b.handle };
+    expect(ioctl(fd, R.GEM_CLOSE, &gc) == 0, 246);
+    expect(lib.munmap(b.at, 4096) == 0, 247);
+    var s1: drv.Stats = .{};
+    expect(ioctl(fd, drv.STATS, &s1) == 0 and s1.gone == s0.gone, 248);
+    var ph: uapi.PrimeHandle = .{ .fd = @intCast(b.dmabuf) };
+    expect(ioctl(fd, R.PRIME_FD_TO_HANDLE, &ph) == 0 and ph.handle != 0, 249);
+    var info: drv.GemInfo = .{ .handle = ph.handle };
+    expect(ioctl(fd, drv.GEM_INFO, &info) == 0 and info.id == b.id, 280);
+    const at = mapShared(b.dmabuf, 4096, 0);
+    expect(!lib.isError(at) and answers(at, 0x2468_ace0), 281);
+    const h = startHolder(minor, b.dmabuf, b.id);
+    var id = b.id;
+    expect(ioctl(fd, drv.BAR_FREE, &id) == 0, 241);
+    holderTouches(h, 282);
+    // Its handle stays the file's, and maps no more; nor its `dma-buf`.
+    info = .{ .handle = ph.handle };
+    expect(isErr(ioctl(fd, drv.GEM_INFO, &info), ENOENT), 242);
+    expect(isErr(mapShared(b.dmabuf, 4096, 0), ENODEV), 244);
+    touchGone(at, 243);
 }

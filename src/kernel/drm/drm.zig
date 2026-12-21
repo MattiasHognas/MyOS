@@ -138,6 +138,7 @@ const pmm = @import("../pmm.zig");
 const uevent = @import("../uevent.zig");
 const sync_file = @import("../sync_file.zig");
 pub const gpu_account = @import("gpu_account.zig");
+pub const bar_mem = @import("bar_mem.zig");
 const vfs = @import("../vfs.zig");
 const pcnode = @import("../pcnode.zig");
 const served = @import("served.zig");
@@ -188,7 +189,8 @@ pub const Gem = struct {
     /// `VIRTGPU_WAIT` waits for (Linux's reservation of the buffer).
     fence: ?*sync_file.Fence = null,
     /// The process it is charged to (`gpu_account.zig`), by its size:
-    /// the one that made it. Null for one made around a `dma-buf`.
+    /// the one that made it, or that a driver process first gave it to
+    /// (`served.zig`). Null for one made around a `dma-buf`.
     account: ?*gpu_account.Account = null,
     /// A buffer a driver that is a process made (`served.zig`): the DRM
     /// node it is of, the driver's id for it and the attach it was made
@@ -196,6 +198,10 @@ pub const Gem = struct {
     node: ?*pcnode.Node = null,
     driver_id: u64 = 0,
     generation: u32 = 0,
+    /// Such a buffer in the device's own memory, held as a user: what
+    /// `mmap` maps and a `dma-buf` of it is (`mem` only stands for it),
+    /// until the driver takes it back.
+    bar: ?*bar_mem.BarMem = null,
 };
 
 const Handle = struct { id: u32, gem: *Gem };
@@ -1137,7 +1143,7 @@ pub fn addHandle(f: *File, g: *Gem) error{OutOfMemory}!u32 {
 }
 
 /// `GEM_CLOSE`, `DESTROY_DUMB`: the handle goes (`EINVAL` for none).
-fn deleteHandle(f: *File, handle: u32) ?E {
+pub fn deleteHandle(f: *File, handle: u32) ?E {
     for (f.handles.items, 0..) |h, i| {
         if (h.id != handle) continue;
         _ = f.handles.orderedRemove(i);
@@ -1233,7 +1239,7 @@ pub fn visibleLimit(v: *const Virgl) u64 {
 /// Buffer `g`, being made, charged to the caller by its size. `ENOMEM`
 /// past the caller's limit (as Linux's GEM gives for memory it cannot
 /// have), with nothing charged.
-fn chargeGem(g: *Gem) ?E {
+pub fn chargeGem(g: *Gem) ?E {
     g.account = accounts.charge(heap.allocator, callerPid(), .memory, g.size, memoryLimit()) catch return .NOMEM;
     return null;
 }
@@ -1249,13 +1255,15 @@ pub fn accountsLive() usize {
 pub fn putGem(g: *Gem) void {
     g.refs -= 1;
     if (g.refs != 0) return;
-    // A driver's buffer: the driver told the last handle is gone.
-    if (g.node) |n| pcnode.bufferGone(n, g.generation, g.driver_id);
+    // A driver's buffer: the driver told the last handle is gone (one in
+    // its BAR when its `dma-buf`s and mappings are gone too: `drop`).
+    if (g.node) |n| if (g.bar == null) pcnode.bufferGone(n, g.generation, g.driver_id);
     if (std.mem.indexOfScalar(*Gem, gems.items, g)) |at| _ = gems.orderedRemove(at);
     if (g.account) |a| gpu_account.uncharge(a, .memory, g.size);
     g.account = null;
     if (g.fence) |fence| sync_file.release(fence);
     dropResource(g);
+    if (g.bar) |m| bar_mem.drop(m);
     memfd.release(g.mem);
     heap.allocator.destroy(g);
 }
@@ -1405,21 +1413,22 @@ fn err(e: E) u64 {
 /// one. Never called under `lock`: a descriptor's last reference may go
 /// with the call, and with it a file of this device.
 pub const Descriptors = struct {
-    /// The memory of the `dma-buf` descriptor `fd` is, held for the
-    /// caller; `EBADF` for no descriptor, `EINVAL` for one that is no
-    /// `dma-buf` (Linux's `dma_buf_get`).
+    /// The memory of the `dma-buf` descriptor `fd` is, or the buffer in
+    /// a device's memory it is of, held for the caller; `EBADF` for no
+    /// descriptor, `EINVAL` for one that is no `dma-buf` (Linux's
+    /// `dma_buf_get`).
     dmabuf: *const fn (fd: i32) Dmabuf,
-    /// A new descriptor on `mem`, whose hold it takes: open for writing
-    /// too if `writable`, closed by `execve` if `cloexec`. Its number, or
-    /// the error (the hold given back then).
-    install: *const fn (mem: *memfd.Object, writable: bool, cloexec: bool) Installed,
+    /// A new descriptor on `node` (a `dma-buf`'s), whose hold it takes:
+    /// open for writing too if `writable`, closed by `execve` if
+    /// `cloexec`. Its number, or the error (the hold given back then).
+    install: *const fn (node: vfs.Node, writable: bool, cloexec: bool) Installed,
     /// The sync files' calls on the caller's descriptors: the fences of
     /// one, and a new descriptor of one.
     sync: sync_file.Descriptors,
     /// The sync objects' calls on them.
     syncobj: syncobj.Descriptors,
 
-    pub const Dmabuf = union(enum) { mem: *memfd.Object, err: E };
+    pub const Dmabuf = union(enum) { mem: *memfd.Object, bar: *bar_mem.BarMem, err: E };
     pub const Installed = union(enum) { fd: i32, err: E };
 };
 
@@ -1476,6 +1485,7 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
         looked_up = .ACCES;
     } else if (nr == uapi.nrOf(uapi.IOCTL.PRIME_FD_TO_HANDLE)) switch (fds.dmabuf(as(uapi.PrimeHandle, k.ptr).fd)) {
         .mem => |m| prime.in = m,
+        .bar => |m| prime.in_bar = m,
         .err => |e| looked_up = e,
     } else if (nr == uapi.nrOf(uapi.VIRTGPU.EXECBUFFER) and backend == .virtio) {
         const x = as(uapi.VirtgpuExecbuffer, k.ptr);
@@ -1491,10 +1501,10 @@ pub fn ioctl(f: *File, request_arg: u64, arg: u64, fds: Descriptors) u64 {
             result = err(e);
         } else if (call(f, nr, k.ptr, &prime)) |e| result = err(e);
     } else result = err(looked_up.?);
-    if (result == 0) if (prime.out) |m| {
+    if (result == 0) if (prime.out) |node| {
         const v = as(uapi.PrimeHandle, k.ptr);
         prime.out = null;
-        switch (fds.install(m, v.flags & uapi.PRIME_FLAG.RDWR != 0, v.flags & uapi.PRIME_FLAG.CLOEXEC != 0)) {
+        switch (fds.install(node, v.flags & uapi.PRIME_FLAG.RDWR != 0, v.flags & uapi.PRIME_FLAG.CLOEXEC != 0)) {
             .fd => |fd| v.fd = fd,
             .err => |x| result = err(x),
         }
@@ -1526,12 +1536,15 @@ fn hasSyncobjs(f: *const File) bool {
 }
 
 /// What a call takes in and gives out across the lock, each held: the
-/// memory of a PRIME call (`PRIME_FD_TO_HANDLE` in, `PRIME_HANDLE_TO_FD`
-/// out), the fence `EXECBUFFER` gives out (`FENCE_FD_OUT`), and the fence
-/// of a buffer `VIRTGPU_WAIT` waits for (without waiting: `nowait`).
+/// `dma-buf` of a PRIME call (`PRIME_FD_TO_HANDLE` in, as memory or a
+/// buffer in a device's memory; `PRIME_HANDLE_TO_FD` out, as the node its
+/// descriptor is made on), the fence `EXECBUFFER` gives out
+/// (`FENCE_FD_OUT`), and the fence of a buffer `VIRTGPU_WAIT` waits for
+/// (without waiting: `nowait`).
 const Prime = struct {
     in: ?*memfd.Object = null,
-    out: ?*memfd.Object = null,
+    in_bar: ?*bar_mem.BarMem = null,
+    out: ?vfs.Node = null,
     fence_out: ?*sync_file.Fence = null,
     /// The fence `EXECBUFFER` puts in the sync objects it names.
     fence_post: ?*sync_file.Fence = null,
@@ -1540,7 +1553,8 @@ const Prime = struct {
 
     fn release(p: *Prime) void {
         if (p.in) |m| memfd.release(m);
-        if (p.out) |m| memfd.release(m);
+        if (p.in_bar) |m| bar_mem.put(m);
+        if (p.out) |*n| vfs.release(n);
         if (p.fence_out) |x| sync_file.release(x);
         if (p.fence_post) |x| sync_file.release(x);
         if (p.wait) |x| sync_file.release(x);
@@ -1764,7 +1778,7 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
         },
         n(R.GEM_CLOSE) => deleteHandle(f, as(uapi.GemClose, k).handle),
         n(R.PRIME_HANDLE_TO_FD) => primeExport(f, as(uapi.PrimeHandle, k), prime),
-        n(R.PRIME_FD_TO_HANDLE) => primeImport(f, as(uapi.PrimeHandle, k), prime.in.?),
+        n(R.PRIME_FD_TO_HANDLE) => if (prime.in_bar) |m| primeImportBar(f, as(uapi.PrimeHandle, k), m) else primeImport(f, as(uapi.PrimeHandle, k), prime.in.?),
         // No vertical blank to wait for (`simpledrm` has none).
         n(R.WAIT_VBLANK) => .OPNOTSUPP,
         n(R.MODE_GETRESOURCES) => resources(f, as(uapi.CardRes, k)),
@@ -1886,15 +1900,62 @@ fn call(f: *File, nr: u8, k: [*]u8, prime: *Prime) ?E {
 /// `PRIME_HANDLE_TO_FD` (`drm_prime_handle_to_fd_ioctl`): the buffer of
 /// the handle as a `dma-buf`, which is its memory: mapped, it is the
 /// buffer's pages, and taken back by `PRIME_FD_TO_HANDLE` it is the same
-/// buffer. The memory, held, is left in `prime.out` for the descriptor
-/// `ioctl` makes after the lock. `EINVAL` for a flag besides
-/// `DRM_CLOEXEC` and `DRM_RDWR`, `ENOENT` for no such handle.
+/// buffer. One in a device's own memory is a file of its own that maps
+/// the device's pages and holds the buffer (`bar_mem.dmabufNode`). The
+/// node, held, is left in `prime.out` for the descriptor `ioctl` makes
+/// after the lock. `EINVAL` for a flag besides `DRM_CLOEXEC` and
+/// `DRM_RDWR`, `ENOENT` for no such handle.
 fn primeExport(f: *File, v: *uapi.PrimeHandle, prime: *Prime) ?E {
     if (v.flags & ~(uapi.PRIME_FLAG.CLOEXEC | uapi.PRIME_FLAG.RDWR) != 0) return .INVAL;
     const g = gemOf(f, v.handle) orelse return .NOENT;
+    if (g.bar) |m| {
+        prime.out = bar_mem.dmabufNode(m);
+        return null;
+    }
     memfd.markDmabuf(g.mem);
     memfd.retain(g.mem);
-    prime.out = g.mem;
+    prime.out = memfd.node(g.mem);
+    return null;
+}
+
+/// `PRIME_FD_TO_HANDLE` of a `dma-buf` of a buffer in a device's own
+/// memory: a handle on it as `primeImport` gives one, on the node it is
+/// of alone. Another device would reach it only peer to peer, which
+/// nothing here lets it (no other device's DMA reaches a BAR), and the
+/// buffer cannot move to the machine's memory: `EINVAL`, as Linux's
+/// `amdgpu` answers an importer that cannot reach a buffer held in VRAM
+/// (`amdgpu_dma_buf_map`). A GEM object made now around it is the
+/// driver's buffer to the driver, not charged, as one taken in through
+/// a `dma-buf` is not.
+fn primeImportBar(f: *File, v: *uapi.PrimeHandle, m: *bar_mem.BarMem) ?E {
+    const pf = f.served orelse return .INVAL;
+    if (m.owner != pf.node) return .INVAL;
+    for (f.handles.items) |h| {
+        if (h.gem.mem != m.mem) continue;
+        v.handle = h.id;
+        return null;
+    }
+    const g = for (gems.items) |g| {
+        if (g.mem == m.mem) break g;
+    } else blk: {
+        const g = heap.allocator.create(Gem) catch return .NOMEM;
+        g.* = .{ .mem = m.mem, .size = m.size, .offset = next_offset, .refs = 0, .node = m.owner, .driver_id = m.id, .generation = m.generation, .bar = m };
+        gems.append(heap.allocator, g) catch {
+            heap.allocator.destroy(g);
+            return .NOMEM;
+        };
+        memfd.retain(m.mem);
+        bar_mem.hold(m);
+        next_offset += m.size;
+        break :blk g;
+    };
+    v.handle = addHandle(f, g) catch {
+        if (g.refs == 0) {
+            g.refs = 1;
+            putGem(g);
+        }
+        return .NOMEM;
+    };
     return null;
 }
 
@@ -2973,7 +3034,7 @@ pub fn versionOf(f: *File) u64 {
 /// buffer.
 pub fn mmap(p: *@import("../process.zig").Process, f: *File, hint: u64, length: u64, prot: u64, flags: u64, offset: u64, writable: bool) u64 {
     if (flags & abi.MAP.SHARED == 0) return err(.INVAL);
-    const mem, const host, const at = blk: {
+    const mem, const host, const bar, const at = blk: {
         lock.lock();
         defer lock.unlock();
         const g = for (gems.items) |g| {
@@ -2986,15 +3047,25 @@ pub fn mmap(p: *@import("../process.zig").Process, f: *File, hint: u64, length: 
         if (!mine) return err(.ACCES);
         if (g.host) |m| {
             m.retain();
-            break :blk .{ null, m, offset - g.offset };
+            break :blk .{ null, m, null, offset - g.offset };
+        }
+        if (g.bar) |m| {
+            bar_mem.retain(m);
+            break :blk .{ null, null, m, offset - g.offset };
         }
         // A blob of the host's alone that is not shown in the
         // host-visible region has no memory here to map (Linux's
         // `virtio_gpu_vram_mmap`).
         if (g.blob_mem == uapi.VIRTGPU_BLOB_MEM.HOST3D) return err(.INVAL);
         memfd.retain(g.mem);
-        break :blk .{ g.mem, null, offset - g.offset };
+        break :blk .{ g.mem, null, null, offset - g.offset };
     };
+    if (bar) |m| {
+        // A driver's buffer in its device's BAR: its pages faulted from
+        // there, until the driver takes them back.
+        defer bar_mem.put(m);
+        return bar_mem.map(p, m, hint, length, prot, flags, at, writable);
+    }
     if (host) |m| {
         // The host's memory in the device's region, as a device's: its
         // pages never the process's, of the memory type the host asked

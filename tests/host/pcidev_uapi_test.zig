@@ -313,13 +313,15 @@ test "a DRM node's attach: the name as a node's, the description and date printa
 }
 
 test "a DRM node's buffer: a size within the window, an id not 0 and below the release bit" {
-    try expect(uapi.drmBufferValid(1, 1));
-    try expect(uapi.drmBufferValid(uapi.DRM_WINDOW_SIZE, uapi.NODE_RELEASE_BUFFER - 1));
-    try expect(!uapi.drmBufferValid(0, 1));
-    try expect(!uapi.drmBufferValid(uapi.DRM_WINDOW_SIZE + 1, 1));
-    try expect(!uapi.drmBufferValid(4096, 0));
-    try expect(!uapi.drmBufferValid(4096, uapi.NODE_RELEASE_BUFFER));
-    try expect(!uapi.drmBufferValid(std.math.maxInt(u64), 1));
+    const w = uapi.DRM_WINDOW_SIZE;
+    try expect(uapi.drmBufferValid(1, 1, w));
+    try expect(uapi.drmBufferValid(w, uapi.NODE_RELEASE_BUFFER - 1, w));
+    try expect(!uapi.drmBufferValid(0, 1, w));
+    try expect(!uapi.drmBufferValid(w + 1, 1, w));
+    try expect(uapi.drmBufferValid(w + 1, 1, 8 << 30));
+    try expect(!uapi.drmBufferValid(4096, 0, w));
+    try expect(!uapi.drmBufferValid(4096, uapi.NODE_RELEASE_BUFFER, w));
+    try expect(!uapi.drmBufferValid(std.math.maxInt(u64), 1, w));
     // The window is above DMA_ALLOC's addresses and below a 28-bit
     // device's reach, on a 2 MiB boundary; the offsets are no other's.
     try expect(uapi.DRM_WINDOW_BASE >= uapi.DMA_BASE + uapi.DMA_MAX + uapi.DMA_PAGES * 4096);
@@ -427,20 +429,21 @@ test "pcidev_uapi: a radio's attach, ring counters and scan are checked before u
 
 test "every call of the device's has a number of its own, every region an offset of its own" {
     const numbers = [_]u32{
-        uapi.INFO,        uapi.DMA_ALLOC,    uapi.IRQ_ENABLE,     uapi.BUS_MASTER,
-        uapi.CONFIG_READ, uapi.FAULTS,       uapi.PORT,           uapi.NET_ATTACH,
-        uapi.NET_KICK,    uapi.NET_LINK,     uapi.INPUT_ATTACH,   uapi.INPUT_KICK,
-        uapi.INPUT_READY, uapi.BLOCK_ATTACH, uapi.BLOCK_KICK,     uapi.BLOCK_READY,
-        uapi.GPU_ATTACH,  uapi.GPU_KICK,     uapi.GPU_OUTPUTS,    uapi.NODE_ATTACH,
-        uapi.NODE_KICK,   uapi.DRM_ATTACH,   uapi.DRM_BUFFER_NEW, uapi.DRM_BUFFER_FREE,
-        uapi.DRM_EVENT,   uapi.WIFI_ATTACH,  uapi.WIFI_KICK,      uapi.DRM_FENCE_SIGNAL,
+        uapi.INFO,           uapi.DMA_ALLOC,    uapi.IRQ_ENABLE,     uapi.BUS_MASTER,
+        uapi.CONFIG_READ,    uapi.FAULTS,       uapi.PORT,           uapi.NET_ATTACH,
+        uapi.NET_KICK,       uapi.NET_LINK,     uapi.INPUT_ATTACH,   uapi.INPUT_KICK,
+        uapi.INPUT_READY,    uapi.BLOCK_ATTACH, uapi.BLOCK_KICK,     uapi.BLOCK_READY,
+        uapi.GPU_ATTACH,     uapi.GPU_KICK,     uapi.GPU_OUTPUTS,    uapi.NODE_ATTACH,
+        uapi.NODE_KICK,      uapi.DRM_ATTACH,   uapi.DRM_BUFFER_NEW, uapi.DRM_BUFFER_FREE,
+        uapi.DRM_EVENT,      uapi.WIFI_ATTACH,  uapi.WIFI_KICK,      uapi.DRM_FENCE_SIGNAL,
+        uapi.DRM_BUFFER_BAR,
     };
     for (numbers, 0..) |a, i| for (numbers[i + 1 ..]) |b| try expect(a & 0xFF != b & 0xFF);
     // Each region below the next one's offset, as mmap tests them highest
     // first: a buffer's bus address within its region, the radio's rings
     // the highest.
     try expect(uapi.NODE_OFFSET + uapi.NODE_SIZE <= uapi.DRM_BUFFER_OFFSET);
-    try expect(uapi.DRM_BUFFER_OFFSET + uapi.DRM_WINDOW_BASE + uapi.DRM_WINDOW_SIZE <= uapi.WIFI_OFFSET);
+    try expect(uapi.DRM_BUFFER_OFFSET + uapi.DRM_BUS_END <= uapi.WIFI_OFFSET);
     try expect(uapi.WIFI_SIZE < @as(u64, 1) << uapi.REGION_SHIFT);
 }
 
@@ -489,4 +492,63 @@ test "pcidev_uapi: the station's network a radio is told is checked before use" 
     l.bssid[0] = 2;
     l.assoc = 2;
     try expect(!l.valid());
+}
+
+test "a DRM node's window: 16 MiB below a 32-bit reach, else half of the memory as far as the device and the IOMMU reach" {
+    const GiB: u64 = 1 << 30;
+    // Too small a reach, or none that is one.
+    try expect(uapi.drmWindow(uapi.DRM_DMA_BITS_MIN - 1, 16 * GiB) == null);
+    try expect(uapi.drmWindow(65, 16 * GiB) == null);
+    // A test device's 28 bits, and the smallest reach: the small window,
+    // within it.
+    inline for (.{ uapi.DRM_DMA_BITS_MIN, 28, 31 }) |bits| {
+        const w = uapi.drmWindow(bits, 16 * GiB).?;
+        try expectEqual(uapi.DRM_WINDOW_BASE, w.base);
+        try expectEqual(uapi.DRM_WINDOW_SIZE, w.size);
+        try expect(w.base + w.size <= @as(u64, 1) << bits);
+    }
+    // 32 bits: half of 16 GiB does not fit below 4 GiB, so up to it.
+    var w = uapi.drmWindow(32, 16 * GiB).?;
+    try expectEqual(4 * GiB - uapi.DRM_WINDOW_BASE, w.size);
+    // A real GPU's 40 or 47 bits: half of the memory, as Linux's TTM
+    // lets a GPU's buffers take, never more.
+    inline for (.{ 40, 47, 64 }) |bits| {
+        w = uapi.drmWindow(bits, 16 * GiB).?;
+        try expectEqual(8 * GiB, w.size);
+        try expect(w.base + w.size <= uapi.DRM_BUS_END);
+    }
+    // Memory larger than the IOMMU reaches: up to its end, in 2 MiB blocks.
+    w = uapi.drmWindow(48, 2048 * GiB).?;
+    try expect(w.base + w.size <= uapi.DRM_BUS_END);
+    try expectEqual(@as(u64, 0), w.size % (2 << 20));
+    try expect(w.size > uapi.DRM_BUS_END - uapi.DRM_WINDOW_BASE - (2 << 20));
+    // A machine with little memory still has the small window.
+    w = uapi.drmWindow(40, 16 << 20).?;
+    try expectEqual(uapi.DRM_WINDOW_SIZE, w.size);
+    // Every window's addresses map at offsets of the buffers' region.
+    try expect(uapi.DRM_BUFFER_OFFSET + uapi.DRM_BUS_END <= uapi.WIFI_OFFSET);
+}
+
+test "a DRM node's buffer in a BAR: whole pages inside a memory BAR, an id as any buffer's" {
+    const bar: u64 = 1 << 20;
+    try expect(uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = 4096 }, bar));
+    try expect(uapi.drmBarValid(&.{ .id = 1, .bar = 5, .at = bar - 4096, .size = 4096 }, bar));
+    try expect(uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = bar }, bar));
+    // A BAR smaller than a page: its page.
+    try expect(uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = 4096 }, 256));
+    // No such BAR, none of memory (size 0), past its end, across it.
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 6, .at = 0, .size = 4096 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = 4096 }, 0));
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = bar, .size = 4096 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = bar - 4096, .size = 8192 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 4096, .size = std.math.maxInt(u64) - 4095 }, bar));
+    // Not whole pages, empty, padding, an id that is none.
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 100, .size = 4096 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = 100 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = 0 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = 1, .bar = 0, .pad = 1, .at = 0, .size = 4096 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = 0, .bar = 0, .at = 0, .size = 4096 }, bar));
+    try expect(!uapi.drmBarValid(&.{ .id = uapi.NODE_RELEASE_BUFFER, .bar = 0, .at = 0, .size = 4096 }, bar));
+    // A BAR as large as the address space: no overflow.
+    try expect(uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = 4096 }, std.math.maxInt(u64)));
 }

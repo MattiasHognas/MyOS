@@ -509,9 +509,10 @@ noinline fn sharedFault(p: *Process, region: *const vm_regions.Region, page: u64
 }
 
 /// `faultLocked` for a page of a device's memory (a device's registers,
-/// `pcidev.zig`, uncached; a GPU's memory the host shows, `drm.zig`): of
-/// the memory type its node says (`vfs.Ops.device_page`), and marked as
-/// no page of the process's own, so that unmapping it frees nothing.
+/// `pcidev.zig`, uncached; a GPU's memory the host shows, `drm.zig`; a
+/// buffer in a GPU's BAR, `drm/bar_mem.zig`): of the memory type its
+/// node says (`vfs.Ops.device_page`), and marked as no page of the
+/// process's own, so that unmapping it frees nothing.
 /// Past its end: `PastEnd`.
 noinline fn deviceFault(p: *Process, region: *const vm_regions.Region, page: u64) FaultError!void {
     const node = nodeOf(region.backing);
@@ -787,6 +788,24 @@ pub fn zapFilePage(p: *Process, ctx: u64, offset: u64) void {
         const entry = vmm.leafEntry(p.root, va) orelse continue;
         if (entry & vmm.FILE_MAP == 0) continue;
         releasePages(p, va, va + PAGE);
+    }
+}
+
+/// The entries of `p` that map the device memory `ctx` (the regions of
+/// a device whose node has `ctx` and `ops`) taken out and flushed from
+/// every CPU: the regions stay, and a touch there faults again, which the
+/// memory may then refuse (Linux's `unmap_mapping_range` of a GPU's
+/// buffer). Unmaps of `p` still flushing are waited for first, so that
+/// once this returns no CPU reaches the memory through `p`. Nothing once
+/// `p`'s address space is gone. Without a lock held.
+pub fn zapDevice(p: *Process, ctx: u64, ops: *const vfs.Ops) void {
+    var held = p.mem.lock.acquire();
+    defer p.mem.lock.release(held);
+    waitRetired(p, 0, std.math.maxInt(u64), &held);
+    if (p.root == 0) return;
+    for (p.mem.regions.items()) |r| {
+        if (r.kind != .device or r.backing.file[1] != ctx or r.backing.file[2] != @intFromPtr(ops)) continue;
+        releasePages(p, r.start, r.end);
     }
 }
 

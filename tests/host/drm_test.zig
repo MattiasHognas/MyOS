@@ -1772,3 +1772,21 @@ test "sync files' ioctl numbers and structures are Linux's" {
     try expectEqual(@as(usize, 48), @offsetOf(uapi.SyncFileInfo, "sync_fence_info"));
     try expectEqual(@as(usize, 72), @offsetOf(uapi.SyncFenceInfo, "timestamp_ns"));
 }
+
+test "a dma-buf in a device's memory maps shared, inside it, by whole pages" {
+    const size: u64 = 3 * 4096;
+    try expectEqual(@as(?E, null), kms.dmabufMap(0, size, size, true));
+    try expectEqual(@as(?E, null), kms.dmabufMap(4096, 2 * 4096, size, true));
+    // A part of a page counts as the page, as `vma_pages` does.
+    try expectEqual(@as(?E, null), kms.dmabufMap(2 * 4096, 100, size, true));
+    try expectEqual(@as(?E, E.INVAL), kms.dmabufMap(2 * 4096, 4097, size, true));
+    // Past its end, or from past it.
+    try expectEqual(@as(?E, E.INVAL), kms.dmabufMap(0, size + 1, size, true));
+    try expectEqual(@as(?E, E.INVAL), kms.dmabufMap(size, 4096, size, true));
+    // A private mapping (one that would copy on write), or none at all.
+    try expectEqual(@as(?E, E.INVAL), kms.dmabufMap(0, 4096, size, false));
+    try expectEqual(@as(?E, E.INVAL), kms.dmabufMap(0, 0, size, true));
+    // No overflow at the top of the offsets.
+    try expectEqual(@as(?E, E.INVAL), kms.dmabufMap(std.math.maxInt(u64) & ~@as(u64, 4095), 4096, size, true));
+    try expectEqual(@as(?E, E.INVAL), kms.dmabufMap(4096, std.math.maxInt(u64), size, true));
+}

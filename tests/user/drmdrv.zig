@@ -10,9 +10,10 @@
 //!
 //! - `GEM_NEW` (a `GemNew`): a buffer of `size` bytes made
 //!   (`DRM_BUFFER_NEW`), filled by the device's DMA, each page with
-//!   `fill` and its offset in the page; given to the caller, its handle
-//!   and offset written into the argument by the kernel, the driver's id
-//!   for it by the driver.
+//!   `fill` and its offset in the page (left zeros for `NO_FILL`); given
+//!   to the caller, its handle and offset written into the argument by
+//!   the kernel (or the call `ENOMEM` past the caller's `limit gpu`), the
+//!   driver's id for it by the driver.
 //! - `GEM_INFO` (a `GemInfo`): the buffer of the caller's handle, named
 //!   for the driver by the kernel (`NODE_RETRY` with the handle): its id,
 //!   the offset the caller's file maps it at, and the sum of its bytes;
@@ -28,6 +29,15 @@
 //!   of the device's, the fence signalled (`DRM_FENCE_SIGNAL`), with `EIO`
 //!   for `SUBMIT_FAIL`, never for `SUBMIT_HANG`.
 //! - `STATS` (a `Stats`): what it was told and did.
+//! - `GEM_BAR` (a `GemBar`): a buffer of `size` bytes at `at` of the
+//!   device's BAR 0 (its registers: what a program writes there the
+//!   device answers, as a GPU's VRAM holds it), made
+//!   (`DRM_BUFFER_BAR`) and given as `GEM_NEW`'s.
+//! - `BAR_FREE` (a `u64`, the driver's id): the buffer freed
+//!   (`DRM_BUFFER_FREE`), every program's mapping of it taken back by the
+//!   kernel before it returns.
+//! - `GEM_PAIR` (a `GemPair`): two buffers made, left zeros, and given
+//!   in one answer; if the second cannot be given, neither is.
 //! - `HOLD`: taken and never answered.
 //! - any other: `ENOTTY`.
 //!
@@ -68,6 +78,11 @@ pub const GEM_INFO = ioc(3, 1, @sizeOf(GemInfo));
 pub const EVENT = ioc(1, 2, @sizeOf(Event));
 pub const STATS = ioc(2, 3, @sizeOf(Stats));
 pub const HOLD = ioc(0, 4, 0);
+pub const GemBar = extern struct { at: u64, size: u64, handle: u32 = 0, _pad: u32 = 0, offset: u64 = 0, id: u64 = 0 };
+pub const GEM_BAR = ioc(3, 6, @sizeOf(GemBar));
+pub const BAR_FREE = ioc(1, 7, 8);
+pub const GemPair = extern struct { size: [2]u64, handle: [2]u32 = .{ 0, 0 }, offset: [2]u64 = .{ 0, 0 } };
+pub const GEM_PAIR = ioc(3, 8, @sizeOf(GemPair));
 pub const SUBMIT = ioc(1, 5, @sizeOf(Submit));
 
 /// The event `EVENT` sends: a DRM event of the driver's own type.
@@ -75,7 +90,10 @@ pub const EVENT_TYPE: u32 = 0x8000_0001;
 pub const EventMsg = extern struct { type: u32, length: u32, value: u64 };
 
 /// The largest buffer `GEM_NEW` makes.
-pub const MAX_SIZE: u64 = 64 << 10;
+pub const MAX_SIZE: u64 = 4 << 20;
+/// A `GemNew.fill` for a buffer left as it is made, zeros, not filled by
+/// the device (a DMA of a page takes it a tenth of a second).
+pub const NO_FILL: u32 = 0xFFFF_FFFF;
 
 const ENOENT = 2;
 const EIO = 5;
@@ -191,7 +209,7 @@ fn takeReleases(h: *uapi.NodeHeader) void {
         stats.gone += 1;
         const id = entry & ~uapi.NODE_RELEASE_BUFFER;
         const b = find(id) orelse continue;
-        _ = lib.munmap(b.addr, b.size);
+        if (b.addr != 0) _ = lib.munmap(b.addr, b.size);
         if (ioctl(uapi.DRM_BUFFER_FREE, @intFromPtr(&id)) == 0) stats.freed += 1;
         b.* = .{};
     }
@@ -228,12 +246,13 @@ fn newBuffer(size: u64, fill: u32) union(enum) { b: *Buffer, err: u64 } {
     const m = lib.syscall6(Sys.mmap, 0, len, 3, 1, proc.descriptor(), nb.offset);
     if (lib.isError(m)) return .{ .err = EIO };
     free.* = .{ .id = nb.id, .iova = nb.iova, .addr = m, .size = len };
+    stats.buffers += 1;
+    if (fill == NO_FILL) return .{ .b = free };
     for (0..4096) |j| staging_mem[j] = @truncate(fill +% @as(u32, @intCast(j)));
     // Into the device's buffer, and from there into each page of it.
     dma(staging, EDU_BUFFER, 4096, false);
     var at: u64 = 0;
     while (at < len) : (at += 4096) dma(EDU_BUFFER, nb.iova + at, 4096, true);
-    stats.buffers += 1;
     return .{ .b = free };
 }
 
@@ -269,8 +288,11 @@ fn handle(tag: u32) void {
                 return answer(tag, uapi.NODE_RETRY, 0);
             }
             const b = find(q.ids[0]) orelse return answer(tag, uapi.NODE_DONE, errno(ENOENT));
+            // (One in the BAR it does not map: its sum 0.)
             var sum: u64 = 0;
-            for (@as([*]const u8, @ptrFromInt(b.addr))[0..b.size]) |byte| sum += byte;
+            if (b.addr != 0) {
+                for (@as([*]const u8, @ptrFromInt(b.addr))[0..b.size]) |byte| sum += byte;
+            }
             g.id = b.id;
             g.sum = sum;
             q.gives[0] = .{ .id = b.id, .offset_at = @offsetOf(GemInfo, "offset") };
@@ -293,6 +315,43 @@ fn handle(tag: u32) void {
             answer(tag, uapi.NODE_DONE, 0);
         },
         SUBMIT => submit(tag, q, std.mem.bytesAsValue(Submit, d[0..@sizeOf(Submit)]).*),
+        GEM_BAR => {
+            const g = std.mem.bytesAsValue(GemBar, d[0..@sizeOf(GemBar)]);
+            const free = for (&buffers) |*b| {
+                if (b.id == 0) break b;
+            } else return answer(tag, uapi.NODE_DONE, errno(ENOMEM));
+            var bb: uapi.DrmBarBuffer = .{ .id = next_id, .bar = 0, .at = g.at, .size = g.size };
+            const r = ioctl(uapi.DRM_BUFFER_BAR, @intFromPtr(&bb));
+            if (lib.isError(r)) return answer(tag, uapi.NODE_DONE, -@as(i64, @bitCast(0 -% r)));
+            next_id += 1;
+            free.* = .{ .id = bb.id, .size = g.size };
+            stats.buffers += 1;
+            g.id = bb.id;
+            q.gives[0] = .{ .id = bb.id, .handle_at = @offsetOf(GemBar, "handle"), .offset_at = @offsetOf(GemBar, "offset") };
+            q.n_gives = 1;
+            answer(tag, uapi.NODE_DONE, 0);
+        },
+        GEM_PAIR => {
+            const g = std.mem.bytesAsValue(GemPair, d[0..@sizeOf(GemPair)]);
+            for (0..2) |k| {
+                if (g.size[k] == 0 or g.size[k] > MAX_SIZE) return answer(tag, uapi.NODE_DONE, errno(EINVAL));
+                const b = switch (newBuffer(g.size[k], NO_FILL)) {
+                    .b => |b| b,
+                    .err => |e| return answer(tag, uapi.NODE_DONE, errno(e)),
+                };
+                q.gives[k] = .{ .id = b.id, .handle_at = @intCast(@offsetOf(GemPair, "handle") + 4 * k), .offset_at = @intCast(@offsetOf(GemPair, "offset") + 8 * k) };
+            }
+            q.n_gives = 2;
+            answer(tag, uapi.NODE_DONE, 0);
+        },
+        BAR_FREE => {
+            const id = std.mem.bytesAsValue(u64, d[0..8]).*;
+            const b = find(id) orelse return answer(tag, uapi.NODE_DONE, errno(ENOENT));
+            const r = ioctl(uapi.DRM_BUFFER_FREE, @intFromPtr(&id));
+            if (r == 0) stats.freed += 1;
+            b.* = .{};
+            answer(tag, uapi.NODE_DONE, if (r == 0) 0 else errno(EIO));
+        },
         HOLD => {}, // never answered
         else => answer(tag, uapi.NODE_DONE, errno(ENOTTY)),
     }
@@ -337,6 +396,7 @@ fn attachAs(name: []const u8) uapi.DrmAttach {
     @memcpy(a.name[0..name.len], name);
     @memcpy(a.desc[0..DESC.len], DESC);
     @memcpy(a.date[0..DATE.len], DATE);
+    a.dma_bits = 28; // the edu device's DMA reach
     return a;
 }
 
@@ -367,8 +427,13 @@ pub fn main() noreturn {
     bad = attachAs(NAME);
     bad.desc[0] = 0x07;
     check(isErr(ioctl(uapi.DRM_ATTACH, @intFromPtr(&bad)), EINVAL), 10);
+    // A DMA reach too small for a window: refused.
+    bad = attachAs(NAME);
+    bad.dma_bits = uapi.DRM_DMA_BITS_MIN - 1;
+    check(isErr(ioctl(uapi.DRM_ATTACH, @intFromPtr(&bad)), EINVAL), 16);
     var na = attachAs(NAME);
     check(ioctl(uapi.DRM_ATTACH, @intFromPtr(&na)) == 0, 11);
+    check(na.window == uapi.DRM_WINDOW_SIZE, 17);
     check(na.size == uapi.NODE_SIZE and na.offset == uapi.NODE_OFFSET, 12);
     check(na.node_minor >= uapi.DRM_MINOR_BASE and na.node_minor < uapi.DRM_MINOR_BASE + 8, 13);
     // One node to a driver.
@@ -394,6 +459,19 @@ pub fn main() noreturn {
     var gone_id: u64 = 1000;
     check(ioctl(uapi.DRM_BUFFER_FREE, @intFromPtr(&gone_id)) == 0, 26);
     check(isErr(ioctl(uapi.DRM_BUFFER_FREE, @intFromPtr(&gone_id)), ENOENT), 27);
+    // A buffer in its BAR: refused where it is no BAR's, past its end,
+    // not of whole pages, of an id it has; made and freed.
+    var bb: uapi.DrmBarBuffer = .{ .id = 1001, .bar = 1, .at = 0, .size = 4096 };
+    check(isErr(ioctl(uapi.DRM_BUFFER_BAR, @intFromPtr(&bb)), EINVAL), 33);
+    bb = .{ .id = 1001, .bar = 0, .at = 1 << 20, .size = 4096 };
+    check(isErr(ioctl(uapi.DRM_BUFFER_BAR, @intFromPtr(&bb)), EINVAL), 34);
+    bb = .{ .id = 1001, .bar = 0, .at = 0, .size = 100 };
+    check(isErr(ioctl(uapi.DRM_BUFFER_BAR, @intFromPtr(&bb)), EINVAL), 35);
+    bb = .{ .id = 1001, .bar = 0, .at = 0x80000, .size = 4096 };
+    check(ioctl(uapi.DRM_BUFFER_BAR, @intFromPtr(&bb)) == 0, 36);
+    check(isErr(ioctl(uapi.DRM_BUFFER_BAR, @intFromPtr(&bb)), EEXIST), 37);
+    gone_id = 1001;
+    check(ioctl(uapi.DRM_BUFFER_FREE, @intFromPtr(&gone_id)) == 0, 38);
     var de: uapi.DrmEvent = .{ .file = 1 };
     de.event[4] = 16; // a length, of type 0 (a vertical blank's)
     check(isErr(ioctl(uapi.DRM_EVENT, @intFromPtr(&de)), EINVAL), 28);

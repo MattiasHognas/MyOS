@@ -116,6 +116,10 @@ pub const Slot = struct {
     path_len: usize = 0,
     lock: SpinLock = .{ .rank = .condition },
     claim: ?*Claim = null,
+    /// Mappings of buffers in its BARs a driver that ended gave programs,
+    /// still being taken back (`drm/served.zig`): it is not claimed again
+    /// before, so they never reach the next driver's.
+    zaps: std.atomic.Value(u32) = .init(0),
     /// The vector each of its interrupts comes on (MSI, or an MSI-X
     /// entry), given the first time (0: none yet); kept for good, its
     /// handler finding the slot and the entry by it.
@@ -327,7 +331,7 @@ pub fn open(minor: u32) OpenError!*Claim {
     {
         const held = s.lock.acquire();
         defer s.lock.release(held);
-        if (s.claim != null) {
+        if (s.claim != null or s.zaps.load(.seq_cst) != 0) {
             heap.allocator.destroy(c);
             return error.Busy;
         }
@@ -594,7 +598,7 @@ noinline fn mapDma(p: *@import("process.zig").Process, c: *Claim, iova: u64, how
 
 /// Whether `[at, at + len)` of BAR `bar` touches a page of the device's
 /// MSI-X table or its pending bits.
-fn msixTableIn(d: pci.Device, bar: u8, at: u64, len: u64) bool {
+pub fn msixTableIn(d: pci.Device, bar: u8, at: u64, len: u64) bool {
     const cap = pci.findCap(d, 0x11, 0) orelse return false;
     const size: u64 = (@as(u64, pci.read16(d, cap + 2) & 0x7FF) + 1) * 16;
     inline for (.{ 4, 8 }) |where| {
@@ -654,6 +658,7 @@ pub fn ioctl(c: *Claim, request: u64, arg: u64) u64 {
         uapi.DRM_ATTACH => served.attach(c, arg),
         uapi.DRM_BUFFER_NEW => served.bufferNew(c, arg),
         uapi.DRM_BUFFER_FREE => served.bufferFree(c, arg),
+        uapi.DRM_BUFFER_BAR => served.bufferBar(c, arg),
         uapi.DRM_EVENT => served.event(c, arg),
         uapi.WIFI_ATTACH => pcradio.attach(c, arg),
         uapi.WIFI_KICK => pcradio.kick(c),

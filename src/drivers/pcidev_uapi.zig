@@ -1057,7 +1057,19 @@ pub fn nodeResult(result: i64) i64 {
 //   the kernel tells the driver in the ring of releases: an entry with
 //   `NODE_RELEASE_BUFFER` set and the buffer's id in the rest. The driver
 //   frees it with `DRM_BUFFER_FREE` (its bus addresses unmapped then).
-//   Its buffers not freed are freed when it ends.
+//   Its buffers not freed are freed when it ends. The window of bus
+//   addresses they are mapped in is as large as the device's DMA reach
+//   (`DrmAttach.dma_bits`) lets it be, up to half of the machine's
+//   memory (`drmWindow`).
+// - **Buffers in the device's own memory.** `DRM_BUFFER_BAR` makes one
+//   of pages of a memory BAR the driver names (a GPU's VRAM), given as
+//   the others. It is let go of when its last handle, `dma-buf` and
+//   mapping are gone, as Linux holds a GEM object; its `dma-buf` goes
+//   back in on this node alone. A program's mapping of it, through a
+//   handle or its `dma-buf`, reaches the BAR until the driver frees the
+//   buffer or ends: then the kernel takes every such mapping back
+//   (Linux's `drm_vma_node_unmap`), so a touch there is `SIGBUS`, and
+//   the device is not claimed again before.
 // - **Events.** `DRM_EVENT` puts a DRM event (`struct drm_event` and
 //   what follows it, `DRM_EVENT_MAX` bytes at most, of a type of the
 //   driver's own, from `DRM_EVENT_DRIVER` on) in an open file's queue,
@@ -1085,12 +1097,18 @@ pub const DRM_MINOR_BASE: u32 = 129;
 /// The `mmap` offset of a buffer of the driver's: this and its bus
 /// address.
 pub const DRM_BUFFER_OFFSET: u64 = 14 << REGION_SHIFT;
-/// The bus addresses buffers are mapped at: 16 MiB of them, above every
-/// one `DMA_ALLOC` gives out and below 32 MiB (a test device's DMA
-/// reaches 28 bits). They are the most memory a driver's buffers have
-/// at once.
+/// The bus addresses buffers are mapped at start here, above every one
+/// `DMA_ALLOC` gives out (`drmWindow`).
 pub const DRM_WINDOW_BASE: u64 = 16 << 20;
+/// The window of a device whose DMA reaches less than 32 bits: 16 MiB,
+/// below 32 MiB (QEMU's `edu` device reaches 28 bits).
 pub const DRM_WINDOW_SIZE: u64 = 16 << 20;
+/// The fewest bits of bus address a device's DMA may reach: the small
+/// window's end.
+pub const DRM_DMA_BITS_MIN: u32 = 25;
+/// The bus addresses the IOMMU's tables translate (three levels, 39
+/// bits): no window reaches past them.
+pub const DRM_BUS_END: u64 = 1 << 39;
 /// The most buffers a driver has at once.
 pub const DRM_BUFFERS: u32 = 1024;
 /// A release that is a buffer's, not a file's.
@@ -1116,7 +1134,28 @@ pub const DrmAttach = extern struct {
     node_minor: u32 = 0,
     size: u64 = 0,
     offset: u64 = 0,
+    /// In: the bits of bus address the device's DMA reaches (Linux's
+    /// `dma_set_mask`), `DRM_DMA_BITS_MIN` to 64. Out: the bytes of its
+    /// window (`drmWindow`), the most its buffers hold at once.
+    dma_bits: u32 = 0,
+    pad: u32 = 0,
+    window: u64 = 0,
 };
+
+/// The window of bus addresses a node's buffers are mapped in, for a
+/// device whose DMA reaches `dma_bits` bits on a machine of `ram` bytes:
+/// from `DRM_WINDOW_BASE`, 16 MiB for a reach below 32 bits; else half of
+/// the machine's memory (what Linux's TTM lets a GPU's buffers take of
+/// it), as far as the device and the IOMMU reach, in 2 MiB blocks. Null
+/// for a reach below `DRM_DMA_BITS_MIN` or above 64.
+pub fn drmWindow(dma_bits: u32, ram: u64) ?struct { base: u64, size: u64 } {
+    if (dma_bits < DRM_DMA_BITS_MIN or dma_bits > 64) return null;
+    if (dma_bits < 32) return .{ .base = DRM_WINDOW_BASE, .size = DRM_WINDOW_SIZE };
+    const reach: u64 = if (dma_bits >= 39) DRM_BUS_END else @as(u64, 1) << @intCast(dma_bits);
+    const block: u64 = 2 << 20;
+    const size = @min(ram / 2, reach - DRM_WINDOW_BASE) / block * block;
+    return .{ .base = DRM_WINDOW_BASE, .size = @max(size, DRM_WINDOW_SIZE) };
+}
 
 /// `DRM_BUFFER_NEW`: the size (rounded up to pages) and the driver's id
 /// (not 0, below `NODE_RELEASE_BUFFER`, none it has), in; its bus address
@@ -1126,6 +1165,19 @@ pub const DrmBuffer = extern struct {
     id: u64,
     iova: u64 = 0,
     offset: u64 = 0,
+};
+
+/// `DRM_BUFFER_BAR`: a buffer in the device's own memory, `size` bytes (a
+/// multiple of a page) at `at` (a page's start) of its memory BAR `bar`,
+/// named `id` as `DRM_BUFFER_NEW`'s are, in (`drmBarValid`). The kernel
+/// maps it into programs, write-combining as Linux maps a GPU's VRAM,
+/// and takes those mappings back when the driver frees it or ends.
+pub const DrmBarBuffer = extern struct {
+    id: u64,
+    bar: u32,
+    pad: u32 = 0,
+    at: u64,
+    size: u64,
 };
 
 /// `DRM_FENCE_SIGNAL`: the driver's fence `id` signalled, with error `err`
@@ -1148,6 +1200,7 @@ pub const DRM_BUFFER_NEW = ioc(R | W, 22, @sizeOf(DrmBuffer));
 pub const DRM_BUFFER_FREE = ioc(W, 23, 8);
 pub const DRM_EVENT = ioc(W, 24, @sizeOf(DrmEvent));
 pub const DRM_FENCE_SIGNAL = ioc(W, 27, @sizeOf(DrmFence));
+pub const DRM_BUFFER_BAR = ioc(W, 28, @sizeOf(DrmBarBuffer));
 
 /// The texts of a `DrmAttach`, if the kernel takes them: the name as a
 /// node's (`nodeName`), the description and the date printable ASCII,
@@ -1186,9 +1239,20 @@ pub fn nodeSignalValid(s: *const NodeSignal) bool {
     return s.fence != 0 and s.flags == 0;
 }
 
-/// Whether a buffer may be made of `size` bytes and named `id`.
-pub fn drmBufferValid(size: u64, id: u64) bool {
-    return size != 0 and size <= DRM_WINDOW_SIZE and id != 0 and id < NODE_RELEASE_BUFFER;
+/// Whether a buffer may be made of `size` bytes and named `id`, in a
+/// window of `window` bytes.
+pub fn drmBufferValid(size: u64, id: u64, window: u64) bool {
+    return size != 0 and size <= window and id != 0 and id < NODE_RELEASE_BUFFER;
+}
+
+/// Whether a buffer in a BAR may be as `b` says, of a BAR of `bar_size`
+/// bytes (0: none, or one of I/O ports): an id as `drmBufferValid`'s, no
+/// padding, whole pages wholly inside the BAR.
+pub fn drmBarValid(b: *const DrmBarBuffer, bar_size: u64) bool {
+    if (b.id == 0 or b.id >= NODE_RELEASE_BUFFER or b.pad != 0 or b.bar >= 6) return false;
+    if (b.size == 0 or b.size % 4096 != 0 or b.at % 4096 != 0) return false;
+    const span = (bar_size +| 4095) / 4096 * 4096;
+    return b.at < span and b.size <= span - b.at;
 }
 
 /// The length of the event in `e`, as its header says, if the kernel

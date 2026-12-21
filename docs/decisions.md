@@ -2195,22 +2195,77 @@ asks for a DRM node (`DRM_ATTACH`), not a plain one.
   driver's range (`DRM_COMMAND_BASE` on) is forwarded.
 - **Buffers are the kernel's memory.** The driver asks for one
   (`DRM_BUFFER_NEW`): the kernel allocates it whole, maps it in the
-  device's IOMMU domain at a bus address of a window of its own (16 MiB
-  from 16 MiB, below a 28-bit device's reach), and maps it for the
-  driver too. The driver names it by an id of its own; it never sees a
+  device's IOMMU domain at a bus address of a window of its own, and
+  maps it for the driver too. The window is from 16 MiB, as large as
+  the device's DMA reach lets it be (the attach says how many bits,
+  as Linux's `dma_set_mask`): 16 MiB below 32 bits (QEMU's `edu`
+  device reaches 28), else half of the machine's memory, what Linux's
+  TTM lets a GPU's buffers take of it, below the 39 bits the IOMMU's
+  tables translate. A buffer may be as large as the window, which is
+  what all of the driver's buffers hold at once. The driver names it by an id of its own; it never sees a
   caller's handle unnamed nor a caller's memory. An answer gives a
   buffer to the caller: the kernel writes the caller's handle and the
   offset its file maps it at into the argument, where the answer says
   (checked to be inside an argument given back). A request with
   handles in it is answered `NODE_RETRY` naming them, and asked again
-  with the driver's ids for them (0 for none of its own).
+  with the driver's ids for them (0 for none of its own). An answer
+  one of whose buffers cannot be given (past the caller's limit) gives
+  none: the handles its earlier gives made are taken back.
 - **Who holds what.** A GEM object holds the memory, not the driver's
   buffer: the last handle gone, the driver is told in the ring of
   releases (`NODE_RELEASE_BUFFER` and the id) and frees it, unmapping
   it from the domain; a driver that ends has its buffers freed. Mappings
   and `dma-buf`s keep the memory either way, so what a program holds
   stays valid after its driver ends, while every request of a file of
-  that driver is `ENODEV`, as on a GPU unplugged in Linux.
+  that driver is `ENODEV`, as on a GPU unplugged in Linux. A buffer in
+  the device's own memory is held otherwise (below).
+- **A buffer is charged to the program it is made for**: the caller
+  whose request the driver first answers with it, against its
+  profile's `limit gpu` as a buffer of virtio-gpu's is
+  ([below](#the-gpus-memory-charged-to-its-maker-and-a-hung-context-reset-alone)).
+  Past it the call is `ENOMEM` and the driver is told in the ring of
+  releases that the buffer is gone, as at its last handle, so it frees
+  it. Given again (named back, or to another file) it is not charged
+  again, as a buffer taken in through a `dma-buf` is not.
+- **A buffer may be in the device's own memory**, a range of whole
+  pages of one of its memory BARs the driver names
+  (`DRM_BUFFER_BAR`): a GPU's VRAM, where NVK places most buffers on a
+  discrete card. It is given and let go of as the others, and charged
+  as they are. A program maps it as a device's memory, write-combining
+  as Linux maps VRAM, each page faulted in from the BAR; the mapping is
+  never copied by `fork`. A BAR's pages of the MSI-X table stay the
+  kernel's.
+- **A buffer in a BAR leaves as a `dma-buf`** (`PRIME_HANDLE_TO_FD`),
+  a file of its own: it seeks to the buffer's size, and its `mmap`
+  (shared and inside it, else `EINVAL`, as Linux's `dma_buf_mmap` and
+  TTM check) maps the BAR's pages as the GEM object's mapping does, so
+  it is taken back with them. It comes back in
+  (`PRIME_FD_TO_HANDLE`) as the same buffer, on its own node alone. On
+  Linux a GPU's driver moves such a buffer to system memory to share
+  it with another device, or lets the other reach the BAR peer to
+  peer; here the BAR's pages are the driver's and cannot move, and no
+  other device's DMA window ever maps a BAR, so another device's file
+  is refused (`EINVAL`, as `amdgpu` answers an importer that cannot
+  reach a buffer held in VRAM). No device but its own reaches the BAR,
+  so taking the CPU's mappings back takes back every access to it.
+- **A buffer in a BAR is held as Linux holds a GEM object**: by its
+  GEM objects (each by its handles), its `dma-buf`s and its mappings.
+  The driver is told it is gone when the last of them goes, not at its
+  last handle, so a `dma-buf` a program passes on (a client's buffer
+  on its way to the compositor) keeps it. Once the driver has freed it
+  or ended, nothing tells it again.
+- **Its mappings are taken back** when the driver frees the buffer or
+  ends, as Linux's `drm_vma_node_unmap`: the buffer is marked at once,
+  so no fault maps a page of it and no new mapping is made (`ENODEV`),
+  then every page-table entry of it in every process that mapped it,
+  through a handle or a `dma-buf`,
+  (listed by ID) is taken out and flushed. A touch after is `SIGBUS`.
+  A free returns once that is done, so the driver may give the pages
+  to another buffer (a move) at once. At the driver's end it is done
+  on a thread of the kernel's (the end may come where no lock may be
+  taken, under an address-space lock), and the device is not claimed
+  again until it is done: the BAR is the next driver's only when no
+  program reaches it.
 - **Events** the driver sends (`DRM_EVENT`, of its own types, from
   `0x80000000` on, as Linux's driver-private events) go into the open
   file's queue of DRM events, read and polled as any.
@@ -2247,9 +2302,7 @@ waits in its `EXECBUFFER`, rather than the driver queuing the submit
 behind them as a driver with Linux's scheduler (`drm_sched`) does: a
 wait in the kernel needs no new interface. Not done yet
 ([todo](todo.md)): a submit queued behind its fences, returning at
-once; buffers in the device's own memory (a BAR), whose mappings must
-be taken back when the driver ends; a `dma-buf` of another device's made
-known to the driver; a larger window for a real GPU.
+once; a `dma-buf` of another device's made known to the driver.
 
 ### One versioned interface is the only way a driver reaches the kernel
 
@@ -3194,7 +3247,8 @@ is for drivers with memory of their own), and its fences wait for ever.
 
 - **Every buffer is charged to the process that made it**, by its
   size: dumb buffers, 3D resources, and blobs of the guest's memory or
-  the host's alike. The charge lasts as long as the buffer, also when
+  the host's alike, and a buffer a driver process makes, to the
+  program it is first given to. The charge lasts as long as the buffer, also when
   the buffer lives on in another process through a `dma-buf` after its
   maker has ended (a compositor holding a client's frame); a buffer
   taken in through a `dma-buf` is not charged again. Accounts go by
