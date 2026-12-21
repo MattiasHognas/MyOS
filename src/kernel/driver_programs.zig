@@ -73,7 +73,11 @@ const log = std.log.scoped(.drivers);
 const Kind = enum { net, input, disk, display, radio };
 
 /// The driver programs there are, by name.
-const Program = struct { name: []const u8, kind: Kind };
+/// `memlock`: the `RLIMIT_MEMLOCK` it is started with, for one that pins
+/// more memory for DMA than the default 8 MiB (raised as whoever starts
+/// a user-space driver on Linux raises it, to what the driver derives it
+/// needs); null for the default.
+const Program = struct { name: []const u8, kind: Kind, memlock: ?u64 = null };
 const programs = [_]Program{
     .{ .name = "e1000e", .kind = .net },
     .{ .name = "virtio_net", .kind = .net },
@@ -102,6 +106,8 @@ pub const Running = struct {
     disk: ?*pcblock.Disk = null,
     /// The display it drives, for a display's driver (`pcgpu.zig`).
     gpu: ?*pcgpu.Gpu = null,
+    /// Its `RLIMIT_MEMLOCK` (`Program.memlock`).
+    memlock: ?u64 = null,
     /// The process now (0 while none runs), and how many times one has
     /// been started.
     pid: std.atomic.Value(u64) = .init(0),
@@ -216,7 +222,7 @@ pub fn find(tar: []const u8) void {
             }
             if (!matches(&desc, s.dev) or n_running == MAX_RUNNING) continue;
             const r = &running[n_running];
-            r.* = .{ .name = name, .image = image, .slot = s, .card = null };
+            r.* = .{ .name = name, .image = image, .slot = s, .card = null, .memlock = program.memlock };
             if (!makeDevice(program, s, r, &cards, &nvme_disks)) continue;
             n_running += 1;
         }
@@ -281,7 +287,7 @@ fn watch() void {
     @memcpy(path_buf[0..node_path.len], node_path);
     var pause_ms: u64 = RESTART_MIN_MS;
     while (true) {
-        const p = process.spawn(r.name, r.image, .{ .argv = &.{ r.name, path_buf[0..node_path.len] } }) catch |e| {
+        const p = process.spawn(r.name, r.image, .{ .argv = &.{ r.name, path_buf[0..node_path.len] }, .memlock = r.memlock }) catch |e| {
             log.err("{s} for {s} could not be started: {s}", .{ r.name, r.slot.nodeName(), @errorName(e) });
             timer.sleepMs(RESTART_MAX_MS);
             continue;

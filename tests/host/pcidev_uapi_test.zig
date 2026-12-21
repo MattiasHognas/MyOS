@@ -324,7 +324,7 @@ test "a DRM node's buffer: a size within the window, an id not 0 and below the r
     try expect(!uapi.drmBufferValid(std.math.maxInt(u64), 1, w));
     // The window is above DMA_ALLOC's addresses and below a 28-bit
     // device's reach, on a 2 MiB boundary; the offsets are no other's.
-    try expect(uapi.DRM_WINDOW_BASE >= uapi.DMA_BASE + uapi.DMA_MAX + uapi.DMA_PAGES * 4096);
+    try expect(uapi.DRM_WINDOW_BASE >= uapi.DMA_LOW_END);
     try expect(uapi.DRM_WINDOW_BASE + uapi.DRM_WINDOW_SIZE <= 1 << 28);
     try expectEqual(@as(u64, 0), uapi.DRM_WINDOW_BASE % (2 << 20));
     try expect(uapi.DRM_BUFFER_OFFSET >= uapi.NODE_OFFSET + uapi.NODE_SIZE);
@@ -517,11 +517,13 @@ test "a DRM node's window: 16 MiB below a 32-bit reach, else half of the memory 
         try expectEqual(8 * GiB, w.size);
         try expect(w.base + w.size <= uapi.DRM_BUS_END);
     }
-    // Memory larger than the IOMMU reaches: up to its end, in 2 MiB blocks.
+    // Memory of half the IOMMU's reach and more: up to where the high DMA
+    // memory begins, in 2 MiB blocks.
     w = uapi.drmWindow(48, 2048 * GiB).?;
     try expect(w.base + w.size <= uapi.DRM_BUS_END);
     try expectEqual(@as(u64, 0), w.size % (2 << 20));
-    try expect(w.size > uapi.DRM_BUS_END - uapi.DRM_WINDOW_BASE - (2 << 20));
+    try expect(w.base + w.size <= uapi.DMA_HIGH_BASE);
+    try expect(w.size > uapi.DMA_HIGH_BASE - uapi.DRM_WINDOW_BASE - (2 << 20));
     // A machine with little memory still has the small window.
     w = uapi.drmWindow(40, 16 << 20).?;
     try expectEqual(uapi.DRM_WINDOW_SIZE, w.size);
@@ -551,4 +553,23 @@ test "a DRM node's buffer in a BAR: whole pages inside a memory BAR, an id as an
     try expect(!uapi.drmBarValid(&.{ .id = uapi.NODE_RELEASE_BUFFER, .bar = 0, .at = 0, .size = 4096 }, bar));
     // A BAR as large as the address space: no overflow.
     try expect(uapi.drmBarValid(&.{ .id = 1, .bar = 0, .at = 0, .size = 4096 }, std.math.maxInt(u64)));
+}
+
+test "DMA memory: the first 8 MiB at low bus addresses, past them from DMA_HIGH_BASE" {
+    // The low addresses: below every DRM window.
+    try expect(uapi.DMA_LOW_END <= uapi.DRM_WINDOW_BASE);
+    try expectEqual(@as(?u64, uapi.DMA_BASE), uapi.dmaPlace(uapi.DMA_BASE, uapi.DMA_HIGH_BASE, 4096));
+    try expectEqual(@as(?u64, uapi.DMA_BASE), uapi.dmaPlace(uapi.DMA_BASE, uapi.DMA_HIGH_BASE, uapi.DMA_LOW));
+    // Past them: high, and small ones low again while they fit there.
+    try expectEqual(@as(?u64, uapi.DMA_HIGH_BASE), uapi.dmaPlace(uapi.DMA_BASE, uapi.DMA_HIGH_BASE, 62 << 20));
+    try expectEqual(@as(?u64, uapi.DMA_BASE + 4096), uapi.dmaPlace(uapi.DMA_BASE + 4096, uapi.DMA_HIGH_BASE + (63 << 20), 4096));
+    // Up to the IOMMU's end and no further, without wrapping.
+    try expectEqual(@as(?u64, null), uapi.dmaPlace(uapi.DMA_LOW_END, uapi.DMA_BUS_END - 4096, 8192));
+    try expectEqual(@as(?u64, null), uapi.dmaPlace(uapi.DMA_LOW_END, uapi.DMA_BUS_END + 4096, 4096));
+    try expectEqual(@as(?u64, null), uapi.dmaPlace(uapi.DMA_LOW_END, uapi.DMA_HIGH_BASE, std.math.maxInt(u64) - 4096));
+    // Every window ends below the high memory, whatever the machine.
+    inline for (.{ 32, 40, 64 }) |bits| {
+        const w = uapi.drmWindow(bits, 4096 * (1 << 30)).?;
+        try expect(w.base + w.size <= uapi.DMA_HIGH_BASE);
+    }
 }

@@ -1423,7 +1423,7 @@ pub fn isCovered(p: *Process, addr: u64, len: u64) bool {
 }
 
 /// `RLIMIT_MEMLOCK`'s soft limit of `p`, in bytes.
-fn lockLimit(p: *const Process) u64 {
+pub fn lockLimit(p: *const Process) u64 {
     return @atomicLoad(u64, &p.other_limits[abi.RLIMIT.MEMLOCK].cur, .monotonic);
 }
 

@@ -1230,6 +1230,10 @@ pub const SpawnOptions = struct {
     /// copied (`elf.loadAt`).
     program_object: ?*filemap.FileObject = null,
     interp_object: ?*filemap.FileObject = null,
+    /// Its `RLIMIT_MEMLOCK` (soft and hard), raised for a driver program
+    /// that pins more for DMA than the default, as whoever starts a
+    /// user-space driver on Linux raises it; null: the default.
+    memlock: ?u64 = null,
     /// Started secure (`AT_SECURE`) for its capabilities besides its IDs
     /// (`cred.exec`).
     secure: bool = false,
@@ -5044,6 +5048,7 @@ noinline fn spawnWith(name: []const u8, img: *const Image, options: SpawnOptions
     errdefer heap.allocator.free(fd_info);
     errdefer vfs.dirs.release(cwd);
     initNew(p, img, name_copy, limits, pages, options.parent, regions, loaded_end, mmap_top);
+    if (options.memlock) |m| p.other_limits[abi.RLIMIT.MEMLOCK] = .{ .cur = m, .max = m };
     p.files = files;
     p.fd_info = fd_info;
     p.cwd = cwd;

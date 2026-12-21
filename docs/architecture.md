@@ -853,6 +853,31 @@ registers and calibrations in `rtw89_radio_model.zig`), and that
 layer refuses every write that could program the efuse
 ([decisions](decisions.md#the-rtl8922ae-its-firmware-from-upstream-its-efuse-never-written-run-by-hand-until-tried)).
 
+The NVIDIA GB20x's driver (the RTX 5070 Ti's GB203 and its family),
+`/usr/lib/myos/drivers/nvidia` (`src/drivers/nvidia_main.zig` and the
+`nvidia_*.zig` beside it, nova-core and nouveau the references), is run
+by hand too, and the kernel has no device of its own for the card: its
+slot is handed to a process as any other. It brings the card up to
+GSP-RM running and no further. It identifies the chip (`BOOT_42`) and
+refuses anything but a GB20x, a vGPU setup and a GSP already running;
+parses GSP-RM 570.144's three files from
+`/usr/lib/firmware/nvidia/gb202/gsp/` and checks the FMC's SHA-384 and
+ECDSA signature (`nvidia_fw.zig`); waits for the FSP's secure boot and
+works out the framebuffer's reserved parts (`nvidia_gsp.fbSizes`);
+fills its DMA memory (GSP-RM's image and its radix3 table, the
+bootloader, the WPR metadata, LibOS's arguments and logs, the two
+rings: `nvidia_gsp.zig`); queues the system's description and the
+registry; sends the Chain of Trust to the FSP (`nvidia_fsp.zig`); waits
+for the FMC to let go of the GSP and its core to run; takes GSP-RM's
+`INIT_DONE` and its static information; and stops it again. Every
+register write goes through one layer (`nvidia_io.zig`) that lets
+through only the writes on its list, over a bus that is BAR 0 or, in
+the host tests, a model of the card (`tests/host/nvidia_model.zig`)
+([decisions](decisions.md#the-nvidia-gb20x-gsp-rm-through-the-fsp-a-list-of-the-writes-it-may-make-its-firmware-fetched)).
+A card that holds the firmware's framebuffer is the console's and is
+not handed out, so it is driven where another GPU holds the screen (or
+in QEMU, given the card by VFIO).
+
 The IOMMU also maps pages for one request at a time, for a device
 whose driver is a process to reach the kernel's own pages without a
 copy (what a disk's driver in a process is to be given: the page

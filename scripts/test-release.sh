@@ -192,6 +192,7 @@ run "$iso" "$log" \
     'ls /opt/hello' \
     'ls /usr/lib/firmware/rtw89/rtw8922a_fw-4.bin' \
     'ls /usr/lib/firmware/rtw89/LICENCE.rtlwifi_firmware.txt' \
+    'ls /usr/lib/firmware/nvidia' \
     '/opt/hello from-release' \
     'userland install debian' \
     'echo status $?' \
@@ -208,6 +209,8 @@ expect "$log" '^/opt/hello$' # the program is there; what it names is not
 # The device firmware, upstream's, ships with its licence beside it.
 expect "$log" '^/usr/lib/firmware/rtw89/rtw8922a_fw-4\.bin$'
 expect "$log" '^/usr/lib/firmware/rtw89/LICENCE\.rtlwifi_firmware\.txt$'
+# NVIDIA's GSP firmware does not: the machine fetches it.
+expect "$log" "^ls: cannot access '/usr/lib/firmware/nvidia': "
 expect "$log" '^sh: /opt/hello: '
 expect "$log" '^userland: MyOS runs from memory here '
 expect "$log" '^status 1$'
