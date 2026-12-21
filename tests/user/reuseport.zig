@@ -181,8 +181,18 @@ pub fn main() noreturn {
 
     // A listener that closes with connections waiting: they go to
     // the others, none is lost, and new ones go to those left.
-    connectMany(port, &clients);
-    expect(poll(group[0], POLL.IN, 0) & POLL.IN != 0, 22); // (some are waiting for it)
+    // Some must be waiting for the one that closes: with a key new in
+    // every boot none of 24 goes to it about one run in 1000, so new
+    // ones are made until some do.
+    var tries: usize = 0;
+    while (true) : (tries += 1) {
+        connectMany(port, &clients);
+        if (poll(group[0], POLL.IN, 0) & POLL.IN != 0) break;
+        expect(tries < 8, 22);
+        taken = @splat(0);
+        expect(acceptAll(&group, &taken, CONNECTIONS) == CONNECTIONS, 26);
+        closeAll(&clients);
+    }
     _ = lib.close(group[0]);
     taken = @splat(0);
     expect(acceptAll(group[1..], taken[1..], CONNECTIONS) == CONNECTIONS, 23);
