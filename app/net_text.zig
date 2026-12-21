@@ -1,6 +1,7 @@
 //! What the network programs (`nc`, `userland`) read as text: an IPv4
-//! address, a port, an `http://` address, and the head of an HTTP answer.
-//! No system calls: tested on the host (`tests/host/net_text_test.zig`).
+//! address, a port, an `http://` or `https://` address, and the head of
+//! an HTTP answer. No system calls: tested on the host
+//! (`tests/host/net_text_test.zig`).
 
 const std = @import("std");
 
@@ -27,8 +28,10 @@ pub fn parsePort(text: []const u8) ?u16 {
     return if (port == 0) null else port;
 }
 
-/// An `http://` URL taken apart.
+/// An `http://` or `https://` URL taken apart.
 pub const Url = struct {
+    /// `https://`: the connection is TLS.
+    tls: bool = false,
     /// The host as written (an address, or a name).
     host: []const u8,
     /// The host with its port if one was written: what the `Host:` line says.
@@ -36,28 +39,37 @@ pub const Url = struct {
     port: u16,
     /// From the first `/` on; `/` if there is none.
     path: []const u8,
+
+    /// The scheme as written back: `http` or `https`.
+    pub fn scheme(url: Url) []const u8 {
+        return if (url.tls) "https" else "http";
+    }
 };
 
 pub const UrlError = error{ NotHttp, NoHost, BadPort };
 
-/// `http://host[:port][/path]`. The scheme may be left out. `https` and
-/// the others are `NotHttp`: there is no TLS here.
+/// `http://host[:port][/path]` or `https://...`, whose port is 443 if
+/// none is written. The scheme may be left out (then it is `http`).
+/// Another scheme is `NotHttp`.
 pub fn parseUrl(text: []const u8) UrlError!Url {
     var rest = text;
+    var tls = false;
     if (std.mem.indexOf(u8, rest, "://")) |at| {
-        if (!std.ascii.eqlIgnoreCase(rest[0..at], "http")) return error.NotHttp;
+        if (std.ascii.eqlIgnoreCase(rest[0..at], "https")) {
+            tls = true;
+        } else if (!std.ascii.eqlIgnoreCase(rest[0..at], "http")) return error.NotHttp;
         rest = rest[at + 3 ..];
     }
     const slash = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
     const authority = rest[0..slash];
     var host = authority;
-    var port: u16 = 80;
+    var port: u16 = if (tls) 443 else 80;
     if (std.mem.lastIndexOfScalar(u8, authority, ':')) |colon| {
         host = authority[0..colon];
         port = parsePort(authority[colon + 1 ..]) orelse return error.BadPort;
     }
     if (host.len == 0) return error.NoHost;
-    return .{ .host = host, .authority = authority, .port = port, .path = if (slash == rest.len) "/" else rest[slash..] };
+    return .{ .tls = tls, .host = host, .authority = authority, .port = port, .path = if (slash == rest.len) "/" else rest[slash..] };
 }
 
 /// Where the head of an HTTP message ends in `data` (the index after the

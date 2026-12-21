@@ -153,13 +153,15 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.fcntl, etc, 3, 0) == abi.O.RDONLY | abi.O.DIRECTORY, 112);
     {
         // `motd`, the test image's accounts (`passwd`, `group`, `shadow`,
-        // `nsswitch.conf`), `hosts`, `hostname` and `myos` (the profiles), in
-        // whatever order the image has them.
+        // `nsswitch.conf`), `hosts`, `hostname`, `myos` (the profiles) and
+        // `ssl` (the CA bundle, which an image built without a network
+        // lacks), in whatever order the image has them.
         const etc_list = listing(etc);
+        const ssl: usize = if (std.mem.indexOf(u8, etc_list, " ssl") != null) 1 else 0;
         var names: usize = 0;
         var it = std.mem.tokenizeScalar(u8, etc_list, ' ');
         while (it.next()) |_| names += 1;
-        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 10 and std.mem.indexOf(u8, etc_list, "motd") != null and std.mem.indexOf(u8, etc_list, "hosts") != null and
+        expect(std.mem.startsWith(u8, etc_list, ". .. ") and names == 10 + ssl and std.mem.indexOf(u8, etc_list, "motd") != null and std.mem.indexOf(u8, etc_list, "hosts") != null and
             std.mem.indexOf(u8, etc_list, "passwd") != null and std.mem.indexOf(u8, etc_list, "nsswitch.conf") != null and
             std.mem.indexOf(u8, etc_list, "shadow") != null, 113);
     }

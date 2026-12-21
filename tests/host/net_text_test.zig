@@ -21,7 +21,7 @@ test "net text: ports" {
     for ([_][]const u8{ "", "0", "65536", "-1", "+80", "80 ", "http", "123456" }) |bad| try expect(t.parsePort(bad) == null);
 }
 
-test "net text: http addresses" {
+test "net text: http and https addresses" {
     var u = try t.parseUrl("http://10.0.2.2:8080/api/hello?x=1");
     try expectEqualStrings("10.0.2.2", u.host);
     try expectEqualStrings("10.0.2.2:8080", u.authority);
@@ -34,7 +34,18 @@ test "net text: http addresses" {
     u = try t.parseUrl("127.0.0.1:7071/"); // the scheme left out
     try expectEqualStrings("127.0.0.1", u.host);
     try expectEqual(@as(u16, 7071), u.port);
-    try std.testing.expectError(error.NotHttp, t.parseUrl("https://example.org/"));
+    try expect(!u.tls);
+    u = try t.parseUrl("https://git.kernel.org/pub/scm/x.git/plain/a?id=1");
+    try expect(u.tls);
+    try expectEqualStrings("git.kernel.org", u.host);
+    try expectEqual(@as(u16, 443), u.port);
+    try expectEqualStrings("/pub/scm/x.git/plain/a?id=1", u.path);
+    try expectEqualStrings("https", u.scheme());
+    u = try t.parseUrl("HTTPS://10.0.2.2:8443");
+    try expect(u.tls);
+    try expectEqualStrings("10.0.2.2:8443", u.authority);
+    try expectEqual(@as(u16, 8443), u.port);
+    try expectEqualStrings("/", u.path);
     try std.testing.expectError(error.NotHttp, t.parseUrl("ftp://example.org/"));
     try std.testing.expectError(error.NoHost, t.parseUrl("http:///path"));
     try std.testing.expectError(error.NoHost, t.parseUrl("http://:80/"));

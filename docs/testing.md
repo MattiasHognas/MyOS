@@ -123,7 +123,7 @@ What they need, and what happens without it:
 | The seed (`zig-out/test/os-seed.iso`) | `seed`, `modetest`, `apt`, and `userland`'s boots after the second | Skipped, saying so; a failure with `MYOS_SEED_REQUIRED=1` |
 | The archive of Debian's own packages (`zig-out/archive/archive.tar`, pinned in `tools/archive/archive.sha256`) | `modetest`, and what `apt` does in `userland` | Left out, saying so; a failure with `MYOS_SEED_REQUIRED=1`. `MYOS_USERLAND_APT=0` leaves it out on purpose and is no failure |
 | The host's `ar`, `tar`, `xz`, `zstd` and `gzip` | `userland` | Skipped, saying so |
-| The host's `openssl` | `userland`'s fetch over TLS | That part left out |
+| The host's `openssl` | `userland`'s fetches over TLS, MyOS's own and Debian's curl | That part left out |
 | KVM | `userland`'s boots with `dpkg`, `modetest`, `apt`, `debian` (`MYOS_USERLAND_CPU=max` asks for the emulator) | Under the emulator; a Debug build without KVM leaves `userland`'s boots after the second out, saying so |
 | A BIOS boot | `modetest`, `userland`'s boots after the second | Left out under UEFI (the firmware has no part in them) |
 | The network outside | `apt`, `debian` | These two are never in a run without arguments, and CI does not run them |
@@ -153,7 +153,14 @@ snapshot archive does. Its boots:
    unpacks all three and fails at the step that needs `dpkg` (the tree
    has none). Then `userland remove debian`: answered `n`, answered `y`
    (the tree deleted, the room back, `/root` untouched), and `--yes`
-   with nothing left to remove; and the install once more.
+   with nothing left to remove; and the install once more. Last, where
+   the host has `openssl`, MyOS's own fetcher over https
+   (`session-userland-https.txt`): two `openssl s_server -WWW`, one
+   with a certificate for 10.0.2.2 and one for another name, both made
+   for the run and typed in as the test's CA bundle (`SSL_CERT_FILE`);
+   the list and the three packages fetched over TLS into a tree on
+   `/tmp`, the server for another name refused as not for this host,
+   and the right one refused where the bundle lacks its certificate.
 2. **A removal cut by the power** (`userland_cut`,
    `session-userland-reboot.txt`): the test kernel renames the tree to
    `debian.removing` before `init` starts, and `init` finishes the

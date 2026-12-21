@@ -1,0 +1,26 @@
+# Typed in the "userland" scenario's first boot where the host has
+# `openssl` to answer with (scripts/test-qemu.sh, `serve_tls`): MyOS's
+# own fetcher over TLS. Two web servers with TLS, each with a
+# certificate made for this run: one for the address the machine knows
+# the host by (at the port put in for @TLSPORT@, the scenario's three
+# packages and their list below it), one for another name
+# (@TLSOTHER@). The two certificates are typed into a CA bundle of the
+# test's (/tmp/tls-bundle.pem, @BUNDLE@), the other alone into
+# /tmp/tls-other.pem (@OTHER@), and `SSL_CERT_FILE` names the bundle
+# `userland` checks against. Then: the list and the packages fetched
+# over TLS into a tree on /tmp, and unpacked (dpkg is not there, so
+# the install stops after, as the first boot's does); the server for
+# another name refused, its certificate not for 10.0.2.2; the right
+# server refused where the bundle does not vouch for it.
+@BUNDLE@
+@OTHER@
+export SSL_CERT_FILE=/tmp/tls-bundle.pem
+userland install debian --archive https://10.0.2.2:@TLSPORT@/ --list https://10.0.2.2:@TLSPORT@/good.list --sha256 @GOOD_SHA@ --root /tmp/https-tree
+echo https-status $?
+wc -c /tmp/https-tree/usr/share/userland-test/gamma
+userland install debian --list https://10.0.2.2:@TLSOTHER@/good.list --sha256 @GOOD_SHA@ --root /tmp/https-tree
+echo wrong-host-status $?
+export SSL_CERT_FILE=/tmp/tls-other.pem
+userland install debian --list https://10.0.2.2:@TLSPORT@/good.list --sha256 @GOOD_SHA@ --root /tmp/https-tree
+echo untrusted-status $?
+unset SSL_CERT_FILE

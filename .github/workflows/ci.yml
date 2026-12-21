@@ -179,15 +179,17 @@ jobs:
           path: sysroot
           key: ${{ steps.cached.outputs.sysroot-key }}
 
-      - name: Fetch device firmware
+      - name: Fetch device firmware and the CA bundle
         if: steps.cached.outputs.firmware-hit != 'true'
-        run: scripts/fetch-firmware.sh
+        run: scripts/fetch-firmware.sh && scripts/fetch-ca-bundle.sh
 
-      - name: Save device firmware
+      - name: Save device firmware and the CA bundle
         if: steps.cached.outputs.firmware-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: firmware
+          path: |
+            firmware
+            certs
           key: ${{ steps.cached.outputs.firmware-key }}
 
       # The test programs for Linux are built from tests/fixtures/src with
@@ -407,7 +409,7 @@ jobs:
       - name: Restore tools
         uses: ./.github/actions/tools
         with:
-          tools: zig limine xorriso sysroot fixtures seed
+          tools: zig limine xorriso sysroot fixtures seed firmware
 
       # (Restored above where one is pinned; this only checks it, or says
       # there is none.)
@@ -937,18 +939,21 @@ jobs:
         if: steps.version.outputs.skip != 'true'
         run: scripts/fetch-font.sh
 
-      # The device firmware the release ships, with its licence: fetched
-      # here so a failure fails the release instead of leaving it out.
-      - name: Cache device firmware
+      # The device firmware and the CA bundle the release ships, each with
+      # its licence: fetched here so a failure fails the release instead
+      # of leaving it out.
+      - name: Cache device firmware and the CA bundle
         if: steps.version.outputs.skip != 'true'
         uses: actions/cache@v6
         with:
-          path: firmware
-          key: firmware-${{ hashFiles('scripts/fetch-firmware.sh') }}
+          path: |
+            firmware
+            certs
+          key: firmware-${{ hashFiles('scripts/fetch-firmware.sh', 'scripts/fetch-ca-bundle.sh') }}
 
-      - name: Fetch device firmware
+      - name: Fetch device firmware and the CA bundle
         if: steps.version.outputs.skip != 'true'
-        run: scripts/fetch-firmware.sh
+        run: scripts/fetch-firmware.sh && scripts/fetch-ca-bundle.sh
 
       # No Zig build cache in this job, on purpose: the published image is
       # built from nothing, which also checks that a clean build works.

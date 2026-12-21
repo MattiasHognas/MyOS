@@ -239,6 +239,12 @@ $ reboot
   `debootstrap` does.
 - **If the network drops**: run it again; it keeps what it already
   fetched and checked.
+- **Over https**: `userland install debian --archive
+  https://snapshot.debian.org/archive/debian/20261120T000000Z/` fetches
+  the same packages over TLS. The server is checked against Mozilla's
+  root certificates, which MyOS has in
+  `/etc/ssl/certs/ca-certificates.crt`; `SSL_CERT_FILE` names another
+  bundle, as for curl.
 
 After `reboot` the console asks for a login again, and root's password
 is the one it had on MyOS: `userland install debian` carries MyOS's

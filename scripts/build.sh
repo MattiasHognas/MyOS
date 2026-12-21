@@ -144,6 +144,21 @@ if [[ "$mode" != --package-test ]]; then
         echo "warning: could not fetch the device firmware (scripts/fetch-firmware.sh): the RTL8922AE's driver will not start" >&2
     fi
 fi
+# The CA bundle MyOS's own fetcher checks https:// against (Mozilla's
+# roots as curl publishes them, pinned by scripts/fetch-ca-bundle.sh),
+# with its licence beside it, at Linux's path: in every image. Debian's
+# ca-certificates writes its own there, in Debian's tree, which lies over
+# the image's while Debian is the userland. Without a network the image
+# is built without it, with a warning, but never a release.
+if bash scripts/fetch-ca-bundle.sh >/dev/null; then
+    mkdir -p "$initrd/etc/ssl/certs"
+    cp certs/ca-certificates.crt certs/LICENSE.ca-certificates.txt "$initrd/etc/ssl/certs/"
+elif [[ "$mode" == --release ]]; then
+    echo "build.sh: could not fetch the CA bundle (scripts/fetch-ca-bundle.sh): a release must have it" >&2
+    exit 1
+else
+    echo "warning: could not fetch the CA bundle (scripts/fetch-ca-bundle.sh): https:// cannot be fetched" >&2
+fi
 
 printf 'Welcome to MyOS!\n' > "$initrd/etc/motd"
 # The accounts: root, whose password is in /etc/shadow (`x`), which the

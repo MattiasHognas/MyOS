@@ -24,5 +24,8 @@ tests/fixtures/bin/
 # Device firmware from linux-firmware (scripts/fetch-firmware.sh)
 firmware/
 
+# The CA bundle, Mozilla's roots as curl publishes them (scripts/fetch-ca-bundle.sh)
+certs/
+
 # Reference sources downloaded while porting drivers (.refs-<device>/)
 .refs-*/

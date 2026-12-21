@@ -374,14 +374,14 @@ fsck_myfs() {
 
 # A web server with TLS for the same boot, of the directory $1, whose
 # certificate (made here, for the address the machine under test knows
-# the host by, good for two days) is put there as scenario-ca.crt for
-# the machine to fetch and trust: the host's `openssl s_server`, on a
-# port of its choosing. Leaves its process in $tls_pid and its port in
-# $tls_port; false, with both empty, where the host has no openssl or it
-# does not say its port.
+# the host by, or for the subjectAltName $2, and named for it, good for
+# two days) is put there as scenario-ca.crt for the machine to fetch and
+# trust: the host's `openssl s_server`, on a port of its choosing.
+# Leaves its process in $tls_pid and its port in $tls_port; false, with
+# both empty, where the host has no openssl or it does not say its port.
 tls_pid="" tls_port=""
 serve_tls() {
-    local dir="$1" work="$1.tls" waited=0
+    local dir="$1" work="$1.tls" san="${2:-IP:10.0.2.2}" waited=0
     tls_pid="" tls_port=""
     command -v openssl >/dev/null || return 1
     rm -rf "$work"
@@ -389,7 +389,7 @@ serve_tls() {
     work="$(cd "$work" && pwd)"
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
         -keyout "$work/key.pem" -out "$dir/scenario-ca.crt" -days 2 \
-        -subj "/CN=the userland scenario" -addext "subjectAltName=IP:10.0.2.2" >"$work/req.log" 2>&1 || return 1
+        -subj "/CN=the userland scenario for $san" -addext "subjectAltName=$san" >"$work/req.log" 2>&1 || return 1
     (cd "$dir" && exec openssl s_server -4 -accept 0 -cert scenario-ca.crt -key "$work/key.pem" -WWW </dev/null >"$work/server.log" 2>&1) &
     tls_pid=$!
     while ((waited++ < 100)); do
@@ -2052,10 +2052,40 @@ boot_scenario() {
             local good_sha wrong_sha
             good_sha=$(sha256sum "$served/good.list" | cut -d' ' -f1)
             wrong_sha=$(sha256sum "$served/wrong.list" | cut -d' ' -f1)
-            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@GOOD_SHA@/$good_sha/g" -e "s/@WRONG_SHA@/$wrong_sha/g" \
-                tests/shell/session-userland.txt >"$out/userland/session.txt"
+            # MyOS's own fetcher over TLS, where the host has openssl
+            # (session-userland-https.txt): the three packages and their
+            # list below pool/ as the archive has them, served with a
+            # certificate for 10.0.2.2, and a second server with one for
+            # another name; both certificates typed in as the test's CA
+            # bundle, a line at a time.
+            local https_lines=/dev/null https_pid="" other_pid="" https_port="" www="$out/userland/https"
+            rm -rf "$www" "$www.other" "$out/userland/https-on"
+            mkdir -p "$www/pool" "$www.other"
+            cp "$served"/*.deb "$www/pool/"
+            cp "$served/good.list" "$www/"
+            if serve_tls "$www"; then
+                https_pid=$tls_pid https_port=$tls_port
+                if serve_tls "$www.other" "DNS:not-this-host.invalid"; then
+                    other_pid=$tls_pid
+                    sed 's|.*|echo & >> /tmp/tls-bundle.pem|' "$www/scenario-ca.crt" "$www.other/scenario-ca.crt" >"$www/bundle.lines"
+                    sed 's|.*|echo & >> /tmp/tls-other.pem|' "$www.other/scenario-ca.crt" >"$www/other.lines"
+                    sed -e '/^@BUNDLE@$/{' -e "r $www/bundle.lines" -e 'd' -e '}' -e '/^@OTHER@$/{' -e "r $www/other.lines" -e 'd' -e '}' \
+                        -e "s/@TLSPORT@/$https_port/g" -e "s/@TLSOTHER@/$tls_port/g" tests/shell/session-userland-https.txt >"$www/session.txt"
+                    https_lines="$www/session.txt"
+                    : >"$out/userland/https-on"
+                fi
+            fi
+            [[ -f "$out/userland/https-on" ]] || echo "note: the host has no openssl that serves: the userland scenario's fetch over https by MyOS's own fetcher is left out"
+            sed -e '/^#https$/{' -e "r $https_lines" -e 'd' -e '}' tests/shell/session-userland.txt |
+                sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@GOOD_SHA@/$good_sha/g" -e "s/@WRONG_SHA@/$wrong_sha/g" >"$out/userland/session.txt"
             boot_served userland max 2 userland "$out/userland/session.txt"
             echo "$status" >"$out/userland/first-status"
+            local pid
+            for pid in $https_pid $other_pid; do
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+            done
+            tls_pid="" tls_port=""
             boot_served userland_reboot max 2 userland_cut tests/shell/session-userland-reboot.txt "$out/userland/disk.img"
             # With a seed: its packages, made into .deb files again
             # (`make_seed_archive`), on an empty state volume of 2 GiB (as
@@ -3465,7 +3495,23 @@ run_scenario() {
             expect_line '^userland: 3 packages fetched \([0-9]+ KiB\) in [0-9.]+ s, 0 in the cache already$'
             expect_line '^anew-status 1$'
             (($(grep -c '^gamma from the archive$' "$log") == 2)) || fail "the tree installed after the removal has no file of gamma's"
-            if (($(grep -c '^userland: unpacked 3 packages' "$log") != 2)); then fail "the tree was not unpacked twice: once, and once more after it was removed"; fi
+            # (A third time over https, below, where the host has openssl.)
+            local unpacks=2
+            [[ -f "$out/userland/https-on" ]] && unpacks=3
+            if (($(grep -c '^userland: unpacked 3 packages' "$log") != unpacks)); then fail "the tree was not unpacked $unpacks times: once, once more after it was removed, and over https where the host has openssl"; fi
+            # MyOS's own fetcher over TLS (session-userland-https.txt):
+            # the list and the packages from the server whose certificate
+            # the test's bundle has, into a tree on /tmp; the server whose
+            # certificate is for another name, and the right one where the
+            # bundle does not vouch for it, refused before the list is read.
+            if [[ -f "$out/userland/https-on" ]]; then
+                expect_line '^https-status 1$'
+                expect_line '^ *23 /tmp/https-tree/usr/share/userland-test/gamma$'
+                expect_line "^userland: https://10\\.0\\.2\\.2:[0-9]+/good\\.list: the server's certificate is not for this host\$"
+                expect_line '^wrong-host-status 1$'
+                expect_line '^userland: https://10\.0\.2\.2:[0-9]+/good\.list: the server.s certificate is not vouched for by the CA bundle \(TlsCertificateNotVerified\)$'
+                expect_line '^untrusted-status 1$'
+            fi
             if (($(grep -c '^userland: the tree was unpacked before ' "$log") != 1)); then fail "the install after the removal found a tree unpacked before"; fi
             if grep -q '^userland: .*: \(no connection\|nothing came\|the connection\)' "$log"; then fail "a fetch failed on the way: $(grep '^userland: ' "$log" | head -5 | tr '\n' ' ')"; fi
             # What the host served, each through the redirect: the three

@@ -135,13 +135,17 @@ runs:
         fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
 
     # The device firmware the drivers load (scripts/fetch-firmware.sh:
-    # upstream linux-firmware at a pinned commit, checked by checksum).
+    # upstream linux-firmware at a pinned commit, checked by checksum),
+    # and the CA bundle every image has (scripts/fetch-ca-bundle.sh:
+    # curl's copy of Mozilla's roots of a pinned date, checked the same).
     - id: firmware
       if: contains(format(' {0} ', inputs.tools), ' firmware ')
       uses: actions/cache/restore@v6
       with:
-        path: firmware
-        key: firmware-${{ hashFiles('scripts/fetch-firmware.sh') }}
+        path: |
+          firmware
+          certs
+        key: firmware-${{ hashFiles('scripts/fetch-firmware.sh', 'scripts/fetch-ca-bundle.sh') }}
         lookup-only: ${{ inputs.lookup-only }}
         fail-on-cache-miss: ${{ inputs.lookup-only != 'true' }}
 
