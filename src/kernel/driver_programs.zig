@@ -45,6 +45,7 @@ const std = @import("std");
 
 const driver = @import("../drivers/driver.zig");
 const pci = @import("../drivers/pci.zig");
+const pcisys = @import("pcisys.zig");
 const elf_image = @import("elf_image.zig");
 const tarfs = @import("fs/tarfs.zig");
 const pcidev = @import("pcidev.zig");
@@ -225,6 +226,7 @@ pub fn find(tar: []const u8) void {
             r.* = .{ .name = name, .image = image, .slot = s, .card = null, .memlock = program.memlock };
             if (!makeDevice(program, s, r, &cards, &nvme_disks)) continue;
             n_running += 1;
+            pcisys.setDriver(s.dev, name);
         }
         // A device the program matches that cannot be handed out has no
         // driver: one that runs in the kernel's ring is never made.

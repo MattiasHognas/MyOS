@@ -373,7 +373,12 @@ Every other number returns `ENOSYS`.
   one NUMA node in `/sys/devices/system/node` (`online`, `possible`,
   `has_cpu`, `has_memory`: "0"; `node0/cpulist` and `node0/cpumap`,
   every CPU), and each disk in `/sys/block` (`size` in blocks of 512
-  bytes, `device/model`; listed, without partitions); `/proc/self` is a
+  bytes, `device/model`; listed, without partitions), and every PCI
+  device in `/sys/devices/pci0000:00/<address>` (`vendor`, `device`,
+  `class`, `revision`, `subsystem_vendor`, `subsystem_device`, `uevent`,
+  the link `subsystem`, and `driver` where a driver program runs for
+  it), linked from `/sys/bus/pci/devices` and
+  `/sys/bus/pci/drivers/<program>`; `/proc/self` is a
   link to the caller's directory, and
   every process has a directory by its ID
   (`stat`, `cmdline`, `comm`, `status`, `statm`, `mounts`, `maps` (read

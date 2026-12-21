@@ -23,7 +23,7 @@ with no place in the order is not planned, and stands under *When
 needed*.
 
 - Which of Venus's races it was, now that the guest's Mesa is 26.1 (DESK-44)
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-63, DESK-18)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3338,7 +3338,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-64
+Next free id: DESK-66
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3424,28 +3424,15 @@ them, and a graphical terminal runs.
     the command and message rings with their first RPCs (the
     system's description, the registry, `INIT_DONE`, the static
     information), and the unload. Host tests run it against a model
-    of the card. Its firmware is fetched onto the machine, not shipped
-    (DESK-63).
+    of the card. Its firmware is fetched onto the machine by
+    `firmware fetch`, not shipped.
   - *Waits for the card*: that bring-up tried on it; then memory
     management (BAR 1, the GPU's page tables), channels and the
     display, NVK on top, and the kernel starting it on its own with
     its `RLIMIT_MEMLOCK` raised (`kernel/driver_programs.zig`).
-  - *Needs* DESK-63, HW-2. *Done when*: on that machine the
+  - *Needs* HW-2. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
-- [ ] **DESK-63 The installer fetches NVIDIA's GSP firmware over https**:
-  no image ships it (61 MiB, for one family of cards); until this is
-  done it is fetched onto the machine by hand with `curl` and
-  `sha256sum` ([using](using.md#an-nvidia-card)), which only Debian's
-  tree has. MyOS's own fetcher, over https, takes the three files and
-  NVIDIA's licence from git.kernel.org at the pinned linux-firmware
-  commit (its gitlab mirror if that fails, as `User-Agent: MyOS`), each
-  checked against the SHA-256 built into MyOS, into
-  `/usr/lib/firmware/nvidia/`: one mechanism, which becomes one firmware
-  package when MyOS has its own package manager (PROG-60).
-  - *Done when*: on an installed MyOS without Debian, one command puts
-    the three files and the licence in place, refuses a file whose
-    checksum differs, and a test runs it against a local server.
 
 *MyOS's own compositor*
 
@@ -3482,6 +3469,27 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-64 The firmware a machine needs, offered when it is
+  installed**: `firmware fetch` brings the device firmware of the
+  hardware present, but only when it is run: nothing after
+  `myos-install`, at the installed system's first prompt, says that a
+  device here needs firmware it does not have. The first boot of an
+  installed MyOS says which of its devices `firmware list` finds
+  without their files, and how to fetch them, as Debian's installer
+  names the firmware it is missing.
+  - *Needs* nothing. *Done when*: the first boot of a disk
+    `myos-install` made, on a machine given a device of the table's
+    (a QEMU device whose ids a test table names), says the package
+    and the command, and says nothing once its files are in place.
+- [ ] **DESK-65 A served GPU's `driver` link in `/sys`**: every PCI
+  device a driver program runs for has its `driver` link and its
+  directory in `/sys/bus/pci/drivers` (`kernel/pci_sysfs.zig`), but a
+  GPU whose node a driver process serves is laid out by
+  `drm/served.zig`, which has neither. Programs that find a GPU's
+  driver by that link (Mesa's loader falls back to it) see none.
+  - *Needs* nothing. *Done when*: in the `userdriver` scenario
+    `/sys/bus/pci/devices/<the edu device>/driver` names the test
+    driver's directory, which links back to the device.
 - [ ] **DESK-52 A `passwd` of MyOS's own**: on MyOS's own userland a
   password is set only by `myos-install` and by the console's `login`
   where root has none; nothing changes one later, or sets a person's

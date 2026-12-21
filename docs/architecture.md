@@ -860,8 +860,9 @@ by hand too, and the kernel has no device of its own for the card: its
 slot is handed to a process as any other. It brings the card up to
 GSP-RM running and no further. It identifies the chip (`BOOT_42`) and
 refuses anything but a GB20x, a vGPU setup and a GSP already running;
-parses GSP-RM 570.144's three files from
-`/usr/lib/firmware/nvidia/gb202/gsp/` and checks the FMC's SHA-384 and
+parses GSP-RM 570.144's three files from `nvidia/gb202/gsp/` in
+`/usr/lib/firmware/updates` (where `firmware fetch` puts them), else in
+`/usr/lib/firmware`, and checks the FMC's SHA-384 and
 ECDSA signature (`nvidia_fw.zig`); waits for the FSP's secure boot and
 works out the framebuffer's reserved parts (`nvidia_gsp.fbSizes`);
 fills its DMA memory (GSP-RM's image and its radix3 table, the
@@ -1027,7 +1028,10 @@ proc at `/proc` (`fs/proc.zig`), sysfs at `/sys` and cgroup2 at
 `procfs.sys_tree` describes, with the disks of the block registry in
 `/sys/block`: each a directory with its `size` and `device/model`, no
 partitions; and the input devices' directories, `/sys/class/input` and
-`/sys/dev/char`, by `input/evdev.zig`; a device's `uevent` file, written,
+`/sys/dev/char`, by `input/evdev.zig`; every PCI device the scan found, in
+`/sys/devices/pci0000:00` and `/sys/bus/pci`, by `pcisys.zig` over
+`pci_sysfs.zig`, behind the display card's and the served DRM nodes'
+layouts, which keep their own devices; a device's `uevent` file, written,
 sends its event, `uevent.zig`), each with the device and `statfs` magic
 Linux's has (0:20 and 0x9fa0, 0:21 and 0x62656572, 0:22 and 0x63677270)
 wherever it is mounted, so `mount -t proc` puts `/proc` into a tree a

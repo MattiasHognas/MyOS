@@ -405,6 +405,51 @@ serve_tls() {
     fi
 }
 
+# A small set of device firmware for `firmware fetch` in the directory
+# $1, as linux-firmware has it at the commit `fw_commit`: a firmware
+# file and its licence for the device 10de:2c05, and a file for a device
+# the machine has not.
+fw_commit=0123abc
+make_firmware_set() {
+    local dir="$1/$fw_commit"
+    rm -rf "$1"
+    mkdir -p "$dir/gsp"
+    echo "test firmware for 10de:2c05" >"$dir/gsp/test-fw.bin"
+    echo "the test licence" >"$dir/LICENCE.test"
+    echo "firmware for no device here" >"$dir/other.bin"
+}
+
+# The lines that type in the tables of `firmware fetch` for the set
+# make_firmware_set made in $1, served over TLS at the port $2: in
+# /tmp/fw.list, the server for another name (the port $3) first, whose
+# certificate is refused, then the one at $2; in /tmp/fw-wrong.list, a
+# file whose SHA-256 is another's.
+firmware_tables() {
+    local dir="$1/$fw_commit" fw lic other
+    fw=$(sha256sum "$dir/gsp/test-fw.bin" | cut -d' ' -f1)
+    lic=$(sha256sum "$dir/LICENCE.test" | cut -d' ' -f1)
+    other=$(sha256sum "$dir/other.bin" | cut -d' ' -f1)
+    {
+        echo "commit $fw_commit"
+        echo "source https://10.0.2.2:$3/fw/{commit}/{path}?id={commit}"
+        echo "source https://10.0.2.2:$2/fw/{commit}/{path}"
+        echo "package test-nvidia"
+        echo "match 10de:2c05"
+        echo "file gsp/test-fw.bin test/gsp/test-fw.bin $fw"
+        echo "licence LICENCE.test test/LICENCE.test $lic"
+        echo "package test-other"
+        echo "match 1234:5678"
+        echo "file other.bin other/other.bin $other"
+    } | sed "s|.*|echo '&' >> /tmp/fw.list|"
+    {
+        echo "commit $fw_commit"
+        echo "source https://10.0.2.2:$2/fw/{commit}/{path}"
+        echo "package test-nvidia"
+        echo "match 10de:2c05"
+        echo "file gsp/test-fw.bin test/gsp/test-fw.bin $other"
+    } | sed "s|.*|echo '&' >> /tmp/fw-wrong.list|"
+}
+
 # The FAT32 volume of the test disk's second partition (build.zig: blocks
 # 6144 to 112639 of 512 bytes), which the tests write and Linux's
 # `fsck.fat` checks on every disk a scenario leaves behind, where the host
@@ -2063,13 +2108,17 @@ boot_scenario() {
             mkdir -p "$www/pool" "$www.other"
             cp "$served"/*.deb "$www/pool/"
             cp "$served/good.list" "$www/"
+            # And a small set of firmware for `firmware fetch`, as
+            # linux-firmware has it at a commit (make_firmware_set).
+            make_firmware_set "$www/fw"
             if serve_tls "$www"; then
                 https_pid=$tls_pid https_port=$tls_port
                 if serve_tls "$www.other" "DNS:not-this-host.invalid"; then
                     other_pid=$tls_pid
                     sed 's|.*|echo & >> /tmp/tls-bundle.pem|' "$www/scenario-ca.crt" "$www.other/scenario-ca.crt" >"$www/bundle.lines"
                     sed 's|.*|echo & >> /tmp/tls-other.pem|' "$www.other/scenario-ca.crt" >"$www/other.lines"
-                    sed -e '/^@BUNDLE@$/{' -e "r $www/bundle.lines" -e 'd' -e '}' -e '/^@OTHER@$/{' -e "r $www/other.lines" -e 'd' -e '}' \
+                    firmware_tables "$www/fw" "$https_port" "$tls_port" >"$www/fw.lines"
+                    sed -e '/^@BUNDLE@$/{' -e "r $www/bundle.lines" -e 'd' -e '}' -e '/^@OTHER@$/{' -e "r $www/other.lines" -e 'd' -e '}' -e '/^@FWTABLES@$/{' -e "r $www/fw.lines" -e 'd' -e '}' \
                         -e "s/@TLSPORT@/$https_port/g" -e "s/@TLSOTHER@/$tls_port/g" tests/shell/session-userland-https.txt >"$www/session.txt"
                     https_lines="$www/session.txt"
                     : >"$out/userland/https-on"
@@ -3511,7 +3560,39 @@ run_scenario() {
                 expect_line '^wrong-host-status 1$'
                 expect_line '^userland: https://10\.0\.2\.2:[0-9]+/good\.list: the server.s certificate is not vouched for by the CA bundle \(TlsCertificateNotVerified\)$'
                 expect_line '^untrusted-status 1$'
+                # `firmware fetch` over TLS: the server for another name
+                # refused and the next source taken; the package for
+                # another device left alone; a second run keeps what is
+                # in place; a wrong SHA-256 leaves nothing.
+                expect_line '^firmware: test-nvidia for 10de:2c05$'
+                expect_line "^firmware: https://10\\.0\\.2\\.2:[0-9]+/fw/0123abc/gsp/test-fw\\.bin\\?id=0123abc: the server's certificate is not for this host\$"
+                expect_line '^firmware: fetched test/gsp/test-fw\.bin from 10\.0\.2\.2:[0-9]+$'
+                expect_line '^firmware: fetched test/LICENCE\.test from 10\.0\.2\.2:[0-9]+$'
+                expect_line '^firmware: fetched 2, in place already 0, not fetched 0 \(in /tmp/fw\)$'
+                expect_line '^fw-status 0$'
+                expect_line '^test firmware for 10de:2c05$'
+                expect_line '^the test licence$'
+                expect_line "^ls: cannot access '/tmp/fw/other': No such file or directory\$"
+                if grep -q '^firmware: .*other\.bin' "$log"; then fail "firmware fetched the file of a device the machine was not given"; fi
+                expect_line '^firmware: test/gsp/test-fw\.bin is in place$'
+                expect_line '^firmware: fetched 0, in place already 2, not fetched 0 \(in /tmp/fw\)$'
+                expect_line '^fw-again-status 0$'
+                expect_line '^firmware: https://10\.0\.2\.2:[0-9]+/fw/0123abc/gsp/test-fw\.bin: its SHA-256 is [0-9a-f]{64}, not the table.s; refused$'
+                expect_line '^firmware: test/gsp/test-fw\.bin: no source gave it as the table says; nothing of it is left$'
+                expect_line '^fw-wrong-status 1$'
+                expect_line "^ls: cannot access '/tmp/fw-wrong/test': No such file or directory\$"
+                expect_line "^ls: cannot access '/tmp/fw-wrong/\\.firmware\\.part': No such file or directory\$"
             fi
+            # Every PCI device in /sys, as Linux lays them out (the host
+            # bridge's vendor and class), and `firmware` with its own
+            # table: no device here needs it, nothing fetched.
+            expect_line '0000:00:00\.0 -> \.\./\.\./\.\./devices/pci0000:00/0000:00:00\.0$'
+            expect_line '^0x8086$'
+            expect_line '^0x060000$'
+            expect_line '^nvidia-gb20x-gsp: no device here$'
+            expect_line '^  nvidia/gb202/gsp/gsp-570\.144\.bin: not in place$'
+            expect_line '^firmware: no device here needs firmware of the table$'
+            expect_line '^fw-none-status 0$'
             if (($(grep -c '^userland: the tree was unpacked before ' "$log") != 1)); then fail "the install after the removal found a tree unpacked before"; fi
             if grep -q '^userland: .*: \(no connection\|nothing came\|the connection\)' "$log"; then fail "a fetch failed on the way: $(grep '^userland: ' "$log" | head -5 | tr '\n' ' ')"; fi
             # What the host served, each through the redirect: the three
@@ -3655,6 +3736,9 @@ run_scenario() {
             log="$out/userland_debian/serial-clean.log"
             local failed_before_debian=${#failures[@]}
             expect_line '^info\(boot\): [a-z0-9]+: the userland debian \(/var/lib/myos/userlands/debian\), over the whole tree$'
+            # The volume's /usr/lib/firmware/updates mounted into the
+            # tree: what MyOS alone wrote there is seen under Debian.
+            expect_line '^firmware-updates updates firmware-of-myos$'
             expect_line '^dash$'
             expect_line '^audit=0$'
             # The install's `apt-get clean`: nothing in apt's cache but

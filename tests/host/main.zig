@@ -35,6 +35,8 @@ test {
     std.testing.refAllDecls(@import("untar_test.zig"));
     std.testing.refAllDecls(@import("deb_test.zig"));
     std.testing.refAllDecls(@import("http_get_test.zig"));
+    std.testing.refAllDecls(@import("firmware_test.zig"));
+    std.testing.refAllDecls(@import("pci_sysfs_test.zig"));
     std.testing.refAllDecls(@import("net_peer_test.zig"));
     std.testing.refAllDecls(@import("ramfs_test.zig"));
     std.testing.refAllDecls(@import("devices_test.zig"));

@@ -192,6 +192,11 @@ pub const File = enum {
     /// A file of a DRM node a driver that is a process serves, in `/sys`:
     /// the argument says which (`drm/served.zig`, `served.sysText`).
     drm_served,
+    /// A file of a PCI device's directory in `/sys` (`pcisys.zig`): two
+    /// kinds of four files each, the argument the device and the file
+    /// (`pci_sysfs.argOf`).
+    pci_a,
+    pci_b,
 };
 
 /// The file kind of an input device's attributes of `group`
@@ -418,6 +423,10 @@ pub fn ueventDevice(file: File, arg: u8, buf: []u8) ?struct { devpath: []const u
         .drm_served => {
             const d = @import("drm/served.zig").ueventDevice(arg) orelse return null;
             return .{ .devpath = d.devpath, .subsystem = d.subsystem };
+        },
+        .pci_a, .pci_b => {
+            const devpath = @import("pcisys.zig").ueventDevice(@intFromBool(file == .pci_b), arg) orelse return null;
+            return .{ .devpath = devpath, .subsystem = "pci" };
         },
         else => return null,
     }
@@ -767,8 +776,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .cpu_cache => cacheText(arg),
         .block_size, .block_model => blockText(file, arg),
         .input_a, .input_b, .input_c => inputText(file, arg),
-        .drm_sys => @import("drm/drm.zig").sysText(arg),
-        .drm_served => @import("drm/served.zig").sysText(arg),
+        .drm_sys, .drm_served, .pci_a, .pci_b => deviceText(file, arg),
         .maps => user_memory.describe(p),
         .status => (try statusText(p, null)).?,
         .cpuinfo => cpuinfoText(),
@@ -779,6 +787,17 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .mountinfo => mountsText(p, true),
         .loginuid, .sessionid => auditText(file, p),
         else => smallText(file, p),
+    };
+}
+
+/// `generateArg` of a device's file in `/sys`: a DRM node's, one a
+/// driver process serves, a PCI device's.
+noinline fn deviceText(file: File, arg: u8) error{OutOfMemory}![]u8 {
+    return switch (file) {
+        .drm_sys => @import("drm/drm.zig").sysText(arg),
+        .drm_served => @import("drm/served.zig").sysText(arg),
+        .pci_a, .pci_b => @import("pcisys.zig").sysText(@intFromBool(file == .pci_b), arg),
+        else => unreachable,
     };
 }
 
@@ -819,7 +838,7 @@ noinline fn auditText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
 /// `generateArg` of the short texts.
 noinline fn smallText(file: File, p: *proc.Process) error{OutOfMemory}![]u8 {
     switch (file) {
-        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .drm_served, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile, .mounts, .mountinfo, .loginuid, .sessionid => unreachable, // `generateArg`'s
+        .cpu_cache, .block_size, .block_model, .input_a, .input_b, .input_c, .drm_sys, .drm_served, .pci_a, .pci_b, .maps, .status, .cpuinfo, .syscalls, .lockstat, .profile, .mounts, .mountinfo, .loginuid, .sessionid => unreachable, // `generateArg`'s
         .stat => {
             // pid (comm) state ppid pgrp session tty tpgid flags, four
             // fault counts, utime stime cutime cstime, priority nice

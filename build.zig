@@ -174,12 +174,20 @@ pub fn build(b: *std.Build) void {
     accounts.addImport("pwhash", pwhash);
     http_get.addImport("util", util);
     http_get.addImport("net_text", net_text);
+    // What `firmware` (app/bin/firmware.zig) reads its table with and
+    // fetches by; tested on the host.
+    const firmware = b.createModule(.{
+        .root_source_file = b.path("app/firmware.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
+    firmware.addImport("http_get", http_get);
     util.addImport("dns_text", dns_text);
     inline for (.{
-        "sh",       "init",  "echo", "cat",   "ls",     "pwd",      "mkdir", "rmdir",
-        "rm",       "clear", "true", "false", "sleep",  "env",      "kill",  "ps",
-        "wc",       "head",  "nc",   "ping",  "reboot", "poweroff", "seed",  "userland",
-        "profiles", "login",
+        "sh",       "init",  "echo",     "cat",   "ls",     "pwd",      "mkdir", "rmdir",
+        "rm",       "clear", "true",     "false", "sleep",  "env",      "kill",  "ps",
+        "wc",       "head",  "nc",       "ping",  "reboot", "poweroff", "seed",  "userland",
+        "profiles", "login", "firmware",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -200,10 +208,13 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("accounts", accounts);
         exe.root_module.addImport("deb", deb);
         exe.root_module.addImport("http_get", http_get);
+        exe.root_module.addImport("firmware", firmware);
         exe.root_module.addImport("profile_text", profile_text);
         exe.root_module.addImport("profile_table", profile_table);
         // The list of the packages `userland install debian` fetches.
         if (comptime std.mem.eql(u8, name, "userland")) exe.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
+        // The table of the firmware `firmware fetch` brings.
+        if (comptime std.mem.eql(u8, name, "firmware")) exe.root_module.addAnonymousImport("firmware_list", .{ .root_source_file = b.path("app/firmware.list") });
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
     }
     // `myos-install` (app/bin/myos-install.zig): MyOS onto a disk, with
@@ -806,6 +817,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "untar", "app/untar.zig" },
         .{ "deb", "app/deb.zig" },
         .{ "http_get", "app/http_get.zig" },
+        .{ "firmware", "app/firmware.zig" },
+        .{ "pci_sysfs", "src/kernel/pci_sysfs.zig" },
         .{ "userland_list", "tools/userland-list/list.zig" },
         .{ "screen_check", "tools/screen-check/screen.zig" },
         .{ "screen_desktop", "tools/screen-check/desktop.zig" },
@@ -879,6 +892,8 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     // The list `userland` carries and the pinned seed's packages, which
     // the tests hold against each other.
     tests.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
+    // And the firmware table `firmware` carries.
+    tests.root_module.addAnonymousImport("firmware_list", .{ .root_source_file = b.path("app/firmware.list") });
     tests.root_module.addAnonymousImport("seed_packages", .{ .root_source_file = b.path("tools/seed/packages.txt") });
     // And the list of the archive CI's `apt` is served, with the names it
     // was made for.
@@ -922,6 +937,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     imports.get("http_get").?.addImport("util", imports.get("util").?);
     imports.get("profile_text").?.addImport("profile_table", imports.get("profile_table").?);
     imports.get("http_get").?.addImport("net_text", imports.get("net_text").?);
+    imports.get("firmware").?.addImport("http_get", imports.get("http_get").?);
     // And `tools/mkgpt` the same block layer, so its devices are the tests'.
     imports.get("mkgpt").?.addImport("block", imports.get("block").?);
     // `myos-install`'s layout, with the GPT code it writes the table with.

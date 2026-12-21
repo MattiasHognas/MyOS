@@ -31,7 +31,11 @@
 //! deleting its directory, and another is put beside it, with nothing
 //! else moved. The volume's own `/root` and `/home` are mounted over
 //! the tree's (made if they are not there), so the homes are the same
-//! files whichever userland is laid over, or none. The rest of the
+//! files whichever userland is laid over, or none; and so is its
+//! `/usr/lib/firmware/updates` (`FIRMWARE_UPDATES`), where MyOS's
+//! `firmware` puts the device firmware it fetches, read before
+//! `/usr/lib/firmware` as Linux reads it: MyOS's own, seen under every
+//! userland and kept when one is removed. The rest of the
 //! volume's root (MyOS's own state when no userland is named) is not
 //! seen while one is. With none named, or a link of another shape, the
 //! volume's root is laid over the image, as it always was; and so with
@@ -158,9 +162,16 @@ var userland_name_len: usize = 0;
 var userland_path: [USERLANDS.len + 1 + NAME_MAX]u8 = undefined;
 var userland_path_len: usize = 0;
 var tree_fs: vfs.Fs = undefined;
-/// The volume's `/root` and `/home`, mounted over the tree's.
-var home_fs: [2]vfs.Fs = undefined;
-const HOMES = [_]struct { path: []const u8, mode: u16 }{ .{ .path = "/root", .mode = 0o700 }, .{ .path = "/home", .mode = 0o755 } };
+/// The directory of the device firmware MyOS fetches (`app/bin/firmware.zig`).
+pub const FIRMWARE_UPDATES = "/usr/lib/firmware/updates";
+/// The volume's `/root`, `/home` and `FIRMWARE_UPDATES`, mounted over the
+/// tree's.
+var home_fs: [3]vfs.Fs = undefined;
+const HOMES = [_]struct { path: []const u8, mode: u16 }{
+    .{ .path = "/root", .mode = 0o700 },
+    .{ .path = "/home", .mode = 0o755 },
+    .{ .path = FIRMWARE_UPDATES, .mode = 0o755 },
+};
 
 /// The word of the command line that lays no userland over the image
 /// (`userland=none`), whatever the volume names: no userland has it as
@@ -254,18 +265,26 @@ noinline fn markedForRemoval(name: []const u8) bool {
 /// where it is not there yet (mode 0755, user 0's); false, said in the
 /// log, if one cannot be.
 fn madeDirs(path: []const u8) bool {
-    const mk = state_fs.mkdir orelse return false;
+    madeEach(path, path.len) catch |e| {
+        log.warn("{s} on the state volume: {s}; the volume's root is laid over the image", .{ path, @errorName(e) });
+        return false;
+    };
+    return true;
+}
+
+/// Every directory of `path` (absolute, plain) on the state volume that
+/// ends at or before `upto`, made where it is not there yet (mode 0755,
+/// user 0's).
+fn madeEach(path: []const u8, upto: usize) vfs.ChangeError!void {
+    const mk = state_fs.mkdir orelse return error.ReadOnly;
     var at: usize = 1;
-    while (at <= path.len) {
+    while (at <= upto) {
         const end = std.mem.indexOfScalarPos(u8, path, at, '/') orelse path.len;
+        if (end > upto) break;
         const dir = path[0..end];
-        if (!isDirOnState(dir)) onState(mk, dir, 0o755, 0, 0) catch |e| {
-            log.warn("{s} on the state volume: {s}; the volume's root is laid over the image", .{ dir, @errorName(e) });
-            return false;
-        };
+        if (!isDirOnState(dir)) try onState(mk, dir, 0o755, 0, 0);
         at = end + 1;
     }
-    return true;
 }
 
 /// `mk` (the state volume's `mkdir`) of `path` there, the name given as
@@ -282,17 +301,23 @@ fn isDirOnState(path: []const u8) bool {
     return f(state_fs.ctx, path);
 }
 
-/// The volume's `/root` and `/home` mounted over the userland's (made on
-/// the volume, with Debian's modes, where they are not there yet).
+/// The volume's `/root`, `/home` and `FIRMWARE_UPDATES` mounted over the
+/// userland's (made on the volume, with Debian's modes, where they are
+/// not there yet, the directories above them 0755). The firmware's
+/// directory is made in the tree too, empty, so that a listing of its
+/// parent there shows it.
 noinline fn mountHomes() void {
     for (HOMES, &home_fs) |h, *fs| {
         if (!isDirOnState(h.path)) {
             const mk = state_fs.mkdir orelse return;
+            const parent = std.mem.lastIndexOfScalar(u8, h.path, '/') orelse 0;
+            madeEach(h.path, parent) catch {};
             onState(mk, h.path, h.mode, 0, 0) catch |e| {
                 log.warn("{s} on the state volume: {s}; the userland's own is seen", .{ h.path, @errorName(e) });
                 continue;
             };
         }
+        if (h.path.ptr == FIRMWARE_UPDATES.ptr) madeInTree(h.path);
         if (!subtree.make(heap.allocator, &state_fs, h.path, fs)) {
             log.warn("{s}: no memory; the userland's own is seen", .{h.path});
             continue;
@@ -302,6 +327,17 @@ noinline fn mountHomes() void {
             subtree.destroy(fs.*);
         };
     }
+}
+
+var in_tree_path: [USERLANDS.len + 1 + NAME_MAX + FIRMWARE_UPDATES.len]u8 = undefined;
+
+/// `path` made in the userland's tree on the volume, where it is not
+/// there yet; said in the log if it cannot be (the mount is made all the
+/// same: only a listing of the parent leaves it out).
+fn madeInTree(path: []const u8) void {
+    const tree = userland_path[0..userland_path_len];
+    const full = std.fmt.bufPrint(&in_tree_path, "{s}{s}", .{ tree, path }) catch return;
+    madeEach(full, full.len) catch |e| log.warn("{s} on the state volume: {s}; a listing of its parent leaves it out", .{ full, @errorName(e) });
 }
 
 /// `m` as one of an overlay's locks (`overlay.Lock`).

@@ -1,0 +1,20 @@
+# The device firmware `firmware fetch` brings for the devices a machine
+# has (app/firmware.zig says how this is read): upstream linux-firmware
+# at a pinned commit, each file's SHA-256 checked, its licence beside it.
+# Never shipped in an image, never from a distribution's packages.
+
+# linux-firmware's tag 20261124.
+commit c46910a4cbd8332ac45205424c5383dfbcb99ac5
+# The canonical place, then GitLab's official mirror.
+source https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/{path}?id={commit}
+source https://gitlab.com/kernel-firmware/linux-firmware/-/raw/{commit}/{path}
+
+# NVIDIA's GB20x (RTX 50): the GSP firmware 570.144 its driver
+# (/usr/lib/myos/drivers/nvidia) loads. Every GB20x reads gb202's;
+# linux-firmware keeps the GSP image of the whole 570 series under ga102.
+package nvidia-gb20x-gsp
+match 10de:2c05
+file nvidia/gb202/gsp/fmc-570.144.bin nvidia/gb202/gsp/fmc-570.144.bin cb59a35c1d4bd1274d7267fd10243c29f843ff41c851b9cbd59f5af2ddd7fece
+file nvidia/gb202/gsp/bootloader-570.144.bin nvidia/gb202/gsp/bootloader-570.144.bin d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071
+file nvidia/ga102/gsp/gsp-570.144.bin nvidia/gb202/gsp/gsp-570.144.bin a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f
+licence LICENSES/LICENCE.nvidia nvidia/LICENCE.nvidia bc5225a57f49c5249dcf238e4ae6437811677a2a8a7f579c3d839e058653ee44

@@ -23,7 +23,10 @@
 # (`debian.removing`, two files and a directory: deleted first and
 # counted apart; the tree deleted, the volume's room back, the file in
 # /root as it was), then once more with --yes (nothing to remove); and
-# the install again, which fetches and unpacks all three anew. Last,
+# the install again, which fetches and unpacks all three anew. Then
+# every PCI device in /sys/bus/pci/devices, as Linux lays them out, and
+# `firmware` with its own table: no device of the machine needs any of
+# it, so nothing is fetched (and nothing needs the network). Last,
 # where the host has openssl, the same over https with MyOS's own
 # fetcher (session-userland-https.txt, at #https). The
 # answers are typed a key at a time (`\x6e` is n, `\x79` y, `\x0d`
@@ -77,6 +80,11 @@ echo gone-status $?
 userland install debian --archive http://10.0.2.2:@PORT@/ --list http://10.0.2.2:@PORT@/file/good.list --sha256 @GOOD_SHA@
 echo anew-status $?
 cat /var/lib/myos/userlands/debian/usr/share/userland-test/gamma
+ls -l /sys/bus/pci/devices
+cat /sys/bus/pci/devices/0000:00:00.0/vendor /sys/devices/pci0000:00/0000:00:00.0/class
+firmware list
+firmware fetch
+echo fw-none-status $?
 #https
 exit 0
 #login root
