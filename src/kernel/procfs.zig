@@ -776,9 +776,7 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .cpu_cache => cacheText(arg),
         .block_size, .block_model => blockText(file, arg),
         .input_a, .input_b, .input_c => inputText(file, arg),
-        .drm_sys => @import("drm/drm.zig").sysText(arg),
-        .drm_served => @import("drm/served.zig").sysText(arg),
-        .pci_a, .pci_b => @import("pcisys.zig").sysText(@intFromBool(file == .pci_b), arg),
+        .drm_sys, .drm_served, .pci_a, .pci_b => deviceText(file, arg),
         .maps => user_memory.describe(p),
         .status => (try statusText(p, null)).?,
         .cpuinfo => cpuinfoText(),
@@ -789,6 +787,17 @@ pub fn generateArg(file: File, p: *proc.Process, arg: u8) error{OutOfMemory}![]u
         .mountinfo => mountsText(p, true),
         .loginuid, .sessionid => auditText(file, p),
         else => smallText(file, p),
+    };
+}
+
+/// `generateArg` of a device's file in `/sys`: a DRM node's, one a
+/// driver process serves, a PCI device's.
+noinline fn deviceText(file: File, arg: u8) error{OutOfMemory}![]u8 {
+    return switch (file) {
+        .drm_sys => @import("drm/drm.zig").sysText(arg),
+        .drm_served => @import("drm/served.zig").sysText(arg),
+        .pci_a, .pci_b => @import("pcisys.zig").sysText(@intFromBool(file == .pci_b), arg),
+        else => unreachable,
     };
 }
 
