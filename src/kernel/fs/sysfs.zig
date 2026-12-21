@@ -39,6 +39,7 @@ const procfs = @import("../procfs.zig");
 const evdev = @import("../input/evdev.zig");
 const drm = @import("../drm/drm.zig");
 const served = @import("../drm/served.zig");
+const pcisys = @import("../pcisys.zig");
 
 /// The device numbers `stat` gives everything of them, wherever they are
 /// mounted: the ones they always had here.
@@ -234,6 +235,8 @@ fn whatFull(i: *const Instance, full: []const u8, out: *vfs.What, target: []u8) 
         if (card) |node| return cardWhat(i, node, full, out, target);
         const node_of = served.sysFind(full) catch return;
         if (node_of) |node| return servedWhat(i, node, full, out, target);
+        const pci_node = pcisys.find(full) catch return;
+        if (pci_node) |node| return pciWhat(i, node, full, out, target);
         const input = evdev.sysFind(full, &link) catch return;
         if (input) |node| return inputWhat(i, node, full, out, target);
     }
@@ -400,7 +403,8 @@ fn nextListed(i: *const Instance, full: []const u8, cookie: *u64, name_buf: []u8
         if (nextBlock(i, full, at, cookie, name_buf, out)) return false;
     }
     if (at < SERVED_COOKIE and nextCard(full, at, cookie, name_buf, added)) return true;
-    return nextServed(full, at, cookie, name_buf, added);
+    if (at < PCI_COOKIE and nextServed(full, at, cookie, name_buf, added)) return true;
+    return nextPci(full, at, cookie, name_buf, added);
 }
 
 /// For `nextListed`: the next entry of `full` among the files `/sys`
@@ -512,6 +516,57 @@ fn servedWhat(i: *const Instance, node: served.SysNode, full: []const u8, out: *
     switch (node) {
         .directory => out.* = .{ .kind = .directory, .handle = core.fixedHandle(i.dir_kind, 0, 0, full) },
         .file => |arg| out.* = .{ .kind = .file, .handle = core.fixedHandle(i.file_kind, @intCast(@backingInt(procfs.File.drm_served)), arg, full) },
+        .link => |t| {
+            const n = @min(t.len, target.len);
+            @memcpy(target[0..n], t[0..n]);
+            out.* = .{ .kind = .symlink, .handle = core.fixedHandle(i.dir_kind, 0, 0, full), .target_len = t.len };
+        },
+    }
+}
+
+/// Where the PCI devices' entries of a directory begin among a listing's
+/// cookies, past the DRM nodes' (`nextFull`).
+const PCI_COOKIE: u64 = 1 << 48;
+
+/// For `nextListed`: the next entry of `full` among the PCI devices'
+/// (`pcisys.next`), into `added`, leaving out what the display card or a
+/// DRM node lists there already; false at the end, and for a name that
+/// does not fit.
+noinline fn nextPci(full: []const u8, at: u64, cookie: *u64, name_buf: []u8, added: *Added) bool {
+    var pci_at = at -| PCI_COOKIE;
+    while (true) {
+        const e = pcisys.next(full, &pci_at) orelse return false;
+        cookie.* = procfs.sys_tree.len + PCI_COOKIE + pci_at;
+        if (listedElsewhere(full, e.name)) continue;
+        if (e.name.len > name_buf.len) return false;
+        @memcpy(name_buf[0..e.name.len], e.name);
+        added.* = .{ .name = name_buf[0..e.name.len], .kind = switch (e.kind) {
+            .directory => .directory,
+            .file => .file,
+            .link => .symlink,
+        } };
+        return true;
+    }
+}
+
+/// Whether the display card's or a DRM node's layout has `name` in `dir`.
+noinline fn listedElsewhere(dir: []const u8, name: []const u8) bool {
+    var buf: [160]u8 = undefined;
+    const path = std.fmt.bufPrint(&buf, "{s}/{s}", .{ dir, name }) catch return true;
+    const card = drm.sysFind(path) catch return true;
+    if (card != null) return true;
+    const node = served.sysFind(path) catch return true;
+    return node != null;
+}
+
+/// `what` of a path of a PCI device's (`pcisys.zig`), as `cardWhat`.
+fn pciWhat(i: *const Instance, node: pcisys.core.Node, full: []const u8, out: *vfs.What, target: []u8) void {
+    switch (node) {
+        .directory => out.* = .{ .kind = .directory, .handle = core.fixedHandle(i.dir_kind, 0, 0, full) },
+        .file => |f| {
+            const kind: procfs.File = if (f.group == 0) .pci_a else .pci_b;
+            out.* = .{ .kind = .file, .handle = core.fixedHandle(i.file_kind, @intCast(@backingInt(kind)), f.arg, full) };
+        },
         .link => |t| {
             const n = @min(t.len, target.len);
             @memcpy(target[0..n], t[0..n]);

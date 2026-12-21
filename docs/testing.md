@@ -153,7 +153,10 @@ snapshot archive does. Its boots:
    unpacks all three and fails at the step that needs `dpkg` (the tree
    has none). Then `userland remove debian`: answered `n`, answered `y`
    (the tree deleted, the room back, `/root` untouched), and `--yes`
-   with nothing left to remove; and the install once more. Last, where
+   with nothing left to remove; and the install once more. Then every
+   PCI device in `/sys/bus/pci/devices` (the host bridge's link, vendor
+   and class), and `firmware` with its own table: no device of the
+   machine needs any of it, so nothing is fetched. Last, where
    the host has `openssl`, MyOS's own fetcher over https
    (`session-userland-https.txt`): two `openssl s_server -WWW`, one
    with a certificate for 10.0.2.2 and one for another name, both made
@@ -161,6 +164,12 @@ snapshot archive does. Its boots:
    the list and the three packages fetched over TLS into a tree on
    `/tmp`, the server for another name refused as not for this host,
    and the right one refused where the bundle lacks its certificate.
+   Then `firmware fetch` over the same two servers with tables the
+   script types in and the device 10de:2c05 given: a small firmware
+   file and its licence fetched from the right server after the one for
+   another name is refused, a package for another device left alone, a
+   second run keeping both, and a file whose SHA-256 differs refused
+   with nothing of it left (no directory, no temporary file).
 2. **A removal cut by the power** (`userland_cut`,
    `session-userland-reboot.txt`): the test kernel renames the tree to
    `debian.removing` before `init` starts, and `init` finishes the
@@ -178,9 +187,11 @@ snapshot archive does. Its boots:
 4. **MyOS alone** (`userland_alone`, `session-userland-alone.txt`):
    `userland=none` on the command line, as the installed disk's "MyOS
    alone" entry has it; no userland is laid although the link names the
-   tree.
+   tree. A file is written into the volume's `/usr/lib/firmware/updates`.
 5. **Into Debian** (`userland_installed`, `session-userland-debian.txt`):
-   the shell is `dash`, `dpkg --audit` is clean, 69 of 69 packages are
+   the file MyOS alone wrote in `/usr/lib/firmware/updates` is there
+   (the kernel mounts the volume's directory into the tree); the shell
+   is `dash`, `dpkg --audit` is clean, 69 of 69 packages are
    `ii`; a package fetched with `apt-helper` and installed from the
    file; the tests' self-contained .NET program run under Debian's own C
    library; `apt-get` against a small archive the script makes (update,

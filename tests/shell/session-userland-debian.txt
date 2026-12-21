@@ -38,8 +38,11 @@
 # archive, what session-userland-mark.txt does (Debian marked to be
 # removed), put in at the line #mark; with the archive that is done in
 # the boot after this one (session-userland-restart.txt).
+# First, the volume's /usr/lib/firmware/updates, which the kernel mounts
+# into the tree: the file "MyOS alone" wrote there is seen.
 #login root
 readlink /bin/sh
+echo firmware-updates $(ls /usr/lib/firmware | grep -x updates) $(cat /usr/lib/firmware/updates/marker)
 dpkg --audit; echo audit=$?
 echo apt-cache: $(ls -A /var/cache/apt) / archives: $(ls -A /var/cache/apt/archives) / partial: $(ls -A /var/cache/apt/archives/partial | wc -l)
 echo bootstrap-log $(grep -c "^Setting up " /var/log/bootstrap.log) $(grep -cx the-session-hook-fails /var/log/bootstrap.log) $(grep -c "subprocess was interrupted" /var/log/bootstrap.log)

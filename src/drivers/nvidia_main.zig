@@ -3,8 +3,9 @@
 //! root. The kernel does not start it: it has not yet run on the card.
 //!
 //! It claims the card through its node, maps its registers (BAR 0, 16 MiB),
-//! reads GSP-RM's firmware from `/usr/lib/firmware/nvidia/gb202/gsp/`
-//! (fetched onto the machine, not shipped: docs/using.md), and brings the
+//! reads GSP-RM's firmware from `nvidia/gb202/gsp/` in
+//! `/usr/lib/firmware/updates`, else in `/usr/lib/firmware` (fetched onto
+//! the machine by `firmware fetch`, not shipped: docs/using.md), and brings the
 //! card up to GSP-RM running (`nvidia_driver.zig`). It logs what it found,
 //! stops GSP-RM again and ends: nothing more is driven yet.
 //!
@@ -80,14 +81,17 @@ const FILE_MAX = 96 << 20;
 var scratch: [gsp.MAX_ELEMENT]u8 = undefined;
 var small: [2][512 << 10]u8 = undefined;
 
-const DIR = "/usr/lib/firmware/";
+/// Where firmware is read from, in Linux's order: `updates/` first, where
+/// MyOS's `firmware fetch` puts what it fetches (MyOS's own directory,
+/// seen under every userland), then the directory itself.
+const DIRS = [_][:0]const u8{ "/usr/lib/firmware/updates/", "/usr/lib/firmware/" };
 
 fn readInto(comptime name: []const u8, buf: []u8) ?[]const u8 {
-    const n = proc.readFile(DIR ++ name, buf) orelse {
-        log(.err, "cannot read " ++ DIR ++ name ++ " (fetched onto the machine: see docs/using.md)", .{});
-        return null;
-    };
-    return buf[0..n];
+    inline for (DIRS) |dir| {
+        if (proc.readFile(dir ++ name, buf)) |n| return buf[0..n];
+    }
+    log(.err, "cannot read " ++ name ++ " in " ++ DIRS[0] ++ " or " ++ DIRS[1] ++ " (`firmware fetch` brings it: see docs/using.md)", .{});
+    return null;
 }
 
 /// A BAR's physical address from configuration space (64-bit when its

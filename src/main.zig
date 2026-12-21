@@ -114,6 +114,7 @@ pub const kernel = struct {
     pub const timerfd = @import("kernel/timerfd.zig");
     pub const posix_timer = @import("kernel/posix_timer.zig");
     pub const pcidev = @import("kernel/pcidev.zig");
+    pub const pcisys = @import("kernel/pcisys.zig");
     pub const pcinet = @import("kernel/pcinet.zig");
     pub const pcblock = @import("kernel/pcblock.zig");
     pub const pcinput = @import("kernel/pcinput.zig");
@@ -655,6 +656,7 @@ noinline fn initRest() void {
     kernel.pagecache.init(); // before the disks: they may be read through it from now on
     initrd_image = findModule("initrd.tar") orelse @panic("no initrd.tar module");
     pci.scan();
+    kernel.pcisys.init(); // every device in /sys/bus/pci
     // The machine's drivers: the PCI core calls each probe with the
     // devices found that it matches, so nothing here has to know which
     // drivers the machine has.

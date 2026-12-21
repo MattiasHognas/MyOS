@@ -1474,6 +1474,22 @@ nothing of MyOS may need Debian's curl or OpenSSL to get it.
 - What is fetched is still checked by the caller against a checksum it
   already has (a package's in the list, a firmware file's pinned): TLS
   says who served it, the checksum what it is.
+- **Device firmware is fetched for the hardware present, by `firmware`**
+  (2026-12-21, my decision): as Debian's installer installs the
+  firmware packages of the devices it finds, by their PCI ids. One small
+  table (`app/firmware.list`): packages, each with the PCI
+  devices it is for (vendor and device ids, or a class) and its files
+  (the path in linux-firmware, where it goes, the SHA-256), the
+  licence among them, at one pinned commit, from git.kernel.org and
+  then GitLab's official mirror. A package manager of MyOS's own later
+  takes the table's place. The devices are read from
+  `/sys/bus/pci/devices`, where every PCI device is, as on Linux.
+  The files go to `/usr/lib/firmware/updates`, Linux's directory read
+  first, which is MyOS's own on the state volume and the kernel mounts
+  into every userland as it mounts `/root` and `/home`: seen under
+  Debian, kept when Debian is removed. A file is written to a temporary
+  name and renamed into place only once its SHA-256 is right, so a
+  failed or wrong download leaves nothing. Only user 0 fetches.
 
 ## Names and the VFS
 
@@ -3019,10 +3035,12 @@ through its node, and written before it ran on the card:
 - **Its firmware is upstream's, pinned, and not shipped.** The three
   files (61 MiB, nearly all GSP-RM's image) come from linux-firmware
   at the commit rtw89's do, each checked by SHA-256, NVIDIA's licence
-  beside them, into `/usr/lib/firmware/nvidia/gb202/gsp/`. No image
-  carries them: the machine that has the card fetches them, by one
-  mechanism that becomes one firmware package later. The host tests and
-  CI keep cached copies (`scripts/fetch-firmware.sh`).
+  beside them, into `nvidia/gb202/gsp/` of `/usr/lib/firmware/updates`,
+  which the driver reads before `/usr/lib/firmware`. No image carries
+  them: the machine that has the card fetches them with `firmware fetch`
+  (above, in the fetcher's section), whose table is the one firmware
+  package so far. The host tests and CI keep cached copies
+  (`scripts/fetch-firmware.sh`).
 - **Its DMA memory under `RLIMIT_MEMLOCK`.** It pins about 62 MiB,
   worked out from the files' sizes (`nvidia_driver.MEMLOCK_570_144`),
   less than nouveau pins for the same boot. Whoever starts it raises the
@@ -3499,7 +3517,9 @@ volume, named for laying over the root by the link
 `/var/lib/myos/userland`, or by `userland=<name>` on the command line.
 The tree is the overlay's writable layer, so all a userland writes is
 in it and it can be taken away whole; the volume's `/root` and `/home`
-are mounted over it, so the homes outlive it.
+are mounted over it, so the homes outlive it, and so is its
+`/usr/lib/firmware/updates` (2026-12-21), so the firmware MyOS
+fetched is seen under every userland and outlives it.
 
 `userland=none` lays none (2026-12-13): the installed disk's second
 boot entry, "MyOS alone", so a userland whose shell or C library is

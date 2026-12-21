@@ -256,8 +256,9 @@ it was given. The prompt is then Debian's, and it is ordinary Debian:
 # apt install curl ca-certificates sudo
 ```
 
-`/root` and `/home` belong to the disk itself, not to Debian's tree;
-everything else (`/etc`, `/var`, `/usr`) is the tree's. Users and
+`/root`, `/home` and `/usr/lib/firmware/updates` (the firmware
+`firmware fetch` brings) belong to the disk itself, not to Debian's
+tree; everything else (`/etc`, `/var`, `/usr`) is the tree's. Users and
 privileges work as on Linux: `useradd` and `chpasswd` make users and
 set passwords, `su` changes user with a password, and `sudo` works for
 users with a line in `/etc/sudoers.d`. Programs built for Linux x86-64
@@ -470,30 +471,35 @@ The next boot from the first entry is then MyOS's own as well.
 ### An NVIDIA card
 
 The driver of NVIDIA's RTX 50 cards needs NVIDIA's GSP firmware, which
-no image of MyOS carries (61 MiB, for one family of cards). It is
-fetched from upstream linux-firmware at the commit MyOS pins, each file
-checked against its SHA-256, NVIDIA's licence beside them, as root
-under Debian (with `curl` installed):
+no image of MyOS carries (61 MiB, for one family of cards). `firmware`
+fetches it, as root, at MyOS's prompt or under Debian: it finds the
+card among the machine's PCI devices and fetches the files its table
+has for it, from upstream linux-firmware at the commit MyOS pins, over
+https from git.kernel.org (GitLab's official mirror where that fails),
+each checked against its SHA-256, with NVIDIA's licence beside them:
 
 ```
-# mkdir -p /usr/lib/firmware/nvidia/gb202/gsp
-# cd /usr/lib/firmware/nvidia
-# base=https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain
-# id=c46910a4cbd8332ac45205424c5383dfbcb99ac5
-# for f in fmc bootloader; do curl -fsSL -o gb202/gsp/$f-570.144.bin "$base/nvidia/gb202/gsp/$f-570.144.bin?id=$id"; done
-# curl -fsSL -o gb202/gsp/gsp-570.144.bin "$base/nvidia/ga102/gsp/gsp-570.144.bin?id=$id"
-# curl -fsSL -o LICENCE.nvidia "$base/LICENSES/LICENCE.nvidia?id=$id"
-# sha256sum -c <<'EOF'
-cb59a35c1d4bd1274d7267fd10243c29f843ff41c851b9cbd59f5af2ddd7fece  gb202/gsp/fmc-570.144.bin
-d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071  gb202/gsp/bootloader-570.144.bin
-a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f  gb202/gsp/gsp-570.144.bin
-bc5225a57f49c5249dcf238e4ae6437811677a2a8a7f579c3d839e058653ee44  LICENCE.nvidia
-EOF
-gb202/gsp/fmc-570.144.bin: OK
-gb202/gsp/bootloader-570.144.bin: OK
-gb202/gsp/gsp-570.144.bin: OK
-LICENCE.nvidia: OK
+# firmware list
+nvidia-gb20x-gsp: for 0000:01:00.0 (10de:2c05)
+  nvidia/gb202/gsp/fmc-570.144.bin: not in place
+  nvidia/gb202/gsp/bootloader-570.144.bin: not in place
+  nvidia/gb202/gsp/gsp-570.144.bin: not in place
+  nvidia/LICENCE.nvidia (licence): not in place
+# firmware fetch
+firmware: nvidia-gb20x-gsp for 0000:01:00.0 (10de:2c05)
+firmware: fetched nvidia/gb202/gsp/fmc-570.144.bin from git.kernel.org
+firmware: fetched nvidia/gb202/gsp/bootloader-570.144.bin from git.kernel.org
+firmware: fetched nvidia/gb202/gsp/gsp-570.144.bin from git.kernel.org
+firmware: fetched nvidia/LICENCE.nvidia from git.kernel.org
+firmware: fetched 4, in place already 0, not fetched 0 (in /usr/lib/firmware/updates)
 ```
+
+The files go to `/usr/lib/firmware/updates`, which is MyOS's own: the
+same directory at MyOS's prompt and under Debian, and kept when Debian
+is removed. A file that does not come whole, or whose SHA-256 differs,
+leaves nothing behind; a second `firmware fetch` keeps what is in place
+and fetches the rest. Where MyOS runs from its ISO, it refuses: install
+MyOS onto a disk first.
 
 The driver then runs on the card's node. The memory the card reads
 (62 MiB, nearly all the firmware) is counted against the process's

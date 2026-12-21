@@ -7,7 +7,9 @@
 # and the tree are there, Debian's dpkg is not on the path; `userland
 # remove debian` from here would delete the tree and its link, and is
 # answered with n (`\x6e`, then Enter), so the boots after this one find
-# Debian as the install left it.
+# Debian as the install left it. Last, a file written into the
+# volume's /usr/lib/firmware/updates, which the boot into Debian finds
+# in its own (the kernel mounts it into every userland).
 #login root
 ls -l /var/lib/myos
 ls /usr/bin/dpkg
@@ -17,4 +19,6 @@ userland remove debian
 \x6e
 \x0d
 echo alone-declined $?
+mkdir -p /usr/lib/firmware/updates
+echo firmware-of-myos > /usr/lib/firmware/updates/marker
 exit 0

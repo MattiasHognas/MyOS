@@ -103,8 +103,9 @@ not in the repository: the RTL8922AE's (`rtw89/`, 1.8 MiB) and the
 NVIDIA GB20x's GSP firmware (`nvidia/`, 61 MiB). `scripts/build.sh` runs
 it and puts the RTL8922AE's into `/usr/lib/firmware/` (not in the
 `--package-test` image); offline it builds without it, with a warning.
-NVIDIA's goes into no image: a machine with the card fetches it
-([using](using.md#an-nvidia-card)). The host tests that read the real
+NVIDIA's goes into no image: a machine with the card fetches it with
+`firmware fetch` ([using](using.md#an-nvidia-card)), whose table
+(`app/firmware.list`) pins the same files. The host tests that read the real
 firmware files run when `firmware/` has them and are skipped otherwise;
 CI fetches them once in its tools job (cached on the script), so they
 run there, and the release's ISO is checked to hold the RTL8922AE's
