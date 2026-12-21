@@ -151,6 +151,7 @@ pub fn main() noreturn {
     expect(lib.syscall(Sys.fstat, etc, @intFromPtr(&st), 0) == 0 and st.mode & S.IFMT == S.IFDIR, 110);
     expect(lib.read(etc, &buf) == lib.err(.ISDIR) and lib.syscall(Sys.write, etc, bufp, 1) == lib.err(.BADF), 111);
     expect(lib.syscall(Sys.fcntl, etc, 3, 0) == abi.O.RDONLY | abi.O.DIRECTORY, 112);
+    var etc_ssl: usize = 0;
     {
         // `motd`, the test image's accounts (`passwd`, `group`, `shadow`,
         // `nsswitch.conf`), `hosts`, `hostname`, `myos` (the profiles) and
@@ -158,6 +159,7 @@ pub fn main() noreturn {
         // lacks), in whatever order the image has them.
         const etc_list = listing(etc);
         const ssl: usize = if (std.mem.indexOf(u8, etc_list, " ssl") != null) 1 else 0;
+        etc_ssl = ssl;
         var names: usize = 0;
         var it = std.mem.tokenizeScalar(u8, etc_list, ' ');
         while (it.next()) |_| names += 1;
@@ -186,14 +188,15 @@ pub fn main() noreturn {
         } else false;
         expect(!lib.isError(got) and got >= 24 and got == std.mem.readInt(u16, one[16..18], .little) and known and one[18] == abi.DT.REG, 120);
     }
-    // The rest one at a time (`passwd`, `shadow`, the others and `myos`), then the
+    // The rest one at a time (`passwd`, `shadow`, the others, `myos` and
+    // `ssl` where the image has it), then the
     // end.
     var rest_left: usize = 0;
-    while (rest_left < 8) : (rest_left += 1) {
+    while (rest_left < 9) : (rest_left += 1) {
         const got = lib.syscall(Sys.getdents64, etc, bufp, 40); // one record: `nsswitch.conf`'s is 40 bytes
         if (got == 0 or lib.isError(got)) break;
     }
-    expect(rest_left == 7, 121);
+    expect(rest_left == 7 + etc_ssl, 121);
     // The resolver's configuration is there to be read though the image
     // has no such file: the kernel makes it from what the network was told.
     {
