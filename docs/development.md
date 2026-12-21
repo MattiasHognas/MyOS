@@ -1376,7 +1376,7 @@ ever.
 
 glmark2 and vkcube under sway (`desktop_virgl`, KVM, two CPUs, the
 host's GPU through virgl and Venus, vkcube with Venus's fence feedback
-on, before `VN_PERF=no_fence_feedback`): medians of three runs each,
+on): medians of three runs each,
 the two kernels run in turn:
 
 | | glmark2 score | `build` fps | `texture` fps | vkcube, 600 frames |
@@ -1834,6 +1834,23 @@ package
   `check-valid-until=no` and ask for each of the five by name with
   `/trixie-backports`. The `userland` scenario does not add it, and
   installs trixie's 25.0.7 with the rest of `names.txt`.
+  The desktops need 26.1 for Venus: with 25.0.7, vkcube on Venus at
+  times stopped drawing for good under host load with QEMU without KVM
+  (about 1 run of CI's gpu job in 5), its thread polling a fence for
+  ever ("stuck in fence wait") while the host's ring thread
+  (virglrenderer's `vkr_ring_thread`) slept, waiting to be woken
+  (`vkNotifyRingMESA`). The cause was in the guest's driver, where it
+  wakes that thread (`vn_ring_submit_internal` in
+  `src/virtio/vulkan/vn_ring.c`): 25.0.7 stores the ring's tail with
+  release order before it loads the ring's idle flag, the two can pass
+  each other, and the wake-up is then never sent. Mesa fixed the order
+  in 26.0, and with 26.1 vkcube has not hung in the gpu job, which
+  runs it with nothing set in `VN_PERF`. With 25.0.7,
+  `VN_PERF=no_fence_feedback` kept the hang away. One more way to
+  leave the ring asleep is in every version of the driver, Mesa's main
+  included: it sends a wake-up at most once a millisecond, timed after
+  it has read the flag, and can skip one that is needed. It has not
+  shown itself here.
 - **Made** by `tools/archive/make.sh [OUTDIR]`: each snapshot's
   `InRelease` fetched and held to the checksum the script has for it,
   its index to the checksum `InRelease` has for it, each package to its
