@@ -411,6 +411,30 @@ test "pcidev_uapi: a radio's attach, ring counters and scan are checked before u
     a.bands = 0;
     try std.testing.expect(!uapi.wifiAttachValid(&a));
 
+    // The version: this side's by default; a driver built before there
+    // was one (its flags a u16 there, none set in the high half) says 0
+    // in the same 32 bytes, and is not this version.
+    a = .{ .mac = .{ 2, 0, 0, 0, 2, 0 } };
+    try std.testing.expectEqual(@as(u8, 1), uapi.WIFI_VERSION);
+    try std.testing.expectEqual(uapi.WIFI_VERSION, a.version);
+    try std.testing.expect(uapi.wifiVersionOk(&a));
+    try std.testing.expectEqual(@as(usize, 32), @sizeOf(uapi.WifiAttach));
+    try std.testing.expectEqual(@as(usize, 6), @offsetOf(uapi.WifiAttach, "flags"));
+    try std.testing.expectEqual(@as(usize, 7), @offsetOf(uapi.WifiAttach, "version"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(uapi.WifiAttach, "bands"));
+    const Old = extern struct { mac: [6]u8, flags: u16, bands: u32, wiphy: u32, size: u64, offset: u64 };
+    const old: Old = .{ .mac = .{ 2, 0, 0, 0, 2, 0 }, .flags = 1, .bands = 3, .wiphy = 0, .size = 0, .offset = 0 };
+    const seen: *const uapi.WifiAttach = @ptrCast(&old);
+    try std.testing.expectEqual(@as(u8, uapi.WIFI_F_SCAN), seen.flags);
+    try std.testing.expectEqual(@as(u8, 0), seen.version);
+    try std.testing.expect(!uapi.wifiVersionOk(seen));
+    try std.testing.expect(uapi.wifiAttachValid(seen));
+    a.version = uapi.WIFI_VERSION + 1;
+    try std.testing.expect(!uapi.wifiVersionOk(&a));
+    // What the process tells: four kinds, no two the same.
+    try std.testing.expectEqual(@as(u16, 4), uapi.WIFI_RX_LINK_FAILED);
+    try std.testing.expect(uapi.WIFI_RX_LINK_FAILED != uapi.WIFI_RX_FRAME and uapi.WIFI_RX_LINK_FAILED != uapi.WIFI_RX_SCAN_DONE and uapi.WIFI_RX_LINK_FAILED != uapi.WIFI_RX_TX_STATUS);
+
     try std.testing.expectEqual(@as(?u32, 3), uapi.wifiFilled(1, 0xFFFF_FFFE));
     try std.testing.expectEqual(@as(?u32, uapi.WIFI_SLOTS), uapi.wifiFilled(uapi.WIFI_SLOTS, 0));
     try std.testing.expectEqual(@as(?u32, null), uapi.wifiFilled(uapi.WIFI_SLOTS + 1, 0));
@@ -475,16 +499,40 @@ test "a driver's fence signal, waits and signals are checked" {
 }
 
 test "pcidev_uapi: the station's network a radio is told is checked before use" {
-    try expect(@sizeOf(uapi.WifiLink) == 16 and @sizeOf(uapi.WifiLink) <= uapi.WIFI_BUF);
-    // None, a BSSID while joining, associated with an AID.
+    try expect(@sizeOf(uapi.WifiLink) == 20 and @sizeOf(uapi.WifiLink) <= uapi.WIFI_BUF);
+    // None, a BSSID while joining, associated with an AID and the rates
+    // both sides have.
     var l: uapi.WifiLink = .{};
     try expect(l.valid());
     l.bssid = .{ 2, 0, 0, 0, 1, 0 };
     l.freq = 2412;
     try expect(l.valid());
+    // (What an association gives means nothing before it.)
+    l.rates = uapi.WIFI_RATES_ALL;
+    try expect(!l.valid());
+    l.rates = 0;
+    l.beacon_int = 100;
+    try expect(!l.valid());
+    l.beacon_int = 0;
+    l.flags = uapi.WIFI_LINK_SHORT_SLOT;
+    try expect(!l.valid());
+    l.flags = 0;
     l.assoc = 1;
     l.aid = 1;
+    // Associated with no rate cannot be; a rate that is none neither.
+    try expect(!l.valid());
+    l.rates = 0x1000;
+    try expect(!l.valid());
+    l.rates = uapi.WIFI_RATES_CCK;
     try expect(l.valid());
+    l.rates = uapi.WIFI_RATES_ALL;
+    l.flags = uapi.WIFI_LINK_SHORT_SLOT;
+    l.beacon_int = 100;
+    l.dtim_period = 2;
+    try expect(l.valid());
+    l.flags = 2;
+    try expect(!l.valid());
+    l.flags = 0;
     l.aid = 2007;
     try expect(l.valid());
     // An AID that cannot be, one while not associated, associated with
@@ -495,9 +543,14 @@ test "pcidev_uapi: the station's network a radio is told is checked before use" 
     try expect(!l.valid());
     l.assoc = 0;
     l.aid = 5;
+    l.rates = 0;
+    l.beacon_int = 0;
+    l.dtim_period = 0;
     try expect(!l.valid());
     l.aid = 1;
     l.assoc = 1;
+    l.rates = uapi.WIFI_RATES_ALL;
+    try expect(l.valid());
     l.bssid = @splat(0);
     try expect(!l.valid());
     l.bssid[0] = 2;

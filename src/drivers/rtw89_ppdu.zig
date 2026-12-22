@@ -1,9 +1,10 @@
 //! The status the RTL8922AE's MAC reports for each received PPDU: what
 //! the MAC says of it, and the baseband's measurements, of which the
-//! signal strength is taken. Parsed as Linux's `rtw89` parses it
-//! (`rtw89_core_rx_process_ppdu_sts` and what it calls in `core.c`,
-//! `rtw8922a_convert_rpl_to_rssi` and `rtw8922a_query_ppdu`), with every
-//! length the card gives checked against the bytes that are there.
+//! signal strength and the frequency offset are taken. Parsed as Linux's
+//! `rtw89` parses it (`rtw89_core_rx_process_ppdu_sts` and what it calls
+//! in `core.c`, `rtw8922a_convert_rpl_to_rssi` and `rtw8922a_query_ppdu`),
+//! with every length the card gives checked against the bytes that are
+//! there.
 
 const std = @import("std");
 
@@ -59,6 +60,10 @@ pub const Ppdu = struct {
     chan_idx: u8 = 0,
     /// The mean signal to noise ratio, when the frame was OFDM and to us.
     snr: ?u8 = null,
+    /// The carrier frequency offset the baseband measured, when the frame
+    /// was OFDM and to us: the frequency domain's (`cfo_src_fd`), signed,
+    /// in a quarter kHz (S(12,2)).
+    cfo: ?i16 = null,
 
     /// The signal in dBm as a frame of the PPDU gets it
     /// (`rtw8922a_query_ppdu`): the stronger path's.
@@ -179,6 +184,10 @@ pub fn parse(pkt: []const u8, desc: Desc) ?Ppdu {
                 if (!p.to_self) continue;
                 rpl_avg = @intCast(bits(ih, 15, 8));
                 p.snr = @intCast(bits(w(body, 2), 5, 0));
+                // `RTW89_PHY_STS_IE01_W1_FD_CFO`, sign-extended from bit
+                // 11 (what `rtw89_phy_cfo_parse` is given).
+                const fd_cfo: u12 = @intCast(bits(w(body, 1), 19, 8));
+                p.cfo = @as(i12, @bitCast(fd_cfo));
                 const w8 = w(body, 8);
                 rpl_fd = .{ @intCast(bits(w8, 11, 4)), @intCast(bits(w8, 23, 16)) };
                 bw_idx = bits(w(body, 5), 31, 29);

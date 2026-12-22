@@ -38,7 +38,7 @@ pub const CH_MGMT_B0 = 8;
 pub const CH_HI_B0 = 9;
 pub const CH_MGMT_B1 = 10;
 pub const CH_HI_B1 = 11;
-const CHANNELS = [_]u8{ CH_ACH0, CH_ACH1, CH_ACH2, CH_ACH3, CH_MGMT_B0 };
+pub const CHANNELS = [_]u8{ CH_ACH0, CH_ACH1, CH_ACH2, CH_ACH3, CH_MGMT_B0 };
 pub const N_CH = CHANNELS.len;
 
 /// Frames in flight per channel (Linux has 512 WD pages for each), a

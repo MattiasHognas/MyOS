@@ -1423,6 +1423,61 @@ test "rtw89 radio: a PPDU's status gives the signal as Linux reads it" {
     try std.testing.expectEqual(@as(?i8, -110), ppdu.phyRptToDbm(2));
 }
 
+test "rtw89 radio: a PPDU's status gives the frequency offset, counted to its station" {
+    var buf: [512]u8 = undefined;
+    // An OFDM frame to us: the frequency domain's offset in bits 19:8 of
+    // element 1's second word, 12 bits signed (`sign_extend32(t, 11)`).
+    const cases = [_]struct { raw: u32, cfo: i16 }{
+        .{ .raw = 0xFF6, .cfo = -10 },
+        .{ .raw = 0x7FF, .cfo = 2047 },
+        .{ .raw = 0x800, .cfo = -2048 },
+        .{ .raw = 0x0C8, .cfo = 200 },
+    };
+    for (cases) |c| {
+        const e = ie(40, &.{ .{ 0, 1 | 3 << 28 | 100 << 8 }, .{ 1, c.raw << 8 | 0xAB | 0x5 << 20 } });
+        const pkt = ppduPkt(&buf, &.{ 1 | 5 << 8, 0 }, 0, false, .{ 14, 0 }, &e);
+        const p = ppdu.parse(pkt, .{ .to_self = true, .data_rate = 0x180 }).?;
+        try std.testing.expectEqual(@as(?i16, c.cfo), p.cfo);
+    }
+    const e = ie(40, &.{ .{ 0, 1 | 3 << 28 | 100 << 8 }, .{ 1, 0xFF6 << 8 } });
+    // Not to us, or a CCK rate: no offset (Linux returns before it).
+    var pkt = ppduPkt(&buf, &.{ 1 | 5 << 8, 0 }, 0, false, .{ 14, 0 }, &e);
+    try std.testing.expectEqual(@as(?i16, null), ppdu.parse(pkt, .{ .to_self = false, .data_rate = 0x180 }).?.cfo);
+    try std.testing.expectEqual(@as(?i16, null), ppdu.parse(pkt, .{ .to_self = true, .data_rate = 0x3 }).?.cfo);
+    // The element cut short: not read, no offset.
+    const short = ppduPkt(&buf, &.{ 1 | 5 << 8, 0 }, 0, false, .{ 14, 0 }, e[0..32]);
+    if (ppdu.parse(short, .{ .to_self = true, .data_rate = 0x180 })) |p| try std.testing.expectEqual(@as(?i16, null), p.cfo);
+
+    // Through the radio: summed to the station of the MAC's first valid
+    // user (`rtw89_phy_cfo_parse`); a MAC ID beyond the table's 64 only
+    // counted as out of range.
+    var rad: radio.Radio = .{};
+    pkt = ppduPkt(&buf, &.{ 1 | 5 << 8, 0 }, 0, false, .{ 14, 0 }, &e);
+    _ = radio.onPpdu(&rad, pkt, .{ .to_self = true, .data_rate = 0x180 }).?;
+    _ = radio.onPpdu(&rad, pkt, .{ .to_self = true, .data_rate = 0x180 }).?;
+    try std.testing.expectEqual(@as(i32, -20), rad.dm.cfo.cfo_tail[5]);
+    try std.testing.expectEqual(@as(u16, 2), rad.dm.cfo.cfo_cnt[5]);
+    try std.testing.expectEqual(@as(u32, 2), rad.dm.cfo.packet_count);
+    pkt = ppduPkt(&buf, &.{ 1 | 70 << 8, 0 }, 0, false, .{ 14, 0 }, &e);
+    _ = radio.onPpdu(&rad, pkt, .{ .to_self = true, .data_rate = 0x180 }).?;
+    try std.testing.expectEqual(@as(u32, 2), rad.dm.cfo.packet_count);
+    try std.testing.expectEqual(@as(u32, 1), rad.dm.cfo.out_of_range);
+    // Each path's mean kept beside the station's (`rtwsta_link->rssi`):
+    // the first frame whole, then a sixteenth of each.
+    const pe = ie(40, &.{ .{ 0, 1 | 3 << 28 | 100 << 8 }, .{ 8, 90 << 4 | 80 << 16 } });
+    rad = .{};
+    pkt = ppduPkt(&buf, &.{ 1 | 5 << 8, 0 }, 0, false, .{ 14, 0 }, &pe);
+    _ = radio.onPpdu(&rad, pkt, .{ .to_self = true, .data_rate = 0x180 }).?;
+    try std.testing.expectEqual([2]u8{ 90, 80 }, rad.signal.pathRaw());
+    try std.testing.expectEqual(@as(u8, 100), rad.signal.avgRaw());
+    const pe2 = ie(40, &.{ .{ 0, 1 | 3 << 28 | 116 << 8 }, .{ 8, 106 << 4 | 96 << 16 } });
+    pkt = ppduPkt(&buf, &.{ 1 | 5 << 8, 0 }, 0, false, .{ 14, 0 }, &pe2);
+    _ = radio.onPpdu(&rad, pkt, .{ .to_self = true, .data_rate = 0x180 }).?;
+    // (90 * 1024 * 15 + 106 * 1024) / 16 / 1024 = 91.
+    try std.testing.expectEqual([2]u8{ 91, 81 }, rad.signal.pathRaw());
+    try std.testing.expectEqual(@as(u8, 101), rad.signal.avgRaw());
+}
+
 test "rtw89 radio: no PPDU status, whatever it says, is read past its end" {
     var prng = std.Random.DefaultPrng.init(0x8922);
     const rnd = prng.random();

@@ -32,6 +32,10 @@ const A1_MATCH = regs.bit(10);
 const PHY_RSSI = regs.genmask(11, 0);
 const MAC_ID = regs.genmask(7, 0);
 const RX_DATARATE = regs.genmask(31, 20);
+const PPDU_CNT = regs.genmask(10, 8);
+/// `enum rtw89_rx_frame_type`.
+pub const FRAME_MGMT: u2 = 0;
+pub const FRAME_DATA: u2 = 2;
 
 /// One RX descriptor, read.
 pub const Desc = struct {
@@ -50,6 +54,12 @@ pub const Desc = struct {
     /// The signal in dBm from the PHY's report the descriptor carries,
     /// when it carries one.
     rssi_dbm: ?i8,
+    /// The long descriptor; the frame's type (`enum rtw89_rx_frame_type`:
+    /// 0 management, 1 control, 2 data); and which PPDU it was in, a
+    /// count the PPDU's status packet repeats.
+    long: bool,
+    frame_type: u2,
+    ppdu_cnt: u8,
 };
 
 fn word(b: []const u8, i: usize) u32 {
@@ -86,6 +96,9 @@ pub fn parse(buf: []const u8) ?Desc {
         .mac_id = @intCast(regs.get(MAC_ID, word(buf, 2))),
         .data_rate = @intCast(regs.get(RX_DATARATE, word(buf, 4))),
         .rssi_dbm = rssi,
+        .long = long,
+        .frame_type = @intCast(regs.get(FRAME_TYPE, word(buf, 2))),
+        .ppdu_cnt = @intCast(regs.get(PPDU_CNT, word(buf, 4))),
     };
 }
 

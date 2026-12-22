@@ -39,9 +39,9 @@ const DFS_CHAN_TIME = 105;
 const DWELL_TIME = 20;
 /// What the firmware reports per channel (`RTW89_SCANOFLD_DEBUG_MASK`).
 const NOTIFY_ALL = 0x1F;
-/// The MLO mode the driver tells (`MLO_1_PLUS_1_1RF`, Linux's for a BE
+/// The MLO mode the driver starts in (`MLO_1_PLUS_1_1RF`, Linux's for a BE
 /// chip): one band on each of the two PHYs, one RF path each.
-const MLO_1_PLUS_1_1RF: u32 = 1 << 12 | 1 << 4 | 1;
+pub const MLO_1_PLUS_1_1RF: u32 = 1 << 12 | 1 << 4 | 1;
 
 /// What a firmware's scan commands look like (`RTW89_FW_FEATURE_*`).
 pub const Features = struct {
@@ -161,32 +161,76 @@ pub fn chanList(out: []u8, chans: []const Channel, probes: *const [2][]const u8,
     return out[0..len];
 }
 
-/// The scan command's body (`rtw89_fw_h2c_scan_offload_be`) for a
-/// station not connected: started (or stopped), alone, on the first
-/// band, the end told; the wildcard probes per band; no channel of 6 GHz
-/// (none is described).
-pub fn scanCmd(out: []u8, start: bool, wildcard: [2]u8, f: Features) ?[]u8 {
-    const len: usize = switch (f.scan_ver) {
+/// The channel a scan returns to between the others, for a station that
+/// has a network (`struct rtw89_h2c_scanofld_be_opch`'s values): the
+/// station's MAC ID, port and band, the channel (20 MHz) and its band,
+/// and whether the two PHYs have a path each.
+pub const OpChannel = struct {
+    mac_id: u8,
+    port: u8,
+    band: u8,
+    ch_band: u8,
+    ch: u8,
+    one_plus_one: bool,
+};
+
+/// The station a scan is for: its MAC ID, port and MAC band.
+pub const Owner = struct { mac_id: u8 = 0, port: u8 = 0, band: u8 = 0 };
+
+/// The scan command's longest body: its words and one operating channel.
+pub const CMD_MAX = 40 + OPCH_SIZE;
+const OPCH_SIZE = 20;
+/// `RTW89_OFF_CHAN_TIME`: how long the firmware stays away from the
+/// operating channel at a time, in ms.
+const OFF_CHAN_TIME = 100;
+/// `RTW89_SCAN_OPMODE_INTV`.
+const OPMODE_INTV: u32 = 2;
+
+/// The scan command's body (`rtw89_fw_h2c_scan_offload_be`): started (or
+/// stopped), alone, on the station's band, the end told; the wildcard
+/// probes per band; no channel of 6 GHz (none is described). For a
+/// station that has a network (`op`), the channel the firmware returns
+/// to every `OFF_CHAN_TIME`, where it stays a channel's time and tells
+/// the access point by null frames; else none.
+pub fn scanCmd(out: []u8, start: bool, wildcard: [2]u8, f: Features, mlo_mode: u32, who: Owner, op: ?OpChannel) ?[]u8 {
+    const cfg_len: usize = switch (f.scan_ver) {
         0 => 36,
         else => 40,
     };
+    const len = cfg_len + (if (op != null) @as(usize, OPCH_SIZE) else 0);
     if (len > out.len) return null;
     @memset(out[0..len], 0);
-    const w0 = @as(u32, @intFromBool(start)) | regs.bit(6) | regs.bit(7);
-    const w2 = regs.field(regs.genmask(31, 24), 0xFF);
+    const w0 = @as(u32, @intFromBool(start)) | regs.bit(6) | regs.bit(7) |
+        regs.field(regs.genmask(23, 8), who.mac_id) | regs.field(regs.genmask(26, 24), who.port) | regs.field(regs.genmask(28, 27), who.band);
+    var w2 = regs.field(regs.genmask(31, 24), 0xFF);
+    if (op) |o| {
+        std.mem.writeInt(u32, out[4..8], regs.field(regs.genmask(15, 8), 1), .little);
+        w2 = 0;
+        const e = out[cfg_len..][0..OPCH_SIZE];
+        const e0 = @as(u32, o.mac_id) | regs.field(regs.genmask(17, 16), o.band) | regs.field(regs.genmask(20, 18), o.port) |
+            regs.field(regs.genmask(22, 21), OPMODE_INTV) | regs.bit(23) | regs.field(regs.genmask(31, 24), OFF_CHAN_TIME / 10);
+        var e1 = regs.field(regs.genmask(9, 8), o.ch_band) | regs.field(regs.genmask(14, 13), 0x3) |
+            regs.field(regs.genmask(23, 16), o.ch) | regs.field(regs.genmask(31, 24), o.ch);
+        if (!f.chinfo_v1) e1 |= CHANNEL_TIME;
+        std.mem.writeInt(u32, e[0..4], e0, .little);
+        std.mem.writeInt(u32, e[4..8], e1, .little);
+        std.mem.writeInt(u32, e[8..12], regs.field(regs.genmask(18, 16), if (o.one_plus_one) 1 else 2), .little);
+        std.mem.writeInt(u32, e[12..16], 0xFFFF_FFFF, .little);
+        if (f.chinfo_v1) std.mem.writeInt(u32, e[16..20], CHANNEL_TIME, .little);
+    }
     const w3 = regs.field(regs.genmask(31, 24), wildcard[BAND_2G]);
     const w4 = @as(u32, wildcard[BAND_5G]) | regs.field(regs.genmask(15, 8), PKT_NONE);
     std.mem.writeInt(u32, out[0..4], w0, .little);
     std.mem.writeInt(u32, out[8..12], w2, .little);
     std.mem.writeInt(u32, out[12..16], w3, .little);
     std.mem.writeInt(u32, out[16..20], w4, .little);
-    std.mem.writeInt(u32, out[20..24], MLO_1_PLUS_1_1RF, .little);
+    std.mem.writeInt(u32, out[20..24], mlo_mode, .little);
     std.mem.writeInt(u32, out[24..28], 0xFFFF_FFFF, .little);
     std.mem.writeInt(u32, out[28..32], 0xFFFF_FFFF, .little);
     if (f.scan_ver >= 1) {
         // The sizes, in words: the command, an MACC role, an operating
         // channel.
-        const w9 = @as(u32, @intCast(len / 4)) | 1 << 8 | 5 << 16;
+        const w9 = @as(u32, @intCast(cfg_len / 4)) | 1 << 8 | 5 << 16;
         std.mem.writeInt(u32, out[36..40], w9, .little);
     }
     return out[0..len];

@@ -320,3 +320,107 @@ pub const R_UPD_CLK_ADC: u32 = 0x700;
 pub const MAC_AX_PHY_RPT_SIZE_0: u32 = 0x0;
 pub const MAC_AX_PHY_RPT_SIZE_8: u32 = 0x1;
 pub const MAC_AX_HDR_CNV_SIZE_0: u32 = 0x0;
+
+// The mechanisms that follow the air (`rtw89_dm.zig`): the environment
+// monitor's counters (`rtw89_ccx_regs_be`), the frequency offset's
+// compensation (`rtw89_cfo_regs_be`), the gain control's
+// (`rtw8922a_dig_regs`), the energy detection's (`rtw8922a_edcca_regs`),
+// and the transmit path's choice.
+pub const R_CCX: u32 = 0x0C00;
+pub const B_CCX_EDCCA_OPT_MSK_V1: u32 = 0xF0;
+pub const B_MEASUREMENT_TRIG_MSK: u32 = 0x4;
+pub const B_CCX_TRIG_OPT_MSK: u32 = 0x2;
+pub const B_CCX_EN_MSK: u32 = 0x1;
+pub const R_IFS_COUNTER: u32 = 0x0C28;
+pub const B_IFS_CLM_PERIOD_MSK: u32 = 0xFFFF0000;
+pub const B_IFS_CLM_COUNTER_UNIT_MSK: u32 = 0xC000;
+pub const B_IFS_COUNTER_CLR_MSK: u32 = 0x2000;
+pub const B_IFS_COLLECT_EN: u32 = 0x1000;
+pub const R_IFS_T1: u32 = 0x0C2C;
+pub const R_IFS_T2: u32 = 0x0C30;
+pub const R_IFS_T3: u32 = 0x0C34;
+pub const R_IFS_T4: u32 = 0x0C38;
+/// The same three fields in each of `R_IFS_T1` to `R_IFS_T4`.
+pub const B_IFS_T_TH_HIGH_MSK: u32 = 0xFFFF0000;
+pub const B_IFS_T_EN_MSK: u32 = 0x8000;
+pub const B_IFS_T_TH_LOW_MSK: u32 = 0x7FFF;
+pub const R_IFS_CLM_TX_CNT_V1: u32 = 0x0ECC;
+pub const B_IFS_CLM_EDCCA_EXCLUDE_CCA_FA_MSK: u32 = 0xFFFF0000;
+pub const B_IFS_CLM_TX_CNT_MSK: u32 = 0xFFFF;
+pub const R_IFS_CLM_CCA_V1: u32 = 0x0ED0;
+pub const B_IFS_CLM_OFDMCCA_EXCLUDE_FA_MSK: u32 = 0xFFFF0000;
+pub const B_IFS_CLM_CCKCCA_EXCLUDE_FA_MSK: u32 = 0xFFFF;
+pub const R_IFS_CLM_FA_V1: u32 = 0x0ED4;
+pub const B_IFS_CLM_OFDM_FA_MSK: u32 = 0xFFFF0000;
+pub const B_IFS_CLM_CCK_FA_MSK: u32 = 0xFFFF;
+pub const R_IFS_HIS_V1: u32 = 0x0ED8;
+pub const B_IFS_T1_HIS_MSK: u32 = 0xFF;
+pub const B_IFS_T2_HIS_MSK: u32 = 0xFF00;
+pub const B_IFS_T3_HIS_MSK: u32 = 0xFF0000;
+pub const B_IFS_T4_HIS_MSK: u32 = 0xFF000000;
+pub const R_IFS_AVG_L_V1: u32 = 0x0EDC;
+pub const R_IFS_AVG_H_V1: u32 = 0x0EE0;
+pub const R_IFS_CCA_L_V1: u32 = 0x0EE4;
+pub const R_IFS_CCA_H_V1: u32 = 0x0EE8;
+/// The low and the high half of the averages' and the CCA times'
+/// registers (`B_IFS_T1_AVG_MSK` and the like).
+pub const B_IFS_LO_MSK: u32 = 0xFFFF;
+pub const B_IFS_HI_MSK: u32 = 0xFFFF0000;
+pub const R_IFSCNT_V1: u32 = 0x0EEC;
+pub const B_IFSCNT_DONE_MSK: u32 = 0x10000;
+pub const B_IFSCNT_TOTAL_CNT_MSK: u32 = 0xFFFF;
+pub const R_CLM_EDCCA_RDY_V1: u32 = 0x0EC8;
+pub const B_CLM_EDCCA_RDY: u32 = 0x10000;
+pub const R_CLM_EDCCA_RESULT_V1: u32 = 0x0EC8;
+pub const B_CLM_EDCCA_RESULT: u32 = 0xFFFF;
+pub const R_DCFO_WEIGHT_BE: u32 = 0x6244;
+pub const B_DCFO_WEIGHT_MSK_BE: u32 = 0xF0000000;
+pub const R_DCFO_OPT_BE: u32 = 0x6260;
+pub const B_DCFO_OPT_EN_BE: u32 = 0x20000;
+pub const R_SEG0R_PD_V2: u32 = 0x6A74;
+pub const B_SEG0R_PD_LOWER_BOUND_MSK: u32 = 0x7C0;
+pub const B_SEG0R_PD_SPATIAL_REUSE_EN_MSK_V1: u32 = 0x40000000;
+pub const R_BMODE_PDTH_EN_V2: u32 = 0x6718;
+pub const B_BMODE_PDTH_LIMIT_EN_MSK_V1: u32 = 0x40000000;
+pub const R_BMODE_PDTH_V2: u32 = 0x6708;
+pub const B_BMODE_PDTH_LOWER_BOUND_MSK_V1: u32 = 0xFF000000;
+pub const R_SEG0R_EDCCA_LVL_BE: u32 = 0x69EC;
+pub const B_EDCCA_LVL_MSK0: u32 = 0xFF;
+pub const B_EDCCA_LVL_MSK1: u32 = 0xFF00;
+pub const R_SEG0R_PPDU_LVL_BE: u32 = 0x69F0;
+pub const R_TX_COLLISION_T2R_ST_BE: u32 = 0x0CC8;
+pub const B_TX_COLLISION_T2R_ST_BE_M: u32 = 0x3F00;
+pub const R_TXGATING: u32 = 0x0C74;
+pub const B_TXGATING_EN: u32 = 0x10;
+pub const R_CTLTOP: u32 = 0x1008;
+pub const B_CTLTOP_VAL: u32 = 0xF000;
+pub const B_CTLTOP_ON: u32 = 0x800000;
+pub const R_SPOOF_CG: u32 = 0x00B4;
+pub const B_SPOOF_CG_EN: u32 = 0x20000;
+pub const R_DFS_FFT_CG: u32 = 0x00B8;
+pub const B_DFS_CG_EN: u32 = 0x2;
+pub const B_DFS_FFT_EN: u32 = 0x1;
+pub const R_SEGSND: u32 = 0x6A14;
+pub const B_SEGSND_EN: u32 = 0x80000000;
+pub const R_P0_RFMODE: u32 = 0x12AC;
+pub const B_P0_RFMODE_MUX: u32 = 0xFF0;
+pub const R_P1_RFMODE: u32 = 0x32AC;
+pub const B_P1_RFMODE_MUX: u32 = 0xFF0;
+/// What the calibrations' power detector holds per path, read for
+/// their record (`rtw89_core_rfk_tssi_record`): a MAC-space address.
+pub const R_RFK_TSSI_CODE_8922A: u32 = 0x2EE10;
+pub const B_RFK_TSSI_CODE_8922A: u32 = 0x7FC00;
+// The crystal's trim, through the XTAL SI (`enum rtw89_xtal_si`).
+pub const XTAL_SI_XTAL_SC_XI: u8 = 0x04;
+pub const XTAL_SI_XTAL_SC_XO: u8 = 0x05;
+pub const XTAL_SC_XI_MASK: u8 = 0xFF;
+pub const XTAL_SC_XO_MASK: u8 = 0xFF;
+/// `B_AX_XTAL_SC_MASK`: the crystal trim's bits of the efuse's value.
+pub const B_AX_XTAL_SC_MASK: u8 = 0x7F;
+
+// The chip's own trims (`rtw89_trim.zig`).
+pub const RR_BIASA: u32 = 0x60;
+pub const RR_BIASA_TXG_V1: u32 = 0xF;
+pub const RR_BIASA_TXA_V1: u32 = 0xF00;
+pub const RR_BIASD_TXG_V1: u32 = 0xF0;
+pub const RR_BIASD_TXA_V1: u32 = 0xF000;

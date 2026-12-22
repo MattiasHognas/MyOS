@@ -81,16 +81,22 @@ pub const Stats = struct {
     full: u64 = 0,
     detached: u64 = 0,
     told: u64 = 0,
-    /// Frames taken in, scans ended, entries refused (a length or kind
-    /// that cannot be), counters that could not be, `WIFI_KICK`s.
+    /// Frames taken in, scans ended, transmit statuses taken, entries
+    /// refused (a length, kind or count that cannot be), counters that
+    /// could not be, `WIFI_KICK`s.
     received: u64 = 0,
     scans_done: u64 = 0,
+    statuses: u64 = 0,
     bad_entries: u64 = 0,
     bad_counters: u64 = 0,
     kicks: u64 = 0,
-    /// Drivers attached, ever, and stations gone after them.
+    /// Drivers attached, ever, and stations gone after them; attaches
+    /// refused for the driver's version.
     attaches: u64 = 0,
     unplugged: u64 = 0,
+    bad_versions: u64 = 0,
+    /// Times the driver said it could not follow the station's network.
+    link_failures: u64 = 0,
 };
 
 var radios: [MAX_RADIOS]Radio = undefined;
@@ -219,7 +225,17 @@ fn fillLink(l: *const wlan.Link, dst: []u8) void {
 
 /// What the kernel's ring carries for the station's network `l`.
 pub fn linkOf(l: *const wlan.Link) uapi.WifiLink {
-    return .{ .bssid = l.bssid, .assoc = @intFromBool(l.assoc), .aid = if (l.assoc) l.aid else 0, .freq = l.freq };
+    if (!l.assoc) return .{ .bssid = l.bssid, .freq = l.freq };
+    return .{
+        .bssid = l.bssid,
+        .assoc = 1,
+        .aid = l.aid,
+        .freq = l.freq,
+        .rates = l.rates & uapi.WIFI_RATES_ALL,
+        .flags = if (l.short_slot) uapi.WIFI_LINK_SHORT_SLOT else 0,
+        .beacon_int = l.beacon_int,
+        .dtim_period = l.dtim_period,
+    };
 }
 
 fn linkChanged(ctx: *anyopaque, l: *const wlan.Link) void {
@@ -235,6 +251,15 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
     const r = s.radio orelse return err(.NODEV);
     var req: uapi.WifiAttach = undefined;
     uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
+    // A driver built for other entries than the kernel's is refused
+    // before anything is made, and told which the kernel's are.
+    if (!uapi.wifiVersionOk(&req)) {
+        log.warn("{s}: a radio driver of version {d} refused, the kernel's is {d}", .{ s.nodeName(), req.version, uapi.WIFI_VERSION });
+        count(&r.stats.bad_versions);
+        req.version = uapi.WIFI_VERSION;
+        uaccess.copyToUser(arg, std.mem.asBytes(&req)) catch return err(.FAULT);
+        return err(.PROTONOSUPPORT);
+    }
     if (!uapi.wifiAttachValid(&req)) return err(.INVAL);
     // The last driver's station gone first.
     var waited: u64 = 0;
@@ -300,6 +325,15 @@ pub fn kick(claim: *pcidev.Claim) u64 {
     return if (takeIn(r)) 0 else err(.INVAL);
 }
 
+/// An entry of the process's ring read out of the memory it can write
+/// at any time: each field loaded exactly once, through a volatile
+/// pointer. A plain copy would not do: the compiler may read the shared
+/// memory again where the copy is used, after the check.
+fn entryOnce(shared: *const uapi.WifiEntry) uapi.WifiEntry {
+    const v: *const volatile uapi.WifiEntry = shared;
+    return .{ .kind = v.kind, .flags = v.flags, .len = v.len, .freq = v.freq, .signal = v.signal };
+}
+
 fn takeIn(r: *Radio) bool {
     r.rx_mutex.lock();
     defer r.rx_mutex.unlock();
@@ -314,8 +348,10 @@ fn takeIn(r: *Radio) bool {
         if (n == 0) return true;
         for (0..n) |_| {
             const i = r.rx_tail;
-            // The entry copied, then what it says checked.
-            const e = h.rx[i % uapi.WIFI_SLOTS];
+            // The entry copied, then what it says checked: each field
+            // read once (`entryOnce`), so that what is checked is what
+            // is used whatever the process writes meanwhile.
+            const e = entryOnce(&h.rx[i % uapi.WIFI_SLOTS]);
             const frame_ok = e.kind == uapi.WIFI_RX_FRAME and e.len >= uapi.WIFI_MIN_FRAME and e.len <= uapi.WIFI_BUF;
             if (frame_ok) @memcpy(r.rx_buf[0..e.len], bytesAt(r, uapi.wifiRxBuf(i))[0..e.len]);
             r.rx_tail = i +% 1;
@@ -327,6 +363,12 @@ fn takeIn(r: *Radio) bool {
             } else if (e.kind == uapi.WIFI_RX_SCAN_DONE) {
                 count(&r.stats.scans_done);
                 wlan.scanEnded(r, e.flags & uapi.WIFI_SCAN_ABORTED != 0);
+            } else if (e.kind == uapi.WIFI_RX_TX_STATUS and e.freq <= uapi.WIFI_STATUS_MAX and e.signal >= 0 and e.signal <= uapi.WIFI_STATUS_MAX) {
+                count(&r.stats.statuses);
+                wlan.txStatus(r, e.freq, @intCast(e.signal));
+            } else if (e.kind == uapi.WIFI_RX_LINK_FAILED) {
+                count(&r.stats.link_failures);
+                wlan.linkFailed(r);
             } else count(&r.stats.bad_entries);
         }
     }

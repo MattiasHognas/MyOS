@@ -188,8 +188,10 @@ test "rtw89: the station is made on the firmware in Linux's order and bytes" {
     try t.expectNoViolations(m);
     const c = m.cmds.items[before..];
     // The four of the station and its default CMAC and DMAC tables
-    // (`rtw89_join_test.zig` has their bytes).
-    try expectEqual(@as(usize, 6), c.len);
+    // (`rtw89_join_test.zig` has their bytes), then the channel access
+    // parameters of no BSS and the PHY's paths let go
+    // (`rtw89_link_test.zig`).
+    try expectEqual(@as(usize, 11), c.len);
     // The MAC ID let go of: pause and sleep masks of group 0, bit 0.
     try expectEqual(@as(u8, role.H2C_CL_MAC_FW_OFLD), c[0].class);
     try expectEqual(@as(u8, role.H2C_FUNC_MAC_MACID_PAUSE_SLEEP), c[0].func);

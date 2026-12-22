@@ -403,3 +403,325 @@ test "SA Query: the AP's request answered under the pairwise key; robust action 
     out.reset();
     try expectError(error.Invalid, s.sendMgmt(&.{ 0x08, 0 }, &out));
 }
+
+const LOSS_NS: u64 = station.BEACON_LOSS_COUNT * 100 * 1024 * std.time.ns_per_us;
+
+test "the link a radio is told: the rates both sides have, the slot time, a beacon's interval and DTIM period" {
+    var s: station.Station = undefined;
+    // An AP that names no rates: the band's own; its capabilities tell
+    // the short slot.
+    try joined(&s, false);
+    try expectEqual(@as(u16, 0xFFF), s.link_rates);
+    try expect(s.short_slot);
+    // One with 1, 2 and 6 Mb/s and a rate there is not, the long slot.
+    s = .{ .own = OWN };
+    out.reset();
+    try s.authenticate(AP, 2412, "myos", station.AUTHTYPE_OPEN, &.{}, &.{}, 0, &out);
+    s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.open, 2, 0, &.{}), -30, 1, &out);
+    try s.associate(AP, .{}, &.{}, 2, &out);
+    // The request names the band's twelve rates, eight and four.
+    {
+        const h = try frame.parseHeader(out.tx.?);
+        const req = try frame.parseAssocReq(out.tx.?[h.len..], false);
+        try expectEqualSlices(u8, station.RATES_2GHZ[0..8], ie.find(req.ies, ie.Id.supported_rates).?.data);
+        try expectEqualSlices(u8, station.RATES_2GHZ[8..], ie.find(req.ies, ie.Id.ext_rates).?.data);
+    }
+    s.receive(try frame.buildAssocResp(&buf, OWN, AP, 2, 0x0011, 0, 1, &.{ 1, 4, 0x82, 0x84, 0x0c, 0xFF }), -30, 3, &out);
+    try expectEqual(@as(u16, 0x013), s.link_rates);
+    try expect(!s.short_slot);
+    // 5 GHz: 802.11a's eight, the short slot always.
+    s = .{ .own = OWN };
+    out.reset();
+    try s.authenticate(AP, 5180, "myos", station.AUTHTYPE_OPEN, &.{}, &.{}, 0, &out);
+    s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.open, 2, 0, &.{}), -30, 1, &out);
+    try s.associate(AP, .{}, &.{}, 2, &out);
+    {
+        const h = try frame.parseHeader(out.tx.?);
+        const req = try frame.parseAssocReq(out.tx.?[h.len..], false);
+        try expectEqualSlices(u8, &station.RATES_5GHZ, ie.find(req.ies, ie.Id.supported_rates).?.data);
+        try expect(ie.find(req.ies, ie.Id.ext_rates) == null);
+    }
+    s.receive(try frame.buildAssocResp(&buf, OWN, AP, 2, 0x0011, 0, 1, &.{ 1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 }), -30, 3, &out);
+    try expectEqual(@as(u16, 0x0F0), s.link_rates);
+    try expect(s.short_slot);
+    try expectEqual(@as(u16, 0xFF0), station.rateBits(&station.RATES_5GHZ));
+    try expectEqual(@as(?u4, 11), station.rateBit(0x6c));
+    try expectEqual(@as(?u4, null), station.rateBit(0xFF));
+
+    // A beacon of the BSS: its interval, and its TIM's DTIM period;
+    // told once. Another BSS's, or a probe response, gives neither.
+    const tim = [_]u8{ ie.Id.tim, 4, 0, 3, 0, 0 };
+    try expect(!s.bssHeard(.{ 2, 9, 9, 9, 9, 9 }, 100, &tim, false, -50, 10 * MS));
+    try expect(!s.bssHeard(AP, 200, &tim, true, -50, 10 * MS));
+    try expectEqual(@as(u16, 0), s.beacon_int);
+    try expect(s.bssHeard(AP, 100, &tim, false, -50, 10 * MS));
+    try expectEqual(@as(u16, 100), s.beacon_int);
+    try expectEqual(@as(u8, 3), s.dtim_period);
+    try expect(!s.bssHeard(AP, 100, &tim, false, -50, 20 * MS));
+    try expectEqual(@as(u32, 3), s.counters.beacons);
+    // No later beacon changes either (anyone can send one): not an
+    // interval that would make the watch wait for minutes, not another
+    // DTIM period; nothing more is told.
+    const tim9 = [_]u8{ ie.Id.tim, 4, 0, 9, 0, 0 };
+    for (0..50) |k| try expect(!s.bssHeard(AP, if (k % 2 == 0) 65535 else 1, &tim9, false, -50, 25 * MS));
+    try expectEqual(@as(u16, 100), s.beacon_int);
+    try expectEqual(@as(u8, 3), s.dtim_period);
+    // Left: nothing of it kept.
+    out.reset();
+    try s.leave(AP, 3, false, false, &out);
+    try expect(s.link_rates == 0 and !s.short_slot and s.beacon_int == 0 and s.dtim_period == 0);
+    try expect(!s.bssHeard(AP, 100, &tim, false, -50, 30 * MS));
+}
+
+test "a BSS's beacon interval and DTIM period: the scan's at the association, bounded, a first beacon's where it is wrong" {
+    // The intervals taken: Linux's range for an access point; none is
+    // the default.
+    try expectEqual(@as(u16, 100), station.beaconInterval(0));
+    try expectEqual(@as(u16, 10), station.beaconInterval(1));
+    try expectEqual(@as(u16, 10), station.beaconInterval(10));
+    try expectEqual(@as(u16, 300), station.beaconInterval(300));
+    try expectEqual(@as(u16, 10000), station.beaconInterval(10001));
+    try expectEqual(@as(u16, 10000), station.beaconInterval(65535));
+
+    // The scan's entry gives the interval at the association (as
+    // mac80211 takes `cbss->beacon_interval`); the first beacon after
+    // gives the DTIM period only, 1 where its TIM is missing.
+    var s: station.Station = .{ .own = OWN };
+    out.reset();
+    try s.authenticate(AP, 2412, "myos", station.AUTHTYPE_OPEN, &.{}, &.{}, 0, &out);
+    s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.open, 2, 0, &.{}), -30, 1, &out);
+    try s.associate(AP, .{ .beacon_interval = 200 }, &.{}, 2, &out);
+    s.receive(try frame.buildAssocResp(&buf, OWN, AP, 2, 0x0411, 0, 5, &.{ 1, 1, 0x82 }), -30, 3, &out);
+    try expectEqual(station.State.associated, s.state);
+    try expectEqual(@as(u16, 200), s.beacon_int);
+    try expectEqual(@as(u8, 0), s.dtim_period);
+    try expect(s.bssHeard(AP, 400, &.{}, false, -50, 10 * MS));
+    try expectEqual(@as(u16, 200), s.beacon_int);
+    try expectEqual(@as(u8, 1), s.dtim_period);
+    try expect(!s.bssHeard(AP, 400, &.{}, false, -50, 20 * MS));
+    // The watch waits seven of those intervals.
+    out.reset();
+    s.tick(20 * MS + 2 * LOSS_NS - MS, &out);
+    try expect(out.tx == null);
+    s.tick(20 * MS + 2 * LOSS_NS, &out);
+    try expect(out.tx != null);
+
+    // An interval that cannot be, from the scan or from the first
+    // beacon: brought into the range; a TIM that says 0: 1.
+    for ([_]bool{ true, false }) |from_scan| {
+        s = .{ .own = OWN };
+        out.reset();
+        try s.authenticate(AP, 2412, "myos", station.AUTHTYPE_OPEN, &.{}, &.{}, 0, &out);
+        s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.open, 2, 0, &.{}), -30, 1, &out);
+        try s.associate(AP, .{ .beacon_interval = if (from_scan) 65535 else 0 }, &.{}, 2, &out);
+        s.receive(try frame.buildAssocResp(&buf, OWN, AP, 2, 0x0411, 0, 5, &.{ 1, 1, 0x82 }), -30, 3, &out);
+        const tim0 = [_]u8{ ie.Id.tim, 4, 0, 0, 0, 0 };
+        try expect(s.bssHeard(AP, 65535, &tim0, false, -50, 10 * MS));
+        try expectEqual(@as(u16, station.MAX_BEACON_INT), s.beacon_int);
+        try expectEqual(@as(u8, 1), s.dtim_period);
+    }
+    // The scan's entry a beacon (its TIM is there): the DTIM period
+    // with the association, and no beacon after changes anything or is
+    // a reason to tell the radio again.
+    s = .{ .own = OWN };
+    out.reset();
+    try s.authenticate(AP, 2412, "myos", station.AUTHTYPE_OPEN, &.{}, &.{}, 0, &out);
+    s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.open, 2, 0, &.{}), -30, 1, &out);
+    const heard = [_]u8{ ie.Id.ssid, 4, 'm', 'y', 'o', 's', ie.Id.tim, 4, 0, 3, 0, 0 };
+    try s.associate(AP, .{ .beacon_interval = 100, .bss_ies = &heard }, &.{}, 2, &out);
+    s.receive(try frame.buildAssocResp(&buf, OWN, AP, 2, 0x0411, 0, 5, &.{ 1, 1, 0x82 }), -30, 3, &out);
+    try expectEqual(@as(u8, 3), s.dtim_period);
+    try expectEqual(@as(u16, 100), s.beacon_int);
+    try expect(!s.bssHeard(AP, 500, &.{ ie.Id.tim, 4, 0, 9, 0, 0 }, false, -50, 10 * MS));
+    try expectEqual(@as(u8, 3), s.dtim_period);
+    try expectEqual(@as(u16, 100), s.beacon_int);
+    // A first beacon that says no interval: the default.
+    s = .{ .own = OWN };
+    try joined(&s, false);
+    try expect(s.bssHeard(AP, 0, &.{}, false, -50, 10 * MS));
+    try expectEqual(@as(u16, station.DEFAULT_BEACON_INT), s.beacon_int);
+}
+
+test "an association request names the rates the access point has too, none marked basic" {
+    var s: station.Station = .{ .own = OWN };
+    // What the scan heard of the AP: 6, 12 and 24 Mb/s basic, 54, and a
+    // membership selector; at 5 GHz.
+    const bss = [_]u8{ ie.Id.ssid, 4, 'm', 'y', 'o', 's', ie.Id.supported_rates, 5, 0x8c, 0x98, 0xb0, 0x6c, 0xFF };
+    out.reset();
+    try s.authenticate(AP, 5180, "myos", station.AUTHTYPE_OPEN, &.{}, &.{}, 0, &out);
+    s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.open, 2, 0, &.{}), -30, 1, &out);
+    try s.associate(AP, .{ .bss_ies = &bss }, &.{}, 2, &out);
+    {
+        const h = try frame.parseHeader(out.tx.?);
+        const req = try frame.parseAssocReq(out.tx.?[h.len..], false);
+        try expectEqualSlices(u8, &.{ 12, 24, 48, 108 }, ie.find(req.ies, ie.Id.supported_rates).?.data);
+        try expect(ie.find(req.ies, ie.Id.ext_rates) == null);
+    }
+    // An AP of 802.11b only at 2.4 GHz: its four, no extended element.
+    s = .{ .own = OWN };
+    out.reset();
+    const b_only = [_]u8{ ie.Id.supported_rates, 4, 0x82, 0x84, 0x8b, 0x96 };
+    try s.authenticate(AP, 2412, "myos", station.AUTHTYPE_OPEN, &.{}, &.{}, 0, &out);
+    s.receive(try frame.buildAuthReply(&buf, OWN, AP, 1, frame.AuthAlg.open, 2, 0, &.{}), -30, 1, &out);
+    try s.associate(AP, .{ .bss_ies = &b_only }, &.{}, 2, &out);
+    {
+        const h = try frame.parseHeader(out.tx.?);
+        const req = try frame.parseAssocReq(out.tx.?[h.len..], false);
+        try expectEqualSlices(u8, &.{ 2, 4, 11, 22 }, ie.find(req.ies, ie.Id.supported_rates).?.data);
+        try expect(ie.find(req.ies, ie.Id.ext_rates) == null);
+    }
+    // The bands' rates carry no basic mark at all, and an AP whose
+    // rates name none of the band's gets the band's.
+    for (station.RATES_2GHZ ++ station.RATES_5GHZ) |r| try expect(r & 0x80 == 0);
+    var rb: [12]u8 = undefined;
+    try expectEqualSlices(u8, &station.RATES_5GHZ, station.requestRates(&rb, 5180, 0x000F));
+    try expectEqualSlices(u8, &station.RATES_2GHZ, station.requestRates(&rb, 2412, 0));
+    try expectEqual(@as(u16, 0x0950), station.ratesOf(&bss));
+}
+
+test "the mean of the signal follows what is heard of the access point" {
+    var s: station.Station = undefined;
+    try joined(&s, false);
+    try expectEqual(@as(i8, -30), s.signalAvg());
+    _ = s.bssHeard(AP, 100, &.{}, false, -62, 10 * MS);
+    try expectEqual(@as(i8, -62), s.signal_dbm);
+    try expect(s.signalAvg() < -30 and s.signalAvg() > -40);
+    for (0..80) |_| _ = s.bssHeard(AP, 100, &.{}, false, -62, 10 * MS);
+    try expectEqual(@as(i8, -62), s.signalAvg());
+}
+
+test "the access point silent: probed after seven beacon intervals, left after five probes unanswered" {
+    var s: station.Station = undefined;
+    try joined(&s, false);
+    try expect(s.wantsTick());
+    var now: u64 = 3;
+    s.tick(now + LOSS_NS - MS, &out);
+    try expect(out.tx == null and out.n_events == 0);
+    // Silent for seven beacon intervals (of 100 TU while no beacon said
+    // otherwise): a probe request to the access point alone, for its
+    // SSID.
+    now += LOSS_NS;
+    s.tick(now, &out);
+    {
+        const h = try frame.parseHeader(out.tx.?);
+        try expectEqual(frame.Mgmt.probe_req, h.fc.subtype());
+        try expectEqualSlices(u8, &AP, &h.addr1);
+        try expectEqualSlices(u8, &AP, &h.addr3);
+        const ies = out.tx.?[h.len..];
+        try expectEqualSlices(u8, "myos", ie.find(ies, ie.Id.ssid).?.data);
+        try expectEqualSlices(u8, station.RATES_2GHZ[0..8], ie.find(ies, ie.Id.supported_rates).?.data);
+    }
+    try expectEqual(@as(u32, 1), s.counters.probes_sent);
+    // Not again before its time is up.
+    out.reset();
+    s.tick(now + station.PROBE_WAIT_NS - MS, &out);
+    try expect(out.tx == null);
+    // Four more, half a second apart; then left: a deauthentication
+    // for inactivity, told as the station's own.
+    for (0..station.MAX_PROBE_TRIES - 1) |_| {
+        out.reset();
+        now += station.PROBE_WAIT_NS;
+        s.tick(now, &out);
+        try expect(out.tx != null and out.n_events == 0);
+    }
+    try expectEqual(@as(u32, station.MAX_PROBE_TRIES), s.counters.probes_sent);
+    out.reset();
+    now += station.PROBE_WAIT_NS;
+    s.tick(now, &out);
+    try expectEqualSlices(std.meta.Tag(station.Event), &.{ .leave, .disconnect }, kinds());
+    try expectEqual(@as(u16, 4), out.eventList()[1].disconnect.reason);
+    try expect(!out.eventList()[1].disconnect.by_ap);
+    {
+        const h = try frame.parseHeader(out.tx.?);
+        try expectEqual(frame.Mgmt.deauth, h.fc.subtype());
+    }
+    try expectEqual(station.State.idle, s.state);
+    try expectEqual(@as(u32, 1), s.counters.connections_lost);
+    try expect(!s.wantsTick());
+    // Nothing more.
+    out.reset();
+    s.tick(now + 10 * LOSS_NS, &out);
+    try expect(out.tx == null and out.n_events == 0);
+}
+
+test "an answer, a frame, a beacon or an acknowledgement keeps the connection; a scan holds the watch" {
+    var s: station.Station = undefined;
+    try joined(&s, false);
+    var now: u64 = 3 + LOSS_NS;
+    s.tick(now, &out);
+    try expect(out.tx != null);
+    // The probe's answer: no more probes, the silence counts anew.
+    out.reset();
+    _ = s.bssHeard(AP, 100, &.{}, true, -40, now + 10 * MS);
+    now += station.PROBE_WAIT_NS;
+    s.tick(now, &out);
+    try expect(out.tx == null and out.n_events == 0);
+    try expectEqual(@as(u32, 1), s.counters.probes_sent);
+    // Beacons keep it for as long as they come.
+    for (0..20) |_| {
+        now += 100 * MS;
+        _ = s.bssHeard(AP, 100, &.{}, false, -40, now);
+        s.tick(now, &out);
+        try expect(out.tx == null);
+    }
+    // A frame acknowledged does too (one given up does not); it is
+    // counted for the connection.
+    now += LOSS_NS - MS;
+    s.txStatus(2, 0, now);
+    now += LOSS_NS - MS;
+    s.txStatus(0, 3, now);
+    s.tick(now, &out);
+    try expect(out.tx == null);
+    try expectEqual(@as(u32, 2), s.counters.tx_acked);
+    try expectEqual(@as(u32, 3), s.counters.tx_failed);
+    try expectEqual(@as(u32, 3), s.link_tx_failed);
+    now += 2 * MS;
+    s.tick(now, &out);
+    try expect(out.tx != null);
+    // A probe's acknowledgement is the access point heard.
+    out.reset();
+    s.txStatus(1, 0, now + MS);
+    now += station.PROBE_WAIT_NS;
+    s.tick(now, &out);
+    try expect(out.tx == null and s.state == .associated);
+
+    // A scan has the radio: nothing is expected of the access point
+    // until it is back, and the silence counts from then.
+    s.holdWatch(true, now, 100 * LOSS_NS);
+    s.tick(now + 5 * LOSS_NS, &out);
+    try expect(out.tx == null and s.state == .associated);
+    now += 5 * LOSS_NS;
+    s.holdWatch(false, now, 0);
+    s.tick(now + LOSS_NS - MS, &out);
+    try expect(out.tx == null);
+    s.tick(now + LOSS_NS, &out);
+    try expect(out.tx != null);
+    // The probe answered.
+    out.reset();
+    _ = s.bssHeard(AP, 100, &.{}, true, -40, now + LOSS_NS + MS);
+    now += LOSS_NS + MS;
+    s.tick(now + station.PROBE_WAIT_NS, &out);
+    try expect(out.tx == null);
+    now += station.PROBE_WAIT_NS;
+    // A hold whose end is never told (a scan the radio never ends)
+    // lets go by itself when its time is up: the silence counts from
+    // then, and an access point that is gone is probed and left.
+    _ = s.bssHeard(AP, 100, &.{}, false, -40, now);
+    s.holdWatch(true, now, 3 * LOSS_NS);
+    s.tick(now + 3 * LOSS_NS - MS, &out);
+    try expect(out.tx == null and s.watch_held);
+    s.tick(now + 3 * LOSS_NS, &out);
+    try expect(out.tx == null and !s.watch_held);
+    now += 3 * LOSS_NS;
+    s.tick(now + LOSS_NS - MS, &out);
+    try expect(out.tx == null);
+    s.tick(now + LOSS_NS, &out);
+    try expect(out.tx != null);
+    now += LOSS_NS;
+    // Not associated: how frames went is counted, not for a connection.
+    out.reset();
+    try s.leave(AP, 3, false, false, &out);
+    s.txStatus(1, 1, now);
+    try expectEqual(@as(u32, 0), s.link_tx_failed);
+    try expectEqual(@as(u32, 4), s.counters.tx_failed);
+}

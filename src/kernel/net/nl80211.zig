@@ -253,6 +253,8 @@ pub const STA_INFO = struct {
     pub const TX_BITRATE = 8;
     pub const RX_PACKETS = 9;
     pub const TX_PACKETS = 10;
+    pub const TX_FAILED = 12;
+    pub const SIGNAL_AVG = 13;
     pub const CONNECTED_TIME = 16;
     pub const STA_FLAGS = 17;
     pub const RX_BYTES64 = 23;
@@ -1780,6 +1782,8 @@ pub const Cfg = struct {
             .pairwise = pairwise,
             .group = group,
             .privacy = bss.capability & 0x0010 != 0,
+            .bss_ies = bss.ies,
+            .beacon_interval = bss.beacon_interval,
         };
         return 0;
     }
@@ -2171,12 +2175,14 @@ pub fn writeStation(w: *Writer, i: *const Iface, mac: radio.Addr, info: *const r
     w.int64(STA_INFO.RX_BYTES64, info.rx_bytes);
     w.int64(STA_INFO.TX_BYTES64, info.tx_bytes);
     w.int8(STA_INFO.SIGNAL, @bitCast(info.signal_dbm));
+    w.int8(STA_INFO.SIGNAL_AVG, @bitCast(info.signal_avg_dbm));
     const rate = w.open(STA_INFO.TX_BITRATE);
     w.int32(RATE_INFO_BITRATE32, info.tx_rate);
     w.int16(RATE_INFO_BITRATE, info.tx_rate);
     w.close(rate);
     w.int32(STA_INFO.RX_PACKETS, info.rx_packets);
     w.int32(STA_INFO.TX_PACKETS, info.tx_packets);
+    w.int32(STA_INFO.TX_FAILED, info.tx_failed);
     var mask: u32 = 0;
     var set: u32 = 0;
     const Flag = struct { bit: u5, on: bool };

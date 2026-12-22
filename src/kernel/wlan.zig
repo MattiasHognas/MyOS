@@ -51,21 +51,31 @@ pub const Backend = struct {
     scan: ?*const fn (ctx: *anyopaque, req: *const OffloadScan) bool = null,
     abort_scan: ?*const fn (ctx: *anyopaque) void = null,
     /// For a radio whose firmware keeps the BSS: the station's network
-    /// changed (told before the frame of the step that changed it).
+    /// changed. A network joined or an association begun is told before
+    /// the frame of the step that changed it; one ended or left after it,
+    /// so that the frame that says so to the access point still goes out
+    /// on the link it ends.
     link: ?*const fn (ctx: *anyopaque, l: *const Link) void = null,
 };
 
 /// The station's network as a radio is told it: the BSSID while it joins
 /// or is joined (zero: none), its association ID while associated, the
-/// BSS's channel.
+/// BSS's channel; and while associated the rates both sides have
+/// (`station.rateBit`), the slot time, and the beacon interval and DTIM
+/// period once a beacon of the BSS gave them (0 before).
 pub const Link = struct {
     bssid: Addr = @splat(0),
     assoc: bool = false,
     aid: u16 = 0,
     freq: u32 = 0,
+    rates: u16 = 0,
+    short_slot: bool = false,
+    beacon_int: u16 = 0,
+    dtim_period: u8 = 0,
 
     fn eql(a: *const Link, b: *const Link) bool {
-        return std.mem.eql(u8, &a.bssid, &b.bssid) and a.assoc == b.assoc and a.aid == b.aid and a.freq == b.freq;
+        return std.mem.eql(u8, &a.bssid, &b.bssid) and a.assoc == b.assoc and a.aid == b.aid and a.freq == b.freq and
+            a.rates == b.rates and a.short_slot == b.short_slot and a.beacon_int == b.beacon_int and a.dtim_period == b.dtim_period;
     }
 };
 
@@ -111,8 +121,10 @@ const MAX_SCAN_FREQS = 64;
 /// may not send any (a beacon comes every 100 TUs).
 const DWELL_ACTIVE_MS = 20;
 const DWELL_PASSIVE_MS = 110;
-/// How often a join's deadline is looked at.
+/// How often a join's deadline is looked at, and a connection's watch
+/// when no join is under way.
 const TICK_MS = 50;
+const WATCH_TICK_MS = 100;
 
 const Wlan = struct {
     mutex: Mutex = .{},
@@ -144,6 +156,8 @@ const Wlan = struct {
     scan_seq: u12 = 0,
     scanning: std.atomic.Value(bool) = .init(false),
     abort: std.atomic.Value(bool) = .init(false),
+    /// The station is going: its threads end.
+    stopping: std.atomic.Value(bool) = .init(false),
     /// A thread looks at the join's deadline (set and cleared with the
     /// mutex held).
     ticking: bool = false,
@@ -290,11 +304,18 @@ fn told() bool {
 /// device and queue its events. With the mutex held. Whether the link's
 /// state changed (to be told once the mutex is let go).
 fn finish(w: *Wlan) bool {
-    tellRadioLink(w);
+    // An association that ended, or a network left: the frame of the
+    // step first (the deauthentication), as mac80211 sends and flushes
+    // it before it takes the station off the card.
+    const now = linkNow(w);
+    const less = lessLink(&w.told_link, &now);
+    if (!less) tellRadioLink(w);
     if (w.out.tx) |f| _ = w.be.send(w.be.ctx, f);
+    if (less) tellRadioLink(w);
     if (w.out.deliver) |e| links.deliver(w.ifindex, e);
     postEvents(w);
     w.out.reset();
+    watchDeadline(w);
     const carrier = w.st.portOpen();
     if (carrier == w.carrier) return false;
     w.carrier = carrier;
@@ -305,6 +326,23 @@ fn finish(w: *Wlan) bool {
 /// keeps the BSS if it changed. With the mutex held.
 fn tellRadioLink(w: *Wlan) void {
     const tell = w.be.link orelse return;
+    const now = linkNow(w);
+    if (now.eql(&w.told_link)) return;
+    w.told_link = now;
+    tell(w.be.ctx, &now);
+}
+
+/// Whether going from the network `was` to `now` ends something: an
+/// association, or the network itself (left for none; another network
+/// joined instead is a beginning, its first frame is for the new one).
+pub fn lessLink(was: *const Link, now: *const Link) bool {
+    const none: Addr = @splat(0);
+    if (was.assoc and !now.assoc) return true;
+    return !std.mem.eql(u8, &was.bssid, &none) and std.mem.eql(u8, &now.bssid, &none);
+}
+
+/// The station's network as it is now. With the mutex held.
+fn linkNow(w: *const Wlan) Link {
     const s = &w.st;
     var now: Link = .{};
     if (s.state != .idle) {
@@ -314,21 +352,31 @@ fn tellRadioLink(w: *Wlan) void {
     if (s.state == .associated) {
         now.assoc = true;
         now.aid = s.aid;
+        now.rates = s.link_rates;
+        now.short_slot = s.short_slot;
+        now.beacon_int = s.beacon_int;
+        now.dtim_period = s.dtim_period;
     }
-    if (now.eql(&w.told_link)) return;
-    w.told_link = now;
-    tell(w.be.ctx, &now);
+    return now;
 }
 
 fn tellLink(w: *Wlan, changed: bool) void {
     if (changed) links.setState(w.ifindex, w.up, w.carrier);
 }
 
-/// Look at the join's deadline from a thread of its own while there is
-/// one. With the mutex held.
+/// Look at the join's deadline and the connection's watch from a thread
+/// of its own while there is either. With the mutex held.
 fn watchDeadline(w: *Wlan) void {
-    if (w.ticking or w.st.deadline == null) return;
+    if (w.ticking or !w.st.wantsTick()) return;
+    // Counted before the look at `stopping`: the station's going waits
+    // for the count once it has set that, so either it sees this thread
+    // or this sees it going. The other order lets it free the station
+    // between the look and the count.
     _ = w.threads.fetchAdd(1, .acq_rel);
+    if (w.stopping.load(.acquire)) {
+        _ = w.threads.fetchSub(1, .acq_rel);
+        return;
+    }
     w.ticking = true;
     _ = thread.spawn(ticker, null) catch {
         w.ticking = false;
@@ -339,12 +387,14 @@ fn watchDeadline(w: *Wlan) void {
 fn ticker() void {
     const w = the.?;
     defer _ = w.threads.fetchSub(1, .acq_rel);
+    var sleep_ms: u64 = TICK_MS;
     while (true) {
-        timer.sleepMs(TICK_MS);
+        timer.sleepMs(sleep_ms);
         w.mutex.lock();
         w.st.tick(clock.nanos(), &w.out);
         const changed = finish(w);
-        const more = w.st.deadline != null;
+        const more = w.st.wantsTick() and !w.stopping.load(.acquire);
+        sleep_ms = if (w.st.deadline != null) TICK_MS else WATCH_TICK_MS;
         if (!more) w.ticking = false;
         w.mutex.unlock();
         tellLink(w, changed);
@@ -366,6 +416,11 @@ fn heard(ctx: *anyopaque, f: []const u8, freq: u32, signal_dbm: i8) void {
     const w: *Wlan = @ptrCast(@alignCast(ctx));
     _ = @atomicRmw(u32, &w.scans.heard, .Add, 1, .monotonic);
     if (station.scanResult(f)) |h| {
+        // The BSS's own keep the connection's watch, and give a radio
+        // that is told the BSS its beacon interval and DTIM period.
+        w.mutex.lock();
+        if (w.st.bssHeard(h.bssid, h.beacon.interval, h.beacon.ies, h.probe_response, signal_dbm, clock.nanos())) tellRadioLink(w);
+        w.mutex.unlock();
         if (!w.scanning.load(.acquire)) {
             _ = @atomicRmw(u32, &w.scans.late, .Add, 1, .monotonic);
             return;
@@ -425,13 +480,38 @@ fn scan(ctx: *anyopaque, req: *const radio.ScanRequest) radio.Error!void {
     @memcpy(w.scan_ie[0..req.ie.len], req.ie);
     w.scan_ie_len = req.ie.len;
     w.abort.store(false, .release);
-    w.scanning.store(true, .release);
+    _ = scanState(w, true);
     _ = w.threads.fetchAdd(1, .acq_rel);
     _ = thread.spawn(scanner, null) catch {
-        w.scanning.store(false, .release);
+        _ = scanState(w, false);
         _ = w.threads.fetchSub(1, .acq_rel);
         return error.NoMemory;
     };
+}
+
+/// How long a scan may hold the connection's watch, for each channel
+/// asked for and once more: a channel of a card's own scan takes at most
+/// Linux's `rtw89`'s 105 ms where it only listens
+/// (`RTW89_DFS_CHAN_TIME`) and the 45 ms on the BSS's channel between
+/// (`RTW89_CHANNEL_TIME`), one of the scan in software `DWELL_PASSIVE_MS`;
+/// the rest is for the commands around them. mac80211 has no limit of its
+/// own for a card's scan; a driver that never tells the end of one would
+/// keep the watch from an access point that is gone.
+const SCAN_HOLD_CHANNEL_MS = 150;
+const SCAN_HOLD_SLACK_MS = 2000;
+
+/// A scan begun or ended: `scanning` and the hold of the connection's
+/// watch (held while a scan has the radio on other channels) changed
+/// together under the mutex, so that the end of one scan cannot let go
+/// the hold of the next. What `scanning` was.
+fn scanState(w: *Wlan, on: bool) bool {
+    w.mutex.lock();
+    defer w.mutex.unlock();
+    const was = w.scanning.swap(on, .acq_rel);
+    if (was == on) return was;
+    const limit_ms = @as(u64, w.n_freqs) * SCAN_HOLD_CHANNEL_MS + SCAN_HOLD_SLACK_MS;
+    w.st.holdWatch(on, clock.nanos(), limit_ms * std.time.ns_per_ms);
+    return was;
 }
 
 fn abortScan(ctx: *anyopaque) void {
@@ -478,7 +558,7 @@ fn scanner() void {
         w.be.set_channel(w.be.ctx, freq);
         if (active) for (0..w.n_ssids) |k| {
             w.scan_seq +%= 1;
-            const rates: []const u8 = if (freq < 3000) &.{ 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 } else &.{ 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+            const rates = station.bandRates(freq)[0..8];
             if (station.probeRequest(&buf, w.st.own, w.scan_seq, w.scan_ssids[k][0..w.scan_ssid_lens[k]], rates, w.scan_ie[0..w.scan_ie_len])) |p| {
                 if (w.be.send(w.be.ctx, p)) w.scans.probes += 1;
             }
@@ -507,7 +587,7 @@ fn scanner() void {
         w.mutex.unlock();
     }
     const aborted = w.abort.load(.acquire);
-    w.scanning.store(false, .release);
+    _ = scanState(w, false);
     wireless.scanDone(w.wiphy, aborted);
 }
 
@@ -516,7 +596,7 @@ fn scanner() void {
 pub fn scanEnded(ctx: *anyopaque, aborted: bool) void {
     const w = the orelse return;
     if (w.be.ctx != ctx or w.be.scan == null) return;
-    if (!w.scanning.swap(false, .acq_rel)) return;
+    if (!scanState(w, false)) return;
     wireless.scanDone(w.wiphy, aborted or w.abort.load(.acquire));
 }
 
@@ -540,6 +620,8 @@ fn assoc(ctx: *anyopaque, req: *const radio.AssocRequest) radio.Error!void {
         .control_port_ethertype = req.control_port_ethertype,
         .control_port_over_nl80211 = req.control_port_over_nl80211,
         .privacy = req.privacy,
+        .bss_ies = req.bss_ies,
+        .beacon_interval = req.beacon_interval,
     }, req.ie, clock.nanos(), &w.out) catch |e| return stationError(e);
     _ = finish(w);
     watchDeadline(w);
@@ -599,6 +681,8 @@ fn stationInfo(ctx: *anyopaque, ifindex: u32, mac: Addr) ?radio.StationInfo {
         .rx_packets = s.counters.rx_packets,
         .tx_packets = s.counters.tx_packets,
         .signal_dbm = s.signal_dbm,
+        .signal_avg_dbm = s.signalAvg(),
+        .tx_failed = s.link_tx_failed,
         .tx_rate = 540,
         .connected_s = @intCast(@min((now -| s.connected_at) / std.time.ns_per_s, std.math.maxInt(u32))),
         .authorized = s.authorized,
@@ -768,6 +852,7 @@ fn unplugLocked() bool {
     const w = the orelse return false;
     links.remove(w.ifindex);
     w.abort.store(true, .release);
+    w.stopping.store(true, .release);
     wireless.removeRadio(w.wiphy);
     if (w.hw) |hw| hwsim.detach(hw);
     var waited: usize = 0;
@@ -778,6 +863,37 @@ fn unplugLocked() bool {
     the = null;
     heap.allocator.destroy(w);
     return true;
+}
+
+/// How the frames the radio of `Backend.ctx` `ctx` sent went, from its
+/// driver: `acked` the access point acknowledged, `failed` were given up.
+pub fn txStatus(ctx: *anyopaque, acked: u32, failed: u32) void {
+    const w = the orelse return;
+    if (w.be.ctx != ctx) return;
+    w.mutex.lock();
+    defer w.mutex.unlock();
+    w.st.txStatus(acked, failed, clock.nanos());
+}
+
+/// The radio of `Backend.ctx` `ctx` could not follow the network it was
+/// last told (its driver says so: the card did not take it). The station
+/// leaves the network it is joining or has, as if asked to: the
+/// deauthentication to the access point if the radio still sends, the
+/// leave told to `nl80211` as the station's own, so that whoever joined
+/// may join again; and the radio told there is no network, from where it
+/// begins anew. Nothing while the station has no network.
+pub fn linkFailed(ctx: *anyopaque) void {
+    const w = the orelse return;
+    if (w.be.ctx != ctx) return;
+    const changed = blk: {
+        w.mutex.lock();
+        defer w.mutex.unlock();
+        if (w.st.state == .idle) return;
+        w.st.counters.link_failures +%= 1;
+        w.st.leave(w.st.bssid, station.REASON_LEAVING, false, false, &w.out) catch return;
+        break :blk finish(w);
+    };
+    tellLink(w, changed);
 }
 
 /// What its scans did (for the tests).

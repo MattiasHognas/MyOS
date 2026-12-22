@@ -143,6 +143,8 @@ pub const State = struct {
     results: [KIND_NUM]Result = @splat(.none),
     /// Reports that came with no calibration waiting.
     stray: u32 = 0,
+    /// The log messages and other reports (`onC2h`).
+    logs: Logs = .{},
 };
 
 pub const Report = struct { state: u8, version: u8 };
@@ -152,6 +154,99 @@ pub const Report = struct { state: u8, version: u8 };
 pub fn onReport(st: *State, body: []const u8) void {
     if (body.len < 2) return;
     st.report = .{ .state = body[0], .version = body[1] };
+}
+
+// The calibrations' log messages (`enum rtw89_phy_c2h_rfk_log_func`), and
+// the reports other than the state.
+pub const LOG_FUNC_IQK: u8 = 0;
+pub const LOG_FUNC_DPK: u8 = 1;
+pub const LOG_FUNC_DACK: u8 = 2;
+pub const LOG_FUNC_RXDCK: u8 = 3;
+pub const LOG_FUNC_TSSI: u8 = 4;
+pub const LOG_FUNC_TXGAPK: u8 = 5;
+pub const LOG_FUNC_TAS_PWR: u8 = 9;
+pub const LOG_FUNC_TXIQK: u8 = 0xc;
+pub const LOG_FUNC_CIM3K: u8 = 0xe;
+pub const LOG_FUNC_NUM = 0xf;
+pub const C2H_FUNC_RFK_REPORT_TAS_PWR: u8 = 6;
+// `enum rtw89_rf_log_type`.
+const RF_RUN_LOG: u8 = 0;
+const RF_RPT_LOG: u8 = 1;
+/// `struct rtw89_c2h_rf_log_hdr`: a type and a 16-bit length.
+const RF_LOG_HDR_LEN = 3;
+
+/// What the calibrations' messages beyond their state said, counted: the
+/// text Linux makes of them is its debug log's.
+pub const Logs = struct {
+    /// Log messages per calibration (`rtw89_phy_c2h_rfk_log_handler`).
+    msgs: [LOG_FUNC_NUM]u32 = @splat(0),
+    /// Their entries: the run's steps and the result reports
+    /// (`RTW89_RF_RUN_LOG`, `RTW89_RF_RPT_LOG`).
+    runs: u32 = 0,
+    rpts: u32 = 0,
+    /// Entries of another type, which end Linux's reading of a message,
+    /// and entries longer than what is left of it.
+    bad: u32 = 0,
+    /// The transmit power reports of the TAS (`RTW89_PHY_C2H_RFK_REPORT_FUNC_TAS_PWR`).
+    tas_reports: u32 = 0,
+    /// Messages of the class with no handler in Linux.
+    unhandled: u32 = 0,
+};
+
+/// Whether Linux has a handler for the log function `func`.
+fn logHandled(func: u8) bool {
+    return switch (func) {
+        LOG_FUNC_IQK, LOG_FUNC_DPK, LOG_FUNC_DACK, LOG_FUNC_RXDCK, LOG_FUNC_TSSI, LOG_FUNC_TXGAPK, LOG_FUNC_TAS_PWR, LOG_FUNC_TXIQK, LOG_FUNC_CIM3K => true,
+        else => false,
+    };
+}
+
+/// A message of category OUTSRC of the calibrations' classes
+/// (`rtw89_phy_c2h_handle` for `RTW89_PHY_C2H_RFK_LOG` and
+/// `RTW89_PHY_C2H_RFK_REPORT`): the state report taken, a log counted
+/// by its entries as `rtw89_phy_c2h_rfk_log` walks them (never past the
+/// message's end). `body` is the message after its header. False: of
+/// another class, not taken.
+pub fn onC2h(st: *State, class: u8, func: u8, body: []const u8) bool {
+    switch (class) {
+        C2H_CLASS_RFK_REPORT => {
+            if (func == C2H_FUNC_RFK_REPORT_STATE) {
+                onReport(st, body);
+            } else if (func == C2H_FUNC_RFK_REPORT_TAS_PWR) {
+                st.logs.tas_reports += 1;
+            } else {
+                st.logs.unhandled += 1;
+            }
+            return true;
+        },
+        C2H_CLASS_RFK_LOG => {
+            if (!logHandled(func)) {
+                st.logs.unhandled += 1;
+                return true;
+            }
+            st.logs.msgs[func] += 1;
+            var rest = body;
+            while (rest.len > RF_LOG_HDR_LEN) {
+                const content_len = std.mem.readInt(u16, rest[1..3], .little);
+                const chunk_len = @as(usize, content_len) + RF_LOG_HDR_LEN;
+                if (chunk_len > rest.len) {
+                    st.logs.bad += 1;
+                    break;
+                }
+                switch (rest[0]) {
+                    RF_RUN_LOG => st.logs.runs += 1,
+                    RF_RPT_LOG => st.logs.rpts += 1,
+                    else => {
+                        st.logs.bad += 1;
+                        return true;
+                    },
+                }
+                rest = rest[chunk_len..];
+            }
+            return true;
+        },
+        else => return false,
+    }
 }
 
 fn put32(b: []u8, o: usize, v: u32) void {
@@ -517,13 +612,14 @@ fn wait(d: anytype, sink: anytype, kind: Kind, ms: u32) Result {
             res = if (rep.state == STATE_OK) .ok else .failed;
             break;
         }
-        if (d.poll(sink) == 0) {
-            if (d.io.bus.nowUs() >= end) {
-                res = .timeout;
-                break;
-            }
-            d.io.delayUs(50);
+        // The clock each round, also while other packets keep coming;
+        // and the firmware's error that resets the rings (the report
+        // will not come).
+        if (d.io.bus.nowUs() >= end or d.checkHalt()) {
+            res = .timeout;
+            break;
         }
+        if (d.poll(sink) == 0) d.io.delayUs(50);
     }
     st.results[@backingInt(kind)] = res;
     return res;

@@ -390,3 +390,11 @@ pub const PCIE_MIT0_CNT: u32 = 0x3334;
 pub const PCIE_RX_MIT0_CNT_MASK: u32 = 0xFF000000;
 pub const PCIE_RX_MIT0_TMR_CNT_MASK: u32 = 0xFF00;
 pub const PHYINFO_ERR_IMR_V1_CLR: u32 = 0x3F;
+
+/// The receive filter's bits a scan clears (`B_AX_A_BCN_CHK_EN`,
+/// `B_AX_A_BC`, `B_AX_A_A1_MATCH`, at the same places on a BE chip):
+/// beacons of the station's BSS only, broadcast frames, and frames to
+/// the station's own address only.
+pub const RX_FLTR_BCN_CHK_EN: u32 = 0x80;
+pub const RX_FLTR_A_BC: u32 = 0x4;
+pub const RX_FLTR_A_A1_MATCH: u32 = 0x2;
