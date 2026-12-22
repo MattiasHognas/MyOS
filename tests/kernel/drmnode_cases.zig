@@ -114,10 +114,12 @@ fn limited(minor: []const u8) ?u32 {
     return null;
 }
 
-/// The call `drmuse bar` makes that the driver never answers, after the
-/// one that gives its buffer: out.
+/// The call `drmuse bar` makes that the driver never answers: out. It is
+/// the third the driver is asked: after the one that gives the buffer and
+/// the one its other program asks about it (which is out for a moment
+/// too, and must be answered before the driver is killed).
 fn barHeld(h: Held) bool {
-    return @atomicLoad(u64, &h.n.stats.calls, .monotonic) >= h.calls + 2 and pcnode.outstanding(h.n) == 1;
+    return @atomicLoad(u64, &h.n.stats.calls, .monotonic) >= h.calls + 3 and pcnode.outstanding(h.n) == 1;
 }
 
 /// How `p` ended: its exit status, or 1000 and the signal it was killed
