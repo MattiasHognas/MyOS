@@ -3060,6 +3060,95 @@ fn userDriver() TestError!void {
     try check(root.drivers.iommu.domainsInUse() == domains_before);
 }
 
+/// The `userdriver` scenarios' too: a second display device (QEMU's
+/// `bochs-display`, not the one whose BAR holds the firmware's
+/// framebuffer) claimed by `/test/pcidev display`, a driver nobody but
+/// the test started. Its `GPU_ATTACH` is `EBUSY` while a program has the
+/// firmware's card open, which stays the firmware's; then it is given a
+/// display, and DRM's card is that device's until the driver is gone
+/// and nothing holds the card: then it is the firmware's again, and the
+/// next driver may say another display (two outputs). A card held open
+/// past its driver stays the device's until it is closed. A display
+/// whose driver the kernel started takes the card under a program that
+/// has the firmware's open, as Linux's driver takes `simpledrm`'s. The
+/// edu device's attach is `ENODEV`: it is no display.
+fn handRunDisplay() TestError!void {
+    const pcidev = root.kernel.pcidev;
+    const pcgpu = root.kernel.pcgpu;
+    const drm = root.kernel.drm;
+    const slot = for (pcidev.all()) |*s| {
+        if (s.dev.class == 0x03 and s.gpu == null and pcgpu.get() == null) break s;
+    } else {
+        root.print("  skipped: no second display device behind an IOMMU\n", .{});
+        return;
+    };
+    const irq = helpers.enableInterrupts();
+    defer helpers.restoreInterrupts(irq);
+    const domains_before = root.drivers.iommu.domainsInUse();
+    const path = slot.path[0..slot.path_len];
+    for (pcidev.all()) |*s| {
+        if (s.dev.vendor != 0x1234 or s.dev.device != 0x11e8) continue;
+        const code = helpers.runProgramArgs("/test/pcidev", &.{ "/test/pcidev", "display", s.path[0..s.path_len], "none" }, &.{}) orelse return error.Failed;
+        if (code != 0) report("/test/pcidev display (edu) failed check", code);
+        try check(code == 0);
+        try check(s.gpu == null);
+    }
+    if (drm.isPresent()) {
+        try check(drm.isFirmware());
+        const f = drm.open(0) catch return error.Failed;
+        const code = helpers.runProgramArgs("/test/pcidev", &.{ "/test/pcidev", "display", path, "busy" }, &.{}) orelse return error.Failed;
+        drm.close(f);
+        if (code != 0) report("/test/pcidev display (busy) failed check", code);
+        try check(code == 0);
+        try check(drm.isFirmware());
+        // Opened again after the refused switch.
+        const again = drm.open(0) catch return error.Failed;
+        drm.close(again);
+    }
+    // Given its display; the card the firmware's again once it is gone;
+    // then said anew with two outputs; then held open past the driver.
+    var attaches: u64 = 0;
+    for ([_][]const u8{ "ok", "two", "held" }) |how| {
+        const code = helpers.runProgramArgs("/test/pcidev", &.{ "/test/pcidev", "display", path, how }, &.{}) orelse return error.Failed;
+        if (code != 0) report("/test/pcidev display failed check", code);
+        try check(code == 0);
+        const g = pcgpu.get() orelse return error.Failed;
+        try check(slot.gpu == g);
+        attaches += 1;
+        try check(pcgpu.attaches(g) == attaches);
+        try check(waitFirmwareCard());
+        if (drm.isPresent()) {
+            const after = drm.open(0) catch return error.Failed;
+            drm.close(after);
+        }
+    }
+    const g = pcgpu.get() orelse return error.Failed;
+    if (drm.isPresent()) {
+        // As the driver the kernel started: under the open card.
+        pcgpu.testing.handRun(g, false);
+        const f = drm.open(0) catch return error.Failed;
+        const code = helpers.runProgramArgs("/test/pcidev", &.{ "/test/pcidev", "display", path, "taken" }, &.{}) orelse return error.Failed;
+        const taken = !drm.isFirmware();
+        drm.close(f);
+        pcgpu.testing.handRun(g, true);
+        if (code != 0) report("/test/pcidev display (taken) failed check", code);
+        try check(code == 0);
+        try check(taken);
+        try check(pcgpu.attaches(g) == attaches + 1);
+        try check(waitFirmwareCard());
+    }
+    try check(slot.claim == null);
+    try check(root.drivers.iommu.domainsInUse() == domains_before);
+}
+
+/// DRM's card the firmware's again, waited for up to 5 s (the kernel's
+/// thread gives it back).
+fn waitFirmwareCard() bool {
+    var tries: usize = 0;
+    while (!root.kernel.drm.isFirmware() and tries < 500) : (tries += 1) root.kernel.timer.sleepMs(10);
+    return root.kernel.drm.isFirmware();
+}
+
 /// The `userdriver` scenarios' too: the edu device claimed by the
 /// kernel, its DMA through mappings made and taken down one request at
 /// a time (`iommu_cases.zig`), then given back as it was. Skipped where
@@ -7005,6 +7094,7 @@ fn runCases() noreturn {
         .{ .name = "driver processes: a device node the driver serves (ring 3): its opens and ioctls forwarded, pointers in an argument read and written for it, its DMA outside its memory stopped, a killed driver's call ENODEV and the node served by the next", .func = processNode },
         .{ .name = "driver processes: a DRM render node the driver serves (ring 3): drmGetVersion names it, its PCI device in /sys, a buffer it makes mapped, exported as a dma-buf and imported by another program, freed at its last handle, its event wakes a poll, a killed driver's call ENODEV, the buffers still the programs', the node served by the next, its buffers charged to their programs, one in its BAR shared as a dma-buf and taken back from the programs that mapped it", .func = processDrmNode },
         .{ .name = "driver processes: a Wi-Fi radio whose driver is a process (ring 3): the station with its attach, a scan by the radio, a WPA2 join and data through it, gone with the driver and back with the next, bad entries refused", .func = processRadio },
+        .{ .name = "driver processes: a display device whose driver is run by hand (ring 3): its attach makes its display and DRM's card its own, EBUSY while the firmware's card is open, the firmware's card back when it is gone and nothing holds its card, said anew by the next, taken under an open card by a driver the kernel started, ENODEV for a device that is no display", .func = handRunDisplay },
         .{ .name = "NVMe driver process: writes read back: sizes past a request's largest, page offsets, FUA, the ends of the disk and partitions, flush, completions by interrupt", .func = onProcessDisk(nvmeWrites) },
         .{ .name = "NVMe driver process: several threads at once, own blocks, own patterns, several commands in flight", .func = onProcessDisk(nvmeParallel) },
         .{ .name = "NVMe driver process: a status that allows it is sent again; Do Not Retry, or too many tries, is one error", .func = onProcessDisk(nvmeStatusRetry) },

@@ -222,3 +222,132 @@ test "EDID: its blocks alone, of a device that gives more bytes" {
     try expectEqual(@as(usize, 256), edid.trimmed(&bytes).len);
     try expectEqual(@as(usize, 128), edid.trimmed(bytes[0..200]).len);
 }
+
+// Real EDIDs, and ones that are broken.
+
+const samples = @import("edid_samples.zig");
+
+test "EDID: Linux's DVI test EDID: one 1080p mode, its name and size" {
+    const e = &samples.dvi_1080p;
+    try expect(edid.valid(e));
+    try expectEqual(@as(usize, 128), edid.trimmed(e).len);
+    const i = edid.info(e);
+    try expectEqualStrings("Test EDID", i.name[0..i.name_len]);
+    try expectEqual(@as(u32, 1600), i.mm_width);
+    try expectEqual(@as(u32, 900), i.mm_height);
+    var out: [16]uapi.ModeInfo = undefined;
+    try expectEqual(@as(usize, 1), edid.modes(e, &out));
+    const m = out[0];
+    try expectEqualStrings("1920x1080", name(&m));
+    try expectEqual(@as(u32, 148_500), m.clock);
+    try expectEqual(@as(u16, 2008), m.hsync_start);
+    try expectEqual(@as(u16, 2052), m.hsync_end);
+    try expectEqual(@as(u16, 2200), m.htotal);
+    try expectEqual(@as(u16, 1084), m.vsync_start);
+    try expectEqual(@as(u16, 1089), m.vsync_end);
+    try expectEqual(@as(u16, 1125), m.vtotal);
+    try expectEqual(@as(u32, 60), m.vrefresh);
+    try expectEqual(uapi.MODE_FLAG.PHSYNC | uapi.MODE_FLAG.PVSYNC, m.flags);
+    try expect(m.type & uapi.MODE_TYPE.PREFERRED != 0);
+}
+
+test "EDID: Linux's HDMI test EDIDs: the extension block counted, the 4K mode preferred" {
+    var out: [16]uapi.ModeInfo = undefined;
+    const h = &samples.hdmi_1080p_200mhz;
+    try expect(edid.valid(h));
+    try expectEqual(@as(usize, 256), edid.trimmed(h).len);
+    // Its detailed timing, and the established 640x480.
+    try expectEqual(@as(usize, 2), edid.modes(edid.trimmed(h), &out));
+    try expectEqualStrings("1920x1080", name(&out[0]));
+    try expectEqualStrings("640x480", name(&out[1]));
+    const k = &samples.hdmi_4k_340mhz;
+    try expect(edid.valid(k));
+    const n = edid.modes(edid.trimmed(k), &out);
+    try expectEqual(@as(usize, 2), n);
+    try expectEqualStrings("3840x2160", name(&out[0]));
+    try expectEqual(@as(u32, 297_000), out[0].clock);
+    try expectEqual(@as(u32, 30), out[0].vrefresh);
+    try expect(out[0].type & uapi.MODE_TYPE.PREFERRED != 0);
+    try expectEqualStrings("640x480", name(&out[1]));
+    try expectEqual(@as(u32, 960), edid.info(k).mm_width);
+}
+
+test "EDID: broken ones: a wrong sum, cut short, a wrong header, more extensions than bytes" {
+    var e = samples.dvi_1080p;
+    e[127] +%= 1;
+    try expect(!edid.valid(&e));
+    try expect(!edid.valid(samples.dvi_1080p[0..127]));
+    try expect(!edid.valid(&.{}));
+    e = samples.dvi_1080p;
+    e[0] = 0x01;
+    e[127] -%= 1; // the sum right again, the header not
+    try expect(!edid.valid(&e));
+    // An extension count of 255 with one block of bytes: the block alone.
+    e = samples.dvi_1080p;
+    e[126] = 255;
+    e[127] -%= 255;
+    try expect(edid.valid(&e));
+    try expectEqual(@as(usize, 128), edid.trimmed(&e).len);
+    var out: [16]uapi.ModeInfo = undefined;
+    try expectEqual(@as(usize, 1), edid.modes(edid.trimmed(&e), &out));
+    // The second block cut: only what is whole.
+    try expectEqual(@as(usize, 128), edid.trimmed(samples.hdmi_4k_340mhz[0..200]).len);
+}
+
+test "EDID: a detailed timing of no mode: a clock of 0, too small, stereo, no sync width" {
+    var d: [18]u8 = samples.dvi_1080p[54..72].*;
+    try expect(edid.detailed(&d) != null);
+    var z = d;
+    z[0] = 0;
+    z[1] = 0;
+    try expect(edid.detailed(&z) == null);
+    var s = d;
+    s[2] = 32; // 32 wide
+    s[4] &= 0x0f;
+    try expect(edid.detailed(&s) == null);
+    var st = d;
+    st[17] |= 0x20;
+    try expect(edid.detailed(&st) == null);
+    var w = d;
+    w[9] = 0;
+    w[11] &= 0xcf;
+    try expect(edid.detailed(&w) == null);
+    // The base block with only such descriptors and nothing else: no modes.
+    var e = samples.dvi_1080p;
+    e[54] = 0;
+    e[55] = 0;
+    var sum: u8 = 0;
+    for (e[0..127]) |b| sum +%= b;
+    e[127] = 0 -% sum;
+    try expect(edid.valid(&e));
+    var out: [16]uapi.ModeInfo = undefined;
+    try expectEqual(@as(usize, 0), edid.modes(&e, &out));
+}
+
+test "EDID: 20,000 random EDIDs with a right header and sum: read without fault, every mode in order" {
+    var rng = std.Random.DefaultPrng.init(0xed1d);
+    const rand = rng.random();
+    var bytes: [1024]u8 = undefined;
+    var out: [64]uapi.ModeInfo = undefined;
+    for (0..20_000) |_| {
+        rand.bytes(&bytes);
+        @memcpy(bytes[0..8], samples.dvi_1080p[0..8]);
+        // Extension blocks that say CTA-861 now and then.
+        for (1..8) |b| if (rand.boolean()) {
+            bytes[b * 128] = 0x02;
+        };
+        var sum: u8 = 0;
+        for (bytes[0..127]) |b| sum +%= b;
+        bytes[127] = 0 -% sum;
+        const len = rand.uintLessThan(usize, bytes.len + 1);
+        const e = bytes[0..len];
+        if (!edid.valid(e)) continue;
+        _ = edid.info(e);
+        const n = edid.modes(edid.trimmed(e), &out);
+        for (out[0..n]) |m| {
+            try expect(m.hdisplay <= m.hsync_start and m.hsync_start <= m.hsync_end and m.hsync_end <= m.htotal);
+            try expect(m.vdisplay <= m.vsync_start and m.vsync_start <= m.vsync_end and m.vsync_end <= m.vtotal);
+            try expect(m.clock != 0);
+        }
+    }
+}

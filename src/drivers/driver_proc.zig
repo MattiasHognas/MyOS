@@ -177,6 +177,28 @@ pub fn dmaAlloc(size: usize) ?struct { iova: u64, addr: usize } {
     return .{ .iova = req.iova, .addr = @intCast(addr) };
 }
 
+/// An `ioctl` on the device's descriptor, for the node's calls the
+/// interface has no function for (a DRM node's, served by the driver
+/// itself): its result, or a negative error number.
+pub fn ioctl(cmd: u32, arg: usize) i64 {
+    return @bitCast(syscall6(SYS_IOCTL, fd, cmd, arg, 0, 0, 0));
+}
+
+/// `len` bytes of the descriptor's memory at `offset` mapped shared (a
+/// node's rings), or null.
+pub fn mapShared(len: usize, offset: u64) ?[*]u8 {
+    const addr = syscall6(SYS_MMAP, 0, len, 3, 1, fd, offset); // read, write; shared
+    if (failed(addr)) return null;
+    return @ptrFromInt(addr);
+}
+
+/// The size of the device's BAR `idx` as the kernel found it, 0 for
+/// none (or one that is not memory).
+pub fn barSize(idx: u8) u64 {
+    if (idx >= 6 or info.bars[idx].flags & uapi.BAR_MEM == 0) return 0;
+    return info.bars[idx].size;
+}
+
 /// The device's MSI on (`IRQ_ENABLE` with 0; MSI-X entry 0 where it has
 /// only that), for a driver that waits for it itself (`Radio.wait`):
 /// whether it is on.
@@ -213,6 +235,26 @@ pub fn mapAnonymous(len: usize) ?[]u8 {
 pub fn sleepUs(us: u64) void {
     const ts = [2]u64{ us / 1_000_000, (us % 1_000_000) * 1000 };
     _ = syscall6(SYS_NANOSLEEP, @intFromPtr(&ts), 0, 0, 0, 0, 0);
+}
+
+/// `handler` run when signal `sig` comes, on the driver's one thread,
+/// in place of the signal's own effect (the process's end). A call the
+/// driver waits in ends early for it (`EINTR`): `wait_while` runs the
+/// driver's check again. False when the kernel refused.
+pub fn onSignal(sig: u6, handler: *const fn (i32) callconv(.c) void) bool {
+    const SYS_RT_SIGACTION = 13;
+    const SA_RESTORER: u64 = 0x0400_0000;
+    const act = [4]u64{ @intFromPtr(handler), SA_RESTORER, @intFromPtr(&signalReturn), 0 };
+    return !failed(syscall6(SYS_RT_SIGACTION, sig, @intFromPtr(&act), 0, 8, 0, 0));
+}
+
+/// Where a signal's handler returns to: `rt_sigreturn`.
+fn signalReturn() callconv(.naked) noreturn {
+    asm volatile (
+        \\ mov $15, %%eax
+        \\ syscall
+        \\ ud2
+    );
 }
 
 /// The interface as a driver in a process receives it.
@@ -872,7 +914,7 @@ comptime {
 
 fn gpuRegister(desc: *const driver.GpuDescription, submit: *const fn (req: *const driver.GpuRequest) callconv(.c) bool) callconv(.c) ?*anyopaque {
     if (gpu != null) return null; // one display
-    var req: uapi.GpuAttach = .{ .outputs = desc.outputs, .features = desc.features, .n_capsets = desc.n_capsets };
+    var req: uapi.GpuAttach = .{ .outputs = desc.outputs, .features = desc.features, .n_capsets = desc.n_capsets, .dma_bits = desc.dma_bits };
     for (&req.capsets, desc.capsets) |*o, c| o.* = .{ .id = c.id, .max_version = c.max_version, .max_size = c.max_size };
     if (failed(syscall6(SYS_IOCTL, fd, uapi.GPU_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
     const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared

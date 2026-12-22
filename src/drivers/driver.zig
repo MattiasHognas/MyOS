@@ -455,7 +455,10 @@ pub const GpuDescription = extern struct {
     features: u32,
     /// Its capability sets, `n_capsets` of them.
     n_capsets: u32,
-    _pad: u32 = 0,
+    /// The bits of bus address the device's DMA reaches (Linux's
+    /// `dma_set_mask`): 38 at least, where the display's bus addresses
+    /// end, to 64.
+    dma_bits: u32 = 0,
     capsets: [8]GpuCapset = @splat(.{}),
 };
 

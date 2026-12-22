@@ -125,11 +125,12 @@ What it drives:
   a GPU and does not run there.
 - **NVIDIA's RTX 50 cards (GB20x)**: not yet. Their driver is in the
   image (`/usr/lib/myos/drivers/nvidia`) but has not yet run on a card.
-  It brings the card up to NVIDIA's GSP firmware running and no
-  further, logs what the firmware says the card is, and stops it again.
-  It is run by hand, as root ([below](#an-nvidia-card)), on a card that
-  does not hold the screen: another GPU holds it, or the card is given
-  to MyOS in QEMU by VFIO.
+  It brings the card up to NVIDIA's GSP firmware running, checks the
+  card's memory, and then serves the card: a render node for Mesa's
+  NVK (as Linux's `nouveau`) and the card's HDMI and DisplayPort
+  outputs behind MyOS's DRM card. It is run by hand, as root
+  ([below](#an-nvidia-card)), on a card that does not hold the screen:
+  another GPU holds it, or the card is given to MyOS in QEMU by VFIO.
 
 **Turn the IOMMU on in the firmware first.** Every driver of a device
 that reaches memory by DMA is a process, and a device is handed to one
@@ -655,26 +656,207 @@ leaves nothing behind; a second `firmware fetch` keeps what is in place
 and fetches the rest. Where MyOS runs from its ISO, it refuses: install
 MyOS onto a disk first.
 
-The driver then runs on the card's node. The memory the card reads
+The driver then runs on the card's node, by hand, as root:
+
+```
+# /usr/lib/myos/drivers/nvidia [--check | --pattern] [--trace] [--trace-regs] /dev/bus/pci/0000:01:00.0
+```
+
+(`ls /dev/bus/pci` lists the cards' nodes.) The memory the card reads
 (62 MiB, nearly all the firmware) is counted against the process's
-locked-memory limit, as Linux counts it for VFIO, so the limit is
-raised first:
+locked-memory limit, as Linux counts it for VFIO. Root at MyOS's
+prompt holds `CAP_IPC_LOCK`, which has no limit; a process without it
+has the limit raised first (under Debian, `ulimit -l 262144`, which
+leaves room for the test picture below; MyOS's own shell has no
+`ulimit`). None of what follows has
+run on a card yet: the driver has run only against a model of the card
+in the host tests, and the lines below are the ones it prints there.
+
+**What the driver says.** Every step it completes is one line, and a
+failure says where it stopped, so a log tells how far the card came:
+
+- `STAGE <name> ok`: a step done. In order: `identified` (the chip
+  read and known), `files` (the three firmware files read and the
+  FMC's signature checked), `fsp_ready` (the card's secure boot done),
+  `memory` (the memory the card reads set up), `fmc_booted` (the Chain
+  of Trust taken, the FMC started), `gsp_active` (GSP-RM's core runs),
+  `running` (GSP-RM answered its first calls), `vram`,
+  `vram_round_trip` (VRAM written and read back through BAR 1),
+  `channels`, `copy_engine`, `render_node`, then the display's:
+  `display.instance_memory`, `display.common`, `display.outputs`,
+  `display.hotplug_event`, `display.channels`, `display.core_update`,
+  `display.served`; a mode set's: `modeset.sor`, `modeset.dp_link`
+  (DisplayPort only), `modeset.methods`, `modeset.core_update`,
+  `modeset.shown`; and at the end `released` and `unloaded`.
+- `OUTPUT <n>: DisplayPort|TMDS (display id …, connector …): connected,
+  EDID <n> bytes, <w>x<h>…` or `…: nothing connected`: each output as
+  the card found it; on DisplayPort also the sink's DPCD revision,
+  lanes and highest rate. `HOTPLUG the outputs changed` and the
+  `OUTPUT` lines again when a monitor comes or goes.
+- `FAIL <part>: <error> after STAGE <name>`, then `FAIL last register:
+  read|wrote 0x…  = 0x…` and `FAIL last call: <name> what 0x… object
+  0x…, answered with status 0x…|not answered (…)`: what failed, the
+  last register the driver touched and the last call it made to
+  GSP-RM. A bring-up that fails also prints `FAIL LibOS logs written:
+  …` (whether GSP-RM got as far as logging) and, where it has one,
+  `FAIL the FMC's error (GSP mailbox0): 0x…` or `FAIL the FSP's answer
+  to the Chain of Trust: error 0x…`.
+- `TIMEOUT register 0x…: waited for (value & 0x…) == 0x…, it holds
+  0x…`: a wait for the card that ran out.
+- `CALL <name> what 0x… refused: status 0x…`: a call GSP-RM answered
+  with an error (some are expected: an output without an EDID).
+- `XID <n> (runlist …, channel …): <text>`: an error GSP-RM reports,
+  numbered as NVIDIA's own driver numbers them.
+- `REFUSED write 0x… = 0x…`: a register write that is not on the
+  driver's list of the writes it may make; it was not made.
+
+`--trace` adds a `TRACE call|answer|message …` line for every call to
+GSP-RM, every answer and every message from it; `--trace-regs` adds a
+`TRACE r|w 0x<register> = 0x<value>` line for every register access as
+well (a wait that reads one value again and again is one line).
+
+**Three ways to run it**, from the one that touches least:
+
+1. `--check` reads only: the chip, the firmware files, the card's
+   secure boot's state, the framebuffer's size. It writes nothing to
+   the card and sets up no DMA. It ends with `CHECK ok: boot0 0x…
+   boot42 0x…: GB203 rev …; framebuffer <n> MiB, GSP-RM's heap <n>
+   MiB; … RLIMIT_MEMLOCK needed: <n> KiB` and `CHECK BAR 0 at 0x…,
+   BAR 1 at 0x… (<n> MiB), BAR 3 at 0x…; nothing was written to the
+   card`, or with a `FAIL check: …` line.
+2. `--pattern` brings the card up, makes its channels, then shows a
+   test picture on every output with a monitor, at the monitor's
+   preferred size, without MyOS's DRM card or the render node: eight
+   colour bars (white, yellow, cyan, green, magenta, red, blue, black)
+   over a grey ramp, with a white line one pixel wide around the edge.
+   Each output is one line, `PATTERN output <n>: <w>x<h>: surface ok,
+   mode set ok, copy ok, shown at a vblank ok`, and one `MODE output
+   <n>: …` line with the mode and, on DisplayPort, the link trained.
+   It holds the picture for 15 seconds, says hot-plugs meanwhile, then
+   ends as below. Its exit status is 0 only if every monitor showed
+   the picture.
+3. With neither, it serves the card, one line for each part:
+   - `channels: <n> engines; copies by a copy engine`: the GPU's
+     engines found and a channel of the driver's own on a copy engine.
+   - `render node: /dev/dri/renderD<n>, nouveau 1.4.3, <n> MiB of
+     buffers`: the node NVK opens, as Linux's `nouveau`.
+   - `display: <n> heads, <n> outputs, served`: the outputs are the
+     outputs of MyOS's DRM card (`/dev/dri/card0`), HDMI and
+     DisplayPort alike; a DisplayPort monitor's link is trained when a
+     mode is set on it. Debian's `modetest -M virtio_gpu -c` lists
+     them (the card of a display served by a driver process answers by
+     that name), and `modetest -M virtio_gpu -s <connector>:<mode>`
+     sets a mode.
+
+   The display is attached only while no program holds
+   `/dev/dri/card0` open: a compositor started on the firmware's
+   screen is ended first, or the driver logs `FAIL display: the kernel
+   took no display` and serves the render node alone.
+
+   When the driver ends, `/dev/dri/card0` is the firmware's card again
+   as soon as no program holds it open, and the driver can be run
+   again, whatever outputs it then finds. A program that still holds
+   the driver's card (a compositor on it) keeps that card: its calls
+   that need the driver fail after waiting 5 s for one, until the
+   program is ended or the driver is run again and finds the same
+   number of outputs.
+
+It serves until the display fails or the driver is told to end:
+Ctrl+C at its terminal, `kill <pid>` (`SIGTERM`), or the terminal
+closed. It then says `told to end (SIGINT): letting go of the card`,
+lets go of everything (`STAGE released ok`), stops the firmware
+(`STAGE unloaded ok`, `GSP-RM stopped, its core halted`) and ends.
+This takes a moment, and up to some seconds where the card no longer
+answers; a second Ctrl+C changes nothing. Told to end while it still
+brings the card up, or while it holds the test picture, it stops at
+its next step (`the bring-up ended after STAGE <name>`) and unloads
+what it had loaded, the same way.
+
+`kill -9` ends the driver at once, with none of this: the firmware
+runs on, on memory the process no longer has. So may a run that ends
+with `FAIL unload: <error>: the card needs a reset before the next
+run`: the firmware did not answer or did not stop in its time. (One
+way there is `FAIL GSP-RM's messages: QueueBroken`: a message from
+the firmware that could not be read, after which the driver serves
+nothing more, lets go and ends.) A card whose firmware runs already is
+refused by the next run with `GSP-RM runs already: reset the card (or
+the machine) first`: the machine is started again, or, given to QEMU,
+QEMU is (below).
+
+The card must not be the one the firmware draws its screen on: MyOS
+keeps that card's memory for its console and gives it to no driver. On
+a machine with a second GPU, the firmware's setup is set to start on
+the other one.
+
+**On the card, given to QEMU.** The card can be tried without
+installing MyOS on the machine: the host gives the card to QEMU
+(VFIO), and MyOS runs in it with the card as its own. The host needs
+its IOMMU on, the card's functions (the GPU and its audio device)
+bound to `vfio-pci` in place of the host's driver, and its own screen
+on another GPU. On my machine the card is `01:00.0` (`10de:2c05`) with
+its audio at `01:00.1` (`10de:22e9`), both in one IOMMU group; it is
+also the card the host starts its screen on, so the monitor's cable
+goes to the built-in GPU's port for this and the host is started with
+the card kept for `vfio-pci` (the kernel's command line:
+`vfio-pci.ids=10de:2c05,10de:22e9 modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm,nouveau,nova_core`).
+A monitor is plugged into the card for the display steps.
+
+```bash
+lspci -nnk -s 01:00        # both functions: "Kernel driver in use: vfio-pci"
+MYOS_NVIDIA_FIRMWARE=1 scripts/build.sh   # the ISO with NVIDIA's firmware in it (61 MiB; never a release)
+sudo scripts/run-qemu.sh --vfio 01:00.0 --vfio 01:00.1
+```
+
+`--vfio` refuses a device that is not there or not bound to
+`vfio-pci`, gives the machine 4 GiB and room for the card's 16 GiB
+BAR, and does not run the card's option ROM, so the firmware's screen
+stays QEMU's own.
+
+**If the card does not come back, the host is started again.** A run
+that left the firmware running (above) needs the card reset. QEMU
+asks the host for a reset of the card each time the machine starts,
+and whether that reset clears a GB203 whose firmware runs is not
+known: it has not been tried. If the next run in a QEMU started again
+still says `GSP-RM runs already`, or `--check` no longer reads the
+chip (`FAIL check: UnknownChip`), the card is in a state only a
+restart of the host clears. The card is the one the host starts its
+own screen on, so nothing else of the host is lost by that, but the
+host is restarted before the card is given back to the host's own
+driver or to another run.
+
+At the login, `root` (the first login on a `disk.img` has root's
+password chosen), then:
 
 ```
-# ulimit -l 63488
-# /usr/lib/myos/drivers/nvidia /dev/bus/pci/0000:01:00.0
+$ firmware list
+$ /usr/lib/myos/drivers/nvidia --check /dev/bus/pci/<address>
+$ /usr/lib/myos/drivers/nvidia --pattern /dev/bus/pci/<address>
+$ /usr/lib/myos/drivers/nvidia /dev/bus/pci/<address>
 ```
 
-(`ls /dev/bus/pci` lists the cards' nodes.) It logs the chip, the
-framebuffer's size and, once the firmware runs, the card's name, then
-stops the firmware and ends. A card whose firmware runs already (a
-driver ran before, and no reset since) is refused until the machine is
-restarted. So far it has run only against a model of the card.
+`<address>` is the card's in the machine, which `firmware list` says
+in its first line, `nvidia-gb20x-gsp: for <address> (10de:2c05)`; it
+is not the host's. (`firmware list` says the files are not in place:
+it looks in `/usr/lib/firmware/updates`, and this build put them in
+`/usr/lib/firmware`, where the driver looks too.) In a machine without
+the card, which is as far as these commands have been run, the driver
+on another display device's node ends with
+
+```
+$ /usr/lib/myos/drivers/nvidia --check /dev/bus/pci/0000:00:04.0
+nvidia: error: FAIL check: UnknownChip after STAGE none
+nvidia: error: FAIL last register: read 0x000000 = 0x00000000
+```
+
+The serial console is the terminal QEMU was started in,
+so the log can be kept with `… 2>&1 | tee nvidia.log`. A step that
+fails is run again with `--trace` after QEMU is started again, and
+with `--trace-regs` where the last `STAGE` is before `running`.
 
 ## What is not there
 
-- No driver that draws on a real GPU (NVIDIA's reaches the card's
-  firmware only): on a real machine the firmware's framebuffer, drawn
+- No driver that draws on a real GPU yet (NVIDIA's is written, not yet
+  run on a card): on a real machine the firmware's framebuffer, drawn
   with the CPU.
 - Disks: NVMe only, and a kept install needs a whole disk.
 - Network: no Realtek cards, and no Wi-Fi network: the RTL8922AE's

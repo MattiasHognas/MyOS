@@ -3048,6 +3048,167 @@ through its node, and written before it ran on the card:
 - **Not started on its own until it has run on the card.** It is run by
   hand, as root, on the card's node, and stops GSP-RM again before it
   ends. A card whose GSP already runs is refused until it is reset.
+- **The page tables are the driver's own.** A GPU address space is
+  GSP-RM's `FERMI_VASPACE_A` allocated as externally owned, and the
+  driver gives it a root page directory it keeps in VRAM
+  (`NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY`), as nouveau does for every
+  address space a program uses from r535 on and nova-core does: mapping
+  and unmapping a program's buffers is then writes to its tables and a
+  TLB invalidation, never a call to GSP-RM, which is what NVK's
+  `VM_BIND` asks for. GSP-RM keeps the address spaces whose tables are
+  its own (BAR 2, its internal ones); its other way, the driver copying
+  the directories GSP-RM reserves (`COPY_SERVER_RESERVED_PDES`), nouveau
+  uses only for GSP-RM's own contexts and is not needed. BAR 1 keeps
+  GSP-RM's root, with the driver's tables under it.
+- **VRAM written only where the driver was given it.** The tables are
+  written through BAR 0's window onto VRAM, as nova-core writes them,
+  and the I/O layer's list takes the window's base and its words only
+  inside the ranges the driver registered: the heap, which is GSP-RM's
+  usable regions cut below the floor of what the boot reserved, and the
+  pages of BAR 1's tables GSP-RM made. GSP-RM's own memory (its WPR, its
+  heap, the FRTS) is in none. The TLB invalidation's three registers
+  (nouveau's `tu102_vmm_flush`) are on the list with the values they may
+  carry. VRAM does not outlive a reset.
+- **Channels as nouveau makes them over GSP-RM** (`nvidia_chan.zig`).
+  The driver plays the CPU's half of NVIDIA's resource manager. It picks
+  each channel's id and gives GSP-RM the channel's instance block, RAMFC
+  and USERD in VRAM and its method buffer in system memory. It allocates
+  the channel (`BLACKWELL_CHANNEL_GPFIFO_B`), binds and schedules it,
+  and puts the engines' objects on it. GSP-RM makes the channel group,
+  a TSG of one. The graphics engine's golden context is made once at the
+  start. Each graphics channel gets its own context buffers, and the
+  global ones are shared and promoted to GSP-RM.
+
+  Work completes through a semaphore: the driver releases it after each
+  submit, then raises a non-stall interrupt. The interrupt is taken from
+  the interrupt tree's leaf. The 40-bit address a GPFIFO entry carries
+  bounds a push.
+
+  GSP-RM's robust-channel error (`EVENT_RC_TRIGGERED`) kills the
+  channel. Its pending fences end with `ENODEV`, as nouveau ends them,
+  and its objects on GSP-RM are freed at once, so nothing of a broken
+  channel is held there. Channel ids run from 2 to 63, far below the
+  host's 2048.
+- **The run time's writes added to the list, all of them volatile.**
+  These are the channels' doorbell (only a work-submit token) and the
+  interrupt tree's leaves (pending, enable, disable) with their top's
+  enables. They are written as nouveau's `tu102_vfn`/`ga100_vfn` write
+  them, each named in `nvidia_regs.zig`. A reset clears every one, and
+  the random-write test covers the list as it stands.
+- **The render node is nouveau's uAPI as NVK uses it**
+  (`nvidia_drm.zig`), so Mesa's NVK runs unmodified. That covers
+  GETPARAM, NVIF's device and channel objects, channels, GEM buffers in
+  VRAM through BAR 1 or in system memory, and VM_INIT, VM_BIND and EXEC
+  with sync objects. Each request is checked as nouveau's
+  `nouveau_uvmm.c` and `nouveau_exec.c` check it and gets their errors.
+
+  The served node answers in rounds: the caller's memory, then GEM
+  handles and sync points eight at a time. A request that needs more
+  than its eight rounds is refused with `E2BIG`. That means more than
+  56 buffers in one VM_BIND, more than 56 sync points to wait for, or
+  more than eight objects to signal. An EXEC's in-fences are waited for
+  on the caller's thread before the work is queued; nouveau queues the
+  job and lets its scheduler wait.
+
+  Video channels are refused, so NVK offers no video.
+- **Memory through an interface of its own** (`nvidia_memif.zig`). The
+  channels and the render node ask the memory part for VRAM (with a BAR
+  1 view where wanted), DMA memory, address spaces, and maps and
+  unmaps. They never touch the page tables themselves; the memory part
+  provides the interface (`Memory.memif`), a stand-in in the channels'
+  tests. VRAM is cleared before it is handed out: through its BAR 1
+  view, or without one through a window of BAR 1 that is gone again
+  after (instance blocks and context buffers, which nouveau makes
+  cleared); the channels' context buffers are mapped privileged, as
+  nouveau maps them. System memory is mapped in 4 KiB pages only, as
+  nouveau maps it. A sparse range is refused: the page tables hold no
+  sparse entries yet.
+- **One driver, its parts started in order.** Once GSP-RM runs the
+  driver program starts the memory, the channels with a copy engine's
+  channel of its own (`nvidia_copy.zig`), the render node attached as
+  `nouveau` 1.4.3 on the kernel's served node (`nvidia_node.zig`), and
+  the display, and serves the node and the display ring from one loop
+  (`nvidia_card.zig`); each part that fails leaves the ones before it
+  running, and the end lets go of them in the other order. A host test
+  runs the whole driver against the card's model, the model's parts
+  joined over one VRAM that BAR 1's aperture maps through the driver's
+  own tables.
+
+### The GB20x's display through the kernel's DRM card
+
+Decided 2026-12-21 (`drivers/nvidia_disp.zig`, `nvidia_dp.zig`,
+`nvidia_present.zig`).
+The card's display is written ahead of the card, against a model of it:
+
+- **The display ring that exists, not the served node.** The driver
+  offers the display as virtio-gpu's driver does: it attaches a display
+  to its node and serves the ring's requests (create, transfer, scanout,
+  flush, destroy). The kernel keeps DRM's card: its objects and rules,
+  master, events, the modes it makes of each output's EDID, and the
+  replay after the driver restarts, all already tested. The served node,
+  which forwards a driver's own ioctls, stays for the render side, where
+  NVK's ioctls are the card's own.
+- **GSP-RM sets up, the driver writes the channels.** As nouveau does on
+  GSP: GSP-RM makes the display's objects, reports its heads, windows and
+  outputs, reads EDIDs and assigns SORs; the driver writes the core,
+  window and immediate channels' methods into push buffers in VRAM and
+  moves their `PUT`. Two registers more on the write list, both named:
+  the channels' `PUT`s (a 4-byte aligned offset inside 4 KiB) and the
+  flush of BAR 1's writes (only its start). Neither outlives a reset, and
+  nothing reaches the VBIOS or the monitor's stored settings: no DDC
+  writes beyond an EDID read's pointers, no SCDC, no panel settings.
+- **The firmware's card is not taken from under a program by a driver
+  run by hand.** Linux unplugs simpledrm's card when a real driver
+  binds, under whatever has it open, and so does the display's driver
+  the kernel starts at boot. A driver run by hand is refused its first
+  display attach (`EBUSY`) while a program holds the firmware's card
+  open, and given it once none does: a compositor on the firmware's
+  screen is ended before the driver is started. The card of a display
+  driver run by hand is made at that attach, for a device of PCI's
+  display class, and is the firmware's again when the driver is gone
+  and no program holds it.
+- **Where the references differ, nouveau's way.** nouveau runs these
+  cards' displays over GSP-RM 570; nova-core does not reach the display
+  yet. So the driver does what nouveau does where a choice is open: the
+  internal display controls on GSP-RM's own subdevice, identity look-up
+  tables on every window and head, `A8R8G8B8` surfaces blended opaque,
+  the backlight state told as "not supported", no AUX transaction of an
+  address alone. Two things it does not take over: the push buffers are
+  in VRAM (nouveau's choice on Pascal and its `vram_pushbuf` option;
+  system memory by default), and each AUX read of an EDID block keeps
+  the I2C transaction open until the block's last byte.
+- **A flip is done at the vblank it is shown at.** The window's notifier
+  is written when the window takes its new surface, at the head's next
+  vblank; the driver reads it while the kernel's flush waits (the
+  driver's wait ends every 10 ms while one does), and the flush ends
+  then, the kernel sending the page flip's event. The display's own
+  interrupt is not used yet.
+- **The scanout carries no mode, so the driver picks it from the EDID**:
+  the first mode of the scanout's size, in the order the kernel lists
+  them (the preferred first), with the kernel's EDID parser, the same
+  file.
+- **VRAM surfaces where the card can copy, the kernel's pages where it
+  cannot.** A resource gets a linear surface in VRAM, its pictures copied
+  in by the card; without a copy, the window scans the kernel's pages out
+  through PCI, coherently.
+- **What a mode set drives**: an output whose SOR speaks TMDS (an HDMI
+  port, as DVI: no infoframes), up to 340 MHz; and DisplayPort, one SST
+  stream at 8 bits a colour.
+- **DisplayPort as nouveau drives it over GSP-RM.** The driver reads the
+  sink's DPCD and its EDID over AUX (`DP_AUXCH_CTRL`), picks the link
+  (the most lanes, then the highest rate, that carry the mode), and has
+  GSP-RM train it (`DP_CTRL`, trying the next link when one fails); then
+  it sets the SOR's stream up (`DP_CONFIG_STREAM`), with the watermark
+  and blanking symbols of NVIDIA's DP library's formula. The only DPCD
+  register the driver writes is the sink's power state, and the only
+  I2C writes are the EDID's offset and segment pointer, as every
+  EDID read makes; neither outlives the monitor's power cycle. MST,
+  DSC and repeaters trained one by one are left out.
+- **Its memory through an interface of its own.** Allocating VRAM with a
+  BAR 1 view, freeing it, and copying into it are three calls
+  (`nvidia_vram.zig`), provided by the memory part, its copies made by
+  the driver's copy engine channel; a stand-in behind them in the
+  display's own tests.
 
 ### The desktop, as decided 2026-12-01
 

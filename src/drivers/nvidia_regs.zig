@@ -145,3 +145,99 @@ pub const PERSISTENT = [_]Range{
     // The thermal block, the FSP's boot status among it.
     .{ .start = 0x00ad_0000, .end = 0x00ad_1000, .what = "the thermal block" },
 };
+
+// The card's memory as the driver reaches it once GSP-RM runs: the
+// window BAR 0 opens onto VRAM, and the MMU's TLB invalidation.
+// Written from nova-core's `mm/regs.rs`, `mm/pramin.rs` and `regs.rs`,
+// and nouveau's `tu102_vmm_flush`.
+
+/// BAR 0's window onto VRAM (PRAMIN): 1 MiB at this offset, showing VRAM
+/// from the base `PRAMIN_WINDOW` sets.
+pub const PRAMIN: u32 = 0x0070_0000;
+pub const PRAMIN_SIZE: u32 = 1 << 20;
+/// GB10x and GB20x's register for the window's base (`NV_XAL_EP_BAR0_WINDOW`):
+/// bits 38:16 of the VRAM address in its bits 22:0, so 64 KiB aligned.
+pub const PRAMIN_WINDOW: u32 = 0x0010_fd40;
+pub const PRAMIN_WINDOW_SHIFT: u6 = 16;
+pub const PRAMIN_WINDOW_MASK: u32 = (1 << 23) - 1;
+
+/// The MMU's TLB invalidation: the page directory's address (bits 39:8 in
+/// the low register, 47:40 in the high one), then the control register
+/// with its trigger set, which the MMU clears once done.
+pub const TLB_FLUSH_PDB_LO: u32 = 0x00b8_30a0;
+pub const TLB_FLUSH_PDB_HI: u32 = 0x00b8_30a4;
+pub const TLB_FLUSH_CTRL: u32 = 0x00b8_30b0;
+/// Every address of the page directory named.
+pub const TLB_FLUSH_ALL_VA: u32 = 1 << 0;
+/// Every page directory (the one named ignored).
+pub const TLB_FLUSH_ALL_PDB: u32 = 1 << 1;
+/// Only the hub's TLBs (BAR 1 and BAR 2, the copy engines, display).
+pub const TLB_FLUSH_HUB_ONLY: u32 = 1 << 2;
+/// The acknowledgement asked for, bits 8:7.
+pub const TLB_FLUSH_ACK_MASK: u32 = 3 << 7;
+pub const TLB_FLUSH_TRIGGER: u32 = 1 << 31;
+
+// The CPU's side of the card at run time, past the boot: the doorbell
+// a channel's work is submitted with and the interrupt tree's leaves
+// for the engines' non-stall interrupts (nouveau's `tu102_vfn`,
+// `ga100_vfn` and `gb202_chan_doorbell_handle`, nova-core's
+// `irq/regs.rs`). All of it is state of the running card, gone at a
+// reset.
+
+/// The virtual function's registers seen from the physical function:
+/// the interrupt tree at its start, the user mode block (whose doorbell
+/// `NOTIFY_CHANNEL_PENDING` is) above it.
+pub const VF_BASE: u32 = 0x00b8_0000;
+pub const VF_USERMODE: u32 = VF_BASE + 0x3_0000;
+/// The doorbell: a channel's work-submit token written here makes the
+/// host read its USERD's `GP_PUT`.
+pub const VF_DOORBELL: u32 = VF_USERMODE + 0x90;
+/// GB20x's work-submit token: bit 30, the channel's runlist in 29:16,
+/// its channel id in 15:0.
+pub fn doorbellToken(runlist: u32, chid: u32) u32 {
+    return (1 << 30) | ((runlist & 0x3fff) << 16) | (chid & 0xffff);
+}
+/// The interrupt tree's leaves: 16 of 32 vectors each; a leaf's pending
+/// bits cleared by writing them (write one to clear), enabled and
+/// disabled by the two registers beside it; the top's subtrees (one bit
+/// for each two leaves) enabled and disabled the same way.
+pub const VF_INTR_LEAF: u32 = VF_BASE + 0x1000;
+pub const VF_INTR_LEAF_EN_SET: u32 = VF_BASE + 0x1200;
+pub const VF_INTR_LEAF_EN_CLEAR: u32 = VF_BASE + 0x1400;
+pub const VF_INTR_TOP_EN_SET: u32 = VF_BASE + 0x1608;
+pub const VF_INTR_TOP_EN_CLEAR: u32 = VF_BASE + 0x1610;
+pub const VF_INTR_LEAVES: u32 = 16;
+
+/// The GPU's timer (`PTIMER`), nanoseconds, read high, low, high: read
+/// only here.
+pub const PTIMER_TIME_0: u32 = 0x0000_9400;
+pub const PTIMER_TIME_1: u32 = 0x0000_9410;
+
+// The display, once GSP-RM runs (nouveau's `rm/r535/disp.c` and
+// `dispnv50/disp.c`).
+
+/// The flush of the CPU's writes through BAR 1 into VRAM: 1 written
+/// starts it, bit 1 reads set while it runs.
+pub const UFLUSH_FB_FLUSH: u32 = 0x0007_0000;
+pub const UFLUSH_FB_FLUSH_START: u32 = 1;
+pub const UFLUSH_FB_FLUSH_PENDING: u32 = 1 << 1;
+
+/// The display channels' user areas: the core channel's, then each
+/// window channel's and each window's immediate channel's by instance,
+/// 4 KiB apart; `PUT` at offset 0 of each (a byte offset in the channel's
+/// 4 KiB push buffer), `GET` at 4.
+pub const DISP_USER_CORE: u32 = 0x0068_0000;
+pub const DISP_USER_WINDOW: u32 = 0x0069_0000;
+pub const DISP_USER_WIMM: u32 = 0x006b_0000;
+pub const DISP_USER_STRIDE: u32 = 0x1000;
+pub const DISP_CHANNELS: u32 = 32;
+pub const DISP_PUSH_SIZE: u32 = 4096;
+
+/// Whether `off` is a display channel's `PUT`.
+pub fn dispPut(off: u32) bool {
+    if (off == DISP_USER_CORE) return true;
+    inline for (.{ DISP_USER_WINDOW, DISP_USER_WIMM }) |base| {
+        if (off >= base and off < base + DISP_CHANNELS * DISP_USER_STRIDE and (off - base) % DISP_USER_STRIDE == 0) return true;
+    }
+    return false;
+}

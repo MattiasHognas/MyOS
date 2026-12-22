@@ -355,6 +355,8 @@ pub const VirtioOps = struct {
     transfer: *const fn (id: u32, r: Rect, stride: u32) void,
     /// The rectangle `r` of resource `id` shown anew wherever it is shown.
     flush: *const fn (id: u32, r: Rect) void,
+    /// The card's last open file is closed (nothing may be waited for).
+    unheld: *const fn () void,
 };
 
 var virtio_ops: ?*const VirtioOps = null;
@@ -550,28 +552,119 @@ pub fn init(f: *const limine.Framebuffer) void {
     pixels = @ptrCast(f.address);
     screen_pitch = f.pitch;
     present = true;
+    firmware_present = true;
 }
+
+/// Why `useVirtioGpu` made no card.
+pub const UseError = error{
+    /// A program has the firmware's card open, and the switch was not
+    /// to go ahead under it.
+    Busy,
+    /// The card's entries in `/sys` could not be made.
+    NoRoom,
+};
 
 /// The device a virtio-gpu, the firmware's framebuffer left to the
 /// console (as Linux's virtio-gpu takes the place of `simpledrm`): with
 /// `n` outputs as `ops` drives them, the PCI device at `bus`:`slot`.
 /// `function` with `ids`, the virtio device numbered `virtio`, with a
 /// render node in `/sys` if `render` (its 3D side, which `useVirgl` then
-/// gives). At boot,
-/// before any program runs; `outputsChanged` then says what the
-/// outputs are.
-pub fn useVirtioGpu(ops: *const VirtioOps, n: u8, bus: u8, slot: u8, function: u8, ids: kms.PciIds, virtio: u32, render: bool) bool {
+/// gives). `outputsChanged` then says what the outputs are. With
+/// `under_programs`, as Linux unplugs `simpledrm`, a program that has
+/// the firmware's card open finds it another's (the display's driver
+/// the kernel started); without, the switch is `Busy` then (a driver
+/// run by hand, which announced it with `beginSwitch`).
+pub fn useVirtioGpu(ops: *const VirtioOps, n: u8, bus: u8, slot: u8, function: u8, ids: kms.PciIds, virtio: u32, render: bool, under_programs: bool) UseError!void {
     lock.lock();
     defer lock.unlock();
-    pci_card.build(bus, slot, function, ids, virtio, n, render) catch return false;
+    defer switching = false;
+    if (!under_programs and firmwareOpens() != 0) return error.Busy;
+    pci_card.build(bus, slot, function, ids, virtio, n, render) catch return error.NoRoom;
     virtio_ops = ops;
     heads = n;
     backend = .virtio;
     driver = &kms.virtio_gpu;
     unique_name = pci_card.slot;
     present = true;
+}
+
+/// The firmware's card is about to become the display of a driver run
+/// by hand (`useVirtioGpu` follows, or `endSwitch`): false, and nothing
+/// changed, while a program has it open, whose framebuffers and mode
+/// are of the firmware's card (Linux unplugs `simpledrm` under its
+/// programs, and so does the driver the kernel starts; one run by hand
+/// is refused, and tries again once they are gone). Until the switch is
+/// over the card is `ENODEV` to open.
+pub fn beginSwitch() bool {
+    lock.lock();
+    defer lock.unlock();
+    if (backend != .firmware) return true;
+    if (firmwareOpens() != 0) return false;
+    switching = true;
     return true;
 }
+
+/// The switch `beginSwitch` announced does not come.
+pub fn endSwitch() void {
+    lock.lock();
+    defer lock.unlock();
+    switching = false;
+}
+
+/// The card `useVirtioGpu` made of `ops` is the firmware's again (its
+/// driver, run by hand, is gone): false, and nothing changed, while a
+/// program has the card open or holds a buffer that is a resource of
+/// the device's, or the card has a 3D side. Every output is off by
+/// then (a framebuffer goes with its file), so nothing is asked of the
+/// driver.
+pub fn dropVirtioGpu(ops: *const VirtioOps) bool {
+    lock.lock();
+    defer lock.unlock();
+    if (backend != .virtio or virtio_ops != ops) return false;
+    if (firmwareOpens() != 0 or @atomicLoad(?*const Virgl, &virgl, .acquire) != null) return false;
+    for (gems.items) |g| if (g.resource != 0) return false;
+    for (scanned[0..heads]) |s| if (s.id != 0) return false;
+    for (0..heads) |h| {
+        // What the state holds (a mode's blob) let go of.
+        var off = kms.Commit.init(&states[h]);
+        off.allOff();
+        if (commit(&off, false) != null) if (blobById(states[h].mode_blob)) |b| putBlob(b);
+        if (blobById(states[h].edid_blob)) |b| putBlob(b);
+        states[h] = .{ .head = @intCast(h) };
+        heap.allocator.free(outputs[h].modes);
+        heap.allocator.free(outputs[h].edid);
+        outputs[h] = .{};
+    }
+    virtio_ops = null;
+    heads = 1;
+    backend = .firmware;
+    driver = &kms.simpledrm;
+    unique_name = kms.UNIQUE;
+    present = firmware_present;
+    return true;
+}
+
+/// Whether the firmware gave a framebuffer DRM's card can be (`init`).
+var firmware_present = false;
+
+/// Whether the card is the firmware's still (tests).
+pub fn isFirmware() bool {
+    lock.lock();
+    defer lock.unlock();
+    return backend == .firmware;
+}
+
+/// How many open files the card itself has (not a served node's). Under
+/// `lock`.
+fn firmwareOpens() usize {
+    var n: usize = 0;
+    for (files.items) |f| {
+        if (f.served == null) n += 1;
+    }
+    return n;
+}
+
+var switching = false;
 
 /// What a virtio-gpu's outputs are now (`list`, one for each; their
 /// modes and EDIDs are the kernel's memory, and DRM's from here on):
@@ -781,6 +874,10 @@ pub fn open(minor: u32) OpenError!*File {
     f.* = .{ .render = render, .opener = .{ .id = @intFromPtr(f), .pid = if (t.process) |p| p.pid else 0 } };
     lock.lock();
     defer lock.unlock();
+    if (switching) {
+        heap.allocator.destroy(f);
+        return error.NoDevice;
+    }
     files.append(heap.allocator, f) catch {
         heap.allocator.destroy(f);
         return error.OutOfMemory;
@@ -826,6 +923,7 @@ pub fn close(f: *File) void {
     accounts.prune(heap.allocator);
     _ = master.closed(&f.opener);
     if (std.mem.indexOfScalar(*File, files.items, f)) |at| _ = files.orderedRemove(at);
+    if (backend == .virtio and f.served == null and firmwareOpens() == 0) if (virtio_ops) |o| o.unheld();
     updateScreen();
     lock.unlock();
     syncobj.closeTable(&f.syncobjs);

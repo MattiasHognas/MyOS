@@ -39,7 +39,11 @@
 #          node its driver serves (/test/drmdrv), used by /test/drmuse;
 #          then made a disk (/test/blockdrv) and a Wi-Fi radio
 #          (/test/wifi_radio, joined by /test/wifi_join radio) whose
-#          drivers are processes
+#          drivers are processes; and a second display device
+#          (`bochs-display`) whose driver is run by hand (/test/pcidev
+#          display): given its display at its attach, not while the
+#          firmware's card is open, and the firmware's card back when
+#          it is gone
 #   userdriver_amd  the same behind AMD's IOMMU (as `e1000e_amd`)
 #   nvme_proc  a second NVMe controller, with a copy of the test disk,
 #          driven by its own driver process (/test/nvmedrv, behind
@@ -641,6 +645,10 @@ boot() {
     # The usb scenario's host side: when the kernel asks for keys (the
     # case prints its marker), type a, b and c, then click and move the
     # mouse and move the tablet, through the QMP socket.
+    # A run before this one may have left its serial log here: emptied
+    # before anything watches it, or a watcher starting ahead of QEMU
+    # would take that run's lines for this one's.
+    : >"$raw"
     local watcher_pid=""
     if [[ "$told" == usb && -n "$usb_qmp_port" ]]; then
         usb_watch "$raw" "$usb_qmp_port" &
@@ -2053,7 +2061,7 @@ boot_scenario() {
         userdriver)
             machine_opts="kernel-irqchip=split"
             iommu_device=(-device intel-iommu,intremap=on)
-            scenario_args+=(-device edu
+            scenario_args+=(-device edu -device bochs-display
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
             boot userdriver "${MYOS_USERDRIVER_CPU:-max}"
             ;;
@@ -2062,7 +2070,7 @@ boot_scenario() {
         # /test/pcidev then takes without their address and kind.
         userdriver_amd)
             iommu_device=(-device amd-iommu,intremap=off,dma-remap=on)
-            scenario_args+=(-device edu
+            scenario_args+=(-device edu -device bochs-display
                 -fw_cfg "name=opt/myos/qemu-amd-iommu,string=1"
                 -fw_cfg "name=opt/myos/cases,string=driver processes")
             boot userdriver_amd "${MYOS_USERDRIVER_CPU:-max}" 1 userdriver
@@ -2658,11 +2666,17 @@ run_scenario() {
             expect_line '^info\(drm\): /dev/dri/renderD1[2-3][0-9]: driver attached again$'
             expect_line '^info\(pcidev\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] taken back$'
             # The radio of a process: attached three times, the station on it.
+            # A second display device, its driver run by hand: refused
+            # while the firmware's card is open, then given its display.
+            expect_line '^warning\(pcgpu\): a driver attached a display while the firmware'"'"'s card is open: refused$'
+            expect_line '^info\(pcgpu\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: a display of a driver run by hand$'
+            expect_line '^info\(pcgpu\): the display'"'"'s driver is gone and nothing holds its card: DRM'"'"'s card is the firmware'"'"'s again$'
             expect_line '^info\(pcradio\): 0000:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]: radio driver attached, 02:00:00:00:02:00, wiphy [0-9]+$'
             expect_line '^MYOS_TEST_PASS$'
-            expect_line '^MYOS_TEST_SUMMARY passed=7 failed=0$'
+            expect_line '^MYOS_TEST_SUMMARY passed=8 failed=0$'
             if grep -q '^\[FAIL\]' "$log"; then fail "failing test cases: $(grep '^\[FAIL\]' "$log" | tr '\n' ' ')"; fi
             if grep -q '  skipped: no edu device' "$log"; then fail "the edu device was not offered"; fi
+            if grep -q '  skipped: no second display device' "$log"; then fail "the second display device was not offered"; fi
             expect_line '^MYOS_STACK_PEAK bytes=[1-9][0-9]* of=16384 limit=13312$'
             ;;
         nvme_proc)

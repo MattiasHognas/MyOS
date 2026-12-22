@@ -105,7 +105,10 @@ it and puts the RTL8922AE's into `/usr/lib/firmware/` (not in the
 `--package-test` image); offline it builds without it, with a warning.
 NVIDIA's goes into no image: a machine with the card fetches it with
 `firmware fetch` ([using](using.md#an-nvidia-card)), whose table
-(`app/firmware.list`) pins the same files. The host tests that read the real
+(`app/firmware.list`) pins the same files. `MYOS_NVIDIA_FIRMWARE=1
+scripts/build.sh` puts it into the plain build's ISO all the same
+(never a release's), for trying the driver on a card given to QEMU
+without an installation first. The host tests that read the real
 firmware files run when `firmware/` has them and are skipped otherwise;
 CI fetches them once in its tools job (cached on the script), so they
 run there, and the release's ISO is checked to hold the RTL8922AE's
@@ -193,6 +196,7 @@ All of these are ignored by git.
 | `--no-kvm` | Software emulation even if `/dev/kvm` is usable |
 | `--gdb` | Start paused and wait for GDB on `localhost:1234` (see [debugging](debugging.md)) |
 | `--smp N` | Give the machine N CPUs (default 1). The kernel starts them all and says how many came up |
+| `--vfio ADDR` | Give the machine the host's PCI device `ADDR` (`01:00.0`), which the host has bound to `vfio-pci`: a real card for its driver process ([using](using.md#an-nvidia-card)). The machine has 4 GiB then, room for large BARs, and an IOMMU that shadows the card's mappings; the card's option ROM is not run. May be given more than once |
 | `-- <args>` | Extra QEMU arguments |
 
 It runs roughly:

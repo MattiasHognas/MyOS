@@ -578,9 +578,19 @@ pub fn blockSameDisk(a: *const BlockAttach, b: *const BlockAttach) bool {
 // The display is the kernel's: DRM's card (`kernel/drm/drm.zig`) on the
 // other side of `kernel/pcgpu.zig`, made for the device at its driver's
 // first attach, `GPU_ATTACH`, whose argument says what the device has
-// (`GpuAttach`: its outputs, its features, its capability sets). A later
+// (`GpuAttach`: its outputs, its features, its capability sets): a
+// virtio-gpu, whose driver the kernel starts, or any display device
+// (PCI class 0x03) whose driver is run by hand; another device's attach
+// is `ENODEV`, as is a second display's (there is one). A later
 // attach, by the driver started again, must say the same, or it is
-// refused (`EINVAL`). The attach makes memory the two share, `mmap` at
+// refused (`EINVAL`). The first attach of a driver run by hand is
+// `EBUSY` while a program has the firmware's card open (the driver the
+// kernel starts takes the card under such a program, as Linux's takes
+// `simpledrm`'s); and when that driver is gone and no program holds
+// its card, DRM's card is the firmware's again, and the next attach
+// may say another display. The same claim may serve a DRM node of the
+// device too (`DRM_ATTACH`): their bus addresses do not meet
+// (`GPU_BUS_BASE`). The attach makes memory the two share, `mmap` at
 // `GPU_OFFSET` (`GPU_SIZE` bytes):
 //
 // - a header (`GpuHeader`, the first page): four counters, the two rings
@@ -605,6 +615,34 @@ pub fn blockSameDisk(a: *const BlockAttach, b: *const BlockAttach) bool {
 // them) with `GPU_OUTPUTS`, whose argument points to a
 // `driver.GpuOutputs` in the process. A request in its slot is a
 // `driver.GpuRequest`.
+
+/// Where a display's bus addresses begin in its device's domain (the
+/// kernel's pool of command streams, then its resources' window:
+/// `kernel/pcgpu.zig`): 8 GiB below the high DMA memory, above every
+/// DRM node's window (`drmWindow`), so that one device's driver may
+/// serve both on one claim. A device that has a display reaches 38 bits
+/// (a virtio-gpu, a GPU).
+pub const GPU_BUS_BASE: u64 = DMA_HIGH_BASE - (8 << 30);
+/// The pool of command streams: 2 MiB at the display's first bus address.
+pub const GPU_POOL_BASE: u64 = GPU_BUS_BASE;
+pub const GPU_POOL_PAGES = 512;
+/// The resources' window: 4 GiB of bus addresses, as much as a machine's
+/// display memory is, up to the high DMA memory.
+pub const GPU_WINDOW_BASE: u64 = GPU_BUS_BASE + (4 << 30);
+pub const GPU_WINDOW_PAGES: u64 = 1 << 20;
+/// The fewest bits of bus address a display's device may reach: where
+/// its window ends (`DMA_HIGH_BASE`).
+pub const GPU_DMA_BITS_MIN: u32 = 38;
+comptime {
+    if (GPU_WINDOW_BASE + GPU_WINDOW_PAGES * 4096 != @as(u64, 1) << GPU_DMA_BITS_MIN) @compileError("a display's window ends where its device's reach must");
+}
+
+/// Whether a device of PCI class `class` may be given a display at its
+/// driver's `GPU_ATTACH` when the kernel made none for it before its
+/// driver started: a display controller (class 0x03) only.
+pub fn gpuClass(class: u8) bool {
+    return class == 0x03;
+}
 
 /// The `mmap` offset of the shared memory.
 pub const GPU_OFFSET: u64 = 12 << REGION_SHIFT;
@@ -664,7 +702,11 @@ pub const GpuAttach = extern struct {
     features: u32,
     /// Its capability sets, `n_capsets` of them.
     n_capsets: u32,
-    _pad: u32 = 0,
+    /// The bits of bus address the device's DMA reaches (Linux's
+    /// `dma_set_mask`), `GPU_DMA_BITS_MIN` to 64: the display's bus
+    /// addresses (`GPU_BUS_BASE`) are given out whatever the device is,
+    /// so one that reaches less is no display (`EINVAL`).
+    dma_bits: u32 = 0,
     capsets: [GPU_MAX_CAPSETS]GpuCapset = @splat(.{}),
     size: u64 = 0,
     offset: u64 = 0,
@@ -756,6 +798,7 @@ pub fn gpuSameDevice(a: *const GpuAttach, b: *const GpuAttach) bool {
 /// Whether what an attach says is one the kernel takes.
 pub fn gpuAttachValid(a: *const GpuAttach) bool {
     if (a.outputs == 0 or a.outputs > GPU_MAX_OUTPUTS or a.n_capsets > GPU_MAX_CAPSETS) return false;
+    if (a.dma_bits < GPU_DMA_BITS_MIN or a.dma_bits > 64) return false;
     if (a.features & ~(GPU_F_EDID | GPU_F_3D | GPU_F_CONTEXT_INIT | GPU_F_BLOB) != 0) return false;
     if (a.features & GPU_F_3D == 0 and (a.features & (GPU_F_CONTEXT_INIT | GPU_F_BLOB) != 0 or a.n_capsets != 0)) return false;
     for (a.capsets[0..a.n_capsets]) |c| {
@@ -1166,15 +1209,16 @@ pub const DrmAttach = extern struct {
 /// device whose DMA reaches `dma_bits` bits on a machine of `ram` bytes:
 /// from `DRM_WINDOW_BASE`, 16 MiB for a reach below 32 bits; else half of
 /// the machine's memory (what Linux's TTM lets a GPU's buffers take of
-/// it), as far as the device and the IOMMU reach and below the high DMA
-/// memory (`DMA_HIGH_BASE`), in 2 MiB blocks. Null
+/// it), as far as the device and the IOMMU reach and below a display's
+/// bus addresses (`GPU_BUS_BASE`, the same device's display may have
+/// them), in 2 MiB blocks. Null
 /// for a reach below `DRM_DMA_BITS_MIN` or above 64.
 pub fn drmWindow(dma_bits: u32, ram: u64) ?struct { base: u64, size: u64 } {
     if (dma_bits < DRM_DMA_BITS_MIN or dma_bits > 64) return null;
     if (dma_bits < 32) return .{ .base = DRM_WINDOW_BASE, .size = DRM_WINDOW_SIZE };
     const reach: u64 = if (dma_bits >= 39) DRM_BUS_END else @as(u64, 1) << @intCast(dma_bits);
     const block: u64 = 2 << 20;
-    const size = @min(ram / 2, reach - DRM_WINDOW_BASE, DMA_HIGH_BASE - DRM_WINDOW_BASE) / block * block;
+    const size = @min(ram / 2, reach - DRM_WINDOW_BASE, GPU_BUS_BASE - DRM_WINDOW_BASE) / block * block;
     return .{ .base = DRM_WINDOW_BASE, .size = @max(size, DRM_WINDOW_SIZE) };
 }
 
