@@ -4463,12 +4463,34 @@ pub fn networkArp() u32 {
 
 var alone_stop: std.atomic.Value(bool) = .init(false);
 var alone_turns: [2]std.atomic.Value(u64) = .{ .init(0), .init(0) };
+/// Goes up at every turn of the first thread at which its CPU was not
+/// left alone by the timer (`aloneSpin`).
+var alone_disturbed: std.atomic.Value(u64) = .init(0);
 var alone_done: usize = 0;
 var alone_waiter: WaitQueue = .{};
 
+/// Spin until told to stop. The first thread (`which` 0) watches the CPU
+/// it is kept to, from that CPU, between its interrupts: a tick set for
+/// it (`PerCpu.tick_due`), a timer interrupt taken since the last turn,
+/// or the thread itself switched away from and back, each counted in
+/// `alone_disturbed`. A tick that is set stays so until it comes, 10 ms,
+/// and is seen at every turn in between.
 fn aloneSpin(which: usize) void {
+    const me = thread.current();
+    const c = percpu.get(1); // both are kept to it
+    var interrupts = @atomicLoad(u64, &c.ticks, .monotonic);
+    var slices = @atomicLoad(u64, &me.slices, .monotonic);
     while (!alone_stop.load(.acquire)) {
-        _ = alone_turns[which].fetchAdd(1, .monotonic);
+        if (which == 0) {
+            const i = @atomicLoad(u64, &c.ticks, .monotonic);
+            const s = @atomicLoad(u64, &me.slices, .monotonic);
+            if (@atomicLoad(u64, &c.tick_due, .monotonic) != std.math.maxInt(u64) or i != interrupts or s != slices) {
+                _ = alone_disturbed.fetchAdd(1, .release);
+                interrupts = i;
+                slices = s;
+            }
+        }
+        _ = alone_turns[which].fetchAdd(1, .release);
         std.atomic.spinLoopHint();
     }
     _ = cpu.saveAndDisableInterrupts(); // restored when the thread exits
@@ -4490,6 +4512,7 @@ pub fn tickWhenAlone() u32 {
     const target = percpu.get(1);
     alone_stop.store(false, .release);
     alone_done = 0;
+    alone_disturbed.store(0, .release);
     for (&alone_turns) |*t| t.store(0, .release);
     const first = thread.create(aloneFirst, null) catch return 1;
     first.affinity = 1 << 1;
@@ -4504,25 +4527,32 @@ pub fn tickWhenAlone() u32 {
         }
         timer.sleepTicks(1);
     }
-    // 100 ms alone. Alone, that is: a window in which another thread came
-    // to CPU 1 (the page cache's worker, TCP's thread, a thread being
-    // freed), which brings ticks rightly, shows nothing about a thread
-    // alone and is looked at again, five times at most. The first's
-    // slices say whether it gave the CPU up meanwhile; CPU 1's queue
-    // whether one waits there now.
-    var alone_ticks: ?u64 = null;
-    if (failed == 0) for (0..5) |_| {
-        const slices = @atomicLoad(u64, &first.slices, .acquire);
-        const before = @atomicLoad(u64, &target.ticks, .monotonic);
+    // Alone, CPU 1's tick stops: there are 100 ms in which no tick is set
+    // for it and its timer does not interrupt it, as the thread itself
+    // sees from there (`aloneSpin`), and it keeps the CPU with nothing
+    // waiting in its queue. With the tick running there are no such
+    // 100 ms: it comes every 10, and the next is set as it comes.
+    //
+    // Waited for, not counted in the first 100 ms: CPU 1's timer comes
+    // rightly while the thread is alone, and a count of its interrupts
+    // says nothing then. A tick set before the thread was alone is still
+    // to come; a kernel timer armed on CPU 1 by a thread that ran there
+    // before (a sleep, a wait's timeout) fires there, and when it wakes
+    // its thread, which goes to an idle CPU's queue, the interrupt finds
+    // a thread waiting and sets one more tick; a thread waiting for a CPU
+    // the host holds up keeps the tick for as long.
+    var quiet = false;
+    const quiet_until = clock.nanos() + 10 * std.time.ns_per_s;
+    while (failed == 0 and !quiet and clock.nanos() < quiet_until) {
+        const disturbed = alone_disturbed.load(.acquire);
+        const turns = alone_turns[0].load(.acquire);
         timer.sleepTicks(10);
-        const ticks = @atomicLoad(u64, &target.ticks, .monotonic) - before;
         const on = thread.runningOn(1);
-        if (@atomicLoad(u64, &first.slices, .acquire) == slices and on.thread == @as(?*anyopaque, @ptrCast(first)) and on.queued == 0) {
-            alone_ticks = ticks;
-            break;
-        }
-    };
-    if (failed == 0 and alone_ticks == null) failed = 7; // never alone
+        // (Turns made: a CPU 1 the host held up all the while saw nothing.)
+        quiet = alone_disturbed.load(.acquire) == disturbed and alone_turns[0].load(.acquire) != turns and
+            on.thread == @as(?*anyopaque, @ptrCast(first)) and on.queued == 0;
+    }
+    if (failed == 0 and !quiet) failed = 3; // ticked though alone
     const second = thread.create(aloneSecond, null) catch {
         alone_stop.store(true, .release);
         waitForDone(&alone_done, 1, &alone_waiter);
@@ -4533,18 +4563,17 @@ pub fn tickWhenAlone() u32 {
     // Shared: slices are counted (ten ticks of CPU 1, two slices), and the
     // second gets a turn. Waited for, not timed: a CPU 1 the host holds
     // up takes fewer interrupts in 200 ms.
-    const shared_before = @atomicLoad(u64, &target.ticks, .monotonic);
+    const shared_before = @atomicLoad(u64, &target.sched_ticks, .monotonic);
     const shared_until = clock.nanos() + 10 * std.time.ns_per_s;
-    while (@atomicLoad(u64, &target.ticks, .monotonic) - shared_before < 10 or alone_turns[1].load(.acquire) == 0) {
+    while (@atomicLoad(u64, &target.sched_ticks, .monotonic) - shared_before < 10 or alone_turns[1].load(.acquire) == 0) {
         if (clock.nanos() > shared_until) break;
         timer.sleepTicks(1);
     }
-    const shared_ticks = @atomicLoad(u64, &target.ticks, .monotonic) - shared_before;
+    const shared_ticks = @atomicLoad(u64, &target.sched_ticks, .monotonic) - shared_before;
     const second_turns = alone_turns[1].load(.acquire);
     alone_stop.store(true, .release);
     waitForDone(&alone_done, 2, &alone_waiter);
     if (failed != 0) return failed;
-    if (alone_ticks.? > 3) return 3; // ticked though alone (kernel timers of CPU 0 do not come here)
     if (shared_ticks < 10) return 4; // no slices counted with two to share the CPU
     if (second_turns == 0) return 5; // the second never ran
     return 0;

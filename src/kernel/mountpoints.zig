@@ -88,8 +88,18 @@ pub fn Index(comptime slots: usize) type {
         /// What walks read: a cache line, written only when a mount
         /// comes or goes.
         line: Line align(64) = .{},
-        /// One writer at a time (`add`, `remove`).
+        /// One writer at a time (`add`, `remove`). Spun for: whoever has
+        /// it stays on its CPU until it lets go (`quiet`).
         busy: std.atomic.Value(bool) = .init(false),
+        /// Around each write: nothing puts the caller aside between
+        /// `quiet` and `wake`, which is given what `quiet` returned (the
+        /// kernel's: interrupts off, and back as they were), so that no
+        /// writer waits for one that is not running (for ever, if it
+        /// waits with interrupts off on the same CPU). Null: tests.
+        quiet: ?*const fn () u64 = null,
+        wake: ?*const fn (token: u64) void = null,
+        /// What `quiet` returned to whoever has `busy`.
+        token: u64 = 0,
         /// Each slot's bit in the filter, for the writers: what the
         /// filter is made of again when a mount goes.
         bits: [slots]u8 = @splat(0),
@@ -133,11 +143,15 @@ pub fn Index(comptime slots: usize) type {
         }
 
         fn lock(ix: *Self) void {
+            const token = if (ix.quiet) |f| f() else 0;
             while (ix.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+            ix.token = token;
         }
 
         fn unlock(ix: *Self) void {
+            const token = ix.token;
             ix.busy.store(false, .release);
+            if (ix.wake) |f| f(token);
         }
 
         /// The slot `i` is getting a mount with the key `key`: before the

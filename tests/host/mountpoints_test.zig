@@ -234,3 +234,42 @@ test "mount points: a mount that stays is found by readers while others come and
     try std.testing.expectEqual(1 << 4, sh.ix.live());
     try std.testing.expectEqual(@as(u32, 1 << 4), slotsFor(&sh.ix, "/proc"));
 }
+
+/// What a kernel gives `Index.quiet` and `Index.wake`, counting: wrong if
+/// the index is taken when either is called, or `wake` is not given what
+/// the `quiet` before it returned.
+const Quiet = struct {
+    var ix: *Index = undefined;
+    var quiets: u32 = 0;
+    var wakes: u32 = 0;
+    var wrong: u32 = 0;
+
+    fn quiet() u64 {
+        if (ix.busy.load(.monotonic) or quiets != wakes) wrong += 1;
+        quiets += 1;
+        return 0x5a00 + quiets;
+    }
+
+    fn wake(token: u64) void {
+        if (ix.busy.load(.monotonic) or token != 0x5a00 + quiets or wakes + 1 != quiets) wrong += 1;
+        wakes += 1;
+    }
+};
+
+test "mount points: every write is made between quiet and wake, the index taken only between them" {
+    var ix: Index = .{ .quiet = Quiet.quiet, .wake = Quiet.wake };
+    Quiet.ix = &ix;
+    Quiet.quiets = 0;
+    Quiet.wakes = 0;
+    Quiet.wrong = 0;
+    ix.add(3, keyOf("/proc"));
+    ix.add(5, keyOf("/tmp"));
+    try std.testing.expectEqual(@as(u32, 1 << 3), slotsFor(&ix, "/proc"));
+    ix.remove(3);
+    try std.testing.expectEqual(@as(u32, 0), slotsFor(&ix, "/proc"));
+    try std.testing.expectEqual(@as(u32, 1 << 5), slotsFor(&ix, "/tmp"));
+    try std.testing.expectEqual(@as(u32, 3), Quiet.quiets);
+    try std.testing.expectEqual(@as(u32, 3), Quiet.wakes);
+    try std.testing.expectEqual(@as(u32, 0), Quiet.wrong);
+    try std.testing.expect(!ix.busy.load(.monotonic));
+}

@@ -291,7 +291,7 @@ Next free id: IO-27
 
 ## Storage and filesystems
 
-Next free id: FS-174
+Next free id: FS-175
 
 *Planned*
 
@@ -633,6 +633,19 @@ Next free id: FS-174
     memory with 256 slots is written down and is no more than today's
     for 32, and `native_stat` and `native_lookup` are no slower.
 *When needed*
+
+- [ ] **FS-174 The VFS's other spun-for flag, and what an ending process reaches**: `kin_busy` in `vfs.zig` is taken
+  with interrupts on and spun for, as the tables of mounts' flags were;
+  a waiter with interrupts off on the same CPU as a holder the tick put
+  aside would spin for ever. Only the test runner takes it so today.
+  `closeKin` waits there for name changes that may sleep, so
+  interrupts off around it is not the answer as it is. A process that
+  ends runs with interrupts off throughout (`closeFiles`, `leaveView`,
+  `freeAddressSpace`): every flag it spins for needs a holder that is
+  not put aside.
+  - *Done when*: each spun-for flag an ending process can reach is
+    listed in [locking](locking.md) with why its holder keeps running,
+    and `kin_busy` has a test as the tables' flags have.
 
 - [ ] **FS-168 File calls where LTP found Linux's answer another**:
   `open` of a directory with `O_CREAT` succeeds where Linux says
