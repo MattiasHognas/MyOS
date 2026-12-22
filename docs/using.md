@@ -624,29 +624,41 @@ holds no keys. It never writes the card's efuse: a write that could is
 refused and counted, and the count is in its log.
 
 So far it has run only against a model of the card. The first runs on
-the card are meant to be made with the card given to MyOS in QEMU, so
-that the machine stays on the network by cable and a hang costs
-nothing. On the Linux host, as root (the card is `10ec:8922` in
-`lspci -nn`; `0000:03:00.0` stands for its address):
+the card are meant to be made with the card given to MyOS in QEMU
+(VFIO), so that a hang costs nothing. The host needs its IOMMU on, the
+card bound to `vfio-pci` in place of the host's driver and alone in
+its IOMMU group, and another way onto the network meanwhile (a cable):
+the card is the host's no longer. On my machine the card is `0d:00.0`
+(`10ec:8922`); it shares its IOMMU group with the chipset's other
+devices, and the host's kernel is started with
+`pcie_acs_override=downstream,multifunction` to have it in a group of
+its own (a kernel built with that override; not tried yet). On the
+host, as root:
 
 ```bash
 modprobe vfio-pci
-echo 0000:03:00.0 > /sys/bus/pci/devices/0000:03:00.0/driver/unbind   # if Linux's rtw89 has it
-echo vfio-pci > /sys/bus/pci/devices/0000:03:00.0/driver_override
-echo 0000:03:00.0 > /sys/bus/pci/drivers_probe
-qemu-system-x86_64 -machine q35 -enable-kvm -cpu host -m 2G -serial stdio \
-  -drive file=disk.img,if=none,id=d,format=raw -device nvme,serial=d1,drive=d,bootindex=1 \
-  -device intel-iommu,caching-mode=on -netdev user,id=n \
-  -device virtio-net-pci,netdev=n,disable-legacy=on,iommu_platform=on \
-  -device vfio-pci,host=0000:03:00.0
+echo vfio-pci > /sys/bus/pci/devices/0000:0d:00.0/driver_override
+echo 0000:0d:00.0 > /sys/bus/pci/devices/0000:0d:00.0/driver/unbind   # if Linux's rtw89 has it
+echo 0000:0d:00.0 > /sys/bus/pci/drivers_probe
 ```
 
-(`caching-mode=on` is for a card of the host handed in behind QEMU's
-IOMMU, as `scripts/run-qemu.sh --vfio` gives it for the NVIDIA card.
-Neither has been run with a card yet.)
+Then, in MyOS's source tree:
 
-On the machine itself (MyOS booted there, the IOMMU on) the same
-commands follow, without QEMU. In MyOS, `ls /dev/bus/pci` lists the
+```bash
+lspci -nnk -s 0d:00.0      # "Kernel driver in use: vfio-pci"
+MYOS_DISK_GIB=8 scripts/build.sh   # where there is no disk.img yet: one with room for Debian
+sudo scripts/run-qemu.sh --vfio 0d:00.0
+```
+
+`--vfio` is the NVIDIA card's below: it refuses a device that is not
+bound to `vfio-pci`, and Ctrl+C at its terminal goes to MyOS (Ctrl+A,
+then X, ends QEMU). It has not been run with a card yet. The card's
+firmware is in every image the build makes; Debian, for
+`wpa_supplicant`, needs a `disk.img` larger than the 256 MiB the build
+makes by default, which `MYOS_DISK_GIB` gives a new one.
+
+On the machine itself (MyOS booted there, the IOMMU on) what follows is
+the same, without QEMU. In MyOS, `ls /dev/bus/pci` lists the
 cards' nodes; the Wi-Fi card's is the one `cat
 /sys/bus/pci/devices/<address>/vendor` says `0x10ec` for:
 
@@ -683,8 +695,9 @@ line too (`rtw89: h2c cat 1 class 0x8 func 0x4 len 12`, `rtw89: c2h
 ...`).
 
 Once it says `radio attached`, `wlan0` is there, and a network is
-joined with `wpa_supplicant` under Debian (`install debian` first,
-then `apt install wpasupplicant`):
+joined with `wpa_supplicant` under Debian (`userland install debian`
+and a restart first, then `apt update` and `apt install
+wpasupplicant`):
 
 ```
 # printf 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n ssid="<name>"\n key_mgmt=WPA-PSK\n psk="<passphrase>"\n}\n' >wpa2.conf
@@ -924,7 +937,12 @@ sudo scripts/run-qemu.sh --vfio 01:00.0 --vfio 01:00.1
 `--vfio` refuses a device that is not there or not bound to
 `vfio-pci`, gives the machine 4 GiB and room for the card's 16 GiB
 BAR, and does not run the card's option ROM, so the firmware's screen
-stays QEMU's own.
+stays QEMU's own. Ctrl+C at its terminal goes to MyOS, where it ends
+the program that runs (the driver, in order), and not to QEMU, which
+would end with the card's firmware still running; Ctrl+A, then X, ends
+QEMU, after `poweroff` in MyOS. QEMU's own window is not needed: the
+login is on the terminal too (`-- -display none` at the end runs
+without the window).
 
 **If the card does not come back, the host is started again.** A run
 that left the firmware running (above) needs the card reset. QEMU
