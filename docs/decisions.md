@@ -3437,9 +3437,7 @@ with the build's packages from the archive's snapshots and no network
 publishes it as the release `niri-<version>` of MyOS's own repository
 when it is started by hand on main, and `desktop install niri` takes it
 only with the size and SHA-256 built into `desktop`
-(`app/desktops/niri.list`). The release `niri-26.04` is not there yet:
-until it is, the command without `--from` gets a 404 and installs
-nothing, and `--from` names a binary built here. A release's binary is
+(`app/desktops/niri.list`). A release's binary is
 never replaced, since every MyOS whose list names it has its SHA-256:
 a build that comes out different is published under a new version, or
 after the release is deleted by hand. niri runs unmodified, on the
