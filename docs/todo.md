@@ -22,7 +22,6 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- niri from its own release, its checksum the one `desktop` takes (DESK-67)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -3356,19 +3355,6 @@ What the desktop is to be is in
 them, and a graphical terminal runs.
 
 *Setting a desktop up*
-
-- [ ] **DESK-67 niri's release published, and its checksum the one
-  `desktop` takes**: `desktop install niri` fetches niri from MyOS's
-  release `niri-26.04`, which the "niri" workflow
-  (`.github/workflows/niri.yml`) makes when it is started by hand on
-  main; until then the size and SHA-256 in `app/desktops/niri.list` are
-  those of a binary built here with `tools/niri/build.sh`, and the
-  command without `--from` gets a 404 ([using](using.md#niri)).
-  - *Needs* the workflow run on main. *Done when*: the release is
-    there, the list has the line the run's summary says, `desktop
-    install niri` without `--from` installs niri from it, and using.md,
-    development.md and decisions.md no longer say that the release is
-    not there.
 
 *The GPU*
 

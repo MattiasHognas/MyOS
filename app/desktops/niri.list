@@ -6,9 +6,8 @@
 # source by tools/niri/build.sh, which the "niri" workflow
 # (.github/workflows/niri.yml) runs and, started by hand on main, puts
 # into the release niri-<version> as the file `niri`; its size and
-# SHA-256 here are the ones that run's summary says. Until the release
-# niri-26.04 is there, they are those of a binary built here with the
-# same script, and the address answers 404 (`--from` names another).
+# SHA-256 here are the ones that run's summary says (a binary built
+# anywhere with the same script comes out the same).
 desktop niri 26.04
 binary https://github.com/MattiasHognas/MyOS/releases/download/niri-26.04/niri 20921936 a11a248a3ec96c850d91751c731f8602a1a7cb738a4da1b30a22a2e7e23bb2b5
 # niri's default configuration as its binary carries it (the source's

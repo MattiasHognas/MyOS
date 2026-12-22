@@ -478,11 +478,6 @@ desktop: niri's default configuration, with foot as its terminal, in /etc/niri/c
 desktop: niri is installed. udev and seatd start at every boot from now on (now: `desktop boot`).
 ```
 
-MyOS's release of niri, `niri-26.04`, is not published yet (the "niri"
-workflow makes it): until it is there the command says `the server
-answers 404` and installs nothing, and the way is to build niri
-yourself, below, and give `--from`.
-
 Where it stops (the network, a package that does not install), it says
 where, and the same command goes on from there: niri is kept where it
 was fetched, and `--archive` may name another copy of Debian's archive

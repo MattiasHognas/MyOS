@@ -1889,9 +1889,7 @@ package
 niri is in no Debian release, so MyOS builds it from its source,
 unmodified; the binary is published as a release of MyOS's own
 repository, `niri-<version>`, which `desktop install niri` fetches
-([using](using.md#niri)). The release `niri-26.04` is not there yet:
-until the workflow below has made it, that command gets a 404 and
-`--from` names a binary built here. The QEMU scenario `desktop_niri`
+([using](using.md#niri)). The QEMU scenario `desktop_niri`
 runs one built here, served to the machine under test beside the
 archive. Nothing of MyOS's own needs it.
 
