@@ -63,6 +63,8 @@ pub const DMA_TARGET_NONCOHERENT_SYSTEM: u32 = 2;
 /// Chain of Trust message.
 pub const FmcBootParams = extern struct {
     regkeys: u32 = 0,
+    // `bootGspRmParams` holds 64-bit words: it begins on one.
+    _pad0: u32 = 0,
     // `bootGspRmParams`
     rm_desc_target: u32 = 0,
     rm_desc_size: u32 = 0,
@@ -320,7 +322,10 @@ comptime {
     std.debug.assert(@offsetOf(WprMeta, "partition") == 208);
     std.debug.assert(@offsetOf(WprMeta, "pmu_reserved_size") == 244);
     std.debug.assert(@sizeOf(FmcBootParams) == 80);
+    std.debug.assert(@offsetOf(FmcBootParams, "rm_desc_target") == 8);
+    std.debug.assert(@offsetOf(FmcBootParams, "rm_desc_size") == 12);
     std.debug.assert(@offsetOf(FmcBootParams, "rm_desc_offset") == 16);
+    std.debug.assert(@offsetOf(FmcBootParams, "is_gsp_rm_boot") == 36);
     std.debug.assert(@offsetOf(FmcBootParams, "rm_target") == 40);
     std.debug.assert(@offsetOf(FmcBootParams, "boot_args_offset") == 48);
     std.debug.assert(@sizeOf(LibosRegion) == 32);
@@ -346,6 +351,36 @@ comptime {
     std.debug.assert(@sizeOf(UnloadingGuestDriver) == 8);
 }
 
+/// The bytes of `v` (one of the structures above, or an array of them)
+/// as the card is to read them: each field at its offset, and every byte
+/// between fields 0. A structure's padding is not written by the
+/// language, so what is handed to the card is made here.
+pub fn wire(v: anytype) [@sizeOf(@TypeOf(v))]u8 {
+    var out: [@sizeOf(@TypeOf(v))]u8 = @splat(0);
+    putWire(&out, v);
+    return out;
+}
+
+fn putWire(out: []u8, v: anytype) void {
+    const T = @TypeOf(v);
+    switch (@typeInfo(T)) {
+        .@"struct" => |s| inline for (s.field_names, s.field_types) |name, F| {
+            putWire(out[@offsetOf(T, name)..][0..@sizeOf(F)], @field(v, name));
+        },
+        .array => |a| {
+            for (v, 0..) |e, i| putWire(out[i * @sizeOf(a.child) ..][0..@sizeOf(a.child)], e);
+        },
+        else => @memcpy(out, std.mem.asBytes(&v)),
+    }
+}
+
+/// `v`'s padding made 0 in place (`wire`), for a structure sent and
+/// answered where it lies.
+pub fn scrub(v: anytype) void {
+    const bytes = wire(v.*);
+    @memcpy(std.mem.asBytes(v), &bytes);
+}
+
 // RPC functions and events (`NV_VGPU_MSG_FUNCTION_*`, `_EVENT_*`).
 
 pub const FN_UNLOADING_GUEST_DRIVER: u32 = 47;
@@ -360,6 +395,40 @@ pub const EVENT_OS_ERROR_LOG: u32 = 0x1006;
 pub const EVENT_UCODE_LIBOS_PRINT: u32 = 0x100c;
 pub const EVENT_GSP_LOCKDOWN_NOTICE: u32 = 0x101c;
 pub const EVENT_GSP_POST_NOCAT_RECORD: u32 = 0x1020;
+
+/// A command's or a message's name, for the driver's log; "?" for one
+/// the driver has no name for.
+pub fn functionName(function: u32) []const u8 {
+    return switch (function) {
+        10 => "FREE",
+        FN_UNLOADING_GUEST_DRIVER => "UNLOADING_GUEST_DRIVER",
+        FN_GET_GSP_STATIC_INFO => "GET_GSP_STATIC_INFO",
+        FN_CONTINUATION_RECORD => "CONTINUATION_RECORD",
+        FN_GSP_SET_SYSTEM_INFO => "GSP_SET_SYSTEM_INFO",
+        FN_SET_REGISTRY => "SET_REGISTRY",
+        76 => "GSP_RM_CONTROL",
+        103 => "GSP_RM_ALLOC",
+        EVENT_GSP_INIT_DONE => "GSP_INIT_DONE",
+        EVENT_GSP_RUN_CPU_SEQUENCER => "GSP_RUN_CPU_SEQUENCER",
+        EVENT_POST_EVENT => "POST_EVENT",
+        0x1004 => "RC_TRIGGERED",
+        0x1005 => "MMU_FAULT_QUEUED",
+        EVENT_OS_ERROR_LOG => "OS_ERROR_LOG",
+        EVENT_UCODE_LIBOS_PRINT => "UCODE_LIBOS_PRINT",
+        EVENT_GSP_LOCKDOWN_NOTICE => "GSP_LOCKDOWN_NOTICE",
+        EVENT_GSP_POST_NOCAT_RECORD => "GSP_POST_NOCAT_RECORD",
+        else => "?",
+    };
+}
+
+/// `rpc_os_error_log_v17_00`: an error GSP-RM reports as NVIDIA's driver
+/// would log it, by its Xid number.
+pub const OsErrorLog = extern struct {
+    xid: u32,
+    runlist: u32,
+    chid: u32,
+    text: [0x100]u8,
+};
 
 // The framebuffer's sizes for the FSP's boot.
 
@@ -379,10 +448,14 @@ const OS_CARVEOUT: u64 = 22 * MiB;
 const BASE_RM_GH100: u64 = 14 * MiB;
 const PER_GB_FB: u64 = 96 << 10;
 const CLIENT_ALLOC: u64 = (48 << 10) * 2048;
-/// The heap's least size: nouveau's 570 headers' (88 MiB and the
-/// "Bullseye" builds' 82 more); nova-core takes 88. The larger is safe
-/// for either build of the firmware.
-const HEAP_MIN: u64 = (88 + 12 + 70) * MiB;
+/// The heap's least and most sizes for LibOS 3 on bare metal, as NVIDIA's
+/// own driver and nova-core bound it at 570.144
+/// (`GSP_FW_HEAP_SIZE_OVERRIDE_LIBOS3_BAREMETAL_MIN_MB`, `_MAX_MB`).
+/// nouveau's excerpt of the header adds the 82 MiB of the "Bullseye"
+/// coverage builds to the least and has no most; the release firmware
+/// is not such a build.
+pub const HEAP_MIN: u64 = 88 * MiB;
+pub const HEAP_MAX: u64 = 280 * MiB;
 
 fn alignUp32(v: u32, a: u32) u32 {
     return (v + a - 1) & ~(a - 1);
@@ -398,17 +471,32 @@ pub const FbSizes = struct {
     frts_offset_from_end: u64,
 };
 
-/// The sizes for a framebuffer of `fb_size` bytes (`tu102_gsp_wpr_heap_size`,
-/// `gh100_gsp_init`'s reserved size, `kfspPrepareBootCommands_GH100`).
+/// The sizes for a framebuffer of `fb_size` bytes: the heap as nova-core's
+/// `wpr_heap_size` and NVIDIA's `_kgspCalculateFwHeapSize` (LibOS's
+/// carveout, GSP-RM's boot, 96 KiB for each GiB, one client; bounded),
+/// 134 MiB for 16 GiB; `gh100_gsp_init`'s reserved size,
+/// `kfspPrepareBootCommands_GH100`.
 /// Null when what the boot reserves does not fit in it.
 pub fn fbSizes(fb_size: u64) ?FbSizes {
     const gb = (fb_size + (1 << 30) - 1) >> 30;
-    const heap = @max(OS_CARVEOUT + BASE_RM_GH100 + alignUp(PER_GB_FB * gb, MiB) + alignUp(CLIENT_ALLOC, MiB), HEAP_MIN);
+    const heap = std.math.clamp(OS_CARVEOUT + BASE_RM_GH100 + alignUp(PER_GB_FB * gb, MiB) + alignUp(CLIENT_ALLOC, MiB), HEAP_MIN, HEAP_MAX);
     const frts = alignUp(FB_END_RESERVED + PMU_RESERVED_SIZE, 2 * MiB);
     // The FRTS, the heap and the reserved parts must leave most of the
     // framebuffer: a card that reports less is misread.
     if (fb_size < 1 << 30 or frts + FRTS_SIZE + heap + NON_WPR_HEAP_SIZE > fb_size / 2) return null;
     return .{ .fb_size = fb_size, .heap_size = heap, .frts_offset_from_end = frts };
+}
+
+/// The lowest framebuffer address the boot may have reserved for GSP-RM:
+/// the WPR with GSP-RM's image (and 4 MiB for its boot binaries and
+/// bootloader) and heap, the FRTS and what the FSP keeps above it, the
+/// non-WPR heap and the VGA workspace, counted down from the end and
+/// aligned down to 2 MiB. No VRAM the driver hands out lies above it,
+/// whatever GSP-RM's regions say.
+pub fn wprFloor(s: FbSizes, image_len: usize) u64 {
+    const top = s.frts_offset_from_end + FRTS_SIZE + alignUp(image_len, MiB) + 4 * MiB + s.heap_size + NON_WPR_HEAP_SIZE + VGA_WORKSPACE_SIZE;
+    if (top >= s.fb_size) return 0;
+    return (s.fb_size - top) & ~(2 * MiB - 1);
 }
 
 /// LibOS's name for a buffer: up to eight characters, the first highest.
@@ -502,8 +590,11 @@ pub const QueueError = error{
     /// A payload larger than one element (continuation records are not
     /// sent yet).
     TooLarge,
-    /// A message whose header does not fit the ring or its checksum.
+    /// A message whose checksum is wrong (it was taken out all the same).
     BadMessage,
+    /// A message whose length cannot be: where the next one begins is
+    /// not known, and the ring is read no more.
+    QueueBroken,
 };
 
 /// The XOR of the bytes as little-endian 64-bit words, folded to 32
@@ -535,6 +626,9 @@ pub const Queues = struct {
     scratch: []u8,
     seq: u32 = 0,
     rpc_seq: u32 = 0,
+    /// A message's length could not be (`QueueBroken`): every later read
+    /// says the same.
+    broken: bool = false,
 
     /// The page table and the command ring's header; the message ring's
     /// header is GSP-RM's to write.
@@ -618,11 +712,11 @@ pub const Queues = struct {
 
     /// The next message GSP-RM put in its ring, taken out (copied into the
     /// scratch buffer, the read pointer moved past it), or null when there
-    /// is none.
+    /// is none, or not all of it yet.
     pub fn pop(q: *Queues) QueueError!?Message {
+        if (q.broken) return error.QueueBroken;
         const r = q.msgRead().* % QUEUE_ENTRIES;
-        const w = @atomicLoad(u32, q.msgWrite(), .acquire);
-        if (w >= QUEUE_ENTRIES) return error.BadMessage;
+        const w = @atomicLoad(u32, q.msgWrite(), .acquire) % QUEUE_ENTRIES;
         if (w == r) return null;
         const avail = (w + QUEUE_ENTRIES - r) % QUEUE_ENTRIES;
         const first = q.shm.mem[MSGQ_OFFSET + PAGE + @as(usize, r) * PAGE ..][0..PAGE];
@@ -630,9 +724,15 @@ pub const Queues = struct {
         @memcpy(std.mem.asBytes(&el), first[0..@sizeOf(Element)]);
         var rpc: RpcHeader = undefined;
         @memcpy(std.mem.asBytes(&rpc), first[@sizeOf(Element)..][0..@sizeOf(RpcHeader)]);
-        const count = el.elem_count;
-        if (count == 0 or count > MAX_ELEMENT / PAGE or count > avail) return error.BadMessage;
-        if (rpc.length < @sizeOf(RpcHeader) or @sizeOf(Element) + @as(usize, rpc.length) > @as(usize, count) * PAGE) return error.BadMessage;
+        // How many entries it takes is told by its length alone, as
+        // nouveau and nova-core read it (neither reads the element's own
+        // count of a message); one not all there yet is waited for.
+        if (rpc.length < @sizeOf(RpcHeader) or @sizeOf(Element) + @as(usize, rpc.length) > MAX_ELEMENT) {
+            q.broken = true;
+            return error.QueueBroken;
+        }
+        const count: u32 = @intCast(alignUp(@sizeOf(Element) + @as(usize, rpc.length), PAGE) / PAGE);
+        if (count > avail) return null;
         var at = r;
         for (0..count) |i| {
             const src = MSGQ_OFFSET + PAGE + @as(usize, at) * PAGE;

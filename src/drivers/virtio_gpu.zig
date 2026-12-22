@@ -373,7 +373,8 @@ fn init(d: driver.Device) bool {
     wr8(common, C_DEVICE_STATUS, STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_FEATURES_OK | STATUS_DRIVER_OK);
 
     // What the device has, then the display registered with it.
-    var desc: driver.GpuDescription = .{ .outputs = n_scanouts, .features = 0, .n_capsets = 0 };
+    // A virtio device takes any bus address (`VIRTIO_F_ACCESS_PLATFORM`).
+    var desc: driver.GpuDescription = .{ .outputs = n_scanouts, .features = 0, .n_capsets = 0, .dma_bits = 64 };
     if (has_edid) desc.features |= uapi.GPU_F_EDID;
     if (has_virgl) {
         desc.features |= uapi.GPU_F_3D;

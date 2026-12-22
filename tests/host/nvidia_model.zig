@@ -25,6 +25,9 @@ const nv = @import("nvidia");
 const regs = nv.regs;
 const io = nv.io;
 const gsp = nv.gsp;
+const RmModel = @import("nvidia_rm_model.zig").RmModel;
+const VramModel = @import("nvidia_vram_model.zig").VramModel;
+const DispModel = @import("nvidia_disp_model.zig").DispModel;
 
 pub const Write = struct { off: u32, value: u32 };
 
@@ -34,6 +37,8 @@ pub const BOOT42_GB203: u32 = (regs.CHIP_GB203 << 20) | (0xa << 16) | (0x1 << 12
 pub const BOOT0_GB20X: u32 = (0x1b << 20) | 0x100;
 
 const Dma = struct { iova: u64, mem: []u8 };
+const Pending = struct { function: u32, result: u32, sequence: u32, payload: []u8 };
+pub const Hook = struct { ctx: *anyopaque, f: *const fn (ctx: *anyopaque, m: *Model, off: u32, value: u32) bool };
 
 pub const Model = struct {
     gpa: std.mem.Allocator,
@@ -73,9 +78,26 @@ pub const Model = struct {
     gsp_noise: u32 = 3,
     gsp_refuse_static: bool = false,
     gsp_bad_checksum: bool = false,
+    /// The next message's header says this length, whatever it carries.
+    gsp_bad_length: ?u32 = null,
+    /// GSP-RM's own client, device and subdevice, as its static
+    /// information names them.
+    internal: [3]u32 = .{ 0, 0, 0 },
+    /// A part of the card behind registers of its own (the channels'
+    /// doorbell, the interrupt tree): it takes a write first, true when
+    /// it was one of its.
+    on_write: ?Hook = null,
     halt_never: bool = false,
+    /// The driver is told to end (a signal) once the clock reaches this.
+    stop_at: ?u64 = null,
+    /// GSP-RM posts a print every time the driver reads its ring empty:
+    /// messages that never stop coming.
+    gsp_flood: bool = false,
 
     // What happened.
+    stages: [64][]const u8 = undefined,
+    n_stages: usize = 0,
+    told: struct { calls: u32 = 0, answers: u32 = 0, refusals: u32 = 0, messages: u32 = 0, last_message: u32 = 0, timeout_reg: ?u32 = null, refused_reg: ?u32 = null } = .{},
     persistent_writes: u32 = 0,
     other_messages: u32 = 0,
     cot_messages: u32 = 0,
@@ -94,9 +116,31 @@ pub const Model = struct {
     unloaded: bool = false,
     radix3_ok: bool = false,
     libos_ok: bool = false,
+    /// What the driver handed over, byte for byte as the card read it,
+    /// for the tests that hold each against its layout in NVIDIA's
+    /// headers: the FMC's boot parameters, the WPR metadata, LibOS's
+    /// four regions, GSP-RM's arguments, the system's description, and
+    /// the first command's ring element.
+    wire: struct {
+        fmc_params: [80]u8 = @splat(0),
+        wpr_meta: [256]u8 = @splat(0),
+        libos: [128]u8 = @splat(0),
+        rm_args: [72]u8 = @splat(0),
+        system_info: [928]u8 = @splat(0),
+        first_element: [80]u8 = @splat(0),
+        elements: u32 = 0,
+    } = .{},
+    /// Messages GSP-RM has not yet found room for.
+    backlog: std.ArrayList(Pending) = .empty,
+    /// GSP-RM's objects (`nvidia_rm_model.zig`).
+    rm: RmModel,
+    /// VRAM behind BAR 0's window (`nvidia_vram_model.zig`).
+    vram: VramModel,
+    /// The display, when a test joins one (`nvidia_disp_model.zig`).
+    disp: ?*DispModel = null,
 
     pub fn init(gpa: std.mem.Allocator) Model {
-        return .{ .gpa = gpa, .regs = .init(gpa) };
+        return .{ .gpa = gpa, .regs = .init(gpa), .rm = .{ .gpa = gpa }, .vram = .{ .gpa = gpa } };
     }
 
     pub fn deinit(m: *Model) void {
@@ -106,9 +150,13 @@ pub const Model = struct {
         for (m.dma.items) |d| m.gpa.free(d.mem);
         m.dma.deinit(m.gpa);
         m.commands.deinit(m.gpa);
+        m.rm.deinit();
+        m.vram.deinit();
+        for (m.backlog.items) |b| m.gpa.free(b.payload);
+        m.backlog.deinit(m.gpa);
     }
 
-    fn violate(m: *Model, what: []const u8) void {
+    pub fn violate(m: *Model, what: []const u8) void {
         m.violations.append(m.gpa, what) catch {};
     }
 
@@ -128,6 +176,7 @@ pub const Model = struct {
 
     pub fn read32(m: *Model, off: u32) u32 {
         m.tick();
+        if (m.disp) |dm| if (DispModel.owns(off)) return dm.read32(off);
         switch (off) {
             regs.PMC_BOOT_0 => return m.boot0,
             regs.PMC_BOOT_42 => return m.boot42,
@@ -150,6 +199,7 @@ pub const Model = struct {
             else => {},
         }
         if (off >= regs.PCI_CONFIG_MIRROR and off < regs.PCI_CONFIG_MIRROR + regs.PCI_CONFIG_MIRROR_SIZE) return m.config(off - regs.PCI_CONFIG_MIRROR);
+        if (m.vram.read(off)) |v| return v;
         return m.get(off);
     }
 
@@ -190,6 +240,13 @@ pub const Model = struct {
 
     pub fn write32(m: *Model, off: u32, value: u32) void {
         m.tick();
+        var bad: ?[]const u8 = null;
+        if (off >= regs.PRAMIN and off < regs.PRAMIN + regs.PRAMIN_SIZE) {
+            // The window's words: too many to log.
+            _ = m.vram.write(off, value, &bad);
+            if (bad) |b| m.violate(b);
+            return;
+        }
         m.writes.append(m.gpa, .{ .off = off, .value = value }) catch {};
         for (regs.PERSISTENT) |r| {
             if (off >= r.start and off < r.end) {
@@ -197,6 +254,8 @@ pub const Model = struct {
                 m.violate("a write into a range that outlives a reset");
             }
         }
+        if (m.on_write) |h| if (h.f(h.ctx, m, off, value)) return;
+        if (m.disp) |dm| if (DispModel.owns(off)) return dm.write32(off, value);
         switch (off) {
             regs.FSP_EMEMC => m.emem_off = 0,
             regs.FSP_EMEMD => {
@@ -211,8 +270,37 @@ pub const Model = struct {
                 if (!m.riscv_never) m.riscv_at = m.now + m.riscv_us;
             },
             regs.GSP_QUEUE_HEAD => m.gspCommands(),
-            else => m.set(off, value),
+            else => if (m.vram.write(off, value, &bad)) {
+                if (bad) |b| m.violate(b);
+            } else m.set(off, value),
         }
+    }
+
+    /// What the driver told as it went (`io.Event`), kept for the tests:
+    /// the stages in order, the calls and answers counted, the last wait
+    /// that ran out and the last write refused.
+    pub fn trace(m: *Model, ev: io.Event) void {
+        switch (ev) {
+            .stage => |s| if (m.n_stages < m.stages.len) {
+                m.stages[m.n_stages] = s;
+                m.n_stages += 1;
+            },
+            .rpc => m.told.calls += 1,
+            .answer => |a| {
+                m.told.answers += 1;
+                if (a.status != 0) m.told.refusals += 1;
+            },
+            .message => |msg| {
+                m.told.messages += 1;
+                m.told.last_message = msg.function;
+            },
+            .poll_timeout => |p| m.told.timeout_reg = p.reg,
+            .refused => |r| m.told.refused_reg = r.reg,
+        }
+    }
+
+    pub fn stagesTold(m: *const Model) []const []const u8 {
+        return m.stages[0..m.n_stages];
     }
 
     pub fn delayUs(m: *Model, us: u64) void {
@@ -222,7 +310,13 @@ pub const Model = struct {
 
     pub fn nowUs(m: *Model) u64 {
         m.now += 1;
+        if (m.gsp_flood and m.shm != 0 and m.running() and m.backlog.items.len == 0) m.post(gsp.EVENT_UCODE_LIBOS_PRINT, 0, 0, "flood");
         return m.now;
+    }
+
+    /// Whether the driver was told to end (`io.Io.interrupted`).
+    pub fn interrupted(m: *Model) bool {
+        return if (m.stop_at) |t| m.now >= t else false;
     }
 
     pub fn dmaAlloc(m: *Model, size: usize) ?io.Region {
@@ -268,10 +362,12 @@ pub const Model = struct {
         m.cot_ok = ok;
         m.emem[0] = (1 << 31) | (1 << 30) | 1;
         m.emem[1] = nv.fsp.nvdmHeader(nv.fsp.NVDM_TYPE_FSP_RESPONSE);
-        m.emem[2] = io.NVDM_TYPE_COT;
-        m.emem[3] = if (!ok) 1 else m.fsp_error;
+        // `NVDM_PAYLOAD_COMMAND_RESPONSE`: the task, the command, its error.
+        m.emem[2] = 0x17;
+        m.emem[3] = io.NVDM_TYPE_COT;
+        m.emem[4] = if (!ok) 1 else m.fsp_error;
         m.set(regs.FSP_MSGQ_HEAD, 0);
-        m.set(regs.FSP_MSGQ_TAIL, 12);
+        m.set(regs.FSP_MSGQ_TAIL, 16);
         if (ok and m.fsp_error == 0) m.fmc_at = m.now;
     }
 
@@ -326,11 +422,21 @@ pub const Model = struct {
         };
         var params: gsp.FmcBootParams = undefined;
         @memcpy(std.mem.asBytes(&params), pb);
-        if (params.rm_desc_target != 1 or params.rm_target != 2 or params.is_gsp_rm_boot != 1 or params.rm_desc_size != 256) {
+        m.wire.fmc_params = pb[0..80].*;
+        // Where the FMC reads them (`GSP_FMC_BOOT_PARAMS` of 570.144, as
+        // nova-core's bindings lay it out), not by the driver's own names:
+        // the descriptor's aperture at 8, its size at 12, its address at
+        // 16, the boot flag at 36, GSP-RM's aperture at 40, its arguments at 48.
+        const raw_ok = std.mem.readInt(u32, pb[8..12], .little) == 1 and std.mem.readInt(u32, pb[12..16], .little) == 256 and
+            std.mem.readInt(u64, pb[16..24], .little) == params.rm_desc_offset and pb[36] == 1 and
+            std.mem.readInt(u32, pb[40..44], .little) == 2 and std.mem.readInt(u64, pb[48..56], .little) == params.boot_args_offset and
+            std.mem.readInt(u32, pb[0..4], .little) == 0 and std.mem.readInt(u32, pb[4..8], .little) == 0;
+        if (!raw_ok or params.rm_desc_target != 1 or params.rm_target != 2 or params.is_gsp_rm_boot != 1 or params.rm_desc_size != 256) {
             m.violate("boot parameters of the wrong kind");
             return false;
         }
         const mb = m.dmaAt(params.rm_desc_offset, 256) orelse return false;
+        m.wire.wpr_meta = mb[0..256].*;
         var meta: gsp.WprMeta = undefined;
         @memcpy(std.mem.asBytes(&meta), mb);
         if (meta.magic != gsp.WPR_META_MAGIC or meta.revision != 1) m.violate("WPR metadata without its magic");
@@ -360,13 +466,17 @@ pub const Model = struct {
 
     fn checkLibos(m: *Model, args: u64) bool {
         const b = m.dmaAt(args, 4 * 32) orelse return false;
+        m.wire.libos = b[0..128].*;
         var r: [4]gsp.LibosRegion = undefined;
         @memcpy(std.mem.asBytes(&r), b);
         const names = [_]u64{ gsp.id8("LOGINIT"), gsp.id8("LOGINTR"), gsp.id8("LOGRM"), gsp.id8("RMARGS") };
         for (r, names) |e, n| {
             if (e.id8 != n or e.kind != 1 or e.loc != 1 or m.dmaAt(e.pa, @intCast(e.size)) == null) return false;
         }
+        // GSP-RM's arguments are a whole page to LibOS (`r535_gsp_rmargs_init`).
+        if (r[3].size != gsp.PAGE) return false;
         const ab = m.dmaAt(r[3].pa, @sizeOf(gsp.RmArgs)) orelse return false;
+        m.wire.rm_args = ab[0..72].*;
         var ra: gsp.RmArgs = undefined;
         @memcpy(std.mem.asBytes(&ra), ab);
         if (ra.page_table_entry_count != gsp.PTE_COUNT or ra.cmd_queue_offset != gsp.CMDQ_OFFSET or ra.stat_queue_offset != gsp.MSGQ_OFFSET) return false;
@@ -388,6 +498,8 @@ pub const Model = struct {
     /// What happens without the driver: GSP-RM's start once its core runs.
     fn tick(m: *Model) void {
         if (m.running() and !m.init_done_sent and !m.gsp_mute) m.gspCommands();
+        if (m.shm != 0 and m.backlog.items.len > 0) m.flush();
+        if (m.disp) |dm| dm.tick();
     }
 
     fn shmBytes(m: *Model, off: usize, len: usize) []u8 {
@@ -403,6 +515,8 @@ pub const Model = struct {
             @memcpy(std.mem.asBytes(&el), first[0..48]);
             var rpc: gsp.RpcHeader = undefined;
             @memcpy(std.mem.asBytes(&rpc), first[48..80]);
+            if (m.wire.elements == 0) m.wire.first_element = first[0..80].*;
+            m.wire.elements += 1;
             var buf: [gsp.MAX_ELEMENT]u8 = undefined;
             var r = m.cmd_r;
             for (0..el.elem_count) |i| {
@@ -426,12 +540,19 @@ pub const Model = struct {
 
     fn command(m: *Model, rpc: gsp.RpcHeader, payload: []const u8) void {
         switch (rpc.function) {
-            gsp.FN_GSP_SET_SYSTEM_INFO => if (payload.len != @sizeOf(gsp.SystemInfo) or rpc.sequence != 0) m.violate("system info of the wrong size"),
+            gsp.FN_GSP_SET_SYSTEM_INFO => {
+                if (payload.len != @sizeOf(gsp.SystemInfo) or rpc.sequence != 0) m.violate("system info of the wrong size");
+                if (payload.len == 928) m.wire.system_info = payload[0..928].*;
+            },
             gsp.FN_SET_REGISTRY => if (std.mem.readInt(u32, payload[0..4], .little) != payload.len) m.violate("a registry of the wrong size"),
             gsp.FN_GET_GSP_STATIC_INFO => {
                 var info = std.mem.zeroes(gsp.StaticInfo);
                 const name = "NVIDIA GeForce RTX 5070 Ti";
                 @memcpy(info.gpu_name[0..name.len], name);
+                m.vram.fill(&info, @as(u64, m.fb_mb) << 20);
+                info.h_internal_client = m.internal[0];
+                info.h_internal_device = m.internal[1];
+                info.h_internal_subdevice = m.internal[2];
                 m.post(gsp.FN_GET_GSP_STATIC_INFO, if (m.gsp_refuse_static) 1 else 0, rpc.sequence, std.mem.asBytes(&info));
             },
             gsp.FN_UNLOADING_GUEST_DRIVER => {
@@ -439,16 +560,53 @@ pub const Model = struct {
                 m.unloaded = true;
                 m.riscv_at = null;
             },
-            else => m.violate("a command GSP-RM was not to get"),
+            else => if (!m.rm.command(m, rpc, payload)) m.violate("a command GSP-RM was not to get"),
         }
     }
 
     /// A message into GSP-RM's ring.
-    fn post(m: *Model, function: u32, result: u32, sequence: u32, payload: []const u8) void {
+    /// A message into GSP-RM's ring, in continuation records past one
+    /// element as GSP-RM sends a large answer.
+    pub fn post(m: *Model, function: u32, result: u32, sequence: u32, payload: []const u8) void {
+        var at: usize = 0;
+        var first = true;
+        while (first or at < payload.len) {
+            const n = @min(payload.len - at, gsp.MAX_PAYLOAD);
+            m.backlog.append(m.gpa, .{
+                .function = if (first) function else gsp.FN_CONTINUATION_RECORD,
+                .result = result,
+                .sequence = sequence,
+                .payload = m.gpa.dupe(u8, payload[at..][0..n]) catch unreachable,
+            }) catch unreachable;
+            at += n;
+            first = false;
+        }
+        m.flush();
+    }
+
+    /// The messages waiting for room in the ring, posted as far as it has
+    /// room (GSP-RM waits for the driver to read).
+    fn flush(m: *Model) void {
+        while (m.backlog.items.len > 0) {
+            const b = m.backlog.items[0];
+            if (!m.postOne(b.function, b.result, b.sequence, b.payload)) return;
+            m.gpa.free(b.payload);
+            _ = m.backlog.orderedRemove(0);
+        }
+    }
+
+    fn postOne(m: *Model, function: u32, result: u32, sequence: u32, payload: []const u8) bool {
         const rpc_len = 32 + payload.len;
         const len = gsp.alignUp(48 + rpc_len, gsp.PAGE);
         var buf: [gsp.MAX_ELEMENT]u8 = @splat(0);
-        const rpc: gsp.RpcHeader = .{ .length = @intCast(rpc_len), .function = function, .rpc_result = result, .sequence = sequence };
+        var rpc: gsp.RpcHeader = .{ .length = @intCast(rpc_len), .function = function, .rpc_result = result, .sequence = sequence };
+        if (m.gsp_bad_length) |n| {
+            rpc.length = n;
+            m.gsp_bad_length = null;
+        }
+        // No room: it waits.
+        const rd = std.mem.readInt(u32, m.shmBytes(gsp.CMDQ_OFFSET + gsp.RX_HDR_OFF, 4)[0..4], .little) % gsp.QUEUE_ENTRIES;
+        if ((rd + gsp.QUEUE_ENTRIES - m.msg_w - 1) % gsp.QUEUE_ENTRIES < len / gsp.PAGE) return false;
         var el: gsp.Element = .{ .elem_count = @intCast(len / gsp.PAGE) };
         @memcpy(buf[48..80], std.mem.asBytes(&rpc));
         @memcpy(buf[80..][0..payload.len], payload);
@@ -461,5 +619,6 @@ pub const Model = struct {
             m.msg_w = (m.msg_w + 1) % gsp.QUEUE_ENTRIES;
         }
         std.mem.writeInt(u32, m.shmBytes(gsp.MSGQ_OFFSET + 16, 4)[0..4], m.msg_w, .little);
+        return true;
     }
 };

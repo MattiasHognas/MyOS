@@ -141,7 +141,18 @@ test "a display's attach: what the kernel takes, and the same device found again
     try expect(!uapi.gpuAttachValid(&a));
     a.outputs = 2;
     a.features = uapi.GPU_F_EDID;
+    // A device whose DMA does not reach the display's bus addresses
+    // (or does not say) is none.
+    try expect(!uapi.gpuAttachValid(&a));
+    a.dma_bits = uapi.GPU_DMA_BITS_MIN - 1;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.dma_bits = 65;
+    try expect(!uapi.gpuAttachValid(&a));
+    a.dma_bits = 64;
     try expect(uapi.gpuAttachValid(&a));
+    a.dma_bits = uapi.GPU_DMA_BITS_MIN;
+    try expect(uapi.gpuAttachValid(&a));
+    try expectEqual(uapi.DMA_HIGH_BASE, uapi.GPU_WINDOW_BASE + uapi.GPU_WINDOW_PAGES * 4096);
     // A feature it does not know, or one of the 3D side without it.
     a.features = 1 << 20;
     try expect(!uapi.gpuAttachValid(&a));
@@ -517,13 +528,13 @@ test "a DRM node's window: 16 MiB below a 32-bit reach, else half of the memory 
         try expectEqual(8 * GiB, w.size);
         try expect(w.base + w.size <= uapi.DRM_BUS_END);
     }
-    // Memory of half the IOMMU's reach and more: up to where the high DMA
-    // memory begins, in 2 MiB blocks.
+    // Memory of half the IOMMU's reach and more: up to where a display's
+    // bus addresses begin, in 2 MiB blocks.
     w = uapi.drmWindow(48, 2048 * GiB).?;
     try expect(w.base + w.size <= uapi.DRM_BUS_END);
     try expectEqual(@as(u64, 0), w.size % (2 << 20));
-    try expect(w.base + w.size <= uapi.DMA_HIGH_BASE);
-    try expect(w.size > uapi.DMA_HIGH_BASE - uapi.DRM_WINDOW_BASE - (2 << 20));
+    try expect(w.base + w.size <= uapi.GPU_BUS_BASE);
+    try expect(w.size > uapi.GPU_BUS_BASE - uapi.DRM_WINDOW_BASE - (2 << 20));
     // A machine with little memory still has the small window.
     w = uapi.drmWindow(40, 16 << 20).?;
     try expectEqual(uapi.DRM_WINDOW_SIZE, w.size);
@@ -572,4 +583,33 @@ test "DMA memory: the first 8 MiB at low bus addresses, past them from DMA_HIGH_
         const w = uapi.drmWindow(bits, 4096 * (1 << 30)).?;
         try expect(w.base + w.size <= uapi.DMA_HIGH_BASE);
     }
+}
+
+test "a display's bus addresses: its pool and its window between every DRM node's window and the high DMA memory, for a display device only" {
+    const GiB: u64 = 1 << 30;
+    // The pool, then the window, in order and apart, up to the high DMA
+    // memory and no further.
+    try expectEqual(uapi.GPU_BUS_BASE, uapi.GPU_POOL_BASE);
+    try expect(uapi.GPU_POOL_BASE + uapi.GPU_POOL_PAGES * 4096 <= uapi.GPU_WINDOW_BASE);
+    try expectEqual(uapi.DMA_HIGH_BASE, uapi.GPU_WINDOW_BASE + uapi.GPU_WINDOW_PAGES * 4096);
+    // What the IOMMU's window of them asks: whole words of pages, from a
+    // 2 MiB boundary.
+    try expectEqual(@as(u64, 0), uapi.GPU_WINDOW_PAGES % 64);
+    try expectEqual(@as(u64, 0), uapi.GPU_WINDOW_BASE % (2 << 20));
+    try expectEqual(@as(u64, 0), uapi.GPU_POOL_BASE % (2 << 20));
+    // Above the low DMA memory and every DRM node's window, whatever the
+    // device's reach and the machine's memory: one claim may have both.
+    try expect(uapi.DMA_LOW_END <= uapi.GPU_BUS_BASE);
+    inline for (.{ uapi.DRM_DMA_BITS_MIN, 28, 32, 36, 38, 39, 40, 47, 64 }) |bits| {
+        inline for (.{ 16 << 20, 16 * GiB, 512 * GiB, 4096 * GiB }) |ram| {
+            const w = uapi.drmWindow(bits, ram).?;
+            try expect(w.base + w.size <= uapi.GPU_BUS_BASE);
+        }
+    }
+    // Within the 38 bits a device with a display reaches.
+    try expect(uapi.GPU_WINDOW_BASE + uapi.GPU_WINDOW_PAGES * 4096 <= @as(u64, 1) << 38);
+    // A display controller (VGA, XGA, 3D, other) may be given one at its
+    // driver's attach; nothing else.
+    try expect(uapi.gpuClass(0x03));
+    inline for (.{ 0x00, 0x01, 0x02, 0x04, 0x06, 0x0C, 0xFF }) |class| try expect(!uapi.gpuClass(class));
 }

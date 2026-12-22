@@ -71,6 +71,10 @@ pub fn buildCot(c: Cot) [MESSAGE_SIZE]u8 {
     return m;
 }
 
+/// The FSP's answer: the MCTP and NVDM headers, then the task's id, the
+/// type of the command it answers and its error code.
+pub const REPLY_SIZE: usize = 20;
+
 /// How long the FSP has to answer, as nova-core waits.
 pub const REPLY_TIMEOUT_US: u64 = 2_000_000;
 /// How long its queue may stay busy before a message.
@@ -93,6 +97,7 @@ pub fn bootFmc(comptime Bus: type, x: *io.Io(Bus), c: Cot) Error!void {
 fn waitQueueEmpty(comptime Bus: type, x: *io.Io(Bus)) Error!void {
     const end = x.nowUs() + QUEUE_TIMEOUT_US;
     while (x.r32(regs.FSP_QUEUE_HEAD) != x.r32(regs.FSP_QUEUE_TAIL)) {
+        try x.checkAbort();
         if (x.nowUs() >= end) return error.Timeout;
         x.delayUs(1000);
     }
@@ -106,12 +111,15 @@ fn readReply(comptime Bus: type, x: *io.Io(Bus)) Error!void {
         head = x.r32(regs.FSP_MSGQ_HEAD);
         tail = x.r32(regs.FSP_MSGQ_TAIL);
         if (head != tail) break;
+        try x.checkAbort();
         if (x.nowUs() >= end) return error.Timeout;
         x.delayUs(1000);
     }
-    // The answer: its size from the queue's pointers; four words read.
-    const ok_size = tail > head and tail - head + 4 >= 16 and tail - head + 4 <= regs.FSP_EMEM_SIZE;
-    var w: [4]u32 = @splat(0);
+    // The answer: its size from the queue's pointers; the two headers and
+    // `NVDM_PAYLOAD_COMMAND_RESPONSE` read (the task's id, the type of the
+    // command answered, its error).
+    const ok_size = tail > head and tail - head + 4 >= REPLY_SIZE and tail - head + 4 <= regs.FSP_EMEM_SIZE;
+    var w: [REPLY_SIZE / 4]u32 = @splat(0);
     if (ok_size) {
         x.w32(regs.FSP_EMEMC, regs.EMEMC_AINCR);
         for (&w) |*v| v.* = x.r32(regs.FSP_EMEMD);
@@ -123,5 +131,6 @@ fn readReply(comptime Bus: type, x: *io.Io(Bus)) Error!void {
     if (!ok_size) return error.FspRejected;
     if (w[0] & MCTP_SOM == 0 or w[0] & MCTP_EOM == 0) return error.FspRejected;
     if (io.nvdmType(w[1]) != NVDM_TYPE_FSP_RESPONSE) return error.FspRejected;
-    if (w[2] != io.NVDM_TYPE_COT or w[3] != 0) return error.FspRejected;
+    x.last.fsp_error = w[4];
+    if (w[3] != io.NVDM_TYPE_COT or w[4] != 0) return error.FspRejected;
 }

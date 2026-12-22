@@ -140,6 +140,10 @@ pub fn main() noreturn {
     if (args.len < 2) lib.exit(100);
     const what = std.mem.span(args[1]);
     if (std.mem.eql(u8, what, "none")) none();
+    if (std.mem.eql(u8, what, "display")) {
+        if (args.len < 4) lib.exit(100);
+        display(args[2], std.mem.span(args[3]));
+    }
     qemu_amd = args.len > 2 and std.mem.eql(u8, std.mem.span(args[2]), "qemu-amd");
     const path = args[1];
     const api = &proc.api;
@@ -309,6 +313,95 @@ fn waitFault(n: u64) uapi.Faults {
         _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
     }
     return faults();
+}
+
+/// `/test/pcidev display <node> none|busy|ok|two|held|taken`: the device
+/// claimed and a display asked for it (`GPU_ATTACH`, one output, nothing
+/// more). `none`: the device is no display, `ENODEV`. `busy`: the
+/// firmware's card is open, `EBUSY`. `ok`: it is given one, with the
+/// memory the two share (its counters at zero, its request slots within
+/// it); what it says must be a display (`EINVAL` for no output, or a
+/// device whose DMA does not reach a display's bus addresses), a second
+/// attach of the claim is `EBUSY`, and DRM's card becomes the device's,
+/// with its one connector. `two`: the same device said with two outputs
+/// (after `ok` ended and the card was the firmware's again): the card
+/// has two connectors. `held`: the card is kept open past the claim's
+/// end, and stays the device's. `taken`: the attach goes ahead whoever
+/// has the firmware's card open (the display made the kernel's own
+/// driver's by the test).
+fn display(path: [*:0]const u8, how: []const u8) noreturn {
+    _ = proc.open(path) orelse lib.exit(80);
+    const fd = proc.descriptor();
+    const two = std.mem.eql(u8, how, "two");
+    var a: uapi.GpuAttach = .{ .outputs = if (two) 2 else 1, .features = 0, .n_capsets = 0, .dma_bits = 64 };
+    if (std.mem.eql(u8, how, "none")) {
+        expect(isErr(lib.syscall(Sys.ioctl, fd, uapi.GPU_ATTACH, @intFromPtr(&a)), ENODEV), 81);
+        lib.exit(0);
+    }
+    if (std.mem.eql(u8, how, "busy")) {
+        expect(isErr(lib.syscall(Sys.ioctl, fd, uapi.GPU_ATTACH, @intFromPtr(&a)), EBUSY), 82);
+        lib.exit(0);
+    }
+    var bad: uapi.GpuAttach = .{ .outputs = 0, .features = 0, .n_capsets = 0, .dma_bits = 64 };
+    expect(isErr(lib.syscall(Sys.ioctl, fd, uapi.GPU_ATTACH, @intFromPtr(&bad)), 22), 83);
+    bad = .{ .outputs = 1, .features = 0, .n_capsets = 0, .dma_bits = uapi.GPU_DMA_BITS_MIN - 1 };
+    expect(isErr(lib.syscall(Sys.ioctl, fd, uapi.GPU_ATTACH, @intFromPtr(&bad)), 22), 89);
+    expect(lib.syscall(Sys.ioctl, fd, uapi.GPU_ATTACH, @intFromPtr(&a)) == 0, 84);
+    expect(a.size == uapi.GPU_SIZE and a.offset == uapi.GPU_OFFSET, 85);
+    const at = lib.syscall6(Sys.mmap, 0, a.size, 3, 1, fd, a.offset);
+    expect(!lib.isError(at), 86);
+    const h: *const uapi.GpuHeader = @ptrFromInt(at);
+    expect(h.cq_head == 0 and h.sq_tail == 0, 87);
+    expect(isErr(lib.syscall(Sys.ioctl, fd, uapi.GPU_ATTACH, @intFromPtr(&a)), EBUSY), 88);
+    // The card made of the display by the kernel's thread.
+    const card = deviceCard() orelse lib.exit(90);
+    expect(connectors(card) == a.outputs, 91);
+    if (std.mem.eql(u8, how, "held")) {
+        // The claim ends with the card open: it stays the device's.
+        expect(lib.close(fd) == 0, 92);
+        const ts = [2]u64{ 0, 300_000_000 };
+        _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
+        expect(cardIsDevice(card), 93);
+        expect(connectors(card) == 1, 94);
+    }
+    lib.exit(0);
+}
+
+/// `drm_version` and `drm_mode_card_res` (Linux's `drm.h`, `drm_mode.h`).
+const DrmVersion = extern struct { major: i32 = 0, minor: i32 = 0, patch: i32 = 0, name_len: u64 = 0, name: u64 = 0, date_len: u64 = 0, date: u64 = 0, desc_len: u64 = 0, desc: u64 = 0 };
+const DrmCardRes = extern struct { ptrs: [4]u64 = @splat(0), count_fbs: u32 = 0, count_crtcs: u32 = 0, count_connectors: u32 = 0, count_encoders: u32 = 0, sizes: [4]u32 = @splat(0) };
+const DRM_IOCTL_VERSION = 0xC040_6400;
+const DRM_IOCTL_MODE_GETRESOURCES = 0xC040_64A0;
+
+/// Whether the open card says it is a display's of a driver process
+/// (`virtio_gpu`), not the firmware's (`simpledrm`).
+fn cardIsDevice(card: u64) bool {
+    var name: [32]u8 = @splat(0);
+    var v: DrmVersion = .{ .name_len = name.len, .name = @intFromPtr(&name) };
+    if (lib.isError(lib.syscall(Sys.ioctl, card, DRM_IOCTL_VERSION, @intFromPtr(&v)))) return false;
+    return std.mem.eql(u8, name[0..@min(v.name_len, name.len)], "virtio_gpu");
+}
+
+fn connectors(card: u64) u32 {
+    var r: DrmCardRes = .{};
+    if (lib.isError(lib.syscall(Sys.ioctl, card, DRM_IOCTL_MODE_GETRESOURCES, @intFromPtr(&r)))) return 0;
+    return r.count_connectors;
+}
+
+/// DRM's card once it is the device's, open: waited for up to 5 s
+/// (`ENODEV` to open while it changes hands).
+fn deviceCard() ?u64 {
+    var tries: usize = 0;
+    while (tries < 500) : (tries += 1) {
+        const card = lib.syscall(Sys.open, @intFromPtr("/dev/dri/card0"), 2, 0);
+        if (!lib.isError(card)) {
+            if (cardIsDevice(card)) return card;
+            _ = lib.close(card);
+        }
+        const ts = [2]u64{ 0, 10_000_000 };
+        _ = lib.syscall(Sys.nanosleep, @intFromPtr(&ts), 0, 0);
+    }
+    return null;
 }
 
 const Pollfd = extern struct { fd: i32, events: i16, revents: i16 = 0 };

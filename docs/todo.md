@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- The GPU: a real one served by a process, whose rights can be taken back (DESK-18)
+- The GPU: a real one served by a process, whose rights can be taken back (DESK-80, DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
 - Where MyOS is only slower or smaller: a read from the disk and a write of a large file as fast as ext4, and more than 32 mounts (IO-23, FS-1, IO-21, IO-22, FS-167, FS-96)
@@ -3029,7 +3029,13 @@ Next free id: HW-30
 - [ ] **HW-22 A device reset when it is taken back**: a function-level
   reset, or the D3hot to D0 one, from a worker thread (both wait), so
   the device's own state is cleared too, not only its configuration.
-  - *Done when*: a device with FLR is reset after its driver is killed.
+  The NVIDIA GB20x's driver needs it: a driver that is killed leaves
+  the card's firmware running, and the next start is refused until the
+  card is reset (my RTX 5070 Ti offers a function-level reset and a
+  bus reset, as Linux's `reset_method` lists them).
+  - *Done when*: a device with FLR is reset after its driver is killed,
+    and the GB20x's driver, killed and started again, brings the card
+    up.
 - [ ] **HW-23 The boot disk's driver as a process from the initrd**,
   started before any disk is mounted, the root mounted through it.
   - *Done when*: a boot with NVMe driven from ring 3 mounts its root.
@@ -3346,7 +3352,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-69
+Next free id: DESK-84
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3404,23 +3410,179 @@ them, and a graphical terminal runs.
     as HW-3: how far Nova and NVK are by then, how large the
     thin driver is, and what a GPU with open documentation and a
     smaller driver (Intel's, AMD's) would cost in its place.
-  - *Written*: the bring-up to GSP-RM running, for the GB20x family
-    (`src/drivers/nvidia_*.zig`, run by hand as `/usr/lib/myos/drivers/nvidia`):
-    the chip identified and anything else refused, GSP-RM 570.144's
-    files parsed and the FMC's signature checked, the framebuffer's
-    reserved parts worked out, the Chain of Trust sent to the FSP,
-    the command and message rings with their first RPCs (the
-    system's description, the registry, `INIT_DONE`, the static
-    information), and the unload. Host tests run it against a model
-    of the card. Its firmware is fetched onto the machine by
-    `firmware fetch`, not shipped.
-  - *Waits for the card*: that bring-up tried on it; then memory
-    management (BAR 1, the GPU's page tables), channels and the
-    display, NVK on top, and the kernel starting it on its own with
-    its `RLIMIT_MEMLOCK` raised (`kernel/driver_programs.zig`).
-  - *Needs* HW-2. *Done when*: on that machine the
+  - *Written*, for the GB20x family (`src/drivers/nvidia_*.zig`, run by
+    hand as `/usr/lib/myos/drivers/nvidia`), as one driver:
+    - the bring-up to GSP-RM running: the chip identified and anything
+      else refused, GSP-RM 570.144's files parsed and the FMC's
+      signature checked, the framebuffer's reserved parts worked out,
+      the Chain of Trust sent to the FSP, the command and message rings
+      with their first RPCs, and the unload. Its firmware is fetched
+      onto the machine by `firmware fetch`, not shipped.
+    - GSP-RM's objects (`nvidia_rm.zig`) and memory (`nvidia_mem.zig`,
+      `nvidia_mmu.zig`): the VRAM heap, the driver's own page tables in
+      VRAM, BAR 1's windows, GPU address spaces handed to GSP-RM as
+      externally owned, system memory mapped by its bus address; checked
+      once at the start through BAR 1.
+    - the channels (`nvidia_chan.zig`) with a copy engine's channel of
+      the driver's own (`nvidia_copy.zig`), and the render node's
+      nouveau uAPI for NVK (`nvidia_drm.zig`), attached as `nouveau`
+      1.4.3 and served on the kernel's node (`nvidia_node.zig`).
+    - the display (`nvidia_disp.zig`, `nvidia_evo.zig`, `nvidia_dp.zig`,
+      `nvidia_present.zig`): TMDS and DisplayPort (SST, the link trained
+      through GSP-RM) outputs with their EDIDs, mode sets, flips at
+      their vblank, hot-plugs, served through the kernel's DRM card,
+      the pictures copied into VRAM by the copy engine.
+    - all of it started and ended in order by `nvidia_card.zig`; host
+      tests run each part and the whole driver against a model of the
+      card, and end with nothing held.
+    - what the session on the card needs: every step said as a `STAGE`
+      line and a failure with the last register and call, `--trace`
+      and `--trace-regs`, `--check` (reads only) and `--pattern` (a
+      picture of the driver's own on every monitor);
+      `scripts/run-qemu.sh --vfio` and `MYOS_NVIDIA_FIRMWARE=1
+      scripts/build.sh` for the card given to QEMU
+      ([using](using.md#an-nvidia-card)).
+    - checked against nouveau and nova-core in Linux 7.4 where the
+      model had been written from the driver: the FMC's boot
+      parameters, the FSP's answer, the message ring's advance, the
+      display's internal controls, look-up tables and AUX rule, the
+      channels' privilege, USERD and order of calls.
+  - *Waits for the card*: DESK-80; then NVK on top, and the kernel
+    starting it on its own with its `RLIMIT_MEMLOCK` raised
+    (`kernel/driver_programs.zig`).
+  - *Needs* HW-2, DESK-80. *Done when*: on that machine the
     compositor shows on the card's output and `vkcube` renders through
     NVK.
+- [ ] **DESK-80 The GB20x's driver tried on the card**, with me at it:
+  the RTX 5070 Ti given to QEMU by VFIO, each step's log kept. The
+  steps and what each line means are in
+  [using](using.md#an-nvidia-card); nothing of it has run on a card.
+  1. The host: the monitor on the built-in GPU's port (the card is the
+     one the host starts its screen on), started with
+     `vfio-pci.ids=10de:2c05,10de:22e9
+     modprobe.blacklist=nvidia,nvidia_drm,nvidia_modeset,nvidia_uvm,nouveau,nova_core`
+     on the kernel's command line; `lspci -nnk -s 01:00` says
+     `vfio-pci` for both functions. A second monitor (or the same
+     one's other input) on the card: HDMI first, DisplayPort after.
+  2. `MYOS_NVIDIA_FIRMWARE=1 scripts/build.sh`, then
+     `sudo scripts/run-qemu.sh --vfio 01:00.0 --vfio 01:00.1 2>&1 | tee nvidia.log`.
+     The kernel's log names the card among the PCI devices and
+     `firmware list` its address. If the machine does not start or the
+     card's BAR 1 (16 GiB) is not placed, that is QEMU's and OVMF's
+     setup, not the driver's.
+  3. Logged in as root: `nvidia --check /dev/bus/pci/<address>`:
+     `CHECK ok` with `GB203`, a framebuffer of 16 GiB, and the BARs.
+     Settles: the chip's identification, the BAR layout, the FSP's
+     boot state read through the register list.
+  4. `nvidia --pattern /dev/bus/pci/<address>`: the `STAGE` lines up to
+     `running` (the bring-up: the Chain of Trust, the FMC, GSP-RM's
+     first answers), `vram_round_trip`, `channels`, `copy_engine`, the
+     `OUTPUT` lines (the monitor found, its EDID's size and mode),
+     `PATTERN output <n>: … shown at a vblank ok`, and the picture on
+     the monitor: eight bars in the order white, yellow, cyan, green,
+     magenta, red, blue, black, a grey ramp below, a white line all
+     around. Then `STAGE released ok`, `STAGE unloaded ok` and `GSP-RM
+     stopped, its core halted`. Once more ended with Ctrl+C while the
+     picture is held: the same three lines, and the next run starts. Once
+     with HDMI, once with DisplayPort (`MODE … DisplayPort link <n>
+     lanes at <n> kHz`), once with the monitor pulled and put back
+     while the picture is held (`HOTPLUG`).
+  5. `nvidia /dev/bus/pci/<address>`, left serving: `render_node` and
+     `display.served`. First in the same machine, which says whether
+     the card can be brought up a second time after an unload without
+     a reset; if that is refused or fails, in a machine started again. With Debian installed in the
+     machine: `modetest -M virtio_gpu -c`, then a mode set with
+     `modetest -M virtio_gpu -s <connector>:<mode>`, then sway on it.
+  6. A failure: the last `STAGE`, the `FAIL` lines; QEMU started
+     again, the step run with `--trace` (and `--trace-regs` before
+     `running`), the log kept.
+  What only the card settles, each a place the driver follows a
+  reference the model cannot prove: the FSP's answer's layout and the
+  boot parameters' (nova-core's); GSP-RM 570.144's sizes of the
+  structures the driver fills by offset; the heap GSP-RM is given
+  (134 MiB for 16 GiB, by nova-core's and NVIDIA's own bounds of 88
+  to 280 MiB, where nouveau gives at least 170); waits of 5 s
+  where nouveau waits longer; whether GSP-RM's answer carries its
+  call's sequence number (no reference relies on it: an answer is
+  matched by its function and the handles it repeats, so the answer
+  to a call that timed out and was made again the same cannot be told
+  from the second's);
+  the page entries' classification bits (nouveau's header and
+  nova-core name them differently); the TLB invalidation's flags on
+  BAR 1; page tables written through BAR 0's window while GSP-RM owns
+  BAR 2; the golden context made in an address space of the driver's
+  own tables; the copy class's methods (0xcab5 as 0xa0b5's); the
+  interrupt tree's leaves above 8; push buffers in VRAM; a surface
+  scanned out of system memory where no copy engine runs; the status
+  values GSP-RM answers with. Of the display: the display ids GSP-RM
+  gives a DP++ port (one for DisplayPort and one for TMDS on the same
+  connector, of which the driver must show the one a monitor answers
+  on); HDMI as TMDS without HDMI's own setup (infoframes, scrambling
+  above 340 MHz); a surface scanned out of memory the kernel's display
+  owns, which the card reads as PCI-coherent system memory. Of the
+  machine: the bus addresses a driver's memory has, 248 to 512 GiB,
+  which with the card given to QEMU the host's IOMMU must map too
+  (its address width, and the ranges the host reserves).
+  **Before step 4, once: whether a reset brings the card back.** A
+  run that leaves GSP-RM running (a driver killed, an unload that
+  failed) needs the card reset, and whether the reset QEMU asks the
+  host for at the machine's start clears a GB203 in that state is not
+  known. Tried deliberately: `nvidia --pattern`, `kill -9` of it
+  while the picture is held, QEMU started again, `nvidia --check`
+  and `nvidia --pattern` again. If the card does not come back
+  (`GSP-RM runs already`, or the chip no longer read), only a restart
+  of the host clears it; the card is the one the host starts its
+  screen on, so the host is restarted before anything else is tried
+  on it, and from then on every run that ends without `GSP-RM
+  stopped, its core halted` is followed by a restart of the host.
+  - *Needs* me at the machine. *Done when*: steps 3 to 5 pass on the
+    HDMI and the DisplayPort output, their logs kept, and what failed
+    is fixed or a task.
+- [ ] **DESK-70 A VRAM buffer with no BAR 1 window on the GB20x's node**:
+  the render node hands out a VRAM buffer only with a window of BAR 1
+  (`DRM_BUFFER_BAR`), so the buffers NVK may make are bounded by BAR 1's
+  size, not by VRAM's. The node needs a kind of buffer the CPU does not
+  map (or maps on demand), as nouveau's VRAM-only buffers.
+  - *Needs* DESK-18. *Done when*: on the card a program holds more VRAM
+    in buffers than BAR 1 is large, and the model shows the buffers with
+    no window are never mapped by the CPU.
+- [ ] **DESK-71 NVK's large requests through the served node**. The
+  node's rounds carry 56 GEM handles, 56 sync points to wait for, and
+  eight objects to signal per request. NVK asks for up to 4096 bind ops
+  and 256 syncs, so a larger VM_BIND or EXEC is refused with `E2BIG`.
+  The node should take more per round, or the driver should cut a
+  request into parts that keep nouveau's all-or-nothing checks. An
+  EXEC's in-fences should be waited for by the driver, not on the
+  caller's thread, as nouveau's scheduler does.
+  - *Needs* DESK-18. *Done when*: a VM_BIND of 4096 ops and an EXEC
+    with 256 syncs pass in the host tests and on the card.
+- [ ] **DESK-72 HDMI as HDMI on the GB20x**: the AVI infoframe, audio,
+  and modes above 340 MHz (TMDS scrambling, told to the sink through SCDC,
+  which keeps nothing over a power cycle); the port is driven as DVI now,
+  up to 340 MHz.
+  - *Needs* DESK-18. *Done when*: a 4K monitor runs at 60 Hz on the
+    card's HDMI port and plays sound, and the model checks the
+    infoframe and the scrambling.
+- [ ] **DESK-73 The GB20x's display interrupt**: a flip's end and vblank
+  told by the display's interrupt (MSI-X through the node), not read
+  from the window's notifier every 10 ms while a flush waits.
+  - *Needs* DESK-18. *Done when*: a flip ends within a millisecond of
+    its vblank on the card, the driver idle between frames, and the
+    model raises and checks the interrupt's acknowledgement.
+- [ ] **DESK-74 A display ring's scanout says its mode, the driver its
+  limits**: `GPU_SCANOUT` carries the CRTC's mode (the GB20x's driver
+  picks the first EDID mode of the size now, so of two refresh rates of
+  one size only the first can be set), and a driver tells the kernel the
+  highest pixel clock of each output, so that modes it would refuse are
+  not listed.
+  - *Done when*: a program sets the second refresh rate of a size on
+    the GB20x's model and gets it, and a mode above an output's clock
+    is not listed; virtio-gpu unchanged.
+- [ ] **DESK-75 A hardware cursor on the GB20x**: the cursor channel
+  (`GB202_DISP_CURSOR`) with its image in VRAM, offered through the
+  display ring; compositors draw the cursor into the picture now.
+  - *Needs* DESK-18. *Done when*: sway's cursor moves without a flip on
+    the card, and the model checks the cursor's methods.
 
 *MyOS's own compositor*
 
@@ -3493,6 +3655,90 @@ them, and a graphical terminal runs.
   - *Needs* nothing. *Done when*: in the `userdriver` scenario
     `/sys/bus/pci/devices/<the edu device>/driver` names the test
     driver's directory, which links back to the device.
+- [ ] **DESK-76 A program maps only its own VRAM on the GB20x, cleared
+  by the card**: VRAM is cleared before it is handed out, by the CPU
+  through BAR 1 (a window made for it where the block has none). It
+  is to be cleared by the copy engine (nouveau clears through it too),
+  and the driver's maps into a program's address space are to take
+  only VRAM that program holds.
+  - *Needs* DESK-18. *Done when*: a host test shows a block of another
+    program's is refused, and the time to make a large buffer is
+    measured before and after on the card.
+- [ ] **DESK-77 NVIDIA's page tables written faster**: the driver writes
+  them through BAR 0's window onto VRAM, two 32-bit writes an entry and
+  a window move each 64 KiB, and holds at most 64 MiB of tables. If
+  binding buffers shows up in NVK's timings on the card, write them
+  through BAR 2 or the copy engine instead, and let the table pool
+  grow.
+  - *Needs* DESK-18 running NVK. *Done when*: the time to bind and
+    unbind is measured before and after on the card.
+- [ ] **DESK-78 Sparse bindings on the GB20x**: the driver's memory
+  refuses a sparse range (`VM_BIND`'s sparse flag answers `ENOMEM`), which
+  Vulkan's sparse resources need: sparse entries in the page tables
+  (valid off, the sparse PCF), unmapped back to sparse, not to invalid.
+  - *Needs* DESK-18 running NVK. *Done when*: NVK's sparse binding
+    tests pass on the card, and the model reads sparse entries back.
+- [ ] **DESK-81 The GB20x's display where it is short of nouveau's**:
+  a head the firmware left lit found and turned off before the first
+  mode set (`GET_ACTIVE`), for a card whose option ROM ran; push
+  buffers in system memory, nouveau's default, if the ones in VRAM do
+  not work on the card; DisplayPort's link training tunable repeaters
+  (LTTPRs: their capabilities at DPCD 0xf0000 are not read, and a
+  training aims at the sink alone, never at each repeater in turn); the
+  sink count (DPCD 0x200) read at the sink's interrupt, the output
+  marked changed when it differs; a deferred I2C write asked after with
+  I2C's write status update, not sent whole again. The sink's
+  interrupt and a plug under a lit head check the link and train it
+  again in the model only.
+  - *Needs* DESK-80. *Done when*: a DisplayPort monitor switched off
+    and on shows its picture again without a new mode set on the card,
+    and a monitor behind a repeater (a dock, a long active cable) trains.
+- [ ] **DESK-82 The GB20x's channels where they differ from nouveau's**:
+  the golden context in an address space GSP-RM manages
+  (`NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES`; it is made in
+  one of the driver's own tables now); a channel that had a
+  robust-channel error kept on GSP-RM until its program frees it (it
+  is freed at once now); the node's answers where they are not
+  nouveau's (`ENOSYS` for an engine it does not know, `ENOSPC` for a
+  map over another, the sizes `GETPARAM` says, no notifier object, a
+  `VM_INIT` range past 2^40 refused where nouveau takes one up to
+  2^47); 62 channels in all and 8 a file; the page tables of all
+  address spaces from one pool of 64 MiB of VRAM, of which one address
+  space takes at most half, where nouveau allocates each table from
+  VRAM as it is needed; one file at most half of the 1024 buffers and
+  half of the 1024 pieces of pending work, where nouveau has no such
+  tables; an `EXEC` held for a full ring answered `EBUSY` after 5 s,
+  where nouveau's scheduler keeps it and calls the channel hung after
+  10 s; memory the card may still reach after a TLB invalidation or a
+  free GSP-RM did not take kept out of use until the driver process
+  ends, with nothing that restarts the driver or resets the card.
+  - *Needs* DESK-80. *Done when*: each is as nouveau's in the host
+    tests, or shown on the card not to matter.
+- [ ] **DESK-83 The firmware's screen handed to a display's driver**: a
+  card that holds the firmware's framebuffer is given to no driver, so
+  on a machine whose only GPU it is the driver cannot run; and the
+  first display attach of a driver run by hand is refused while a
+  program holds the firmware's card open (Linux takes simpledrm's card
+  away under it, as the driver the kernel starts does here). A card a
+  program holds past a driver run by hand stays that display's without
+  a driver until the program closes it (its calls wait 5 s each), and
+  one with a 3D side is never given back to the firmware.
+  The console moves off the framebuffer, the card is handed out, and
+  the DRM card passes from the firmware to the driver with its files
+  told. The card of a display served by a driver process also says
+  `virtio_gpu` as its driver's name, whoever serves it: it is to say
+  the driver's.
+  - *Needs* DESK-18. *Done when*: on a machine with one GPU the driver
+    takes the card the console was on, and sway started before the
+    driver shows on the driver's outputs after.
+- [ ] **DESK-79 DisplayPort beyond one SST stream on the GB20x**: MST
+  (several monitors on one port), DSC, more than 8 bits a colour, link
+  training through repeaters one by one (LTTPR non-transparent), the
+  sink's post-training adjustments, and eDP's table of rates. Only one
+  SST stream at 8 bits a colour is driven now.
+  - *Needs* DESK-18. *Done when*: two monitors on one DisplayPort port
+    of the card show two pictures, and the model checks the MST
+    sequence.
 - [ ] **DESK-52 A `passwd` of MyOS's own**: on MyOS's own userland a
   password is set only by `myos-install` and by the console's `login`
   where root has none; nothing changes one later, or sets a person's

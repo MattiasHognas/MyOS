@@ -144,6 +144,13 @@ if [[ "$mode" != --package-test ]]; then
     if bash scripts/fetch-firmware.sh >/dev/null; then
         mkdir -p "$initrd/usr/lib/firmware"
         cp -r firmware/rtw89 "$initrd/usr/lib/firmware/"
+        # NVIDIA's too where the builder asks (MYOS_NVIDIA_FIRMWARE=1),
+        # for trying its driver on a card given to QEMU without an
+        # installation first (docs/using.md): 61 MiB, never in a release.
+        if [[ "${MYOS_NVIDIA_FIRMWARE:-0}" == 1 ]]; then
+            [[ "$mode" == normal ]] || { echo "MYOS_NVIDIA_FIRMWARE=1 is for the plain build only, not $mode" >&2; exit 1; }
+            cp -r firmware/nvidia "$initrd/usr/lib/firmware/"
+        fi
     else
         echo "warning: could not fetch the device firmware (scripts/fetch-firmware.sh): the RTL8922AE's driver will not start" >&2
     fi

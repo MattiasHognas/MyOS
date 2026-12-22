@@ -27,7 +27,12 @@
 //! 7. GSP-RM's `INIT_DONE` waited for, and its static information asked
 //!    for: the GPU's name. GSP-RM runs.
 //! 8. `unload`: GSP-RM told to stop, its core halted, the card as it was
-//!    after its reset.
+//!    after its reset. From the FMC's release of the GSP on, a boot that
+//!    fails is unloaded the same way (nova-core arms its unload there).
+//!
+//! A bus that says the driver was told to end (`interrupted`) ends the
+//! bring-up at its next step or wait with `Interrupted`; `unload` then
+//! takes back what was loaded.
 //!
 //! Nothing here writes a register but through `Io.w32`, whose list keeps
 //! the driver off everything that outlives a reset.
@@ -38,6 +43,21 @@ pub const io = @import("nvidia_io.zig");
 pub const fw = @import("nvidia_fw.zig");
 pub const fsp = @import("nvidia_fsp.zig");
 pub const gsp = @import("nvidia_gsp.zig");
+pub const rm = @import("nvidia_rm.zig");
+pub const mmu = @import("nvidia_mmu.zig");
+pub const mem = @import("nvidia_mem.zig");
+pub const memif = @import("nvidia_memif.zig");
+pub const chan = @import("nvidia_chan.zig");
+pub const drm = @import("nvidia_drm.zig");
+pub const copy = @import("nvidia_copy.zig");
+pub const node = @import("nvidia_node.zig");
+pub const card = @import("nvidia_card.zig");
+pub const vram = @import("nvidia_vram.zig");
+pub const evo = @import("nvidia_evo.zig");
+pub const disp = @import("nvidia_disp.zig");
+pub const dp = @import("nvidia_dp.zig");
+pub const present = @import("nvidia_present.zig");
+pub const cli = @import("nvidia_cli.zig");
 
 const PAGE = gsp.PAGE;
 const MiB = gsp.MiB;
@@ -192,10 +212,25 @@ pub fn Driver(comptime Bus: type) type {
         fmc: ?fw.Fmc = null,
         bootloader: ?fw.Bootloader = null,
         image: ?fw.Gsp = null,
+        /// GSP-RM's static information, once it runs: the framebuffer's
+        /// regions, the BAR page directories, its internal handles.
+        info: ?gsp.StaticInfo = null,
+        /// The framebuffer's sizes the boot worked out.
+        sizes: ?gsp.FbSizes = null,
+        /// The Chain of Trust was sent: the FMC may read the boot's memory.
+        cot_sent: bool = false,
+        /// The flush page was told to the card.
+        flush_set: bool = false,
 
         pub fn init(bus: *Bus, pci: PciInfo, scratch: []u8) Self {
             std.debug.assert(scratch.len >= gsp.MAX_ELEMENT);
             return .{ .x = IoT.init(bus), .pci = pci, .scratch = scratch };
+        }
+
+        /// A stage reached, and told (`io.Event.stage`).
+        fn reached(d: *Self, s: Stage) void {
+            d.report.stage = s;
+            d.x.stage(@tagName(s));
         }
 
         fn guard(d: *Self) Error!void {
@@ -218,7 +253,7 @@ pub fn Driver(comptime Bus: type) type {
             // driver ran before and the card was not reset since.
             const hwcfg2 = d.x.r32(regs.GSP_HWCFG2);
             if (regs.privReleased(hwcfg2) and d.x.r32(regs.GSP_RISCV_CPUCTL) & regs.RISCV_CPUCTL_ACTIVE != 0) return error.AlreadyRunning;
-            r.stage = .identified;
+            d.reached(.identified);
         }
 
         /// SR-IOV's total virtual functions, 0 without the capability.
@@ -242,17 +277,18 @@ pub fn Driver(comptime Bus: type) type {
             d.bootloader = try fw.parseBootloader(files.bootloader);
             d.image = try fw.parseGsp(files.gsp);
             d.report.pinned = pinnedBytes(d.image.?.image.len, d.bootloader.?.data.len, d.image.?.signature.len, f.image.len);
-            d.report.stage = .files;
+            d.reached(.files);
         }
 
         /// Step 3: the FSP's secure boot done, the framebuffer measured.
         pub fn waitFsp(d: *Self) Error!gsp.FbSizes {
-            _ = try d.x.poll32(regs.THERM_I2CS_SCRATCH_GB202, 0xff, regs.FSP_BOOT_COMPLETE, 1000, FSP_BOOT_TIMEOUT_US);
+            _ = try d.x.poll32(regs.THERM_I2CS_SCRATCH_GB202, 0xffff_ffff, regs.FSP_BOOT_COMPLETE, 1000, FSP_BOOT_TIMEOUT_US);
             const mb = d.x.r32(regs.USABLE_FB_SIZE_IN_MB);
             const sizes = gsp.fbSizes(@as(u64, mb) * MiB) orelse return error.BadFbSize;
             d.report.fb_size = sizes.fb_size;
             d.report.heap_size = sizes.heap_size;
-            d.report.stage = .fsp_ready;
+            d.sizes = sizes;
+            d.reached(.fsp_ready);
             return sizes;
         }
 
@@ -305,7 +341,7 @@ pub fn Driver(comptime Bus: type) type {
                 .{ .id8 = gsp.id8("LOGINIT"), .pa = m.logs.iova, .size = LOG_SIZE, .kind = gsp.LIBOS_REGION_CONTIGUOUS, .loc = gsp.LIBOS_LOC_SYSMEM },
                 .{ .id8 = gsp.id8("LOGINTR"), .pa = m.logs.iova + LOG_SIZE, .size = LOG_SIZE, .kind = gsp.LIBOS_REGION_CONTIGUOUS, .loc = gsp.LIBOS_LOC_SYSMEM },
                 .{ .id8 = gsp.id8("LOGRM"), .pa = m.logs.iova + 2 * LOG_SIZE, .size = LOG_SIZE, .kind = gsp.LIBOS_REGION_CONTIGUOUS, .loc = gsp.LIBOS_LOC_SYSMEM },
-                .{ .id8 = gsp.id8("RMARGS"), .pa = m.page(P_RMARGS).iova, .size = @sizeOf(gsp.RmArgs), .kind = gsp.LIBOS_REGION_CONTIGUOUS, .loc = gsp.LIBOS_LOC_SYSMEM },
+                .{ .id8 = gsp.id8("RMARGS"), .pa = m.page(P_RMARGS).iova, .size = PAGE, .kind = gsp.LIBOS_REGION_CONTIGUOUS, .loc = gsp.LIBOS_LOC_SYSMEM },
             };
             put(m.page(P_LIBOS), &libos);
 
@@ -336,12 +372,13 @@ pub fn Driver(comptime Bus: type) type {
                 .boot_args_offset = m.page(P_LIBOS).iova,
             };
             put(m.page(P_FMC_PARAMS), &params);
-            d.report.stage = .memory;
+            d.reached(.memory);
         }
 
+        /// A structure into the card's memory, its padding 0 (`gsp.wire`).
         fn put(r: io.Region, v: anytype) void {
-            const bytes = std.mem.asBytes(v);
-            @memcpy(r.mem[0..bytes.len], bytes);
+            const bytes = gsp.wire(v.*);
+            @memcpy(r.mem[0..bytes.len], &bytes);
         }
 
         /// The FMC's boot parameters' bus address.
@@ -352,6 +389,7 @@ pub fn Driver(comptime Bus: type) type {
         /// A command into the ring, and the GSP told.
         fn send(d: *Self, function: u32, payload: []const u8, noseq: bool) Error!void {
             try d.q.?.push(function, payload, noseq);
+            d.x.rpcSent(function, 0, 0, payload.len);
             d.x.w32(regs.GSP_QUEUE_HEAD, 0);
             try d.guard();
         }
@@ -361,6 +399,7 @@ pub fn Driver(comptime Bus: type) type {
             const flush = d.mem.?.page(P_FLUSH).iova;
             d.x.w32(regs.FBHUB0_FLUSH_SYSMEM_ADDR_HI, @intCast((flush >> 32) & 0xf_ffff));
             d.x.w32(regs.FBHUB0_FLUSH_SYSMEM_ADDR_LO, @truncate(flush));
+            d.flush_set = true;
             try d.guard();
             const p = d.pci;
             const info: gsp.SystemInfo = .{
@@ -375,7 +414,7 @@ pub fn Driver(comptime Bus: type) type {
                 .pci_sub_device_id = (@as(u32, p.subdevice) << 16) | p.subvendor,
                 .pci_revision_id = p.revision,
             };
-            try d.send(gsp.FN_GSP_SET_SYSTEM_INFO, std.mem.asBytes(&info), true);
+            try d.send(gsp.FN_GSP_SET_SYSTEM_INFO, &gsp.wire(info), true);
             var reg: [gsp.REGISTRY_SIZE]u8 = undefined;
             gsp.buildRegistry(&reg);
             try d.send(gsp.FN_SET_REGISTRY, &reg, true);
@@ -384,6 +423,7 @@ pub fn Driver(comptime Bus: type) type {
         /// Step 6: the FMC booted through the FSP, the GSP's core running.
         pub fn bootGsp(d: *Self, sizes: gsp.FbSizes) Error!void {
             const f = d.fmc.?;
+            d.cot_sent = true;
             try fsp.bootFmc(Bus, &d.x, .{
                 .fmc_image = d.mem.?.fmc.iova,
                 .frts_offset_from_end = sizes.frts_offset_from_end,
@@ -393,11 +433,11 @@ pub fn Driver(comptime Bus: type) type {
                 .boot_params = d.bootParams(),
             });
             try d.waitLockdown();
-            d.report.stage = .fmc_booted;
+            d.reached(.fmc_booted);
             d.x.w32(regs.GSP_OS, d.bootloader.?.app_version);
             try d.guard();
             _ = try d.x.poll32(regs.GSP_RISCV_CPUCTL, regs.RISCV_CPUCTL_ACTIVE, regs.RISCV_CPUCTL_ACTIVE, POLL_US, RISCV_TIMEOUT_US);
-            d.report.stage = .gsp_active;
+            d.reached(.gsp_active);
         }
 
         /// The FMC lets go of the GSP once it no longer reads the boot
@@ -416,23 +456,35 @@ pub fn Driver(comptime Bus: type) type {
                         }
                     } else if (d.x.r32(regs.GSP_HWCFG2) & regs.HWCFG2_RISCV_BR_PRIV_LOCKDOWN == 0) return;
                 }
-                if (d.x.nowUs() >= end) return error.Timeout;
+                try d.x.checkAbort();
+                if (d.x.nowUs() >= end) {
+                    d.x.timedOut(regs.GSP_HWCFG2, regs.HWCFG2_RISCV_BR_PRIV_LOCKDOWN, 0, d.x.r32(regs.GSP_HWCFG2));
+                    return error.Timeout;
+                }
                 d.x.delayUs(POLL_US);
             }
         }
 
         /// The next message of `function` from GSP-RM, the others taken
-        /// on the way (counted), for up to `timeout_us`.
+        /// on the way (counted), for up to `timeout_us`: the time is
+        /// looked at after every message, so that GSP-RM's own do not
+        /// stretch it.
         fn waitFor(d: *Self, function: u32, timeout_us: u64) Error!gsp.Message {
             const end = d.x.nowUs() + timeout_us;
             while (true) {
-                while (try d.q.?.pop()) |msg| {
-                    if (msg.function == function) return msg;
+                const popped = try d.q.?.pop();
+                if (popped) |msg| {
+                    if (msg.function == function) {
+                        if (function == d.x.last.rpc and !d.x.last.rpc_answered) d.x.rpcAnswered(msg.result, msg.payload.len) else d.x.messageTaken(msg.function, msg.payload);
+                        return msg;
+                    }
+                    d.x.messageTaken(msg.function, msg.payload);
                     if (msg.function == gsp.EVENT_GSP_RUN_CPU_SEQUENCER) return error.SequencerAsked;
                     d.report.events += 1;
                 }
+                try d.x.checkAbort();
                 if (d.x.nowUs() >= end) return error.Timeout;
-                d.x.delayUs(100);
+                if (popped == null) d.x.delayUs(100);
             }
         }
 
@@ -447,44 +499,122 @@ pub fn Driver(comptime Bus: type) type {
             const at = @offsetOf(gsp.StaticInfo, "gpu_name");
             @memcpy(&d.report.gpu_name, reply.payload[at..][0..64]);
             d.report.gpu_name[63] = 0;
-            d.report.stage = .running;
+            var info: gsp.StaticInfo = undefined;
+            @memcpy(std.mem.asBytes(&info), reply.payload[0..@sizeOf(gsp.StaticInfo)]);
+            d.info = info;
+            d.reached(.running);
         }
 
-        /// Steps 1 to 7.
-        pub fn start(d: *Self, files: Files) Error!void {
+        /// GSP-RM's object layer over this driver's rings (`nvidia_rm.zig`),
+        /// once GSP-RM runs; `buf` holds one call (`rm.RPC_BUF` bytes). The
+        /// driver must stay where it is while the layer is used.
+        pub fn rmLayer(d: *Self, buf: []u8) rm.Rm(Bus) {
+            std.debug.assert(@backingInt(d.report.stage) >= @backingInt(Stage.running));
+            return rm.Rm(Bus).init(&d.x, &d.q.?, buf);
+        }
+
+        /// Where the driver's VRAM may lie (`nvidia_mem.zig`): the
+        /// framebuffer's size and the floor of what the boot reserved, once
+        /// GSP-RM runs, with BAR 1's size from configuration space.
+        pub fn memLayout(d: *const Self, bar1_size: u64) mem.Layout {
+            const s = d.sizes.?;
+            return .{ .fb_size = s.fb_size, .floor = gsp.wprFloor(s, d.image.?.image.len), .bar1_size = bar1_size };
+        }
+
+        /// Steps 1 to 3, which only read the card: the chip, the files,
+        /// the FSP's boot and the framebuffer's size. Nothing is written
+        /// and no memory is taken.
+        pub fn check(d: *Self, files: Files) Error!void {
             try d.identify();
             try d.loadFiles(files);
+            _ = try d.waitFsp();
+            try d.guard();
+        }
+
+        /// Steps 1 to 7. Told to end on the way (`io.Io.interrupted`), it
+        /// stops before its next step or in its wait with `Interrupted`,
+        /// and `unload` takes back what was loaded.
+        pub fn start(d: *Self, files: Files) Error!void {
+            d.x.abortable = true;
+            defer d.x.abortable = false;
+            try d.x.checkAbort();
+            try d.identify();
+            try d.loadFiles(files);
+            try d.x.checkAbort();
             const sizes = try d.waitFsp();
             try d.prepare(sizes);
+            try d.x.checkAbort();
             try d.queueFirst();
             try d.bootGsp(sizes);
+            try d.x.checkAbort();
             try d.waitRunning();
         }
 
         /// Step 8: GSP-RM stopped and its core halted (nova-core's
         /// `unload`): from a running GSP, or one whose boot got as far as
-        /// its core. Every wait bounded; the first failure returned, after
-        /// the rest was tried.
+        /// the FMC's release of the GSP, where nova-core arms its unload
+        /// (GSP-RM may run from then on whether or not the boot saw it).
+        /// Every wait bounded; the first failure returned, after the rest
+        /// was tried.
         pub fn unload(d: *Self) Error!void {
-            if (@backingInt(d.report.stage) < @backingInt(Stage.gsp_active)) return;
+            d.x.abortable = false;
+            if (@backingInt(d.report.stage) < @backingInt(Stage.fmc_booted)) {
+                // A boot that failed after the Chain of Trust was sent: the
+                // FMC may still read the memory it was given, so the GSP's
+                // core is waited for before that memory goes (nova-core's
+                // `FspUnloadBundle`).
+                var res: Error!void = {};
+                if (d.cot_sent) res = d.waitHalted();
+                d.forgetFlushPage();
+                return res;
+            }
             var first: ?Error = null;
             const stop: gsp.UnloadingGuestDriver = .{};
-            if (d.send(gsp.FN_UNLOADING_GUEST_DRIVER, std.mem.asBytes(&stop), false)) {
+            if (d.send(gsp.FN_UNLOADING_GUEST_DRIVER, &gsp.wire(stop), false)) {
                 if (d.waitFor(gsp.FN_UNLOADING_GUEST_DRIVER, MESSAGE_TIMEOUT_US)) |_| {} else |e| first = e;
             } else |e| first = e;
             _ = d.x.poll32(regs.GSP_MAILBOX0, regs.MAILBOX0_SUSPENDED, regs.MAILBOX0_SUSPENDED, POLL_US, UNLOAD_TIMEOUT_US) catch |e| {
                 if (first == null) first = e;
             };
+            d.waitHalted() catch |e| {
+                if (first == null) first = e;
+            };
+            d.forgetFlushPage();
+            d.reached(.unloaded);
+            if (first) |e| return e;
+        }
+
+        /// The GSP's registers let go of and its core halted, for up to
+        /// `UNLOAD_TIMEOUT_US`; a wait that runs out is told
+        /// (`io.Event.poll_timeout`).
+        fn waitHalted(d: *Self) Error!void {
             const end = d.x.nowUs() + UNLOAD_TIMEOUT_US;
-            while (!(regs.privReleased(d.x.r32(regs.GSP_HWCFG2)) and d.x.r32(regs.GSP_RISCV_CPUCTL) & regs.RISCV_CPUCTL_HALTED != 0)) {
+            while (true) {
+                const released = regs.privReleased(d.x.r32(regs.GSP_HWCFG2));
+                // Read while the FSP still holds the registers, this is
+                // its pattern, which the line of a wait that ran out shows.
+                const cpuctl = d.x.r32(regs.GSP_RISCV_CPUCTL);
+                if (released and cpuctl & regs.RISCV_CPUCTL_HALTED != 0) return;
                 if (d.x.nowUs() >= end) {
-                    if (first == null) first = error.Timeout;
-                    break;
+                    d.x.timedOut(regs.GSP_RISCV_CPUCTL, regs.RISCV_CPUCTL_HALTED, regs.RISCV_CPUCTL_HALTED, cpuctl);
+                    return error.Timeout;
                 }
                 d.x.delayUs(POLL_US);
             }
-            d.report.stage = .unloaded;
-            if (first) |e| return e;
+        }
+
+        /// The flush page taken back from the card, if it still names the
+        /// driver's (nova-core's `SysmemFlush`'s end): the memory goes
+        /// with the process.
+        fn forgetFlushPage(d: *Self) void {
+            const m = d.mem orelse return;
+            if (!d.flush_set) return;
+            const flush = m.page(P_FLUSH).iova;
+            const now = @as(u64, d.x.r32(regs.FBHUB0_FLUSH_SYSMEM_ADDR_HI) & 0xf_ffff) << 32 | d.x.r32(regs.FBHUB0_FLUSH_SYSMEM_ADDR_LO);
+            if (now != flush) return;
+            d.x.w32(regs.FBHUB0_FLUSH_SYSMEM_ADDR_HI, 0);
+            d.x.w32(regs.FBHUB0_FLUSH_SYSMEM_ADDR_LO, 0);
+            d.flush_set = false;
         }
     };
 }

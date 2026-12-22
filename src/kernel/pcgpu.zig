@@ -9,6 +9,15 @@
 //! does and its capability sets), and found the same by every driver
 //! after it: an attach that says another device is refused.
 //!
+//! **A driver run by hand.** A display device (PCI class 0x03) the
+//! kernel started no driver for is given its display at the first
+//! `GPU_ATTACH` of whoever claimed it (`makeLate`). Its card takes the
+//! firmware's place only while no program has that one open (`EBUSY`
+//! otherwise: the driver the kernel starts takes it under them, as
+//! Linux's takes `simpledrm`'s), and once that driver is gone and no
+//! program holds the card, DRM's card is the firmware's again
+//! (`revert`), and the next driver may say another display.
+//!
 //! **What is the kernel's.** DRM calls this side as it called a driver
 //! in the kernel (`drm.VirtioOps`, `drm.Virgl`), under DRM's lock. The
 //! resource numbers are given out here, and each resource is noted with
@@ -98,14 +107,15 @@ comptime {
     std.debug.assert(SLOTS == uapi.GPU_SLOTS);
 }
 
-/// The bus addresses of resources' memory: 4 GiB of them from 4 GiB, as
-/// much as a machine's display memory is.
-pub const WINDOW_BASE: u64 = 1 << 32;
-pub const WINDOW_PAGES: u64 = 1 << 20;
+/// The bus addresses of resources' memory: 4 GiB of them, as much as a
+/// machine's display memory is, above every DRM node's window and below
+/// the high DMA memory (`uapi.GPU_BUS_BASE`).
+pub const WINDOW_BASE: u64 = uapi.GPU_WINDOW_BASE;
+pub const WINDOW_PAGES: u64 = uapi.GPU_WINDOW_PAGES;
 /// The pages command streams are copied into (`Gpu.pool`): 2 MiB, mapped
 /// once at each attach at this bus address.
-pub const POOL_BASE: u64 = 0x0400_0000;
-pub const POOL_PAGES = 512;
+pub const POOL_BASE: u64 = uapi.GPU_POOL_BASE;
+pub const POOL_PAGES = uapi.GPU_POOL_PAGES;
 /// The most pages of one command stream: as the driver in the kernel
 /// took them (half its queue).
 pub const MAX_STREAM_PAGES = 126;
@@ -183,9 +193,25 @@ const Scanout = struct { id: u32 = 0, r: drm.Rect = .{} };
 
 pub const Gpu = struct {
     slot: *pcidev.Slot,
-    /// What the first attach said (set once, then only read).
+    /// Its driver is run by hand, not started by the kernel: the
+    /// display was made at its first attach (`makeLate`). Its card takes
+    /// the firmware's place only while no program has that one open,
+    /// and gives it back when the driver is gone and no program holds
+    /// the card (`revert`).
+    hand_run: bool = false,
+    /// One attach at a time, and none while the kernel's thread makes
+    /// the card or gives it back: what the display is said to be
+    /// (`attached`, `has_attach`), `card_made` and `switch_begun`.
+    /// Taken before DRM's lock and the slot's.
+    attach_lock: Mutex = .{},
+    /// What the first attach said: the same for as long as DRM's card is
+    /// the display's (a display whose driver is run by hand may be said
+    /// anew while it is not).
     attached: uapi.GpuAttach = undefined,
     has_attach: bool = false,
+    /// DRM was told the firmware's card is about to be the display's
+    /// (`drm.beginSwitch`), and the kernel's thread has yet to make it.
+    switch_begun: bool = false,
     /// Under the slot's lock: the claim attached, its process, the
     /// shared memory's pages, the window of bus addresses, and whether
     /// mappings may be made in its domain (until it is detached).
@@ -229,6 +255,8 @@ pub const Gpu = struct {
     work_waiters: WaitQueue = .{},
     work_attach: bool = false,
     work_outputs: bool = false,
+    /// The firmware's card may be DRM's again (`revert`).
+    work_revert: bool = false,
     /// A stream went out while the kernel's thread slept with no time
     /// to look again: the streams to watch.
     work_watch: bool = false,
@@ -244,7 +272,7 @@ pub const Gpu = struct {
     outputs: *driver.GpuOutputs = undefined,
     /// DRM's device made, and the outputs given it at least once.
     ready: std.atomic.Value(bool) = .init(false),
-    /// DRM's device made (the kernel's thread's alone).
+    /// DRM's device made (the kernel's thread's, under `attach_lock`).
     card_made: bool = false,
     /// The bools DRM reads.
     has_3d: bool = false,
@@ -306,6 +334,20 @@ fn count(field: *u64) void {
     _ = @atomicRmw(u64, field, .Add, 1, .monotonic);
 }
 
+/// The test kernel's: display `g` as one whose driver the kernel
+/// started (`on` false) or one run by hand, whatever made it; one run by
+/// hand gives the card back if it can.
+pub const testing = if (build_options.is_test) struct {
+    pub fn handRun(g: *Gpu, on: bool) void {
+        {
+            g.attach_lock.lock();
+            defer g.attach_lock.unlock();
+            g.hand_run = on;
+        }
+        if (on) wantRevert(g);
+    }
+} else struct {};
+
 /// The display, for tests: null without one.
 pub fn get() ?*Gpu {
     return the;
@@ -315,29 +357,58 @@ pub fn get() ?*Gpu {
 /// attach. Null when one is made already, or there is no memory. From a
 /// thread, before the device's driver starts.
 pub noinline fn make(slot: *pcidev.Slot) ?*Gpu {
+    return makeAs(slot, false);
+}
+
+noinline fn makeAs(slot: *pcidev.Slot, hand_run: bool) ?*Gpu {
     if (the != null or slot.gpu != null) return null;
     const g = &gpu_store;
     g.slot = slot;
-    g.reqs = heap.allocator.alloc(Req, SLOTS) catch return null;
-    for (g.reqs) |*r| r.* = .{};
-    g.outputs = heap.allocator.create(driver.GpuOutputs) catch return null;
-    g.outputs.* = .{};
-    g.tags.init();
-    if (pmm.allocHugeZeroed()) |run| {
-        for (&g.pool, 0..) |*p, k| p.* = run + k * 4096;
-    } else {
-        for (&g.pool, 0..) |*p, k| p.* = pmm.alloc() orelse {
-            for (g.pool[0..k]) |q| pmm.free(q);
-            return null;
-        };
-    }
-    g.pool_ids = iova.Allocator.init(POOL_BASE, &g.pool_words);
-    _ = thread.spawn(worker, null) catch {
-        log.err("no thread for the display", .{});
+    g.hand_run = hand_run;
+    fill(g) catch |e| {
+        if (e == error.NoThread) log.err("no thread for the display", .{});
         return null;
     };
     the = g;
     @atomicStore(?*Gpu, &slot.gpu, g, .release);
+    return g;
+}
+
+/// What a display is made of: its requests, its outputs, the pool and
+/// the kernel's thread. Nothing of it is kept when one cannot be had.
+noinline fn fill(g: *Gpu) error{ OutOfMemory, NoThread }!void {
+    g.reqs = try heap.allocator.alloc(Req, SLOTS);
+    errdefer heap.allocator.free(g.reqs);
+    for (g.reqs) |*r| r.* = .{};
+    g.outputs = try heap.allocator.create(driver.GpuOutputs);
+    errdefer heap.allocator.destroy(g.outputs);
+    g.outputs.* = .{};
+    g.tags.init();
+    const huge = pmm.allocHugeZeroed();
+    if (huge) |run| {
+        for (&g.pool, 0..) |*p, k| p.* = run + k * 4096;
+    } else {
+        for (&g.pool, 0..) |*p, k| p.* = pmm.alloc() orelse {
+            for (g.pool[0..k]) |q| pmm.free(q);
+            return error.OutOfMemory;
+        };
+    }
+    errdefer if (huge) |run| pmm.freeHuge(run) else for (&g.pool) |*q| pmm.free(q.*);
+    g.pool_ids = iova.Allocator.init(POOL_BASE, &g.pool_words);
+    _ = thread.spawn(worker, null) catch return error.NoThread;
+}
+
+/// `make` for a display device whose driver was not started by the
+/// kernel, at that driver's first attach: one at a time, the display the
+/// slot has by then if another attach made it meanwhile.
+var make_lock: Mutex = .{};
+
+noinline fn makeLate(slot: *pcidev.Slot) ?*Gpu {
+    make_lock.lock();
+    defer make_lock.unlock();
+    if (@atomicLoad(?*Gpu, &slot.gpu, .acquire)) |g| return g;
+    const g = makeAs(slot, true) orelse return null;
+    log.info("{s}: a display of a driver run by hand", .{slot.nodeName()});
     return g;
 }
 
@@ -484,20 +555,43 @@ fn waitServing(g: *Gpu) bool {
 
 /// `GPU_ATTACH`: the claim becomes the display's driver.
 pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
-    const g = claim.slot.gpu orelse return err(.NODEV);
     var req: uapi.GpuAttach = undefined;
     uaccess.copyFromUser(std.mem.asBytes(&req), arg) catch return err(.FAULT);
+    const g = claim.slot.gpu orelse blk: {
+        // A display device whose driver is run by hand: its display is
+        // made now, if what the driver says of it can be one.
+        if (!uapi.gpuClass(claim.slot.dev.class)) return err(.NODEV);
+        if (!uapi.gpuAttachValid(&req)) return err(.INVAL);
+        break :blk makeLate(claim.slot) orelse return err(.NODEV);
+    };
     if (!uapi.gpuAttachValid(&req)) {
         count(&g.stats.refused);
         return err(.INVAL);
     }
     req.size = 0;
     req.offset = 0;
-    if (g.has_attach and !uapi.gpuSameDevice(&g.attached, &req)) {
+    g.attach_lock.lock();
+    defer g.attach_lock.unlock();
+    // Another display than was said before: only one whose driver is
+    // run by hand, while DRM's card is not made of it.
+    const again = g.has_attach and !uapi.gpuSameDevice(&g.attached, &req);
+    if (again and !(g.hand_run and !g.card_made)) {
         count(&g.stats.refused);
         log.warn("a driver said the display is another ({d} outputs, features 0x{x}): refused", .{ req.outputs, req.features });
         return err(.INVAL);
     }
+    // The card of a driver run by hand is to take the place of the
+    // firmware's: not while a program has that one open (its
+    // framebuffers are of that card). The driver the kernel started
+    // takes it under them, as Linux's takes `simpledrm`'s.
+    const first = g.hand_run and !g.card_made and !g.switch_begun;
+    if (first and !drm.beginSwitch()) {
+        count(&g.stats.refused);
+        log.warn("a driver attached a display while the firmware's card is open: refused", .{});
+        return err(.BUSY);
+    }
+    var attached_ok = false;
+    defer if (first and !attached_ok) drm.endSwitch();
     const mem = memfd.createAnonymous(uapi.GPU_SIZE) catch return err(.NOMEM);
     var pages: [SHARED_PAGES]u64 = undefined;
     if (!memfd.makeAll(mem, &pages)) {
@@ -523,7 +617,7 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
             w.deinit();
             return err(.NOMEM);
         };
-        if (!g.has_attach) {
+        if (!g.has_attach or again) {
             g.attached = req;
             g.has_attach = true;
         }
@@ -539,6 +633,8 @@ pub fn attach(claim: *pcidev.Claim, arg: u64) u64 {
         g.claim = claim;
         g.stats.attaches += 1;
     }
+    attached_ok = true;
+    if (first) g.switch_begun = true;
     log.info("driver attached: {d} output(s), features 0x{x}, {d} capability set(s)", .{ req.outputs, req.features, req.n_capsets });
     {
         const held = g.work_lock.acquire();
@@ -727,6 +823,17 @@ pub fn detach(claim: *pcidev.Claim) void {
         sync_file.release(one);
     };
     log.warn("the display's driver ended: its requests ended, the display waits for the next", .{});
+    if (g.hand_run) wantRevert(g);
+}
+
+/// The kernel's thread told to give DRM the firmware's card again if
+/// it can now (`revert`): the driver run by hand is gone, the card's
+/// last file closed, or its last resource went. Nothing is waited for.
+fn wantRevert(g: *Gpu) void {
+    const held = g.work_lock.acquire();
+    defer g.work_lock.release(held);
+    g.work_revert = true;
+    _ = g.work_waiters.wakeAll();
 }
 
 /// The claim's domain is taken down (`pcidev.stop`): the device reaches
@@ -755,13 +862,14 @@ fn worker() void {
     while (true) {
         var do_attach = false;
         var do_outputs = false;
+        var do_revert = false;
         var unmap: ?*drm.HostMap = null;
         // When to look at the streams again.
         const next = nextWatch(g);
         {
             const held = g.work_lock.acquire();
             defer g.work_lock.release(held);
-            while (!g.work_attach and !g.work_outputs and g.to_unmap == null and !g.work_watch) {
+            while (!g.work_attach and !g.work_outputs and !g.work_revert and g.to_unmap == null and !g.work_watch) {
                 if (next == std.math.maxInt(u64)) {
                     // A whole `hangNs` with no stream: until one is sent.
                     g.watch_asleep = true;
@@ -781,9 +889,12 @@ fn worker() void {
             // The outputs once the display is made again.
             do_outputs = g.work_outputs and !do_attach;
             if (do_outputs) g.work_outputs = false;
+            do_revert = g.work_revert;
+            g.work_revert = false;
         }
         if (do_attach) attached(g);
         if (do_outputs) giveOutputs(g);
+        if (do_revert) revert(g);
         if (unmap) |list| unmapDropped(g, list);
         watchStreams(g);
     }
@@ -887,19 +998,60 @@ noinline fn watchStreams(g: *Gpu) void {
 /// each after it, the display made again as it was (`replay`). Then the
 /// other requests are sent.
 noinline fn attached(g: *Gpu) void {
-    if (!g.card_made) {
-        makeCard(g);
-        g.card_made = true;
-    } else replay(g);
+    const made_before = made: {
+        g.attach_lock.lock();
+        defer g.attach_lock.unlock();
+        if (g.card_made) break :made true;
+        if (g.hand_run and !hasClaim(g)) {
+            // Run by hand and gone already: the firmware's card stays.
+            if (g.switch_begun) drm.endSwitch();
+            g.switch_begun = false;
+            g.has_attach = false;
+            break :made false;
+        }
+        // A card that could not be made is tried again at the next attach.
+        g.card_made = makeCard(g);
+        g.switch_begun = false;
+        break :made false;
+    };
+    if (made_before) replay(g);
     const held = g.slot.lock.acquire();
     defer g.slot.lock.release(held);
     if (g.claim != null) g.serving = true;
     _ = g.waiters.wakeAll();
 }
 
+fn hasClaim(g: *Gpu) bool {
+    const held = g.slot.lock.acquire();
+    defer g.slot.lock.release(held);
+    return g.claim != null;
+}
+
+/// DRM's card is the firmware's again, if the display's driver is run
+/// by hand and gone, and nothing holds the card (`drm.dropVirtioGpu`):
+/// the next driver says what the display is anew. While a program holds
+/// the card it stays the display's, its calls answered with no device
+/// until a driver that says the same display attaches.
+noinline fn revert(g: *Gpu) void {
+    g.attach_lock.lock();
+    defer g.attach_lock.unlock();
+    if (!g.hand_run or !g.card_made or hasClaim(g)) return;
+    if (!drm.dropVirtioGpu(&ops)) return;
+    g.card_made = false;
+    g.has_attach = false;
+    g.ready.store(false, .release);
+    {
+        g.res_lock.lock();
+        defer g.res_lock.unlock();
+        g.scanouts = @splat(.{});
+    }
+    log.info("the display's driver is gone and nothing holds its card: DRM's card is the firmware's again", .{});
+}
+
 /// DRM's device made of the display: the card in `/sys` with the PCI
-/// device's numbers, and its 3D side where it has one.
-noinline fn makeCard(g: *Gpu) void {
+/// device's numbers, and its 3D side where it has one. Whether it was
+/// made. Under `attach_lock`.
+noinline fn makeCard(g: *Gpu) bool {
     const d = g.slot.dev;
     const a = g.attached;
     g.has_3d = a.features & uapi.GPU_F_3D != 0;
@@ -914,15 +1066,19 @@ noinline fn makeCard(g: *Gpu) void {
         .subsystem_vendor = pci.read16(d, 0x2C),
         .subsystem_device = pci.read16(d, 0x2E),
     };
-    if (!drm.useVirtioGpu(&ops, @intCast(a.outputs), d.bus, d.dev, d.func, ids, 0, g.has_3d)) {
-        log.err("no room for the card in /sys", .{});
-        return;
-    }
+    drm.useVirtioGpu(&ops, @intCast(a.outputs), d.bus, d.dev, d.func, ids, 0, g.has_3d, !g.hand_run) catch |e| {
+        switch (e) {
+            error.Busy => log.err("a program opened the firmware's card before the display's was made: tried again at the next attach", .{}),
+            error.NoRoom => log.err("no room for the card in /sys: tried again at the next attach", .{}),
+        }
+        return false;
+    };
     if (g.has_3d) {
         drm.useVirgl(&virgl_ops);
         devtmpfs.renderAdded();
     }
     if (g.resource_blob and g.host_visible) log.info("blob resources, host-visible region of {d} MiB", .{g.space.size >> 20});
+    return true;
 }
 
 /// The device's host-visible region (`VIRTIO_GPU_SHM_ID_HOST_VISIBLE`),
@@ -990,6 +1146,10 @@ fn generationNow(g: *Gpu) u32 {
 /// to the most, the host's size preferred), as Linux's virtio-gpu lists
 /// them. Once DRM has them, the boot may go on (`isReady`).
 noinline fn giveOutputs(g: *Gpu) void {
+    // Only to a card that is the display's: the firmware's has its own.
+    g.attach_lock.lock();
+    defer g.attach_lock.unlock();
+    if (!g.card_made) return;
     const o = heap.allocator.create(driver.GpuOutputs) catch return;
     defer heap.allocator.destroy(o);
     {
@@ -1154,7 +1314,14 @@ const ops: drm.VirtioOps = .{
     .scanout = setScanout,
     .transfer = transfer,
     .flush = flush,
+    .unheld = unheld,
 };
+
+/// DRM's `unheld`: the card's last file is closed.
+fn unheld() void {
+    const g = the orelse return;
+    if (g.hand_run) wantRevert(g);
+}
 
 const virgl_ops: drm.Virgl = .{
     .context_init = &gpu_store.context_init,
@@ -1208,6 +1375,7 @@ fn destroy(id: u32) void {
         if (s.id == id) s.* = .{};
     }
     dropAt(g, i);
+    if (g.hand_run and g.resources.items.len == 0) wantRevert(g);
 }
 
 fn setScanout(head: u8, id: u32, r: drm.Rect) void {

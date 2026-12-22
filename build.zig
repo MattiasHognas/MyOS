@@ -295,7 +295,16 @@ pub fn build(b: *std.Build) void {
     // The RTL8922AE's, which the kernel does not start: run by hand.
     b.installArtifact(userProgram(b, "driver-rtw89", "src/drivers/rtw89_main.zig", 0x40_0000, user_target, .ReleaseSafe));
     // The NVIDIA GB20x's, which the kernel does not start either.
-    b.installArtifact(userProgram(b, "driver-nvidia", "src/drivers/nvidia_main.zig", 0x40_0000, user_target, .ReleaseSafe));
+    {
+        const exe = userProgram(b, "driver-nvidia", "src/drivers/nvidia_main.zig", 0x40_0000, user_target, .ReleaseSafe);
+        // Its display reads EDIDs with the kernel's parser.
+        exe.root_module.addImport("drm_edid", b.createModule(.{
+            .root_source_file = b.path("src/kernel/drm/edid.zig"),
+            .target = user_target,
+            .optimize = .ReleaseSafe,
+        }));
+        b.installArtifact(exe);
+    }
     // NVMe's, as it ships, and for the tests with the test kernel's
     // faults (`/test/nvmedrv`, which the test kernel starts instead).
     inline for (.{ .{ "driver-nvme", false }, .{ "test-nvmedrv", true } }) |v| {
@@ -936,6 +945,15 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     const imports = tests.root_module.import_table;
     imports.get("startup_stack").?.addImport("abi", imports.get("abi").?);
     imports.get("drm_kms").?.addImport("abi", imports.get("abi").?);
+    // The NVIDIA driver's display reads EDIDs with the kernel's parser,
+    // here the one the tests' `drm_kms` holds.
+    const drm_edid_shim = b.createModule(.{
+        .root_source_file = b.path("tests/host/drm_edid_shim.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    drm_edid_shim.addImport("drm_kms", imports.get("drm_kms").?);
+    imports.get("nvidia").?.addImport("drm_edid", drm_edid_shim);
     // The station layer joins with the Wi-Fi library.
     imports.get("station").?.addImport("wifi", imports.get("wifi").?);
     // The regulatory domain's countries, made from wireless-regdb's db.txt.

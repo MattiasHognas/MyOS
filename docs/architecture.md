@@ -858,7 +858,8 @@ The NVIDIA GB20x's driver (the RTX 5070 Ti's GB203 and its family),
 `nvidia_*.zig` beside it, nova-core and nouveau the references), is run
 by hand too, and the kernel has no device of its own for the card: its
 slot is handed to a process as any other. It brings the card up to
-GSP-RM running and no further. It identifies the chip (`BOOT_42`) and
+GSP-RM running, checks the card's memory over it, and serves the card
+(below). It identifies the chip (`BOOT_42`) and
 refuses anything but a GB20x, a vGPU setup and a GSP already running;
 parses GSP-RM 570.144's three files from `nvidia/gb202/gsp/` in
 `/usr/lib/firmware/updates` (where `firmware fetch` puts them), else in
@@ -870,14 +871,113 @@ bootloader, the WPR metadata, LibOS's arguments and logs, the two
 rings: `nvidia_gsp.zig`); queues the system's description and the
 registry; sends the Chain of Trust to the FSP (`nvidia_fsp.zig`); waits
 for the FMC to let go of the GSP and its core to run; takes GSP-RM's
-`INIT_DONE` and its static information; and stops it again. Every
+`INIT_DONE` and its static information; checks the card's memory (below); and stops it again. Every
 register write goes through one layer (`nvidia_io.zig`) that lets
 through only the writes on its list, over a bus that is BAR 0 or, in
 the host tests, a model of the card (`tests/host/nvidia_model.zig`)
 ([decisions](decisions.md#the-nvidia-gb20x-gsp-rm-through-the-fsp-a-list-of-the-writes-it-may-make-its-firmware-fetched)).
+
+Once GSP-RM runs, the driver serves the card (`nvidia_card.zig`
+starts and ends the parts in order): its memory (below), then the
+channels, the render node and the display, from one loop that serves
+the node's rings and the display ring and looks at the channels'
+semaphores.
+
+- **The channels** (`nvidia_chan.zig`). The engines and their non-stall
+  interrupt vectors come from GSP-RM's tables. The graphics engine's
+  golden context is made once. Channels of the graphics engine or of a
+  copy engine of their own are allocated, bound and scheduled with
+  their objects.
+
+  A submit writes the channel's GPFIFO entries, then its own entry that
+  releases the channel's semaphore and raises the non-stall interrupt,
+  then `GP_PUT` in USERD and the doorbell. `service` clears the
+  interrupt leaves and reads the semaphores. A robust-channel error
+  kills its channel. The channels take their memory through an
+  interface (`nvidia_memif.zig`) that the memory part provides.
+- **The driver's copies** (`nvidia_copy.zig`): a channel of the
+  driver's own on a copy engine, in an address space of its own, which
+  copies the display's pictures from the kernel's pages into VRAM.
+- **The render node** (`nvidia_drm.zig`) serves nouveau's uAPI over the
+  served DRM node in rounds (`nvidia_node.zig` reads the node's rings);
+  the driver attaches it as `nouveau` 1.4.3, so NVK takes it as
+  Linux's. Its fences are the kernel's, signalled with
+  `DRM_FENCE_SIGNAL` when the semaphore says the work is done. A VRAM
+  buffer is a window of BAR 1, cleared before it is handed out.
+
+A program's channel is made without privilege, as nouveau makes them
+(the driver's own copy channel is the one privileged channel), bound
+and scheduled, and its graphics context promoted after that. Each
+channel's USERD is a page of its own. Instance blocks and context
+buffers are cleared before GSP-RM is given them, and `GP_PUT` is read
+back through BAR 1 before the doorbell. System memory is mapped in
+4 KiB pages; VRAM in 64 KiB pages where it is aligned to them.
+
+The driver says each step it completes (`STAGE <name> ok`) and, where
+one fails, the last stage, the last register it touched and the last
+call it made to GSP-RM, from what its register layer and its object
+layer keep (`nvidia_io.Last`); `--trace` and `--trace-regs` say every
+call and every register access. `--check` reads the chip, the files
+and the card's secure boot's state and writes nothing; `--pattern`
+shows a picture of the driver's own on every monitor through the same
+requests the kernel's DRM card sends
+([using](using.md#an-nvidia-card)).
+
+The card's display (`nvidia_disp.zig`, `nvidia_evo.zig`,
+`nvidia_dp.zig`, `nvidia_present.zig`) is offered through the kernel's
+DRM card as virtio-gpu's is: the driver attaches a display to its node
+and serves the display ring's 2D requests. Over GSP-RM it makes the
+display's objects (instance memory, the common display object, the
+GB202 display and its channels: the core channel, and for each head a
+window channel and its immediate channel, each with a 4 KiB push buffer
+in VRAM; the display's internal controls go to GSP-RM's own subdevice,
+as nouveau's do), finds the outputs, reads their EDIDs, takes a SOR for an
+output, and writes the channels' methods itself: a mode set is one core
+update interlocked with the window's, a flip one window update, shown
+at the head's next vblank, when the window's notifier is written. Each
+window is given an identity input look-up table and each head an
+identity output one, as nouveau gives them where a program sets none.
+On a
+DisplayPort output the driver reads the sink's DPCD and EDID over AUX
+(no transaction of an address alone, which these cards do not take),
+GSP-RM trains the link at the lanes and rate the driver picks, and the
+SOR's single stream is set up with the watermark the driver works out.
+A resource of the kernel's gets a linear surface in VRAM that the copy
+engine copies its pictures into, or is scanned out of the kernel's
+pages where no copy engine runs; a flush ends once its flips are shown
+([decisions](decisions.md#the-gb20xs-display-through-the-kernels-drm-card)).
 A card that holds the firmware's framebuffer is the console's and is
 not handed out, so it is driven where another GPU holds the screen (or
 in QEMU, given the card by VFIO).
+
+Over GSP-RM the driver allocates, controls and frees GSP-RM's objects
+(clients, devices, subdevices, events, address spaces) through one
+layer (`nvidia_rm.zig`): each call a message on the command ring, larger
+ones in continuation records, the reply waited for with GSP-RM's own
+messages handed to their handlers meanwhile, and every object it holds
+kept so that freeing a parent drops its children and the driver's end
+frees them all. Its memory (`nvidia_mem.zig`) is VRAM below what the
+boot reserved, from GSP-RM's usable regions, handed out by a first-fit
+allocator; the page tables are the driver's own, in the format
+Hopper and Blackwell's MMU reads (`nvidia_mmu.zig`: five levels, 4 KiB,
+64 KiB, 2 MiB and 512 MiB pages), kept in VRAM and written through BAR
+0's window onto it, each change followed by a TLB invalidation the
+driver waits for. BAR 1, how the CPU and programs reach VRAM, has
+GSP-RM's root with the driver's tables under it; a window of it is what
+the kernel's served node hands a program as a buffer of the BAR
+(`DRM_BUFFER_BAR`). A GPU address space is GSP-RM's
+`FERMI_VASPACE_A`, allocated as externally owned and given the
+driver's root, so binding a buffer needs no call to GSP-RM
+([decisions](decisions.md#the-nvidia-gb20x-gsp-rm-through-the-fsp-a-list-of-the-writes-it-may-make-its-firmware-fetched)).
+The window's writes are on the I/O layer's list only inside the VRAM
+the driver was given (its heap, BAR 1's tables), never GSP-RM's own
+memory. The host tests' model has VRAM, the window and the
+invalidation, and reads the tables as the MMU would
+(`tests/host/nvidia_vram_model.zig`), with GSP-RM's objects in
+`nvidia_rm_model.zig`, the engines that run the channels in
+`nvidia_chan_model.zig` and the display in `nvidia_disp_model.zig`;
+joined, they run the whole driver, its VRAM one memory file that BAR
+1's aperture maps where the driver's tables say.
 
 The IOMMU also maps pages for one request at a time, for a device
 whose driver is a process to reach the kernel's own pages without a
@@ -962,7 +1062,24 @@ device by whoever starts its driver
 (`src/drivers/virtio_gpu.zig`, `/usr/lib/myos/drivers/virtio_gpu`,
 behind the IOMMU: QEMU's `iommu_platform=on`) and made the card at
 the driver's first attach, with what the driver says the display is
-(outputs, features, capability sets). What the card needs to stay
+(outputs, features, capability sets). A display device whose driver is
+run by hand (the NVIDIA card's, below) has no such card made for it
+ahead: its node's first display attach makes it, for a device of PCI's
+display class only, whose DMA reaches the display's bus addresses (38
+bits, said in the attach). The driver the kernel starts takes the
+firmware's card under whatever has it open, as Linux's driver takes
+`simpledrm`'s. For a driver run by hand the switch happens only while
+no program holds the firmware's card open: an attach that comes while
+one does is refused with `EBUSY`, and no program can open the card
+while the switch runs. When such a driver is gone and no program holds
+its card (no open file, no buffer that is a resource of the device),
+DRM's card is the firmware's again and the next driver may say another
+display; a card a program still holds stays the display's, without a
+driver, until it is closed. The display's command
+pool and its window of bus addresses lie in the 8 GiB below the
+driver's own DMA memory (`pcidev_uapi.GPU_BUS_BASE`), so a driver that
+serves a display and a render node from one device has the bus
+addresses of each apart. What the card needs to stay
 right is the kernel's: the resource numbers, the pages of each
 resource mapped as one run of bus addresses, command streams copied
 into a pool of 2 MiB of the kernel's own (mapped once in each

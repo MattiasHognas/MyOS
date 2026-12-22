@@ -115,4 +115,12 @@ test {
     std.testing.refAllDecls(@import("rtw89_join_test.zig"));
     std.testing.refAllDecls(@import("rtw89_radio_test.zig"));
     std.testing.refAllDecls(@import("nvidia_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_rm_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_wire_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_mem_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_chan_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_drm_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_disp_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_copy_test.zig"));
+    std.testing.refAllDecls(@import("nvidia_card_test.zig"));
 }
