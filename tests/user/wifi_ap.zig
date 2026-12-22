@@ -55,6 +55,10 @@ pub const ETH_P_LOCAL: u16 = 0x88B5;
 
 pub const Mode = enum { wpa2, wpa3 };
 
+/// The beacon interval (in TU) and DTIM period its beacons tell.
+pub const BEACON_INTERVAL = 100;
+pub const DTIM_PERIOD = 2;
+
 pub const Options = struct {
     /// Every SAE commit first answered with an anti-clogging token.
     clogging: bool = false,
@@ -227,7 +231,7 @@ pub fn run(sock: u64, stop: u64, ready: u64, mode: Mode, ssid: []const u8, passp
         if (ap.end_by) |end| if (!ap.query_out or now >= end) endUnderBip();
         if (now >= next_beacon) {
             beacon_seq +%= 1;
-            const f = frame.buildBeacon(&buf, frame.Mgmt.beacon, frame.broadcast, BSSID, beacon_seq, now, 100, CAPABILITY, ap.ies[0..ap.ies_len]) catch unreachable;
+            const f = frame.buildBeacon(&buf, frame.Mgmt.beacon, frame.broadcast, BSSID, beacon_seq, now, BEACON_INTERVAL, CAPABILITY, ap.ies[0..ap.ies_len]) catch unreachable;
             send(f);
             ap.counters.beacons += 1;
             next_beacon = now + 102_400;
@@ -293,6 +297,9 @@ fn buildElements() void {
     ie.put(&e, ie.Id.ssid, ap.ssid[0..ap.ssid_len]) catch unreachable;
     ie.put(&e, ie.Id.supported_rates, &.{ 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 }) catch unreachable;
     ie.put(&e, ie.Id.ds_params, &.{channelOf(ap.freq)}) catch unreachable;
+    // (The traffic map: every `DTIM_PERIOD`th beacon a DTIM, nothing
+    // buffered for anyone.)
+    ie.put(&e, ie.Id.tim, &.{ 0, DTIM_PERIOD, 0, 0 }) catch unreachable;
     ie.put(&e, ie.Id.ext_rates, &.{ 0x30, 0x48, 0x60, 0x6c }) catch unreachable;
     e.put(ap.rsn[0..ap.rsn_len]) catch unreachable;
     ap.ies_len = e.written().len;
@@ -399,7 +406,7 @@ fn mgmt(h: *const frame.Header, f: []const u8) void {
         const ssid = ie.find(body, ie.Id.ssid) orelse return;
         if (ssid.data.len != 0 and !std.mem.eql(u8, ssid.data, ap.ssid[0..ap.ssid_len])) return;
         ap.counters.probes += 1;
-        const r = frame.buildBeacon(&ap.buf, frame.Mgmt.probe_resp, h.addr2, BSSID, ap.nextSeq(), nowUs(), 100, CAPABILITY, ap.ies[0..ap.ies_len]) catch return;
+        const r = frame.buildBeacon(&ap.buf, frame.Mgmt.probe_resp, h.addr2, BSSID, ap.nextSeq(), nowUs(), BEACON_INTERVAL, CAPABILITY, ap.ies[0..ap.ies_len]) catch return;
         ap.counters.probe_responses += 1;
         return send(r);
     }
@@ -605,6 +612,7 @@ fn assocFrame(sta: Addr, req: frame.AssocReq) void {
     var rates: [32]u8 = undefined;
     var w: frame.Writer = .{ .buf = &rates };
     ie.put(&w, ie.Id.supported_rates, &.{ 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 }) catch unreachable;
+    ie.put(&w, ie.Id.ext_rates, &.{ 0x30, 0x48, 0x60, 0x6c }) catch unreachable;
     const r = frame.buildAssocResp(&ap.buf, sta, BSSID, ap.nextSeq(), CAPABILITY, 0, 1, w.written()) catch return;
     send(r);
     ap.stage = .associated;

@@ -782,10 +782,10 @@ test "rtw89: which scan layouts a firmware takes, and their bytes" {
     try std.testing.expectEqual(@as(u32, 45 | 6 << 24 | 6 << 16), std.mem.readInt(u32, l0[4..8], .little));
 
     var cmd: [48]u8 = undefined;
-    try std.testing.expectEqual(@as(usize, 40), scan.scanCmd(&cmd, true, .{ 1, 2 }, .{ .chinfo_v1 = true, .scan_ver = 1 }).?.len);
+    try std.testing.expectEqual(@as(usize, 40), scan.scanCmd(&cmd, true, .{ 1, 2 }, .{ .chinfo_v1 = true, .scan_ver = 1 }, scan.MLO_1_PLUS_1_1RF, .{}, null).?.len);
     try std.testing.expectEqual(@as(u32, 10 | 1 << 8 | 5 << 16), std.mem.readInt(u32, cmd[36..40], .little));
     try std.testing.expectEqual(@as(u32, 1 << 24), std.mem.readInt(u32, cmd[12..16], .little));
-    try std.testing.expectEqual(@as(usize, 36), scan.scanCmd(&cmd, false, .{ 1, 2 }, .{ .chinfo_v1 = false, .scan_ver = 0 }).?.len);
+    try std.testing.expectEqual(@as(usize, 36), scan.scanCmd(&cmd, false, .{ 1, 2 }, .{ .chinfo_v1 = false, .scan_ver = 0 }, scan.MLO_1_PLUS_1_1RF, .{}, null).?.len);
     try std.testing.expectEqual(@as(u32, 0xC0), std.mem.readInt(u32, cmd[0..4], .little));
 
     var pr: [64]u8 = undefined;

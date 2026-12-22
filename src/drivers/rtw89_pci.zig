@@ -416,18 +416,97 @@ fn ltrBad(v: u32) bool {
     return v == 0xFFFF_FFFF or v == 0xEAEA_EAEA;
 }
 
+/// The host's DMA and its AXI master on or off (`rtw89_pci_ctrl_dma_all`).
+pub fn ctrlDmaAll(io: anytype, on: bool) void {
+    if (on) io.clr32(regs.HAXI_INIT_CFG1, regs.STOP_AXI_MST) else io.set32(regs.HAXI_INIT_CFG1, regs.STOP_AXI_MST);
+    if (on) io.set32(regs.HAXI_INIT_CFG1, regs.TXDMA_EN | regs.RXDMA_EN) else io.clr32(regs.HAXI_INIT_CFG1, regs.TXDMA_EN | regs.RXDMA_EN);
+}
+
+/// The AXI master busy (`B_BE_HAXI_MST_BUSY`).
+const HAXI_MST_BUSY = regs.bit(31);
+
+/// `rtw89_pci_poll_io_idle_be`.
+fn pollIoIdle(io: anytype) Error!void {
+    _ = try io.poll32(regs.HAXI_DMA_BUSY1, HAXI_MST_BUSY, 0, 10, 1000);
+}
+
+/// `rtw89_mac_ctrl_hci_dma_trx`.
+fn hciDmaTrx(io: anytype, on: bool) void {
+    if (on) io.set32(regs.HCI_FUNC_EN, regs.HCI_TXDMA_EN | regs.HCI_RXDMA_EN) else io.clr32(regs.HCI_FUNC_EN, regs.HCI_TXDMA_EN | regs.HCI_RXDMA_EN);
+}
+
+/// The first step of the recovery from an error the firmware recovers
+/// from with the driver (`rtw89_pci_lv1rst_stop_dma_be`): the DMA
+/// stopped and waited for; if it stays busy, the MAC's side of it off
+/// and on, and waited for once more.
+pub fn lv1StopDma(io: anytype) Error!void {
+    ctrlDmaAll(io, false);
+    pollIoIdle(io) catch {
+        hciDmaTrx(io, false);
+        hciDmaTrx(io, true);
+        try pollIoIdle(io);
+    };
+}
+
+/// The recovery's second step (`rtw89_pci_lv1rst_start_dma_be`): the
+/// MAC's side of the DMA off and on, every index cleared, the buffer
+/// descriptors' bounds set again, and the DMA on.
+pub fn lv1StartDma(io: anytype) Error!void {
+    hciDmaTrx(io, false);
+    hciDmaTrx(io, true);
+    clearIndices(io);
+    io.set32(regs.HAXI_INIT_CFG1, regs.SET_BDRAM_BOUND);
+    _ = try io.poll32(regs.HAXI_INIT_CFG1, regs.SET_BDRAM_BOUND, 0, 50, 500_000);
+    ctrlDmaAll(io, true);
+}
+
+/// The host interface let go before the power is taken
+/// (`rtw89_pci_ops_deinit`): the latency reporting off (a link that
+/// cannot be read is left), the DMA off, the indices cleared.
+pub fn deinit(io: anytype) void {
+    ltrOff(io);
+    ctrlDmaAll(io, false);
+    clearIndices(io);
+}
+
+/// `rtw89_pci_ltr_set_v2(false)`: as `ltrSet`, the hardware's decision
+/// and every port's off.
+fn ltrOff(io: anytype) void {
+    var ctrl0 = io.r32(m.LTR_CTRL_0);
+    const cfg0 = io.r32(m.LTR_CFG_0);
+    const cfg1 = io.r32(m.LTR_CFG_1);
+    var dec = io.r32(m.LTR_DECISION_CTRL_V1);
+    for ([_]u32{ ctrl0, cfg0, cfg1, dec, io.r32(m.LTR_LATENCY_IDX3_V1), io.r32(m.LTR_LATENCY_IDX1_V1), io.r32(m.LTR_LATENCY_IDX0_V1) }) |x| {
+        if (ltrBad(x)) return;
+    }
+    dec &= ~(m.ENABLE_LTR_CTL_DECISION | m.LTR_HW_DEC_EN_V1 | LTR_EN_PORT_V1_MASK);
+    ctrl0 &= ~m.LTR_HW_EN;
+    ltrWrite(io, ctrl0, cfg0, cfg1, dec);
+}
+
+/// `B_BE_LTR_EN_PORT_V1_MASK`.
+const LTR_EN_PORT_V1_MASK = regs.genmask(6, 4);
+
 /// `rtw89_pci_ltr_set_v2(true)`: the latency the card reports to the
 /// link, by the hardware, 500 us apart, idle after 3.2 ms.
 fn ltrSet(io: anytype) Error!void {
     var ctrl0 = io.r32(m.LTR_CTRL_0);
-    var cfg0 = io.r32(m.LTR_CFG_0);
-    var cfg1 = io.r32(m.LTR_CFG_1);
+    const cfg0 = io.r32(m.LTR_CFG_0);
+    const cfg1 = io.r32(m.LTR_CFG_1);
     var dec = io.r32(m.LTR_DECISION_CTRL_V1);
     for ([_]u32{ ctrl0, cfg0, cfg1, dec, io.r32(m.LTR_LATENCY_IDX3_V1), io.r32(m.LTR_LATENCY_IDX1_V1), io.r32(m.LTR_LATENCY_IDX0_V1) }) |x| {
         if (ltrBad(x)) return error.LinkUnreadable;
     }
     dec |= m.ENABLE_LTR_CTL_DECISION | m.LTR_HW_DEC_EN_V1;
     ctrl0 |= m.LTR_HW_EN;
+    ltrWrite(io, ctrl0, cfg0, cfg1, dec);
+}
+
+/// What `rtw89_pci_ltr_set_v2` writes either way.
+fn ltrWrite(io: anytype, ctrl0: u32, cfg0_in: u32, cfg1_in: u32, dec_in: u32) void {
+    var cfg0 = cfg0_in;
+    var cfg1 = cfg1_in;
+    var dec = dec_in;
     dec = replace(dec, m.LTR_SPACE_IDX_MASK, LTR_SPC_500US);
     cfg0 = replace(cfg0, m.LTR_IDLE_TIMER_IDX_MASK, LTR_IDLE_TIMER_3_2MS);
     cfg1 = replace(cfg1, m.LTR_CMAC0_RX_USE_PG_TH_MASK, 0xC0);

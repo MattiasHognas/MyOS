@@ -19,7 +19,16 @@
 //! it was deauthenticated. Last, what the AP saw is checked. With
 //! `radio`, `wlan0` is a radio whose driver is a process (`wifi_radio.zig`,
 //! which has the AP), the join is WPA2's without IP over `wlan0`, and the
-//! AP is not looked at.
+//! AP is not looked at; the station tells how its frames went and the
+//! mean signal, as the radio reports them. With `radio3` the same with
+//! WPA3 (the radio started with `wpa3`). With `lost <pid>`, joined with
+//! WPA2 on such a radio, the radio's driver `pid` is told to take the
+//! air away (SIGUSR1): the access point is silent, the station probes it
+//! and, unanswered, leaves by itself, told as a disconnection of its own
+//! for inactivity; the air is given back at the end. With `failed <pid>`,
+//! joined the same way, the driver is told to say its card did not take
+//! the network (SIGUSR2): the station leaves, told as a disconnection
+//! of its own.
 //!
 //! WPA3 goes further, against an AP that offers SAE's group 19 alone and
 //! asks for an anti-clogging token: a commit in group 20 turned down;
@@ -140,6 +149,8 @@ const STA_FLAG_AUTHORIZED = 1;
 const STA_FLAG_MFP = 4;
 const STA_INFO_RX_PACKETS = 9;
 const STA_INFO_TX_PACKETS = 10;
+const STA_INFO_TX_FAILED = 12;
+const STA_INFO_SIGNAL_AVG = 13;
 const STA_INFO_STA_FLAGS = 17;
 const CIPHER_CCMP = 0x000FAC04;
 const CIPHER_BIP_CMAC_128 = 0x000FAC06;
@@ -176,7 +187,12 @@ fn expect(ok: bool, check: u64) void {
 /// (`kernelIp`) instead of this program's.
 /// `radio`: WPA2 on a radio whose driver is a process (`wifi_radio.zig`,
 /// which has the AP): nothing of the AP's is looked at here.
-const Mode = enum { wpa2, wpa3, wrong, kernel, radio };
+/// `radio3`: WPA3 on such a radio. `lost`: WPA2 on such a radio, then
+/// the access point out of reach.
+const Mode = enum { wpa2, wpa3, wrong, kernel, radio, radio3, lost, failed };
+
+/// The process that drives the radio (`lost`).
+var radio_pid: u64 = 0;
 
 // Netlink.
 
@@ -387,11 +403,16 @@ fn rand(buf: []u8) void {
 
 pub fn main() noreturn {
     const args = lib.argv();
-    expect(args.len == 2, 1);
+    expect(args.len == 2 or args.len == 3, 1);
     const arg = std.mem.span(args[1]);
     const mode: Mode = std.meta.stringToEnum(Mode, arg) orelse .wpa2;
+    if (mode == .lost or mode == .failed) {
+        expect(args.len == 3, 1);
+        radio_pid = std.fmt.parseInt(u64, std.mem.span(args[2]), 10) catch 0;
+        expect(radio_pid != 0, 1);
+    }
     // The AP is the radio driver's own: this program only joins it.
-    if (mode == .radio) {
+    if (mode == .radio or mode == .radio3 or mode == .lost or mode == .failed) {
         run(mode);
         _ = lib.syscall(Sys.exit_group, 0, 0, 0);
         unreachable;
@@ -462,7 +483,7 @@ pub fn main() noreturn {
             // (Brought down, the station leaves with a deauthentication.)
             expect(c.deauths_rx == 1 and c.rx_dropped == 0, 167);
         },
-        .radio => unreachable,
+        .radio, .radio3, .lost, .failed => unreachable,
     }
     _ = lib.syscall(Sys.exit_group, 0, 0, 0);
     unreachable;
@@ -608,7 +629,8 @@ fn run(mode: Mode) void {
         break :blk bss_ies[at..][0 .. e.data.len + 2];
     };
     const ap_rsn = ie.parseRsnElement(ap_rsn_elem) catch return expect(false, 28);
-    const wpa3 = mode == .wpa3;
+    const wpa3 = mode == .wpa3 or mode == .radio3;
+    const over_radio = mode == .radio or mode == .radio3 or mode == .lost or mode == .failed;
     const akm: ie.Suite = if (wpa3) ie.Akm.sae else ie.Akm.psk;
     expect(ap_rsn.hasAkm(akm), 29);
     expect((ap_rsn.capabilities & ie.RSN_CAP_MFPR != 0) == wpa3, 30);
@@ -850,7 +872,7 @@ fn run(mode: Mode) void {
     }
 
     // (IP beside eth0 is not what a radio of a process changes.)
-    if (mode != .radio) ipOverWlan(pk, ifindex, own_addr, udp);
+    if (!over_radio) ipOverWlan(pk, ifindex, own_addr, udp);
 
     // The station as GET_STATION tells it.
     a = .{};
@@ -866,10 +888,19 @@ fn run(mode: Mode) void {
         const set = std.mem.readInt(u32, fl[4..8], .little);
         expect(set & (1 << STA_FLAG_AUTHORIZED) != 0, 127);
         expect((set & (1 << STA_FLAG_MFP) != 0) == wpa3, 128);
+        if (over_radio) {
+            // How the frames went as the radio told it (none given up),
+            // and the mean of the signal it reports (-40 dBm).
+            expect(u32Of(find(info, STA_INFO_TX_FAILED) orelse return expect(false, 150)) == 0, 151);
+            const avg = find(info, STA_INFO_SIGNAL_AVG) orelse return expect(false, 152);
+            expect(@as(i8, @bitCast(avg[0])) == -40, 153);
+        }
         expect(ackOf(seq) == 0, 129);
     }
 
-    if (wpa3) return protectedFrames(ifindex, bssid, own_addr, udp);
+    if (mode == .wpa3) return protectedFrames(ifindex, bssid, own_addr, udp);
+    if (mode == .lost) return lostAp(ifindex, bssid, udp, &ev_buf);
+    if (mode == .failed) return failedRadio(ifindex, bssid, udp, &ev_buf);
 
     // Leaving: the deauthentication sent, told.
     a = .{};
@@ -884,6 +915,55 @@ fn run(mode: Mode) void {
     expect(ifreq(udp, SIOCGIFFLAGS, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) & IFF_RUNNING == 0, 133);
     // Not connected now: ENOTCONN.
     expect(ackOf(ask(family, 0, CMD_DISCONNECT, a.bytes())) == 107, 134);
+}
+
+/// `lost`: the access point out of reach. The station hears nothing of
+/// it for seven beacon intervals, probes it five times half a second
+/// apart, and leaves: a disconnection of its own, for inactivity.
+fn lostAp(ifindex: u32, bssid: [6]u8, udp: u64, ev_buf: *[4096]u8) void {
+    expect(lib.syscall(Sys.kill, radio_pid, 10, 0) == 0, 154);
+    var ts: abi.TimeSpec = undefined;
+    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&ts), 0);
+    const from = @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+    {
+        const e = event(&.{CMD_DISCONNECT}, ev_buf) orelse return expect(false, 155);
+        expect(find(e.attrs, ATTR_DISCONNECTED_BY_AP) == null, 156);
+        expect(std.mem.readInt(u16, (find(e.attrs, ATTR_REASON_CODE) orelse return expect(false, 157))[0..2], .little) == 4, 158);
+    }
+    _ = lib.syscall(Sys.clock_gettime, 1, @intFromPtr(&ts), 0);
+    const took = @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000 - from;
+    lib.print("wifi_join: the access point silent: left after {d} ms\n", .{took});
+    // Not before the probes were given their time (7 beacons of
+    // 102.4 ms, then 5 probes of 500 ms), not much after.
+    expect(took >= 3000 and took < 9000, 159);
+    var r = named("wlan0");
+    expect(ifreq(udp, SIOCGIFFLAGS, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) & IFF_RUNNING == 0, 65);
+    // No station any more.
+    var a: Attrs = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    a.put(ATTR_MAC, &bssid);
+    expect(ackOf(ask(family, 0, CMD_GET_STATION, a.bytes())) != 0, 66);
+    // The air back, for whoever joins next.
+    expect(lib.syscall(Sys.kill, radio_pid, 10, 0) == 0, 67);
+}
+
+/// `failed`: the radio's driver says its card did not take the network
+/// (SIGUSR2 makes the fake one say so). The station leaves as if asked
+/// to: a disconnection of its own, the reason leaving's, no station
+/// any more.
+fn failedRadio(ifindex: u32, bssid: [6]u8, udp: u64, ev_buf: *[4096]u8) void {
+    expect(lib.syscall(Sys.kill, radio_pid, 12, 0) == 0, 190);
+    {
+        const e = event(&.{CMD_DISCONNECT}, ev_buf) orelse return expect(false, 191);
+        expect(find(e.attrs, ATTR_DISCONNECTED_BY_AP) == null, 192);
+        expect(std.mem.readInt(u16, (find(e.attrs, ATTR_REASON_CODE) orelse return expect(false, 193))[0..2], .little) == 3, 194);
+    }
+    var r = named("wlan0");
+    expect(ifreq(udp, SIOCGIFFLAGS, &r) == 0 and std.mem.readInt(u16, r[16..18], .little) & IFF_RUNNING == 0, 195);
+    var a: Attrs = .{};
+    a.u32_(ATTR_IFINDEX, ifindex);
+    a.put(ATTR_MAC, &bssid);
+    expect(ackOf(ask(family, 0, CMD_GET_STATION, a.bytes())) != 0, 196);
 }
 
 /// One SAE authentication frame (`transaction`, `status`, `fields`)

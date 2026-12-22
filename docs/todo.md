@@ -2814,7 +2814,7 @@ Next free id: PROG-66
 
 ## Hardware and platform
 
-Next free id: HW-30
+Next free id: HW-33
 
 *Planned* (the first boot on a real machine)
 
@@ -2834,100 +2834,90 @@ Next free id: HW-30
   - *Needs* HW-1 (for the network there; the boot itself does not).
     *Done when*: the machine reaches the shell from the ISO, the suite's
     cases that can run there have run, and every failure is a task.
-- [ ] **HW-3 The RTL8922AE, the test machine's Wi-Fi**, as a driver
-  process (Linux's `rtw89`; soft-MAC: the 802.11 layer is MyOS's
-  station layer in the kernel): through its device node and VT-d as the e1000e, its firmware
-  (from upstream `linux-firmware`, pinned by hash and shipped by MyOS's
-  own build, later as a package of MyOS's own: PROG-62, never from
-  Debian's packages) loaded by the process; the PCIe
-  rings, the firmware's download, the MAC's power-on, its H2C/C2H
-  commands, scanning by the firmware, the security CAM, channel
-  switches, RF calibration through the firmware, Wi-Fi alone (no
-  Bluetooth coexistence). Tried with the card given to QEMU (VFIO; the
-  wired port keeps the machine on the network), with me at it;
-  [research](research.md#wi-fi) has what the card's firmware does and
-  how large a driver is.
-  The driver never writes the card's efuse or any other memory that
-  outlives a reset (it only reads the efuse, as Linux's `rtw89` does):
-  a write there is for ever.
-  - *Written, against a model of the card* (`drivers/rtw89_*.zig`,
-    `tests/host/rtw89_*test.zig`): the firmware pinned and shipped
-    (`scripts/fetch-firmware.sh`), the register layer with its efuse
-    guard, the chip's version, power on and off, the efuse's reads (its
-    chip version, thermal calibration, secure-boot key choice, RF block,
-    MAC address), the firmware file's parsing (its key pool, the BB
-    MCU's element), the DMAC and PCIe set-up, the rings and the H2C
-    channel, both firmwares' download up to the firmware's start, the
-    MAC's own init after it (`sys_init`, `trx_init`) with the second
-    band as Linux enables it on a BE chip (DBCC: the quotas changed,
-    the second CMAC and BB, the firmware told) and the PCIe side's, the
-    RX queue and the firmware's C2H messages, scanning by the firmware
-    (for its version's layouts), the station on the firmware (its MAC
-    ID, role, join information and address CAM entry, for its version's
-    layouts), the security CAM (keys set and taken off), the card's
-    interrupt (MSI; the program waits for it, no polling), the
-    station's port and its default CMAC and DMAC tables, frames sent
-    (the WD pages on the access categories' and management channels,
-    their release reports giving them back, their statuses counted) and
-    received (protected frames handed on as they are: the card holds no
-    keys), the station's join followed as the kernel's station layer
-    tells it (`WIFI_TX_LINK`: the channel set and calibrated and the
-    BSSID to the address CAM before the first frame, then the join
-    information, the CAM with the AID and the port linked; leaving
-    undoes it), the firmware's halt and watchdog (an L0 error counted;
-    any other powers the card off and ends the program, so the kernel
-    takes the station away), and the kernel's side of a radio driven
-    by a process (`kernel/pcradio.zig`, tried in QEMU with a fake radio
-    process). The security CAM's key commands are written but not
-    used: the kernel's station layer keeps the keys and encrypts in
-    software (HW-28 is the card doing it). The program is run by hand,
-    not by the kernel.
-  - *Written, the radio side* (`drivers/rtw89_radio.zig`, `_phy`,
-    `_chan`, `_txpwr`, `_rfk`, `_ppdu`; `tests/host/rtw89_radio_test.zig`
-    with the model's RF and calibration side in
-    `rtw89_radio_model.zig`): the BB, BB gain, RF and NCTL tables of
-    the firmware file applied for the board and cut, on both basebands
-    as the second band is on, a channel set on 2.4, 5 and 6 GHz at 20
-    to 160 MHz (the MAC's, the baseband's and the RF's part, the
-    receive gains, the transmit power by rate and its limits for the
-    efuse's country), the calibrations the firmware runs with Linux's
-    waits (at start, and for a channel when a network is joined on it,
-    in its version's layouts), and the signal from the PPDU status and
-    from a frame's descriptor.
-  - *Still to write*: at an association, the CMAC table of the
-    association (`rtw89_fw_h2c_assoc_cmac_tbl_g7`) and the firmware's
-    rate adaptation (`rtw89_phy_ra_assoc`), which need the AP's rates
-    and capabilities handed to the radio (data goes at the default
-    table's rate until then); a frame's TX status handed to the kernel
-    (counted in the driver's counters only); the beacon interval and
-    DTIM period of the BSS in the port (Linux's defaults now); an L1
-    error recovered as Linux does with the firmware (TX and RX paused,
-    the rings reset) instead of ending the program.
-  - *Still to write, the radio side*: both RF paths given to band 0
-    once the station's one link takes its channel (Linux's
-    `rtw89_entity_recalc_mlo_dbcc_mode` moves from 1+1 to 2+0 through
-    `rtw8922a_ctrl_mlo`; the driver stays at 1+1, path A alone); a channel wider than 20 MHz from
-    the station layer (the radio's request carries one frequency); the
-    home channel set again after a scan by the firmware, and a channel
-    asked for during one; the chip's own thermal and PA bias trims
-    (`rtw8922a_power_trim`); the mechanisms that follow the air (gain
-    by signal, frequency offset, energy detection, the environment
-    monitor, antenna diversity, the thermal tracking of the power
-    detector); a frame's signal from its PPDU status where its
-    descriptor has none (frames held until the status comes); the
-    station's mean signal handed to the station layer for nl80211, and
-    the station layer's country to the radio (`setCountry`); the
-    antenna gain, SAR and 6 GHz power-type limits and 320 MHz; the
-    calibrations' log messages; Bluetooth coexistence.
-  - *Waits for the card*: every register's behaviour, which so far
-    only a model of it has answered; the secure-boot key the card's
-    efuse chooses; the two config-space writes (HW-27); then the kernel
-    starting it on its own (`kernel/driver_programs.zig`).
-  - *Needs* HW-2. *Done when*: the test machine joins a WPA2 and
-    a WPA3 network with `wpa_supplicant` unmodified and `apt` works over
-    it; in CI its code is built and its host tests (the registers'
-    order against a model of the card) pass, and a host test shows the
-    driver has no path that writes the efuse.
+- [ ] **HW-3 The RTL8922AE, the test machine's Wi-Fi, on the card**:
+  the driver process (`drivers/rtw89_*.zig`, Linux's `rtw89` the
+  reference) and the kernel's side of it are written and pass against
+  a model of the card and a fake radio in QEMU
+  ([architecture](architecture.md#subsystems),
+  [testing](testing.md)); what is left is what only the card can show.
+  Done with the card given to QEMU (VFIO; the wired port keeps the
+  machine on the network), with me at it, by the steps in
+  [using](using.md#the-rtl8922ae-wi-fi-card): the driver's log says the
+  stage it is in (`rtw89: stage <name>`), and with `trace` every
+  command and message. The driver never writes the card's efuse or any
+  other memory that outlives a reset: the first thing looked at after
+  each run is its line `register writes refused by the efuse guard`,
+  which must say 0. Each step that fails is fixed against Linux's
+  `rtw89` for the pinned firmware before the next.
+  1. Power on: `stage chip` to `stage power_cycle` pass; the chip is
+     reported as the 8922A with its cut, the efuse's MAC address is the
+     card's own (as Linux shows it), the secure-boot key the efuse
+     chooses is one the firmware file has.
+  2. Firmware: `stage fwdl_wcpu`, `fwdl_bbmcu` and `fw_ready` pass; the
+     version logged is the pinned file's.
+  3. MAC, PCIe and radio init: `stage mac_init`, `pci_post` and
+     `radio_init` pass; every calibration ends well (the log counts
+     those that did not), none times out.
+  4. `stage station` and `running`: `wlan0` is there (`radio attached`),
+     the firmware answered the paths' command (the line says how many
+     of them; none answered is this firmware not knowing it, then it is
+     left out).
+  5. A scan (`iw dev wlan0 scan` under Debian, or `wpa_supplicant`'s
+     own) finds the networks of 2.4 and 5 GHz that Linux finds there,
+     with signals within a few dB of Linux's (`link: first frame heard`).
+  6. A WPA2-PSK join with `wpa_supplicant` unmodified: `link:
+     associated` with the access point's rates, an address by DHCP on
+     `wlan0`, `ping` and `apt update` over it; `link: first frame sent
+     and acknowledged` (the release reports' format is the card's).
+  7. A WPA3-SAE join with management frame protection, the same.
+  8. The link kept for ten minutes with traffic: the beacon interval
+     and DTIM period told with the association (the scan's beacon) or
+     after the first beacon; no disconnection by
+     the kernel's watch (beacons must reach the station layer: the
+     firmware's beacon filter is not turned on); the rate the firmware
+     picks moves with the signal (`iw dev wlan0 station dump` shows the
+     signal's mean); a scan while associated does not lose the link.
+  9. The access point switched off: the station leaves by itself after
+     3.2 to 3.8 s at a beacon interval of 102.4 ms (reason 4), and
+     joins again when it is back.
+  10. `kill <pid>`: `stopped: the network left, the card powered off`,
+      and a second start brings the card up again without a restart of
+      the machine. `kill -9 <pid>`: `wlan0` is gone, the kernel has the
+      card back, and a start brings it up again.
+  11. The two config-space writes (HW-27) where the card needs them:
+      whether the bring-up passes without (completion timeout, ASPM).
+  12. What the model of the card assumes of the firmware and only the
+      card can say, looked at with `trace` during the steps above:
+      - whether the firmware answers the paths' command (trx-protect),
+        each packet handed to it (packet offload), and a scan whose
+        list has the operating channel's entry (the scan while
+        associated);
+      - whether beacons reach the host while associated with the RX
+        filter the driver leaves at its default;
+      - whether a PPDU's status follows each frame with the same count
+        (the frames kept for it go on after 2 ms without: `link:` says
+        how many went so);
+      - whether an L1 error is told ahead (`0x999` before `0x1000`);
+      - what a release report says of a frame nobody acknowledged
+        (the station's watch counts on it);
+      - how long the association's commands take, against the access
+        point's EAPOL timeout (the first message of the handshake must
+        not wait behind them);
+      - the channel set again on a live link when the paths go from
+        one each to both on one band and back (2+0 and 1+1), and that
+        the second PHY left as the join put it after a leave (Linux
+        tells the paths at a station's add only) does no harm to the
+        next scan and join;
+      - the crystal's steps: whether the access point's frequency
+        offset goes toward zero with them, and what the crystal reads
+        back.
+  13. Then the kernel starts the driver by itself for the card's ID
+      (`kernel/driver_programs.zig`), and `using.md` says Wi-Fi works.
+  - *Needs* HW-2 for the bare machine; with VFIO, a Linux host on it.
+    *Done when*: the test machine joins a WPA2 and a WPA3 network with
+    `wpa_supplicant` unmodified and `apt` works over it, by the steps
+    above; in CI its code is built and its host tests pass, among them
+    the one that shows the driver has no path that writes the efuse.
 - [ ] **HW-27 A driver process writes its device's named config-space
   fields**: the device node gives config space read only, but the
   RTL8922AE's bring-up writes two of its fields in Linux (the PCIe
@@ -2981,6 +2971,38 @@ Next free id: HW-30
 
 *When needed*
 
+- [ ] **HW-30 The RTL8922AE beyond 802.11g's rates**: the station
+  layer joins as an 802.11a/b/g station (54 Mb/s at the most, 20 MHz),
+  and the driver tells the firmware so (rates, channel access without
+  WMM, no block acknowledgement). 802.11n/ac/ax/be: the capabilities
+  in the association, QoS data and WMM's parameters, block
+  acknowledgement sessions both ways (the firmware's BA CAM) and
+  A-MSDU, the rate adaptation's HT to EHT masks, channels wider than
+  20 MHz from the station layer to the radio (the radio side sets
+  them already), 6 GHz in scans.
+  - *Needs* HW-3 on the card. *Done when*: a join to an 802.11ax access
+    point runs at its rates on 80 MHz, in a host test of the station
+    layer and the driver's commands, and measured on the card.
+- [ ] **HW-31 The RTL8922AE's rest of Linux's driver**: transmit path
+  diversity (the firmware's capability message says whether it
+  applies; the CMAC table's path command is not written), the
+  firmware's beacon filter and connection monitor with power save
+  (the kernel watches the connection itself, the card never sleeps),
+  the station layer's country handed to the radio (the efuse's country
+  sets the power limits now), antenna gain, SAR and 6 GHz power types,
+  320 MHz, Bluetooth coexistence (Wi-Fi alone now), the secure-boot
+  check of a firmware the card would refuse.
+  - *Needs* HW-3 on the card. *Done when*: each is a task of its own
+    when the card shows it is needed.
+- [ ] **HW-32 A scan whose end the radio's driver never tells**: the
+  connection's watch is held for the scan's time at the most (150 ms a
+  channel and two seconds), but the scan itself stays under way for
+  the station layer until its end is told: every later scan is
+  `EBUSY` until the driver goes. The scan is ended by the kernel when
+  that time is over (told to `nl80211` as aborted, the driver asked to
+  stop it), as mac80211's drivers end theirs with a timer of their own.
+  - *Done when*: an in-kernel case with a radio that never tells a
+    scan's end shows the scan told as aborted and the next one taken.
 - [ ] **HW-28 The RTL8922AE's ciphers on the card**: the kernel's
   station layer encrypts and decrypts every frame in software (CCMP,
   GCMP, BIP), and the card sends and takes frames as they are. The card

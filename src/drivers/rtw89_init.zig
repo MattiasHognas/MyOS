@@ -594,7 +594,7 @@ const CMAC1_ERR_IMR_EN: u32 = 0xFFFF_FFFF;
 
 /// `err_imr_ctrl_be(true)`: every error interrupt of the DMAC (but its
 /// no-TX one) and of the first CMAC, and of the second with DBCC on.
-fn errImrEnable(io: anytype, band1: bool) void {
+pub fn errImrEnable(io: anytype, band1: bool) void {
     io.w32(m.DMAC_ERR_IMR, m.DMAC_ERR_IMR_EN & ~m.DMAC_NOTX_ERR_INT_EN);
     io.w32(m.CMAC_ERR_IMR, m.CMAC0_ERR_IMR_EN);
     if (band1) io.w32(CMAC_ERR_IMR_C1, CMAC1_ERR_IMR_EN);

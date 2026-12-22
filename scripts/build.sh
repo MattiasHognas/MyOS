@@ -294,8 +294,17 @@ done
 # own) is left alone, and the system runs from the initrd.
 if [[ "$mode" == normal ]]; then
     if [[ ! -f disk.img ]]; then
-        zig-out/bin/mkgpt --size 256M disk.img root:2048:264191 state:264192:522239
-        zig-out/bin/mkfs-myfs --offset 135266304 --length 132120576 --time "$(date +%s)" disk.img
+        # 256 MiB, or MYOS_DISK_GIB whole GiB where the state is to hold
+        # more (a Debian userland): the image's partition stays as it is,
+        # the state has the rest.
+        disk_sectors=524288
+        if [[ -n "${MYOS_DISK_GIB:-}" ]]; then
+            [[ "$MYOS_DISK_GIB" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "MYOS_DISK_GIB=$MYOS_DISK_GIB is no whole number of GiB (1 to 999)" >&2; exit 1; }
+            disk_sectors=$((MYOS_DISK_GIB * 2097152))
+        fi
+        state_last=$((disk_sectors - 2049))
+        zig-out/bin/mkgpt --size "$((disk_sectors / 2048))M" disk.img root:2048:264191 "state:264192:$state_last"
+        zig-out/bin/mkfs-myfs --offset 135266304 --length "$(((state_last - 264191) * 512))" --time "$(date +%s)" disk.img
     fi
     # (Its first partition is "root", at the blocks above: the entry's first
     # and last block, and its name in UTF-16.)

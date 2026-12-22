@@ -839,14 +839,33 @@ commands to the firmware, each waited for as long as Linux waits and
 no longer (`rtw89_rfk.zig`), in the layouts the firmware's version
 takes. The signal of what is heard is read from a frame's descriptor
 and from the PPDU's status (`rtw89_ppdu.zig`).
+The chip's own trims are read from the efuse (`rtw89_trim.zig`), and
+every two seconds the radio is looked after as Linux's track work does
+(`rtw89_dm.zig`: the gain by the signal, the crystal by the frequency
+offset, the energy detection's thresholds, the environment monitor);
+with a BSS's channel taken, both RF paths are the first baseband's.
 It sends frames (`rtw89_tx.zig`: a WD page per frame on the channel of
 its access category or of management, given back by the card's release
-report) and follows the station's join as the kernel tells it
-(`rtw89_join.zig`; the station's port and its tables in
-`rtw89_port.zig`); the keys stay in the kernel, which encrypts and
-decrypts in software, so protected frames go and come as they are. A
-firmware halt it cannot leave to the firmware, or its watchdog,
-powers the card off and ends the program (`rtw89_ser.zig`). Every register access goes
+report, whose status is told to the kernel) and follows the station's
+join as the kernel tells it (`rtw89_join.zig`; the station's port and
+its tables in `rtw89_port.zig`): at an association the firmware is
+told the access point's rates for its rate adaptation, the channel
+access parameters and the frames it sends by itself
+(`rtw89_assoc.zig`); before a network is left the frames handed to the
+card are waited for (200 ms at most, as Linux flushes), and a step of
+the join the firmware did not take is told to the kernel and done
+again whole the next time. A frame heard waits for its PPDU's
+status, which has its signal, 2 ms at most from when it was kept
+(`rtw89_hold.zig`). The keys stay in the
+kernel, which encrypts and decrypts in software, so protected frames
+go and come as they are. An error the firmware recovers from with the
+driver is recovered as Linux does (the DMA stopped, the rings reset,
+the firmware's steps waited for), also when it comes while a command
+waits for its answer; one it cannot, or its watchdog,
+powers the card off and ends the program (`rtw89_ser.zig`). SIGTERM
+ends it in order: the network left, the station taken off the
+firmware, the card powered off. Each stage of the bring-up is a line
+of its log. Every register access goes
 through one layer (`rtw89_io.zig`) over a bus that is the card's mapped BAR or, in the
 host tests, a model of the card (`tests/host/rtw89_model.zig`, its RF
 registers and calibrations in `rtw89_radio_model.zig`), and that
@@ -1381,18 +1400,34 @@ makes both (and, when the host asks with `opt/myos/wifi`, the boot
 into Debian, for its `wpa_supplicant`). The other kind of radio is a
 card whose driver is a process (`pcradio.zig`): the kernel makes its
 device's slot a radio, the process attaches with `WIFI_ATTACH` (its
-address, its bands, whether its firmware scans), and the station,
+address, its bands, whether its firmware scans, and the version of
+the entries it was built for: another than the kernel's is refused
+with `EPROTONOSUPPORT` and told the kernel's), and the station,
 `wlan0` and its wiphy come with it and go when the process lets go
 of the device. Frames to send, the channel to listen on, scans and
-the station's network (its BSSID once it authenticates, its AID once
-associated, told before the frame of that step) go to the process
-through a ring in shared memory, frames heard and a
-scan's end come back through another, each side told only when it
+the station's network (its BSSID once it authenticates; once
+associated its AID, the rates both sides have and the slot time, the
+beacon interval of the scan's entry and the DTIM period of the
+scan's beacon or else of the first beacon after, neither changed by a
+later beacon; a network joined is told before the frame of that step,
+one left after its last frame) go to the process
+through a ring in shared memory, frames heard, how the frames sent
+went (acknowledged or given up), a
+scan's end and that the card did not take the network told (the
+station then leaves it) come back through another, each side told only when it
 emptied the ring before (as a network card's driver's, `pcinet.zig`).
 A radio whose firmware scans is handed the whole scan (its channels,
 each marked passive where the rules forbid sending first, its SSIDs
 and elements) and says when it ended; the station layer visits the
-channels itself otherwise. One station at a time: whichever radio
+channels itself otherwise. The station layer watches the connection
+itself, as mac80211 does for a radio that does not: an access point
+not heard for seven beacon intervals (no beacon, no frame, no
+acknowledgement) is probed, and left after five probes half a second
+apart without an answer, with a deauthentication for inactivity told
+as the station's own (the interval is the access point's between
+10 and 10000 time units, 100 where it says none); a scan holds the
+watch, for no longer than its channels can take (150 ms each and two
+seconds) where its end is never told. One station at a time: whichever radio
 comes first. Read: `src/kernel/wlan.zig`, `src/kernel/net/station.zig`,
 `net/hwsim.zig`, `src/kernel/pcradio.zig`.
 

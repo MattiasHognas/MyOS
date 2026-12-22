@@ -125,6 +125,35 @@ pub const Model = struct {
     next_d3: u32 = 0,
     /// Default CMAC tables taken.
     cctls: u32 = 0,
+    /// Each PHY's paths as the firmware was last told (null: never), and
+    /// whether it answers that command (a firmware that does not know it
+    /// says nothing).
+    trx_protect: [2]?bool = .{ null, null },
+    trx_protect_answers: bool = true,
+    /// The contention parameters per access category (the firmware's
+    /// numbering) as last given, and how many were.
+    edca: [4]?u32 = @splat(null),
+    edcas: u32 = 0,
+    /// The packets the firmware sends by itself for a MAC ID (PS-Poll,
+    /// null, QoS null), as last told.
+    general: ?[3]u8 = null,
+    /// The operating channel of the last scan started (null: none).
+    scan_opch: ?[5]u32 = null,
+    scan_w0: u32 = 0,
+    /// A recovery with the driver: the steps the firmware has taken, and
+    /// the step it stops answering at (0: none).
+    l1_steps: u8 = 0,
+    l1_stuck_at: u8 = 0,
+    /// The error is told ahead (`ERR_L1_PREERR_DMAC`): the firmware then
+    /// reads the driver's steps without their trigger.
+    l1_ahead: bool = false,
+    /// The DMA busy for ever (a recovery's stop cannot end).
+    dma_busy: bool = false,
+    /// A frame heard again each time the host gives RX buffers back (the
+    /// RX queue never stays empty).
+    flood: ?[]const u8 = null,
+    /// The crystal's serial interface answers no read.
+    xtal_read_stuck: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) !*Model {
         const m = try gpa.create(Model);
@@ -199,6 +228,7 @@ pub const Model = struct {
             regs.EFUSE_MAC_ADDR_PCIE => @as(u32, m.mac_addr[0]) | @as(u32, m.mac_addr[1]) << 8 | @as(u32, m.mac_addr[2]) << 16 | @as(u32, m.mac_addr[3]) << 24,
             regs.EFUSE_MAC_ADDR_PCIE + 4 => (m.get(off) & 0xFFFF_0000) | @as(u32, m.mac_addr[4]) | @as(u32, m.mac_addr[5]) << 8,
             PTCL_TX_CTN_SEL => (m.get(off) & ~@as(u32, 0x80)) | @as(u32, if (m.ptcl_busy) 0x80 else 0),
+            regs.HAXI_DMA_BUSY1 => if (m.dma_busy) 0xFFFF_FFFF else m.get(off),
             intr.PCIE_HISR => m.indicators(),
             else => m.get(off),
         };
@@ -355,7 +385,8 @@ pub const Model = struct {
                 const addr: u8 = @intCast(regs.get(regs.XTAL_SI_ADDR_MASK, new));
                 var v = new & ~regs.XTAL_SI_CMD_POLL;
                 if (regs.get(regs.XTAL_SI_MODE_MASK, new) == regs.XTAL_SI_NORMAL_READ) {
-                    v = (v & ~regs.XTAL_SI_DATA_MASK) | regs.field(regs.XTAL_SI_DATA_MASK, m.xtal[addr]);
+                    if (m.xtal_read_stuck) v = new & ~regs.XTAL_SI_DATA_MASK;
+                    if (!m.xtal_read_stuck) v = (v & ~regs.XTAL_SI_DATA_MASK) | regs.field(regs.XTAL_SI_DATA_MASK, m.xtal[addr]);
                 } else {
                     const mask: u8 = @intCast(regs.get(regs.XTAL_SI_BITMASK_MASK, new));
                     const data: u8 = @intCast(regs.get(regs.XTAL_SI_DATA_MASK, new));
@@ -376,8 +407,15 @@ pub const Model = struct {
                 m.raw(regs.PLE_INI_STATUS, rdy);
             },
             regs.HAXI_INIT_CFG1 => m.raw(base, new & ~regs.SET_BDRAM_BOUND),
-            regs.TXBD_RWPTR_CLR1 => for (m.tx_rp[0..rtw.pci.CH_H2C]) |*p| {
-                p.* = 0;
+            regs.TXBD_RWPTR_CLR1 => {
+                for (m.tx_rp[0..rtw.pci.CH_H2C], 0..) |*p, ch| {
+                    if (new >> @intCast(ch) & 1 != 0) p.* = 0;
+                }
+                // (The firmware commands' channel with the others.)
+                if (new >> rtw.pci.CH_H2C & 1 != 0) {
+                    m.h2c_rp = 0;
+                    m.raw(regs.txbdIdx(rtw.pci.CH_H2C), 0);
+                }
             },
             regs.RXBD_RWPTR_CLR1 => {
                 m.rx_hw = 0;
@@ -397,6 +435,12 @@ pub const Model = struct {
                 m.aval_updates.append(m.gpa, @intCast(regs.get(rtw.dbcc.PLE_AVAL_UPD_QTAID_MASK, new))) catch {};
                 m.raw(base, new & ~rtw.dbcc.PLE_AVAL_UPD_REQ);
             },
+            // A recovery's steps (see `l1Step`).
+            regs.HALT_H2C_CTRL => if (new & 1 != 0) {
+                m.raw(base, 0);
+                m.l1Step(m.get(regs.HALT_H2C));
+            },
+            regs.HALT_H2C => if (m.l1_ahead and new != rtw.ser.SET_L1_RESET_START_DMAC) m.l1Step(new),
             // Status bits cleared by writing them.
             intr.HISR0, intr.HAXI_HISR00, intr.PCIE_DMA_ISR => m.raw(base, old & ~new),
             intr.PCIE_HISR => m.raw(base, 0),
@@ -420,9 +464,28 @@ pub const Model = struct {
         }
         m.radio.wrote(m.gpa, m.reg, base, old, m.get(base));
         if (base == regs.txbdIdx(rtw.pci.CH_H2C) and off == base and width == 2) m.kick(@truncate(new));
-        if (base == regs.rxbdIdx(rtw.pci.RXQ) and off == base and width == 2) m.deliver();
+        if (base == regs.rxbdIdx(rtw.pci.RXQ) and off == base and width == 2) {
+            m.deliver();
+            if (m.flood) |f| if (m.pending.items.len == 0) m.frame(f, 4 * 50);
+        }
         if (base == regs.rxbdIdx(rtw.pci.RPQ) and off == base and width == 2) m.deliverRpq();
         if (base >= regs.txbdIdx(0) and base < regs.txbdIdx(rtw.pci.CH_H2C) and off == base and width == 2) m.txKick((base - regs.txbdIdx(0)) / 4, @truncate(new));
+    }
+
+    /// A step of a recovery the driver told: the firmware's answer, its
+    /// next error code, unless it is stuck there.
+    fn l1Step(m: *Model, step: u32) void {
+        const answer: u32 = switch (step) {
+            rtw.ser.SET_L1_RESET_START_DMAC => rtw.ser.ERR_L1_ERR_DMAC,
+            rtw.ser.SET_L1_DISABLE_EN => rtw.ser.ERR_L1_RESET_DISABLE_DMAC_DONE,
+            rtw.ser.SET_L1_RCVY_EN => rtw.ser.ERR_L1_RESET_RECOVERY_DONE,
+            else => return m.violate("an unknown step told to the firmware"),
+        };
+        if (step == rtw.ser.SET_L1_DISABLE_EN and m.get(regs.HAXI_INIT_CFG1) & (regs.TXDMA_EN | regs.RXDMA_EN) != 0)
+            m.violate("recovery's reset told with the DMA running");
+        m.l1_steps += 1;
+        if (m.l1_stuck_at == m.l1_steps) return;
+        m.haltWith(answer);
     }
 
     /// The H2C ring's new host index: the card takes each packet.
@@ -550,7 +613,7 @@ pub const Model = struct {
                 const len: u16 = @intCast(w >> 16);
                 if (op == rtw.scan.PKT_OFLD_ADD) {
                     if (len + 4 != b.len) m.violate("packet offload's length wrong");
-                    const taken = m.pkts[id] == null and len >= 24;
+                    const taken = m.pkts[id] == null and len >= 10;
                     if (taken) m.pkts[id] = len;
                     m.c2h(1, 2, .{ id | @as(u32, op) << 8 | @as(u32, if (taken) len else 0) << 16, 0 });
                 } else {
@@ -585,7 +648,13 @@ pub const Model = struct {
                     m.scan_held = false;
                     return;
                 }
-                if (b.len != 40) m.violate("scan command's size not this firmware's");
+                const n_opch = regs.get(regs.genmask(15, 8), std.mem.readInt(u32, b[4..8], .little));
+                if (b.len != 40 + 20 * n_opch or n_opch > 1) m.violate("scan command's size not this firmware's");
+                if (std.mem.readInt(u32, b[36..40], .little) != 10 | 1 << 8 | 5 << 16) m.violate("scan command's part sizes wrong");
+                const opch_end = regs.get(regs.genmask(31, 24), std.mem.readInt(u32, b[8..12], .little));
+                if (opch_end != @as(u32, if (n_opch == 0) 0xFF else 0)) m.violate("scan command's last operating channel wrong");
+                m.scan_w0 = w0;
+                m.scan_opch = if (n_opch == 1) .{ word(b, 10), word(b, 11), word(b, 12), word(b, 13), word(b, 14) } else null;
                 if (m.n_chans == 0) m.violate("scan started with no channels");
                 if (m.scan_hold) {
                     m.scan_held = true;
@@ -598,6 +667,23 @@ pub const Model = struct {
                 }
                 m.n_chans = 0;
                 m.scanRsp(0, 5, 1);
+            },
+            rtw.assoc.H2C_FUNC_TRX_PROTECT => {
+                if (b.len != rtw.assoc.TRX_PROTECT_LEN) m.violate("paths' command's size wrong");
+                const bands = word(b, 0) & 7;
+                const on = word(b, 1) & 1 != 0;
+                for (0..2) |i| {
+                    if (bands >> @intCast(i) & 1 != 0) m.trx_protect[i] = on;
+                }
+                if (m.trx_protect_answers) m.doneAck(func, seq, 0);
+            },
+            rtw.assoc.H2C_FUNC_USR_EDCA => {
+                if (b.len != rtw.assoc.EDCA_LEN) m.violate("contention parameters' size wrong");
+                const w0 = word(b, 0);
+                if (w0 & 0x13 != 0) m.violate("contention parameters not the EDCA's of the first WMM");
+                const ac = regs.get(regs.genmask(6, 5), w0);
+                m.edca[ac] = word(b, 1);
+                m.edcas += 1;
             },
             else => {},
         }
@@ -619,6 +705,14 @@ pub const Model = struct {
     /// sizes, and their order (see the file's head). Whether it was taken.
     fn station(m: *Model, class: u8, func: u8, b: []const u8) bool {
         switch (class) {
+            rtw.assoc.H2C_CL_FW_INFO => if (func == rtw.assoc.H2C_FUNC_MAC_GENERAL_PKT) {
+                if (b.len != rtw.assoc.GENERAL_PKT_LEN) return m.bad("general packets' size wrong");
+                const w0 = word(b, 0);
+                if (!m.roles[w0 & 0x7F]) return m.bad("general packets for a role not made");
+                const ids = [3]u8{ @truncate(w0 >> 16), @truncate(w0 >> 24), b[4] };
+                for (ids) |id| if (id != 0xFF and m.pkts[id] == null) return m.bad("a general packet not added");
+                m.general = ids;
+            },
             rtw.dbcc.H2C_CL_MAC_MEDIA_RPT => switch (func) {
                 rtw.dbcc.H2C_FUNC_NOTIFY_DBCC => {
                     if (b.len != 4) return m.bad("DBCC notice's size wrong");

@@ -102,22 +102,9 @@ What it drives:
   (`/usr/lib/myos/drivers/rtw89`, its firmware in
   `/usr/lib/firmware/rtw89/`) but is not started on its own, and it
   has not yet run on the card: everything it does has met only a model
-  of the card in the host tests. It is run by hand, as root, with the
-  card's node as its argument (the card's address is among
-  `ls /dev/bus/pci`):
-
-  ```
-  /usr/lib/myos/drivers/rtw89 /dev/bus/pci/<address> &
-  ```
-
-  It brings the card up to its firmware, tunes and calibrates it,
-  attaches it to the kernel's station layer as `wlan0`, and then scans
-  by the firmware, sends and receives frames, and follows the join the
-  station layer makes (WPA2 and WPA3 are the kernel's, in software; the
-  card holds no keys). It logs to the kernel's log what it found. A
-  firmware that halts with an error it cannot recover from alone ends
-  the driver with the card powered off, and `wlan0` goes with it; start
-  it again to start over.
+  of the card in the host tests, and the kernel's side of it a
+  stand-in radio in QEMU. It is run by hand, as root
+  ([below](#the-rtl8922ae-wi-fi-card)).
 - **Keyboards and mice**: USB (through an xHCI controller) and PS/2.
 - **Display**: the firmware's framebuffer only; there is no driver for
   a real GPU yet. sway should run on it, drawing with the CPU, as it
@@ -623,6 +610,146 @@ run is what was pasted). `stty cols 200 rows 50`, with the numbers of
 the host terminal's own size (`stty size` on the host), fixes the
 drawing.
 
+### The RTL8922AE Wi-Fi card
+
+The card's driver is a program, `/usr/lib/myos/drivers/rtw89`, run by
+hand as root with the card's node as its argument. It brings the card
+up to its firmware, tunes and calibrates the radio, and attaches it to
+the kernel's station layer as `wlan0`; from then on it scans by the
+firmware, sends and receives frames, tells the firmware of the network
+the station layer joins (an 802.11a/b/g station: up to 54 Mb/s, on 2.4
+and 5 GHz), and looks after the radio every two seconds as Linux's
+driver does. WPA2 and WPA3 are the kernel's, in software; the card
+holds no keys. It never writes the card's efuse: a write that could is
+refused and counted, and the count is in its log.
+
+So far it has run only against a model of the card. The first runs on
+the card are meant to be made with the card given to MyOS in QEMU
+(VFIO), so that a hang costs nothing. The host needs its IOMMU on, the
+card bound to `vfio-pci` in place of the host's driver and alone in
+its IOMMU group, and another way onto the network meanwhile (a cable):
+the card is the host's no longer. On my machine the card is `0d:00.0`
+(`10ec:8922`); it shares its IOMMU group with the chipset's other
+devices, and the host's kernel is started with
+`pcie_acs_override=downstream,multifunction` to have it in a group of
+its own (a kernel built with that override; not tried yet). On the
+host, as root:
+
+```bash
+modprobe vfio-pci
+echo vfio-pci > /sys/bus/pci/devices/0000:0d:00.0/driver_override
+echo 0000:0d:00.0 > /sys/bus/pci/devices/0000:0d:00.0/driver/unbind   # if Linux's rtw89 has it
+echo 0000:0d:00.0 > /sys/bus/pci/drivers_probe
+```
+
+Then, in MyOS's source tree:
+
+```bash
+lspci -nnk -s 0d:00.0      # "Kernel driver in use: vfio-pci"
+MYOS_DISK_GIB=8 scripts/build.sh   # where there is no disk.img yet: one with room for Debian
+sudo scripts/run-qemu.sh --vfio 0d:00.0
+```
+
+`--vfio` is the NVIDIA card's below: it refuses a device that is not
+bound to `vfio-pci`, and Ctrl+C at its terminal goes to MyOS (Ctrl+A,
+then X, ends QEMU). It has not been run with a card yet. The card's
+firmware is in every image the build makes; Debian, for
+`wpa_supplicant`, needs a `disk.img` larger than the 256 MiB the build
+makes by default, which `MYOS_DISK_GIB` gives a new one.
+
+On the machine itself (MyOS booted there, the IOMMU on) what follows is
+the same, without QEMU. In MyOS, `ls /dev/bus/pci` lists the
+cards' nodes; the Wi-Fi card's is the one `cat
+/sys/bus/pci/devices/<address>/vendor` says `0x10ec` for:
+
+```
+# /usr/lib/myos/drivers/rtw89 /dev/bus/pci/0000:00:04.0 &
+rtw89: stage chip
+rtw89: stage power_on
+rtw89: stage fw_file
+rtw89: stage efuse_map
+rtw89: stage power_cycle
+rtw89: stage dmac_pre
+rtw89: stage pci_pre
+rtw89: stage fwdl_wcpu
+rtw89: stage fwdl_bbmcu
+rtw89: stage fw_ready
+rtw89: stage mac_init
+rtw89: stage pci_post
+rtw89: stage radio_init
+rtw89: chip cv 2 acv 1 cid 0x0 aid 0x0; efuse cv 1, thermal 30, secure boot false
+rtw89: firmware 0.35.80.3 runs (tries 1), MAC ready; rfe 1, mac 00:e0:4c:xx:xx:xx
+rtw89: radio: country 00, table faults 0, RF faults 0; calibrations: notice ok, DACK ok, RX DCK ok
+rtw89: stage station
+rtw89: stage running
+rtw89: radio attached, wiphy 0; paths' commands answered 1 of 1; register writes refused by the efuse guard: 0
+```
+
+(The numbers are the card's own; these are an example of the lines'
+form, which no card has printed yet.) The last `stage` line says how
+far it came: a bring-up that fails ends with `rtw89: error: bring-up
+failed in stage <name>: <what>; register writes refused by the efuse
+guard: <n>`, the card powered off. With the word `trace` after the
+node, every command to the firmware and every message from it is a
+line too (`rtw89: h2c cat 1 class 0x8 func 0x4 len 12`, `rtw89: c2h
+...`).
+
+Once it says `radio attached`, `wlan0` is there, and a network is
+joined with `wpa_supplicant` under Debian (`userland install debian`
+and a restart first, then `apt update` and `apt install
+wpasupplicant`):
+
+```
+# printf 'ctrl_interface=/run/wpa_supplicant\nnetwork={\n ssid="<name>"\n key_mgmt=WPA-PSK\n psk="<passphrase>"\n}\n' >wpa2.conf
+# mkdir -p /run/wpa_supplicant
+# wpa_supplicant -B -i wlan0 -D nl80211 -c wpa2.conf
+# wpa_cli -i wlan0 status
+```
+
+For WPA3, `key_mgmt=SAE`, `ieee80211w=2` and `sae_password=` in place
+of `key_mgmt=WPA-PSK` and `psk=`. `wpa_cli`'s status says
+`wpa_state=COMPLETED` and, once the kernel's DHCP has an address for
+`wlan0` beside the cable's, `ip_address=`. The driver says what it did
+for the link:
+
+```
+rtw89: link: scan 1 started, 0 channels entered so far
+rtw89: link: first frame heard on 2437 MHz
+rtw89: link: first frame sent and acknowledged (1 sent, 0 given up)
+rtw89: link: associated, aid 1 on 2437 MHz, rates 0xfff, beacon interval 100, DTIM 2; signal -48 dBm
+```
+
+An access point that falls silent is probed after seven of its beacon
+intervals (0.7 s at the usual interval of 102.4 ms) and then four
+times more, half a second apart; half a second after the fifth probe
+without an answer it is left. That is 3.2 s at that interval; the
+kernel's watch looks ten times a second, so each of the six steps can
+be late by up to a tenth, and 3.5 s is what is measured.
+`wpa_supplicant` then joins again when it is back.
+
+Where the card does not take the network the kernel told it (a
+command of the join the firmware did not answer: `rtw89: warning:
+network change not taken: ...`), the driver says so to the kernel,
+the station leaves that network, and `wpa_supplicant` joins again
+from the start.
+
+`kill <pid>` (the driver's process, as `ps` lists it) ends it in
+order: the network left, the station taken off the firmware, the card
+powered off (`rtw89: stopped: the network left, the card powered
+off; ...`), and `wlan0` goes. During the bring-up it ends at the next
+stage, the card powered off (`rtw89: stopped after stage <name>: the
+card powered off; ...`). An error of the firmware's
+that it recovers from with the driver is a line (`rtw89: warning:
+firmware error 0x1000: recovering with the firmware`, then `...
+recovery recovered`); one it cannot recover from ends the driver with
+the card powered off (`rtw89: error: firmware halted: ...`), and
+`wlan0` goes with it. Start it again to start over.
+
+A driver built for another version of the kernel's radio entries than
+the kernel has is refused when it attaches (`rtw89: error: the
+kernel's radio entries are version <n>, this driver's <m>`): the
+driver and the kernel are of one build of MyOS.
+
 ### An NVIDIA card
 
 The driver of NVIDIA's RTX 50 cards needs NVIDIA's GSP firmware, which
@@ -810,7 +937,12 @@ sudo scripts/run-qemu.sh --vfio 01:00.0 --vfio 01:00.1
 `--vfio` refuses a device that is not there or not bound to
 `vfio-pci`, gives the machine 4 GiB and room for the card's 16 GiB
 BAR, and does not run the card's option ROM, so the firmware's screen
-stays QEMU's own.
+stays QEMU's own. Ctrl+C at its terminal goes to MyOS, where it ends
+the program that runs (the driver, in order), and not to QEMU, which
+would end with the card's firmware still running; Ctrl+A, then X, ends
+QEMU, after `poweroff` in MyOS. QEMU's own window is not needed: the
+login is on the terminal too (`-- -display none` at the end runs
+without the window).
 
 **If the card does not come back, the host is started again.** A run
 that left the firmware running (above) needs the card reset. QEMU

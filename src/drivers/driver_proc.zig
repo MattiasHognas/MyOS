@@ -47,6 +47,7 @@
 //! the two files beside it.
 
 /// The interface, and the device's calls, for the driver that uses this.
+const std = @import("std");
 pub const driver = @import("driver.zig");
 pub const uapi = @import("pcidev_uapi.zig");
 
@@ -61,6 +62,7 @@ const SYS_SCHED_YIELD = 24;
 const SYS_EXIT_GROUP = 231;
 const SYS_CLOCK_GETTIME = 228;
 const SYS_PPOLL = 271;
+const SYS_RT_SIGACTION = 13;
 
 const PollFd = extern struct { fd: i32, events: i16, revents: i16 = 0 };
 const POLLIN: i16 = 1;
@@ -116,6 +118,46 @@ var n_pages: usize = 0;
 
 /// What the log's lines begin with: the driver's name.
 pub var name: []const u8 = "driver";
+
+/// The program's arguments, its name first (`serve` sets them): what
+/// follows the device's node is the driver's own to read.
+pub var args: []const [*:0]const u8 = &.{};
+
+/// Whether the word `word` is among the arguments after the device's
+/// node.
+pub fn hasArg(word: []const u8) bool {
+    if (args.len < 3) return false;
+    for (args[2..]) |a| {
+        if (std.mem.eql(u8, std.mem.span(a), word)) return true;
+    }
+    return false;
+}
+
+/// Set once the process was asked to end (`catchTerm`).
+pub var stop_asked: bool = false;
+
+fn onTerm(_: c_int) callconv(.c) void {
+    @atomicStore(bool, &stop_asked, true, .release);
+}
+
+fn sigReturn() callconv(.naked) noreturn {
+    asm volatile (
+        \\ mov $15, %%eax
+        \\ syscall
+    );
+}
+
+/// SIGTERM and SIGINT only noted from now on (`stop_asked`), for a
+/// driver that leaves its device in order before it ends: a wait they
+/// interrupt returns, and the driver's loop looks. Without this either
+/// ends the process at once, and the kernel takes its device back as it
+/// is.
+pub fn catchTerm() void {
+    const Sigaction = extern struct { handler: usize, flags: u64, restorer: usize, mask: u64 };
+    const SA_RESTORER = 0x0400_0000;
+    const sa: Sigaction = .{ .handler = @intFromPtr(&onTerm), .flags = SA_RESTORER, .restorer = @intFromPtr(&sigReturn), .mask = 0 };
+    for ([_]u64{ 15, 2 }) |sig| _ = syscall6(SYS_RT_SIGACTION, sig, @intFromPtr(&sa), 0, 8, 0, 0);
+}
 
 /// Claim the device whose node is `path` for this process: its
 /// descriptor and the `Device` its probe is called with. Null if it
@@ -242,7 +284,6 @@ pub fn sleepUs(us: u64) void {
 /// driver waits in ends early for it (`EINTR`): `wait_while` runs the
 /// driver's check again. False when the kernel refused.
 pub fn onSignal(sig: u6, handler: *const fn (i32) callconv(.c) void) bool {
-    const SYS_RT_SIGACTION = 13;
     const SA_RESTORER: u64 = 0x0400_0000;
     const act = [4]u64{ @intFromPtr(handler), SA_RESTORER, @intFromPtr(&signalReturn), 0 };
     return !failed(syscall6(SYS_RT_SIGACTION, sig, @intFromPtr(&act), 0, 8, 0, 0));
@@ -731,6 +772,7 @@ pub fn serve(
     name = program;
     const argc = sp[0];
     const argv: [*]const [*:0]const u8 = @ptrCast(sp + 1);
+    args = argv[0..argc];
     if (argc < 2) {
         api.log(.err, "usage: " ++ program ++ " /dev/bus/pci/<address>");
         exit(1);
@@ -1051,10 +1093,18 @@ pub const Radio = struct {
     untold: u32 = 0,
 
     /// Attach to the device's radio: its address, `uapi.WIFI_F_*` and
-    /// bands. Null if the device is not one, or another driver has it.
-    pub fn attach(mac: [6]u8, flags: u16, bands: u32) ?Radio {
+    /// bands. Null if the device is not one, another driver has it, or
+    /// the kernel's entries are of another version than this driver's
+    /// (logged: the two were not built together).
+    pub fn attach(mac: [6]u8, flags: u8, bands: u32) ?Radio {
         var req: uapi.WifiAttach = .{ .mac = mac, .flags = flags, .bands = bands };
-        if (failed(syscall6(SYS_IOCTL, fd, uapi.WIFI_ATTACH, @intFromPtr(&req), 0, 0, 0))) return null;
+        if (failed(syscall6(SYS_IOCTL, fd, uapi.WIFI_ATTACH, @intFromPtr(&req), 0, 0, 0))) {
+            if (req.version != uapi.WIFI_VERSION) {
+                var buf: [96]u8 = undefined;
+                if (std.fmt.bufPrintSentinel(&buf, "the kernel's radio entries are version {d}, this driver's {d}", .{ req.version, uapi.WIFI_VERSION }, 0)) |line| api.log(.err, line) else |_| {}
+            }
+            return null;
+        }
         const at = syscall6(SYS_MMAP, 0, req.size, 3, 1, fd, req.offset); // read, write; shared
         if (failed(at)) return null;
         return .{ .base = @ptrFromInt(at), .wiphy = req.wiphy };
@@ -1113,6 +1163,19 @@ pub const Radio = struct {
     /// The scan asked for ended (stopped, with `aborted`).
     pub fn scanDone(r: *Radio, aborted: bool) bool {
         return r.put(uapi.WIFI_RX_SCAN_DONE, if (aborted) uapi.WIFI_SCAN_ABORTED else 0, 0, 0, &.{});
+    }
+
+    /// How the frames sent since the last such entry went: `acked` the
+    /// peer acknowledged, `given_up` were not (each at most
+    /// `uapi.WIFI_STATUS_MAX`; the rest is the next entry's).
+    pub fn txStatus(r: *Radio, acked: u32, given_up: u32) bool {
+        if (acked > uapi.WIFI_STATUS_MAX or given_up > uapi.WIFI_STATUS_MAX) return false;
+        return r.put(uapi.WIFI_RX_TX_STATUS, 0, acked, @intCast(given_up), &.{});
+    }
+
+    /// The network last told could not be followed.
+    pub fn linkFailed(r: *Radio) bool {
+        return r.put(uapi.WIFI_RX_LINK_FAILED, 0, 0, 0, &.{});
     }
 
     /// What was put in told of.

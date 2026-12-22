@@ -76,9 +76,12 @@ fn waitFor(ms: u64, comptime cond: anytype, arg: anytype) bool {
     return true;
 }
 
+/// The node made, served, and its device found by its minor: the attach
+/// enters the device there last, after the node has it.
 fn drmServed(_: void) bool {
     const n = @atomicLoad(?*pcnode.Node, &slot.drm_node, .acquire) orelse return false;
-    return n.drm != null and pcnode.isServed(n);
+    const d = n.drm orelse return false;
+    return pcnode.isServed(n) and served.byMinor(d.minor) == d;
 }
 
 fn unserved(n: *pcnode.Node) bool {

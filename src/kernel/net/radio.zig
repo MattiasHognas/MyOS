@@ -200,6 +200,10 @@ pub const AssocRequest = struct {
     group: u32 = 0,
     /// The BSS asks for encryption (its capability's privacy bit).
     privacy: bool = false,
+    /// What the scan heard of the BSS: its elements and its beacon
+    /// interval in TUs (valid for the call).
+    bss_ies: []const u8 = &.{},
+    beacon_interval: u16 = 0,
 };
 
 /// `NEW_KEY` (`struct key_params` with its index and address).
@@ -234,6 +238,10 @@ pub const StationInfo = struct {
     rx_packets: u32 = 0,
     tx_packets: u32 = 0,
     signal_dbm: i8 = 0,
+    /// The running mean of the signal, and the frames sent that were
+    /// given up (a radio that cannot tell: 0).
+    signal_avg_dbm: i8 = 0,
+    tx_failed: u32 = 0,
     /// In 100 kbit/s.
     tx_rate: u16 = 0,
     connected_s: u32 = 0,

@@ -43,6 +43,22 @@ fn link(d: anytype, want: rtw.join.LinkInfo) !void {
     try d.setLink(want, &sink);
 }
 
+var core_buf: [32]Model.Cmd = undefined;
+
+/// The commands of the role among `cmds`: join information and address
+/// CAM entries (`rtw89_link_test.zig` has the others of a join).
+fn core(cmds: []const Model.Cmd) []const Model.Cmd {
+    var n: usize = 0;
+    for (cmds) |c| {
+        const join_info = c.class == role.H2C_CL_MAC_MEDIA_RPT and c.func == role.H2C_FUNC_MAC_JOININFO;
+        if (join_info or c.class == role.H2C_CL_MAC_ADDR_CAM_UPDATE) {
+            core_buf[n] = c;
+            n += 1;
+        }
+    }
+    return core_buf[0..n];
+}
+
 fn word(b: []const u8, i: usize) u32 {
     return std.mem.readInt(u32, b[4 * i ..][0..4], .little);
 }
@@ -108,7 +124,11 @@ test "rtw89: the station's port and tables follow Linux's vif_init: the port fir
         port_at = i;
     };
     try expect(port_at < m.cmds.items[first_cmd].at);
-    const n = m.cmds.items.len;
+    var n: usize = 0;
+    for (m.cmds.items, 0..) |c, i| if (c.class == port.H2C_CL_MAC_FR_EXCHG and c.func == port.H2C_FUNC_MAC_DCTLINFO_UD_V2) {
+        n = i + 1;
+    };
+    try expect(n >= 2 and n - 2 > first_cmd);
     try expectEqual(@as(u8, port.H2C_FUNC_MAC_CCTLINFO_UD_G7), m.cmds.items[n - 2].func);
     try expect(m.cmds.items[n - 2].dack);
     try expectEqual(@as(u8, port.H2C_FUNC_MAC_DCTLINFO_UD_V2), m.cmds.items[n - 1].func);
@@ -126,7 +146,7 @@ test "rtw89: a join: the BSSID to the address CAM before its frames, then the jo
     // Authenticating: the BSSID known.
     try link(d, .{ .bssid = AP, .freq = 2437 });
     try t.expectNoViolations(m);
-    var c = m.cmds.items[at..];
+    var c = core(m.cmds.items[at..]);
     try expectEqual(@as(usize, 1), c.len);
     try expectEqual(@as(u8, role.H2C_CL_MAC_ADDR_CAM_UPDATE), c[0].class);
     // The BSSID as the peer and in the BSSID CAM, no link yet.
@@ -140,14 +160,15 @@ test "rtw89: a join: the BSSID to the address CAM before its frames, then the jo
     try expectEqual(@as(u32, 2437), d.radio.phy.chan[0].?.primary_freq);
     try expectEqual(rtw.radio.rfk.Result.ok, d.radio.rfk.results[@backingInt(rtw.radio.rfk.Kind.iqk)]);
     // Told again unchanged: nothing.
+    at = m.cmds.items.len;
     try link(d, .{ .bssid = AP, .freq = 2437 });
-    try expectEqual(at + 1, m.cmds.items.len);
+    try expectEqual(at, m.cmds.items.len);
 
     // Associated, AID 5.
     at = m.cmds.items.len;
-    try link(d, .{ .bssid = AP, .freq = 2437, .assoc = true, .aid = 5 });
+    try link(d, .{ .bssid = AP, .freq = 2437, .assoc = true, .aid = 5, .rates = 0xFFF });
     try t.expectNoViolations(m);
-    c = m.cmds.items[at..];
+    c = core(m.cmds.items[at..]);
     try expectEqual(@as(usize, 2), c.len);
     try expectEqual(@as(u8, role.H2C_FUNC_MAC_JOININFO), c[0].func);
     // Joined (no dis_conn), the infrastructure network type.
@@ -171,7 +192,7 @@ test "rtw89: a join: the BSSID to the address CAM before its frames, then the jo
     at = m.cmds.items.len;
     try link(d, .{});
     try t.expectNoViolations(m);
-    c = m.cmds.items[at..];
+    c = core(m.cmds.items[at..]);
     try expectEqual(@as(usize, 3), c.len);
     try expectEqual(@as(u8, role.H2C_FUNC_MAC_JOININFO), c[0].func);
     try expect(word(c[0].body, 0) & (1 << 8) != 0);
@@ -182,11 +203,11 @@ test "rtw89: a join: the BSSID to the address CAM before its frames, then the jo
     try expectEqual(@as(u8, role.NET_TYPE_NO_LINK), d.link.net_type);
 
     // Straight to another AP while associated: the old one left first.
-    try link(d, .{ .bssid = AP, .assoc = true, .aid = 1 });
+    try link(d, .{ .bssid = AP, .assoc = true, .aid = 1, .rates = 0xFFF });
     const other = [6]u8{ 2, 0, 0, 0, 2, 0 };
     at = m.cmds.items.len;
-    try link(d, .{ .bssid = other, .assoc = true, .aid = 7 });
-    c = m.cmds.items[at..];
+    try link(d, .{ .bssid = other, .assoc = true, .aid = 7, .rates = 0xFFF });
+    c = core(m.cmds.items[at..]);
     try expectEqual(@as(usize, 5), c.len);
     try expectEqual(@as(u8, role.H2C_FUNC_MAC_JOININFO), c[0].func);
     try expect(word(c[0].body, 0) & (1 << 8) != 0);

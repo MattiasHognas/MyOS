@@ -14,6 +14,10 @@
 #             its IOMMU shadows the card's mappings on the host's
 #             (`caching-mode=on`). May be given more than once (a
 #             card's functions all, so that QEMU may reset the card).
+#             Ctrl+C at the terminal then goes to MyOS, where it ends
+#             the program that runs, and not to QEMU, which would end
+#             with the card's firmware still running: Ctrl+A, then X,
+#             ends QEMU.
 set -euo pipefail
 cd "$(dirname "$0")/.."  # run from the repository root
 
@@ -41,9 +45,11 @@ done
 
 mem=2G
 iommu=intel-iommu,intremap=off
+serial=stdio
 if ((${#vfio[@]})); then
     mem=4G
     iommu+=,caching-mode=on
+    serial=mon:stdio
 fi
 # Room above 4 GiB for a card's large BARs (a 16 GiB BAR 1), where the
 # firmware is OVMF.
@@ -52,7 +58,7 @@ big_bars=()
 
 args=(
     -M q35 -m "$mem" -smp "$smp" -cdrom os.iso
-    -serial stdio -no-reboot -no-shutdown
+    -serial "$serial" -no-reboot -no-shutdown
     # The disk's driver is a process, which drives a device only behind
     # an IOMMU.
     -device "$iommu"
@@ -84,10 +90,10 @@ for addr in "${vfio[@]}"; do
     drv=
     [[ -e "/sys/bus/pci/devices/$addr/driver" ]] && drv=$(basename "$(readlink -f "/sys/bus/pci/devices/$addr/driver")")
     if [[ -z "$drv" ]]; then
-        echo "$addr is bound to no driver: it must be bound to vfio-pci (see docs/using.md, \"An NVIDIA card\")" >&2
+        echo "$addr is bound to no driver: it must be bound to vfio-pci (see docs/using.md)" >&2
         exit 1
     fi
-    [[ "$drv" == vfio-pci ]] || { echo "$addr is bound to $drv, not vfio-pci (see docs/using.md, \"An NVIDIA card\")" >&2; exit 1; }
+    [[ "$drv" == vfio-pci ]] || { echo "$addr is bound to $drv, not vfio-pci (see docs/using.md)" >&2; exit 1; }
     args+=(-device "vfio-pci,host=$addr,rombar=0")
 done
 

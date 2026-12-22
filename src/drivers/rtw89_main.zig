@@ -13,11 +13,19 @@
 //! the card's interrupt (MSI, asked for before the bring-up as Linux
 //! asks for it at probe): scans run by the firmware, frames heard handed
 //! on, frames sent, the radio put on the channel the station layer asks
-//! for, the station's network followed as the kernel tells it. A
-//! firmware that halts with an error it cannot recover from alone, or
-//! whose watchdog runs out, ends the program with the card powered off
-//! (Linux restarts the card there): the kernel then takes the radio's
-//! station away, and starting the driver again is the restart.
+//! for, the station's network followed as the kernel tells it, and
+//! every two seconds what Linux's driver looks after while it runs. A
+//! firmware that halts with an error it cannot recover from, alone or
+//! with the driver, or whose watchdog runs out, ends the program with
+//! the card powered off (Linux restarts the card there): the kernel
+//! then takes the radio's station away, and starting the driver again
+//! is the restart. SIGTERM or SIGINT ends it in order: the network
+//! left, the station taken off the firmware, the card powered off.
+//!
+//! Every step of the bring-up is a line of the log, `stage <name>`, so
+//! that the last one says where a card stopped. With the word `trace`
+//! after the device's node every command to the firmware and every
+//! message from it is a line too.
 
 const std = @import("std");
 const proc = @import("driver_proc.zig");
@@ -136,13 +144,25 @@ fn probe(api: *const driver.Api, dev: driver.Device, _: driver.Boot) void {
     }
     var bus: Mmio = .{ .base = base };
     var d = Drv.init(&bus, mem);
+    trace_all = proc.hasArg("trace");
+    d.tracer = &tracer;
+    // SIGTERM and SIGINT only noted from here on: the bring-up looks
+    // between its stages and powers the card off itself. Taken at once
+    // they would end the process in the middle of the firmware's
+    // download or a calibration, the card left powered with its DMA on.
+    proc.catchTerm();
+    d.stop_asked = &proc.stop_asked;
     const res = d.start(fw_buf[0..n]);
     const r = &d.report;
     log(.info, "chip cv {d} acv {d} cid 0x{x} aid 0x{x}; efuse cv {?d}, thermal {?d}, secure boot {}", .{
         r.chip.cv, r.chip.acv, r.chip.cid, r.chip.aid, r.ecv, r.thermal_k, r.secure.secure_boot,
     });
     res catch |e| {
-        log(.err, "bring-up failed: {s}", .{@errorName(e)});
+        if (e == error.Stopped) {
+            log(.info, "stopped after stage {s}: the card powered off; register writes refused by the efuse guard: {d}", .{ @tagName(d.stage), d.io.refused });
+            proc.exit(0);
+        }
+        log(.err, "bring-up failed in stage {s}: {s}; register writes refused by the efuse guard: {d}", .{ @tagName(d.stage), @errorName(e), d.io.refused });
         if (e == error.EfuseGuard) unusable = true;
         return;
     };
@@ -156,7 +176,12 @@ fn probe(api: *const driver.Api, dev: driver.Device, _: driver.Boot) void {
         rd.tx.regd.alpha2[0],                                               rd.tx.regd.alpha2[1],                                           rd.phy.table_faults,                                              rd.phy.rf_faults,
         @tagName(rd.rfk.results[@backingInt(rtw.radio.rfk.Kind.pre_ntfy)]), @tagName(rd.rfk.results[@backingInt(rtw.radio.rfk.Kind.dack)]), @tagName(rd.rfk.results[@backingInt(rtw.radio.rfk.Kind.rx_dck)]),
     });
-    const flags: u16 = if (d.features != null) uapi.WIFI_F_SCAN else 0;
+    if (@atomicLoad(bool, &proc.stop_asked, .acquire)) {
+        d.powerOffEarly();
+        log(.info, "stopped before the radio was attached: the card powered off", .{});
+        proc.exit(0);
+    }
+    const flags: u8 = if (d.features != null) uapi.WIFI_F_SCAN else 0;
     if (d.features == null) log(.warn, "no scan layout for this firmware: scans in software", .{});
     var radio = proc.Radio.attach(r.mac_addr, flags, uapi.WIFI_BAND_2GHZ | uapi.WIFI_BAND_5GHZ) orelse {
         log(.err, "cannot attach the radio", .{});
@@ -170,9 +195,28 @@ fn probe(api: *const driver.Api, dev: driver.Device, _: driver.Boot) void {
     };
     if (d.txq.mem == null) log(.warn, "no DMA memory the descriptors reach: frames are not sent", .{});
     d.enableInterrupts();
+    d.enter(.running);
     up = true;
-    log(.info, "radio attached, wiphy {d}", .{radio.wiphy});
+    log(.info, "radio attached, wiphy {d}; paths' commands answered {d} of {d}; register writes refused by the efuse guard: {d}", .{
+        radio.wiphy, d.stats_assoc.trx_protect - d.stats_assoc.trx_protect_unanswered, d.stats_assoc.trx_protect, d.io.refused,
+    });
     serveRadio(&d, &radio);
+}
+
+/// Whether commands and messages are logged, not only stages and the
+/// firmware's errors.
+var trace_all = false;
+
+/// What the driver tells of itself, as lines of the log.
+fn tracer(t: rtw.Trace) void {
+    switch (t) {
+        .stage => |s| log(.info, "stage {s}", .{@tagName(s)}),
+        .h2c => |h| if (trace_all) log(.info, "h2c cat {d} class 0x{x} func 0x{x} len {d}", .{ h.cat, h.class, h.func, h.len }),
+        .c2h => |c| if (trace_all) log(.info, "c2h cat {d} class 0x{x} func 0x{x} len {d}", .{ c.cat, c.class, c.func, c.len }),
+        .ser => |s| if (s.outcome) |o| {
+            log(if (o == .recovered) .warn else .err, "firmware error 0x{x}: recovery {s}", .{ s.err, @tagName(o) });
+        } else log(.warn, "firmware error 0x{x}: recovering with the firmware", .{s.err}),
+    }
 }
 
 const Drv = rtw.Driver(Mmio);
@@ -190,6 +234,12 @@ const Sink = struct {
     }
 };
 
+/// How often the driver looks after the link while it runs
+/// (`RTW89_TRACK_WORK_PERIOD`), and how long a received frame waits for
+/// its PPDU's status when nothing more comes.
+const TRACK_NS: u64 = 2 * std.time.ns_per_s;
+const HOLD_US: u64 = 2 * std.time.us_per_ms;
+
 /// The radio served: the kernel's requests (a frame to send, the channel,
 /// a scan, its stop, the station's network), then the card's interrupt
 /// taken (the RX queue and the release reports read), the counters put
@@ -198,7 +248,16 @@ const Sink = struct {
 fn serveRadio(d: *Drv, radio: *proc.Radio) noreturn {
     var sink: Sink = .{ .radio = radio };
     var bad: u32 = 0;
+    var next_track = proc.api.clock_ns() + TRACK_NS;
+    var logged: Logged = .{};
+    var next_fast: ?u64 = null;
     while (true) {
+        if (@atomicLoad(bool, &proc.stop_asked, .acquire)) {
+            d.stop(&sink);
+            radio.kick();
+            log(.info, "stopped: the network left, the card powered off; register writes refused by the efuse guard: {d}", .{d.io.refused});
+            proc.exit(0);
+        }
         while (radio.next()) |req| {
             switch (req.kind) {
                 // (A frame not taken is lost, as on the air; counted.)
@@ -214,8 +273,16 @@ fn serveRadio(d: *Drv, radio: *proc.Radio) noreturn {
                 uapi.WIFI_TX_SCAN => startScan(d, req.data, &sink),
                 uapi.WIFI_TX_SCAN_ABORT => d.scanAbort(&sink),
                 uapi.WIFI_TX_LINK => setLink(d, req.data, &sink) catch |e| {
-                    bad += 1;
-                    log(.warn, "network change not taken: {s}", .{@errorName(e)});
+                    if (e == error.BadLink) {
+                        bad += 1;
+                        log(.warn, "network change not taken: {s}", .{@errorName(e)});
+                    } else {
+                        // The firmware did not follow: the kernel is
+                        // told, its station leaves the network, and
+                        // the change that follows does the step again.
+                        log(.warn, "network change failed: {s}; the kernel is told", .{@errorName(e)});
+                        if (!radio.linkFailed()) sink.lost += 1;
+                    }
                 },
                 else => bad += 1,
             }
@@ -225,12 +292,84 @@ fn serveRadio(d: *Drv, radio: *proc.Radio) noreturn {
         // left set raises no new MSI until it is cleared.
         _ = d.serviceInterrupt(&sink);
         if (d.halt) |h| {
+            putCounters(d, radio, sink.lost, bad);
             log(.err, "firmware halted: error 0x{x} ({s}); the card is powered off", .{ h.err, @tagName(h.level) });
             d.stopAfterHalt();
             proc.exit(1);
         }
+        // How the frames sent went, a count at a time the entry holds.
+        if (d.txStatus()) |s| {
+            var acked = s.acked;
+            var failed = s.failed;
+            while (acked != 0 or failed != 0) {
+                const a = @min(acked, uapi.WIFI_STATUS_MAX);
+                const f = @min(failed, uapi.WIFI_STATUS_MAX);
+                if (!radio.txStatus(a, f)) sink.lost += 1;
+                acked -= a;
+                failed -= f;
+            }
+        }
+        const now = proc.api.clock_ns();
+        if (now >= next_track) {
+            d.track(&sink);
+            next_track = now + TRACK_NS;
+            next_fast = null;
+        }
+        // The frequency offset's own step while much is sent.
+        if (d.fastTrackMs()) |ms| {
+            if (next_fast == null) next_fast = now + @as(u64, ms) * std.time.ns_per_ms;
+            if (now >= next_fast.?) {
+                d.trackFast();
+                next_fast = if (d.fastTrackMs()) |m| now + @as(u64, m) * std.time.ns_per_ms else null;
+            }
+        } else next_fast = null;
+        logChanges(d, &logged);
         putCounters(d, radio, sink.lost, bad);
-        _ = radio.wait(0);
+        // A frame kept for its PPDU's status goes on 2 ms after it was
+        // kept, whatever else came meanwhile (each round looks; the
+        // wait ends when the first is due).
+        const held_due = d.flushHeld(HOLD_US, &sink);
+        var until = @min(next_track, next_fast orelse next_track);
+        if (held_due) |us| until = @min(until, us * std.time.ns_per_us);
+        _ = radio.wait(until -| proc.api.clock_ns() + 1);
+    }
+}
+
+/// What was last told in the log of the link's steps.
+const Logged = struct {
+    assocs: u32 = 0,
+    disassocs: u32 = 0,
+    scans: u32 = 0,
+    first_frame: bool = false,
+    first_done: bool = false,
+};
+
+/// A line of the log for each step of a link seen for the first time or
+/// again: a scan's start, an association with what the firmware was told
+/// of it, its end, the first frame heard and the first frame the card
+/// said it sent.
+fn logChanges(d: *Drv, l: *Logged) void {
+    if (d.stats.scans != l.scans) {
+        l.scans = d.stats.scans;
+        log(.info, "link: scan {d} started, {d} channels entered so far", .{ l.scans, d.stats.scan_channels });
+    }
+    if (!l.first_frame and d.stats.frames != 0) {
+        l.first_frame = true;
+        log(.info, "link: first frame heard on {d} MHz", .{d.freq});
+    }
+    if (!l.first_done and d.txq.stats.done != 0) {
+        l.first_done = true;
+        log(.info, "link: first frame sent and acknowledged ({d} sent, {d} given up)", .{ d.txq.stats.sent, d.txq.stats.retry_limit + d.txq.stats.life_time + d.txq.stats.dropped });
+    }
+    if (d.stats_join.assocs != l.assocs) {
+        l.assocs = d.stats_join.assocs;
+        log(.info, "link: associated, aid {d} on {d} MHz, rates 0x{x}, beacon interval {d}, DTIM {d}; signal {d} dBm", .{
+            d.link.aid, d.home_freq, d.bss.rates, d.bss.beacon_int, d.bss.dtim_period, @as(i32, d.rssiRaw() >> 1) - 110,
+        });
+    }
+    if (d.stats_join.disassocs != l.disassocs) {
+        l.disassocs = d.stats_join.disassocs;
+        log(.info, "link: association ended ({d} so far)", .{l.disassocs});
     }
 }
 
@@ -247,11 +386,18 @@ pub const C_LOST = 7;
 pub const C_BAD = 8;
 pub const C_ASSOCS = 9;
 pub const C_FW_L0 = 10;
+pub const C_FW_L1 = 11;
+pub const C_TRACKS = 12;
+pub const C_RA = 13;
 
 fn putCounters(d: *Drv, radio: *proc.Radio, lost: u32, bad: u32) void {
     const c = &radio.header().counters;
     const t = &d.txq.stats;
-    const vals = [_]u64{ t.sent, t.full + t.bad, t.done, t.retry_limit, t.life_time + t.dropped, d.stats.frames, d.stats.rx_errors + d.stats.rx_decrypted, lost, bad + t.bad_rpp, d.stats_join.assocs, d.stats.fw_l0 };
+    const vals = [_]u64{
+        t.sent,         t.full + t.bad,                           t.done,         t.retry_limit,    t.life_time + t.dropped,
+        d.stats.frames, d.stats.rx_errors + d.stats.rx_decrypted, lost,           bad + t.bad_rpp,  d.stats_join.assocs,
+        d.stats.fw_l0,  d.stats.fw_l1_recovered,                  d.stats.tracks, d.stats_assoc.ra,
+    };
     for (vals, 0..) |v, i| @atomicStore(u64, &c[i], v, .monotonic);
 }
 
@@ -262,7 +408,16 @@ fn setLink(d: *Drv, data: []const u8, sink: *Sink) !void {
     if (data.len != @sizeOf(uapi.WifiLink)) return error.BadLink;
     @memcpy(std.mem.asBytes(&l), data);
     if (!l.valid()) return error.BadLink;
-    try d.setLink(.{ .bssid = l.bssid, .aid = l.aid, .assoc = l.assoc == 1, .freq = l.freq }, sink);
+    try d.setLink(.{
+        .bssid = l.bssid,
+        .aid = l.aid,
+        .assoc = l.assoc == 1,
+        .freq = l.freq,
+        .rates = l.rates,
+        .short_slot = l.flags & uapi.WIFI_LINK_SHORT_SLOT != 0,
+        .beacon_int = l.beacon_int,
+        .dtim_period = l.dtim_period,
+    }, sink);
 }
 
 /// A scan the kernel asked for, handed to the firmware; one it refuses

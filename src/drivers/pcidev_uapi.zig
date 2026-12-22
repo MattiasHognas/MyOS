@@ -1379,8 +1379,8 @@ pub const WIFI_SIZE: u64 = 4096 + 2 * @as(u64, WIFI_SLOTS) * WIFI_BUF;
 /// in its page on the channel the radio is on; go to channel `freq`; scan
 /// as the `WifiScan` in its page says (a radio that scans by itself);
 /// stop the scan; the station's network is now as the `WifiLink` in its
-/// page says (for a radio whose firmware keeps the BSS: its BSSID, and
-/// whether it is associated).
+/// page says (for a radio whose firmware keeps the BSS: its BSSID,
+/// whether it is associated, and then the rates and timing of the BSS).
 pub const WIFI_TX_FRAME: u16 = 1;
 pub const WIFI_TX_CHANNEL: u16 = 2;
 pub const WIFI_TX_SCAN: u16 = 3;
@@ -1388,11 +1388,21 @@ pub const WIFI_TX_SCAN_ABORT: u16 = 4;
 pub const WIFI_TX_LINK: u16 = 5;
 /// What an entry from the process tells: a frame heard on `freq` with
 /// `signal` dBm, the frame in its page; the scan ended (`flags` has
-/// `WIFI_SCAN_ABORTED` when it was stopped). The radio goes back to the
+/// `WIFI_SCAN_ABORTED` when it was stopped); how the frames sent went
+/// since the last such entry (`freq`: those the peer acknowledged,
+/// `signal`: those given up, each at most `WIFI_STATUS_MAX`; a radio
+/// that cannot tell sends none); the radio could not follow the network
+/// last told with `WIFI_TX_LINK` (its card did not take it): the station
+/// leaves the network it is joining or has, and the `WIFI_TX_LINK` that
+/// tells so is where the radio begins anew. The radio goes back to the
 /// channel it was on before the scan by itself.
 pub const WIFI_RX_FRAME: u16 = 1;
 pub const WIFI_RX_SCAN_DONE: u16 = 2;
+pub const WIFI_RX_TX_STATUS: u16 = 3;
+pub const WIFI_RX_LINK_FAILED: u16 = 4;
 pub const WIFI_SCAN_ABORTED: u16 = 1;
+/// The most frames one `WIFI_RX_TX_STATUS` entry tells of, each way.
+pub const WIFI_STATUS_MAX: u32 = 4096;
 
 /// An entry of either ring.
 pub const WifiEntry = extern struct {
@@ -1440,17 +1450,30 @@ pub fn wifiFilled(head: u32, tail: u32) ?u32 {
 
 /// The radio scans by itself (its firmware): the kernel asks for a whole
 /// scan with `WIFI_TX_SCAN` rather than visiting the channels itself.
-pub const WIFI_F_SCAN: u16 = 1;
+pub const WIFI_F_SCAN: u8 = 1;
 /// The bands it has (`WifiAttach.bands`), a bit per `nl80211_band`.
 pub const WIFI_BAND_2GHZ: u32 = 1 << 0;
 pub const WIFI_BAND_5GHZ: u32 = 1 << 1;
 
-/// `WIFI_ATTACH`: the radio's address, what it does and its bands, in;
-/// the shared memory's size and `mmap` offset and the radio's wiphy
-/// number, out.
+/// The version of what the two sides say to each other through the
+/// shared memory (the entries' kinds and what their pages hold:
+/// `WifiScan`, `WifiLink`), counted up with each change a side built
+/// before it would misread. 1: `WifiLink` with the association's rates,
+/// slot time, beacon interval and DTIM period, and
+/// `WIFI_RX_LINK_FAILED`. A process built before there was a version
+/// says 0 here (the byte was the high half of its flags, which had none
+/// set there).
+pub const WIFI_VERSION: u8 = 1;
+
+/// `WIFI_ATTACH`: the radio's address, what it does, the version its
+/// driver was built for (`WIFI_VERSION`) and its bands, in; the shared
+/// memory's size and `mmap` offset and the radio's wiphy number, out. A
+/// driver of another version is refused with `EPROTONOSUPPORT`, the
+/// kernel's version written back in its place.
 pub const WifiAttach = extern struct {
     mac: [6]u8,
-    flags: u16 = 0,
+    flags: u8 = 0,
+    version: u8 = WIFI_VERSION,
     bands: u32 = WIFI_BAND_2GHZ,
     wiphy: u32 = 0,
     size: u64 = 0,
@@ -1460,6 +1483,11 @@ pub const WifiAttach = extern struct {
 /// Whether what an attach says is one the kernel takes: an address that
 /// is one station's (not a group's, not zero), its flags and bands known,
 /// a band at least.
+/// Whether an attach is of the version this side was built for.
+pub fn wifiVersionOk(a: *const WifiAttach) bool {
+    return a.version == WIFI_VERSION;
+}
+
 pub fn wifiAttachValid(a: *const WifiAttach) bool {
     if ((a.mac[0] & 1) != 0 or (a.mac[0] | a.mac[1] | a.mac[2] | a.mac[3] | a.mac[4] | a.mac[5]) == 0) return false;
     if (a.flags & ~WIFI_F_SCAN != 0) return false;
@@ -1510,25 +1538,42 @@ comptime {
 
 /// The station's network (`WIFI_TX_LINK`'s page): its BSSID (zero while
 /// it has none: not joining, or left), whether it is associated (1) and
-/// its association ID then, the BSS's channel. Told on each change, the
-/// BSSID before the first frame to it.
+/// its association ID then, the BSS's channel. While associated also:
+/// the rates the station and the access point share (a bit each, as
+/// mac80211 numbers the 2.4 GHz band's: 0 to 3 are 1, 2, 5.5 and
+/// 11 Mb/s, 4 to 11 are 6 to 54 Mb/s; at least one), whether the BSS
+/// uses the short slot time, and its beacon interval in TUs and DTIM
+/// period once a beacon gave them (0 until then). Told on each change,
+/// the BSSID before the first frame to it.
 pub const WifiLink = extern struct {
     bssid: [6]u8 = @splat(0),
     aid: u16 = 0,
     assoc: u8 = 0,
-    _pad: [3]u8 = @splat(0),
+    flags: u8 = 0,
+    dtim_period: u8 = 0,
+    _pad: u8 = 0,
     freq: u32 = 0,
+    rates: u16 = 0,
+    beacon_int: u16 = 0,
 
     /// What a station's network can be: associated only with a BSSID, an
-    /// AID as 802.11 has them (1 to 2007) only while associated.
+    /// AID as 802.11 has them (1 to 2007) and rates only while
+    /// associated, no flag there is not.
     pub fn valid(l: *const WifiLink) bool {
         var zero = true;
         for (l.bssid) |b| zero = zero and b == 0;
-        if (l.assoc > 1) return false;
-        if (l.assoc == 1) return !zero and l.aid >= 1 and l.aid <= 2007;
-        return l.aid == 0;
+        if (l.assoc > 1 or l._pad != 0 or l.flags & ~WIFI_LINK_SHORT_SLOT != 0 or l.rates & ~WIFI_RATES_ALL != 0) return false;
+        if (l.assoc == 1) return !zero and l.aid >= 1 and l.aid <= 2007 and l.rates != 0;
+        return l.aid == 0 and l.rates == 0 and l.flags == 0 and l.beacon_int == 0 and l.dtim_period == 0;
     }
 };
+
+/// `WifiLink.flags`: the BSS uses the short slot time (9 us).
+pub const WIFI_LINK_SHORT_SLOT: u8 = 1;
+/// `WifiLink.rates`: 802.11b's four, and 802.11a/g's eight.
+pub const WIFI_RATES_CCK: u16 = 0x000F;
+pub const WIFI_RATES_OFDM: u16 = 0x0FF0;
+pub const WIFI_RATES_ALL: u16 = WIFI_RATES_CCK | WIFI_RATES_OFDM;
 
 pub const WIFI_ATTACH = ioc(R | W, 25, @sizeOf(WifiAttach));
 pub const WIFI_KICK = ioc(0, 26, 0);

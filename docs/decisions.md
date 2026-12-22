@@ -2975,6 +2975,19 @@ a process through its node, and written before it ran on the card:
 - **The efuse's country stands.** The power limits are those of the
   country the efuse names; only a card whose efuse names none takes
   another, as Linux's `rtw89` does.
+- **An L1 error is recovered in the driver's loop, an L2 one ends it.**
+  The recovery with the firmware (Linux's `ser.c`: the DMA stopped,
+  the rings reset, each of the firmware's steps waited for a second at
+  the most) runs where the error was read, nothing else served
+  meanwhile; what was in flight is given up and told so. A recovery
+  that does not end well is handled as an error the firmware cannot
+  recover from: the card powered off, the program ended, the station
+  taken away by the kernel. Linux restarts the card in place there;
+  here the restart is starting the driver again.
+- **The bring-up says where it is.** Each stage is a line of the log,
+  and the count of writes the efuse guard refused is in the line a
+  bring-up ends with, well or not: the first run on a card is read
+  from the log alone.
 
 ### A card's radio driven by a process: the station stays in the kernel, a scan is handed whole
 
@@ -2995,13 +3008,49 @@ mac80211's drivers are below it on Linux:
   counters running free, each side told only when it put something into
   a ring the other had emptied. The kernel takes nothing from the
   process on trust: a kind it does not know, a frame too short or too
-  long and a counter that cannot be are refused and counted.
+  long and a counter that cannot be are refused and counted, and each
+  entry is read once before it is checked. The entries have a version
+  the process names when it attaches; the kernel refuses another than
+  its own (the driver and the kernel are of one build, and a driver
+  that read a network's entry by another layout would tell its card
+  something else).
 - **A scan a firmware runs is handed to it whole.** The station layer
   keeps the rules: it filters the channels by the regulatory domain,
   marks those where sending first is forbidden as passive, and gives
   the radio the list, the SSIDs and the elements; the radio says when
   the scan ended. Linux's `rtw89` does the same through mac80211's
   hardware scan. A radio without that visits the channels itself.
+- **The kernel watches the connection.** A beacon, a frame or an
+  acknowledgement from the access point keeps it; silence for seven
+  beacon intervals is answered with a probe, five probes half a second
+  apart without an answer with leaving (mac80211's numbers for a radio
+  without a monitor of its own). The interval is the access point's,
+  held between 10 and 10000 time units (cfg80211's range for one) and
+  100 where it says none, so that no beacon, which anyone can send,
+  makes the watch wait for hours or probe without end. The radio tells
+  how frames went (a
+  ring entry with two counts) and hands on the BSS's beacons. A card's
+  firmware could watch instead (the RTL8922AE's beacon filter); that
+  is not turned on: the watch is one, for every radio, in the kernel.
+- **A card is told what its firmware needs of the BSS, no more.** With
+  the association the rates both sides have, the slot time, and the
+  beacon interval and DTIM period: the RTL8922AE's firmware adapts
+  the rate and sends acknowledgements by them. The interval is the
+  scan's entry's, the DTIM period its beacon's or the first beacon's
+  after the association, and no later beacon changes either, as in
+  mac80211: a card is told once more at the most. The station layer
+  is an 802.11a/b/g station, and that is what a card is told; its
+  association request names the rates the access point has too, none
+  marked basic, as mac80211's does.
+- **Leaving is the frame first, then the card told.** A card forgets
+  the access point when it is told there is no network, so the
+  deauthentication goes to the driver before that entry, and the
+  driver waits for the card to have sent it; joining is the other way
+  round, the network told before its first frame.
+- **A card that did not take the network says so.** The driver puts
+  an entry for it, and the station leaves the network as if asked to,
+  so that whoever joined joins again from the start, instead of a
+  station that believes in a link its card does not have.
 - **One station at a time**: the first radio there (the virtual pair
   in the test kernel, else a card) has it.
 

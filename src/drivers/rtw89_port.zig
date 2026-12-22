@@ -135,6 +135,24 @@ pub fn update(io: anytype, l: *const role.Link, bss: Bss) void {
     io.mask32(byBand(l, BCN_PSR_RPT_P0), BCAID_P0_MASK, 0);
 }
 
+/// The port's TSF taken from the access point's beacons or not
+/// (`rtw89_mac_port_cfg_rx_sync`): off while a scan hears other
+/// networks' beacons.
+pub fn rxSync(io: anytype, l: *const role.Link, on: bool) void {
+    const cfg = byBand(l, PORT_CFG_P0);
+    if (on) io.set32(cfg, TSF_UDT_EN) else io.clr32(cfg, TSF_UDT_EN);
+}
+
+/// The BSS's beacon interval and DTIM period written alone, when a
+/// beacon gave them after the association (the fields
+/// `rtw89_mac_port_cfg_bcn_intv` and `rtw89_mac_port_cfg_hiq_dtim`
+/// write). Linux has both from mac80211 at the association; the kernel's
+/// station layer learns them from the first beacons after it.
+pub fn setBeacon(io: anytype, l: *const role.Link, bss: Bss) void {
+    if (bss.beacon_int != 0) io.mask32(byBand(l, BCN_SPACE_CFG_P0), BCN_SPACE_MASK, bss.beacon_int);
+    if (bss.dtim_period != 0) io.mask16(byBand(l, DTIM_CTRL_P0), DTIM_NUM_MASK, bss.dtim_period);
+}
+
 pub const H2C_CL_MAC_FR_EXCHG: u32 = 0x5;
 pub const H2C_FUNC_MAC_DCTLINFO_UD_V2: u32 = 0xc;
 pub const H2C_FUNC_MAC_CCTLINFO_UD_G7: u32 = 0x11;
