@@ -154,10 +154,11 @@ fn steps() u32 {
     if (!counted(C_LEAVE_TOLD, 1)) return 61;
     if (counterOf(C_LEAVE_LATE) != 0) return 61;
     // How each frame went, told by the radio and counted by the
-    // station: all acknowledged.
+    // station: all acknowledged. (No beacon is asked for: a join this
+    // short may begin and end between two of the access point's.)
     if (s.statuses == 0) return 33;
     const joined = wlan.counters() orelse return 34;
-    if (joined.tx_acked == 0 or joined.beacons == 0 or joined.connections_lost != 0) return 35;
+    if (joined.tx_acked == 0 or joined.connections_lost != 0) return 35;
 
     const r = lostAndBack(p);
     if (r != 0) return r;
