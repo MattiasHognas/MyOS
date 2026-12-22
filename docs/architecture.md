@@ -1110,8 +1110,10 @@ person in groups `video` and `render` and renders with OpenGL ES
 (`WLR_RENDERER=gles2`) through Mesa's virgl on the render node, as do
 OpenGL clients such as glmark2, and Vulkan clients such as vkcube go
 through Mesa's Venus where the host offers it. niri, built
-from its pinned source for the tests, runs the same way on that 3D side
-(it takes no software renderer). Read: `src/kernel/drm/drm.zig`,
+from its pinned source (the "niri" workflow publishes it as a release
+of MyOS's own repository), runs
+the same way on that 3D side (it takes no software renderer), set up and
+started by MyOS's `desktop` (`app/bin/desktop.zig`). Read: `src/kernel/drm/drm.zig`,
 [decisions](decisions.md#a-desktop-session-is-started-from-debians-side).
 
 **Hardening.** What limits a bug or an attacker: SMEP, SMAP and UMIP
@@ -1346,12 +1348,14 @@ finds the layout it has.
 | `/usr/lib/myos/init` | MyOS's `init`, which the kernel starts by this path (no package of Debian's has it); `/sbin/init` and `/usr/bin/init` are links to it |
 | `/usr/lib/myos/seed` | MyOS's `seed`, which `init` runs to unpack Debian's first tree at the first boot ([boot](#boot)) |
 | `/usr/lib/myos/userland` | MyOS's `userland`, which brings Debian's tree from Debian's archive at the prompt (`userland install debian`) and takes it away again (`userland remove debian`); `/usr/bin/userland` is a link to it ([boot](#boot)) |
+| `/usr/lib/myos/desktop` | MyOS's `desktop`, which sets niri's desktop up under Debian (`desktop install niri`), starts it for a person (`desktop start niri`), takes it away again (`desktop remove niri`), and starts udev and seatd at boot while it is installed (`desktop boot`, which `init` runs); `/usr/bin/desktop` is a link to it ([using](using.md#niri)) |
 | `/usr/lib/myos/boot` | Limine's files that `myos-install` puts on a disk (`BOOTX64.EFI`, `limine-bios.sys`, `limine-bios-hdd.bin`) |
 | `/var/lib/myos/seeded` | In Debian's tree: written once the seed is unpacked and on the disk; a boot that finds it unpacks nothing |
 | `/var/lib/myos/userlands/<name>` | On the state volume, seen with no userland laid over the root: a userland's tree ([boot](#boot)) |
 | `/var/lib/myos/userland` | On the state volume, the same: a link to `userlands/<name>`, the userland laid over the root at boot |
 | `/var/lib/myos/userlands/<name>.removing` | On the state volume, the same: a tree that `userland remove` is deleting, or was when it was cut off (`init` finishes it at the next boot) |
 | `/var/lib/myos/userland.remove` | In a userland's tree: the mark `userland remove` writes when it is asked under the userland; the kernel does not lay a tree with it over the root, and that boot removes it |
+| `/var/lib/myos/desktop/boot` | In Debian's tree: the mark `desktop install` writes and `desktop remove` removes; while it is there `init` runs `desktop boot` before the first login. Beside it, `niri/`: what the install did (the packages installed before it and those it brought, and a mark each for the binary, the source and the configuration it wrote, without which `desktop` neither replaces nor removes them) |
 | `/usr/lib`, `/usr/lib/x86_64-linux-gnu` | Libraries; glibc's in the second, where Debian puts them, with its loader |
 | `/usr/lib64` | The loader's name programs ask for (`ld-linux-x86-64.so.2`), a link into `/usr/lib/x86_64-linux-gnu` |
 | `/bin`, `/sbin`, `/lib`, `/lib64` | Links to `usr/bin`, `usr/sbin`, `usr/lib` and `usr/lib64` |

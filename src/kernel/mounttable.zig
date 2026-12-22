@@ -26,11 +26,12 @@
 //! A mount is kept while a table holds it (`holders`): one that leaves
 //! its last table (`remove`, `drop`) is the VFS's to take apart. The
 //! counts, the members and `everywhere` are written one change at a time
-//! (`busy`), by `mount`, `umount` and a view that goes; a reader takes
-//! nothing: it reads `everywhere` and then the table's members, each a
-//! word read whole, and the VFS looks at them again once it holds the
-//! slot (`vfs.inTable`), so a slot given to a mount of another table
-//! meanwhile is not taken for the old one.
+//! (`busy`, its holder kept on its CPU meanwhile: `quiet`), by `mount`,
+//! `umount` and a view that goes; a reader takes nothing: it reads
+//! `everywhere` and then the table's members, each a word read whole,
+//! and the VFS looks at them again once it holds the slot
+//! (`vfs.inTable`), so a slot given to a mount of another table meanwhile
+//! is not taken for the old one.
 //!
 //! No kernel dependencies: tested on the host
 //! (`tests/host/mounttable_test.zig`).
@@ -60,15 +61,31 @@ pub fn Tables(comptime slots: usize) type {
         holders: [slots]u16 = @splat(0),
         /// How many tables there are (the machine's among them).
         count: u32 = 1,
-        /// One change at a time.
+        /// One change at a time. Spun for: whoever has it stays on its CPU
+        /// until it lets go (`quiet`).
         busy: std.atomic.Value(bool) = .init(false),
+        /// Around each change: nothing puts the caller aside between
+        /// `quiet` and `wake`, which is given what `quiet` returned (the
+        /// kernel's: interrupts off, and back as they were). A thread
+        /// put aside with `busy` taken would leave whoever waits for it
+        /// spinning until it runs again: for ever, where the waiter has
+        /// interrupts off on the same CPU (a process that ends lets go
+        /// of its table so). Null: tests, whose threads are not held so.
+        quiet: ?*const fn () u64 = null,
+        wake: ?*const fn (token: u64) void = null,
+        /// What `quiet` returned to whoever has `busy`.
+        token: u64 = 0,
 
         fn lock(ts: *Self) void {
+            const token = if (ts.quiet) |f| f() else 0;
             while (ts.busy.cmpxchgWeak(false, true, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
+            ts.token = token;
         }
 
         fn unlock(ts: *Self) void {
+            const token = ts.token;
             ts.busy.store(false, .release);
+            if (ts.wake) |f| f(token);
         }
 
         fn bit(i: usize) u32 {

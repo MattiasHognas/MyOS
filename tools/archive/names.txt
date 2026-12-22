@@ -19,6 +19,10 @@
 # since 2026-12-15.
 # passwd (useradd and chpasswd: the person the `desktop` scenarios log in
 # as, made as Debian makes one) since 2026-12-15.
+# waybar, fuzzel, dbus-bin (dbus-run-session), adwaita-icon-theme,
+# fonts-dejavu-core and fonts-font-awesome (niri's bar, launcher, session
+# bus, cursor and fonts, which `desktop install niri` brings) since
+# 2026-12-21.
 curl
 ca-certificates
 man-db
@@ -51,3 +55,9 @@ glmark2-es2-wayland
 vulkan-tools
 wpasupplicant
 passwd
+waybar
+fuzzel
+dbus-bin
+adwaita-icon-theme
+fonts-dejavu-core
+fonts-font-awesome

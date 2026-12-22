@@ -182,12 +182,19 @@ pub fn build(b: *std.Build) void {
         .optimize = app_optimize,
     });
     firmware.addImport("http_get", http_get);
+    // What `desktop` (app/bin/desktop.zig) reads its list with and works
+    // out; tested on the host.
+    const desktop = b.createModule(.{
+        .root_source_file = b.path("app/desktop.zig"),
+        .target = linux_target,
+        .optimize = app_optimize,
+    });
     util.addImport("dns_text", dns_text);
     inline for (.{
-        "sh",       "init",  "echo",     "cat",   "ls",     "pwd",      "mkdir", "rmdir",
-        "rm",       "clear", "true",     "false", "sleep",  "env",      "kill",  "ps",
-        "wc",       "head",  "nc",       "ping",  "reboot", "poweroff", "seed",  "userland",
-        "profiles", "login", "firmware",
+        "sh",       "init",  "echo",     "cat",     "ls",     "pwd",      "mkdir", "rmdir",
+        "rm",       "clear", "true",     "false",   "sleep",  "env",      "kill",  "ps",
+        "wc",       "head",  "nc",       "ping",    "reboot", "poweroff", "seed",  "userland",
+        "profiles", "login", "firmware", "desktop",
     }) |name| {
         const exe = b.addExecutable(.{
             .name = "bin-" ++ name,
@@ -209,12 +216,15 @@ pub fn build(b: *std.Build) void {
         exe.root_module.addImport("deb", deb);
         exe.root_module.addImport("http_get", http_get);
         exe.root_module.addImport("firmware", firmware);
+        exe.root_module.addImport("desktop", desktop);
         exe.root_module.addImport("profile_text", profile_text);
         exe.root_module.addImport("profile_table", profile_table);
         // The list of the packages `userland install debian` fetches.
         if (comptime std.mem.eql(u8, name, "userland")) exe.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
         // The table of the firmware `firmware fetch` brings.
         if (comptime std.mem.eql(u8, name, "firmware")) exe.root_module.addAnonymousImport("firmware_list", .{ .root_source_file = b.path("app/firmware.list") });
+        // The list of what `desktop install niri` brings.
+        if (comptime std.mem.eql(u8, name, "desktop")) exe.root_module.addAnonymousImport("niri_list", .{ .root_source_file = b.path("app/desktops/niri.list") });
         b.installArtifact(exe); // scripts/build.sh puts zig-out/bin/bin-<name> at /usr/bin/<name>
     }
     // `myos-install` (app/bin/myos-install.zig): MyOS onto a disk, with
@@ -818,6 +828,7 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
         .{ "deb", "app/deb.zig" },
         .{ "http_get", "app/http_get.zig" },
         .{ "firmware", "app/firmware.zig" },
+        .{ "desktop", "app/desktop.zig" },
         .{ "pci_sysfs", "src/kernel/pci_sysfs.zig" },
         .{ "userland_list", "tools/userland-list/list.zig" },
         .{ "screen_check", "tools/screen-check/screen.zig" },
@@ -894,6 +905,11 @@ fn hostTests(b: *std.Build, filters: []const []const u8, use_llvm: bool) *std.Bu
     tests.root_module.addAnonymousImport("debian_list", .{ .root_source_file = b.path("app/userlands/debian.list") });
     // And the firmware table `firmware` carries.
     tests.root_module.addAnonymousImport("firmware_list", .{ .root_source_file = b.path("app/firmware.list") });
+    // And the list `desktop` carries.
+    tests.root_module.addAnonymousImport("niri_list", .{ .root_source_file = b.path("app/desktops/niri.list") });
+    // And the versions of the tools, niri's among them, which its release
+    // is named by.
+    tests.root_module.addAnonymousImport("tools_versions", .{ .root_source_file = b.path("tools.versions") });
     tests.root_module.addAnonymousImport("seed_packages", .{ .root_source_file = b.path("tools/seed/packages.txt") });
     // And the list of the archive CI's `apt` is served, with the names it
     // was made for.

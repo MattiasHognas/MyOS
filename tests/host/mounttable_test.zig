@@ -95,3 +95,59 @@ test "mount tables: what is everywhere follows the tables there are" {
     _ = ts.drop(&a);
     try expectEqual(@as(u32, 1 << 2 | 1 << 4), ts.everywhere.load(.monotonic));
 }
+
+/// What a kernel gives `Tables.quiet` and `Tables.wake`, counting: wrong
+/// if the table is taken when either is called, or `wake` is not given
+/// what the `quiet` before it returned.
+const Quiet = struct {
+    var ts: *Tables = undefined;
+    var quiets: u32 = 0;
+    var wakes: u32 = 0;
+    var wrong: u32 = 0;
+
+    fn quiet() u64 {
+        if (ts.busy.load(.monotonic) or quiets != wakes) wrong += 1;
+        quiets += 1;
+        return 0x5a00 + quiets;
+    }
+
+    fn wake(token: u64) void {
+        if (ts.busy.load(.monotonic) or token != 0x5a00 + quiets or wakes + 1 != quiets) wrong += 1;
+        wakes += 1;
+    }
+};
+
+test "mount tables: every change is made between quiet and wake, the table taken only between them" {
+    var ts: Tables = .{ .quiet = Quiet.quiet, .wake = Quiet.wake };
+    Quiet.ts = &ts;
+    Quiet.quiets = 0;
+    Quiet.wakes = 0;
+    Quiet.wrong = 0;
+    var view: mounttable.Table = .{};
+    var calls: u32 = 0;
+    // Each call, with the ways out of it that change nothing.
+    ts.add(&ts.machine, 0);
+    ts.add(&ts.machine, 0);
+    calls += 2;
+    try expect(ts.copy(&ts.machine, &view));
+    try expect(!ts.copy(&ts.machine, &view));
+    calls += 2;
+    ts.add(&view, 4);
+    try expectEqual(@as(u16, 1), ts.holdersOf(4));
+    calls += 2;
+    try expect(!ts.remove(&view, 0));
+    try expect(!ts.remove(&view, 0));
+    try expect(ts.remove(&view, 4));
+    calls += 3;
+    ts.add(&view, 6);
+    try expectEqual(@as(u32, 1 << 6), ts.drop(&view));
+    try expectEqual(@as(u32, 0), ts.drop(&view));
+    calls += 3;
+    try expectEqual(calls, Quiet.quiets);
+    try expectEqual(calls, Quiet.wakes);
+    try expectEqual(@as(u32, 0), Quiet.wrong);
+    try expect(!ts.busy.load(.monotonic));
+    // What the calls did is what they do without.
+    try expectEqual(@as(u32, 1), ts.machine.members.load(.monotonic));
+    try expectEqual(@as(u32, 1), ts.everywhere.load(.monotonic));
+}

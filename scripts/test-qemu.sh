@@ -238,14 +238,24 @@
 #          MYOS_RENDER_SERVER_VIA=<command> starts Venus's render server
 #          through that command, which gives it the /dev/udmabuf QEMU
 #          itself is kept from (CI: llvmpipe's fence race, `gl_options`)
-#   desktop_niri  the second desktop, on desktop_virgl's machine: niri,
-#          built from its pinned source (tools/niri/build.sh, into
-#          zig-out/niri; MYOS_NIRI names another binary), served beside
-#          the archive and fetched by apt's helper against its SHA-256;
-#          apt installs foot, seatd, udev, grim, Mesa's OpenGL and the
-#          libraries niri is linked with; a person in groups video and
-#          render logs in through `login` and runs niri, unmodified,
-#          rendering through Mesa's virgl; two foot windows opened
+#   desktop_niri  the second desktop, on desktop_virgl's machine, in three
+#          boots on one disk: `desktop install niri` into the seed's
+#          Debian, its packages from the archive and niri, built from its
+#          pinned source (tools/niri/build.sh, into zig-out/niri;
+#          MYOS_NIRI names another binary), from the same server
+#          (`--from`, against its SHA-256), first with an archive that
+#          is not there (it stops, and the same command with the right
+#          one goes on), its default configuration with foot in
+#          /etc/niri, and no service started by a package's scripts
+#          (session-desktop-niri-install.txt);
+#          then udev and seatd started by init's boot step, a person
+#          without the groups refused, and a person in groups video and
+#          render who logs in through `login` and types `desktop start
+#          niri`: first with no configuration of their own, so niri
+#          reads /etc/niri's, starts waybar by itself and opens foot at
+#          Super+T from the virtio keyboard, and ends when `desktop` is
+#          sent SIGTERM; then with their own: niri, unmodified, rendering
+#          through Mesa's virgl; two foot windows opened
 #          through `niri msg` in columns two thirds of the output wide,
 #          the second beside the first, focused and scrolled into view,
 #          a command typed into it by QEMU's virtio keyboard
@@ -254,8 +264,14 @@
 #          to two windows side by side, the focused one ringed and whole,
 #          the first cut by the left edge, and the
 #          typed command's output in it; no frame niri queued refused,
-#          and a click by the virtio tablet on the first window
-#          focusing it. Skipped as modetest is, and
+#          a click by the virtio tablet on the first window
+#          focusing it; then `desktop remove niri`: stopped by a held
+#          package, with what it kept left, going on once the hold is
+#          off, grim (installed by name since) and what it needs left;
+#          with grim purged what is installed is what was before, by
+#          name and by number; then a boot that starts neither udev nor
+#          seatd
+#          (session-desktop-niri-removed.txt). Skipped as modetest is, and
 #          without niri (a failure in CI and with MYOS_NIRI_REQUIRED=1)
 #   debian  Debian installed from the prompt as a person does it, from
 #          Debian's own archive: run only when named (CI does not run
@@ -1916,8 +1932,12 @@ boot_scenario() {
             wait "$serve_pid" 2>/dev/null || true
             ;;
         # As desktop_virgl's machine, with niri (tools/niri/build.sh)
-        # served beside the archive: niri on the GPU as a person logged
-        # in through `login`, two foot windows and keys typed into one.
+        # served beside the archive, in three boots on one disk: `desktop
+        # install niri`; then niri on the GPU as a person logged in
+        # through `login` (`desktop start niri`), with /etc/niri's
+        # configuration and then their own, two foot windows and keys
+        # typed into one, and `desktop remove niri`; then a boot that
+        # starts neither udev nor seatd.
         desktop_niri)
             has_render_node || return 0
             iso="$out/os-seed.iso"
@@ -1930,23 +1950,31 @@ boot_scenario() {
             local MYOS_PROMPT_TIMEOUT="${MYOS_PROMPT_TIMEOUT:-600}"
             local timeout_s="${MYOS_USERLAND_TIMEOUT:-1200}"
             local d="$out/desktop_niri"
-            local served="$d/archive" serve_pid port_file="$d/serve.port"
-            rm -f "$d/state.img" "$port_file" "$d/serve.log" "$d"/*.ppm
+            local served="$d/archive" serve_pid port_file="$d/serve.port" niri_sha part
+            rm -f "$d/state.img" "$port_file" "$d/serve.log" "$d"/*.ppm "$d"/*-status
             zig-out/bin/mkgpt --size 1G "$d/state.img" "state:$seed_first_block:$seed_last_block" >/dev/null
             zig-out/bin/mkfs-myfs --offset "$seed_myfs_offset" --length "$seed_myfs_length" --time "$(date +%s)" "$d/state.img" >/dev/null
             cp "$niri_binary" "$served/niri"
+            niri_sha=$(sha256sum "$served/niri" | cut -d' ' -f1)
             zig-out/bin/net-peer --serve "$served" "$port_file" "$d/serve.log" &
             serve_pid=$!
             local waited=0
             while [[ ! -s "$port_file" ]] && ((waited++ < 100)); do sleep 0.05; done
             gl_options
-            sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@NIRI_SHA@/$(sha256sum "$served/niri" | cut -d' ' -f1)/" tests/shell/session-desktop-niri.txt >"$d/session.txt"
+            for part in install "" removed; do
+                sed -e "s/@PORT@/$(tr -d '\n' <"$port_file")/g" -e "s/@NIRI_SHA@/$niri_sha/" "tests/shell/session-desktop-niri${part:+-$part}.txt" >"$d/session${part:+-$part}.txt"
+            done
             screen_qmp_port=$(usb_find_port) || screen_qmp_port=49786
             screen_dir="$d"
             scenario_args+=(-qmp "tcp:127.0.0.1:$screen_qmp_port,server=on,wait=off"
                 -device "$gl_device" "${gl_machine[@]}" -display "$gl_display"
                 -device virtio-keyboard-pci,iommu_platform=on -device virtio-tablet-pci,iommu_platform=on)
+            boot desktop_niri_install "$dn_cpu" 2 desktop "$d/session-install.txt" "$d/state.img"
+            echo "$status" >"$d/install-status"
             boot desktop_niri "$dn_cpu" 2 desktop "$d/session.txt" "$d/state.img"
+            echo "$status" >"$d/niri-status"
+            boot desktop_niri_removed "$dn_cpu" 2 desktop "$d/session-removed.txt" "$d/state.img"
+            echo "$status" >"$d/removed-status"
             screen_qmp_port=""
             kill "$serve_pid" 2>/dev/null || true
             wait "$serve_pid" 2>/dev/null || true
@@ -3066,26 +3094,82 @@ run_scenario() {
             fi
             ;;
         desktop_niri)
+            local d="$out/desktop_niri" brought before after
+            # The first boot: `desktop install niri` into the seed's
+            # Debian, from the host's archive and niri from its server.
+            log="$out/desktop_niri_install/serial-clean.log"
+            status=$(cat "$d/install-status" 2>/dev/null || echo none)
             expect_status 1
-            expect_line '^desktop-update=0$'
+            expect_line '^sources-d=0$'
+            expect_line '^packages-before=[0-9]+$'
+            expect_line '^desktop: a desktop set up, started and taken away again, under Debian\.$'
+            expect_line '^niri 26\.04: not installed$'
+            # A first run whose archive for trixie-backports is not there:
+            # niri fetched, then stopped at `apt-get update`.
+            expect_line '^desktop-first=1 source=1$'
+            expect_line '^desktop: fetching niri from http://10\.0\.2\.2:[0-9]+/file/niri$'
+            expect_line '^desktop: /usr/local/bin/niri: [0-9]+ bytes, its SHA-256 [0-9a-f]{64}$'
+            expect_line '^desktop: apt: error: The repository .http://10\.0\.2\.2:[0-9]+/file/nowhere trixie-backports Release. does not have a Release file\.$'
+            expect_line '^desktop: stopped there; `desktop install niri` again goes on from there, `desktop remove niri` takes away what was done$'
+            expect_line '^niri 26\.04: partly installed '
+            # The same command with the right archive goes on.
             expect_line '^desktop-install=0$'
+            expect_line '^desktop: /usr/local/bin/niri is there with its SHA-256, and kept$'
+            expect_line '^desktop: trixie-backports added to apt.s sources \(/etc/apt/sources\.list\.d/myos-desktop-niri\.list\)$'
+            expect_line '^deb \[check-valid-until=no\] http://10\.0\.2\.2:[0-9]+/file/debian trixie-backports main$'
+            expect_line '^desktop: [0-9]+ packages installed \(their names in /var/lib/myos/desktop/niri/packages\)$'
+            expect_line '^desktop: niri.s default configuration, with foot as its terminal, in /etc/niri/config\.kdl$'
+            expect_line '^desktop: niri is installed\. '
+            # A line for each package fetched, unpacked and set up.
+            brought=$(grep -a -m1 -o '^mark=niri brought=[0-9]*' "$log" | cut -d= -f3)
+            [[ -n "$brought" ]] || fail "the install kept no list of the packages it brought"
+            [[ "$brought" -gt 0 ]] || fail "the install brought no package"
+            expect_line "^desktop-progress fetched=[1-9][0-9]* unpacking=$brought setting-up=[1-9][0-9]*\$"
+            # No script of a package started a service, and nothing is
+            # left of what kept them from it.
+            expect_line '^after-install udevd=0 seatd=0 guard=0 daemon=0$'
             expect_mesa
-            expect_line '^niri-fetched=0$'
             expect_line '^niri-libs-missing=0$'
-            expect_line '^udevd=0$'
-            expect_line '^settle=0$'
+            expect_line '^niri-config foot=1 alacritty=0$'
+            expect_line '^niri-validate=0$'
+            expect_line '^niri 26\.04: installed \(/usr/local/bin/niri, [0-9]+ packages brought; udev and seatd start at boot\)$'
+            expect_line '^desktop: niri is installed already '
+            expect_line '^desktop-again=0$'
+            expect_line '^grim=0$'
             expect_line '^useradd=0$'
             expect_line '^chpasswd=0$'
-            expect_line '^profiles=0$'
-            expect_line '^seatd=0$'
-            # niri as a person logged in on the console, rendering
-            # through Mesa's virgl.
+            expect_line '^useradd-bob=0$'
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the desktop_niri install boot"
+            if grep -q '^desktop: udev and seatd' "$log"; then fail "the boot before the install started udev and seatd"; fi
+
+            # The second: udev and seatd from the boot step, niri as a
+            # person logged in on the console, rendering through Mesa's
+            # virgl; then `desktop remove niri`.
+            log="$out/desktop_niri/serial-clean.log"
+            status=$(cat "$d/niri-status" 2>/dev/null || echo none)
+            expect_status 1
+            expect_line '^desktop: udev and seatd run$'
+            expect_line '^boot-udevd=0$'
+            expect_line '^boot-seatd=0 /usr/sbin/seatd -g video user 0$'
+            expect_line '^seatd-log=there$'
+            expect_line '^desktop: you are not in the groups video and render, which niri needs for the seat and the GPU: as root, `usermod -aG video,render bob`, then log in again$'
+            expect_line '^start-bob=1$'
             expect_line '^session ana 1000 groups=ana,(video,render|render,video) runtime=/run/user/1000$'
+            # With no configuration of the person's own: /etc/niri's,
+            # waybar started by it, foot at Super+T, and SIGTERM passed on.
+            expect_line '^niri-etc=0 loaded config from /etc/niri/config\.kdl own=none$'
+            expect_line '^waybar-by-itself=0 windows 0$'
+            expect_line '^super-t=0 App ID: foot$'
+            expect_line '^niri-etc-exit=143 niri=0 waybar=0 foot=0$'
+            expect_line '^desktop: niri ended, stopped by signal 15$'
+            # With their own.
             expect_line '^niri=0$'
+            expect_line '^desktop: starting niri; its log is /home/ana/\.local/state/niri\.log\. '
             expect_line '^niri-mode Current mode: [0-9]+x[0-9]+ '
             expect_line '^niri-renderer GL Renderer: virgl '
             expect_line '^using as the render node: "/dev/dri/renderD128"$'
-            expect_line '^niri-user 1000$'
+            expect_line '^niri-user 1000 env DBUS_SESSION_BUS_ADDRESS LANG LIBSEAT_BACKEND$'
             expect_line '^foot-one=0 focused one$'
             expect_line '^foot-two=0 focused two windows 2$'
             # The second window in a column of its own to the right of
@@ -3100,8 +3184,40 @@ run_scenario() {
             expect_line '^niri-frames-refused=0$'
             expect_line '^click-focus=0 focused one$'
             expect_line '^niri-exit=0$'
+            expect_line '^desktop: niri ended$'
             expect_line '^after-logout runtime=gone$'
-            expect_line '^ended$'
+            expect_line 'desktop: nothing was done$'
+            expect_line '^remove-no=1 mark=niri$'
+            # A held package: apt will not purge it, so the removal
+            # stops, with what the install kept left to go on from.
+            expect_line '^remove-held=1 kept=there binary=there mark=gone$'
+            expect_line '^desktop: the boot step is removed: the next boot starts neither udev nor seatd$'
+            expect_line '^desktop: seatd is stopped$'
+            expect_line '^desktop: udevd is stopped$'
+            expect_line '^desktop: apt: error: Held packages were changed '
+            expect_line '^desktop: stopped there; `desktop remove niri` again goes on$'
+            expect_line '^niri 26\.04: partly installed '
+            # The hold off: it goes on. grim, installed by name since,
+            # stays with what it needs.
+            expect_line '^desktop-remove=0$'
+            expect_line '^desktop: [0-9]+ of the packages it brought stay: grim, which stays, needs them '
+            expect_line '^desktop: niri is removed '
+            expect_line "^desktop-removing=[1-9][0-9]* purges=[1-9][0-9]*\$"
+            expect_line '^grim-stays=install-ok-installed$'
+            expect_line '^grim-purged=0$'
+            # What is installed is what was before the install: no name
+            # more or less, and as many (so not two lists that both
+            # failed to be made).
+            expect_line '^packages-after=[0-9]+ packages-left= packages-gone=$'
+            before=$(grep -a -m1 -o '^packages-before=[0-9]*' "$out/desktop_niri_install/serial-clean.log" | cut -d= -f2)
+            after=$(grep -a -m1 -o '^packages-after=[0-9]*' "$log" | cut -d= -f2)
+            if [[ -z "$before" || "$before" -lt 1 || "$after" != "$before" ]]; then
+                fail "after desktop remove niri ${after:-no count of} packages are installed, before the install ${before:-no count}"
+            fi
+            expect_line '^removed-files=done$'
+            if grep -q '^left /' "$log"; then fail "desktop remove niri left $(grep -a -m1 '^left /' "$log" | cut -d' ' -f2)"; fi
+            expect_line '^stopped udevd=0 seatd=0 socket=gone$'
+            expect_line '^niri 26\.04: not installed$'
             expect_line '^MYOS_SEED_DONE status=0 held=0$'
             expect_stack_held "in the desktop_niri boot"
             if grep -q '^waited out: ' "$log"; then fail "a wait in the session ran out: $(grep -m1 '^waited out: ' "$log")"; fi
@@ -3109,7 +3225,6 @@ run_scenario() {
             # the focused one at the right and scrolled into view, the
             # first cut by the screen's left edge, the typed command and
             # what it printed in the focused one.
-            local d="$out/desktop_niri"
             sed -n "/^BEGIN PICTURE niri\r*$/,/^END PICTURE niri\r*$/p" "$log" | sed '1d;$d' | tr -d '\r' | base64 -d 2>/dev/null | gunzip >"$d/niri.ppm" 2>/dev/null || rm -f "$d/niri.ppm"
             if [[ ! -s "$d/niri.ppm" ]]; then
                 fail "no picture of niri's output"
@@ -3118,6 +3233,16 @@ run_scenario() {
             else
                 sed 's/^/note: /' "$d/niri.txt"
             fi
+
+            # The third: no mark, so no boot step.
+            log="$out/desktop_niri_removed/serial-clean.log"
+            status=$(cat "$d/removed-status" 2>/dev/null || echo none)
+            expect_status 1
+            expect_line '^after-removal udevd=0 seatd=0 mark=gone niri=gone$'
+            expect_line '^niri 26\.04: not installed$'
+            if grep -q '^desktop: ' "$log"; then fail "the boot after the removal ran desktop: $(grep -m1 '^desktop: ' "$log")"; fi
+            expect_line '^MYOS_SEED_DONE status=0 held=0$'
+            expect_stack_held "in the desktop_niri boot after the removal"
             ;;
         panic)
             expect_status 3

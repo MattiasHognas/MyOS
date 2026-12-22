@@ -22,7 +22,7 @@ themselves are in their areas. Every planned task is named here: one
 with no place in the order is not planned, and stands under *When
 needed*.
 
-- niri set up and taken away with one command each (DESK-66)
+- niri from its own release, its checksum the one `desktop` takes (DESK-67)
 - The GPU: a real one served by a process, whose rights can be taken back (DESK-18)
 - Wi-Fi: the card, with me at it (HW-3)
 - **Version 0.4: a stable desktop: sway, a GPU, Wi-Fi and niri, with programs confined by profiles.**
@@ -291,7 +291,7 @@ Next free id: IO-27
 
 ## Storage and filesystems
 
-Next free id: FS-174
+Next free id: FS-175
 
 *Planned*
 
@@ -633,6 +633,19 @@ Next free id: FS-174
     memory with 256 slots is written down and is no more than today's
     for 32, and `native_stat` and `native_lookup` are no slower.
 *When needed*
+
+- [ ] **FS-174 The VFS's other spun-for flag, and what an ending process reaches**: `kin_busy` in `vfs.zig` is taken
+  with interrupts on and spun for, as the tables of mounts' flags were;
+  a waiter with interrupts off on the same CPU as a holder the tick put
+  aside would spin for ever. Only the test runner takes it so today.
+  `closeKin` waits there for name changes that may sleep, so
+  interrupts off around it is not the answer as it is. A process that
+  ends runs with interrupts off throughout (`closeFiles`, `leaveView`,
+  `freeAddressSpace`): every flag it spins for needs a holder that is
+  not put aside.
+  - *Done when*: each spun-for flag an ending process can reach is
+    listed in [locking](locking.md) with why its holder keeps running,
+    and `kin_busy` has a test as the tables' flags have.
 
 - [ ] **FS-168 File calls where LTP found Linux's answer another**:
   `open` of a directory with `O_CREAT` succeeds where Linux says
@@ -3334,7 +3347,7 @@ Next free id: TEST-39
 
 ## Desktop
 
-Next free id: DESK-67
+Next free id: DESK-69
 
 What the desktop is to be is in
 [decisions](decisions.md#the-desktop-as-decided-2026-12-01).
@@ -3344,32 +3357,18 @@ them, and a graphical terminal runs.
 
 *Setting a desktop up*
 
-- [ ] **DESK-66 `desktop install niri` and `desktop remove niri`**:
-  niri's desktop takes ten steps by hand today
-  ([using](using.md#niri-step-by-step)): trixie-backports in apt's
-  sources, about thirty packages, niri fetched from a web server on
-  the host, a script that starts udev and seatd after every boot, and
-  the terminal key changed in niri's configuration. A `desktop`
-  command beside `userland`, run by user 0 at Debian's prompt, does
-  all of it as `userland install debian` brings Debian: the packages
-  from Debian's archive at the snapshot I test with; niri's binary
-  from MyOS's release (CI builds it from its pinned source with
-  `tools/niri/build.sh`, and the release carries it as
-  `niri-<version>`), fetched over https and checked against the
-  SHA-256 built into MyOS; a boot step that starts udev and seatd
-  only while a desktop is installed; and after `login`, the person
-  types `desktop start niri`, which starts niri with its session bus
-  (`dbus-run-session`) and what it needs in its environment.
-  `desktop remove niri` takes all of it away again (the packages it
-  brought, the binary, the boot step), so MyOS's own desktop can take
-  its place later (`desktop install myos`), and nothing of MyOS
-  depends on it.
-  - *Needs* nothing. *Done when*: a QEMU scenario installs niri with
-    the one command from a Debian with nothing else, reboots, logs a
-    person in who types `desktop start niri`, and sees niri's output
-    with waybar, a terminal opened by `Super+T`; then `desktop remove
-    niri` leaves the packages, the binary and the boot step gone and
-    the next boot starts neither udev nor seatd; using.md's ten steps become the command.
+- [ ] **DESK-67 niri's release published, and its checksum the one
+  `desktop` takes**: `desktop install niri` fetches niri from MyOS's
+  release `niri-26.04`, which the "niri" workflow
+  (`.github/workflows/niri.yml`) makes when it is started by hand on
+  main; until then the size and SHA-256 in `app/desktops/niri.list` are
+  those of a binary built here with `tools/niri/build.sh`, and the
+  command without `--from` gets a 404 ([using](using.md#niri)).
+  - *Needs* the workflow run on main. *Done when*: the release is
+    there, the list has the line the run's summary says, `desktop
+    install niri` without `--from` installs niri from it, and using.md,
+    development.md and decisions.md no longer say that the release is
+    not there.
 
 *The GPU*
 
@@ -3472,6 +3471,21 @@ them, and a graphical terminal runs.
 
 *When needed*
 
+- [ ] **DESK-68 `desktop remove` puts back how apt had the list's
+  packages marked**: `desktop install niri` asks apt for the list's
+  packages by name, so one of them that was installed before only for
+  another package (marked automatic) is marked as asked for from then
+  on, and `desktop remove niri` leaves it so: the packages are the
+  ones from before, that mark is not. And a package of the list's that
+  a person installs by name between an install that stopped and its
+  next run is taken for the install's and removed with it. The install
+  keeps, before each run of apt, which of the list's packages are
+  installed and how they are marked, and the removal marks and takes
+  only by that.
+  - *Needs* nothing. *Done when*: in the `desktop_niri` scenario a
+    package of the list's that was marked automatic before the install
+    is so again after the removal, and one installed by name between
+    two runs of the install stays.
 - [ ] **DESK-64 The firmware a machine needs, offered when it is
   installed**: `firmware fetch` brings the device firmware of the
   hardware present, but only when it is run: nothing after

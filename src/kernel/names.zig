@@ -139,13 +139,15 @@ fn dirsMine(ctx: *anyopaque) bool {
 }
 
 /// Make the cache and have the VFS walk paths through it, its holds of
-/// mounts counted a CPU each, and its held directories kept with the
-/// kernel's heap and locks. Once, at boot, before the first filesystem
+/// mounts counted a CPU each, its tables of mounts written with
+/// interrupts off, and its held directories kept with the kernel's heap
+/// and locks. Once, at boot, before the first filesystem
 /// is mounted. Without memory for the cache, paths are walked by the
 /// filesystems, as without a cache.
 pub fn init() void {
     vfs.useStripes(cpuNumber);
     vfs.useTables(@import("process.zig").callerMountTable);
+    vfs.useQuiet(cpu.saveAndDisableInterrupts, cpu.restoreInterrupts);
     vfs.useWriteLimit(@import("process.zig").callerMayChange);
     vfs.dirs.use(.{ .gpa = heap.allocator, .ctx = &dirs_lock, .lock = lockDirs, .unlock = unlockDirs, .quiet = cpu.saveAndDisableInterrupts, .wake = cpu.restoreInterrupts, .moves_ctx = &moves_lock, .moves_lock = lockDirs, .moves_unlock = unlockDirs, .moves_mine = dirsMine });
     const total = pmm.totalPages();

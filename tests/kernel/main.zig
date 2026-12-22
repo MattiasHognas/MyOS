@@ -3284,6 +3284,68 @@ fn pivotShared() TestError!void {
     try expectFootprint(memory);
 }
 
+var tables_stop: std.atomic.Value(bool) = .init(false);
+var tables_done: std.atomic.Value(bool) = .init(false);
+var tables_rounds: std.atomic.Value(usize) = .init(0);
+
+/// `tablesWritten`'s other thread: a table of mounts made and let go of,
+/// over and over, with interrupts on.
+fn tablesWriter() void {
+    const vfs = root.kernel.vfs;
+    const none: vfs.mounttable.Table = .{};
+    while (!tables_stop.load(.acquire)) {
+        var own: vfs.mounttable.Table = .{};
+        _ = vfs.copyTable(&none, &own);
+        vfs.dropTable(&own);
+        _ = tables_rounds.fetchAdd(1, .monotonic);
+    }
+    tables_done.store(true, .release);
+}
+
+/// The tables of mounts are changed one change at a time, by a flag that
+/// is spun for, and a process that ends lets go of its table with
+/// interrupts off: so a thread is never put aside in the middle of a
+/// change (`mounttable.Tables.quiet`), or the one that ends would spin
+/// for ever on the CPU the other waits for. One thread makes tables and
+/// lets go of them without end; this one sleeps a tick, which puts the
+/// other aside wherever it is when the sleep ends, and then makes and
+/// lets go of one itself with interrupts off, as an ending process does.
+/// On a machine with one CPU the other thread is not running then, and
+/// must have left no change half made: looked at first, so that a kernel
+/// that leaves one fails here and does not hang.
+fn tablesWritten() TestError!void {
+    const vfs = root.kernel.vfs;
+    const cpu = root.arch.x86_64.cpu;
+    const timer = root.kernel.timer;
+    const one_cpu = root.arch.x86_64.percpu.count() < 2;
+    tables_stop.store(false, .release);
+    tables_done.store(false, .release);
+    tables_rounds.store(0, .release);
+    _ = root.kernel.thread.spawn(tablesWriter, null) catch return error.Failed;
+    const none: vfs.mounttable.Table = .{};
+    var left_taken: u64 = 0;
+    for (0..50) |_| {
+        timer.sleepMs(1);
+        const flags = cpu.saveAndDisableInterrupts();
+        defer cpu.restoreInterrupts(flags);
+        if (one_cpu and vfs.writersBusy()) {
+            left_taken += 1;
+            continue;
+        }
+        var own: vfs.mounttable.Table = .{};
+        _ = vfs.copyTable(&none, &own);
+        vfs.dropTable(&own);
+    }
+    tables_stop.store(true, .release);
+    var waited: usize = 0;
+    while (!tables_done.load(.acquire) and waited < 5000) : (waited += 10) timer.sleepMs(10);
+    helpers.quiesce();
+    if (left_taken != 0) report("times a thread was put aside in the middle of a change of the tables of mounts", left_taken);
+    try check(tables_done.load(.acquire));
+    try check(tables_rounds.load(.monotonic) != 0);
+    try check(left_taken == 0);
+}
+
 /// The mounts of views that ended are taken apart (waited for, a second
 /// at most): `before` slots of the table are taken as before them, none
 /// waits, and no filesystem in memory of a `mount -t tmpfs` is left.
@@ -6960,6 +7022,7 @@ fn runCases() noreturn {
         .{ .name = "mounts in a table of the caller's own: unshare -m and mount's calls, bwrap's whole sequence with a tmpfs as its base and both its pivot_roots, unshare -m and chroot, mount -t tmpfs with its options, clone with CLONE_NEWNS, seen by no other process; no mount, no memory and no held directory left once the processes end (ring 3)", .func = bindMounts },
         .{ .name = "a mount table, root, working directory and mask of one thread's own: unshare(CLONE_NEWNS) and CLONE_FS by one thread of several, the threads it makes, fork and execve from it, a view narrowed beside it; nothing left once the processes end (ring 3)", .func = threadFs },
         .{ .name = "pivot_root is the mount table's: every process and thread that sees the table and had the old root has the new one, a root and a table of its own are kept, the machine's is not pivoted; a pivot beside walks, fork, a narrowing and exits; nothing left once the processes end (ring 3)", .func = pivotShared },
+        .{ .name = "the tables of mounts are never left half changed by a thread put aside: one that makes tables without end beside one that makes them with interrupts off, as a process that ends lets go of its own", .func = tablesWritten },
         .{ .name = "the preempt window a woken thread takes a busy CPU from is Linux's slice, scaled by the CPUs", .func = preemptWindow },
         .{ .name = "a woken thread preempts a busy CPU", .func = wakeLatency },
         .{ .name = "a thread woken after a third took the CPU for a moment does not wait a slice", .func = wokenAfterThird },

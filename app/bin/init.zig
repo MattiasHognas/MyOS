@@ -39,6 +39,13 @@
 //! `login` has where to put a session's runtime directory where the root
 //! is the read-only image alone.
 //!
+//! Then, where a desktop is installed (its mark, `/var/lib/myos/desktop/boot`,
+//! which `desktop install` writes in Debian's tree and `desktop remove`
+//! removes), it runs `desktop boot` (`/usr/lib/myos/desktop`) and waits
+//! for it: udev and seatd, which a desktop needs before anyone logs in
+//! (`startDesktop`). Without the mark nothing of it runs; MyOS's own boot
+//! never sees Debian's tree, so with Debian removed there is no mark.
+//!
 //! `login` (`app/bin/login.zig`) is started as user 0, in a process
 //! group of its own, in `/`, with the terminal's type (`TERM`) as its
 //! one variable: the person's environment, `/etc/environment` with what
@@ -171,6 +178,22 @@ fn finishRemoval() void {
     if (raw != 0) u.print(2, "init: {s} remove --pending ended with status {d}: `userland remove debian` at the prompt goes on with it\n", .{ USERLAND, statusOf(raw) });
 }
 
+const DESKTOP = "/usr/lib/myos/desktop";
+/// The mark `desktop install` leaves while a desktop is installed.
+const DESKTOP_MARK = "/var/lib/myos/desktop/boot";
+
+/// udev and seatd, where a desktop is installed: `desktop boot`, before
+/// the first login and after `/run` is there (their sockets are in it);
+/// waited for (seatd goes on in the background, and is collected here
+/// when it ends).
+fn startDesktop() void {
+    var st: u.Stat = undefined;
+    if (u.isErr(u.stat(DESKTOP_MARK, &st))) return;
+    const argv = [_:null]?[*:0]const u8{ "desktop", "boot" };
+    const raw = runFirst(DESKTOP, &argv) orelse return;
+    if (raw != 0) u.print(2, "init: {s} boot ended with status {d}: the desktop may not start\n", .{ DESKTOP, statusOf(raw) });
+}
+
 fn pause(seconds: u64) void {
     const ts = std.os.linux.timespec{ .sec = @intCast(seconds), .nsec = 0 };
     _ = u.sys2(.nanosleep, @intFromPtr(&ts), 0);
@@ -194,6 +217,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     finishRemoval();
     loadProfiles();
     mountRun();
+    startDesktop();
     const kept = u.rootKept();
     if (!kept) u.print(1, "MyOS runs from memory: nothing written here is kept when the machine stops. `myos-install` installs MyOS onto a disk.\n", .{});
     var session = startLogin(!kept);

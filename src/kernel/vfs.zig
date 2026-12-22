@@ -579,6 +579,18 @@ pub fn useTables(f: ?*const fn () *mounttable.Table) void {
     table_of = f;
 }
 
+/// Around each change of which slots are mount points and of what the
+/// tables hold, from now on: nothing puts the caller aside between
+/// `quiet` and `wake` (the kernel's: interrupts off, and back as they
+/// were; `mountpoints.Index.quiet`, `mounttable.Tables.quiet`). Once, at
+/// boot, before threads run.
+pub fn useQuiet(quiet: ?*const fn () u64, wake: ?*const fn (token: u64) void) void {
+    points.quiet = quiet;
+    points.wake = wake;
+    tables.quiet = quiet;
+    tables.wake = wake;
+}
+
 /// Whether the caller may change what is at a path (absolute, plain, the
 /// path it is), set once at boot (`useWriteLimit`); null: anywhere.
 var write_limit: ?*const fn (path: []const u8) bool = null;
@@ -2584,6 +2596,14 @@ pub fn dropTable(t: *mounttable.Table) void {
 /// it: false if it is one already (`mounttable.Tables.copy`).
 pub fn copyTable(from: *const mounttable.Table, to: *mounttable.Table) bool {
     return tables.copy(from, to);
+}
+
+/// Whether a change of the tables of mounts or of the mount points is
+/// being made right now (`mounttable.Tables.busy`,
+/// `mountpoints.Index.busy`): for tests, which look whether a thread
+/// that is not running was left in the middle of one.
+pub fn writersBusy() bool {
+    return tables.busy.load(.seq_cst) or points.busy.load(.seq_cst);
 }
 
 /// How many tables hold the mount in slot `i`: for tests.

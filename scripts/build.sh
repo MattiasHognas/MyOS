@@ -82,6 +82,10 @@ ln -s ../lib/myos/init "$initrd/usr/bin/init"
 # that name), with /usr/bin/userland the name it is called by.
 mv "$initrd/usr/bin/userland" "$initrd/usr/lib/myos/userland"
 ln -s ../lib/myos/userland "$initrd/usr/bin/userland"
+# `desktop`, which sets a desktop up under Debian and which init runs at
+# boot while one is installed, beside it, the same way.
+mv "$initrd/usr/bin/desktop" "$initrd/usr/lib/myos/desktop"
+ln -s ../lib/myos/desktop "$initrd/usr/bin/desktop"
 # `profiles`, which loads the kernel's table of profiles (init runs it at
 # every boot; user 0 again when one changed), beside them, with
 # /usr/sbin/profiles the name it is called by; the ready profiles MyOS
