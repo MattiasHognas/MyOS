@@ -29,3 +29,6 @@ certs/
 
 # Reference sources downloaded while porting drivers (.refs-<device>/)
 .refs-*/
+
+# Temporary build directory for Nirigiri
+niri-build/
